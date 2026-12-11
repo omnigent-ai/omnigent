@@ -74,7 +74,9 @@ let sandboxStarting = false;
 vi.mock("@/hooks/useSessionReconnect", () => ({
   useSandboxStarting: () => sandboxStarting,
 }));
-vi.mock("@/hooks/useSession", () => ({
+vi.mock("@/hooks/useSession", async (importOriginal) => ({
+  sessionQueryOptions: (await importOriginal<{ sessionQueryOptions: unknown }>())
+    .sessionQueryOptions,
   useSession: vi.fn(() => ({ session: { hostId: "host_test" } })),
 }));
 

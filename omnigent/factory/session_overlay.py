@@ -30,7 +30,7 @@ _FIELD_FOR_KEY = {
 _PERMISSION_FIELDS = frozenset({"permission_mode", "terminal_launch_args"})
 # The host a web client saves for a project that runs on sandboxes
 # (``SANDBOX_HOST_CHOICE`` in web/src/lib/hostPreferences.ts). It names no host.
-_SANDBOX_HOST_CHOICE = "__sandbox__"
+SANDBOX_HOST_CHOICE = "__sandbox__"
 # The project settings that place a session on a connected host.
 _PLACEMENT_KEYS = frozenset({"host_id", "workspace", "use_worktree", "base_branch"})
 
@@ -52,7 +52,7 @@ def with_project_defaults(
     if managed:
         config = {key: value for key, value in config.items() if key not in _PLACEMENT_KEYS}
     merged = {**config, **overrides}
-    if merged.get("host_id") == _SANDBOX_HOST_CHOICE:
+    if merged.get("host_id") == SANDBOX_HOST_CHOICE:
         del merged["host_id"]
     if merged.get("host_id") is None and "use_worktree" not in overrides:
         merged.pop("use_worktree", None)

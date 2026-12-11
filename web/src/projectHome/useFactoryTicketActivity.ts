@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef } from "react";
+import { useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from "react";
 import { useInfiniteQuery, useQueryClient } from "@tanstack/react-query";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import {
@@ -6,10 +6,33 @@ import {
   factoryKeys,
   listTicketEvents,
   type Ticket,
+  type TicketEvent,
 } from "@/lib/factoryApi";
 import { readActivityPage, type ActivityData } from "./ticketActivityPages";
 import { useTicketActivityPush } from "./useTicketActivityPush";
 import { ticketFinalResultKey } from "@/lib/factoryTicketResults";
+
+function ticketEventsKey(projectId: string, ticketId: string, loadsOlder: boolean) {
+  return [...factoryKeys.ticket(projectId, ticketId), "events", loadsOlder];
+}
+
+/** The events the ticket's timeline has loaded, oldest first, read from its cache with no request. */
+export function useLoadedTicketEvents(projectId: string, ticketId: string): readonly TicketEvent[] {
+  const info = useServerInfo();
+  const loadsOlder = info !== "loading" && info.factory_ticket_events_newest_first === true;
+  const client = useQueryClient();
+  const subscribe = useCallback(
+    (onChange: () => void) => client.getQueryCache().subscribe(onChange),
+    [client],
+  );
+  const data = useSyncExternalStore(subscribe, () =>
+    client.getQueryData<ActivityData>(ticketEventsKey(projectId, ticketId, loadsOlder)),
+  );
+  return useMemo(() => {
+    const entries = data?.pages.flatMap((page) => page.data) ?? [];
+    return loadsOlder ? entries.reverse() : entries;
+  }, [data, loadsOlder]);
+}
 
 /** Pages keep their history boundaries while the newest end gains committed events. */
 export function useFactoryTicketActivity(projectId: string, ticketId: string) {
@@ -18,7 +41,7 @@ export function useFactoryTicketActivity(projectId: string, ticketId: string) {
   const incremental = info !== "loading" && info.ticket_activity_push === true;
   const push = useTicketActivityPush(projectId, ticketId, incremental);
   const client = useQueryClient();
-  const queryKey = [...factoryKeys.ticket(projectId, ticketId), "events", loadsOlder];
+  const queryKey = ticketEventsKey(projectId, ticketId, loadsOlder);
   const cached = client.getQueryData<ActivityData>(queryKey);
   const latest =
     cached?.pages.reduce(

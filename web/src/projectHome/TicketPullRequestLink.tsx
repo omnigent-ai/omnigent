@@ -46,7 +46,11 @@ export function TicketPullRequestLink({
               ? "Unavailable: unsupported host"
               : status.reason === "inaccessible"
                 ? "Unavailable: private or no access"
-                : "Status unavailable. Try again."}
+                : status.reason === "timeout"
+                  ? "Status unavailable: timed out."
+                  : status.reason === "provider_error"
+                    ? "Status unavailable: provider error."
+                    : "Status unavailable. Try again."}
           </span>
         ) : status ? (
           <span className="mt-1 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">

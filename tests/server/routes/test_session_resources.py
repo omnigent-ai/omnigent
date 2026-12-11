@@ -55,11 +55,13 @@ from omnigent.server.routes._gzip_route import (
 )
 from omnigent.server.routes.sessions import _ancestor_session_ids, create_sessions_router
 from omnigent.server.schemas import SessionEventInput
+from omnigent.stores.conversation_store import DeliveryClaim
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.host_store import HostStore
 from tests._helpers.polling import poll_until_async
 from tests.budgets import budget
 from tests.debug_log_helpers import capture_debug_rows
+from tests.server.helpers import SessionStreamCollector, start_session_stream_collector
 from tests.server.routes.test_shell_permission_gate import _StubPermissionStore
 
 
@@ -252,6 +254,8 @@ class _ConversationStore:
         self,
         conversation_id: str,
         items: list[Any],
+        *,
+        delivery_claim: DeliveryClaim | None = None,
     ) -> list[Any]:
         """Record appended items and return them with fake ids.
 
@@ -2319,6 +2323,96 @@ async def test_transfer_terminal_surfaces_a_runner_conflict_as_409(
     assert fake_runner.calls == [("POST", path)]
 
 
+async def _next_resource_event(events: SessionStreamCollector) -> dict[str, Any]:
+    """The next ``session.resource.*`` event a live subscriber receives."""
+    while True:
+        event = await events.queue.get()
+        if str(event.get("type", "")).startswith("session.resource."):
+            return event
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_terminal_transfer_still_announces_the_terminal_on_both_sessions(
+    client: httpx.AsyncClient,
+    app: FastAPI,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A transfer announces both sides at once and records both, even if cancelled.
+
+    The source's ``deleted`` event and the target's ``created`` event go out back to
+    back on the loop, as the synchronous calls did, so no other request's event can
+    land between them; then both are appended in one worker call. Live subscribers
+    of both sessions must get both events while the source's append is still held,
+    and a request cancelled during the appends must still persist both, in order,
+    before the cancellation propagates. Otherwise the target never learns it owns
+    the terminal.
+    """
+    source_id = "79b22ebd2309e48fdeb450c65611d51b"
+    target_id = "5d29bee4350489d66feafecfebd94a97"
+    store: _ConversationStore = app.state.test_conversation_store
+    terminal = {
+        "id": "terminal_bash_s1",
+        "object": "session.resource",
+        "type": "terminal",
+        "session_id": target_id,
+        "name": "bash:s1",
+        "environment": DEFAULT_ENVIRONMENT_ID,
+        "metadata": {"terminal_name": "bash", "session_key": "s1", "running": True},
+    }
+    set_runner_router(_FakeRunnerRouter(_FakeRunnerClient(payload=terminal)))  # type: ignore[arg-type]
+    entered, release = threading.Event(), threading.Event()
+    append = store.append
+
+    def _held_source_append(conversation_id: str, items: list[Any], **kwargs: Any) -> list[Any]:
+        if conversation_id == source_id:
+            entered.set()
+            assert release.wait(30), "the test never released the source append"
+        return append(conversation_id, items, **kwargs)
+
+    monkeypatch.setattr(store, "append", _held_source_append)
+    source_events = await start_session_stream_collector(source_id)
+    target_events = await start_session_stream_collector(target_id)
+    try:
+        transfer = asyncio.create_task(
+            client.post(
+                f"/v1/sessions/{source_id}/resources/terminals/terminal_bash_s1/transfer",
+                json={"target_session_id": target_id},
+            )
+        )
+        try:
+            assert await asyncio.to_thread(entered.wait, 30), "the source append never started"
+            # Both announcements are out while the first append is still held.
+            deleted = await asyncio.wait_for(_next_resource_event(source_events), 5)
+            created = await asyncio.wait_for(_next_resource_event(target_events), 5)
+            assert (deleted["type"], deleted["resource_id"]) == (
+                "session.resource.deleted",
+                "terminal_bash_s1",
+            )
+            assert (created["type"], created["resource"]["id"]) == (
+                "session.resource.created",
+                "terminal_bash_s1",
+            )
+            transfer.cancel()
+            await asyncio.sleep(0.1)  # Let the cancellation reach the handler first.
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await transfer
+    finally:
+        await source_events.stop()
+        await target_events.stop()
+
+    persisted = [
+        (item.response_id, item.data.event_type)
+        for item in store.appended_items
+        if item.type == "resource_event"
+    ]
+    assert persisted == [
+        (source_id, "session.resource.deleted"),
+        (target_id, "session.resource.created"),
+    ]
+
+
 @pytest.mark.asyncio
 async def test_delete_terminal_surfaces_runner_404(
     client: httpx.AsyncClient,
@@ -3786,6 +3880,87 @@ async def test_the_server_vouches_for_its_prs_and_owns_unlinks(
     # Online, an unlink also reaches the runner, so its own list stops reporting the PR.
     await pr_client.delete(f"/v1/sessions/{_PR_SESSION}/pull-requests", params={"url": _FIRST_PR})
     assert runner.post_json_calls[-1][1]["action"] == "remove"
+
+
+def _association_reply(selected: str | None = None) -> dict[str, object]:
+    """A newer runner's answer to a link or unlink that asked for only the session's links."""
+    first = {**_reported_pr(_FIRST_PR, 42, "attached"), "state": "OPEN", "title": "Ship it"}
+    return {
+        "reply": "association",
+        "tracking_available": True,
+        "prs": [first, _reported_pr(_SECOND_PR, 7, "inferred")],
+        **({"selected_pr_url": selected} if selected else {}),
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("runner_reply", ["association", "full"], ids=["new_runner", "old_runner"])
+async def test_links_and_unlinks_ask_for_only_the_sessions_links(
+    pr_client: httpx.AsyncClient, runner_reply: str
+) -> None:
+    """A client's opt-in and every unlink reach the runner; an older runner's full read works."""
+    payload = _association_reply(_FIRST_PR) if runner_reply == "association" else _pr_info()
+    runner = _FakeRunnerClient(payload=payload)
+    set_runner_router(_FakeRunnerRouter(runner))  # type: ignore[arg-type]
+    path = f"/v1/sessions/{_PR_SESSION}/resources/github/prs"
+
+    # An older web client sends no opt-in, so the runner reads the whole panel as before.
+    plain = await pr_client.post(path, json={"url": _FIRST_PR, "action": "attach"})
+    assert plain.status_code == 200, plain.text
+    assert "reply" not in runner.post_json_calls[-1][1]
+
+    linked = await pr_client.post(
+        path, json={"url": _FIRST_PR, "action": "attach", "reply": "association"}
+    )
+    assert linked.status_code == 200, linked.text
+    assert runner.post_json_calls[-1][1]["reply"] == "association"
+    assert linked.json()["selected_pr_url"] == _FIRST_PR
+    assert [pr["url"] for pr in linked.json()["prs"]] == [_FIRST_PR, _SECOND_PR]
+    listed = await pr_client.get(f"/v1/sessions/{_PR_SESSION}/pull-requests")
+    assert (listed.json()["data"][0]["title"], listed.json()["data"][0]["state"]) == (
+        "Ship it",
+        "OPEN",
+    )
+
+    unlinked = await pr_client.delete(
+        f"/v1/sessions/{_PR_SESSION}/pull-requests", params={"url": _FIRST_PR}
+    )
+    assert unlinked.status_code == 200, unlinked.text
+    forwarded = runner.post_json_calls[-1][1]
+    assert (forwarded["action"], forwarded["reply"]) == ("remove", "association")
+    assert [pr["url"] for pr in unlinked.json()["data"]] == [_SECOND_PR]
+
+
+@pytest.mark.asyncio
+async def test_a_reply_with_only_links_does_not_count_as_a_read_of_their_states(
+    runner_globals_reset: None, db_uri: str
+) -> None:
+    """A turn's end still asks for a refresh after a link that read no PR states."""
+    del runner_globals_reset
+    noted: list[str] = []
+
+    class _Refresher:
+        def bind(self, _refresh: Any) -> None:
+            pass
+
+        def note_read(self, session_id: str, _requested_at: float) -> None:
+            noted.append(session_id)
+
+    app = _pr_app(db_uri, pull_request_refresher=_Refresher())
+    runner = _FakeRunnerClient(payload=_association_reply(_FIRST_PR))
+    set_runner_router(_FakeRunnerRouter(runner))  # type: ignore[arg-type]
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://server"
+    ) as client:
+        path = f"/v1/sessions/{_PR_SESSION}/resources/github"
+        linked = await client.post(
+            f"{path}/prs", json={"url": _FIRST_PR, "action": "attach", "reply": "association"}
+        )
+        assert linked.status_code == 200, linked.text
+        assert noted == []
+        runner._payload = _pr_info()
+        assert (await client.get(path)).status_code == 200
+        assert noted == [_PR_SESSION]
 
 
 @pytest.mark.asyncio
@@ -6985,7 +7160,13 @@ async def test_kiro_duplicate_repost_restores_skipped_entries_unpersisted() -> N
     class _DedupingStore(_ConversationStore):
         """Store whose matched item is already persisted: every append dedupes."""
 
-        def append(self, conversation_id: str, items: list[Any]) -> list[Any]:
+        def append(
+            self,
+            conversation_id: str,
+            items: list[Any],
+            *,
+            delivery_claim: DeliveryClaim | None = None,
+        ) -> list[Any]:
             result = [
                 ConversationItem(
                     id=item.stable_id or f"item_{i}",
@@ -7455,14 +7636,20 @@ class _BlockingStore(_ConversationStore):
         self.release_first_append = threading.Event()
         self.append_count = 0
 
-    def append(self, conversation_id: str, items: list[Any]) -> list[Any]:
+    def append(
+        self,
+        conversation_id: str,
+        items: list[Any],
+        *,
+        delivery_claim: DeliveryClaim | None = None,
+    ) -> list[Any]:
         self.append_count += 1
         if self.append_count == 1:
             self.first_append_started.set()
             assert self.release_first_append.wait(timeout=5)
             if self.fail_first_append:
                 raise RuntimeError("database unavailable")
-        return super().append(conversation_id, items)
+        return super().append(conversation_id, items, delivery_claim=delivery_claim)
 
 
 class _FailOnceStore(_ConversationStore):
@@ -7472,11 +7659,17 @@ class _FailOnceStore(_ConversationStore):
         super().__init__()
         self.failures_left = 1
 
-    def append(self, conversation_id: str, items: list[Any]) -> list[Any]:
+    def append(
+        self,
+        conversation_id: str,
+        items: list[Any],
+        *,
+        delivery_claim: DeliveryClaim | None = None,
+    ) -> list[Any]:
         if self.failures_left:
             self.failures_left -= 1
             raise RuntimeError("database unavailable")
-        return super().append(conversation_id, items)
+        return super().append(conversation_id, items, delivery_claim=delivery_claim)
 
 
 @pytest.mark.asyncio
@@ -12556,6 +12749,58 @@ async def test_environment_id_is_one_runner_url_segment(
         assert forwarded.fragment == ""
 
 
+def _changes_listing_payload(count: int) -> dict[str, object]:
+    """A runner's changes listing, with non-ASCII paths and null line counts."""
+    return {
+        "object": "list",
+        "data": [
+            {
+                "object": "session.environment.filesystem.entry",
+                "path": f"build/générés/module_{i // 100:03d}/artifact_{i:05d}.json",
+                "name": f"artifact_{i:05d}.json",
+                "status": "untracked",
+                "bytes": 18,
+                "modified_at": 1765432100.25 + i,
+                "lines_added": None,
+                "lines_removed": None,
+                "untracked_lines": 1,
+            }
+            for i in range(count)
+        ],
+        "has_more": False,
+    }
+
+
+@pytest.mark.asyncio
+async def test_changes_listing_is_forwarded_unparsed_as_the_same_response(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The changes listing reaches the client unparsed, as the server's own JSON response.
+
+    Guards against parsing and re-rendering changes listings on the event loop.
+
+    :param client: Test HTTP client.
+    :param monkeypatch: Refuses to parse the runner's reply.
+    :returns: None.
+    """
+    payload = _changes_listing_payload(2000)
+    set_runner_router(_FakeRunnerRouter(_FakeRunnerClient(payload=payload)))  # type: ignore[arg-type]
+
+    def refuse_to_parse(self: httpx.Response, **kwargs: object) -> object:
+        raise AssertionError("the runner's listing was parsed")
+
+    with monkeypatch.context() as parsing_refused:
+        parsing_refused.setattr(httpx.Response, "json", refuse_to_parse)
+        forwarded = await client.get(f"{_FS_BASE}/changes")
+    expected = JSONResponse(payload)
+
+    assert forwarded.status_code == 200
+    assert forwarded.content == expected.body
+    assert forwarded.headers["content-type"] == expected.headers["content-type"]
+    assert forwarded.headers["content-length"] == expected.headers["content-length"]
+    assert "content-encoding" not in forwarded.headers
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "resource", ["comments", "review-threads", "review-threads/thread-1/replies"]
@@ -12647,9 +12892,18 @@ _SHELL_PATH = f"/v1/sessions/{_SHELL_SESSION}/resources/terminals/terminal_bash_
 _TERMINAL_NOT_FOUND = {"error": {"code": "not_found", "message": "Terminal not found"}}
 
 
+@pytest.fixture
+def _generous_shell_proxy_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep a CI pause from turning a non-timeout shell test into a timeout 502."""
+    from omnigent.server.routes.sessions import routes_resources
+
+    monkeypatch.setattr(routes_resources, "_SHELL_PROXY_TIMEOUT_S", 30.0)
+
+
 @pytest.mark.asyncio
 async def test_terminal_shell_rebuilds_the_runners_answer_from_expected_fields(
     client: httpx.AsyncClient,
+    _generous_shell_proxy_timeout: None,
 ) -> None:
     """Extra fields are dropped and the name is cleaned again before it reaches the client."""
     fake_runner = _FakeRunnerClient(
@@ -12712,7 +12966,10 @@ async def test_terminal_shell_validates_the_terminal_id_before_calling_the_runne
     ids=["runner miss with detail", "runner miss", "unknown session"],
 )
 async def test_terminal_shell_answers_every_miss_with_the_same_404(
-    client: httpx.AsyncClient, path: str, runner_body: dict[str, Any] | None
+    client: httpx.AsyncClient,
+    path: str,
+    runner_body: dict[str, Any] | None,
+    _generous_shell_proxy_timeout: None,
 ) -> None:
     responses = {path: (404, runner_body)} if runner_body is not None else None
     fake_runner = _FakeRunnerClient(responses=responses)
@@ -12754,7 +13011,11 @@ _CANT_INSPECT = (
     ids=["runner error", "older runner", "unreachable"],
 )
 async def test_terminal_shell_turns_runner_failures_into_fixed_messages(
-    client: httpx.AsyncClient, runner: _FakeRunnerClient, status: int, body: str
+    client: httpx.AsyncClient,
+    runner: _FakeRunnerClient,
+    status: int,
+    body: str,
+    _generous_shell_proxy_timeout: None,
 ) -> None:
     set_runner_router(_FakeRunnerRouter(runner))  # type: ignore[arg-type]
 
@@ -12810,7 +13071,9 @@ class _UnroutableRunnerRouter(_FakeRunnerRouter):
 
 @pytest.mark.asyncio
 async def test_terminal_shell_keeps_the_wrong_replica_signal_for_the_client_to_resend(
-    app: FastAPI, client: httpx.AsyncClient
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    _generous_shell_proxy_timeout: None,
 ) -> None:
     from omnigent.errors import WrongReplicaError
 
@@ -12838,6 +13101,7 @@ async def test_terminal_shell_keeps_the_wrong_replica_signal_for_the_client_to_r
 @pytest.mark.asyncio
 async def test_terminal_shell_tells_an_offline_runner_from_an_older_one(
     client: httpx.AsyncClient,
+    _generous_shell_proxy_timeout: None,
 ) -> None:
     offline = OmnigentError("runner 'laptop' is offline", code=ErrorCode.RUNNER_UNAVAILABLE)
     set_runner_router(_UnroutableRunnerRouter(offline))  # type: ignore[arg-type]
@@ -12856,6 +13120,7 @@ async def test_terminal_shell_tells_an_offline_runner_from_an_older_one(
 @pytest.mark.asyncio
 async def test_terminal_shell_answers_a_malformed_runner_error_with_the_fixed_502(
     client: httpx.AsyncClient,
+    _generous_shell_proxy_timeout: None,
 ) -> None:
     runner = _FakeRunnerClient(status_code=500, payload={"error": "ps failed at pid 900"})
     set_runner_router(_FakeRunnerRouter(runner))  # type: ignore[arg-type]
@@ -12873,7 +13138,10 @@ async def test_terminal_shell_answers_a_malformed_runner_error_with_the_fixed_50
     ids=["no access", "read only", "edit", "owner"],
 )
 async def test_terminal_shell_needs_the_access_that_closing_the_terminal_needs(
-    runner_globals_reset: None, level: int | None, status: int
+    runner_globals_reset: None,
+    level: int | None,
+    status: int,
+    _generous_shell_proxy_timeout: None,
 ) -> None:
     del runner_globals_reset
     permissions = _StubPermissionStore()

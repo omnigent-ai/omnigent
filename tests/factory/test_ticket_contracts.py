@@ -1,4 +1,4 @@
-"""Critical ticket privacy grids and database properties that review cannot establish."""
+"""Ticket privacy, wait/session interpretation and bounded database work."""
 
 import contextlib
 import threading
@@ -11,7 +11,14 @@ from typing import Any
 import pytest
 import sqlalchemy as sa
 
-from omnigent.db.db_models import SqlProjectTicket, SqlProjectTicketEvent, workspace_scope
+from omnigent.db.db_models import (
+    PROJECT_TICKET_EVENT_PAYLOAD_MAX_STORED_BYTES,
+    SqlProjectTicket,
+    SqlProjectTicketCounter,
+    SqlProjectTicketEvent,
+    workspace_scope,
+)
+from omnigent.db.envelope import seal_envelopes
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import ticket_store, tickets
 from omnigent.factory.access import FactoryCaller
@@ -468,6 +475,12 @@ def _create(store: Any, project: str, title: str = "Contract", **fields: Any) ->
     )
 
 
+def _create_project(store: Any, project: str) -> None:
+    SqlAlchemyProjectStore(store._engine.url.render_as_string(hide_password=False)).create(
+        project, f"Project {project[:8]}", ALICE
+    )
+
+
 def _digest_event(store: Any, project: str, ticket: Any, **fields: Any) -> Any:
     return store.append_event(
         project,
@@ -505,12 +518,13 @@ def test_singleton_recipient_on_retry(
         ("bug", None, "bug"),
         ("private prose", None, None),
         ("private prose", ["private prose"], None),
+        ("bug", ["private prose"], None),
         ("Bug", None, None),
         (" bug ", None, None),
         ("a" * 65, None, None),
         ("incident", ["incident"], "incident"),
         ("b" * 64, ["b" * 64], "b" * 64),
-        ("bug", ["incident"], None),
+        ("unlisted", ["incident"], None),
         ("none", ["none"], "none"),
         ("none", ["incident"], None),
     ],
@@ -526,16 +540,17 @@ def test_safe_filter_projections(
     """Guards the critical writer-by-kind privacy grid across encrypted tags and ORM hooks."""
     from omnigent.db.db_models import SqlProject, SqlProjectTicket
     from omnigent.factory.session_ids import UUID_SESSION_IDS
+    from omnigent.factory.work_rules import default_work_rules
     from omnigent.stores.project_store.sqlalchemy_store import encode_config
 
     role = "a" * 32
     labels = [{"key": "assignee", "value": "identity:" + role}, {"key": "kind", "value": kind}]
     if custom is not None:
+        rules = default_work_rules().document()
+        rules["kinds"].extend({"id": value, "name": value} for value in custom)
         with store._session_immediate("configure_test_kinds") as session:
             row = session.get(SqlProject, (0, project))
-            row.config = encode_config(
-                {"factory": {"kinds": [{"id": value, "name": value} for value in custom]}}
-            )
+            row.config = encode_config({"factory": {"work_rules": rules}})
     ticket = None
     if writer != "create":
         ticket = _create(store, project, labels=labels, requested_by="BuildBot")
@@ -573,6 +588,18 @@ def test_safe_filter_projections(
         expected,
     )
     assert store.get_ticket(project, ticket.id).labels == labels
+
+
+def test_legacy_custom_kind_is_persisted_on_create(store: Any, project: str) -> None:
+    """Guards legacy allowlisting through the ORM create path, beyond the helper contract."""
+    from omnigent.db.db_models import SqlProject
+    from omnigent.stores.project_store.sqlalchemy_store import encode_config
+
+    with store._session_immediate("configure_legacy_test_kind") as session:
+        row = session.get(SqlProject, (0, project))
+        row.config = encode_config({"factory": {"kinds": ["incident"]}})
+    ticket = _create(store, project, labels=[{"key": "kind", "value": "incident"}])
+    assert _filter_columns(store, ticket, "kind") == ("incident",)
 
 
 @pytest.mark.parametrize("assignee", ["Role name", "person@example.test"])
@@ -623,6 +650,75 @@ def test_card_summary_redaction(
     )
 
 
+# The cap on an event's author is server-owned: no payload forges or erases it, a damaged
+# stored copy still marks the event capped, and no reader sees the private key.
+def test_event_cap_provenance_is_private_and_unforgeable(
+    store: Any, project: str, ticket: Any
+) -> None:
+    # The public view filters an event built before store decoding, and leaves it unchanged.
+    payload = {
+        "text": "Ready for review",
+        ticket_store.ACTOR_LEVEL_CAP_PAYLOAD_KEY: LEVEL_EDIT,
+        ticket_store.HANDOFF_PAYLOAD_KEY: {"private": True},
+        ticket_store.BATCH_PAYLOAD_KEY: {"private": True},
+    }
+    event = ticket_store.TicketEvent(
+        workspace_id=0,
+        project_id=project,
+        ticket_id=ticket.id,
+        id="event",
+        position=0,
+        kind="comment",
+        actor=ACTOR,
+        payload=payload,
+        created_at=0,
+        notification_state=ticket_store.NOTIFICATION_PENDING,
+    )
+    assert ticket_store.public_event_payload(event) == {"text": "Ready for review"}
+    assert event.payload == payload
+    # A payload can't give its author a cap, or drop the cap the author has.
+    capped = EventActor(user_id=ALICE, session_id=uuid.uuid4().hex, level_cap=LEVEL_EDIT)
+    for kind, actor, written, kept in (
+        ("comment", ACTOR, LEVEL_READ, None),
+        ("execution", capped, None, LEVEL_EDIT),
+    ):
+        store.append_event(
+            project,
+            ticket.id,
+            kind=kind,
+            payload={"text": "Noted", ticket_store.ACTOR_LEVEL_CAP_PAYLOAD_KEY: written},
+            actor=actor,
+            latest_update="Noted",
+        )
+        stored = store.list_events(project, ticket.id, limit=1, newest_first=True).items[0]
+        assert stored.actor.level_cap == kept
+        assert stored.payload == {"text": "Noted"}
+    # A stored cap that can't be read still marks its event as capped, at no level at all.
+    comment = store.latest_event(project, ticket.id, "comment")
+    assert comment is not None
+    damaged = seal_envelopes(
+        0,
+        [{"text": "Noted", ticket_store.ACTOR_LEVEL_CAP_PAYLOAD_KEY: "editor"}],
+        max_stored_bytes=PROJECT_TICKET_EVENT_PAYLOAD_MAX_STORED_BYTES,
+        domain="factory",
+    )[0]
+    with store._engine.begin() as connection:
+        connection.execute(
+            sa.update(SqlProjectTicketEvent)
+            .where(
+                SqlProjectTicketEvent.workspace_id == 0,
+                SqlProjectTicketEvent.project_id == project,
+                SqlProjectTicketEvent.ticket_id == ticket.id,
+                SqlProjectTicketEvent.id == comment.id,
+            )
+            .values(payload=sa.type_coerce(damaged, sa.LargeBinary))
+        )
+    decoded = store.latest_event(project, ticket.id, "comment")
+    assert decoded is not None and decoded.actor.level_cap == 0
+    assert decoded.payload == {"text": "Noted"}
+    assert ticket_store.public_event_payload(decoded) == {"text": "Noted"}
+
+
 @pytest.mark.parametrize(
     "workspace,expected,allowed",
     [(0, "queued", True), (0, "pending", False), (99, "queued", None)],
@@ -634,6 +730,7 @@ def test_outbox_pages_and_state_guards(
     pending, queued = ticket_store.NOTIFICATION_PENDING, ticket_store.NOTIFICATION_QUEUED
     event = store.list_events(project, ticket.id).items[0]
     with workspace_scope(99):
+        _create_project(store, project)
         foreign = _create(store, project)
         foreign_event = store.list_events(project, foreign.id).items[0]
     with recorded_statements(engines=[store._engine]) as statements:
@@ -664,7 +761,9 @@ def test_bulk_reads_keep_their_project_scope(store: Any, project: str, operation
     """Guards critical project and workspace predicates as a bulk-operation security grid."""
     for _ in range(3):
         _create(store, project)
-    outside = _create(store, uuid.uuid4().hex)
+    outside_project = uuid.uuid4().hex
+    _create_project(store, outside_project)
+    outside = _create(store, outside_project)
     with queries(store) as captured:
         if operation == "manifests":
             store.cleanup_notification_batches(project, writers_fenced=True, dry_run=True, limit=1)
@@ -821,6 +920,232 @@ def test_creation_retries_the_whole_transaction(
     assert [(row.kind, row.position) for row in store.list_events(project, ticket.id).items] == [
         ("created", 0)
     ]
+    following = _create(store, project)
+    assert (ticket.number, following.number) == (1, 2)
+
+
+def test_ticket_numbers_are_atomic_project_local_and_never_reused(
+    store: Any, db_uri: str, project: str
+) -> None:
+    """Guards the allocation scope and permanent high-water mark across deletion."""
+    other = uuid.uuid4().hex
+    SqlAlchemyProjectStore(db_uri).create(other, "Other numbering project", ALICE)
+
+    with ThreadPoolExecutor(max_workers=4) as workers:
+        created = list(workers.map(lambda index: _create(store, project, str(index)), range(8)))
+    assert sorted(ticket.number for ticket in created) == list(range(1, 9))
+    assert _create(store, other).number == 1
+
+    with store._engine.begin() as connection:
+        connection.execute(
+            sa.delete(SqlProjectTicketCounter).where(SqlProjectTicketCounter.project_id == project)
+        )
+    recovered = _create(store, project)
+    assert recovered.number == 9
+
+    highest = recovered
+    assert store.delete_ticket(project, highest.id)
+    replacement = _create(store, project)
+    assert replacement.number == 10
+    assert store.get_ticket_by_number(project, highest.number) is None
+    assert store.get_ticket_by_number(project, replacement.number) == replacement
+    assert store.get_ticket_by_number(other, replacement.number) is None
+
+    while store.delete_project_ticket_batch(project)["remaining"]:
+        pass
+    assert _create(store, project).number == 11
+
+
+def test_runtime_honors_ticket_number_schema_readiness(db_uri: str, project: str) -> None:
+    """Guards the production wiring that keeps compatibility writers off new storage."""
+    with workspace_scope(0):
+        SqlAlchemyProjectStore(db_uri).create(project, "Compatibility project", ALICE)
+        factory = FactoryRuntime(
+            db_uri,
+            enabled_for=lambda _owner: True,
+            access_provider=DefaultProjectAccessProvider(),
+            conversation_store=SqlAlchemyConversationStore(db_uri),
+            ticket_numbers_ready=lambda: False,
+        )
+        try:
+            ticket = _create(factory.tickets, project)
+            assert ticket.number is None
+            assert factory.tickets.get_ticket(project, ticket.id) == ticket
+            with factory.tickets._session("check_number_readiness") as session:
+                assert (
+                    session.scalar(sa.select(sa.func.count()).select_from(SqlProjectTicketCounter))
+                    == 0
+                )
+            with pytest.raises(ticket_store.TicketStoreError, match="schema is not ready"):
+                factory.tickets.backfill_ticket_numbers(project)
+        finally:
+            factory.close()
+
+
+def test_ticket_number_range_fails_before_ticket_or_event_write(store: Any, project: str) -> None:
+    """Guards the no-CHECK contract with a fail-first store boundary."""
+    first = _create(store, project)
+    with store._engine.begin() as connection:
+        connection.execute(
+            sa.update(SqlProjectTicketCounter)
+            .where(SqlProjectTicketCounter.project_id == project)
+            .values(last_number=ticket_store.TICKET_NUMBER_MAX)
+        )
+        before = {
+            "tickets": connection.scalar(sa.select(sa.func.count()).select_from(SqlProjectTicket)),
+            "events": connection.scalar(
+                sa.select(sa.func.count()).select_from(SqlProjectTicketEvent)
+            ),
+        }
+    with pytest.raises(ticket_store.TicketNumberExhaustedError):
+        _create(store, project)
+    with store._engine.begin() as connection:
+        assert (
+            connection.scalar(
+                sa.select(SqlProjectTicketCounter.last_number).where(
+                    SqlProjectTicketCounter.project_id == project
+                )
+            )
+            == ticket_store.TICKET_NUMBER_MAX
+        )
+        assert {
+            "tickets": connection.scalar(sa.select(sa.func.count()).select_from(SqlProjectTicket)),
+            "events": connection.scalar(
+                sa.select(sa.func.count()).select_from(SqlProjectTicketEvent)
+            ),
+        } == before
+    assert store.get_ticket(project, first.id).number == first.number
+
+
+def test_corrupt_ticket_number_state_is_a_server_error(service: Any) -> None:
+    factory, owner = service
+    filed = tickets.create_ticket(factory, owner, title="First")
+    with factory.tickets._engine.begin() as connection:
+        connection.execute(
+            sa.update(SqlProjectTicketCounter)
+            .where(SqlProjectTicketCounter.project_id == owner.project.id)
+            .values(last_number=-1)
+        )
+    with pytest.raises(OmnigentError) as raised:
+        tickets.create_ticket(factory, owner, title="Blocked by corrupted state")
+    assert raised.value.code == ErrorCode.INTERNAL_ERROR
+    assert factory.tickets.get_ticket(owner.project.id, filed["id"]) is not None
+
+
+def test_missing_parent_create_stays_not_found_without_partial_writes(
+    service: Any, db_uri: str
+) -> None:
+    """Preserves the create response when the authorized project disappears."""
+    factory, owner = service
+    assert SqlAlchemyProjectStore(db_uri).delete(owner.project.id, user_id=ALICE)
+
+    def counts() -> tuple[int, int, int]:
+        with factory.tickets._engine.begin() as connection:
+            return (
+                connection.scalar(sa.select(sa.func.count()).select_from(SqlProjectTicket)),
+                connection.scalar(sa.select(sa.func.count()).select_from(SqlProjectTicketEvent)),
+                connection.scalar(sa.select(sa.func.count()).select_from(SqlProjectTicketCounter)),
+            )
+
+    before = counts()
+    with pytest.raises(OmnigentError) as raised:
+        tickets.create_ticket(factory, owner, title="Project disappeared")
+    assert raised.value.code == ErrorCode.NOT_FOUND
+    assert counts() == before == (0, 0, 0)
+
+
+def test_ticket_number_backfill_is_bounded_ordered_and_resumable(
+    store: Any, project: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Guards restart-safe legacy assignment without an unbounded NULL scan."""
+    created = [_create(store, project, str(index)) for index in range(5)]
+    with store._engine.begin() as connection:
+        connection.execute(
+            sa.update(SqlProjectTicket)
+            .where(SqlProjectTicket.project_id == project)
+            .values(number=None)
+        )
+        connection.execute(
+            sa.delete(SqlProjectTicketCounter).where(SqlProjectTicketCounter.project_id == project)
+        )
+
+    # Let selection finish, then cross the deadline between per-row writes.
+    ticks = [0.0, 0.0, 0.0, 0.0, 0.0, 2.0]
+    store._monotonic = lambda: ticks.pop(0) if len(ticks) > 1 else ticks[0]
+    first = store.backfill_ticket_numbers(project, limit=5)
+    assert (first.scanned, first.assigned) == (1, 1)
+    assert first.next_cursor is not None
+
+    store._monotonic = lambda: 0.0
+    cursor = first.next_cursor
+    pages = [first]
+    while True:
+        progress = store.backfill_ticket_numbers(project, after=cursor, limit=2)
+        pages.append(progress)
+        if progress.next_cursor is None:
+            break
+        cursor = progress.next_cursor
+    assert [(page.scanned, page.assigned) for page in pages] == [
+        (1, 1),
+        (2, 2),
+        (2, 2),
+        (0, 0),
+    ]
+    ordered = sorted(created, key=lambda ticket: (ticket.created_at, ticket.id))
+    assert [store.get_ticket(project, ticket.id).number for ticket in ordered] == list(range(1, 6))
+    assert store.backfill_ticket_numbers(project).assigned == 0
+
+    mixed = ordered[2]
+    with store._engine.begin() as connection:
+        connection.execute(
+            sa.update(SqlProjectTicket).where(SqlProjectTicket.id == mixed.id).values(number=None)
+        )
+    mixed_progress = store.backfill_ticket_numbers(project)
+    assert (mixed_progress.scanned, mixed_progress.assigned) == (5, 1)
+    assert store.get_ticket(project, mixed.id).number == 6
+
+    rolled_back = ordered[3:]
+    with store._engine.begin() as connection:
+        connection.execute(
+            sa.update(SqlProjectTicket)
+            .where(SqlProjectTicket.id.in_(ticket.id for ticket in rolled_back))
+            .values(number=None)
+        )
+
+    reserve = ticket_store._reserve_ticket_numbers
+    reservations = 0
+
+    def fail_after_first_update(*args: Any, **kwargs: Any) -> range:
+        nonlocal reservations
+        numbers = reserve(*args, **kwargs)
+        reservations += 1
+        if reservations == 2:
+            raise RuntimeError("injected backfill failure")
+        return numbers
+
+    with monkeypatch.context() as fault:
+        fault.setattr(ticket_store, "_reserve_ticket_numbers", fail_after_first_update)
+        with pytest.raises(RuntimeError, match="injected backfill failure"):
+            store.backfill_ticket_numbers(project)
+    with store._engine.begin() as connection:
+        assert list(
+            connection.scalars(
+                sa.select(SqlProjectTicket.number)
+                .where(SqlProjectTicket.id.in_(ticket.id for ticket in rolled_back))
+                .order_by(SqlProjectTicket.created_at, SqlProjectTicket.id)
+            )
+        ) == [None, None]
+        assert (
+            connection.scalar(
+                sa.select(SqlProjectTicketCounter.last_number).where(
+                    SqlProjectTicketCounter.project_id == project
+                )
+            )
+            == 6
+        )
+    retry = store.backfill_ticket_numbers(project)
+    assert retry.assigned == 2
+    assert [store.get_ticket(project, ticket.id).number for ticket in rolled_back] == [7, 8]
 
 
 @pytest.mark.parametrize("field", ["title", "description"])
@@ -1124,6 +1449,8 @@ def test_notification_rollback_cleanup(store: Any, project: str, gate: str) -> N
     reserved = []
     for workspace, scope in ((0, project), (0, uuid.uuid4().hex), (99, project)):
         with workspace_scope(workspace):
+            if workspace != 0 or scope != project:
+                _create_project(store, scope)
             filed = _create(store, scope)
             event = _digest_event(store, scope, filed)
             batch = store.reserve_notification_batch(
@@ -1149,7 +1476,7 @@ def test_notification_rollback_cleanup(store: Any, project: str, gate: str) -> N
                 assert ticket_store.notification_batch(store.notification_event(event)) == batch
 
 
-@pytest.mark.parametrize("operation", ["create", "update", "batch"])
+@pytest.mark.parametrize("operation", ["create", "update", "batch", "creation-comment"])
 def test_failed_seals_leave_no_partial_writes(
     store: Any, project: str, monkeypatch: pytest.MonkeyPatch, operation: str
 ) -> None:
@@ -1169,13 +1496,21 @@ def test_failed_seals_leave_no_partial_writes(
     cipher = FaultCipher()
     monkeypatch.setitem(envelope._ciphers, "factory", cipher)
     filed = _create(store, project)
-    events = sorted(
-        [_digest_event(store, project, filed) for _ in range(2)], key=lambda event: event.id
-    )
-    # Put the failure in the final member, so an incremental seal must roll back earlier ones.
+    if operation == "creation-comment":
+        events = [
+            store.first_event(project, filed.id, "created"),
+            store.append_event(
+                project, filed.id, kind="comment", actor=ACTOR, payload={"text": "@Lead triage"}
+            ),
+        ]
+    else:
+        events = [_digest_event(store, project, filed) for _ in range(2)]
+    # Put the failure in the final locked member, so earlier writes must roll back.
     with store._session_immediate("prepare_cipher_fault") as session:
         row = ticket_store.get_envelope_row(
-            session, SqlProjectTicketEvent, (0, project, filed.id, events[-1].id)
+            session,
+            SqlProjectTicketEvent,
+            (0, project, filed.id, max(events, key=lambda event: event.id).id),
         )
         row.payload = {"fail_seal": True}
         ticket_store.flush_envelope_rows(session)
@@ -1198,7 +1533,12 @@ def test_failed_seals_leave_no_partial_writes(
                 payload={"fail_seal": True},
             )
         else:
-            store.reserve_notification_batch(events, session_id="recipient", text="Frozen")
+            store.reserve_notification_batch(
+                events,
+                session_id="recipient",
+                text="Frozen",
+                creation_comment=operation == "creation-comment",
+            )
     cipher.armed = False
     assert store.get_ticket(project, filed.id) == before
     assert store.list_events(project, filed.id) == history
@@ -1212,6 +1552,8 @@ def test_failed_seals_leave_no_partial_writes(
                 SqlProjectTicketEvent.project_id == project,
             )
         ) == len(history.items)
+    if operation == "create":
+        assert _create(store, project).number == before.number + 1
 
 
 @pytest.mark.asyncio
@@ -1237,3 +1579,99 @@ async def test_unsent_watch_frames_are_retried(service: Any, removed: bool) -> N
         assert [frame async for frame in watcher.frames()] == []
     finally:
         watcher.close()
+
+
+@pytest.mark.parametrize(
+    ("reason", "waiting", "kind", "until"),
+    [
+        (None, None, None, None),
+        ("question", "2030-01-01T10:00Z Later", "person", None),
+        *[(reason, None, "sign_off", None) for reason in ("product-ok", "risk-ok", "owner-ok")],
+        ("new-reason", None, "unknown", None),
+        (None, "2030-01-01T10:00Z Later", "until", 1893492000),
+        (None, "2020-01-01T10:00Z Past", "until", 1577872800),
+        *[
+            (None, value, "unknown", None)
+            for value in ("invalid time", "2030-01-01T10:00", "1960-01-01T10:00Z")
+        ],
+    ],
+)
+def test_card_wait_interpretation(reason, waiting, kind, until):
+    """Guard timestamp validity and ask precedence without repeating route setup."""
+    from omnigent.factory.ticket_card_status import _wait
+
+    row = {"labels": [] if waiting is None else [{"key": "waiting", "value": waiting}]}
+    ask = (
+        None
+        if reason is None
+        else {"reason": reason, "responders": ["reader@example.test"], "raised_at": 123}
+    )
+    result = _wait(row, ask)
+    assert result == (
+        None
+        if kind is None
+        else {
+            "kind": kind,
+            "reason": reason,
+            "responders": [] if ask is None else ask["responders"],
+            "raised_at": None if ask is None else 123,
+            "until": until,
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    (
+        "status",
+        "age",
+        "pending",
+        "blocked",
+        "error",
+        "archived",
+        "background",
+        "expected",
+        "respond",
+    ),
+    [
+        ("running", 0, 0, None, "", False, False, "running", False),
+        ("idle", 0, 0, None, "", False, False, "idle", False),
+        ("waiting", 0, 0, None, "", False, False, "waiting", False),
+        ("failed", 0, 0, None, "", False, False, "error", False),
+        ("running", 91, 0, None, "", False, False, "unknown", False),
+        ("idle", 0, 2, None, "", False, False, "waiting for approval", True),
+        ("running", 0, 0, "approval", "", False, False, "waiting for approval", True),
+        ("idle", 91, 0, None, "disconnected", False, False, "disconnected", False),
+        ("idle", 0, 0, None, "error", False, False, "error", False),
+        ("running", 0, 1, None, "error", True, False, "archived", False),
+        ("idle", 0, 0, None, "", False, True, "running", False),
+        ("idle", 91, 0, None, "", False, True, "unknown", False),
+    ],
+)
+def test_card_agent_interpretation(
+    status, age, pending, blocked, error, archived, background, expected, respond
+):
+    """Guard approval, archive, heartbeat and error precedence below the live-access HTTP grid."""
+    from omnigent.entities import Conversation
+    from omnigent.factory.ticket_card_status import _agent
+    from omnigent.stores.conversation_store.activity_error import LATEST_ACTIVITY_ERROR_LABEL_KEY
+
+    now = 2000000000
+    session = Conversation(
+        id="session",
+        created_at=now - 3600,
+        updated_at=now - 60,
+        root_conversation_id="session",
+        title="Builder",
+        runner_id="runner",
+        runner_last_seen=now - age,
+        live_status=status,
+        pending_elicitation_count=pending,
+        blocked_on=blocked,
+        labels={LATEST_ACTIVITY_ERROR_LABEL_KEY: error},
+        archived=archived,
+        background_work_running=background,
+    )
+    agent = _agent(session.id, {session.id: session}, {session.id}, {}, {}, None, now)
+    assert agent["state"] == expected and agent["can_respond"] is respond
+    assert agent["name"] == "Builder" and agent["last_update"] == now - 60
+    assert agent["redacted"] is False

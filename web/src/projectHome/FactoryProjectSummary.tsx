@@ -6,6 +6,13 @@ import {
   SparklesIcon,
   TargetIcon,
 } from "lucide-react";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import { Link, useLocation } from "@/lib/routing";
 import { cn } from "@/lib/utils";
 import { FactoryProjectInsights, INSIGHTS_DESCRIPTION } from "./FactoryProjectInsights";
@@ -47,6 +54,12 @@ const SECTIONS = [
     icon: GitPullRequestIcon,
     about: "Recorded merged PRs and separate caller-reported commit counts.",
   },
+] as const;
+
+/** The windows the KPIs, Highlights and Spend sections read. */
+const SUMMARY_WINDOWS = [
+  { days: 7, label: "Last 7 days" },
+  { days: 30, label: "Last 30 days" },
 ] as const;
 
 /** Section state survives navigation; only the visible section starts reads. */
@@ -106,15 +119,23 @@ export function FactoryProjectSummary({
               <label htmlFor={`summary-days-${projectId}`} className="text-sm">
                 Window
               </label>
-              <select
-                id={`summary-days-${projectId}`}
-                value={days}
-                onChange={(event) => setDays(Number(event.target.value))}
-                className="h-8 rounded-md border border-border/60 bg-background px-2 text-sm shadow-xs"
+              <Select
+                value={String(days)}
+                onValueChange={(value) => setDays(Number(value))}
+                componentId="factory_summary.window"
+                valueHasNoPii
               >
-                <option value={7}>Last 7 days</option>
-                <option value={30}>Last 30 days</option>
-              </select>
+                <SelectTrigger id={`summary-days-${projectId}`} size="sm">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent position="popper" align="start">
+                  {SUMMARY_WINDOWS.map((option) => (
+                    <SelectItem key={option.days} value={String(option.days)}>
+                      {option.label}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
             </div>
           )}
           {SECTIONS.map(({ key, label, about }) => (

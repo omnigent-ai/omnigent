@@ -13,6 +13,7 @@ from omnigent.cli_auth import (
     UNKEYED_REQUEST_EXTENSION,
     databricks_request_headers,
 )
+from omnigent.factory.slack_manager_routing import route_manager_setup
 from omnigent.util.uuid import uuid_to_bytes
 
 # Local httpx metadata naming the host a request was addressed to; never sent as a header.
@@ -127,7 +128,7 @@ def _readdress_to_refused_host(request: httpx.Request, base_url: str, host_id: s
 
 
 def _split_session_path(request: httpx.Request) -> tuple[str, str] | None:
-    """Return the path before ``/v1/sessions`` and the route after it, or None."""
+    """Find the session addressed by a session route."""
     try:
         path = request.url.raw_path.split(b"?", 1)[0].decode("ascii")
     except UnicodeDecodeError:
@@ -236,7 +237,7 @@ class SessionRoutingTransport(httpx.AsyncBaseTransport):
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         parts = _split_session_path(request)
         if parts is None:
-            return await self._send(request)
+            return await route_manager_setup(request, self._send)
         if not _resends_from_its_files(request.stream):
             # Read the body once so a retry can resend it; only session routes need that.
             await request.aread()

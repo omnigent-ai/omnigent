@@ -10,14 +10,16 @@ import logging
 import os
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
 import threading
 import time
 import weakref
-from collections.abc import Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, Mock, patch
 
 import click
@@ -30,6 +32,7 @@ from websockets.http11 import Response
 
 from omnigent import debug_logging
 from omnigent.host import HOST_FATAL_EXIT_CODE, daemon_launch
+from omnigent.host.chrome_browser_host import ChromeBrowserHost
 from omnigent.host.connect import (
     HostConnectError,
     HostProcess,
@@ -49,6 +52,14 @@ from omnigent.host.frames import (
     SERVER_CAP_TMUX_READINESS,
     SERVER_CAPABILITIES_HEADER,
     WORKSPACE_MISSING_ERROR_CODE,
+    HostChromeBrowserConfigFrame,
+    HostChromeCopySignInsFrame,
+    HostChromeProfileResetFrame,
+    HostChromeProfileSetupConfigFrame,
+    HostChromeProfileSetupFrame,
+    HostChromeProfileSetupSettingsFrame,
+    HostChromeProfileSetupStatusFrame,
+    HostChromeProfileSetupStatusResultFrame,
     HostCloneRepositoryFrame,
     HostCloneRepositoryResultFrame,
     HostConnectionErrorFrame,
@@ -125,8 +136,10 @@ from omnigent.runner.identity import (
     token_bound_runner_id,
 )
 from omnigent.runtime.harnesses.paths import HARNESS_TMP_PARENT_ENV_VAR
+from omnigent.util.tunnel_limits import TUNNEL_AUTH_RETRY_BASE_ENV_VAR
 from tests._helpers.polling import poll_until_async
 from tests._helpers.providers import isolate_provider_resolution
+from tests.budgets import budget
 
 pytestmark = pytest.mark.asyncio
 
@@ -934,6 +947,18 @@ def _make_host_process() -> HostProcess:
     )
 
 
+async def test_host_starts_without_optional_acp_mention_metadata(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "omnigent.onboarding.provider_config.load_config",
+        lambda: {"acp": {"agents": [{"name": "Demo", "command": "demo", "env_passthrough": 1}]}},
+    )
+    host = _make_host_process()
+    assert host._workspace_file_mentions == {}
+    _cleanup_host(host)
+
+
 async def test_local_host_does_not_dial_port_after_its_server_exits(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1257,6 +1282,937 @@ def _relayed_launch_frame(body: dict[str, str], request_id: str) -> HostLaunchRu
     )
     assert isinstance(frame, HostLaunchRunnerFrame)
     return frame
+
+
+_HOST_PROFILE_SETUP = '{"setup_start_url": "https://host.example.com/start"}'
+_SERVER_PROFILE_SETUP = {"setup_start_url": "https://server.example.com/start"}
+
+
+async def test_chrome_profile_frames_are_unavailable_without_host_owned_chrome(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A host that doesn't own its Chrome answers setup and reset as unavailable."""
+    monkeypatch.setenv("OMNIGENT_CHROME_BROWSER_PROFILE_SETUP", _HOST_PROFILE_SETUP)
+    host = _make_host_process()
+    assert host._current_chrome_profile_setup() is not None
+    await host._dispatch_host_frame(  # type: ignore[arg-type]
+        None, HostChromeProfileSetupSettingsFrame(profile_setup=_SERVER_PROFILE_SETUP)
+    )
+    setting = host._current_chrome_profile_setup()
+    assert setting is not None and setting.setup_start_url == "https://server.example.com/start"
+
+    started = await host._handle_chrome_profile_frame(
+        HostChromeProfileSetupFrame(request_id="r1", setup_id="s1", session_id="conv_1")
+    )
+    reset = await host._handle_chrome_profile_frame(
+        HostChromeProfileResetFrame(request_id="r2", session_id="conv_1")
+    )
+    status = await host._handle_chrome_profile_frame(
+        HostChromeProfileSetupStatusFrame(request_id="r3")
+    )
+
+    assert (status.request_id, status.status) == ("r3", "unavailable")
+    assert (started.request_id, started.status) == ("r1", "unavailable")
+    assert (reset.request_id, reset.status) == ("r2", "unavailable")
+    assert started.error and "--chrome-browser" in started.error
+
+
+class _RecordingProfileSetup:
+    """Stands in for the host's ChromeProfileSetup, which needs a real Chrome."""
+
+    def __init__(self) -> None:
+        self.starts: list[tuple[str, str, str | None]] = []
+
+    async def start(self, setup_id: str, session_id: str, start_url: str | None = None) -> Any:
+        from omnigent.host.chrome_profile_setup import SetupStartResult
+
+        self.starts.append((setup_id, session_id, start_url))
+        return SetupStartResult("started", setup_id=setup_id)
+
+    def status(self) -> tuple[str | None, Any]:
+        from omnigent.runner.chrome_browser_state import ChromeBrowserState
+
+        return None, ChromeBrowserState()
+
+    def sign_in_available(self) -> bool:
+        return True
+
+
+class _RecordingCopier:
+    """Stands in for the host's SignInCopier, which needs Chrome and the Keychain."""
+
+    def __init__(self) -> None:
+        self.copies: list[tuple[str, list[str] | None]] = []
+
+    async def copy(self, session_id: str, domains: list[str] | None = None) -> Any:
+        from omnigent.host.chrome_sign_in_copy import SignInCopyResult
+
+        self.copies.append((session_id, domains))
+        return SignInCopyResult(
+            "ok",
+            copied=2,
+            domains=("example.com", "absent.test", "strict.example"),
+            domains_without_cookies=("absent.test",),
+            domains_rejected=("strict.example",),
+            skipped=1,
+            source_profile="Work",
+        )
+
+    async def preview(self) -> Any:
+        from omnigent.host.chrome_sign_in_copy import SignInCopyResult
+
+        return SignInCopyResult("refused", reason="keychain_denied", error="Denied.")
+
+
+async def test_chrome_copy_sign_ins_frames_reach_the_hosts_copier() -> None:
+    host = _make_host_process()
+    no_chrome = await host._handle_chrome_copy_sign_ins(
+        HostChromeCopySignInsFrame(request_id="r0", session_id="conv_1")
+    )
+    setup = _RecordingCopier()
+    host._chrome_sign_in_copier = setup  # type: ignore[assignment]
+
+    copied = await host._handle_chrome_copy_sign_ins(
+        HostChromeCopySignInsFrame(request_id="r1", session_id="conv_1", domains=["example.com"])
+    )
+    preview = await host._handle_chrome_copy_sign_ins(
+        HostChromeCopySignInsFrame(request_id="r2", session_id="conv_1", preview=True)
+    )
+
+    assert no_chrome.status == "unavailable" and "--chrome-browser" in (no_chrome.error or "")
+    assert setup.copies == [("conv_1", ["example.com"])]
+    assert (copied.request_id, copied.status, copied.copied) == ("r1", "ok", 2)
+    assert (copied.domains_without_cookies, copied.domains_rejected) == (
+        ["absent.test"],
+        ["strict.example"],
+    )
+    assert (copied.skipped, copied.source_profile) == (1, "Work")
+    assert (preview.request_id, preview.status, preview.reason) == (
+        "r2",
+        "refused",
+        "keychain_denied",
+    )
+
+
+def test_a_setting_that_only_lists_sites_keeps_the_hosts_guided_setup() -> None:
+    from omnigent.runner.chrome_browser_profile import ChromeBrowserProfileSetup
+
+    host = _make_host_process()
+    try:
+        host._saved_chrome_profile_setup = ChromeBrowserProfileSetup(
+            setup_start_url="https://sso.example.com/start",
+            copy_sign_in_domains=["saved.example"],
+        )
+        host._chrome_profile_setup_json = json.dumps({"copy_sign_in_domains": ["example.com"]})
+
+        guided = host._current_chrome_profile_setup()
+        assert guided is not None and guided.setup_start_url == "https://sso.example.com/start"
+        # The server's sites win for copying, as its setting would for setup.
+        assert host._current_copy_sign_in_domains() == ("example.com",)
+
+        host._chrome_profile_setup_json = None
+        assert host._current_copy_sign_in_domains() == ("saved.example",)
+    finally:
+        _cleanup_host(host)
+
+
+async def test_chrome_profile_setup_frames_carry_the_start_page_and_sign_in_availability() -> None:
+    host = _make_host_process()
+    setup = _RecordingProfileSetup()
+    host._chrome_profile_setup = setup  # type: ignore[assignment]
+
+    started = await host._handle_chrome_profile_frame(
+        HostChromeProfileSetupFrame(
+            request_id="r1",
+            setup_id="s1",
+            session_id="conv_1",
+            start_url="https://sso.example.com/",
+        )
+    )
+    status = await host._handle_chrome_profile_frame(
+        HostChromeProfileSetupStatusFrame(request_id="r2")
+    )
+
+    assert started.status == "started"
+    assert setup.starts == [("s1", "conv_1", "https://sso.example.com/")]
+    assert isinstance(status, HostChromeProfileSetupStatusResultFrame)
+    assert (status.status, status.state, status.sign_in_available) == ("ok", "idle", True)
+
+
+@pytest.mark.parametrize(
+    ("host_value", "server_value", "reconnect", "expected"),
+    [
+        (_HOST_PROFILE_SETUP, None, False, _HOST_PROFILE_SETUP),
+        (None, _SERVER_PROFILE_SETUP, False, json.dumps(_SERVER_PROFILE_SETUP)),
+        (_HOST_PROFILE_SETUP, _SERVER_PROFILE_SETUP, False, json.dumps(_SERVER_PROFILE_SETUP)),
+        (None, None, False, None),
+        # A server reached on the next connection that sends nothing doesn't inherit it.
+        (_HOST_PROFILE_SETUP, _SERVER_PROFILE_SETUP, True, _HOST_PROFILE_SETUP),
+    ],
+    ids=["host-only", "server-only", "server-wins", "neither", "reconnect-clears-server"],
+)
+async def test_launch_passes_the_chrome_profile_setup_with_the_server_value_winning(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    host_value: str | None,
+    server_value: dict[str, object] | None,
+    reconnect: bool,
+    expected: str | None,
+) -> None:
+    """Runners get this connection's server setting when it sent one, else the host's own."""
+    if host_value is None:
+        monkeypatch.delenv("OMNIGENT_CHROME_BROWSER_PROFILE_SETUP", raising=False)
+    else:
+        monkeypatch.setenv("OMNIGENT_CHROME_BROWSER_PROFILE_SETUP", host_value)
+    host = _make_host_process()
+    host._auth_token_factory = lambda: "host-bootstrap-bearer"
+    host._auth_token_factory_resolved = True
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    if server_value is not None:
+        await host._dispatch_host_frame(  # type: ignore[arg-type]
+            None, HostChromeProfileSetupSettingsFrame(profile_setup=server_value)
+        )
+    if reconnect:
+        with pytest.raises(ConnectionError, match="test disconnect"):
+            await host._serve_frames(_FakeTunnel())  # type: ignore[arg-type]
+    spawned_env: dict[str, str] = {}
+    original_popen = subprocess.Popen
+
+    def _fake_popen(args: list[str], **kwargs: object) -> subprocess.Popen[bytes]:
+        spawned_env.update(kwargs["env"])  # type: ignore[arg-type]
+        return original_popen(
+            ["sleep", "10"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+        )
+
+    try:
+        with patch("omnigent.host.connect.subprocess.Popen", side_effect=_fake_popen):
+            result = await host._handle_launch(
+                HostLaunchRunnerFrame(
+                    request_id="req_profile", binding_token="tok_profile", workspace=str(workspace)
+                )
+            )
+        assert result.status == "launched", result.error
+    finally:
+        _cleanup_host(host)
+
+    assert spawned_env.get("OMNIGENT_CHROME_BROWSER_PROFILE_SETUP") == expected
+
+
+async def test_a_saved_chrome_profile_setup_reaches_later_runners_between_server_and_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Saving takes effect without a restart; the server's value beats it, it beats the env."""
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("OMNIGENT_CHROME_BROWSER_PROFILE_SETUP", _HOST_PROFILE_SETUP)
+    host = _make_host_process()
+    host._auth_token_factory = lambda: "host-bootstrap-bearer"
+    host._auth_token_factory_resolved = True
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    saved = {
+        "setup_start_url": "https://saved.example.com/start",
+        "needs_setup_patterns": ["https://sso.example.com/signin"],
+        "needs_setup_match": "prefix",
+    }
+    launch_runner = _runner_env_launcher(host, workspace)
+
+    async def launched_with() -> str | None:
+        return (await launch_runner()).get("OMNIGENT_CHROME_BROWSER_PROFILE_SETUP")
+
+    try:
+        assert await launched_with() == _HOST_PROFILE_SETUP
+        stored = await host._handle_chrome_profile_setup_config(
+            HostChromeProfileSetupConfigFrame(request_id="r1", save=True, profile_setup=saved)
+        )
+        assert stored.status == "ok"
+        expected = {**saved, "setup_done_pattern": None, "first_setup_patterns": []}
+        assert stored.profile_setup == expected
+        assert json.loads(await launched_with() or "null") == expected
+        current = host._current_chrome_profile_setup()
+        assert current is not None and current.setup_start_url == "https://saved.example.com/start"
+        # A fresh host process reads it back from config.yaml.
+        fresh = _make_host_process()
+        try:
+            reread = await fresh._handle_chrome_profile_setup_config(
+                HostChromeProfileSetupConfigFrame(request_id="r2")
+            )
+        finally:
+            _cleanup_host(fresh)
+        assert reread.profile_setup == expected
+
+        await host._dispatch_host_frame(  # type: ignore[arg-type]
+            None, HostChromeProfileSetupSettingsFrame(profile_setup=_SERVER_PROFILE_SETUP)
+        )
+        assert await launched_with() == json.dumps(_SERVER_PROFILE_SETUP)
+        host._chrome_profile_setup_json = None
+
+        invalid = await host._handle_chrome_profile_setup_config(
+            HostChromeProfileSetupConfigFrame(
+                request_id="r3", save=True, profile_setup={"setup_done_pattern": "("}
+            )
+        )
+        assert invalid.status == "invalid" and invalid.error
+        cleared = await host._handle_chrome_profile_setup_config(
+            HostChromeProfileSetupConfigFrame(request_id="r4", save=True, profile_setup=None)
+        )
+        assert (cleared.status, cleared.profile_setup) == ("ok", None)
+        assert await launched_with() == _HOST_PROFILE_SETUP
+    finally:
+        _cleanup_host(host)
+
+
+async def test_concurrent_profile_setup_saves_agree_and_a_broken_config_fails_at_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Saves are serialized, report the host's env value, and a broken file answers at once."""
+    from omnigent.host.chrome_browser_host import saved_profile_setup
+
+    config_dir = tmp_path / "config"
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(config_dir))
+    monkeypatch.setenv("OMNIGENT_CHROME_BROWSER_PROFILE_SETUP", _HOST_PROFILE_SETUP)
+    host = _make_host_process()
+    try:
+        results = await asyncio.gather(
+            *(
+                host._handle_chrome_profile_setup_config(
+                    HostChromeProfileSetupConfigFrame(
+                        request_id=f"r{index}",
+                        save=True,
+                        profile_setup={"setup_start_url": f"https://s{index}.example.com/"},
+                    )
+                )
+                for index in range(8)
+            )
+        )
+
+        assert [result.status for result in results] == ["ok"] * 8
+        # What runners get, what the file holds and what the last save answered agree.
+        on_disk = saved_profile_setup(config_dir / "config.yaml")
+        assert on_disk is not None and on_disk == host._current_chrome_profile_setup()
+        assert results[-1].profile_setup == on_disk.to_json_object()
+        assert results[-1].environment is not None
+        assert results[-1].environment["setup_start_url"] == "https://host.example.com/start"
+        assert not list(config_dir.glob("config.yaml.*.tmp"))
+
+        (config_dir / "config.yaml").write_text("host: [unclosed\n", encoding="utf-8")
+        broken = await asyncio.wait_for(
+            host._handle_chrome_profile_setup_config(
+                HostChromeProfileSetupConfigFrame(request_id="r9", save=True, profile_setup=None)
+            ),
+            timeout=5,
+        )
+        assert (broken.status, broken.error) == (
+            "failed",
+            "The host couldn't read or save its config.yaml.",
+        )
+        assert host._current_chrome_profile_setup() == on_disk
+    finally:
+        _cleanup_host(host)
+
+
+def _runner_env_launcher(
+    host: HostProcess, workspace: Path
+) -> Callable[[], Awaitable[dict[str, str]]]:
+    """Launch a runner on *host* in *workspace*, each call, and return the env it was given."""
+    original_popen = subprocess.Popen
+
+    async def launch() -> dict[str, str]:
+        spawned_env: dict[str, str] = {}
+
+        def fake_popen(args: list[str], **kwargs: object) -> subprocess.Popen[bytes]:
+            spawned_env.update(kwargs["env"])  # type: ignore[arg-type]
+            return original_popen(
+                ["sleep", "10"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+            )
+
+        with patch("omnigent.host.connect.subprocess.Popen", side_effect=fake_popen):
+            result = await host._handle_launch(
+                HostLaunchRunnerFrame(
+                    request_id=f"req_{len(host._runners)}",
+                    binding_token=f"tok_{len(host._runners)}",
+                    workspace=str(workspace),
+                )
+            )
+        assert result.status == "launched", result.error
+        return spawned_env
+
+    return launch
+
+
+def _launched_cdp_url(host: HostProcess, workspace: Path) -> Callable[[], Awaitable[str | None]]:
+    """Launch a runner on *host* and return the Chrome browser address it was given."""
+    launch_runner = _runner_env_launcher(host, workspace)
+
+    async def launch() -> str | None:
+        return (await launch_runner()).get("OMNIGENT_CHROME_BROWSER_CDP_URL") or None
+
+    return launch
+
+
+def _switchable_host(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[HostProcess, Path, Callable[[], Awaitable[str | None]]]:
+    """A host whose Settings switch starts a fake Chrome; its config file and runner launcher."""
+    from tests.host.test_chrome_browser_host import _new_host
+
+    config_file = tmp_path / "config" / "config.yaml"
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(config_file.parent))
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "data"))
+    # Blank reads as unset; setenv restores the real values after the test.
+    monkeypatch.setenv("OMNIGENT_CHROME_BROWSER_CDP_URL", "")
+    monkeypatch.setenv("OMNIGENT_CHROME_BROWSER_STATE_FILE", "")
+    monkeypatch.setattr(
+        "omnigent.host.chrome_browser_host.find_chrome_binary", lambda: "/usr/bin/chrome"
+    )
+    host = _make_host_process()
+    host._auth_token_factory = lambda: "host-bootstrap-bearer"
+    host._auth_token_factory_resolved = True
+    host._new_chrome_browser = _new_host  # type: ignore[method-assign]
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    return host, config_file, _launched_cdp_url(host, workspace)
+
+
+async def _switch(host: HostProcess, request_id: str, **fields: bool) -> tuple[str, bool, bool]:
+    answer = await host._handle_chrome_browser_config(
+        HostChromeBrowserConfigFrame(request_id=request_id, **fields)
+    )
+    assert answer.request_id == request_id and not answer.external
+    return answer.status, answer.enabled, answer.saved
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="fake Chrome uses POSIX signals")
+async def test_settings_turns_host_owned_chrome_on_and_off_without_a_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The switch starts and stops Chrome live, saves it, and runners follow it."""
+    from omnigent.host import crash_reporting
+    from omnigent.host.chrome_browser_host import chrome_browser_enabled
+    from omnigent.runner.chrome_browser_state import host_chrome_turned_off
+
+    host, config_file, launched_cdp_url = _switchable_host(tmp_path, monkeypatch)
+    try:
+        assert await _switch(host, "r1") == ("ok", False, False)
+        assert await launched_cdp_url() is None
+        # A read answers while a switch holds the lock, e.g. one slowly starting Chrome.
+        async with host._chrome_browser_switch_lock:
+            assert await asyncio.wait_for(_switch(host, "r1b"), timeout=budget(2)) == (
+                "ok",
+                False,
+                False,
+            )
+
+        assert await _switch(host, "r2", save=True, enabled=True) == ("ok", True, True)
+        chrome = host._chrome_browser
+        assert chrome is not None and host._chrome_profile_setup is not None
+        assert await chrome.wait_until_launched(timeout=budget(15))
+        assert await launched_cdp_url() == chrome.cdp_url
+        assert chrome_browser_enabled(config_file)
+        assert not host_chrome_turned_off(chrome.state_file)
+        # Turning it on again keeps the same Chrome.
+        assert await _switch(host, "r3", save=True, enabled=True) == ("ok", True, True)
+        assert host._chrome_browser is chrome
+
+        # A running setup, reset or copy keeps Chrome on.
+        host._chrome_profile_setup._resetting = True
+        busy = await host._handle_chrome_browser_config(
+            HostChromeBrowserConfigFrame(request_id="r4", save=True, enabled=False)
+        )
+        assert (busy.status, busy.enabled) == ("busy", True) and busy.error
+        host._chrome_profile_setup._resetting = False
+        assert host._chrome_sign_in_copier is not None
+        host._chrome_sign_in_copier._copying = True
+        copying = await host._handle_chrome_browser_config(
+            HostChromeBrowserConfigFrame(request_id="r5", save=True, enabled=False)
+        )
+        assert (copying.status, copying.enabled) == ("busy", True)
+        host._chrome_sign_in_copier._copying = False
+
+        # A reset sent while Chrome turns off is refused, so its wipe can't erase the marker.
+        turning_off = asyncio.create_task(_switch(host, "r6", save=True, enabled=False))
+        await asyncio.sleep(0)
+        reset = await host._handle_chrome_profile_frame(
+            HostChromeProfileResetFrame(request_id="r6-reset", session_id="conv_1")
+        )
+        assert reset.status == "unavailable"
+        assert await turning_off == ("ok", False, False)
+        assert host._chrome_browser is None and chrome.pid is None
+        assert crash_reporting._signal_exit_callback is None
+        assert await launched_cdp_url() is None
+        assert not chrome_browser_enabled(config_file)
+        assert config_file.read_text(encoding="utf-8").count("chrome_browser:") == 0
+        # Runners launched while it ran keep its address; the state file says it's off.
+        assert host_chrome_turned_off(chrome.state_file)
+
+        # And on again in the same process, on the same port.
+        assert await _switch(host, "r7", save=True, enabled=True) == ("ok", True, True)
+        again = host._chrome_browser
+        assert again is not None and again is not chrome
+        assert await again.wait_until_launched(timeout=budget(15))
+        assert again.cdp_url == chrome.cdp_url
+        assert await launched_cdp_url() == again.cdp_url
+        assert not host_chrome_turned_off(again.state_file)
+    finally:
+        await host._turn_chrome_browser_off()
+        _cleanup_host(host)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="fake Chrome uses POSIX signals")
+async def test_a_failed_chrome_start_or_save_reports_what_the_host_is_doing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A start that fails rolls back to off; a save that fails says Chrome changed anyway."""
+    host, config_file, launched_cdp_url = _switchable_host(tmp_path, monkeypatch)
+
+    def full_disk(_state_file: Path, _turned_off: bool) -> None:
+        raise OSError("No space left on device")
+
+    try:
+        # A real launch failure: another program listens on Chrome's saved port.
+        import socket
+
+        from omnigent.runner.chrome_browser_state import ChromeBrowserState, write_state
+
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as squatter:
+            squatter.bind(("127.0.0.1", 0))
+            squatter.listen()
+            write_state(
+                tmp_path / "data" / "chrome-browser" / "state.json",
+                ChromeBrowserState(port=squatter.getsockname()[1]),
+            )
+            port_taken = await host._handle_chrome_browser_config(
+                HostChromeBrowserConfigFrame(request_id="r0", save=True, enabled=True)
+            )
+        assert (port_taken.status, port_taken.enabled, port_taken.saved) == (
+            "unavailable",
+            False,
+            False,
+        )
+        assert port_taken.error is not None and "in use by another program" in port_taken.error
+        assert host._chrome_browser is None and await launched_cdp_url() is None
+        assert not config_file.exists() or "chrome_browser:" not in config_file.read_text()
+
+        # The state file can't be written at the start nor during the rollback.
+        with patch(
+            "omnigent.runner.chrome_browser_state.record_host_chrome_turned_off", full_disk
+        ):
+            disk_full = await host._handle_chrome_browser_config(
+                HostChromeBrowserConfigFrame(request_id="r1b", save=True, enabled=True)
+            )
+        assert (disk_full.status, disk_full.enabled) == ("unavailable", False)
+        assert disk_full.error is not None and "No space left" in disk_full.error
+        assert host._chrome_browser is None and await launched_cdp_url() is None
+        # Nothing stays half attached, so the next request starts Chrome afresh.
+        assert await _switch(host, "r1c", save=True, enabled=True) == ("ok", True, True)
+        chrome = host._chrome_browser
+        assert chrome is not None and await chrome.wait_until_launched(timeout=budget(15))
+
+        # Only the off marker can't be written: running sessions wouldn't learn Chrome is
+        # off, so Chrome stays on, attached as before, and the owner is told. A marker path
+        # that leads nowhere fails the write itself, as root too.
+        marker = chrome.state_file.parent / "turned-off"
+        marker.symlink_to(tmp_path / "missing-dir" / "turned-off")
+        kept_on = await host._handle_chrome_browser_config(
+            HostChromeBrowserConfigFrame(request_id="r1d", save=True, enabled=False)
+        )
+        marker.unlink()
+        assert (kept_on.status, kept_on.enabled, kept_on.saved) == ("failed", True, True)
+        assert kept_on.error is not None and "left Chrome on" in kept_on.error
+        assert host._chrome_browser is chrome and chrome.pid is not None
+        assert host._chrome_profile_setup is not None and host._chrome_sign_in_copier is not None
+        assert await launched_cdp_url() == chrome.cdp_url
+        assert await _switch(host, "r1e", save=True, enabled=False) == ("ok", False, False)
+
+        config_file.parent.mkdir(parents=True, exist_ok=True)
+        config_file.write_text("host: [unclosed\n", encoding="utf-8")
+        unsaved = await host._handle_chrome_browser_config(
+            HostChromeBrowserConfigFrame(request_id="r2", save=True, enabled=True)
+        )
+        assert (unsaved.status, unsaved.enabled) == ("failed", True)
+        assert unsaved.error is not None and "won't last a restart" in unsaved.error
+    finally:
+        await host._turn_chrome_browser_off()
+        _cleanup_host(host)
+
+
+def _host_started_with_chrome(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, binary: str | None = "chrome"
+) -> tuple[HostProcess, ChromeBrowserHost]:
+    """A host built as ``omnigent host --chrome-browser`` builds it, around a fake Chrome.
+
+    :param binary: The Chrome to run; ``None`` finds an installed one, as a real host does.
+    """
+    from tests.host.test_chrome_browser_host import _new_host
+
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("OMNIGENT_CHROME_BROWSER_CDP_URL", "")
+    monkeypatch.setenv("OMNIGENT_CHROME_BROWSER_STATE_FILE", "")
+    chrome = _new_host(tmp_path / "data", binary=binary)
+    chrome.prepare()
+    host = HostProcess(
+        identity=HostIdentity(host_id="host_test_connect", name="test-laptop"),
+        server_url="http://localhost:8000",
+        chrome_browser=chrome,
+        chrome_browser_requested=True,
+    )
+    host._auth_token_factory = lambda: "host-bootstrap-bearer"
+    host._auth_token_factory_resolved = True
+    host._zygote_disabled = True
+    monkeypatch.setattr("omnigent.host.connect._RECONNECT_BASE_S", 0.0)
+    monkeypatch.setattr(host, "_start_capability_discovery", lambda: None)
+    monkeypatch.setattr(host, "_reap_orphans_once", lambda _child_pids=None: 0)
+
+    async def no_prewarm() -> bool:
+        return True
+
+    monkeypatch.setattr(host, "_prewarm_model_options", no_prewarm)
+    return host, chrome
+
+
+def _serve_once(
+    host: HostProcess, monkeypatch: pytest.MonkeyPatch, observe: Callable[[], Awaitable[None]]
+) -> list[Exception]:
+    """Make *host*'s first connection run *observe* and end the host.
+
+    run() reads any failure while serving as a lost connection and tries again, so a failing
+    check is kept for the test to raise after run() instead of retrying until a timeout.
+    """
+    failures: list[Exception] = []
+
+    async def serve_once() -> None:
+        try:
+            await observe()
+        except Exception as exc:
+            failures.append(exc)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(host, "_connect_and_serve", serve_once)
+    return failures
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="fake Chrome uses POSIX signals")
+async def test_a_host_started_with_chrome_owns_it_from_construction_to_shutdown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``--chrome-browser``: attached at construction, started by run(), stopped at exit."""
+    from omnigent.host import crash_reporting
+
+    host, chrome = _host_started_with_chrome(tmp_path, monkeypatch)
+    # Left from a time the owner turned Chrome off; starting it again must clear it.
+    marker = chrome.state_file.parent / "turned-off"
+    marker.touch()
+    # Attached with its profile setup and sign-in copy, and given to runners at launch.
+    assert host._chrome_browser is chrome
+    assert host._chrome_profile_setup is not None and host._chrome_sign_in_copier is not None
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    assert await _launched_cdp_url(host, workspace)() == chrome.cdp_url
+    seen: dict[str, object] = {}
+
+    async def observe() -> None:
+        seen["launched"] = await chrome.wait_until_launched(timeout=budget(15))
+        seen["marker"] = marker.exists()
+        seen["pid"] = chrome.pid
+        seen["signal_exit"] = crash_reporting._signal_exit_callback
+
+    failures = _serve_once(host, monkeypatch, observe)
+    try:
+        await host.run()
+    finally:
+        _cleanup_host(host)
+        crash_reporting.set_signal_exit_callback(None)
+    if failures:
+        raise failures[0]
+
+    assert seen["launched"] is True
+
+    assert seen["pid"] is not None and seen["marker"] is False
+    assert seen["signal_exit"] == chrome.stop_for_signal_exit
+    assert chrome.pid is None
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="fake Chrome uses POSIX signals")
+async def test_a_host_that_cant_clear_the_off_marker_at_startup_runs_without_chrome(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.host import crash_reporting
+
+    host, chrome = _host_started_with_chrome(tmp_path, monkeypatch)
+    # Starting clears the off marker; a directory in its place can't be removed, even as root.
+    (chrome.state_file.parent / "turned-off").mkdir()
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    launched_cdp_url = _launched_cdp_url(host, workspace)
+    served: list[object] = []
+
+    async def observe() -> None:
+        served.append(host._chrome_browser)
+        served.append(await launched_cdp_url())
+
+    failures = _serve_once(host, monkeypatch, observe)
+    try:
+        await host.run()
+    finally:
+        _cleanup_host(host)
+        crash_reporting.set_signal_exit_callback(None)
+    if failures:
+        raise failures[0]
+
+    # The host still connected and launched runners, with no Chrome for them.
+    assert served == [None, None]
+    assert chrome.pid is None
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="fake Chrome uses POSIX signals")
+@pytest.mark.parametrize("cause", ["chrome-missing", "port-taken"])
+async def test_a_host_whose_chrome_cant_launch_at_startup_keeps_running(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cause: str
+) -> None:
+    """As before this switch: the supervisor keeps retrying, and the tab shows why."""
+    import socket
+
+    from omnigent.host import crash_reporting
+    from omnigent.runner.chrome_browser_state import read_state
+
+    host, chrome = _host_started_with_chrome(
+        tmp_path, monkeypatch, binary=None if cause == "chrome-missing" else "chrome"
+    )
+    squatter = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    if cause == "chrome-missing":
+        # The configured Chrome isn't there, so the real lookup finds none.
+        monkeypatch.setenv(
+            "OMNIGENT_CHROME_BROWSER_BINARY", str(tmp_path / "no-chrome" / "chrome")
+        )
+    else:
+        squatter.bind(("127.0.0.1", chrome.port))
+        squatter.listen()
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    launched_cdp_url = _launched_cdp_url(host, workspace)
+    seen: dict[str, object] = {}
+
+    expected = "not installed" if cause == "chrome-missing" else "in use by another program"
+
+    async def observe() -> None:
+        seen["error"] = await chrome.first_launch_error(budget(15))
+        seen["pid"] = chrome.pid
+        seen["runner_cdp_url"] = await launched_cdp_url()
+        # The tab's copy of the reason is written just after the switch hears of it.
+        await poll_until_async(
+            lambda: expected in (read_state(chrome.state_file).launch_error or ""),
+            timeout_s=budget(5),
+        )
+
+    failures = _serve_once(host, monkeypatch, observe)
+    try:
+        await host.run()
+    finally:
+        squatter.close()
+        _cleanup_host(host)
+        crash_reporting.set_signal_exit_callback(None)
+    if failures:
+        raise failures[0]
+
+    assert isinstance(seen["error"], str) and expected in seen["error"]
+    # The host still served and launched runners; no Chrome ran, and the tab has the reason.
+    assert seen["pid"] is None
+    assert seen["runner_cdp_url"] == chrome.cdp_url
+
+
+def test_serve_host_until_exit_hands_the_started_host_its_chrome(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``--chrome-browser`` reaches HostProcess: Chrome prepared, flag noted, config path kept."""
+    from omnigent.host import connect as connect_mod
+
+    config_path = tmp_path / "config" / "config.yaml"
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(config_path.parent))
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("OMNIGENT_CHROME_BROWSER_CDP_URL", "")
+    monkeypatch.setattr("omnigent.runtime.telemetry.init", lambda *_a, **_k: None)
+    # A home of its own, so the host's best-effort sign-in setup at start finds nothing to do.
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    started: dict[str, object] = {}
+
+    async def run(self: HostProcess) -> None:
+        chrome = self._chrome_browser
+        started["chrome"] = chrome
+        started["requested"] = self._chrome_browser_requested
+        started["config_path"] = self._config_path
+        started["port_saved"] = chrome is not None and chrome.port > 0
+        if chrome is not None:
+            await chrome.stop()
+
+    monkeypatch.setattr(HostProcess, "run", run)
+    connect_mod._serve_host_until_exit(
+        "http://localhost:8000",
+        config_path,
+        host_log_path=tmp_path / "host.log",
+        daemon_target=None,
+        lifecycle_lock=None,
+        interactive_shells=["bash"],
+        chrome_browser=True,
+    )
+
+    chrome = started["chrome"]
+    assert isinstance(chrome, ChromeBrowserHost)
+    assert chrome.state_file.is_relative_to(tmp_path / "data")
+    assert (started["requested"], started["config_path"], started["port_saved"]) == (
+        True,
+        config_path,
+        True,
+    )
+
+
+async def test_the_switch_never_answers_on_for_a_chrome_whose_supervisor_died(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.host.chrome_browser_host import ChromeBrowserHost, chrome_browser_enabled
+
+    async def broken_supervisor(_self: ChromeBrowserHost) -> None:
+        raise RuntimeError("supervisor broke")
+
+    host, config_file, launched_cdp_url = _switchable_host(tmp_path, monkeypatch)
+    monkeypatch.setattr(ChromeBrowserHost, "_supervise", broken_supervisor)
+    try:
+        answer = await asyncio.wait_for(
+            host._handle_chrome_browser_config(
+                HostChromeBrowserConfigFrame(request_id="r1", save=True, enabled=True)
+            ),
+            timeout=budget(10),
+        )
+        assert (answer.status, answer.enabled, answer.saved) == ("unavailable", False, False)
+        assert answer.error is not None and "supervisor broke" in answer.error
+        assert host._chrome_browser is None and await launched_cdp_url() is None
+        assert not chrome_browser_enabled(config_file)
+    finally:
+        await host._turn_chrome_browser_off()
+        _cleanup_host(host)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="fake Chrome uses POSIX signals")
+async def test_a_chrome_still_starting_when_the_switch_answers_stays_on_and_says_why_later(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Past the switch's wait Chrome counts as on: a later failure is recorded for the tab,
+    and the supervisor retries it as at host start, rather than rolling back."""
+    from omnigent.host.chrome_browser_host import ChromeBrowserHost, chrome_browser_enabled
+    from omnigent.runner.chrome_browser_state import read_state
+
+    host, config_file, _launch = _switchable_host(tmp_path, monkeypatch)
+    gate = tmp_path / "let-chrome-fail"
+
+    def chrome_failing_on_cue(_binary: str, **_kwargs: object) -> list[str]:
+        # Never opens a debugging port, and exits once the test says so.
+        waits = f"while not pathlib.Path({str(gate)!r}).exists(): time.sleep(0.02)"
+        return [sys.executable, "-c", f"import pathlib, sys, time\n{waits}\nsys.exit(3)"]
+
+    host._new_chrome_browser = lambda data_dir: ChromeBrowserHost(  # type: ignore[method-assign]
+        data_dir,
+        binary="chrome",
+        command_builder=chrome_failing_on_cue,
+        backoff_s=(30.0,),
+        startup_timeout_s=15,
+    )
+    monkeypatch.setattr("omnigent.host.connect._CHROME_BROWSER_FIRST_LAUNCH_S", 0.2)
+    try:
+        assert await _switch(host, "r1", save=True, enabled=True) == ("ok", True, True)
+        chrome = host._chrome_browser
+        assert chrome is not None
+
+        gate.touch()
+        error = await chrome.first_launch_error(budget(10))
+        assert error is not None and "exited during startup" in error
+        assert host._chrome_browser is chrome and chrome_browser_enabled(config_file)
+        # The tab's copy of the reason is written just after the switch hears of it.
+        await poll_until_async(
+            lambda: "exited during startup" in (read_state(chrome.state_file).launch_error or ""),
+            timeout_s=budget(5),
+        )
+    finally:
+        gate.touch()
+        await host._turn_chrome_browser_off()
+        _cleanup_host(host)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="fake Chrome uses POSIX signals")
+async def test_a_cancelled_turn_off_leaves_chrome_for_the_hosts_shutdown_to_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Shutdown cancels frame handlers first; Chrome must still be there for it to stop."""
+    import threading
+
+    from omnigent.runner import chrome_browser_state
+
+    host, _config_file, _launch = _switchable_host(tmp_path, monkeypatch)
+    real_record = chrome_browser_state.record_host_chrome_turned_off
+    writing, release = threading.Event(), threading.Event()
+
+    def slow_record(state_file: Path, turned_off: bool) -> None:
+        if turned_off:
+            writing.set()
+            release.wait(timeout=10)
+        real_record(state_file, turned_off)
+
+    try:
+        assert await _switch(host, "r1", save=True, enabled=True) == ("ok", True, True)
+        chrome = host._chrome_browser
+        assert chrome is not None and await chrome.wait_until_launched(timeout=budget(15))
+        with patch(
+            "omnigent.runner.chrome_browser_state.record_host_chrome_turned_off", slow_record
+        ):
+            turning_off = asyncio.create_task(_switch(host, "r2", save=True, enabled=False))
+            await asyncio.to_thread(writing.wait, 10)
+            turning_off.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await turning_off
+            release.set()
+
+        # Still attached, so the shutdown's own cleanup stops it.
+        assert host._chrome_browser is chrome and chrome.pid is not None
+        await host._chrome_browser.stop()
+        assert chrome.pid is None
+    finally:
+        release.set()
+        await host._turn_chrome_browser_off()
+        _cleanup_host(host)
+
+
+async def test_the_chrome_browser_switch_explains_why_it_cant_turn_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without Chrome, or with the user's own Chrome, nothing starts and nothing is saved."""
+    from omnigent.host.chrome_browser_host import CHROME_NOT_INSTALLED, chrome_browser_enabled
+
+    host, config_file, _launch = _switchable_host(tmp_path, monkeypatch)
+    try:
+        monkeypatch.setattr("omnigent.host.chrome_browser_host.find_chrome_binary", lambda: None)
+        missing = await host._handle_chrome_browser_config(
+            HostChromeBrowserConfigFrame(request_id="r1", save=True, enabled=True)
+        )
+        assert (missing.status, missing.enabled, missing.error) == (
+            "unavailable",
+            False,
+            CHROME_NOT_INSTALLED,
+        )
+
+        monkeypatch.setattr(
+            "omnigent.host.chrome_browser_host.find_chrome_binary", lambda: "/usr/bin/chrome"
+        )
+        monkeypatch.setenv("OMNIGENT_CHROME_BROWSER_CDP_URL", "http://127.0.0.1:9222")
+        external = await host._handle_chrome_browser_config(
+            HostChromeBrowserConfigFrame(request_id="r2", save=True, enabled=True)
+        )
+        assert (external.status, external.enabled, external.external) == (
+            "unavailable",
+            False,
+            True,
+        )
+        assert external.error is not None and "OMNIGENT_CHROME_BROWSER_CDP_URL" in external.error
+        assert host._chrome_browser is None and not chrome_browser_enabled(config_file)
+    finally:
+        _cleanup_host(host)
 
 
 @_FORWARDS_SESSION_ENV
@@ -3499,6 +4455,8 @@ async def test_capability_probe_timeout_preserves_unknown_registration_fallback(
     tunnel = _FakeTunnel()
     with pytest.raises(ConnectionError, match="test disconnect"):
         await host._serve_frames(tunnel)  # type: ignore[arg-type]
+    assert host._capability_init_task is not None
+    await host._capability_init_task
 
     hello = decode_host_frame(tunnel.sent[0])
     assert isinstance(hello, HostHelloFrame)
@@ -3510,10 +4468,10 @@ async def test_capability_probe_timeout_preserves_unknown_registration_fallback(
     assert "capability discovery timed out" in capsys.readouterr().err
 
 
-async def test_fast_capability_discovery_is_included_in_hello(
+async def test_completed_capability_discovery_is_included_in_hello(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The first hello carries both readiness and gateway backing."""
+    """A hello after discovery finished carries both readiness and gateway backing."""
     host = _make_host_process()
 
     async def _discover() -> None:
@@ -3522,6 +4480,9 @@ async def test_fast_capability_discovery_is_included_in_hello(
         host._capabilities_initialized = True
 
     monkeypatch.setattr(host, "_initialize_capabilities", _discover)
+    host._start_capability_discovery()
+    assert host._capability_init_task is not None
+    await host._capability_init_task
     tunnel = _BlockingTunnel()
     serve_task = asyncio.create_task(host._serve_frames(tunnel))  # type: ignore[arg-type]
     try:
@@ -3540,7 +4501,7 @@ async def test_fast_capability_discovery_is_included_in_hello(
 async def test_hello_advertises_the_workspace_socket_only_while_it_runs(
     monkeypatch: pytest.MonkeyPatch, serving: bool
 ) -> None:
-    """The server can mint direct-access tokens only for a host that serves the socket."""
+    """The server can mint direct-access tokens only for a host that bound the socket."""
     host = _make_host_process()
 
     async def _discover() -> None:
@@ -3548,7 +4509,7 @@ async def test_hello_advertises_the_workspace_socket_only_while_it_runs(
 
     monkeypatch.setattr(host, "_initialize_capabilities", _discover)
     if serving:
-        host._workspace_socket = SimpleNamespace(  # type: ignore[assignment]
+        host._workspace_binding = SimpleNamespace(  # type: ignore[assignment]
             path=Path("/tmp/omnigent-workspace-x/workspace.sock"), token_key="key-abc"
         )
     tunnel = _BlockingTunnel()
@@ -3571,24 +4532,47 @@ async def test_hello_advertises_the_workspace_socket_only_while_it_runs(
 async def test_workspace_socket_without_its_extra_leaves_the_host_running(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Without `omnigent[workspace-api]` the host runs with no workspace socket."""
-    # None in sys.modules makes the import fail as if connectrpc weren't installed.
-    monkeypatch.setitem(sys.modules, "omnigent.host.workspace_service", None)
+    """Without `omnigent[workspace-api]` the host binds no workspace socket."""
+    monkeypatch.setattr("omnigent.host.workspace_binding.workspace_api_installed", lambda: False)
 
-    assert await _make_host_process()._start_workspace_socket() is None
+    assert _make_host_process()._bind_workspace_socket() is None
 
 
-async def test_installed_workspace_extra_starts_the_socket_without_a_host_flag(
+@pytest.mark.skipif(not hasattr(socket, "AF_UNIX"), reason="needs Unix sockets")
+async def test_installed_workspace_extra_binds_the_socket_without_a_host_flag(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """An installed `omnigent[workspace-api]` opens the socket; no host flag gates it."""
+    """An installed `omnigent[workspace-api]` binds the socket; no host flag gates it."""
     monkeypatch.delenv("OMNIGENT_FEATURES", raising=False)
-    socket = object()
-    started_for: list[str] = []
 
-    async def _start(_reader: object, *, host_id: str) -> object:
-        started_for.append(host_id)
-        return socket
+    binding = _make_host_process()._bind_workspace_socket()
+
+    assert binding is not None
+    try:
+        # Listening before anything serves it, so an early caller waits instead of failing.
+        client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            client.connect(str(binding.path))
+        finally:
+            client.close()
+    finally:
+        binding.discard()
+    assert not binding.path.parent.exists()
+
+
+async def test_bound_workspace_socket_is_served_for_this_host(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The service takes over the socket the hello already named."""
+    host = _make_host_process()
+    binding = SimpleNamespace(discard=lambda: pytest.fail("a served socket was discarded"))
+    host._workspace_binding = binding  # type: ignore[assignment]
+    listener = object()
+    started_with: list[tuple[str, object]] = []
+
+    async def _start(_reader: object, *, host_id: str, binding: object) -> object:
+        started_with.append((host_id, binding))
+        return listener
 
     monkeypatch.setitem(
         sys.modules,
@@ -3596,14 +4580,41 @@ async def test_installed_workspace_extra_starts_the_socket_without_a_host_flag(
         SimpleNamespace(start_workspace_socket=_start),
     )
 
-    assert await _make_host_process()._start_workspace_socket() is socket
-    assert started_for == ["host_test_connect"]
+    await host._serve_workspace_socket(binding)  # type: ignore[arg-type]
+
+    assert started_with == [("host_test_connect", binding)]
+    assert host._workspace_socket is listener
+    assert host._workspace_binding is binding
 
 
-async def test_slow_capability_discovery_blocks_registration_and_frame_dispatch(
+@pytest.mark.parametrize("failure", ["import", "start"])
+async def test_workspace_socket_that_cannot_be_served_is_withdrawn(
+    monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    """A socket nothing serves is removed, and later hellos stop naming it."""
+    host = _make_host_process()
+    discarded: list[bool] = []
+    binding = SimpleNamespace(discard=lambda: discarded.append(True))
+    host._workspace_binding = binding  # type: ignore[assignment]
+
+    async def _start(_reader: object, *, host_id: str, binding: object) -> None:
+        return None
+
+    # None in sys.modules makes the import fail as if the service could not load.
+    service = None if failure == "import" else SimpleNamespace(start_workspace_socket=_start)
+    monkeypatch.setitem(sys.modules, "omnigent.host.workspace_service", service)
+
+    await host._serve_workspace_socket(binding)  # type: ignore[arg-type]
+
+    assert discarded == [True]
+    assert host._workspace_socket is None
+    assert host._workspace_binding is None
+
+
+async def test_slow_capability_discovery_does_not_delay_registration(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """No host registration or launch handling occurs until discovery finishes."""
+    """The hello goes out at once and discovery follows as a readiness frame."""
     host = _make_host_process()
     discovery_release = asyncio.Event()
     discovery_started = asyncio.Event()
@@ -3619,23 +4630,26 @@ async def test_slow_capability_discovery_blocks_registration_and_frame_dispatch(
     tunnel = _BlockingTunnel()
     serve_task = asyncio.create_task(host._serve_frames(tunnel))  # type: ignore[arg-type]
     try:
+        await asyncio.wait_for(tunnel.first_send.wait(), timeout=1.0)
+        # Discovery starts only once the hello is out, so it cannot delay it.
         await asyncio.wait_for(discovery_started.wait(), timeout=1.0)
-        assert tunnel.sent == []
-        assert host._ws is None
-        assert host._frame_tasks == set()
+        assert host._ws is tunnel
+        hello = decode_host_frame(tunnel.sent[0])
+        assert isinstance(hello, HostHelloFrame)
+        assert hello.configured_harnesses is None
+        assert hello.gateway_inference is None
 
         discovery_release.set()
-        await asyncio.wait_for(tunnel.first_send.wait(), timeout=1.0)
+        await asyncio.wait_for(tunnel.second_send.wait(), timeout=1.0)
     finally:
         await _cancel(serve_task)
         if host._capability_init_task is not None:
             await _cancel(host._capability_init_task)
 
-    assert discovery_started.is_set()
-    hello = decode_host_frame(tunnel.sent[0])
-    assert isinstance(hello, HostHelloFrame)
-    assert hello.configured_harnesses == {"claude-native": True}
-    assert hello.gateway_inference == {"claude-native": True}
+    readiness = decode_host_frame(tunnel.sent[1])
+    assert isinstance(readiness, HostHarnessReadinessFrame)
+    assert readiness.configured_harnesses == {"claude-native": True}
+    assert readiness.gateway_inference == {"claude-native": True}
 
 
 async def test_connection_auth_overlaps_capability_discovery(
@@ -3779,10 +4793,74 @@ async def test_cancelled_account_probe_request_does_not_block_disconnect(
     assert errors == []
 
 
-async def test_owner_lookup_overlaps_capability_discovery_after_websocket_upgrade(
+async def test_discovery_finished_during_hello_is_published_without_waiting_a_tick(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Owner attribution adds no serial wait before host registration."""
+    """Discovery that lands before the readiness loop starts is still sent at once."""
+    host = _make_host_process()
+
+    async def _discover() -> None:
+        host._configured_harnesses = {"codex-native": True}
+        host._gateway_inference = {"codex-native": True}
+        host._capabilities_initialized = True
+
+    monkeypatch.setattr(host, "_initialize_capabilities", _discover)
+    tunnel = _BlockingTunnel()
+    serve_task = asyncio.create_task(host._serve_frames(tunnel))  # type: ignore[arg-type]
+    try:
+        await asyncio.wait_for(tunnel.second_send.wait(), timeout=1.0)
+    finally:
+        await _cancel(serve_task)
+
+    hello = decode_host_frame(tunnel.sent[0])
+    assert isinstance(hello, HostHelloFrame)
+    assert hello.configured_harnesses is None
+    readiness = decode_host_frame(tunnel.sent[1])
+    assert isinstance(readiness, HostHarnessReadinessFrame)
+    assert readiness.configured_harnesses == {"codex-native": True}
+
+
+async def test_gateway_backing_without_readiness_keeps_the_tunnel_open(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Gateway-only discovery never interrupts the tunnel; the next hello carries it."""
+    host = _make_host_process()
+    release = asyncio.Event()
+
+    async def _discover() -> None:
+        await release.wait()
+        host._gateway_inference = {"codex-native": False}
+        host._capabilities_initialized = True
+
+    monkeypatch.setattr(host, "_initialize_capabilities", _discover)
+    first = _BlockingTunnel()
+    serve = asyncio.create_task(host._serve_frames(first))  # type: ignore[arg-type]
+    try:
+        await asyncio.wait_for(first.first_send.wait(), timeout=1.0)
+        release.set()
+        assert host._capability_init_task is not None
+        await host._capability_init_task
+        # Absence check: give the readiness loop a window in which it must not close.
+        await asyncio.sleep(0.05)  # custom-lint: disable=sleep-then-assert -- absence
+        assert not serve.done()
+        assert not first.disconnect.is_set()
+        assert len(first.sent) == 1
+    finally:
+        await _cancel(serve)
+
+    second = _FakeTunnel()
+    with pytest.raises(ConnectionError, match="test disconnect"):
+        await host._serve_frames(second)  # type: ignore[arg-type]
+    hello = decode_host_frame(second.sent[0])
+    assert isinstance(hello, HostHelloFrame)
+    assert hello.configured_harnesses is None
+    assert hello.gateway_inference == {"codex-native": False}
+
+
+async def test_owner_lookup_and_capability_discovery_do_not_delay_registration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Owner attribution starts after the upgrade and the hello does not wait for it."""
     host = _make_host_process()
     capability_started = asyncio.Event()
     capability_release = asyncio.Event()
@@ -3827,19 +4905,67 @@ async def test_owner_lookup_overlaps_capability_discovery_after_websocket_upgrad
         await asyncio.wait_for(websocket_accepted.wait(), timeout=1.0)
         await asyncio.wait_for(owner_started.wait(), timeout=1.0)
         await asyncio.wait_for(capability_started.wait(), timeout=1.0)
-        assert tunnel.sent == []
-
-        owner_release.set()
-        await asyncio.sleep(0)
-        assert tunnel.sent == []
-
-        capability_release.set()
         await asyncio.wait_for(tunnel.first_send.wait(), timeout=1.0)
         assert isinstance(decode_host_frame(tunnel.sent[0]), HostHelloFrame)
+        assert not owner_release.is_set()
+        assert not capability_release.is_set()
     finally:
         await _cancel(connect_task)
+        if host._owner_lookup_task is not None:
+            await _cancel(host._owner_lookup_task)
         if host._capability_init_task is not None:
             await _cancel(host._capability_init_task)
+
+
+async def test_launch_waits_for_a_pending_owner_lookup(
+    tmp_path: Path,
+) -> None:
+    """A launch racing the background owner lookup still attributes its runner."""
+    from omnigent.host.connect import USER_ID_ENV_VAR
+
+    host = _make_host_process()
+    launch_waiting = asyncio.Event()
+
+    class _ObservedLookup(asyncio.Future[None]):
+        """Pending owner lookup that reports when a launch starts waiting on it."""
+
+        def add_done_callback(self, fn, *, context=None):  # type: ignore[no-untyped-def]
+            launch_waiting.set()
+            return super().add_done_callback(fn, context=context)
+
+    owner_lookup = _ObservedLookup()
+    host._owner_lookup_task = owner_lookup  # type: ignore[assignment]
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    spawned_envs: list[dict[str, str]] = []
+    original_popen = subprocess.Popen
+
+    def _fake_popen(args: list[str], **kwargs: object) -> subprocess.Popen[bytes]:
+        spawned_envs.append(dict(kwargs["env"]))  # type: ignore[call-overload]
+        return original_popen(
+            ["sleep", "10"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+        )
+
+    try:
+        with patch("omnigent.host.connect.subprocess.Popen", side_effect=_fake_popen):
+            launch = asyncio.create_task(
+                host._handle_launch(
+                    HostLaunchRunnerFrame(
+                        request_id="req_owner",
+                        binding_token="token_owner",
+                        workspace=str(workspace),
+                    )
+                )
+            )
+            await asyncio.wait_for(launch_waiting.wait(), timeout=2.0)
+            assert spawned_envs == []
+            host._owner_user_id = "owner@example.com"
+            owner_lookup.set_result(None)
+            result = await asyncio.wait_for(launch, timeout=2.0)
+        assert result.status == "launched"
+        assert spawned_envs[0][USER_ID_ENV_VAR] == "owner@example.com"
+    finally:
+        _cleanup_host(host)
 
 
 async def test_rejected_websocket_upgrade_skips_owner_lookup(
@@ -3894,6 +5020,9 @@ async def test_incomplete_startup_capabilities_preserve_registration_fallback(
         "_probe_gateway_inference",
         lambda *, startup: asyncio.sleep(0, result=gateway),
     )
+    host._start_capability_discovery()
+    assert host._capability_init_task is not None
+    await host._capability_init_task
     tunnel = _FakeTunnel()
 
     with pytest.raises(ConnectionError, match="test disconnect"):
@@ -3926,6 +5055,9 @@ async def test_incomplete_startup_discovery_is_reused_across_reconnects(
         lambda *, startup: asyncio.sleep(0, result={"codex-native": True}),
     )
     monkeypatch.setattr(host, "_probe_gateway_inference", _gateway)
+    host._start_capability_discovery()
+    assert host._capability_init_task is not None
+    await host._capability_init_task
     first = _FakeTunnel()
     with pytest.raises(ConnectionError, match="test disconnect"):
         await host._serve_frames(first)  # type: ignore[arg-type]
@@ -3933,12 +5065,15 @@ async def test_incomplete_startup_discovery_is_reused_across_reconnects(
     assert isinstance(first_hello, HostHelloFrame)
     assert first_hello.configured_harnesses == {"codex-native": True}
     assert first_hello.gateway_inference is None
+    # Only a process's first hello says how long it took to come up.
+    assert first_hello.process_age_ms is not None and first_hello.process_age_ms >= 0
 
     second = _FakeTunnel()
     with pytest.raises(ConnectionError, match="test disconnect"):
         await host._serve_frames(second)  # type: ignore[arg-type]
     hello = decode_host_frame(second.sent[0])
     assert isinstance(hello, HostHelloFrame)
+    assert hello.process_age_ms is None
     assert hello.configured_harnesses == {"codex-native": True}
     assert hello.gateway_inference is None
     assert gateway_calls == 1
@@ -4125,10 +5260,11 @@ async def test_capability_result_publishes_without_full_refresh(
             await _cancel(host._capability_init_task)
 
 
-async def test_failed_startup_discovery_can_retry_before_registration(
+async def test_failed_startup_discovery_retries_on_the_next_connection(
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Failed startup discovery retries without advertising an incomplete host."""
+    """An unexpected discovery failure registers as unknown and retries on reconnect."""
     host = _make_host_process()
     calls = 0
 
@@ -4143,16 +5279,24 @@ async def test_failed_startup_discovery_can_retry_before_registration(
 
     monkeypatch.setattr(host, "_initialize_capabilities", _discover)
     first = _FakeTunnel()
-    with pytest.raises(RuntimeError, match="probe exploded"):
+    with pytest.raises(ConnectionError, match="test disconnect"):
         await host._serve_frames(first)  # type: ignore[arg-type]
-    assert first.sent == []
+    first_hello = decode_host_frame(first.sent[0])
+    assert isinstance(first_hello, HostHelloFrame)
+    assert first_hello.configured_harnesses is None
+    failed = host._capability_init_task
+    assert failed is not None
+    with pytest.raises(RuntimeError, match="probe exploded"):
+        await failed
+    assert "Host startup capability discovery failed" in caplog.text
 
     second = _FakeTunnel()
     with pytest.raises(ConnectionError, match="test disconnect"):
         await host._serve_frames(second)  # type: ignore[arg-type]
-    hello = decode_host_frame(second.sent[0])
-    assert isinstance(hello, HostHelloFrame)
-    assert hello.configured_harnesses == {"codex-native": True}
+    assert host._capability_init_task is not failed
+    assert host._capability_init_task is not None
+    await host._capability_init_task
+    assert host._configured_harnesses == {"codex-native": True}
     assert calls == 2
 
 
@@ -4206,11 +5350,14 @@ async def test_reconnect_does_not_cancel_or_repeat_startup_capability_discovery(
         host._capabilities_initialized = True
 
     monkeypatch.setattr(host, "_initialize_capabilities", _discover)
-    first = _FakeTunnel()
+    first = _BlockingTunnel()
     serve_task = asyncio.create_task(host._serve_frames(first))  # type: ignore[arg-type]
     await asyncio.wait_for(started.wait(), timeout=1.0)
+    await asyncio.wait_for(first.first_send.wait(), timeout=1.0)
     await _cancel(serve_task)
-    assert first.sent == []
+    first_hello = decode_host_frame(first.sent[0])
+    assert isinstance(first_hello, HostHelloFrame)
+    assert first_hello.configured_harnesses is None
 
     task = host._capability_init_task
     assert task is not None
@@ -4231,9 +5378,8 @@ async def test_reconnect_does_not_cancel_or_repeat_startup_capability_discovery(
 async def test_run_prewarms_zygote_during_capability_discovery(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Runner prewarming and connection setup overlap the pending startup probe."""
-    from tests.budgets import budget
-
+    """Runner prewarming overlaps the dial, and a dial that hangs does not hold discovery back."""
+    monkeypatch.setattr("omnigent.host.connect._FIRST_DIAL_WARMUP_MAX_WAIT_S", 0.01)
     host = _make_host_process()
     host._zygote = _FakeZygote(fail_at="none", running=True)  # type: ignore[assignment]
     host._zygote_disabled = False
@@ -4271,6 +5417,81 @@ async def test_run_prewarms_zygote_during_capability_discovery(
         assert not host._capabilities_initialized
     finally:
         await _cancel(run_task)
+
+
+async def test_run_dials_before_discovery_and_warm_up(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Discovery and catalog warm-up wait for the first dial, so they cannot slow registration."""
+    monkeypatch.setattr("omnigent.host.connect._FIRST_DIAL_WARMUP_MAX_WAIT_S", 30.0)
+    monkeypatch.setattr("omnigent.host.connect._import_model_probe_modules", lambda: None)
+    host = _make_host_process()
+    host._zygote_disabled = True
+    monkeypatch.setattr(host, "_reap_orphans_once", lambda _child_pids=None: 0)
+    monkeypatch.setattr(host, "_bind_workspace_socket", lambda: None)
+    started: list[str] = []
+    dialing = asyncio.Event()
+    finish_dial = asyncio.Event()
+    warmed_up = asyncio.Event()
+
+    async def _prewarm() -> bool:
+        started.append("prewarm")
+        warmed_up.set()
+        return True
+
+    async def _connect_and_serve() -> None:
+        dialing.set()
+        await finish_dial.wait()
+        # What _serve_frames does once the hello is on the wire.
+        host._first_dial_settled.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(host, "_start_capability_discovery", lambda: started.append("discovery"))
+    monkeypatch.setattr(host, "_prewarm_model_options", _prewarm)
+    monkeypatch.setattr(host, "_connect_and_serve", _connect_and_serve)
+    run_task = asyncio.create_task(host.run())
+    try:
+        await asyncio.wait_for(dialing.wait(), timeout=1.0)
+        # Let any warm-up that ignored the dial run before checking it did not.
+        for _ in range(5):
+            await asyncio.sleep(0)
+        assert started == []
+
+        finish_dial.set()
+        await asyncio.wait_for(warmed_up.wait(), timeout=1.0)
+        assert started == ["discovery", "prewarm"]
+    finally:
+        await _cancel(run_task)
+
+
+async def test_run_starts_discovery_when_the_first_dial_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An unreachable server does not hold discovery back: the next hello carries its result."""
+    monkeypatch.setattr("omnigent.host.connect._FIRST_DIAL_WARMUP_MAX_WAIT_S", 30.0)
+    monkeypatch.setattr("omnigent.host.connect._import_model_probe_modules", lambda: None)
+    monkeypatch.setattr("omnigent.host.connect._RECONNECT_BASE_S", 0.0)
+    host = _make_host_process()
+    host._zygote_disabled = True
+    monkeypatch.setattr(host, "_reap_orphans_once", lambda _child_pids=None: 0)
+    monkeypatch.setattr(host, "_bind_workspace_socket", lambda: None)
+    discovery_started = asyncio.Event()
+
+    async def _prewarm() -> bool:
+        return True
+
+    async def _connect_and_serve() -> None:
+        if not discovery_started.is_set():
+            raise ConnectionError("test server is down")
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(host, "_start_capability_discovery", discovery_started.set)
+    monkeypatch.setattr(host, "_prewarm_model_options", _prewarm)
+    monkeypatch.setattr(host, "_connect_and_serve", _connect_and_serve)
+
+    await asyncio.wait_for(host.run(), timeout=5.0)
+
+    assert discovery_started.is_set()
 
 
 async def test_run_keeps_one_model_catalog_prewarm_across_reconnects(
@@ -4500,18 +5721,36 @@ async def test_run_cleans_up_model_catalog_prewarm_after_startup_failure(
     prewarm_task = asyncio.create_task(_prewarm())
     await asyncio.wait_for(prewarm_started.wait(), timeout=1.0)
     host._model_options_prewarm_task = prewarm_task
+    stopped: list[str] = []
 
-    def _fail_startup() -> None:
-        raise RuntimeError("test startup failure")
+    async def _pending(name: str) -> None:
+        try:
+            await asyncio.Event().wait()
+        finally:
+            # The warm-up must be gone before teardown snapshots the prewarm.
+            stopped.append(f"{name} (prewarm cancelled: {prewarm_cancelled.is_set()})")
 
-    monkeypatch.setattr(host, "_start_capability_discovery", _fail_startup)
+    monkeypatch.setattr(host, "_warm_up_after_first_dial", lambda: _pending("warm-up"))
 
-    with pytest.raises(RuntimeError, match="test startup failure"):
+    async def _fail_startup() -> None:
+        host._workspace_socket_task = asyncio.create_task(_pending("workspace socket"))
+        await asyncio.sleep(0)
+        raise HostConnectError("test startup failure")
+
+    monkeypatch.setattr(host, "_connect_and_serve", _fail_startup)
+
+    with pytest.raises(HostConnectError, match="test startup failure"):
         await host.run()
 
     assert prewarm_cancelled.is_set()
     assert prewarm_task.cancelled()
     assert host._model_options_prewarm_task is None
+    assert stopped == [
+        "warm-up (prewarm cancelled: False)",
+        "workspace socket (prewarm cancelled: True)",
+    ]
+    assert host._deferred_warmup_task is None
+    assert host._workspace_socket_task is None
 
 
 async def test_run_cancels_inflight_capability_discovery_on_shutdown(
@@ -4706,6 +5945,80 @@ async def test_handle_stop_terminates_process(tmp_path: Path) -> None:
     assert proc.poll() is not None, "Runner process should be terminated after stop"
     # Runner should be removed from tracking.
     assert "runner_aaa" not in host._runners
+
+
+@pytest.mark.parametrize(
+    ("launches", "stopped", "still_open"),
+    [
+        # A relaunch's retired runner: conv_a's latest launch is runner_new.
+        ([("runner_old", "conv_a"), ("runner_new", "conv_a")], "runner_old", {"conv_a"}),
+        # /clear continued conv_a as conv_fork on runner_old; conv_fork moved on since.
+        ([("runner_old", "conv_a"), ("runner_new", "conv_fork")], "runner_old", {"conv_fork"}),
+        # The last runner of both stops.
+        ([("runner_old", "conv_a"), ("runner_new", "conv_b")], "runner_old", set()),
+        # conv_a reopened on runner_new while runner_old keeps serving conv_fork,
+        # then runner_new stops: conv_a ends though runner_old's launch still names it.
+        ([("runner_old", "conv_a"), ("runner_new", "conv_a")], "runner_new", {"conv_fork"}),
+    ],
+    ids=[
+        "relaunch-retires-old-runner",
+        "clear-successor-moved-on",
+        "last-runner-stops",
+        "reopened-after-clear",
+    ],
+)
+async def test_handle_stop_closes_chrome_tabs_only_when_the_session_ends(
+    tmp_path: Path, launches: list[tuple[str, str]], stopped: str, still_open: set[str]
+) -> None:
+    """Stopping a runner ends the sessions it is the current runner for.
+
+    That is the runner launched for a session last, else the one that last
+    showed its tabs, as after /clear continued a session on it.
+    """
+    from omnigent.host.chrome_browser_host import ChromeBrowserHost
+    from omnigent.runner.chrome_browser_state import (
+        ChromeBrowserState,
+        read_state,
+        update_state,
+    )
+
+    chrome = ChromeBrowserHost(tmp_path, binary="chrome")
+    chrome.prepare()
+
+    def record(state: ChromeBrowserState) -> None:
+        state.tabs.update({"conv_a": ["tab-a"], "conv_fork": ["tab-fork"]})
+        # /clear continued conv_a as conv_fork on runner_old, which showed both.
+        state.session_runners.update({"conv_a": "runner_old", "conv_fork": "runner_old"})
+
+    update_state(chrome.state_file, record)
+    host = _make_host_process()
+    host._chrome_browser = chrome
+    procs = []
+    try:
+        for runner_id, session_id in launches:
+            proc = subprocess.Popen(
+                ["sleep", "60"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+            )
+            procs.append(proc)
+            host._runners[runner_id] = _RunnerHandle(
+                proc=proc, log_path=tmp_path / f"{runner_id}.log", session_id=session_id
+            )
+
+        result = await host._handle_stop(
+            HostStopRunnerFrame(request_id="req_stop", runner_id=stopped)
+        )
+
+        assert result.status == "stopped"
+        state = read_state(chrome.state_file)
+        assert set(state.tabs) == still_open
+        # Chrome isn't running, so the ended sessions' tabs wait, unclaimable, for a retry.
+        tab_of = {"conv_a": "tab-a", "conv_fork": "tab-fork"}
+        assert set(state.closing_tabs) == {tab_of[s] for s in tab_of.keys() - still_open}
+    finally:
+        for proc in procs:
+            proc.kill()
+            proc.wait()
+        await chrome.stop()
 
 
 async def test_handle_stop_unknown_runner() -> None:
@@ -4969,6 +6282,30 @@ def test_reap_orphans_never_steals_tracked_runner_exit_code(tmp_path: Path) -> N
     assert runner.poll() == 42, "reaper corrupted the tracked runner's exit code"
 
     runner.wait()
+
+
+@pytest.mark.parametrize("owner", ["_chrome_browser", "_chrome_profile_setup"])
+def test_reap_orphans_never_steals_the_host_owned_chrome_exit_code(owner: str) -> None:
+    """The headless Chrome's supervisor and the setup window read their Chrome's exit code."""
+
+    class _Chrome:
+        child_pid: int | None = None
+
+    host = _make_host_process()
+    chrome = subprocess.Popen(["python3", "-c", "import sys; sys.exit(42)"])
+    chrome_owner = _Chrome()
+    chrome_owner.child_pid = chrome.pid
+    setattr(host, owner, chrome_owner)
+    import psutil
+
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline and psutil.Process(chrome.pid).status() != "zombie":
+        host._reap_orphans_once()
+        time.sleep(0.05)
+    # Chrome has exited and is reapable; the reaper must still leave it.
+    host._reap_orphans_once()
+
+    assert chrome.wait(timeout=5) == 42
 
 
 def test_reaper_does_not_steal_host_owned_subprocess_exit_code(tmp_path: Path) -> None:
@@ -5418,6 +6755,8 @@ def test_build_runner_env_allowlists_host_env_and_strips_secrets(tmp_path: Path)
         "OMNIGENT_WRAPPER_COMMAND": "isaac omni",
         "OMNIGENT_DEBUG_LOG_CLIENT_SECRET_COMMAND": "credential-helper --format raw",
         "OMNIGENT_MCP_AUTH_STATUS_FILE": "/srv/omnigent/mcp-auth-status.json",
+        "OMNIGENT_CHROME_BROWSER_CDP_URL": "http://127.0.0.1:9222",
+        "OMNIGENT_CHROME_BROWSER_STATE_FILE": "/srv/omnigent/chrome-browser/state.json",
     }
 
     env = _build_runner_env(
@@ -5466,6 +6805,10 @@ def test_build_runner_env_allowlists_host_env_and_strips_secrets(tmp_path: Path)
     assert env["OMNIGENT_CLAUDE_CODE_ENTRYPOINT"] == "gateway-client"
     # The executor must read the same MCP sign-in status file the host lists.
     assert env["OMNIGENT_MCP_AUTH_STATUS_FILE"] == "/srv/omnigent/mcp-auth-status.json"
+    # The runner's Chrome browser bridge attaches to this loopback DevTools address.
+    assert env["OMNIGENT_CHROME_BROWSER_CDP_URL"] == "http://127.0.0.1:9222"
+    # ...and records which session owns which tab in the host's state file.
+    assert env["OMNIGENT_CHROME_BROWSER_STATE_FILE"] == "/srv/omnigent/chrome-browser/state.json"
     # KUBECONFIG is a filesystem path (not a secret) — kubectl, helm, k9s
     # need it to resolve the user's cluster contexts and namespaces.
     assert env["KUBECONFIG"] == "/home/alice/.kube/config"
@@ -7438,6 +8781,37 @@ class _AcceptingConnect:
         return False
 
 
+class _RefusedBeforeHello:
+    """Accepted tunnel whose server refused the host and closed before reading its hello.
+
+    The server's admission error is queued unread; sending the hello fails on the close.
+    """
+
+    def __init__(self) -> None:
+        close = Close(4004, "Execution is temporarily disabled by an administrator.")
+        self._closed = ConnectionClosedError(close, close, True)
+        error = HostConnectionErrorFrame(
+            stage="admission",
+            error="Execution is temporarily disabled by an administrator.",
+            retryable=False,
+        )
+        self._queued = [encode_host_frame(error)]
+
+    async def __aenter__(self) -> _RefusedBeforeHello:
+        return self
+
+    async def __aexit__(self, *exc_info: object) -> bool:
+        return False
+
+    async def send(self, data: str | bytes) -> None:
+        raise self._closed
+
+    async def recv(self) -> str:
+        if self._queued:
+            return self._queued.pop(0)
+        raise self._closed
+
+
 class _ConnectSpy:
     """Stub for ``websockets.asyncio.client.connect`` that records calls
     and scripts each handshake with the next queued entry.
@@ -7482,7 +8856,9 @@ class _ConnectSpy:
         return _HandshakeFailingConnect(exc)
 
 
-def _invalid_status(status_code: int, body: bytes = b"") -> InvalidStatus:
+def _invalid_status(
+    status_code: int, body: bytes = b"", *, retry_after: str | None = None
+) -> InvalidStatus:
     """Build a real :class:`InvalidStatus` for a rejected WS upgrade.
 
     Matches what ``websockets`` raises when the server answers the
@@ -7493,10 +8869,12 @@ def _invalid_status(status_code: int, body: bytes = b"") -> InvalidStatus:
     :param body: Optional response body the server sent with the refusal
         (what ``_refuse_upgrade`` emits), so a test can assert it is
         surfaced to the operator.
+    :param retry_after: Optional ``Retry-After`` header value, e.g. ``"7"``.
     :returns: An ``InvalidStatus`` whose ``response.status_code`` is
         *status_code*.
     """
-    return InvalidStatus(Response(status_code, "", Headers(), body))
+    headers = Headers() if retry_after is None else Headers({"Retry-After": retry_after})
+    return InvalidStatus(Response(status_code, "", headers, body))
 
 
 def _patch_connect(monkeypatch: pytest.MonkeyPatch, spy: _ConnectSpy) -> None:
@@ -7891,6 +9269,7 @@ async def test_connected_host_retries_auth_rejection_indefinitely(
     retrying past the fresh-host fatal threshold instead.
     """
     monkeypatch.setattr("omnigent.host.connect._RECONNECT_BASE_S", 0.0)
+    monkeypatch.setenv(TUNNEL_AUTH_RETRY_BASE_ENV_VAR, "0.001")
     rejection = _invalid_status(status)
     # Accepted upgrade first (None), then several rejections (more than the
     # fresh-host login-redirect fatal threshold of 3 to prove there is no
@@ -7913,15 +9292,16 @@ async def test_connected_host_auth_rejection_prints_notice_once(
     capsys: pytest.CaptureFixture[str],
     status: int,
 ) -> None:
-    """The first auth rejection of an outage warns on stderr, exactly once.
+    """The first auth rejection of an outage warns on stderr once; backed-off ones say why.
 
     ``_logger.warning`` goes to the CLI log file, so a foreground
     ``omnigent host`` would sit silent while it retried a dropped VPN. The
     terminal notice must name the cause and mention VPN/network, and must
-    print only once per outage (not on every retry) so it doesn't spam
-    stderr while connectivity is down.
+    print only once per outage (not on every retry). Each later refusal waits
+    the auth backoff and says a new sign-in is needed and when it retries.
     """
     monkeypatch.setattr("omnigent.host.connect._RECONNECT_BASE_S", 0.0)
+    monkeypatch.setenv(TUNNEL_AUTH_RETRY_BASE_ENV_VAR, "0.001")
     rejection = _invalid_status(status)
     spy = _ConnectSpy([None, rejection, rejection, rejection, asyncio.CancelledError()])
     _patch_connect(monkeypatch, spy)
@@ -7933,9 +9313,11 @@ async def test_connected_host_auth_rejection_prints_notice_once(
     # The cause reached the terminal, naming the transient network hint.
     assert f"HTTP {status}" in err
     assert "VPN" in err
-    # Printed once for the whole outage, not once per retry — three
-    # consecutive rejections must yield a single notice line.
-    assert err.count(f"HTTP {status}") == 1
+    # The network notice printed once for the whole outage, not once per retry.
+    assert err.count("network dropped") == 1
+    # The two backed-off refusals each name the remedy and the next retry.
+    assert err.count("Sign-in required: the server has refused the host tunnel") == 2
+    assert err.count("Retrying in 0s, backing off to about every 5 minutes") == 2
 
 
 @pytest.mark.parametrize("status", [401, 403])
@@ -8389,7 +9771,6 @@ async def test_host_diagnostics_correlate_real_socket_closes_and_reset_on_reconn
         decode_frame,
         encode_frame,
     )
-    from tests.budgets import budget
 
     monkeypatch.setattr("omnigent.host.connect.configured_harness_map", dict)
     monkeypatch.setattr("omnigent.host.connect.gateway_inference_map", dict)
@@ -8411,6 +9792,9 @@ async def test_host_diagnostics_correlate_real_socket_closes_and_reset_on_reconn
         host = _host(f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}")
         host._owner_user_id = "test-owner"
         monkeypatch.setattr(host, "_build_connect_headers", dict)
+        host._start_capability_discovery()
+        assert host._capability_init_task is not None
+        await host._capability_init_task
         try:
             for _ in range(2):
                 with pytest.raises(ConnectionClosed):
@@ -8536,6 +9920,131 @@ async def test_remote_host_retries_connection_refused_past_threshold(
     assert spy.call_count == 5
 
 
+def _reconnect_waits(caplog: pytest.LogCaptureFixture) -> list[tuple[int, float]]:
+    """Each logged reconnect as ``(log level, seconds waited)``, in order."""
+    return [
+        (record.levelno, float(record.args[1]))  # type: ignore[index, arg-type]
+        for record in caplog.records
+        if record.msg.startswith("Host tunnel disconnected: %s. Reconnecting in")
+    ]
+
+
+@pytest.mark.parametrize(
+    ("server_url", "window"),
+    [
+        ("http://127.0.0.1:5566", "_REFUSED_PROMPT_WINDOW_LOOPBACK_S"),
+        ("https://omnigent.example.com", "_REFUSED_PROMPT_WINDOW_REMOTE_S"),
+    ],
+)
+async def test_refused_connections_are_retried_promptly_while_a_server_restarts(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    server_url: str,
+    window: str,
+) -> None:
+    """A restarting server refuses connections; the host must find it soon after it listens.
+
+    The backoff ladder would leave the host up to its cap behind a server
+    that is already back. Only the first refusal of the outage is a warning.
+    """
+    monkeypatch.setattr("omnigent.host.connect._REFUSED_RETRY_S", 0.001)
+    monkeypatch.setattr(f"omnigent.host.connect.{window}", 60.0)
+    refused = _refused_exc()
+    spy = _ConnectSpy([refused, refused, refused, refused, asyncio.CancelledError()])
+    _patch_connect(monkeypatch, spy)
+
+    with caplog.at_level(logging.DEBUG, logger="omnigent.host.connect"):
+        await _host(server_url).run()
+
+    waits = _reconnect_waits(caplog)
+    assert len(waits) == 4
+    # The ladder starts at 0.5s and doubles; every wait here is the prompt cadence.
+    assert all(wait_s <= 0.002 for _level, wait_s in waits)
+    assert [level for level, _wait_s in waits] == [logging.WARNING] + [logging.DEBUG] * 3
+
+
+async def test_refused_retries_cross_the_window_and_restart_after_a_connect(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Prompt retries last for the window, then back off, and an accepted connect rearms them."""
+    monkeypatch.setattr("omnigent.host.connect._RECONNECT_BASE_S", 0.01)
+    monkeypatch.setattr("omnigent.host.connect._RECONNECT_CAP_S", 0.02)
+    monkeypatch.setattr("omnigent.host.connect._REFUSED_RETRY_S", 0.001)
+    monkeypatch.setattr("omnigent.host.connect._REFUSED_PROMPT_WINDOW_LOOPBACK_S", 25.0)
+    monkeypatch.setattr("omnigent.host.connect.configured_harness_map", dict)
+    clock_offset_s = 0.0
+
+    class _SteppedClock:
+        """The real ``time`` module with a monotonic clock the test advances."""
+
+        def __getattr__(self, name: str) -> object:
+            return getattr(time, name)
+
+        def monotonic(self) -> float:
+            return time.monotonic() + clock_offset_s
+
+    monkeypatch.setattr("omnigent.host.connect.time", _SteppedClock())
+    refused = _refused_exc()
+    spy = _ConnectSpy(
+        [refused, refused, refused, refused, None, refused, asyncio.CancelledError()]
+    )
+
+    def _connect_ten_seconds_later(url: str, **kwargs: object) -> object:
+        nonlocal clock_offset_s
+        clock_offset_s += 10.0
+        return spy(url, **kwargs)
+
+    _patch_connect(monkeypatch, spy)
+    monkeypatch.setattr("websockets.asyncio.client.connect", _connect_ten_seconds_later)
+    host = _host("http://127.0.0.1:5566")
+    serve_frames = host._serve_frames
+    refused_since_when_serving: list[float | None] = []
+
+    async def _serve_frames_recording_outage(*args: object, **kwargs: object) -> object:
+        # Read before the tunnel drops: the drop clears the outage on its own.
+        refused_since_when_serving.append(host._refused_since)
+        return await serve_frames(*args, **kwargs)
+
+    monkeypatch.setattr(host, "_serve_frames", _serve_frames_recording_outage)
+
+    with caplog.at_level(logging.DEBUG, logger="omnigent.host.connect"):
+        await host.run()
+
+    assert refused_since_when_serving == [None]
+    levels = [level for level, _wait_s in _reconnect_waits(caplog)]
+    # One warning per outage while retrying promptly; the backoff ladder warns again.
+    assert levels[:4] == [logging.WARNING, logging.DEBUG, logging.DEBUG, logging.WARNING]
+    assert levels[-1] == logging.WARNING
+    waits = [wait_s for _level, wait_s in _reconnect_waits(caplog)]
+    # Refusals at 0s, 10s and 20s into the outage are inside the 25s window.
+    assert all(wait_s <= 0.002 for wait_s in waits[:3])
+    # The refusal at 30s is past it and backs off.
+    assert waits[3] >= 0.01
+    # The refusal after the accepted connect starts a new window.
+    assert waits[-1] <= 0.002
+
+
+async def test_other_connection_failures_keep_the_backoff_ladder(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Only a refusal proves nothing is listening; other failures still back off."""
+    monkeypatch.setattr("omnigent.host.connect._RECONNECT_BASE_S", 0.01)
+    monkeypatch.setattr("omnigent.host.connect._RECONNECT_CAP_S", 0.02)
+    monkeypatch.setattr("omnigent.host.connect._REFUSED_RETRY_S", 0.0)
+    reset = ConnectionResetError(errno.ECONNRESET, "Connection reset by peer")
+    spy = _ConnectSpy([reset, reset, asyncio.CancelledError()])
+    _patch_connect(monkeypatch, spy)
+
+    with caplog.at_level(logging.DEBUG, logger="omnigent.host.connect"):
+        await _host("http://127.0.0.1:5566").run()
+
+    waits = _reconnect_waits(caplog)
+    assert len(waits) == 2
+    assert all(wait_s >= 0.01 for _level, wait_s in waits)
+
+
 async def test_accepted_connect_resets_loopback_refused_streak(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -8658,7 +10167,7 @@ def test_run_host_process_logs_crash_during_setup(
     def _boom(*_args: object) -> None:
         raise RuntimeError("setup exploded")
 
-    monkeypatch.setattr("omnigent.git_credential_github.configure_host_git", _boom)
+    monkeypatch.setattr("omnigent.git_credential_github.begin_host_github_setup", _boom)
 
     with pytest.raises(RuntimeError, match="setup exploded"):
         run_host_process(
@@ -9359,6 +10868,24 @@ async def test_endpoint_port_is_not_a_recycle(
     assert "(recycle" not in reconnects[0]
 
 
+async def test_admission_error_queued_before_a_close_stops_the_host(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A server that refuses the host and closes before reading the hello still stops it."""
+    monkeypatch.setattr("omnigent.host.connect._RECONNECT_BASE_S", 0.0)
+    calls: list[str] = []
+
+    def _connect(url: str, **_kwargs: object) -> _RefusedBeforeHello:
+        calls.append(url)
+        return _RefusedBeforeHello()
+
+    _patch_connect(monkeypatch, _connect)  # type: ignore[arg-type]
+
+    with pytest.raises(HostConnectError, match="during admission: Execution is temporarily"):
+        await asyncio.wait_for(_host().run(), timeout=10)
+    assert len(calls) == 1
+
+
 async def test_sustained_recycle_failures_fall_back_to_backoff(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
@@ -9391,6 +10918,111 @@ async def test_sustained_recycle_failures_fall_back_to_backoff(
     # The first _RECYCLE_PROMPT_MAX_STREAK attempts are prompt; every attempt
     # after that takes the backoff ladder.
     assert prompt == [0, 1, 2], f"prompt cadence must stop after the streak cap: {prompt}"
+
+
+async def test_rate_limited_upgrades_honor_the_hint_and_keep_backing_off(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A 429 waits at least its ``Retry-After``; without one the wait doubles.
+
+    An unrelated failure between limited attempts must not reset the limit's
+    backoff to its fastest rate.
+    """
+    monkeypatch.setattr("omnigent.host.connect._RECONNECT_BASE_S", 0.0)
+    monkeypatch.setattr("omnigent.host.connect._RATE_LIMIT_BACKOFF_BASE_S", 0.01)
+    reset = ConnectionResetError(errno.ECONNRESET, "Connection reset by peer")
+    spy = _ConnectSpy(
+        [
+            _invalid_status(429, retry_after="0.05"),
+            _invalid_status(429),
+            _invalid_status(429),
+            reset,
+            _invalid_status(429),
+            asyncio.CancelledError(),
+        ]
+    )
+    _patch_connect(monkeypatch, spy)
+
+    with caplog.at_level(logging.WARNING, logger="omnigent.host.connect"):
+        await _host().run()
+
+    waits = [wait_s for _level, wait_s in _reconnect_waits(caplog)]
+    assert len(waits) == 5
+    assert 0.05 <= waits[0] <= 0.05 * 1.2
+    assert 0.01 <= waits[1] <= 0.02
+    assert 0.02 <= waits[2] <= 0.04
+    assert waits[3] == 0.0
+    assert 0.04 <= waits[4] <= 0.08
+
+
+async def test_rate_limit_backoff_is_capped_and_resets_after_a_working_tunnel(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Hints and the hint-less backoff are capped; a tunnel that carried frames resets it."""
+    monkeypatch.setattr("omnigent.host.connect._RECONNECT_BASE_S", 0.0)
+    monkeypatch.setattr("omnigent.host.connect._RATE_LIMIT_BACKOFF_BASE_S", 0.01)
+    monkeypatch.setattr("omnigent.host.connect._RATE_LIMIT_BACKOFF_CAP_S", 0.04)
+    monkeypatch.setattr("omnigent.host.connect._RATE_LIMIT_MAX_HINT_S", 0.05)
+    # No jitter: a hinted wait is the (capped) hint, a hint-less one half its step.
+    monkeypatch.setattr("omnigent.host.connect.random.random", lambda: 0.0)
+    spy = _ConnectSpy(
+        [
+            _invalid_status(429, retry_after="999"),
+            _invalid_status(429),
+            _invalid_status(429),
+            _invalid_status(429),
+            3,
+            _invalid_status(429),
+            asyncio.CancelledError(),
+        ]
+    )
+    _patch_connect(monkeypatch, spy)
+
+    with caplog.at_level(logging.WARNING, logger="omnigent.host.connect"):
+        await _host().run()
+
+    waits = [wait_s for _level, wait_s in _reconnect_waits(caplog)]
+    assert waits == [0.05, 0.01, 0.02, 0.02, 0.0, 0.005]
+
+
+async def test_a_repeated_short_rate_limit_hint_is_a_floor_not_the_whole_wait(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Repeated 429s with a short ``Retry-After`` keep backing off past the hint."""
+    monkeypatch.setattr("omnigent.host.connect._RECONNECT_BASE_S", 0.0)
+    monkeypatch.setattr("omnigent.host.connect._RATE_LIMIT_BACKOFF_BASE_S", 0.01)
+    # No jitter: each wait is the larger of the hint and half the backoff step.
+    monkeypatch.setattr("omnigent.host.connect.random.random", lambda: 0.0)
+    spy = _ConnectSpy([_invalid_status(429, retry_after="0.01")] * 5 + [asyncio.CancelledError()])
+    _patch_connect(monkeypatch, spy)
+
+    with caplog.at_level(logging.WARNING, logger="omnigent.host.connect"):
+        await _host().run()
+
+    waits = [wait_s for _level, wait_s in _reconnect_waits(caplog)]
+    assert waits == [0.01, 0.01, 0.02, 0.04, 0.08]
+
+
+async def test_recycles_spread_reconnects_instead_of_one_instant(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Server recycles reconnect at random points of [base, 6 x base], not exactly at base."""
+    monkeypatch.setattr("omnigent.host.connect._RECONNECT_BASE_S", 0.01)
+    recycle = ConnectionClosedError(Close(1012, "service restart"), None)
+    spy = _ConnectSpy([recycle] * 5 + [asyncio.CancelledError()])
+    _patch_connect(monkeypatch, spy)
+
+    with caplog.at_level(logging.WARNING, logger="omnigent.host.connect"):
+        await _host().run()
+
+    waits = [wait_s for _level, wait_s in _reconnect_waits(caplog)]
+    assert len(waits) == 5
+    assert all(0.01 <= wait_s <= 0.06 for wait_s in waits)
+    assert len(set(waits)) > 1
 
 
 @pytest.mark.parametrize("console_error", [None, BrokenPipeError, ValueError, OSError])
@@ -9734,6 +11366,55 @@ async def test_run_prestarts_zygote_before_first_launch(
     assert zygote.start_calls == 1
     # run()'s finally still reaps the prewarmed zygote on shutdown.
     assert zygote.stop_calls == 1
+
+
+def test_startup_begins_the_zygote_before_the_host_exists(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Startup begins the zygote ahead of its network waits; the host adopts and stops it."""
+    from omnigent.host import connect as host_connect
+    from omnigent.runner._zygote import ZYGOTE_ENABLED_ENV_VAR
+
+    started = threading.Event()
+    zygotes: list[_FakeZygote] = []
+    started_before_credentials: list[bool] = []
+
+    class _StartingZygote(_FakeZygote):
+        unreaped_pid = None
+
+        def start(self) -> None:
+            super().start()
+            started.set()
+
+    def _build_zygote() -> _FakeZygote:
+        zygotes.append(_StartingZygote(fail_at="none", running=True))
+        return zygotes[-1]
+
+    def _begin_github_setup(*_args: object) -> Callable[[], None]:
+        started_before_credentials.append(started.wait(timeout=10))
+        return lambda: None
+
+    monkeypatch.setattr(host_connect, "ZygoteManager", _build_zygote)
+    monkeypatch.setattr(
+        "omnigent.git_credential_github.begin_host_github_setup", _begin_github_setup
+    )
+    # Disabled: nothing is started and the host builds none of its own.
+    assert host_connect._prestart_runner_zygote() is None
+    assert zygotes == []
+
+    # The zygote is POSIX-only; pin the platform so the handoff runs everywhere.
+    monkeypatch.setattr(host_connect, "IS_POSIX", True)
+    monkeypatch.setenv(ZYGOTE_ENABLED_ENV_VAR, "1")
+    _patch_connect(monkeypatch, _ConnectSpy([asyncio.CancelledError()]))
+    run_host_process(
+        server_url="https://omnigent.example.com",
+        config_path=tmp_path / "config.yaml",
+    )
+
+    assert started_before_credentials == [True]
+    assert len(zygotes) == 1
+    assert zygotes[0].start_calls >= 1
+    assert zygotes[0].stop_calls == 1
 
 
 class _CollectingWs:
@@ -10726,38 +12407,75 @@ async def test_run_reconnects_promptly_after_suspend(
     assert host._woke_from_suspend is False
 
 
-def test_post_connect_auth_rejection_escalates_without_going_fatal(
+def test_post_connect_auth_rejections_stay_retryable(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """A 401/403 AFTER the host has connected retries forever (never fatal),
-    but a sustained streak escalates the operator message from a transient-
-    network hint to a re-auth prompt that names ``omnigent login`` — so a
-    permanently-rejected credential surfaces instead of looping silently.
-    """
-    from omnigent.host.connect import _AUTH_REJECT_ESCALATE_ATTEMPTS
+    """A 401/403 AFTER the host has connected stays retryable, however long it lasts.
 
+    The first refusal prints a one-time network notice. The reconnect loop paces the
+    rest on the auth backoff and says a new sign-in is needed, so the host reconnects
+    on its own once the server accepts it instead of exiting.
+    """
     host = _make_host_process()
     host._ever_connected = True
 
-    # First rejection: retryable (None), framed as a transient network blip.
     assert host._classify_http_status(403) is None
-    first = capsys.readouterr().err
-    assert "network dropped" in first
-    assert "omnigent login" not in first
-
-    # Streak climbs toward — but not to — the escalation threshold: stays quiet
-    # so a brief VPN outage never raises a false re-auth alarm.
-    for _ in range(2, _AUTH_REJECT_ESCALATE_ATTEMPTS):
+    assert "network dropped" in capsys.readouterr().err
+    for _ in range(200):
         assert host._classify_http_status(403) is None
-    assert "omnigent login" not in capsys.readouterr().err
+    assert capsys.readouterr().err == ""
+    assert host._auth_retry_streak == 201
 
-    # Crossing the threshold escalates — names the real remedy — and is STILL
-    # retryable (no fatal error, so a recoverable daemon is never killed).
-    assert host._classify_http_status(403) is None
-    escalated = capsys.readouterr().err
-    assert "omnigent login http://localhost:8000" in escalated
-    assert "no longer a transient network blip" in escalated
-    assert host._auth_retry_streak == _AUTH_REJECT_ESCALATE_ATTEMPTS
+
+async def test_connected_host_backoff_grows_through_rate_limits_until_it_connects(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Refused upgrades after the first wait the auth backoff; only a connection resets it.
+
+    Rate-limited upgrades and network failures in between keep the streak, so the
+    waits keep growing through the mix. Each backed-off refusal says a new sign-in is
+    needed, and a connection starts the streak over.
+    """
+    from omnigent.host import connect as connect_module
+
+    monkeypatch.setattr("omnigent.host.connect._RECONNECT_BASE_S", 0.0)
+    monkeypatch.setattr("omnigent.host.connect._RATE_LIMIT_BACKOFF_BASE_S", 0.001)
+    # The real policy, on a millisecond base so the test doesn't wait out its seconds.
+    monkeypatch.setenv(TUNNEL_AUTH_RETRY_BASE_ENV_VAR, "0.001")
+    real_wait = connect_module.tunnel_auth_retry_delay_s
+    waits: list[tuple[int, float | None]] = []
+
+    def _auth_wait(refusals: int) -> float | None:
+        waits.append((refusals, real_wait(refusals)))
+        return waits[-1][1]
+
+    monkeypatch.setattr(connect_module, "tunnel_auth_retry_delay_s", _auth_wait)
+    refused, limited = _invalid_status(401), _invalid_status(429)
+    script: list[BaseException | int | None] = [
+        *[refused, refused, limited, refused, OSError("network unreachable"), refused],
+        None,
+        refused,
+        asyncio.CancelledError(),
+    ]
+    spy = _ConnectSpy(script)
+    _patch_connect(monkeypatch, spy)
+    host = _host("https://omnigent.example.com")
+    host._ever_connected = True
+
+    # Returns normally: no number of refusals ends a connected host.
+    await host.run()
+
+    assert spy.call_count == len(script)
+    # The 429 and the network failure kept the count, so the backoff kept growing; the
+    # connection reset it.
+    assert [refusals for refusals, _ in waits] == [1, 2, 3, 4, 1]
+    first, second, third, fourth, after_reconnect = (wait for _, wait in waits)
+    assert first is None and after_reconnect is None
+    assert second is not None and third is not None and fourth is not None
+    assert second < third < fourth
+    notices = capsys.readouterr().err
+    assert notices.count("Sign-in required") == 3
+    assert "omnigent login https://omnigent.example.com" in notices
 
 
 async def test_launch_harness_probe_runs_off_the_event_loop(
@@ -11862,6 +13580,42 @@ async def test_github_pr_update_reports_lock_contention_on_host(
     assert registry.path.read_bytes() == before
     assert host._handle_fs_write(frame).status == "ok"
     assert (target in {entry.url for entry in registry.list()}) == (action == "attach")
+
+
+@pytest.mark.parametrize("action", ["attach", "remove"])
+def test_github_pr_update_on_host_answers_with_only_the_links_when_asked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, action: str
+) -> None:
+    from omnigent.host.frames import HostFsWriteFrame
+    from omnigent.runner import github_resource, pr_resource
+    from omnigent.runner.session_prs import PullRequestRef, SessionPrRegistry
+
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    checked: list[str] = []
+
+    def access_check(_root: str, reference: PullRequestRef, fields: str) -> dict[str, object]:
+        checked.append(fields)
+        return {"number": reference.number, "title": "Linked", "state": "OPEN"}
+
+    monkeypatch.setattr(github_resource, "_pr_json", access_check)
+    monkeypatch.setattr(pr_resource, "pr_info", lambda *_a, **_kw: pytest.fail("full read"))
+    url = "https://github.com/example/one/pull/42"
+    SessionPrRegistry("session").record(
+        [PullRequestRef.from_url(url)], relationship="created", source="test"
+    )
+    target = url.replace("42", "100") if action == "attach" else url
+    frame = HostFsWriteFrame(
+        request_id="pr-update",
+        op="github_prs_update",
+        workspace=str(tmp_path),
+        session_id="session",
+        params={"url": target, "action": action, "reply": "association"},
+    )
+    result = _make_host_process()._handle_fs_write(frame)
+    assert result.status == "ok", result.error
+    assert result.payload["reply"] == "association"
+    assert checked == (["number,url,title,state,isDraft"] if action == "attach" else [])
+    assert (target in {entry["url"] for entry in result.payload["prs"]}) == (action == "attach")
 
 
 def test_github_label_ops_are_served_on_host(

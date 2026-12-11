@@ -225,10 +225,16 @@ def _tree_state(root: Path) -> dict[str, bytes]:
     return {str(f.relative_to(root)): f.read_bytes() for f in root.rglob("*") if f.is_file()}
 
 
+@pytest.mark.parametrize(
+    "folder",
+    ["repo", "re:po", 'a "quoted" \\ folder', "café"],
+    ids=["plain", "a colon", "a quote and a backslash", "non-ASCII"],
+)
 async def test_a_store_reads_the_checkouts_objects_and_writes_only_into_itself(
-    tmp_path: Path,
+    tmp_path: Path, folder: str
 ) -> None:
-    root = _repository(tmp_path / "repo")
+    # Git splits the objects path it's given at each colon unless it's quoted.
+    root = _repository(tmp_path / folder)
     (root / "new.txt").write_text("n\n")
     store = _bare_store(tmp_path / "store")
     checkout = await _discover(root)
@@ -246,6 +252,15 @@ async def test_a_store_reads_the_checkouts_objects_and_writes_only_into_itself(
         _tree_state(root / ".git") == before
     )  # the checkout's index and objects are as they were
     assert (store / "index").is_file()
+
+
+def test_an_alternate_objects_path_is_one_c_quoted_entry() -> None:
+    from omnigent.host.workspace_git.runner import quoted_alternate
+
+    assert quoted_alternate(Path("/work/re:po/.git/objects")) == '"/work/re:po/.git/objects"'
+    assert quoted_alternate(Path('/a "b" \\c')) == '"/a \\"b\\" \\\\c"'
+    assert quoted_alternate(Path("/tab\there")) == '"/tab\\011here"'
+    assert quoted_alternate(Path("/café")) == '"/café"'
 
 
 def test_only_a_stores_own_variables_can_be_added_to_gits_environment() -> None:

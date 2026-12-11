@@ -66,7 +66,7 @@ def _share_dialog_general_access(page: Page, url: str) -> Locator:
     share.click()
     dialog = page.get_by_role("dialog")
     expect(dialog.get_by_text("Share this session")).to_be_visible()
-    return dialog.get_by_role("combobox", name="General access")
+    return dialog.get_by_role("switch", name="General access")
 
 
 def test_admin_default_public_all_makes_new_sessions_public(
@@ -113,7 +113,7 @@ def test_admin_default_public_all_makes_new_sessions_public(
 
         expect(
             _share_dialog_general_access(page, f"{server.public_url}/c/{new_session}")
-        ).to_have_text("Read")
+        ).to_be_checked()
         expect(
             _share_dialog_general_access(page, f"{server.public_url}/c/{server.session_id}")
-        ).to_have_text("No access")
+        ).not_to_be_checked()

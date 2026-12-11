@@ -50,6 +50,7 @@ from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.statements import recorded_statements
+from tests.budgets import budget
 from tests.server.helpers import create_test_agent, create_test_session
 from tests.server.test_factory_lifecycle import FACTORY_TABLES, _app
 
@@ -507,12 +508,20 @@ async def test_a_turn_end_wakes_the_ticket_delivery_worker_only_in_factory_sessi
 ) -> None:
     wakes: list[FactoryNotifications] = []
     original_wake = FactoryNotifications.wake
+    startup_complete = asyncio.Event()
+    original_run_pass = FactoryNotifications.run_pass
+
+    async def record_pass(worker: FactoryNotifications) -> bool:
+        result = await original_run_pass(worker)
+        startup_complete.set()
+        return result
 
     def record_wake(worker: FactoryNotifications) -> None:
         wakes.append(worker)
         original_wake(worker)
 
     monkeypatch.setattr(FactoryNotifications, "wake", record_wake)
+    monkeypatch.setattr(FactoryNotifications, "run_pass", record_pass)
     app = _app(db_uri, tmp_path, features)
     async with app.router.lifespan_context(app):
         transport = httpx.ASGITransport(app=app)
@@ -526,6 +535,9 @@ async def test_a_turn_end_wakes_the_ticket_delivery_worker_only_in_factory_sessi
             conversations.set_conversation_project(session_id, project)
             conversation = conversations.get_conversation(session_id)
             assert conversation is not None
+            # The worker's own startup scan must finish before counting the hook's SQL.
+            if app.state.factory is not None:
+                await asyncio.wait_for(startup_complete.wait(), timeout=budget(1))
             wakes.clear()
             with recorded_statements(db_uri) as statements:
                 await session_hooks.notify_stored_turn_end(
@@ -557,6 +569,7 @@ async def test_notification_worker_delivers_for_a_scoped_owner_and_obeys_backgro
         NOTIFICATION_BATCH_PENDING,
         NOTIFICATION_PENDING,
         NOTIFICATION_QUEUED,
+        NOTIFICATION_ROUTER_PENDING,
         EventActor,
         notification_batch,
     )
@@ -689,9 +702,11 @@ async def test_notification_worker_delivers_for_a_scoped_owner_and_obeys_backgro
         )
         assert through_interface is not None
         await worker.run_pass()
+        unanswered = delivered[-1]
+        # An unanswered router delivery retains its retryable claim, excluding a new pair.
         assert (
             factory.tickets.notification_event(through_interface).notification_state
-            == NOTIFICATION_PENDING
+            == NOTIFICATION_ROUTER_PENDING
         )
         outcome[0] = True
         retry_interface = FactoryNotifications(
@@ -702,6 +717,10 @@ async def test_notification_worker_delivers_for_a_scoped_owner_and_obeys_backgro
             factory.tickets.notification_event(through_interface).notification_state
             == NOTIFICATION_QUEUED
         )
+        assert delivered[-1] == unanswered
+        accepted = list(delivered)
+        await retry_interface.run_pass()
+        assert delivered == accepted
 
         # Keep the adapter's retry contract here; real capacity is tested at the service layer.
         app.state.turn_delivery = default_delivery

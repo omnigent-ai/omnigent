@@ -1,5 +1,7 @@
 import { Code, ConnectError } from "@connectrpc/connect";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { NestedRepositoryHandling } from "@/gen/omnigent/api/workspace/v1alpha1/workspace_pb";
+import type * as CapabilitiesModule from "@/lib/capabilities";
 
 import {
   ChangedFileProblem,
@@ -31,6 +33,7 @@ import {
   type EffectiveComparisonInput,
   effectiveComparison,
   fetchBranchPointListing,
+  fetchComparisonFilePatch,
   fetchComparisonFileText,
   fetchRepositoryRefs,
   comparisonProblemMessage,
@@ -39,6 +42,7 @@ import {
   FOLDER_REFUSED,
   RECONNECTING,
   forgetListedComparisons,
+  resetComparisonPatchesForTests,
   resetListedComparisonsForTests,
   REVISIONS_NOT_SERVED,
   revisionSupport,
@@ -356,6 +360,13 @@ const BASE: WorkingCopyBase = {
   headIsWorkingCopy: true,
 };
 
+// The `comparison_patch_diffs` flag, read at each page; on by default, as on the server.
+const patchDiffs = vi.hoisted(() => ({ on: true }));
+vi.mock("@/lib/capabilities", async (importOriginal) => ({
+  ...(await importOriginal<typeof CapabilitiesModule>()),
+  comparisonPatchDiffsEnabled: () => patchDiffs.on,
+}));
+
 function changedFile(path: string, extra: Partial<ChangedFile> = {}): ChangedFile {
   return {
     path,
@@ -604,14 +615,18 @@ describe("comparison fetchers", () => {
   it("asks the host for the branch point, or exactly the typed base and head", async () => {
     const asked = vi.fn(async () => listing([]));
     serving({ listWorkingCopyChanges: asked });
-    await expect(fetchBranchPointListing(SESSION, { refresh: true })).resolves.toMatchObject({
-      kind: "comparison",
-    });
+    await expect(
+      fetchBranchPointListing(SESSION, {
+        refresh: true,
+        nestedRepositories: NestedRepositoryHandling.AS_MULTIPLE_REPOSITORIES,
+      }),
+    ).resolves.toMatchObject({ kind: "comparison" });
     expect(asked).toHaveBeenLastCalledWith(
       SESSION,
       { kind: ComparisonKind.BRANCH_POINT },
       undefined,
       "",
+      NestedRepositoryHandling.AS_MULTIPLE_REPOSITORIES,
     );
     asked.mockResolvedValue(listing([], { kind: ComparisonKind.REVISIONS }));
     const spec = { base: "v1 & more", head: "feature" };
@@ -621,6 +636,7 @@ describe("comparison fetchers", () => {
       { kind: ComparisonKind.REVISIONS, baseRevision: "v1 & more", headRevision: "feature" },
       undefined,
       "",
+      undefined,
     );
   });
 
@@ -775,6 +791,7 @@ describe("comparison fetchers", () => {
       { kind: ComparisonKind.BRANCH_POINT },
       undefined,
       ".worktrees/feature",
+      undefined,
     );
     const folderId = folder.kind === "comparison" ? folder.comparison.id : "";
     const workspaceId = workspace.kind === "comparison" ? workspace.comparison.id : "";
@@ -1046,5 +1063,314 @@ describe("effectiveComparison with a typed base and head", () => {
       base: "pending",
       message: COMPARING,
     });
+  });
+});
+
+describe("fetchComparisonFilePatch", () => {
+  const snapshot = {
+    commit: "s".repeat(40),
+    capturedAtUnix: 1n,
+    capturing: false,
+    skippedFiles: 0,
+  };
+  const committed = (path: string) => changedFile(path, { committed: { object: `head-${path}` } });
+
+  afterEach(() => {
+    setWorkspaceSidebarSourceForTests(null);
+    resetListedComparisonsForTests();
+    resetComparisonPatchesForTests();
+  });
+
+  function listed(
+    files: ChangedFile[],
+    base: Partial<WorkingCopyBase> = { snapshot },
+    workspace = "",
+  ): string {
+    const result = branchPointListingFrom(SESSION, listing(files, base), 0, null, "", workspace);
+    if (result?.kind !== "comparison") throw new Error("no comparison");
+    return result.comparison.id;
+  }
+
+  function serving(readComparisonPatch: WorkspaceSidebarSource["readComparisonPatch"]) {
+    setWorkspaceSidebarSourceForTests({ ...DEFAULT_WORKSPACE_SIDEBAR_SOURCE, readComparisonPatch });
+  }
+
+  it("reads the whole patch once, page by page, for every file of the comparison", async () => {
+    const pages = vi.fn(async (_session: string, request: { startAfter: string }) =>
+      request.startAfter === ""
+        ? { files: [{ path: "a.ts", patch: "diff a\n" }], nextStartAfter: "a.ts" }
+        : { files: [{ path: "b.ts", patch: "diff b\n" }], nextStartAfter: "" },
+    );
+    serving(pages);
+    const id = listed([committed("a.ts"), committed("b.ts")]);
+
+    const [b, a] = await Promise.all([
+      fetchComparisonFilePatch(SESSION, id, "b.ts", false),
+      fetchComparisonFilePatch(SESSION, id, "a.ts", false),
+    ]);
+
+    expect([a, b]).toEqual(["diff a\n", "diff b\n"]);
+    expect(pages.mock.calls.map(([, request]) => request)).toEqual([
+      { base: BASE.base, head: snapshot.commit, startAfter: "", ignoreWhitespace: false },
+      { base: BASE.base, head: snapshot.commit, startAfter: "a.ts", ignoreWhitespace: false },
+    ]);
+    // Read again, the file comes from the patch already read.
+    await expect(fetchComparisonFilePatch(SESSION, id, "a.ts", false)).resolves.toBe("diff a\n");
+    expect(pages).toHaveBeenCalledTimes(2);
+    // The other whitespace setting is another patch.
+    await fetchComparisonFilePatch(SESSION, id, "a.ts", true);
+    expect(pages).toHaveBeenCalledWith(
+      SESSION,
+      { base: BASE.base, head: snapshot.commit, startAfter: "", ignoreWhitespace: true },
+      expect.any(AbortSignal),
+      "",
+    );
+  });
+
+  it("asks a committed head's patch too, but never a live working tree's", async () => {
+    const pages = vi.fn(async () => ({
+      files: [{ path: "a.ts", patch: "diff a\n" }],
+      nextStartAfter: "",
+    }));
+    serving(pages);
+
+    const live = listed([changedFile("a.ts")], {});
+    await expect(fetchComparisonFilePatch(SESSION, live, "a.ts", false)).resolves.toBeNull();
+    expect(pages).not.toHaveBeenCalled();
+
+    const revisions = branchPointListingFrom(
+      SESSION,
+      listing([committed("a.ts")], { kind: ComparisonKind.REVISIONS, headIsWorkingCopy: false }),
+      0,
+      { base: "main", head: "feature" },
+    );
+    const commits = revisions?.kind === "comparison" ? revisions.comparison.id : "";
+    await expect(fetchComparisonFilePatch(SESSION, commits, "a.ts", false)).resolves.toBe(
+      "diff a\n",
+    );
+    expect(pages).toHaveBeenCalledWith(
+      SESSION,
+      { base: BASE.base, head: BASE.head, startAfter: "", ignoreWhitespace: false },
+      expect.any(AbortSignal),
+      "",
+    );
+  });
+
+  it("reads a new patch when HEAD moves under a clean working copy's comparison", async () => {
+    const pages = vi.fn(async (_session: string, request: { head: string }) => ({
+      files: [{ path: "a.ts", patch: `diff at ${request.head.slice(0, 1)}\n` }],
+      nextStartAfter: "",
+    }));
+    serving(pages);
+    // Snapshots on, nothing uncommitted: the head side is HEAD's blob, and the id names no commit.
+    const clean = { ...snapshot, commit: "" };
+    const first = listed([committed("a.ts")], { snapshot: clean });
+    await expect(fetchComparisonFilePatch(SESSION, first, "a.ts", false)).resolves.toBe(
+      "diff at h\n",
+    );
+
+    // A commit moves HEAD; the branch point and the comparison's id stay the same.
+    const moved = listed([committed("a.ts")], { snapshot: clean, head: "m".repeat(40) });
+    expect(moved).toBe(first);
+    await expect(fetchComparisonFilePatch(SESSION, moved, "a.ts", false)).resolves.toBe(
+      "diff at m\n",
+    );
+    expect(pages.mock.calls.map(([, request]) => request.head)).toEqual([
+      "h".repeat(40),
+      "m".repeat(40),
+    ]);
+  });
+
+  it.each([
+    ["a host without the method", undefined],
+    ["a host that doesn't serve it, or refused it", async () => null],
+    ["a failed read", async () => Promise.reject(new Error("lost"))],
+  ])("leaves every file to be read whole for %s", async (_case, read) => {
+    serving(read as WorkspaceSidebarSource["readComparisonPatch"]);
+    const id = listed([committed("a.ts")]);
+
+    await expect(fetchComparisonFilePatch(SESSION, id, "a.ts", false)).resolves.toBeNull();
+  });
+
+  it("leaves a file the patch has no text for, or no change for, to be read whole", async () => {
+    serving(async () => ({
+      files: [
+        { path: "large.ts", patch: null },
+        { path: "spaces.ts", patch: "" },
+      ],
+      nextStartAfter: "",
+    }));
+    const id = listed([committed("large.ts"), committed("spaces.ts"), committed("missing.ts")]);
+
+    await expect(fetchComparisonFilePatch(SESSION, id, "large.ts", false)).resolves.toBeNull();
+    await expect(fetchComparisonFilePatch(SESSION, id, "spaces.ts", false)).resolves.toBeNull();
+    // A listed file no page sent, and a file the listing doesn't have.
+    await expect(fetchComparisonFilePatch(SESSION, id, "missing.ts", false)).resolves.toBeNull();
+    await expect(fetchComparisonFilePatch(SESSION, id, "other.ts", false)).resolves.toBeNull();
+  });
+
+  it.each([
+    ["a filtered file", { problem: ChangedFileProblem.FILTERED }],
+    ["a submodule", { workingKind: GitEntryKind.SUBMODULE }],
+    ["a binary file", { binary: true }],
+  ])("never takes a patch for %s, which keeps its message", async (_case, extra) => {
+    const pages = vi.fn(async () => ({
+      files: [{ path: "a.ts", patch: "diff a\n" }],
+      nextStartAfter: "",
+    }));
+    serving(pages);
+    const id = listed([changedFile("a.ts", { committed: { object: "head-a.ts" }, ...extra })]);
+
+    await expect(fetchComparisonFilePatch(SESSION, id, "a.ts", false)).resolves.toBeNull();
+    expect(pages).not.toHaveBeenCalled();
+  });
+
+  it("stops reading when a page's cursor comes back to one already asked", async () => {
+    const pages = vi.fn(async (_session: string, request: { startAfter: string }) =>
+      pages.mock.calls.length > 5
+        ? Promise.reject(new Error("asked without end"))
+        : request.startAfter === ""
+          ? { files: [{ path: "a.ts", patch: "diff a\n" }], nextStartAfter: "a.ts" }
+          : { files: [{ path: "b.ts", patch: "diff b\n" }], nextStartAfter: "a.ts" },
+    );
+    serving(pages);
+    const id = listed([committed("a.ts"), committed("b.ts"), committed("c.ts")]);
+
+    await expect(fetchComparisonFilePatch(SESSION, id, "c.ts", false)).resolves.toBeNull();
+    expect(pages).toHaveBeenCalledTimes(2);
+    await expect(fetchComparisonFilePatch(SESSION, id, "b.ts", false)).resolves.toBe("diff b\n");
+  });
+
+  it("reads the new workspace's patch after the session's listings are forgotten", async () => {
+    // The same commits and folder in two workspaces, as a session resumed at another root.
+    const workspace = (name: string) =>
+      vi.fn(async () => ({
+        files: [{ path: "file.ts", patch: `diff in ${name}\n` }],
+        nextStartAfter: "",
+      }));
+    const left = workspace("left");
+    serving(left);
+    const before = listed([committed("file.ts")]);
+    await expect(fetchComparisonFilePatch(SESSION, before, "file.ts", false)).resolves.toBe(
+      "diff in left\n",
+    );
+
+    forgetListedComparisons(SESSION);
+    const right = workspace("right");
+    serving(right);
+    const after = listed([committed("file.ts")]);
+    expect(after).toBe(before);
+
+    await expect(fetchComparisonFilePatch(SESSION, after, "file.ts", false)).resolves.toBe(
+      "diff in right\n",
+    );
+    expect(right).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps each workspace's patch apart under the same commits and folder", async () => {
+    // An owner that never saw the move, as a commit's view made after it, lists the new root.
+    serving(async () => ({
+      files: [{ path: "file.ts", patch: "diff in left\n" }],
+      nextStartAfter: "",
+    }));
+    const left = listed([committed("file.ts")], { snapshot }, "host\n/repo/left");
+    await expect(fetchComparisonFilePatch(SESSION, left, "file.ts", false)).resolves.toBe(
+      "diff in left\n",
+    );
+    const right = vi.fn(async () => ({
+      files: [{ path: "file.ts", patch: "diff in right\n" }],
+      nextStartAfter: "",
+    }));
+    serving(right);
+
+    const moved = listed([committed("file.ts")], { snapshot }, "host\n/repo/right");
+
+    await expect(fetchComparisonFilePatch(SESSION, moved, "file.ts", false)).resolves.toBe(
+      "diff in right\n",
+    );
+    expect(right).toHaveBeenCalledTimes(1);
+  });
+
+  it("stops a forgotten workspace's patch read, leaving its waiting files to be read whole", async () => {
+    let signal: AbortSignal | undefined;
+    serving(
+      (_session, _request, readSignal) =>
+        new Promise((_resolve, reject) => {
+          signal = readSignal;
+          readSignal?.addEventListener("abort", () => reject(readSignal.reason));
+        }),
+    );
+    const id = listed([committed("file.ts")]);
+    const waiting = fetchComparisonFilePatch(SESSION, id, "file.ts", false);
+    await vi.waitFor(() => expect(signal).toBeDefined());
+
+    forgetListedComparisons(SESSION);
+
+    expect(signal?.aborted).toBe(true);
+    await expect(waiting).resolves.toBeNull();
+  });
+
+  it("stops paging once comparison_patch_diffs turns off, and reads afresh once it's back on", async () => {
+    const answers: ((page: unknown) => void)[] = [];
+    const pages = vi.fn(
+      () =>
+        new Promise((resolve) => {
+          answers.push(resolve as (page: unknown) => void);
+        }),
+    );
+    serving(pages as unknown as WorkspaceSidebarSource["readComparisonPatch"]);
+    const id = listed([committed("a.ts"), committed("b.ts")]);
+    const first = fetchComparisonFilePatch(SESSION, id, "a.ts", false);
+    const second = fetchComparisonFilePatch(SESSION, id, "b.ts", false);
+    await vi.waitFor(() => expect(pages).toHaveBeenCalledTimes(1));
+
+    // Turned off while page one is under way: its files are kept, the rest read whole.
+    patchDiffs.on = false;
+    try {
+      answers[0]!({ files: [{ path: "a.ts", patch: "diff a\n" }], nextStartAfter: "a.ts" });
+      await expect(first).resolves.toBe("diff a\n");
+      await expect(second).resolves.toBeNull();
+      expect(pages).toHaveBeenCalledTimes(1);
+    } finally {
+      patchDiffs.on = true;
+    }
+
+    // Back on, the next load reads the patch again rather than keep the cut-off read.
+    const again = fetchComparisonFilePatch(SESSION, id, "b.ts", false);
+    await vi.waitFor(() => expect(pages).toHaveBeenCalledTimes(2));
+    answers[1]!({
+      files: [
+        { path: "a.ts", patch: "diff a\n" },
+        { path: "b.ts", patch: "diff b\n" },
+      ],
+      nextStartAfter: "",
+    });
+    await expect(again).resolves.toBe("diff b\n");
+  });
+
+  it("stops a file's wait when its reader goes away, and the read goes on for the rest", async () => {
+    let answer: (page: unknown) => void = () => {};
+    serving(
+      () =>
+        new Promise((resolve) => {
+          answer = resolve as (page: unknown) => void;
+        }),
+    );
+    const id = listed([committed("a.ts"), committed("b.ts")]);
+    const gone = new AbortController();
+
+    const first = fetchComparisonFilePatch(SESSION, id, "a.ts", false, gone.signal);
+    const second = fetchComparisonFilePatch(SESSION, id, "b.ts", false);
+    gone.abort(new Error("closed"));
+    answer({
+      files: [
+        { path: "a.ts", patch: "diff a\n" },
+        { path: "b.ts", patch: "diff b\n" },
+      ],
+      nextStartAfter: "",
+    });
+
+    await expect(first).rejects.toThrow("closed");
+    await expect(second).resolves.toBe("diff b\n");
   });
 });

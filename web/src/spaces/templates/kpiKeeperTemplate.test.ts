@@ -181,10 +181,14 @@ function startKeeper({
   const requests: { action: string; params: unknown; writesBefore: number }[] = [];
   /** Omnigent's report of the sessions waiting for the viewer, and each Answer it was asked for. */
   const pendingInput = {
-    listener: null as ((items: { sessionId: string }[]) => void) | null,
+    listener: null as
+      ((items: { sessionId: string }[], change: { answeredSessionIds: string[] }) => void) | null,
     shown: [] as { sessionId: string; anchor: Element }[],
-    report: (sessionIds: string[]) =>
-      pendingInput.listener?.(sessionIds.map((sessionId) => ({ sessionId }))),
+    report: (sessionIds: string[], answeredSessionIds: string[] = []) =>
+      pendingInput.listener?.(
+        sessionIds.map((sessionId) => ({ sessionId })),
+        { answeredSessionIds },
+      ),
   };
   const client = {
     context: {
@@ -201,7 +205,12 @@ function startKeeper({
     navigation: { openSession: () => Promise.resolve({ opened: true }) },
     sessions: {
       canList: true,
-      onPendingInputChange: (listener: (items: { sessionId: string }[]) => void) => {
+      onPendingInputChange: (
+        listener: (
+          items: { sessionId: string }[],
+          change: { answeredSessionIds: string[] },
+        ) => void,
+      ) => {
         pendingInput.listener = listener;
         return () => undefined;
       },
@@ -523,6 +532,8 @@ describe("kpi keeper template", () => {
     await waitFor(() => expect(ready()).toBe(true));
     await load({ watches: { w1: WATCHING }, changes: { r1: NEW_CHANGE } });
     await waitFor(() => expect(button("Investigate")).toBeDefined());
+    // A running watch is past its setup, so its steps are not drawn.
+    expect(document.querySelector(".stepper")).toBeNull();
     button("Investigate")?.click();
     expect(requests).toEqual([
       { action: "investigate_change", params: { change_id: "r1" }, writesBefore: 0 },

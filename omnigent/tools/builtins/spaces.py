@@ -199,7 +199,10 @@ SysSpaceRevisionCreateTool = _space_tool(
         "sdk_version": {"type": "integer", "enum": [1]},
         "capabilities": {
             "type": "array",
-            "items": {"type": "string", "enum": ["data.read", "data.write", "sessions.read"]},
+            "items": {
+                "type": "string",
+                "enum": ["data.read", "data.write", "sessions.read", "tickets.read"],
+            },
         },
         "collections": {"type": "object"},
         # Values "shared" or "viewer"; the skill explains them and the server checks them.

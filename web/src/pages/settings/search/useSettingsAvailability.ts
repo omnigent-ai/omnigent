@@ -40,6 +40,7 @@ export function useSettingsAvailability(): SettingsAvailability {
     globalShortcut && floatingComposerFlag && shellTakesPanelShortcut;
   const widenWindowForRightSidebar = supportsWidenWindowForRightSidebar();
   const inAppBrowser = supportsBrowser();
+  const chromeBrowser = isFeatureEnabled(info, "chrome_browser");
   const desktopAppHandoff = desktopAppHandoffSupported();
   const adminView = useAdminViewSwitchShown();
   const accountsEnabled = loaded?.accounts_enabled === true;
@@ -58,6 +59,7 @@ export function useSettingsAvailability(): SettingsAvailability {
       floatingComposerShortcut,
       widenWindowForRightSidebar,
       inAppBrowser,
+      chromeBrowser,
       desktopAppHandoff,
       adminView,
       accountsEnabled,
@@ -75,6 +77,7 @@ export function useSettingsAvailability(): SettingsAvailability {
       floatingComposerShortcut,
       widenWindowForRightSidebar,
       inAppBrowser,
+      chromeBrowser,
       desktopAppHandoff,
       adminView,
       accountsEnabled,

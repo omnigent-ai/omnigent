@@ -28,10 +28,12 @@ from omnigent.entities import InboxItem
 from omnigent.stores.inbox_item_store import (
     INBOX_ITEMS_PER_SESSION,
     DuplicateInboxItemError,
+    InboxItemCreateResult,
     InboxItemStore,
     InboxItemTooLargeError,
     InboxSessionCapError,
     NewInboxItem,
+    is_server_card_key,
 )
 
 _OPEN_STATUS_CODES = frozenset(encode_inbox_item_status(status) for status in ("unread", "read"))
@@ -154,7 +156,9 @@ class SqlAlchemyInboxItemStore(InboxItemStore):
             row = session.execute(stmt).scalars().first()
             return _to_entity(row) if row is not None else None
 
-    def create(self, item: NewInboxItem, *, retire_item_id: str | None = None) -> InboxItem:
+    def create_with_result(
+        self, item: NewInboxItem, *, retire_item_id: str | None = None
+    ) -> InboxItemCreateResult:
         """See base class."""
         for attempt in range(2):
             try:
@@ -185,7 +189,7 @@ class SqlAlchemyInboxItemStore(InboxItemStore):
             return None
         return existing
 
-    def _insert(self, item: NewInboxItem, retire_item_id: str | None) -> InboxItem:
+    def _insert(self, item: NewInboxItem, retire_item_id: str | None) -> InboxItemCreateResult:
         item_id = uuid.uuid4().hex
         created_at = now_epoch()
         # Counting stops at the cap, so a session's row count never grows the query.
@@ -201,15 +205,20 @@ class SqlAlchemyInboxItemStore(InboxItemStore):
         )
         count_posted = select(func.count()).select_from(posted)
 
-        def write(session: Session) -> InboxItem:
+        def write(session: Session) -> InboxItemCreateResult:
             require_active_account(session, item.user_id)
-            if session.execute(count_posted).scalar_one() >= INBOX_ITEMS_PER_SESSION:
+            if (
+                not is_server_card_key(item.dedupe_key)
+                and session.execute(count_posted).scalar_one() >= INBOX_ITEMS_PER_SESSION
+            ):
                 raise InboxSessionCapError(item.source_session_id)
+            replaced_expired = False
             if retire_item_id is not None:
                 retired = self._owned_row(session, retire_item_id, item.user_id, for_update=True)
                 if retired is not None and retired.dedupe_key == item.dedupe_key:
                     retired.dedupe_key = f"{item.dedupe_key}#{retired.id}"
                     session.flush()
+                    replaced_expired = True
             row = SqlInboxItem(
                 id=item_id,
                 user_id=item.user_id,
@@ -232,7 +241,7 @@ class SqlAlchemyInboxItemStore(InboxItemStore):
             )
             session.add(row)
             session.flush()
-            return _to_entity(row)
+            return InboxItemCreateResult(_to_entity(row), replaced_expired=replaced_expired)
 
         return run_write_transaction(self._session_immediate, "insert_inbox_item", write)
 

@@ -4,22 +4,29 @@ with the session access projects confer."""
 from __future__ import annotations
 
 import asyncio
+import json
 import linecache
 import sys
 import threading
 import time
 import traceback
 import uuid
-from collections.abc import Awaitable, Iterator, Sequence
+from collections.abc import AsyncIterator, Awaitable, Iterator, Sequence
 from contextlib import contextmanager
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 
+from omnigent.db.account_authority import account_authority_scope, current_account_user
+from omnigent.db.db_models import current_workspace_id, workspace_scope
 from omnigent.entities import MessageData, NewConversationItem
-from omnigent.server.auth import LEVEL_EDIT
+from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+from omnigent.server.accounts_store import SqlAlchemyAccountStore
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER
 from omnigent.server.feature_flags import Feature, FeatureFlags
 from omnigent.server.host_registry import HostRegistry
 from omnigent.server.permissions import project_session_levels
@@ -29,18 +36,259 @@ from omnigent.server.startup_inputs import (
     ManagedStartupInputs,
     StartupInputContext,
     deliver_turn,
+    deliver_turn_result,
 )
 from omnigent.stores.conversation_store import PENDING_INPUT_RESPONSE_ID
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.host_store import HostStore
+from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from tests._helpers.polling import poll_until_async
 from tests._helpers.statements import recorded_statements
 from tests.budgets import budget
-from tests.server.helpers import create_test_agent
+from tests.server.helpers import create_test_agent, install_recording_runner
 from tests.server.integration.test_sessions_web_send_stable_id import _stub_runner
 from tests.server.test_factory_lifecycle import client_for as client_for
 
 RUNNER = "runner-1"
+DELIVERY_TIMEOUT_S = 25
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("count", [0, 2, 402, 1002])
+async def test_idle_factory_drain_bounds_workspace_reads(
+    db_uri: str, client_for: Any, count: int
+) -> None:
+    """Guard empty, off, tenant, batch and memory budgets that happy-path delivery misses."""
+    app, _client = client_for("factory")
+    inputs = app.state.session_inputs
+    app.state.tunnel_registry = {RUNNER: object()}
+    inputs.start_factory_idle_drain(app)
+    store = SqlAlchemyConversationStore(db_uri)
+    session = store.create_conversation(agent_id=uuid.uuid4().hex, runner_id=RUNNER)
+    try:
+        for index in range(count):
+            with workspace_scope(index % 2):
+                inputs.remember_factory_idle(app, replace(session, id=f"{index + 1:032x}"))
+        assert len(inputs._factory_idle) == min(count, 1000)
+        if count > 1000:
+            assert (0, f"{1:032x}") not in inputs._factory_idle
+            assert next(reversed(inputs._factory_idle)) == (1, f"{count:032x}")
+        with recorded_statements(engines=[store._engine, store._conv_engine]) as statements:
+            await inputs.drain_factory_idle_once(app)
+        reads = [statement for statement in statements if not statement.startswith("PRAGMA")]
+        assert len(reads) == (0 if not count else 2 * ((min(count, 1000) // 2 + 199) // 200))
+        app.state.feature_flags = FeatureFlags()
+        with recorded_statements(engines=[store._engine, store._conv_engine]) as statements:
+            await inputs.drain_factory_idle_once(app)
+            inputs.remember_factory_idle(app, session)
+        assert statements == [] and not inputs._factory_idle
+        await asyncio.sleep(0)
+        assert inputs._factory_idle_task is None
+        saved = store.append(
+            session.id,
+            [
+                NewConversationItem(
+                    type="message",
+                    response_id=PENDING_INPUT_RESPONSE_ID,
+                    status="in_progress",
+                    data=MessageData(
+                        role="user", content=[{"type": "input_text", "text": "Saved"}]
+                    ),
+                )
+            ],
+        )
+        assert store.sessions_with_pending_inputs([session.id]) == [session.id]
+        with workspace_scope(1):
+            assert store.sessions_with_pending_inputs([session.id]) == []
+        assert store.transition_pending_input(
+            session.id, saved[0].id, expected="in_progress", status="incomplete"
+        )
+        assert store.sessions_with_pending_inputs([session.id]) == [session.id]
+        assert store.transition_pending_input(
+            session.id, saved[0].id, expected="incomplete", status="failed"
+        )
+        app.state.feature_flags = FeatureFlags(frozenset({Feature.FACTORY}))
+        inputs.remember_factory_idle(app, session)
+        with recorded_statements(engines=[store._engine, store._conv_engine]) as statements:
+            await inputs.drain_factory_idle_once(app)
+            await inputs.drain_factory_idle_once(app)
+        reads = [statement for statement in statements if not statement.startswith("PRAGMA")]
+        assert len(reads) == 2 and all(statement.startswith("SELECT") for statement in reads)
+    finally:
+        await inputs.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("busy", "rotate_owner"), [(False, False), (True, False), (False, True)])
+async def test_idle_factory_remote_turn_uses_the_real_saved_input_path_once(
+    db_uri: str,
+    client_for: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    busy: bool,
+    rotate_owner: bool,
+) -> None:
+    """Guard remote saves with recovery flags off, live enable and overlapping pod drains."""
+    from omnigent.server.routes._sessions.helpers import _publish_status
+
+    app, client = client_for("")
+    elsewhere, _other_client = client_for("factory", host_sharded=True)
+    store = SqlAlchemyConversationStore(db_uri)
+    host_id = uuid.uuid4().hex
+    hosts = HostStore(db_uri)
+    hosts.upsert_on_connect(host_id, "User host", "owner@example.com")
+    elsewhere.state.host_store = hosts
+    agent = await create_test_agent(client)
+    project = (await client.post("/v1/projects", json={"name": "Board"})).json()["id"]
+    SqlAlchemyFactorySettingsStore(db_uri).update(
+        project, actor_user_id=None, changes={"enabled": True}
+    )
+    session = store.create_conversation(
+        agent_id=agent["id"],
+        runner_id=RUNNER,
+        host_id=host_id,
+        workspace="/workspace",
+        project_id=project,
+    )
+    app.state.tunnel_registry = {RUNNER: object()}
+    inputs = app.state.session_inputs
+    inputs.start_factory_idle_drain(app)
+    sent: list[dict[str, Any]] = []
+    actors: list[str | None] = []
+
+    class Heartbeats(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield b'data: {"type": "session.heartbeat"}\n\n'
+            await asyncio.Future()
+
+    async def answer(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(200, stream=Heartbeats())
+        sent.append(json.loads(request.content))
+        actors.append(current_account_user())
+        return httpx.Response(202, json={"queued": True})
+
+    runner = install_recording_runner(monkeypatch, answer)
+    competing = ManagedStartupInputs(store, HostRegistry())
+    competing.dispatch = inputs.dispatch
+    try:
+        with recorded_statements(engines=[store._engine, store._conv_engine]) as statements:
+            inputs.remember_factory_idle(app, session)
+            await inputs.drain_factory_idle_once(app)
+        assert statements == [] and inputs._factory_idle_task is None
+        app.state.feature_flags = FeatureFlags(frozenset({Feature.FACTORY}))
+        _publish_status(session.id, "running", persist_live_status=False)
+        if rotate_owner:
+            accounts = SqlAlchemyAccountStore(db_uri)
+            alice = accounts.create_user_with_password("alice", "test-password-hash")
+            bob = accounts.create_user_with_password("bob", "test-password-hash")
+            first = store.create_conversation(
+                agent_id=agent["id"], runner_id=RUNNER, project_id=project
+            )
+            permissions = SqlAlchemyPermissionStore(db_uri)
+            permissions.grant("alice", first.id, LEVEL_OWNER)
+            permissions.grant("bob", session.id, LEVEL_OWNER)
+            with account_authority_scope("alice", alice.account_generation):
+                await asyncio.to_thread(app.state.factory.turn_end, first, "alice", "completed")
+            await poll_until_async(
+                lambda: bool(inputs._factory_idle), timeout_s=DELIVERY_TIMEOUT_S
+            )
+            assert (
+                accounts.update_password(
+                    "alice", "replacement-password-hash", revoke_sessions=True
+                )
+                != alice.account_generation
+            )
+            with account_authority_scope("bob", bob.account_generation):
+                await asyncio.to_thread(app.state.factory.turn_end, session, "bob", "completed")
+        else:
+            await asyncio.to_thread(app.state.factory.turn_end, session, None, "completed")
+        await poll_until_async(
+            lambda: (current_workspace_id(), session.id) in inputs._factory_idle,
+            timeout_s=DELIVERY_TIMEOUT_S,
+        )
+        await poll_until_async(lambda: bool(inputs._factory_idle), timeout_s=DELIVERY_TIMEOUT_S)
+        assert inputs._factory_idle_task is not None
+        with recorded_statements(engines=[store._engine, store._conv_engine]) as statements:
+            await inputs.drain_factory_idle_once(app)
+        assert inputs._factory_idle
+        if not rotate_owner:
+            assert statements == []
+        _publish_status(session.id, "idle", persist_live_status=False)
+        if busy:
+            _publish_status(session.id, "running", persist_live_status=False)
+            await asyncio.sleep(0)
+        assert (
+            await deliver_turn_result(
+                elsewhere,
+                elsewhere.state.session_inputs,
+                session,
+                "Ticket update",
+                user_id="bob" if rotate_owner else None,
+                stable_id="9" * 32,
+                automatic="ticket_update",
+            )
+            == "saved"
+        )
+        assert len(store.list_pending_inputs(session.id)) == 1 and not sent
+        if busy:
+            with recorded_statements(engines=[store._engine, store._conv_engine]) as statements:
+                await inputs.drain_factory_idle_once(app)
+            assert statements == [] and not sent
+            _publish_status(session.id, "idle", persist_live_status=False)
+            await asyncio.to_thread(app.state.factory.turn_end, session, None, "completed")
+            await poll_until_async(
+                lambda: bool(inputs._factory_idle), timeout_s=DELIVERY_TIMEOUT_S
+            )
+        if rotate_owner:
+            await poll_until_async(lambda: bool(sent), timeout_s=DELIVERY_TIMEOUT_S)
+        else:
+            await asyncio.gather(
+                inputs.drain_factory_idle_once(app), competing.deliver_pending(app, session.id)
+            )
+        await _settled(inputs, session.id)
+        await _settled(competing, session.id)
+        await inputs.drain_factory_idle_once(app)
+        assert len([event for event in sent if event.get("type") == "message"]) == 1
+        if rotate_owner:
+            assert actors == [None]
+        assert store.list_pending_inputs(session.id) == []
+    finally:
+        await inputs.shutdown()
+        await competing.shutdown()
+        await runner.client.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["running", "archived", "disconnected"])
+async def test_idle_factory_membership_tracks_session_lifecycle(
+    db_uri: str, client_for: Any, action: str
+) -> None:
+    """Guard stale idle membership that would keep polling after a session leaves."""
+    from omnigent.server.routes._sessions.helpers import _publish_status
+
+    app, client = client_for("factory")
+    store = SqlAlchemyConversationStore(db_uri)
+    agent = await create_test_agent(client)
+    session = store.create_conversation(agent_id=agent["id"], runner_id=RUNNER)
+    app.state.tunnel_registry = {RUNNER: object()}
+    inputs = app.state.session_inputs
+    inputs.start_factory_idle_drain(app)
+    inputs.remember_factory_idle(app, session)
+    assert (current_workspace_id(), session.id) in inputs._factory_idle
+    try:
+        if action == "running":
+            _publish_status(session.id, "running", persist_live_status=False)
+        elif action == "archived":
+            response = await client.patch(f"/v1/sessions/{session.id}", json={"archived": True})
+            assert response.status_code == 200, response.text
+        else:
+            app.state.tunnel_registry.clear()
+        await asyncio.sleep(0)
+        with recorded_statements(engines=[store._engine, store._conv_engine]) as statements:
+            await inputs.drain_factory_idle_once(app)
+        assert statements == [] and not inputs._factory_idle
+    finally:
+        await inputs.shutdown()
 
 
 @contextmanager
@@ -123,7 +371,8 @@ async def _settled(
     inputs: ManagedStartupInputs, session_id: str, sent: Sequence[str] = ()
 ) -> None:
     with _input_wait(inputs, session_id, sent):
-        await poll_until_async(lambda: not inputs._drains, timeout_s=5)
+        # A stopped drain may need its five-second receipt check before it exits.
+        await poll_until_async(lambda: not inputs._drains, timeout_s=DELIVERY_TIMEOUT_S)
 
 
 @pytest.mark.asyncio
@@ -159,7 +408,12 @@ async def test_a_turn_is_saved_once_and_delivered_in_order_where_its_runner_is(
 
     inputs.dispatch = dispatch
     elsewhere = SimpleNamespace(state=SimpleNamespace(tunnel_registry={}))
-    here = SimpleNamespace(state=SimpleNamespace(tunnel_registry={RUNNER: object()}))
+    here = SimpleNamespace(
+        state=SimpleNamespace(
+            tunnel_registry={RUNNER: object()},
+            feature_flags=FeatureFlags(frozenset({Feature.SAVED_MESSAGE_DELIVERY})),
+        )
+    )
     first, second = "a" * 32, "b" * 32
     # A server without the session's runner saves nothing.
     assert (
@@ -226,7 +480,7 @@ async def test_a_turn_is_saved_once_and_delivered_in_order_where_its_runner_is(
             receiver.dispatch = dispatch
             try:
                 receiver.runner_changed(here, RUNNER)
-                await poll_until_async(lambda: sent == ["Remote"], timeout_s=5)
+                await poll_until_async(lambda: sent == ["Remote"], timeout_s=DELIVERY_TIMEOUT_S)
                 await _settled(receiver, session.id, sent)
                 assert conversations.list_pending_inputs(session.id) == []
             finally:
@@ -273,7 +527,7 @@ async def test_a_turn_is_saved_once_and_delivered_in_order_where_its_runner_is(
         )
         await asyncio.wait_for(submitted.wait(), timeout=5)
         with _input_wait(inputs, session.id, sent):
-            await poll_until_async(lambda: not inputs._deliveries, timeout_s=5)
+            await poll_until_async(lambda: not inputs._deliveries, timeout_s=DELIVERY_TIMEOUT_S)
         assert conversations.get_labels(session.id, (STARTUP_LABEL,)) == {
             STARTUP_LABEL: "cancelled"
         }
@@ -337,11 +591,13 @@ async def test_a_turn_is_saved_once_and_delivered_in_order_where_its_runner_is(
         else:
             inputs.runner_changed(here, RUNNER)
             with _input_wait(inputs, session.id, sent):
-                await poll_until_async(lambda: bool(inputs._drains), timeout_s=5)
+                await poll_until_async(lambda: bool(inputs._drains), timeout_s=DELIVERY_TIMEOUT_S)
         assert sent[-1] == "Before disconnect"
         if recovery.endswith("no-receipt"):
             with _input_wait(inputs, session.id, sent):
-                await poll_until_async(lambda: bool(inputs._receipt_watches), timeout_s=5)
+                await poll_until_async(
+                    lambda: bool(inputs._receipt_watches), timeout_s=DELIVERY_TIMEOUT_S
+                )
             if not managed_recovery:
                 inputs.runner_changed(here, RUNNER)
             inputs._watch_receipt(session.id, "3" * 32)
@@ -373,9 +629,11 @@ async def test_a_turn_is_saved_once_and_delivered_in_order_where_its_runner_is(
                         await asyncio.sleep(0.01)
         else:
             with _input_wait(inputs, session.id, sent):
-                await poll_until_async(lambda: sent[-1] == "After reconnect", timeout_s=5)
+                await poll_until_async(
+                    lambda: sent[-1] == "After reconnect", timeout_s=DELIVERY_TIMEOUT_S
+                )
         with _input_wait(inputs, session.id, sent):
-            await poll_until_async(lambda: not inputs._deliveries, timeout_s=5)
+            await poll_until_async(lambda: not inputs._deliveries, timeout_s=DELIVERY_TIMEOUT_S)
         await _settled(inputs, session.id, sent)
         with _input_wait(inputs, session.id, sent):
             assert sent == [
@@ -467,16 +725,25 @@ async def test_a_drain_keeps_ownership_and_wakes_during_its_final_read(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("automatic", [None, "ticket_update"])
+@pytest.mark.parametrize(
+    ("automatic", "accounting_enabled"),
+    [(None, True), ("ticket_update", True), ("ticket_update", False)],
+    ids=["authored", "accounting-on", "accounting-off"],
+)
 @pytest.mark.parametrize("host_id", [None, "e" * 32], ids=["no-host", "reconnecting-host"])
-async def test_an_undeliverable_automatic_turn_is_dropped_quietly(
+async def test_dropped_automatic_turn_gets_one_note_and_refused_notes_fail_visibly(
     db_uri: str,
     automatic: str | None,
+    accounting_enabled: bool,
     host_id: str | None,
     client_for: Any,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    app, client = client_for("factory")
+    """Disabled accounting keeps the quiet drop and only main's startup-label writes."""
+    from omnigent.server.startup_inputs import automatic_kind
+    from omnigent.stores.automatic_updates import parse_automatic_expiry
+
+    app, client = client_for("factory,saved_message_delivery" if accounting_enabled else "factory")
     conversations = SqlAlchemyConversationStore(db_uri)
     agent = await create_test_agent(client)
     session = conversations.create_conversation(
@@ -498,16 +765,62 @@ async def test_an_undeliverable_automatic_turn_is_dropped_quietly(
     runner = _stub_runner(monkeypatch)
     monkeypatch.setattr("omnigent.server.routes.sessions._ensure_runner_relay_ready", AsyncMock())
     try:
-        assert await deliver_turn(
-            app, inputs, session, "Update", user_id=None, stable_id="c" * 32, automatic=automatic
-        )
-        await _settled(inputs, session.id, sent)
+        with recorded_statements(db_uri) as statements:
+            assert await deliver_turn(
+                app,
+                inputs,
+                session,
+                "Update",
+                user_id=None,
+                stable_id="c" * 32,
+                automatic=automatic,
+            )
+            await _settled(inputs, session.id, sent)
         left = conversations.list_pending_inputs(session.id)
+        if not accounting_enabled:
+            assert conversations.get_item(session.id, "c" * 32) is None
+            assert left == []
+            assert conversations.get_automatic_expiry(session.id) is None
+            ledger_reads = [
+                statement
+                for statement in statements
+                if statement.startswith("SELECT conversation_labels.value ")
+            ]
+            label_writes = [
+                statement
+                for statement in statements
+                if statement.startswith(
+                    (
+                        "INSERT INTO conversation_labels ",
+                        "UPDATE conversation_labels ",
+                        "DELETE FROM conversation_labels ",
+                    )
+                )
+            ]
+            assert ledger_reads == []
+            assert len(label_writes) == 2, label_writes
+            return
         errors = [
             item for item in conversations.list_items(session.id).data if item.type == "error"
         ]
-        assert [item.status for item in left] == ([] if automatic else ["failed"])
-        assert len(errors) == (0 if automatic else 1)
+        assert [item.status for item in left] == ["failed"]
+        assert len(errors) == 1
+        if automatic:
+            assert conversations.get_item(session.id, "c" * 32) is None
+            [note] = left
+            assert automatic_kind(note) is None
+            assert conversations.get_automatic_expiry(session.id) == note.id
+            assert "about 1 automatic update " in note.data.model_dump()["content"][0]["text"]
+            assert (
+                parse_automatic_expiry(conversations.get_automatic_expiry(session.id)).count == 0
+            )
+            await inputs._housekeeping(app, session.id)
+            assert [item.id for item in conversations.list_pending_inputs(session.id)] == [note.id]
+            assert await deliver_turn(
+                app, inputs, session, "A person's instruction", user_id=None, stable_id="b" * 32
+            )
+            await _settled(inputs, session.id, sent)
+            assert conversations.get_item(session.id, "b" * 32).status == "failed"
         if automatic is None:
             snapshot = await client.get(f"/v1/sessions/{session.id}")
             assert snapshot.status_code == 200, snapshot.text

@@ -5,11 +5,20 @@ import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from "re
 import { createPortal } from "react-dom";
 import { MessagesSquareIcon } from "lucide-react";
 
-import { SessionStateBadge } from "@/components/SessionStateBadge";
+import {
+  PendingApprovalCard,
+  useApprovalVerdicts,
+  usePendingApprovalItems,
+} from "@/components/approvals/pendingApprovals";
+import { awaitingStateCopy, SessionStateBadge } from "@/components/SessionStateBadge";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Popover, PopoverAnchor, PopoverContent } from "@/components/ui/popover";
+import { Popover, PopoverAnchor, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { OWNS_COMMAND_ENTER_ATTRIBUTE } from "@/hooks/useApproveHotkey";
 import { useOpenSessionRow } from "@/hooks/useOpenSessionRow";
 import { useSessionIndicatorState } from "@/hooks/useSessionIndicatorState";
+import type { SessionState } from "@/hooks/useSessionState";
 import type { Conversation } from "@/hooks/useConversations";
 import { getEmbedRoot } from "@/lib/host";
 import {
@@ -38,6 +47,10 @@ const LABEL = "Open session";
 const NESTED_LAYER =
   "[data-radix-popper-content-wrapper], [role='menu'], [role='listbox'], [role='dialog']";
 const NESTED_OPEN = "[aria-expanded='true'], [data-state='open']";
+// Only actual nested popups/menus and mention suggestions hold dismissal in the response dropdown;
+// ordinary inline disclosures (such as "Show request") must not block Escape or outside clicks.
+const RESPONSE_NESTED_OPEN =
+  "[aria-haspopup][aria-expanded='true'], [data-suggestions-open='true']";
 const FOCUSABLE = "button:not([disabled]), [href], [tabindex]:not([tabindex='-1'])";
 
 type RowSlot = Exclude<SessionControlSlot, "icon" | "create">;
@@ -58,15 +71,186 @@ function ControlSlot({ sessionId, slot }: { sessionId: string | null; slot: RowS
   );
 }
 
-/** The session's status as its sidebar row shows it; the viewer isn't reading the session. */
-function SessionRowStatus({ row }: { row: Conversation }) {
-  const { sessionState } = useSessionIndicatorState(row, false);
-  return sessionState === null ? null : <SessionStateBadge state={sessionState} />;
+/** Clickable Needs response pill that opens the session's waiting prompts in a dropdown. */
+function SessionNeedsResponsePopover({
+  row,
+  state,
+  open,
+  onOpenChange,
+  onOpenSession,
+}: {
+  row: Conversation;
+  state: Extract<SessionState, { kind: "awaiting" }>;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  onOpenSession: () => void;
+}) {
+  const { label, tooltip } = awaitingStateCopy(state);
+  const hasPendingCount = (row.pending_elicitations_count ?? 0) > 0;
+  const { items, snapshotQueries } = usePendingApprovalItems(open ? [row] : [], {
+    enabled: open && hasPendingCount,
+  });
+  const snapshotVersionKey = snapshotQueries.map((query) => query.dataUpdatedAt).join(",");
+  const { verdictFor, failureFor, makeSubmit } = useApprovalVerdicts(items, snapshotVersionKey);
+  const loading =
+    hasPendingCount && items.length === 0 && snapshotQueries.some((query) => query.isLoading);
+  const failed =
+    hasPendingCount && items.length === 0 && snapshotQueries.some((query) => query.isError);
+  const contentRef = useRef<HTMLDivElement | null>(null);
+
+  const nestedOpen = useCallback(
+    () => contentRef.current?.querySelector(RESPONSE_NESTED_OPEN) != null,
+    [],
+  );
+  const keepOpenFor = useCallback(
+    (event: Event) => {
+      const inNested =
+        event.target instanceof Element && event.target.closest(NESTED_LAYER) !== null;
+      if (inNested || nestedOpen()) event.preventDefault();
+    },
+    [nestedOpen],
+  );
+
+  // Reset parent-held open state when awaiting ends so a later prompt stays closed until clicked.
+  useEffect(() => () => onOpenChange(false), [onOpenChange]);
+
+  // Clicking inside the space iframe steals focus from this window without firing pointerdown here.
+  useEffect(() => {
+    if (!open) return undefined;
+    const onBlur = () => {
+      if (document.activeElement instanceof HTMLIFrameElement) onOpenChange(false);
+    };
+    window.addEventListener("blur", onBlur);
+    return () => window.removeEventListener("blur", onBlur);
+  }, [onOpenChange, open]);
+
+  const fallbackText = failed
+    ? "Couldn’t load what’s waiting."
+    : state.terminalReason
+      ? tooltip
+      : "Nothing is waiting for an answer right now.";
+
+  return (
+    <Popover open={open} onOpenChange={onOpenChange}>
+      <Tooltip>
+        <PopoverTrigger asChild>
+          <TooltipTrigger asChild>
+            <button
+              type="button"
+              data-testid="session-state-badge"
+              data-state="awaiting"
+              aria-label={tooltip}
+              aria-haspopup="dialog"
+              aria-expanded={open}
+              className="inline-flex h-5 shrink-0 cursor-pointer items-center justify-center rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            >
+              <Badge className="border-transparent bg-warning/15 text-warning transition-colors hover:bg-warning/25">
+                {label}
+              </Badge>
+            </button>
+          </TooltipTrigger>
+        </PopoverTrigger>
+        <TooltipContent side="left">{tooltip}</TooltipContent>
+      </Tooltip>
+      <PopoverContent
+        side="bottom"
+        align="end"
+        data-testid="space-needs-response-popover"
+        aria-label={label}
+        {...{ [OWNS_COMMAND_ENTER_ATTRIBUTE]: "" }}
+        className="max-h-[min(36rem,calc(100dvh-5rem))] w-[min(30rem,calc(100vw-1rem))] overflow-y-auto p-3"
+        onInteractOutside={keepOpenFor}
+        onEscapeKeyDown={(event) => {
+          if (nestedOpen()) event.preventDefault();
+        }}
+      >
+        <div ref={contentRef}>
+          {loading ? (
+            <p role="status" className="py-2 text-sm text-muted-foreground">
+              Loading what’s waiting…
+            </p>
+          ) : items.length > 0 ? (
+            <div className="space-y-3">
+              {items.map((item) => (
+                <PendingApprovalCard
+                  key={item.elicitation.elicitationId}
+                  item={item}
+                  verdict={verdictFor(item)}
+                  sendFailure={failureFor(item)}
+                  onSubmit={makeSubmit(item)}
+                />
+              ))}
+            </div>
+          ) : (
+            <div className="space-y-2 text-sm text-muted-foreground">
+              <p>{fallbackText}</p>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => {
+                  onOpenChange(false);
+                  onOpenSession();
+                }}
+              >
+                {LABEL}
+              </Button>
+            </div>
+          )}
+        </div>
+      </PopoverContent>
+    </Popover>
+  );
 }
 
-function SessionStatus({ sessionId }: { sessionId: string }) {
+/** The session's status as its sidebar row shows it; the viewer isn't reading the session. */
+function SessionRowStatus({
+  row,
+  responseOpen,
+  onResponseOpenChange,
+  onOpenSession,
+}: {
+  row: Conversation;
+  responseOpen: boolean;
+  onResponseOpenChange: (open: boolean) => void;
+  onOpenSession: () => void;
+}) {
+  const { sessionState } = useSessionIndicatorState(row, false);
+  if (sessionState === null) return null;
+  if (sessionState.kind === "awaiting") {
+    return (
+      <SessionNeedsResponsePopover
+        row={row}
+        state={sessionState}
+        open={responseOpen}
+        onOpenChange={onResponseOpenChange}
+        onOpenSession={onOpenSession}
+      />
+    );
+  }
+  return <SessionStateBadge state={sessionState} />;
+}
+
+function SessionStatus({
+  sessionId,
+  responseOpen,
+  onResponseOpenChange,
+  onOpenSession,
+}: {
+  sessionId: string;
+  responseOpen: boolean;
+  onResponseOpenChange: (open: boolean) => void;
+  onOpenSession: () => void;
+}) {
   const row = useOpenSessionRow(sessionId);
-  return row === null ? null : <SessionRowStatus row={row} />;
+  return row === null ? null : (
+    <SessionRowStatus
+      row={row}
+      responseOpen={responseOpen}
+      onResponseOpenChange={onResponseOpenChange}
+      onOpenSession={onOpenSession}
+    />
+  );
 }
 
 function CreateSlot({ onFilled }: { onFilled: (element: HTMLElement | null) => void }) {
@@ -131,6 +315,7 @@ export function SpaceOpenSessionButton({
   className?: string;
 }) {
   const [open, setOpen] = useState(false);
+  const [responseOpen, setResponseOpen] = useState(false);
   // Opened for a request: the rest of the screen dims until the viewer answers or dismisses it.
   const [modal, setModal] = useState(false);
   // Once the viewer uses a control in the menu, or the menu opened for a request, only Escape or
@@ -146,6 +331,10 @@ export function SpaceOpenSessionButton({
     createSlotRef.current = element;
   }, []);
 
+  useEffect(() => {
+    setResponseOpen(false);
+  }, [sessionId]);
+
   const clearTimer = useCallback(() => {
     if (timer.current !== null) clearTimeout(timer.current);
     timer.current = null;
@@ -155,6 +344,7 @@ export function SpaceOpenSessionButton({
   const changeOpen = useCallback(
     (next: boolean) => {
       clearTimer();
+      if (next) setResponseOpen(false);
       if (!next) {
         pinned.current = false;
         setModal(false);
@@ -162,6 +352,13 @@ export function SpaceOpenSessionButton({
       setOpen(next);
     },
     [clearTimer],
+  );
+  const changeResponseOpen = useCallback(
+    (next: boolean) => {
+      if (next) changeOpen(false);
+      setResponseOpen(next);
+    },
+    [changeOpen],
   );
   const openSoon = useCallback(() => {
     clearTimer();
@@ -317,124 +514,133 @@ export function SpaceOpenSessionButton({
 
   const creating = sessionId === null;
   return (
-    <Popover open={open} onOpenChange={changeOpen}>
+    <>
       {starting ? (
         <SessionStateBadge state={{ kind: "starting" }} />
       ) : (
-        sessionId !== null && <SessionStatus sessionId={sessionId} />
+        sessionId !== null && (
+          <SessionStatus
+            sessionId={sessionId}
+            responseOpen={responseOpen}
+            onResponseOpenChange={changeResponseOpen}
+            onOpenSession={openSession}
+          />
+        )
       )}
       {sessionId !== null && <SpaceDraftBadge sessionId={sessionId} />}
-      {/* Below the menu (z-50), above the space and everything else, the sidebar included. A
+      <Popover open={open} onOpenChange={changeOpen}>
+        {/* Below the menu (z-50), above the space and everything else, the sidebar included. A
       press on it is a press outside the menu, which closes it. */}
-      {dimming &&
-        createPortal(
-          <div
-            aria-hidden
-            data-testid="space-open-session-scrim"
-            className="fixed inset-0 z-[49] bg-black/40 duration-150 animate-in fade-in-0"
-          />,
-          getEmbedRoot() ?? document.body,
-        )}
-      <PopoverAnchor asChild>
-        <Button
-          type="button"
-          variant="ghost"
-          size="icon-xs"
-          aria-label={LABEL}
-          aria-haspopup="dialog"
-          aria-expanded={open}
-          data-testid="space-open-session"
-          className={cn("flex size-6", className)}
-          onClick={(event) => {
-            // Only a click on the button itself leaves full screen, not one React routes here
-            // from content rendered elsewhere.
-            if (event.currentTarget.contains(event.target as Node)) openSession();
-          }}
-          // pointerover, not pointerenter: a pointer arriving from the space's frame brings no
-          // pointerout to this document, so React may never report it entering the button.
-          onPointerOver={() => {
-            if (!open && timer.current === null) openSoon();
-          }}
-          onPointerLeave={closeSoon}
-          onPointerDown={() => {
-            pressed.current = true;
-          }}
-          onFocus={() => {
-            // Keyboard focus opens the menu; a click's focus leaves full screen instead.
-            if (!pressed.current) changeOpen(true);
-            pressed.current = false;
-          }}
-          onKeyDown={onKeyDown}
-        >
-          {/* The icon comes from the composer through a portal, so React would send events on
-          it to the composer, not this button; with pointer-events off, the button gets them. */}
-          <span
-            ref={iconRef}
-            data-testid="space-open-session-icon"
-            data-pending-session={creating ? "true" : undefined}
-            className={cn(
-              "peer pointer-events-none flex size-4 items-center justify-center empty:hidden [&_img]:size-4 [&_svg]:size-4",
-              creating && "opacity-70 grayscale",
-            )}
-          />
-          <MessagesSquareIcon
-            aria-hidden
-            className="hidden size-4 text-muted-foreground peer-empty:block"
-          />
-        </Button>
-      </PopoverAnchor>
-      <PopoverContent
-        side="bottom"
-        align="end"
-        className="group w-max min-w-44 max-w-[min(42rem,calc(100vw-1rem))] p-2"
-        data-testid="space-open-session-popover"
-        tabIndex={-1}
-        data-modal={modal || undefined}
-        aria-label={creating ? "Create session" : LABEL}
-        aria-modal={modal || undefined}
-        // Focus stays on the button; ArrowDown, or a request that opens the menu, moves it in.
-        onOpenAutoFocus={(event) => event.preventDefault()}
-        onCloseAutoFocus={(event) => event.preventDefault()}
-        // A control's open menu is part of this one: neither focus nor a press there closes it,
-        // and Escape closes that control's menu first.
-        onInteractOutside={keepOpenFor}
-        onEscapeKeyDown={(event) => {
-          if (nestedOpen()) event.preventDefault();
-        }}
-      >
-        {review !== null && (
-          <PromptReview
-            spaceName={review.spaceName}
-            prompt={review.prompt}
-            fromSelection={review.fromSelection}
-          />
-        )}
-        <div
-          ref={setContentRef}
-          data-testid="space-open-session-controls"
-          className="flex min-w-0 flex-row flex-wrap items-center gap-1"
-        >
-          {CONTROLS.map((slot) => (
-            <ControlSlot key={slot} sessionId={sessionId} slot={slot} />
-          ))}
-        </div>
-        {creating && <CreateSlot onFilled={setCreateSlot} />}
-        {/* New session's Create session button takes this one's place while it is offered. */}
-        <Button
-          type="button"
-          size="sm"
-          variant={creating ? "outline" : "default"}
-          className={cn(
-            "mt-2 w-full",
-            creating && "group-has-[[data-create-slot]:not(:empty)]:hidden",
+        {dimming &&
+          createPortal(
+            <div
+              aria-hidden
+              data-testid="space-open-session-scrim"
+              className="fixed inset-0 z-[49] bg-black/40 duration-150 animate-in fade-in-0"
+            />,
+            getEmbedRoot() ?? document.body,
           )}
-          data-testid="space-open-session-button"
-          onClick={openSession}
+        <PopoverAnchor asChild>
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-xs"
+            aria-label={LABEL}
+            aria-haspopup="dialog"
+            aria-expanded={open}
+            data-testid="space-open-session"
+            className={cn("flex size-6", className)}
+            onClick={(event) => {
+              // Only a click on the button itself leaves full screen, not one React routes here
+              // from content rendered elsewhere.
+              if (event.currentTarget.contains(event.target as Node)) openSession();
+            }}
+            // pointerover, not pointerenter: a pointer arriving from the space's frame brings no
+            // pointerout to this document, so React may never report it entering the button.
+            onPointerOver={() => {
+              if (!open && timer.current === null) openSoon();
+            }}
+            onPointerLeave={closeSoon}
+            onPointerDown={() => {
+              pressed.current = true;
+            }}
+            onFocus={() => {
+              // Keyboard focus opens the menu; a click's focus leaves full screen instead.
+              if (!pressed.current) changeOpen(true);
+              pressed.current = false;
+            }}
+            onKeyDown={onKeyDown}
+          >
+            {/* The icon comes from the composer through a portal, so React would send events on
+          it to the composer, not this button; with pointer-events off, the button gets them. */}
+            <span
+              ref={iconRef}
+              data-testid="space-open-session-icon"
+              data-pending-session={creating ? "true" : undefined}
+              className={cn(
+                "peer pointer-events-none flex size-4 items-center justify-center empty:hidden [&_img]:size-4 [&_svg]:size-4",
+                creating && "opacity-70 grayscale",
+              )}
+            />
+            <MessagesSquareIcon
+              aria-hidden
+              className="hidden size-4 text-muted-foreground peer-empty:block"
+            />
+          </Button>
+        </PopoverAnchor>
+        <PopoverContent
+          side="bottom"
+          align="end"
+          className="group w-max min-w-44 max-w-[min(42rem,calc(100vw-1rem))] p-2"
+          data-testid="space-open-session-popover"
+          tabIndex={-1}
+          data-modal={modal || undefined}
+          aria-label={creating ? "Create session" : LABEL}
+          aria-modal={modal || undefined}
+          // Focus stays on the button; ArrowDown, or a request that opens the menu, moves it in.
+          onOpenAutoFocus={(event) => event.preventDefault()}
+          onCloseAutoFocus={(event) => event.preventDefault()}
+          // A control's open menu is part of this one: neither focus nor a press there closes it,
+          // and Escape closes that control's menu first.
+          onInteractOutside={keepOpenFor}
+          onEscapeKeyDown={(event) => {
+            if (nestedOpen()) event.preventDefault();
+          }}
         >
-          <MessagesSquareIcon className="size-4" aria-hidden />
-          {LABEL}
-        </Button>
-      </PopoverContent>
-    </Popover>
+          {review !== null && (
+            <PromptReview
+              spaceName={review.spaceName}
+              prompt={review.prompt}
+              fromSelection={review.fromSelection}
+            />
+          )}
+          <div
+            ref={setContentRef}
+            data-testid="space-open-session-controls"
+            className="flex min-w-0 flex-row flex-wrap items-center gap-1"
+          >
+            {CONTROLS.map((slot) => (
+              <ControlSlot key={slot} sessionId={sessionId} slot={slot} />
+            ))}
+          </div>
+          {creating && <CreateSlot onFilled={setCreateSlot} />}
+          {/* New session's Create session button takes this one's place while it is offered. */}
+          <Button
+            type="button"
+            size="sm"
+            variant={creating ? "outline" : "default"}
+            className={cn(
+              "mt-2 w-full",
+              creating && "group-has-[[data-create-slot]:not(:empty)]:hidden",
+            )}
+            data-testid="space-open-session-button"
+            onClick={openSession}
+          >
+            <MessagesSquareIcon className="size-4" aria-hidden />
+            {LABEL}
+          </Button>
+        </PopoverContent>
+      </Popover>
+    </>
   );
 }

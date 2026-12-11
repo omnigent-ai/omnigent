@@ -603,10 +603,10 @@ async def subscribe(
                 except TimeoutError:
                     # Queue was idle past the heartbeat deadline. Emit
                     # a synthetic keepalive. Its wire bytes give the
-                    # route's ``request.is_disconnected()`` check and
-                    # the client's SSE read-timeout something to fire
-                    # against if the socket has gone half-open (e.g.
-                    # after a laptop sleep).
+                    # server's disconnect detection and the client's
+                    # SSE read-timeout something to fire against if
+                    # the socket has gone half-open (e.g. after a
+                    # laptop sleep).
                     yield {"type": "session.heartbeat"}
                     continue
             if item is _DONE:

@@ -34,6 +34,11 @@ and the recording protocol for comparing revisions.
 - `changes`: select an existing changed Markdown file, then exit diff to edit it.
   Deleted files stay in diff; select another file to continue editing.
 - `direct-link`: open a session URL with a selected Markdown file.
+- `project-files`: open Markdown from a project's Files or a ticket's uploaded
+  files to view Preview or Source and comment with project permissions. Document
+  editing is deferred; project files never mount the rich-text or code editor.
+  Document links follow ordinary browser behavior. In-place file/comment links
+  and project comment permalinks are deferred to a follow-up.
 - Desktop with `workspace_direct_access` on, for a host on another machine:
   the first file opened may ask, in a native dialog, to read that host's files
   over SSH. "Not now" keeps reading through the server.
@@ -55,7 +60,7 @@ and the recording protocol for comparing revisions.
   background requests are not replayed.
 - `document-link`: click a web or relative file link directly in the editor;
   Alt-click or move the caret with the keyboard to edit it and use its link popup.
-- `tabs-sidebar`: with `workspace_sidebar_v2` on and the `spaces` feature off, in a desktop app or desktop browser (not a
+- `tabs-sidebar`: with `workspace_sidebar_v2` on, in a desktop app or desktop browser (not a
   touch client), file links, tool rows and `?file=` links open
   the file in its Files tab, at the cited line. A `?comment=` link opens the file
   at that comment's thread, a `?diff=1` link opens its diff in the Changes tab,
@@ -283,6 +288,9 @@ instead of treating one comparison clip as complete feature verification.
 - Reference-style links (`[text][label]`, `[text][]`, `[text]`) save in that
   form while their URL, title and label still match a definition; otherwise
   they save inline. Link definition lines show read-only, like footnotes.
+- Raw HTML blocks (`<div align>`, `<details>`, comments) save byte-for-byte
+  and show only their text, read-only, with a `<summary>` as a dim `▸` line;
+  comments and bare wrapper tags show nothing. Edit their markup in Source.
 - Saves write top-level blocks the user did not change from the file's source,
   byte-for-byte; only edited blocks are re-serialized, so an edit inside a list
   or table rewrites that whole list or table. Changed definitions, or a kept

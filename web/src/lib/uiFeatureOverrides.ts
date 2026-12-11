@@ -77,14 +77,15 @@ export const OVERRIDABLE_UI_FEATURES: readonly OverridableUiFeature[] = [
     description: "Open pull requests on the new page and list, in the workspace sidebar's tabs.",
   },
   {
+    feature: "comparison_patch_diffs",
+    label: "Changes diffs from the host's patch",
+    description:
+      "Diff the Changes review's files from one patch the host writes. Off reads each file's two texts whole, as before.",
+  },
+  {
     feature: "terminal_theme_colors",
     label: "Terminal theme colors",
     description: "Color terminal panes from the active theme, including custom themes.",
-  },
-  {
-    feature: "terminal_file_upload",
-    label: "Files in terminals",
-    description: "Take files pasted or dropped on a terminal instead of losing them.",
   },
 ];
 

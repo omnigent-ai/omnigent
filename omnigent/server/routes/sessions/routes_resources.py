@@ -44,11 +44,13 @@ from omnigent.entities.session_resources import (
 from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
 from omnigent.host.frames import PullRequestVouch
 from omnigent.host.workspace_tokens import mint_token
+from omnigent.inner._subprocess_lifecycle import await_joined, to_thread_joined
 from omnigent.native.native_coding_agents import (
     native_coding_agent_for_agent_name,
     native_coding_agent_for_terminal_name,
 )
 from omnigent.runner.routing import RunnerRouter, routing_host_id, routing_host_session
+from omnigent.runner.session_prs import ASSOCIATION_REPLY
 from omnigent.runtime.policies.approval import _ELICITATION_MODE
 from omnigent.server import session_pull_requests as server_prs
 from omnigent.server._elicitation_registry import (
@@ -96,6 +98,7 @@ from omnigent.server.routes._auth_helpers import (
 )
 from omnigent.server.routes._content_type import (
     require_json_content_type,
+    require_octet_stream_content_type,
 )
 from omnigent.server.routes._errors import session_not_found as _session_not_found
 from omnigent.server.routes._gzip_route import GZipFileContentRoute, skip_gzip
@@ -118,9 +121,12 @@ from omnigent.server.routes._sessions.helpers import (
     _get_runner_client_for_resource_access,
     _if_none_match_matches,
     _load_agent_spec_for_session,
+    _persist_resource_event,
     _proxy_get_session_resources_to_runner,
     _publish_and_persist_resource_event,
+    _publish_and_persist_resource_event_off_loop,
     _publish_changed_files_invalidated,
+    _publish_resource_event,
     _raise_if_runner_session_agent_missing,
     _raise_if_session_agent_missing_payload,
     _read_upload_capped,
@@ -211,6 +217,55 @@ class _RunnerStreamResponse(StreamingResponse):
             await super().__call__(scope, receive, send)
         finally:
             await self._upstream.aclose()
+
+
+class _RunnerJSONResponse(Response):
+    """A runner's JSON object, sent on in the bytes the runner rendered.
+
+    The runner renders with the same ``JSONResponse`` the server does, so parsing
+    a body here only to render it again sends the same bytes. For a whole file
+    inline (up to the runner's 10 MiB read cap, or a diff's before and after)
+    that round trip holds the GIL for hundreds of milliseconds, and with it the
+    event loop, in whichever thread it runs.
+    """
+
+    media_type = "application/json"
+
+
+class _RunnerJSONForwarded(Exception):
+    """Hands a runner's JSON object from :func:`_proxy_get_to_runner` to the route, unparsed.
+
+    Raised only for ``forward_json=True``, so the proxy helpers keep returning
+    parsed dicts to every caller that reads fields from them.
+
+    :param body: The runner's response body, a JSON object.
+    """
+
+    def __init__(self, body: bytes) -> None:
+        super().__init__()
+        self.response = _RunnerJSONResponse(body)
+
+
+def _forwardable_runner_json(resp: httpx.Response) -> bytes | None:
+    """Return the body of a runner's 200 JSON object, or ``None`` for anything else.
+
+    :param resp: The runner's response, read in full.
+    :returns: The body to forward as it is; ``None`` when it needs the parsing path.
+    """
+    body = resp.content
+    if (
+        resp.status_code == 200
+        and resp.headers.get("content-type") == "application/json"
+        and body.startswith(b"{")
+        and body.endswith(b"}")
+    ):
+        return body
+    return None
+
+
+# A forwarded binary file read. JSON escapes every quote inside a string, so these
+# bytes can only be an ``encoding`` member, and a read is the only object with one.
+_BASE64_ENCODING_MEMBER = b'"encoding":"base64"'
 
 
 # Runner wait for a PR label, reviewer, or merge request, above the runner's 15-second
@@ -641,6 +696,7 @@ def register_resources_routes(
         timeout: float = 10.0,
         unsupported_endpoint_message: str | None = None,
         *,
+        forward_json: bool = False,
         for_control: bool = False,
     ) -> dict[str, Any]:
         """Proxy a GET request to the runner and return parsed JSON.
@@ -652,6 +708,8 @@ def register_resources_routes(
             e.g. ``{"order": "asc"}``. ``None`` sends no query string.
         :param timeout: Seconds to wait for the runner response.
         :param unsupported_endpoint_message: Upgrade guidance for an unregistered runner route.
+        :param forward_json: Raise :class:`_RunnerJSONForwarded` with a 200 JSON object
+            instead of parsing it, for a route that returns the payload untouched.
         :param for_control: Read registry metadata without admitting execution.
         :returns: Parsed JSON response body.
         :raises OmnigentError: ``runner_unavailable`` (503) for an unsupported endpoint;
@@ -680,6 +738,8 @@ def register_resources_routes(
                 status_code=502,
                 detail="runner resource endpoint unavailable",
             ) from exc
+        if forward_json and (body := _forwardable_runner_json(resp)) is not None:
+            raise _RunnerJSONForwarded(body)
         try:
             response_payload = resp.json()
         except ValueError as exc:
@@ -728,6 +788,7 @@ def register_resources_routes(
         session_id: str,
         conversation: Conversation,
         *,
+        forward_json: bool = False,
         op: str,
         host_params: dict[str, Any],
         runner_path: str,
@@ -747,6 +808,7 @@ def register_resources_routes(
 
         :param session_id: Session/conversation identifier.
         :param conversation: Conversation loaded during authorization.
+        :param forward_json: See :func:`_proxy_get_to_runner`.
         :param op: Host-side op name — ``"list_or_read"`` / ``"changes"``
             / ``"diff"`` / ``"search"`` / ``"github_info"`` /
             ``"github_changes"`` / ``"github_diff"`` / ``"github_pr_diff"`` /
@@ -776,6 +838,7 @@ def register_resources_routes(
                 session_id,
                 runner_path,
                 conversation,
+                forward_json=forward_json,
                 params=runner_params,
                 timeout=runner_timeout,
             )
@@ -800,6 +863,28 @@ def register_resources_routes(
             # error (503) so the client shows its reconnect affordance.
             raise runner_offline
         return payload
+
+    async def _fs_get_forwarding_json(
+        session_id: str, conversation: Conversation, **kwargs: Any
+    ) -> dict[str, Any] | _RunnerJSONResponse:
+        """Serve a read whose route returns the payload untouched.
+
+        As :func:`_fs_get_with_host_fallback`, except that the runner's JSON
+        object comes back as a :class:`_RunnerJSONResponse` carrying its own
+        bytes, neither parsed nor rendered again here. A host-served read and
+        every runner error take the usual path.
+
+        :param session_id: Session/conversation identifier.
+        :param conversation: Conversation loaded during authorization.
+        :param kwargs: Keyword arguments for :func:`_fs_get_with_host_fallback`.
+        :returns: The runner's response, or the host's parsed result.
+        """
+        try:
+            return await _fs_get_with_host_fallback(
+                session_id, conversation, forward_json=True, **kwargs
+            )
+        except _RunnerJSONForwarded as forwarded:
+            return forwarded.response
 
     async def _session_host(
         conv: Conversation, request: Request
@@ -1840,7 +1925,9 @@ def register_resources_routes(
                 and host_registry is not None
                 and native_coding_agent_for_agent_name(spec.name) is not None
             ):
-                reported = host_interactive_shells_for_request(
+                # A host on another replica is detected from the host store, a DB read.
+                reported = await asyncio.to_thread(
+                    host_interactive_shells_for_request,
                     conv.host_id,
                     host_registry=host_registry,
                     runner_router=runner_router or get_server_runner_router(),
@@ -1904,7 +1991,7 @@ def register_resources_routes(
                 error.get("message", f"Terminal launch failed (runner returned HTTP {status})"),
                 code=error.get("code", ErrorCode.INTERNAL_ERROR),
             )
-        _publish_and_persist_resource_event(
+        await _publish_and_persist_resource_event_off_loop(
             session_id,
             "session.resource.created",
             resource_id=payload.get("id", ""),
@@ -2125,21 +2212,26 @@ def register_resources_routes(
                 conv.git_branch,
             )
 
-        _publish_and_persist_resource_event(
-            session_id,
-            "session.resource.deleted",
-            resource_id=terminal_id,
-            resource_type="terminal",
-            conversation_store=conversation_store,
+        # Announce both sides back to back on the loop, as the synchronous calls
+        # did, so no other request's event can land between them. Then append both
+        # in one joined worker call: a request cancelled during the appends still
+        # records the transfer on both sessions.
+        source_item = _publish_resource_event(
+            session_id, "session.resource.deleted", terminal_id, "terminal", None
         )
-        _publish_and_persist_resource_event(
+        target_item = _publish_resource_event(
             target_session_id,
             "session.resource.created",
-            resource_id=payload.get("id", ""),
-            resource_type="terminal",
-            conversation_store=conversation_store,
-            resource=payload,
+            payload.get("id", ""),
+            "terminal",
+            payload,
         )
+
+        def _persist_transfer() -> None:
+            _persist_resource_event(session_id, source_item, conversation_store)
+            _persist_resource_event(target_session_id, target_item, conversation_store)
+
+        await to_thread_joined(_persist_transfer)
         return payload
 
     @router.delete(
@@ -2181,7 +2273,7 @@ def register_resources_routes(
                 status_code=502,
                 detail="runner terminal delete failed",
             )
-        _publish_and_persist_resource_event(
+        await _publish_and_persist_resource_event_off_loop(
             session_id,
             "session.resource.deleted",
             resource_id=terminal_id,
@@ -2214,6 +2306,9 @@ def register_resources_routes(
         :param order: Sort direction, ``"desc"`` or ``"asc"``.
         :returns: ``PaginatedList`` of session file resources.
         """
+        # An empty cursor (``?after=``) means the same as omitting it.
+        after = after or None
+        before = before or None
         await _validate_session(session_id, request, LEVEL_READ)
         if file_store is None:
             raise HTTPException(
@@ -2330,8 +2425,12 @@ def register_resources_routes(
             else contextlib.nullcontext()
         )
         async with attachment_lock:
+            # The store calls below are synchronous database and blob I/O, so they
+            # run in worker threads. A cancelled request still waits for them, so
+            # the quota lock is never released while one is in flight.
             if filesystem_required:
-                read_limit = _enforce_filesystem_attachment_policy(
+                read_limit = await to_thread_joined(
+                    _enforce_filesystem_attachment_policy,
                     [file.filename],
                     session_id=session_id,
                     file_store=file_store,
@@ -2392,49 +2491,61 @@ def register_resources_routes(
             # Record the decision so delivery doesn't change if the policy does.
             if filesystem_required:
                 source_metadata = {DELIVERY_KEY: FILESYSTEM_DELIVERY}
-            stored = file_store.create(
-                session_id=session_id,
-                filename=filename,
-                bytes=len(content),
-                content_type=content_type,
-                source_metadata=source_metadata,
-            )
-            try:
-                artifact_store.put(stored.id, content)
-            except Exception as exc:
-                # Release quota before another upload can acquire the session lock.
+
+            def _write_upload(files: FileStore, blobs: ArtifactStore) -> StoredFile:
+                stored = files.create(
+                    session_id=session_id,
+                    filename=filename,
+                    bytes=len(content),
+                    content_type=content_type,
+                    source_metadata=source_metadata,
+                )
                 try:
-                    file_store.delete(stored.id, session_id=session_id)
-                except Exception:
-                    _logger.warning(
-                        "Failed to delete uploaded file row during rollback: session=%s file_id=%s",
-                        session_id,
-                        stored.id,
-                        exc_info=True,
-                    )
-                try:
-                    artifact_store.delete(stored.id)
-                except Exception:
-                    _logger.warning(
-                        "Failed to delete uploaded file blob during rollback: session=%s file_id=%s",
-                        session_id,
-                        stored.id,
-                        exc_info=True,
-                    )
-                raise OmnigentError(
-                    "Failed to upload file. Please try again.",
-                    code=ErrorCode.INTERNAL_ERROR,
-                ) from exc
-        resource = _stored_file_to_resource(session_id, stored)
-        _publish_and_persist_resource_event(
-            session_id,
-            "session.resource.created",
-            resource_id=stored.id,
-            resource_type="file",
-            conversation_store=conversation_store,
-            resource=resource,
-        )
-        return resource
+                    blobs.put(stored.id, content)
+                except Exception as exc:
+                    # Release quota before another upload can acquire the session lock.
+                    try:
+                        files.delete(stored.id, session_id=session_id)
+                    except Exception:
+                        _logger.warning(
+                            "Failed to delete uploaded file row during rollback: session=%s file_id=%s",
+                            session_id,
+                            stored.id,
+                            exc_info=True,
+                        )
+                    try:
+                        blobs.delete(stored.id)
+                    except Exception:
+                        _logger.warning(
+                            "Failed to delete uploaded file blob during rollback: session=%s file_id=%s",
+                            session_id,
+                            stored.id,
+                            exc_info=True,
+                        )
+                    raise OmnigentError(
+                        "Failed to upload file. Please try again.",
+                        code=ErrorCode.INTERNAL_ERROR,
+                    ) from exc
+                return stored
+
+            async def _store_and_announce(
+                files: FileStore, blobs: ArtifactStore
+            ) -> dict[str, Any]:
+                stored = await asyncio.to_thread(_write_upload, files, blobs)
+                resource = _stored_file_to_resource(session_id, stored)
+                await _publish_and_persist_resource_event_off_loop(
+                    session_id,
+                    "session.resource.created",
+                    resource_id=stored.id,
+                    resource_type="file",
+                    conversation_store=conversation_store,
+                    resource=resource,
+                )
+                return resource
+
+            # Joined as one unit so cancellation can't separate a stored file from
+            # its resource event or release the quota lock before both are written.
+            return await await_joined(_store_and_announce(file_store, artifact_store))
 
     async def _upload_initial_file(
         request: Request, session_id: str, file: UploadFile
@@ -2586,7 +2697,7 @@ def register_resources_routes(
         # 404 after the source deletes its copy.
         if await asyncio.to_thread(file_store.is_blob_key_orphaned, blob_key):
             await asyncio.to_thread(artifact_store.delete, blob_key)
-        _publish_and_persist_resource_event(
+        await _publish_and_persist_resource_event_off_loop(
             session_id,
             "session.resource.deleted",
             resource_id=file_id,
@@ -2650,9 +2761,8 @@ def register_resources_routes(
         # as the source — the contract is "copy files down from a parent",
         # and a top-level session has no lineage to copy from.
         await require_session_scope(request, body.source_session_id, "read")
-        if body.source_session_id not in set(
-            _ancestor_session_ids(conversation_store, session_id)
-        ):
+        ancestors = await asyncio.to_thread(_ancestor_session_ids, conversation_store, session_id)
+        if body.source_session_id not in set(ancestors):
             raise OmnigentError(
                 "Source session is not an ancestor of this session",
                 code=ErrorCode.FORBIDDEN,
@@ -3357,7 +3467,7 @@ def register_resources_routes(
             f"/{_runner_environment_segment(environment_id)}/changes"
         )
         conv = await _authorize_browse_read(session_id, request)
-        return await _fs_get_with_host_fallback(
+        return await _fs_get_forwarding_json(
             session_id,
             conv,
             op="changes",
@@ -3951,7 +4061,8 @@ def register_resources_routes(
                 extra={"session_id": session_id},
             )
             return _marked_read_only(info)
-        if pull_request_refresher is not None:
+        # A reply with only the session's links read no PR states.
+        if pull_request_refresher is not None and info.get("reply") != ASSOCIATION_REPLY:
             pull_request_refresher.note_read(session_id, requested_at)
         return _marked_read_only(server_prs.answer(info, stored))
 
@@ -4039,12 +4150,16 @@ def register_resources_routes(
         action: str,
         *,
         store_unlink: bool = False,
+        associations_only: bool = False,
     ) -> dict[str, Any]:
         """Link or unlink a PR in the runner's or host's session registry, and store the result.
 
         Linking checks the session has room before the host is asked to link the PR.
 
         :param store_unlink: Record a ``remove`` on the server once the host accepts it.
+        :param associations_only: Ask for only the session's links back, which a link reads
+            with its access check and an unlink with no provider call. An older runner or host
+            ignores it and answers with a full read.
         :raises OmnigentError: ``RUNNER_UNAVAILABLE`` when neither can answer.
         :raises HTTPException: 409 when the session has no room for another PR.
         """
@@ -4060,7 +4175,13 @@ def register_resources_routes(
                     extra={"session_id": session_id},
                 )
         params = await _github_params(
-            session_id, {"url": url, "action": action, "session_id": session_id}
+            session_id,
+            {
+                "url": url,
+                "action": action,
+                "session_id": session_id,
+                **({"reply": ASSOCIATION_REPLY} if associations_only else {}),
+            },
         )
         requested_at = time.time()
         try:
@@ -4147,6 +4268,7 @@ def register_resources_routes(
         :returns: A page of linked PRs in display order.
         """
         await _validate_session(session_id, request, LEVEL_READ)
+        after = after or None
         if pull_request_store is None:
             return SessionPullRequestList()
         try:
@@ -4184,7 +4306,9 @@ def register_resources_routes(
             )
         await asyncio.to_thread(pull_request_store.remove, session_id, url)
         try:
-            await _update_host_pull_requests(session_id, conv, url, "remove")
+            await _update_host_pull_requests(
+                session_id, conv, url, "remove", associations_only=True
+            )
         except OmnigentError as exc:
             # The client re-addresses to the replica holding the host; repeating is safe.
             if exc.code == ErrorCode.WRONG_REPLICA:
@@ -4375,7 +4499,9 @@ def register_resources_routes(
         provider account, and the server records an unlink once the host accepts
         it. ``DELETE /pull-requests`` unlinks while they are offline.
 
-        :param request: JSON body with ``url`` and ``action`` (``attach`` or ``remove``).
+        :param request: JSON body with ``url``, ``action`` (``attach`` or ``remove``) and an
+            optional ``reply`` of ``"association"``, which answers with only the session's
+            links. The orchestrated route, which agents call, always answers that way.
         :param session_id: Session/conversation identifier.
         :returns: The refreshed ``session.github.info`` object.
         """
@@ -4404,8 +4530,14 @@ def register_resources_routes(
         if not isinstance(body, dict) or not isinstance(body.get("url"), str):
             raise HTTPException(status_code=400, detail="Expected a pull request URL")
         action = body.get("action", "attach")
+        orchestrated = ORCHESTRATION_SOURCE_HEADER in request.headers
         return await _update_host_pull_requests(
-            session_id, conv, body["url"], action, store_unlink=action == "remove"
+            session_id,
+            conv,
+            body["url"],
+            action,
+            store_unlink=action == "remove",
+            associations_only=orchestrated or body.get("reply") == ASSOCIATION_REPLY,
         )
 
     @router.post(
@@ -5001,6 +5133,138 @@ def register_resources_routes(
             raise HTTPException(
                 status_code=502, detail="runner resource endpoint unavailable"
             ) from exc
+
+    @router.post(
+        "/sessions/{session_id}/resources/terminals/{terminal_id}/files",
+        response_model=None,
+        # Raw bytes aren't CORS-safelisted, and the Origin check covers what's left.
+        dependencies=[
+            Depends(require_trusted_origin),
+            Depends(require_octet_stream_content_type),
+        ],
+    )
+    async def stage_session_terminal_file(
+        request: Request, session_id: str, terminal_id: str
+    ) -> dict[str, Any]:
+        """Send one file to the host of a session's terminal; answer where it was staged.
+
+        Owner only, and never typed: the page types the path into the terminal its
+        own drop or paste is bound to. Every header check runs before the body is
+        read, and the bytes are held in memory only while they go to the session's
+        own runner, which looks the terminal up under this session again.
+
+        :param request: The file's bytes as ``application/octet-stream``, its name
+            percent-encoded in ``X-Omnigent-Filename``.
+        :param session_id: Session/conversation identifier.
+        :param terminal_id: Terminal resource id, e.g. ``"terminal_bash_s1"``.
+        :returns: ``{"path"}``, the staged file's absolute path on the host.
+        """
+        from omnigent.runner.transports.ws_tunnel.transport import CANCEL_ON_ABANDON
+        from omnigent.server import terminal_file_upload
+        from omnigent.server.routes._agent_origin import is_agent_connection
+        from omnigent.server.terminal_file_upload import (
+            RUNNER_REFUSALS,
+            declared_length,
+            read_body,
+            refused,
+            runner_stage_deadline_s,
+            terminal_file_cap,
+            upload_slots,
+        )
+        from omnigent.terminals.file_names import parse_filename_header
+
+        flags = getattr(request.app.state, "feature_flags", FeatureFlags())
+        if not flags.enabled(Feature.TERMINAL_FILE_UPLOAD):
+            raise refused(404, "feature_off")
+        conv = await _validate_session(session_id, request, LEVEL_OWNER)
+        # Defense in depth only: an agent acting as the owner gains nothing here.
+        if is_agent_connection(request):
+            raise refused(403, "agent_request")
+        if _TERMINAL_RESOURCE_ID_RE.fullmatch(terminal_id) is None:
+            raise refused(404, "not_found")
+        encoded_name = request.headers.get("x-omnigent-filename", "")
+        name = parse_filename_header(encoded_name)
+        if name is None:
+            raise refused(400, "invalid_name")
+        cap = terminal_file_cap(name, _filesystem_attachment_policy(request.app.state))
+        if cap is None:
+            raise refused(415, "unsupported_type")
+        length = declared_length(request, cap)
+        runner_path = f"/v1/sessions/{session_id}/resources/terminals/{terminal_id}/files"
+        try:
+            # Control routing, as the other terminal routes: an old runner then gets the probe.
+            runner_client = await _get_runner_client_for_resource_access(
+                session_id, conversation=conv, for_control=True
+            )
+        except WrongReplicaError:
+            # Its host id tells the client where to resend the file.
+            raise
+        except OmnigentError as exc:
+            raise refused(503, "runner_unavailable") from exc
+        if runner_client is None:
+            raise refused(503, "runner_unavailable")
+
+        def runner_refusal(resp: httpx.Response) -> HTTPException:
+            try:
+                error = resp.json().get("error")
+            except (ValueError, AttributeError):
+                error = None
+            code = error.get("code") if isinstance(error, dict) else None
+            if resp.status_code == 404 and code is None:
+                return refused(404, "runner_outdated")
+            if isinstance(code, str) and code in RUNNER_REFUSALS:
+                return refused(resp.status_code if resp.status_code >= 400 else 502, code)
+            return refused(502, "failed")
+
+        with upload_slots().hold(session_id, _get_user_id(request, auth_provider)):
+            probe_deadline = terminal_file_upload.RUNNER_PROBE_DEADLINE_S
+            # Past a deadline the file is dropped from the tunnel, not delivered late.
+            abandonable = {CANCEL_ON_ABANDON: True}
+            try:
+                # Asked before any body byte is read: an old runner has no such route.
+                async with asyncio.timeout(probe_deadline):
+                    probe = await runner_client.get(
+                        runner_path, timeout=probe_deadline, extensions=abandonable
+                    )
+            except (httpx.HTTPError, ConnectionError, TimeoutError) as exc:
+                raise refused(503, "runner_unavailable") from exc
+            if probe.status_code != 200:
+                raise runner_refusal(probe)
+            content = await read_body(request, length)
+            stage_deadline = runner_stage_deadline_s(length)
+            try:
+                async with asyncio.timeout(stage_deadline):
+                    resp = await runner_client.post(
+                        runner_path,
+                        content=content,
+                        headers={
+                            "Content-Type": "application/octet-stream",
+                            "X-Omnigent-Filename": encoded_name,
+                        },
+                        timeout=stage_deadline,
+                        extensions=abandonable,
+                    )
+            except (TimeoutError, httpx.TimeoutException) as exc:
+                raise refused(504, "runner_timeout") from exc
+            except (httpx.HTTPError, ConnectionError) as exc:
+                raise refused(503, "runner_unavailable") from exc
+            finally:
+                del content
+        _logger.info(
+            "terminal file sent to runner: session=%s bytes=%d status=%d",
+            session_id,
+            length,
+            resp.status_code,
+        )
+        if resp.status_code != 200:
+            raise runner_refusal(resp)
+        try:
+            path = resp.json().get("path")
+        except (ValueError, AttributeError):
+            path = None
+        if not isinstance(path, str) or not path.startswith("/"):
+            raise refused(502, "failed")
+        return {"path": path}
 
     # Generic single-resource lookup — registered AFTER typed
     # collections so "environments", "terminals", "files" are not

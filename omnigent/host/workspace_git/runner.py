@@ -150,6 +150,24 @@ class Deadline:
         return self.remaining() <= 0
 
 
+def quoted_alternate(path: Path) -> str:
+    """``path`` as one C-quoted entry of ``GIT_ALTERNATE_OBJECT_DIRECTORIES``.
+
+    Git splits the variable at each colon unless an entry is quoted, so a checkout under a
+    path with a colon would name two directories.
+    """
+    quoted = bytearray(b'"')
+    for byte in os.fsencode(path):
+        if byte in b'"\\':
+            quoted += b"\\" + bytes([byte])
+        elif byte < 0x20 or byte == 0x7F:
+            quoted += b"\\%03o" % byte  # Git unquotes octal escapes
+        else:
+            quoted.append(byte)  # other bytes, UTF-8 included, pass through as they are
+    quoted += b'"'
+    return os.fsdecode(bytes(quoted))
+
+
 def is_object_name(text: str) -> bool:
     """Whether ``text`` is a full SHA-1 or SHA-256 object name."""
     return len(text) in (40, 64) and all(c in "0123456789abcdefABCDEF" for c in text)
@@ -553,8 +571,12 @@ async def _run(
     stdout_sink: Callable[[bytes], None] | None = None,
     literal_pathspecs: bool = True,
     store_environment: Mapping[str, str] | None = None,
+    configuration: Sequence[str] = (),
 ) -> GitOutput:
-    """Start one Git child once ``slots`` allow it, and clean up its process group."""
+    """Start one Git child once ``slots`` allow it, and clean up its process group.
+
+    :param configuration: ``name=value`` settings after the fixed ones, for this call only.
+    """
     if deadline.expired():
         raise GitError(GitProblem.TIMEOUT)
     async with contextlib.AsyncExitStack() as held:
@@ -566,7 +588,7 @@ async def _run(
         except TimeoutError:
             raise GitError(GitProblem.TIMEOUT) from None
         argv = ["git"]
-        for setting in _FIXED_CONFIGURATION:
+        for setting in (*_FIXED_CONFIGURATION, *configuration):
             argv += ["-c", setting]
         argv += arguments
         try:
@@ -816,7 +838,9 @@ class GitRepository:
             prefix="",
             store_environment={
                 "GIT_INDEX_FILE": str(index),
-                "GIT_ALTERNATE_OBJECT_DIRECTORIES": str(checkout.common_directory / "objects"),
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES": quoted_alternate(
+                    checkout.common_directory / "objects"
+                ),
                 **SNAPSHOT_IDENTITY,
             },
         )
@@ -855,6 +879,7 @@ class GitRepository:
         allow_partial: bool = False,
         stdout_sink: Callable[[bytes], None] | None = None,
         background: bool = False,
+        configuration: Sequence[str] = (),
     ) -> GitOutput:
         """Run a command on this repository and return its output whatever its exit status.
 
@@ -864,6 +889,7 @@ class GitRepository:
             so a large listing is never held whole; ``stdout`` is then empty.
         :param background: A long call no request waits on, run in the host's background
             slots instead of the ones requests share.
+        :param configuration: ``name=value`` settings for this call, after the fixed ones.
         """
         assert self._slots is not None
         subcommand, *rest = arguments
@@ -887,6 +913,7 @@ class GitRepository:
             stdout_sink=stdout_sink,
             literal_pathspecs=subcommand not in _MAGIC_PATHSPEC_SUBCOMMANDS,
             store_environment=self.store_environment or None,
+            configuration=configuration,
         )
 
 

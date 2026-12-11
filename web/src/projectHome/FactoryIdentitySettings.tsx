@@ -26,6 +26,7 @@ import {
   canonicalNativeHarness,
 } from "@/lib/nativeHarnessModes";
 import { nativeCodingAgentForAvailableAgent } from "@/lib/nativeCodingAgents";
+import { cn } from "@/lib/utils";
 
 export type SessionOverrides = Record<string, unknown>;
 
@@ -136,6 +137,7 @@ export function IdentitySessionSettings({
   ownerSet,
   owner,
   canEdit,
+  className,
 }: {
   projectId: string;
   overrides: SessionOverrides;
@@ -146,6 +148,7 @@ export function IdentitySessionSettings({
   ownerSet?: string[];
   owner: boolean;
   canEdit: boolean;
+  className?: string;
 }) {
   const configuredByOwner = ownerSet ?? [
     ...(agentId !== null ? ["agent_id"] : []),
@@ -154,7 +157,12 @@ export function IdentitySessionSettings({
   const set = (key: string, value: unknown) => onChange(withOverride(overrides, key, value));
   const text = (key: string) => (typeof overrides[key] === "string" ? overrides[key] : "");
   return (
-    <fieldset className="flex flex-col gap-3 rounded-lg border border-border/60 p-3 text-sm">
+    <fieldset
+      className={cn(
+        "flex flex-col gap-3 rounded-lg border border-border/60 p-3 text-sm",
+        className,
+      )}
+    >
       <legend className="px-1 font-medium">Session settings</legend>
       <p className="text-muted-foreground">Leave a setting empty to use the project’s default.</p>
       {!owner && configuredByOwner.length > 0 && (

@@ -8,6 +8,7 @@ Factory gate at the least level its action needs.
 # No ``from __future__ import annotations``: FastAPI must see the routes' dependency
 # annotations, which are local to the router factory, as real objects.
 import asyncio
+import logging
 from collections.abc import Callable
 from typing import Annotated, Any, Self
 
@@ -16,18 +17,27 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from omnigent.factory import identities
 from omnigent.factory.access import FactoryAccess, FactoryCaller, factory_for
+from omnigent.factory.identity_sessions import start_identity_session
 from omnigent.factory.identity_store import (
     IDENTITY_INSTRUCTIONS_MAX_BYTES,
     IDENTITY_PAGE_MAX,
+    LEAD_IDENTITY_UUID,
     RETIRE_REASON_MAX_CHARS,
     REVIEWER_IDENTITY_MAX,
     SESSION_OVERRIDE_KEYS,
 )
 from omnigent.factory.module import gate
 from omnigent.server.auth import LEVEL_MANAGE
+from omnigent.stores.conversation_store import (
+    FACTORY_STARTED_BY_LABEL_KEY,
+    FACTORY_STOPPED_BY_LABEL_KEY,
+    PROJECT_IDENTITY_LABEL_KEY,
+)
+from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, is_session_closed
 
 #: Default page of ``GET /v1/projects/{project_id}/identities``.
 IDENTITY_PAGE = 50
+_logger = logging.getLogger(__name__)
 _NAME_MAX_CHARS = 200
 _ID_MAX_CHARS = 64
 _INSTRUCTIONS = (
@@ -163,16 +173,66 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
         limit: int = Query(default=IDENTITY_PAGE, ge=1, le=IDENTITY_PAGE_MAX),
     ) -> dict[str, Any]:
         """The project's identities, oldest first, and the one that receives routed events."""
-        return await run(request, caller, identities.list_identities, after=after, limit=limit)
+        result = await run(request, caller, identities.list_identities, after=after, limit=limit)
+        result["lead_session_controls"] = True
+        conversations = factory_for(request, caller.project.user_id).conversation_store
+        for item in result["data"]:
+            if item["is_lead"] and item["active_session_id"] and conversations is not None:
+                session = await asyncio.to_thread(
+                    conversations.get_conversation,
+                    item["active_session_id"],
+                    label_keys=(
+                        FACTORY_STARTED_BY_LABEL_KEY,
+                        FACTORY_STOPPED_BY_LABEL_KEY,
+                        PROJECT_IDENTITY_LABEL_KEY,
+                        CLOSED_LABEL_KEY,
+                    ),
+                )
+                if (
+                    session is not None
+                    and session.project_id == caller.project.id
+                    and session.labels.get(PROJECT_IDENTITY_LABEL_KEY) == LEAD_IDENTITY_UUID
+                ):
+                    stopped = session.archived or is_session_closed(session.labels, session.title)
+                    if stopped:
+                        item["active_session_id"] = None
+                    if caller.level >= LEVEL_MANAGE:
+                        key = (
+                            FACTORY_STOPPED_BY_LABEL_KEY
+                            if stopped
+                            else FACTORY_STARTED_BY_LABEL_KEY
+                        )
+                        actor = session.labels.get(key)
+                        if actor:
+                            item["session_stopped_by" if stopped else "session_started_by"] = actor
+        return result
 
     @router.post(identities_path)
     async def create_identity(
         request: Request, body: IdentityCreate, caller: manager
     ) -> dict[str, Any]:
         """Add an identity with its project-specific instructions (Manager or more)."""
-        return await run(
+        created = await run(
             request, caller, identities.create_identity, **body.model_dump(exclude_unset=True)
         )
+        if caller.source_session_id is None and caller.level_cap is None:
+            try:
+                started = await start_identity_session(
+                    request,
+                    factory_for(request, caller.project.user_id),
+                    caller,
+                    created["id"],
+                    created_identity_id=created["id"],
+                )
+            except Exception:
+                _logger.warning(
+                    "Role %s was created, but its initial session did not start",
+                    created["id"],
+                    exc_info=True,
+                )
+            else:
+                created["active_session_id"] = started["session_id"]
+        return created
 
     @router.get(identity_path)
     async def get_identity(
@@ -236,8 +296,7 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
     async def set_reviewer(
         request: Request, body: ReviewerChoice, caller: manager_in_person
     ) -> dict[str, Any]:
-        """Choose the identities whose sessions may approve changes; the owner only, in
-        person."""
+        """Choose the identities whose sessions may approve changes; a Manager in person."""
         return await run(request, caller, identities.set_reviewer, body.chosen())
 
     return router

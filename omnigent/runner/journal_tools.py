@@ -26,9 +26,10 @@ import json
 import logging
 import random
 import re
+import time
 import uuid
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 from weakref import WeakKeyDictionary
@@ -65,41 +66,135 @@ _logger = logging.getLogger(__name__)
 
 
 @dataclass
-class _ServerWorkflowFlag:
-    enabled: bool
+class _ServerFeatures:
+    features: dict[str, bool]
     stale: bool = False
+    fetched_at: float = field(default_factory=time.monotonic)
+    # When a read for a caller that spaces out retries last failed.
+    failed_at: float | None = None
 
 
-_server_workflow_flags: WeakKeyDictionary[httpx.AsyncClient, _ServerWorkflowFlag] = (
-    WeakKeyDictionary()
-)
+_server_features: WeakKeyDictionary[httpx.AsyncClient, _ServerFeatures] = WeakKeyDictionary()
 
 
-def invalidate_server_workflow_flag(server_client: httpx.AsyncClient | None) -> None:
+def invalidate_server_features(server_client: httpx.AsyncClient | None) -> None:
     """Refresh lazily after reconnect, retaining the last success if the probe fails."""
-    if server_client is not None and (cached := _server_workflow_flags.get(server_client)):
+    if server_client is not None and (cached := _server_features.get(server_client)):
         cached.stale = True
+        cached.failed_at = None
 
 
-async def server_workflows_enabled(server_client: httpx.AsyncClient | None) -> bool:
-    """Cache the server's startup flag until reconnect without discarding known state."""
+def record_server_features(
+    server_client: httpx.AsyncClient | None, values: Mapping[str, bool]
+) -> None:
+    """
+    Take answers the server stamped on a message it sent, as if just read.
+
+    Only a current answer is updated; before the first read, or after a reconnect,
+    the next check still reads ``/v1/info``.
+    """
+    cached = _server_features.get(server_client) if server_client is not None else None
+    if cached is None or cached.stale:
+        return
+    cached.features = {**cached.features, **values}
+    cached.fetched_at = time.monotonic()
+    cached.failed_at = None
+
+
+async def server_feature_enabled(
+    server_client: httpx.AsyncClient | None,
+    feature: str,
+    *,
+    keep_last_on_failure: bool = True,
+) -> bool:
+    """
+    Whether the server turns *feature* on, cached per client until reconnect.
+
+    :param server_client: The runner's server client; ``None`` counts as off.
+    :param feature: A key of ``/v1/info``'s ``features``, e.g. ``"workflows"``.
+    :param keep_last_on_failure: When a refresh after reconnect fails, answer the
+        last known value; ``False`` answers off until a refresh succeeds.
+    :returns: The server's startup flag.
+    """
+    return await server_features_all_on(
+        server_client, (feature,), keep_last_on_failure=keep_last_on_failure
+    )
+
+
+async def server_features_all_on(
+    server_client: httpx.AsyncClient | None,
+    features: Sequence[str],
+    *,
+    keep_last_on_failure: bool = True,
+    retry_failed_after_s: float | None = None,
+    recheck_on_after_s: float | None = None,
+) -> bool:
+    """
+    Whether the server turns all of *features* on; see :func:`server_feature_enabled`.
+
+    :param retry_failed_after_s: After a read fails, keep that answer this long
+        instead of reading again on every call; ``None`` reads again at once.
+    :param recheck_on_after_s: While they're all on, read again once the answer is
+        this old, so a server that turns one off live is heard; an off answer is
+        never read again until reconnect. ``None`` keeps an on answer too.
+    """
+    keep = keep_last_on_failure
     if server_client is None:
         return False
-    cached = _server_workflow_flags.get(server_client)
-    if cached is not None and not cached.stale:
-        return cached.enabled
+    cached = _server_features.get(server_client)
+    now = time.monotonic()
+    if cached is not None:
+        on = all(cached.features.get(feature) is True for feature in features)
+        if retry_failed_after_s is not None and cached.failed_at is not None:
+            if now - cached.failed_at < retry_failed_after_s:
+                return keep and on
+        elif not cached.stale and not (
+            on and recheck_on_after_s is not None and now - cached.fetched_at >= recheck_on_after_s
+        ):
+            return on
     try:
         # Capability discovery must not inherit a streaming client's unlimited read timeout.
         response = await server_client.get("/v1/info", timeout=5.0)
         if response.status_code != 200:
-            return cached.enabled if cached is not None else False
+            return _read_failed(
+                server_client, cached, features, keep=keep, space=retry_failed_after_s
+            )
         info = response.json()
     except (httpx.HTTPError, ValueError):
-        return cached.enabled if cached is not None else False
-    features = info.get("features") if isinstance(info, dict) else None
-    enabled = isinstance(features, dict) and features.get("workflows") is True
-    _server_workflow_flags[server_client] = _ServerWorkflowFlag(enabled)
-    return enabled
+        return _read_failed(server_client, cached, features, keep=keep, space=retry_failed_after_s)
+    answered = info.get("features") if isinstance(info, dict) else None
+    flags = (
+        {name: value is True for name, value in answered.items() if isinstance(name, str)}
+        if isinstance(answered, dict)
+        else {}
+    )
+    _server_features[server_client] = _ServerFeatures(flags)
+    return all(flags.get(feature) is True for feature in features)
+
+
+def _read_failed(
+    server_client: httpx.AsyncClient,
+    cached: _ServerFeatures | None,
+    features: Sequence[str],
+    *,
+    keep: bool,
+    space: float | None,
+) -> bool:
+    if space is not None:
+        # Marked stale too when nothing was cached, so other callers still read at once.
+        entry = cached if cached is not None else _ServerFeatures({}, stale=True)
+        entry.failed_at = time.monotonic()
+        _server_features[server_client] = entry
+    return (
+        keep
+        and cached is not None
+        and all(cached.features.get(feature) is True for feature in features)
+    )
+
+
+async def server_workflows_enabled(server_client: httpx.AsyncClient | None) -> bool:
+    """Whether the server enables workflows; see :func:`server_feature_enabled`."""
+    return await server_feature_enabled(server_client, "workflows")
 
 
 # A read returns the newest entries whose lines fit this budget.
@@ -497,15 +592,22 @@ def _deliver_answer_as_message(
             if verdict.timed_out:
                 return
             notice = _answer_notice(step, questions, verdict)
+            stable_id = uuid.uuid5(
+                uuid.NAMESPACE_URL, f"workflow-answer:{conversation_id}:{elicitation_id}"
+            ).hex
             for delay_s in _ANSWER_REDELIVERY_DELAYS_S:
                 generation = pending_approvals.current_server_generation()
-                if await _deliver_subagent_wake_post(server_client, conversation_id, notice):
+                if await _deliver_subagent_wake_post(
+                    server_client, conversation_id, notice, stable_id=stable_id
+                ):
                     return
                 with contextlib.suppress(TimeoutError):
                     await pending_approvals.wait_for_server_reconnect(
                         generation, timeout_seconds=delay_s
                     )
-            if not await _deliver_subagent_wake_post(server_client, conversation_id, notice):
+            if not await _deliver_subagent_wake_post(
+                server_client, conversation_id, notice, stable_id=stable_id
+            ):
                 _logger.warning(
                     "could not deliver the answer to workflow question %s",
                     elicitation_id,

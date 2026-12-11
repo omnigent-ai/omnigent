@@ -359,3 +359,82 @@ def test_blobless_links_use_deletion_fence_and_bounded_project_cleanup(
         service.register(project, **fields)
     assert service.drain(project, blobs, max_batches=2, batch_size=1)
     assert all(files.get(item.id) is None for item in saved)
+
+
+@pytest.mark.parametrize("failure", ["put", "commit", "cleanup"])
+def test_replacement_storage_failure_keeps_old_or_new_file_and_recovery_key(
+    lifecycle: Any, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    """A fault grid guards the non-obvious blob ownership swap and failed commit window."""
+    service, files, blobs, project = lifecycle
+    original = register_file(service, project)
+    service.publish(project, original.id, b"notes", blobs)
+
+    def fail(*_args: Any, **_kwargs: Any) -> None:
+        raise OSError("Storage unavailable")
+
+    original_put = blobs.put
+
+    # SQLAlchemy's commit event is a database fault, after the external blob write.
+    def reject_replacement_commit(session: Session) -> None:
+        raise OSError("Commit unavailable")
+
+    def arm_commit_failure(key: str, data: bytes) -> None:
+        original_put(key, data)
+        event.listen(Session, "before_commit", reject_replacement_commit)
+
+    try:
+        with monkeypatch.context() as fault:
+            if failure == "put":
+                fault.setattr(blobs, "put", fail)
+            elif failure == "commit":
+                fault.setattr(blobs, "put", arm_commit_failure)
+            else:
+                fault.setattr(blobs, "delete", fail)
+            if failure == "cleanup":
+                result = service.replace(
+                    project,
+                    original.id,
+                    filename="final.md",
+                    content_type="text/markdown",
+                    content=b"final",
+                    changes={},
+                    check=lambda _stored: None,
+                    artifacts=blobs,
+                )
+                assert result.id == original.id
+            else:
+                with pytest.raises(OSError, match="unavailable"):
+                    service.replace(
+                        project,
+                        original.id,
+                        filename="final.md",
+                        content_type="text/markdown",
+                        content=b"final",
+                        changes={},
+                        check=lambda _stored: None,
+                        artifacts=blobs,
+                    )
+    finally:
+        if event.contains(Session, "before_commit", reject_replacement_commit):
+            event.remove(Session, "before_commit", reject_replacement_commit)
+    stored = files.get(original.id, session_id=scope(project))
+    assert stored is not None
+    assert blobs.get(stored.blob_key or stored.id) == (
+        b"final" if failure == "cleanup" else b"notes"
+    )
+    # Stale pending publication and deferred cleanup are both durably recoverable.
+    now = file_lifecycle.now_epoch()
+    monkeypatch.setattr(
+        file_lifecycle, "now_epoch", lambda: now + file_lifecycle.PENDING_TTL_SECONDS + 1
+    )
+    service.recover(project, blobs)
+    assert service._page(project, "pending", limit=10) == []
+    assert service._page(project, "deleting", limit=10) == []
+    if failure == "cleanup":
+        assert not blobs.exists(original.id)
+    assert blobs.get(stored.blob_key or stored.id) == (
+        b"final" if failure == "cleanup" else b"notes"
+    )
+    service.remove(project, original.id, blobs)
+    assert not blobs.exists(stored.blob_key or stored.id)

@@ -51,9 +51,12 @@ from omnigent.api.workspace.v1alpha1.workspace_pb2 import (
 )
 from omnigent.host.workspace_git import runner, working_copy
 from omnigent.host.workspace_git.working_copy import (
+    UnlistedFile,
     list_working_copy_changes,
+    parse_raw_diff,
     read_base_file,
     resolve_working_copy_base,
+    unrepresentable_names,
 )
 from tests.host.test_workspace_git_runner import _git, _repository
 
@@ -1168,3 +1171,19 @@ def test_working_metadata_never_reads_through_a_symlinked_directory(tmp_path: Pa
     # A link itself is described by its own lstat, not its target's.
     link = working_copy.working_metadata(root, "link")
     assert link is not None and link.size == len("inside/file.txt")
+
+
+def test_the_listing_keeps_the_names_it_leaves_out_and_counts_only_the_unreadable() -> None:
+    """A name that isn't UTF-8 is counted for the reader; a crafted `..` name is only kept."""
+    blob = "1" * 40
+    added = f":000000 100644 {'0' * 40} {blob} A".encode()
+    output = b"\0".join([added, b"x/../big.txt", added, b"raw-\xff.txt", added, b"ok.txt", b""])
+
+    entries, unlisted = parse_raw_diff(output, committed_head=True)
+
+    assert [entry.path for entry in entries] == ["ok.txt"]
+    assert unlisted == [
+        UnlistedFile(name=b"x/../big.txt", objects=(blob,), leaves_folder=True),
+        UnlistedFile(name=b"raw-\xff.txt", objects=(blob,)),
+    ]
+    assert unrepresentable_names(unlisted) == 1

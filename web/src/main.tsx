@@ -1,3 +1,5 @@
+import { RateLimitBanner } from "@/components/RateLimitBanner";
+import { ServerRestartBanner } from "@/components/ServerRestartBanner";
 import { appConfig } from "./appConfig";
 import { IdentityAwareSidebarDataProvider } from "./hooks/useSidebarData";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -18,7 +20,7 @@ import { getBasePath, withBasePath } from "./lib/basePath";
 import { resolveServerInfo, type ServerInfo } from "./lib/capabilities";
 import { CapabilitiesProvider } from "./lib/CapabilitiesContext";
 import { ExtensionProvider } from "./extensions/ExtensionProvider";
-import { createBootServerInfo, withBootTimeout } from "./lib/bootCapabilities";
+import { createBootServerInfo, followServerInfo, withBootTimeout } from "./lib/bootCapabilities";
 import { isLoginRedirectPending, resolveIdentity, setSessionHostResolver } from "./lib/identity";
 import { hideNativeChatTerminalBar } from "./lib/nativeChatTerminalBar";
 import { applyDesktopAppAttribute } from "./lib/desktopAppLayout";
@@ -137,15 +139,8 @@ const bootIdentityGate = withBootTimeout<string | null>(bootIdentity, null);
 
 function RootApp({ initialInfo }: { initialInfo: ServerInfo | "loading" }) {
   const [info, setInfo] = useState<ServerInfo | "loading">(initialInfo);
-  useEffect(() => {
-    let alive = true;
-    void bootServerInfo.settled.then((resolved) => {
-      if (alive) setInfo(resolved);
-    });
-    return () => {
-      alive = false;
-    };
-  }, []);
+  // A throttled boot read renders on the fallback until a retry answers.
+  useEffect(() => followServerInfo(bootServerInfo.settled, setInfo), []);
   useEffect(() => {
     if (info === "loading") return;
     if (info.branding?.app_name) document.title = info.branding.app_name;
@@ -165,6 +160,8 @@ function RootApp({ initialInfo }: { initialInfo: ServerInfo | "loading" }) {
       <QueryClientProvider client={queryClient}>
         <ExtensionProvider>
           <ThemeProvider>
+            <ServerRestartBanner />
+            <RateLimitBanner />
             <TooltipProvider>
               <ImageLightboxProvider>
                 <BrowserRouter basename={getBasePath() || undefined}>
