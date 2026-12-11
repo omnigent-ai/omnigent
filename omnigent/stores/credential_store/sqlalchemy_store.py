@@ -14,9 +14,10 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import Collection
 from typing import Any, cast
 
-from sqlalchemy import delete, select
+from sqlalchemy import and_, delete, select, tuple_, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -259,6 +260,117 @@ class CredentialStore:
             )
             return self._to_entity(row, with_secret=with_secret) if row is not None else None
 
+    def replace_if_metadata(
+        self,
+        user_id: str,
+        provider: str,
+        *,
+        expected_metadata: dict[str, Any],
+        metadata: dict[str, Any],
+        secret: dict[str, Any] | None = None,
+        account_id: str = "",
+    ) -> bool:
+        """Write *metadata*, and *secret* when given, only while the stored metadata
+        equals *expected_metadata*.
+
+        The write is one conditional ``UPDATE`` on the stored text, so of several
+        callers, in any process, that expect the same metadata, exactly one succeeds.
+        Returns ``False`` when the row is gone or its metadata has changed.
+        """
+        workspace_id = current_workspace_id()
+        secret_enc = None
+        if secret is not None:
+            context = _enc_context(workspace_id, user_id, provider, account_id)
+            secret_enc = self._cipher.encrypt(json.dumps(secret), context=context)
+            _check_encrypted_size(secret_enc, self._engine.dialect.name)
+        values: dict[str, Any] = {"metadata_json": json.dumps(metadata), "updated_at": now_epoch()}
+        if secret_enc is not None:
+            values["secret_enc"] = secret_enc
+
+        def write(session: Session) -> bool:
+            require_active_account(session, user_id)
+            condition = self._metadata_condition(
+                session, workspace_id, user_id, provider, account_id, expected_metadata
+            )
+            if condition is None:
+                return False
+            result = cast(
+                CursorResult[tuple[object]],
+                session.execute(
+                    update(SqlConnection)
+                    .where(condition)
+                    .values(**values)
+                    .execution_options(synchronize_session=False)
+                ),
+            )
+            return result.rowcount == 1
+
+        return run_write_transaction(
+            self._session_immediate, "replace_connection_if_unchanged", write
+        )
+
+    def delete_if_metadata(
+        self,
+        user_id: str,
+        provider: str,
+        *,
+        expected_metadata: dict[str, Any],
+        account_id: str = "",
+    ) -> bool:
+        """Delete the connection only while its metadata equals *expected_metadata*."""
+        workspace_id = current_workspace_id()
+
+        def write(session: Session) -> bool:
+            condition = self._metadata_condition(
+                session, workspace_id, user_id, provider, account_id, expected_metadata
+            )
+            if condition is None:
+                return False
+            result = cast(
+                CursorResult[tuple[object]],
+                session.execute(
+                    delete(SqlConnection)
+                    .where(condition)
+                    .execution_options(synchronize_session=False)
+                ),
+            )
+            return result.rowcount == 1
+
+        return run_write_transaction(
+            self._session_immediate, "delete_connection_if_unchanged", write
+        )
+
+    @staticmethod
+    def _metadata_condition(
+        session: Session,
+        workspace_id: int,
+        user_id: str,
+        provider: str,
+        account_id: str,
+        expected_metadata: dict[str, Any],
+    ) -> Any:
+        """The row's key plus its current metadata text, if that metadata is the expected one."""
+        stored = session.execute(
+            select(SqlConnection.metadata_json).where(
+                SqlConnection.workspace_id == workspace_id,
+                SqlConnection.user_id == user_id,
+                SqlConnection.provider == provider,
+                SqlConnection.account_id == account_id,
+            )
+        ).first()
+        if stored is None or (_safe_json_obj(stored[0]) or {}) != expected_metadata:
+            return None
+        text = stored[0]
+        return and_(
+            SqlConnection.workspace_id == workspace_id,
+            SqlConnection.user_id == user_id,
+            SqlConnection.provider == provider,
+            SqlConnection.account_id == account_id,
+            SqlConnection.metadata_json.is_(None)
+            if text is None
+            else SqlConnection.metadata_json == text,
+        )
+
     def delete(self, user_id: str, provider: str, *, account_id: str = "") -> bool:
         """Remove a user's connection for *provider*. Returns ``True`` if a row went."""
 
@@ -292,6 +404,33 @@ class CredentialStore:
                 .all()
             )
             return [self._to_entity(r, with_secret=False) for r in rows]
+
+    def list_keys_page(
+        self,
+        providers: Collection[str],
+        *,
+        after: tuple[int, str, str, str] | None = None,
+        limit: int = 100,
+    ) -> list[tuple[int, str, str, str]]:
+        """One page of ``(workspace_id, user_id, provider, account_id)`` across workspaces.
+
+        Keys only, in primary-key order, for *providers*; pass a page's last key as
+        *after* for the next. For background sweeps that act on each connection.
+        """
+        if not providers:
+            return []
+        key = (
+            SqlConnection.workspace_id,
+            SqlConnection.user_id,
+            SqlConnection.provider,
+            SqlConnection.account_id,
+        )
+        with self._session("list_connection_keys_for_sweep") as session:
+            stmt = select(*key).where(SqlConnection.provider.in_(sorted(providers)))
+            if after is not None:
+                stmt = stmt.where(tuple_(*key) > after)
+            rows = session.execute(stmt.order_by(*key).limit(limit)).all()
+            return [(row[0], row[1], row[2], row[3]) for row in rows]
 
     def list_all(self, *, provider: str | None = None) -> list[ProviderConnection]:
         """All connections (metadata only), optionally filtered by *provider* — tests/admin."""

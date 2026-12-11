@@ -90,7 +90,9 @@ Example catalog entry:
 
 `auth` is `none`, `bearer`, `oauth`, `github` or `databricks`. `connected` means a
 connection record exists (or auth is unnecessary), not that all tool calls will
-succeed. The test endpoint lists tools; it does not prove invocation permissions.
+succeed. For an OAuth grant whose access token has expired, the catalog refreshes it
+first, waiting at most 5 seconds; a refresh still running after that keeps the
+stored state. The test endpoint lists tools; it does not prove invocation permissions.
 No URLs, access tokens or refresh tokens are returned. Bearer tokens must be
 nonempty, at most 16,000 characters and contain no whitespace.
 
@@ -199,7 +201,32 @@ TEXT limit of 65,535 bytes, checked before writing. Other databases retain their
 existing capacity. Failed updates retain the previous grant.
 OAuth connection failures return to the UI as sign-in errors, with the storage-limit
 diagnosis in the server log. A refresh response that omits a refresh token or returns
-null keeps the existing refresh token.
+null keeps the existing refresh token. A refresh the provider refuses (`invalid_grant`,
+or HTTP 400 or 401 with no error code) deletes the grant, so the account shows as
+disconnected until the user signs in again; other failures keep it. When the MCP
+server returns HTTP 401 for an unexpired access token, the registry refreshes it once
+without retrying the call, and concurrent rejections of the same token share that
+refresh.
+
+Server replicas share each refresh too. Before refreshing, a replica writes a
+`refresh_claim` (a random id and an expiry 60 seconds out) into the grant's metadata
+with a write that succeeds only while the metadata is what it read, so exactly one
+replica claims it. The claimant saves the new tokens and clears the claim with the same
+kind of write, and deletes a refused grant only while its claim is still there. Other
+replicas re-read the grant every half second, for up to 25 seconds, and use the new
+token. A failed refresh clears its claim; a crashed replica's claim expires.
+
+With the `mcp_grant_sweep` feature on, each server replica also checks every stored
+grant of the registry's OAuth services in the background, every
+`grant_sweep_interval_s` seconds (default 900, at least 60), set at the top level of
+the registry config. Each grant gets one MCP `initialize`, which refreshes it first
+when expired and once on a 401, so a grant the provider refuses is deleted before
+anyone opens the catalog. Grants are checked one at a time in primary-key pages of
+100, across workspaces. Replicas start at a random point in the first interval and
+jitter later ones. Before checking a grant, a replica writes `swept_at` into its
+metadata with the same conditional write as a refresh claim, and skips a grant swept
+less than half an interval ago or one with a live `refresh_claim`. So each grant gets
+about one check per interval, however many replicas run.
 
 ## Sessions the server creates
 

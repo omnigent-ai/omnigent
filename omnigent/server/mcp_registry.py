@@ -54,6 +54,51 @@ class McpUpstreamError(ConnectionError):
         self.status_code = status_code
 
 
+class McpGrantRejectedError(ConnectionError):
+    """The provider refused a stored grant, so reconnecting is the only way forward."""
+
+
+class McpSignInExpiredError(ConnectionError):
+    """The user's stored grant was refused and deleted; they must sign in again."""
+
+    def __init__(self) -> None:
+        super().__init__("MCP sign-in expired; reconnect this account in Settings > MCP")
+
+
+# A status read waits this long for a refresh, which keeps running if it takes longer.
+CONNECTION_CHECK_TIMEOUT_SECONDS = 5.0
+
+# Metadata key of a replica's claim on refreshing a grant, and how long a claim lasts:
+# longer than one token exchange, so only a crashed replica's claim ever expires.
+REFRESH_CLAIM_KEY = "refresh_claim"
+REFRESH_CLAIM_SECONDS = 60.0
+# How long a replica waits for another one's refresh, and how often it re-reads.
+REFRESH_WAIT_SECONDS = 25.0
+REFRESH_POLL_SECONDS = 0.5
+
+
+def refresh_claim_active(metadata: dict[str, Any]) -> bool:
+    """Whether some replica is refreshing the grant with this metadata now."""
+    claim = metadata.get(REFRESH_CLAIM_KEY)
+    if not isinstance(claim, dict):
+        return False
+    until = claim.get("until")
+    return isinstance(until, int | float) and until > time.time()
+
+
+def _grant_rejected(response: httpx.Response) -> bool:
+    # RFC 6749 section 5.2: a revoked or expired refresh token is ``invalid_grant`` (400).
+    # A provider that sends no error code gets the same reading for 400 and 401.
+    if response.status_code not in {400, 401}:
+        return False
+    try:
+        body = response.json()
+    except ValueError:
+        return True
+    error = body.get("error") if isinstance(body, dict) else None
+    return error is None or error == "invalid_grant"
+
+
 def _upstream_error(exc: Exception) -> McpUpstreamError:
     # MCP's task groups wrap HTTP failures, sometimes alongside closed-stream errors.
     errors = [exc]
@@ -145,6 +190,8 @@ class McpService(BaseModel):
 class McpRegistryConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
     public_url: str | None = None
+    # Seconds between grant sweeps, when the mcp_grant_sweep feature is on.
+    grant_sweep_interval_s: int = Field(default=900, ge=60)
     services: list[McpService]
 
     @model_validator(mode="after")
@@ -201,6 +248,7 @@ class McpRegistry:
         self._locks: WeakValueDictionary[tuple[int, str, str], asyncio.Lock] = (
             WeakValueDictionary()
         )
+        self._background_refreshes: set[asyncio.Task[str | None]] = set()
         if any(s.auth in {"oauth", "bearer"} for s in config.services) and store is None:
             raise ValueError("MCP account connections require the existing KMS or Vault cipher")
         self.state_secret = os.environ.get("OMNIGENT_MCP_OAUTH_STATE_SECRET", "")
@@ -226,7 +274,40 @@ class McpRegistry:
             )
         return service.auth == "none"
 
-    async def token(self, service: McpService, user_id: str, app_state: Any) -> str | None:
+    async def check_connection(self, service: McpService, user_id: str, app_state: Any) -> bool:
+        """Whether *user_id* is connected, refreshing an expired OAuth grant to find out.
+
+        A refused grant is deleted, so this and later reads report the account as
+        signed out. A slow or failed refresh leaves the stored state as it was.
+        """
+        connected = await asyncio.to_thread(self.connected, service, user_id, app_state)
+        if not connected or not service.oauth:
+            return connected
+        refresh = asyncio.create_task(self.token(service, user_id, app_state))
+        self._background_refreshes.add(refresh)
+        refresh.add_done_callback(self._background_refreshes.discard)
+        try:
+            # Shielded: cancelling mid-refresh could lose a rotated refresh token.
+            await asyncio.wait_for(asyncio.shield(refresh), CONNECTION_CHECK_TIMEOUT_SECONDS)
+        except McpSignInExpiredError:
+            return False
+        except (ConnectionError, TimeoutError):
+            pass
+        return await asyncio.to_thread(self.connected, service, user_id, app_state)
+
+    async def token(
+        self,
+        service: McpService,
+        user_id: str,
+        app_state: Any,
+        *,
+        rejected_access_token: str | None = None,
+    ) -> str | None:
+        """Return the user's access token, refreshing it when expired or rejected.
+
+        *rejected_access_token* is one the MCP server refused before its expiry. It is
+        refreshed only while still stored, so concurrent rejections refresh once.
+        """
         if service.auth == "none":
             return None
         if service.auth in {"github", "databricks"}:
@@ -247,35 +328,117 @@ class McpRegistry:
         key = (current_workspace_id(), user_id, service.id)
         lock = self._locks.setdefault(key, asyncio.Lock())
         async with lock:
-            conn = await asyncio.to_thread(
-                self.store.get, user_id, f"mcp:{service.id}", with_secret=True
-            )
+            return await self._current_token(service, user_id, rejected_access_token)
+
+    async def _current_token(
+        self, service: McpService, user_id: str, rejected_access_token: str | None
+    ) -> str:
+        """The stored access token, refreshed when expired or rejected.
+
+        Replicas coordinate through a claim in the grant's metadata: one replica
+        refreshes, and the others wait for its result instead of spending the same
+        rotating refresh token.
+        """
+        assert self.store is not None
+        provider = f"mcp:{service.id}"
+        deadline = time.monotonic() + REFRESH_WAIT_SECONDS
+        waited = False
+        while True:
+            conn = await asyncio.to_thread(self.store.get, user_id, provider, with_secret=True)
             if conn is None or not conn.secret or not conn.secret.get("access_token"):
+                if waited:
+                    # The replica we waited for found the grant refused and deleted it.
+                    raise McpSignInExpiredError()
                 raise ConnectionError("Connect this MCP account in Settings > MCP")
-            expiry = conn.metadata.get("expires_at")
-            if service.oauth and expiry is not None and float(expiry) <= time.time() + 30:
-                refresh = conn.secret.get("refresh_token")
-                if not refresh:
-                    raise ConnectionError("Reconnect this MCP account in Settings > MCP")
-                tokens = await self.exchange(
-                    service, {"grant_type": "refresh_token", "refresh_token": refresh}
-                )
-                if tokens.get("refresh_token") is None:
-                    tokens["refresh_token"] = refresh
-                try:
-                    updated = await asyncio.to_thread(
-                        self.store.update_secret,
-                        user_id,
-                        f"mcp:{service.id}",
-                        secret=tokens,
-                        metadata=self.metadata(tokens),
-                    )
-                except SecretTooLargeError as exc:
-                    raise ConnectionError(str(exc)) from None
-                if not updated:
-                    raise ConnectionError("MCP account disconnected")
-                return str(tokens["access_token"])
-            return str(conn.secret["access_token"])
+            access_token = str(conn.secret["access_token"])
+            metadata = dict(conn.metadata)
+            expiry = metadata.get("expires_at")
+            expired = expiry is not None and float(expiry) <= time.time() + 30
+            if not service.oauth or not (expired or rejected_access_token == access_token):
+                return access_token
+            if refresh_claim_active(metadata):
+                if time.monotonic() >= deadline:
+                    raise ConnectionError("MCP sign-in is being refreshed; try again")
+                waited = True
+                await asyncio.sleep(REFRESH_POLL_SECONDS)
+                continue
+            refreshed = await self._refresh(service, user_id, conn.secret, metadata)
+            if refreshed is not None:
+                return refreshed
+            # Another replica claimed the grant first; wait for its result.
+
+    async def _refresh(
+        self,
+        service: McpService,
+        user_id: str,
+        secret: dict[str, Any],
+        metadata: dict[str, Any],
+    ) -> str | None:
+        """Refresh under a claim; ``None`` when another replica claimed the grant first."""
+        assert self.store is not None
+        provider = f"mcp:{service.id}"
+        refresh = secret.get("refresh_token")
+        if not refresh:
+            raise ConnectionError("Reconnect this MCP account in Settings > MCP")
+        unclaimed = {key: value for key, value in metadata.items() if key != REFRESH_CLAIM_KEY}
+        claimed = {
+            **unclaimed,
+            REFRESH_CLAIM_KEY: {
+                "id": secrets.token_hex(8),
+                "until": time.time() + REFRESH_CLAIM_SECONDS,
+            },
+        }
+        if not await asyncio.to_thread(
+            self.store.replace_if_metadata,
+            user_id,
+            provider,
+            expected_metadata=metadata,
+            metadata=claimed,
+        ):
+            return None
+
+        async def release() -> None:
+            await asyncio.to_thread(
+                self.store.replace_if_metadata,
+                user_id,
+                provider,
+                expected_metadata=claimed,
+                metadata=unclaimed,
+            )
+
+        try:
+            tokens = await self.exchange(
+                service, {"grant_type": "refresh_token", "refresh_token": refresh}
+            )
+        except McpGrantRejectedError:
+            # The grant can never work again. Delete it, unless a reconnect replaced it,
+            # so Settings and the session's /mcp list show "Sign-in required".
+            if await asyncio.to_thread(
+                self.store.delete_if_metadata, user_id, provider, expected_metadata=claimed
+            ):
+                _logger.info("Dropped a rejected MCP grant", extra={"mcp_service": service.id})
+            raise McpSignInExpiredError() from None
+        except Exception:
+            await release()
+            raise
+        if tokens.get("refresh_token") is None:
+            tokens["refresh_token"] = refresh
+        try:
+            saved = await asyncio.to_thread(
+                self.store.replace_if_metadata,
+                user_id,
+                provider,
+                expected_metadata=claimed,
+                metadata={**unclaimed, **self.metadata(tokens)},
+                secret=tokens,
+            )
+        except SecretTooLargeError as exc:
+            await release()
+            raise ConnectionError(str(exc)) from None
+        if not saved:
+            # Disconnected or reconnected while refreshing: keep what is stored now.
+            raise ConnectionError("MCP account disconnected")
+        return str(tokens["access_token"])
 
     @staticmethod
     def metadata(tokens: dict[str, Any]) -> dict[str, Any]:
@@ -311,6 +474,8 @@ class McpRegistry:
                 "MCP authorization could not reach the provider; try again"
             ) from None
         if response.status_code != 200:
+            if data.get("grant_type") == "refresh_token" and _grant_rejected(response):
+                raise McpGrantRejectedError("MCP authorization failed; reconnect the account")
             raise ConnectionError("MCP authorization failed; reconnect the account")
         try:
             tokens = response.json()
@@ -344,7 +509,9 @@ class McpRegistry:
         *,
         tool: str | None = None,
         arguments: dict[str, Any] | None = None,
+        initialize_only: bool = False,
     ) -> Any:
+        """Call *tool*, list the approved tools, or with *initialize_only* just check access."""
         service = self.service(service_id, user_id)
         if tool is not None and tool not in service.tools:
             raise ConnectionError("Tool is not allowed by the MCP registry")
@@ -368,6 +535,8 @@ class McpRegistry:
                     ClientSession(read, write) as session,
                 ):
                     await session.initialize()
+                    if initialize_only:
+                        return None
                     if tool is not None:
                         return await session.call_tool(tool, arguments or {})
                     tools = []
@@ -390,7 +559,22 @@ class McpRegistry:
                 failure.kind,
                 failure.status_code,
             )
+            if failure.status_code == 401 and service.oauth and token:
+                await self._refresh_rejected(service, user_id, app_state, token)
             raise failure from None
+
+    async def _refresh_rejected(
+        self, service: McpService, user_id: str, app_state: Any, access_token: str
+    ) -> None:
+        """Refresh a token the server refused early; raise if the user must sign in again."""
+        try:
+            await self.token(service, user_id, app_state, rejected_access_token=access_token)
+        except McpSignInExpiredError:
+            # Raised while handling a transport error, which may carry credentials.
+            raise McpSignInExpiredError() from None
+        except ConnectionError:
+            # Only a refused grant changes what the user must do; report the 401 itself.
+            pass
 
 
 def build_mcp_registry_from_env(db_uri: str) -> McpRegistry | None:

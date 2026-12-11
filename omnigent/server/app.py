@@ -146,6 +146,7 @@ from omnigent.server.fork_environment_instructions import ForkEnvironmentInstruc
 from omnigent.server.managed_hosts import ManagedSandboxDeployment
 from omnigent.server.managed_sandbox_reaper import ManagedSandboxReaper
 from omnigent.server.mcp_gateway import McpGatewayBackend
+from omnigent.server.mcp_grant_sweep import McpGrantSweep
 from omnigent.server.mcp_pool import ServerMcpPool
 from omnigent.server.openapi_request_bodies import (
     SESSION_CREATE_BODY_MODELS,
@@ -3189,6 +3190,24 @@ def create_app(
                 app_inst.state.managed_sandbox_reaper = managed_sandbox_reaper
                 await managed_sandbox_reaper.start()
 
+        # No loop at all unless some identity could turn the sweep on.
+        mcp_grant_sweep: McpGrantSweep | None = None
+        if (
+            mcp_registry is not None
+            and any(service.oauth for service in mcp_registry.services.values())
+            and app_inst.state.feature_flags.may_be_enabled(Feature.MCP_GRANT_SWEEP)
+        ):
+            mcp_grant_sweep = McpGrantSweep(
+                registry=mcp_registry,
+                app_state=app_inst.state,
+                enabled=lambda: deployment_gate_enabled(
+                    lambda: app_inst.state.feature_flags.enabled(Feature.MCP_GRANT_SWEEP),
+                    "mcp_grant_sweep",
+                ),
+            )
+            await mcp_grant_sweep.start()
+        app_inst.state.mcp_grant_sweep = mcp_grant_sweep
+
         session_pull_requests.install_refresher(pull_request_refresher)
         install_background_title_coordinator(background_title_coordinator)
         # Reads only for forks, so other sessions' inits need no worker thread.
@@ -3303,6 +3322,8 @@ def create_app(
                 scheduled_task_scheduler.stop()
             if managed_sandbox_reaper is not None:
                 await managed_sandbox_reaper.shutdown()
+            if mcp_grant_sweep is not None:
+                await mcp_grant_sweep.shutdown()
             metrics_publish_task.cancel()
             with suppress(asyncio.CancelledError):
                 await metrics_publish_task

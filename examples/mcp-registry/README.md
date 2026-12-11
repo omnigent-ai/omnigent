@@ -287,6 +287,7 @@ admin database/UI. Settings shows users only the entries they can access.
 | Field | Purpose |
 | --- | --- |
 | `public_url` | External Omnigent base URL used for OAuth callbacks; HTTPS except localhost. |
+| `grant_sweep_interval_s` | Optional seconds between background checks of stored OAuth grants (default 900, at least 60). Used only with the `mcp_grant_sweep` feature on. |
 | `services[].id` | Stable service key, also used in agent bundles and `service__tool` names. |
 | `url` | Administrator-approved Streamable HTTP MCP destination. |
 | `tools` | Required, nonempty list of allowed upstream tool names. |
