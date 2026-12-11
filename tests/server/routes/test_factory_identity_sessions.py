@@ -3690,7 +3690,7 @@ async def test_codex_default_saves_as_default_and_launches_as_approve_for_me(
     assert read.status_code == 200, read.text
     body = read.json()
     assert body["saved_permission_mode"] == "default"
-    # The view's effective mode is the one the launch's argument builder produces.
+    # Launch maps the codex default to approve-for-me, the mode the role runs in.
     from omnigent.factory.role_launch import role_permission_args
     from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
 
