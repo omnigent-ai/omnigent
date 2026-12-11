@@ -3,6 +3,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import type * as CapabilitiesModule from "@/lib/CapabilitiesContext";
+import { factoryKeys } from "@/lib/factoryApi";
 import type * as FactoryApiModule from "@/lib/factoryApi";
 import type { Host } from "@/hooks/useHosts";
 import { usePaletteCommandsStore } from "@/store/paletteCommands";
@@ -84,11 +85,14 @@ const projectServerInfo = {
   sandbox_providers: ["modal", "daytona"],
 };
 
-function projectButton(hostId: string | null, hosts: Host[] = [], inPalette = false) {
+function projectButton(
+  hostId: string | null,
+  hosts: Host[] = [],
+  inPalette = false,
+  client = new QueryClient({ defaultOptions: { queries: { retry: false } } }),
+) {
   return (
-    <QueryClientProvider
-      client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
-    >
+    <QueryClientProvider client={client}>
       <TooltipProvider>
         <NewProjectButton
           onCreated={mocks.onCreated}
@@ -102,11 +106,12 @@ function projectButton(hostId: string | null, hosts: Host[] = [], inPalette = fa
   );
 }
 
-function renderButton(hosts: Host[] = [], inPalette = false) {
-  const view = render(projectButton("host_1", hosts, inPalette));
+function renderButton(hosts: Host[] = [], inPalette = false, client?: QueryClient) {
+  const view = render(projectButton("host_1", hosts, inPalette, client));
   fireEvent.click(screen.getByRole("button", { name: "New project" }));
   return {
-    rerenderHost: (hostId: string | null) => view.rerender(projectButton(hostId, hosts, inPalette)),
+    rerenderHost: (hostId: string | null) =>
+      view.rerender(projectButton(hostId, hosts, inPalette, client)),
   };
 }
 
@@ -845,12 +850,12 @@ describe("Factory during project creation", () => {
     });
   }
 
-  function offerFactory() {
+  function offerFactory(client?: QueryClient) {
     mocks.serverInfo = {
       features: { factory: true },
       factory_project_runtime_validation: true,
     };
-    renderButton();
+    renderButton([], false, client);
     chooseName();
     chooseWorkspace();
   }
@@ -943,19 +948,13 @@ describe("Factory during project creation", () => {
           const { pathname } = new URL(String(input), "http://localhost");
           const method = init?.method ?? "GET";
           requests.push(`${method} ${pathname}`);
-          if (method === "GET" && pathname === "/v1/projects/new-project/identities") {
-            const page = { object: "list", data: [{ id: "lead_1", is_lead: true }] };
-            return new Response(
-              JSON.stringify({ ...page, has_more: false, router_identity_id: null }),
-            );
-          }
           if (
             method === "POST" &&
-            pathname === "/v1/projects/new-project/identities/lead_1/session"
+            pathname === "/v1/projects/new-project/identities/orchestrator/session"
           ) {
             const reply =
               startStatus === 200
-                ? { identity_id: "lead_1", session_id: "conv_lead", created: true }
+                ? { identity_id: "orchestrator", session_id: "conv_lead", created: true }
                 : {
                     error: {
                       code: "factory_role_agent_required",
@@ -972,14 +971,21 @@ describe("Factory during project creation", () => {
           );
         }),
       );
-      offerFactory();
+      const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      const identitiesKey = factoryKeys.identities("new-project");
+      queryClient.setQueryData(identitiesKey, { data: [], has_more: false });
+      offerFactory(queryClient);
       fireEvent.click(screen.getByTestId("new-project-confirm"));
       await waitFor(() => expect(mocks.onCreated).toHaveBeenCalledWith("Garden"));
       expect(mocks.setFactoryEnabled).toHaveBeenCalledExactlyOnceWith("new-project", true);
       await waitFor(() =>
-        expect(requests).toContain("POST /v1/projects/new-project/identities/lead_1/session"),
+        expect(requests).toContain("POST /v1/projects/new-project/identities/orchestrator/session"),
       );
       expect(requests.filter((request) => request.startsWith("POST"))).toHaveLength(1);
+      // A started Lead marks the identities list stale so the Team panel refetches it.
+      await waitFor(() =>
+        expect(queryClient.getQueryState(identitiesKey)?.isInvalidated).toBe(startStatus === 200),
+      );
       expect(screen.queryByRole("alert")).toBeNull();
       expect(screen.queryByRole("dialog", { name: "New project" })).toBeNull();
     },

@@ -1569,16 +1569,6 @@ export function stopIdentitySession(
   return request(identityPath(projectId, identityId, "/session/stop"), { method: "POST" }, true);
 }
 
-/**
- * Start the project's Lead session. The start route returns the live session when one
- * exists, so a repeated enable reuses it instead of starting another.
- */
-export async function startLeadSession(projectId: string): Promise<void> {
-  const page = await listIdentities(projectId);
-  const lead = page.data.find((identity) => identity.is_lead);
-  if (lead) await startIdentitySession(projectId, lead.id);
-}
-
 /** Route project events to a role; null restores the server's default. */
 export function setFactoryRouter(
   projectId: string,
