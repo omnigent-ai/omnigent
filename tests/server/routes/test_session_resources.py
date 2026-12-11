@@ -61,6 +61,7 @@ from omnigent.stores.host_store import HostStore
 from tests._helpers.polling import poll_until_async
 from tests.budgets import budget
 from tests.debug_log_helpers import capture_debug_rows
+from tests.server.helpers import SessionStreamCollector, start_session_stream_collector
 from tests.server.routes.test_shell_permission_gate import _StubPermissionStore
 
 
@@ -2322,18 +2323,28 @@ async def test_transfer_terminal_surfaces_a_runner_conflict_as_409(
     assert fake_runner.calls == [("POST", path)]
 
 
+async def _next_resource_event(events: SessionStreamCollector) -> dict[str, Any]:
+    """The next ``session.resource.*`` event a live subscriber receives."""
+    while True:
+        event = await events.queue.get()
+        if str(event.get("type", "")).startswith("session.resource."):
+            return event
+
+
 @pytest.mark.asyncio
 async def test_a_cancelled_terminal_transfer_still_announces_the_terminal_on_both_sessions(
     client: httpx.AsyncClient,
     app: FastAPI,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Cancelling a transfer mid-announcement still records it on both sessions.
+    """A transfer announces both sides at once and records both, even if cancelled.
 
-    The source's ``deleted`` event and the target's ``created`` event are appended in
-    worker threads. A request cancelled while the first append runs must still
-    publish and persist both, in that order, before the cancellation propagates, as
-    the back-to-back synchronous calls did. Otherwise the target never learns it owns
+    The source's ``deleted`` event and the target's ``created`` event go out back to
+    back on the loop, as the synchronous calls did, so no other request's event can
+    land between them; then both are appended in one worker call. Live subscribers
+    of both sessions must get both events while the source's append is still held,
+    and a request cancelled during the appends must still persist both, in order,
+    before the cancellation propagates. Otherwise the target never learns it owns
     the terminal.
     """
     source_id = "79b22ebd2309e48fdeb450c65611d51b"
@@ -2349,10 +2360,6 @@ async def test_a_cancelled_terminal_transfer_still_announces_the_terminal_on_bot
         "metadata": {"terminal_name": "bash", "session_key": "s1", "running": True},
     }
     set_runner_router(_FakeRunnerRouter(_FakeRunnerClient(payload=terminal)))  # type: ignore[arg-type]
-    published: list[tuple[str, str]] = []
-    monkeypatch.setattr(
-        session_stream, "publish", lambda sid, event: published.append((sid, event["type"]))
-    )
     entered, release = threading.Event(), threading.Event()
     append = store.append
 
@@ -2363,32 +2370,47 @@ async def test_a_cancelled_terminal_transfer_still_announces_the_terminal_on_bot
         return append(conversation_id, items, **kwargs)
 
     monkeypatch.setattr(store, "append", _held_source_append)
-
-    transfer = asyncio.create_task(
-        client.post(
-            f"/v1/sessions/{source_id}/resources/terminals/terminal_bash_s1/transfer",
-            json={"target_session_id": target_id},
+    source_events = await start_session_stream_collector(source_id)
+    target_events = await start_session_stream_collector(target_id)
+    try:
+        transfer = asyncio.create_task(
+            client.post(
+                f"/v1/sessions/{source_id}/resources/terminals/terminal_bash_s1/transfer",
+                json={"target_session_id": target_id},
+            )
         )
-    )
-    assert await asyncio.to_thread(entered.wait, 30), "the source append never started"
-    transfer.cancel()
-    await asyncio.sleep(0.1)  # Let the cancellation reach the handler first.
-    release.set()
-    with pytest.raises(asyncio.CancelledError):
-        await transfer
+        try:
+            assert await asyncio.to_thread(entered.wait, 30), "the source append never started"
+            # Both announcements are out while the first append is still held.
+            deleted = await asyncio.wait_for(_next_resource_event(source_events), 5)
+            created = await asyncio.wait_for(_next_resource_event(target_events), 5)
+            assert (deleted["type"], deleted["resource_id"]) == (
+                "session.resource.deleted",
+                "terminal_bash_s1",
+            )
+            assert (created["type"], created["resource"]["id"]) == (
+                "session.resource.created",
+                "terminal_bash_s1",
+            )
+            transfer.cancel()
+            await asyncio.sleep(0.1)  # Let the cancellation reach the handler first.
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await transfer
+    finally:
+        await source_events.stop()
+        await target_events.stop()
 
-    announced = [(sid, kind) for sid, kind in published if kind.startswith("session.resource.")]
     persisted = [
         (item.response_id, item.data.event_type)
         for item in store.appended_items
         if item.type == "resource_event"
     ]
-    expected = [
+    assert persisted == [
         (source_id, "session.resource.deleted"),
         (target_id, "session.resource.created"),
     ]
-    assert announced == expected
-    assert persisted == expected
 
 
 @pytest.mark.asyncio

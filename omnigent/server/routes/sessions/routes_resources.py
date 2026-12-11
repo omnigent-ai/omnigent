@@ -121,10 +121,12 @@ from omnigent.server.routes._sessions.helpers import (
     _get_runner_client_for_resource_access,
     _if_none_match_matches,
     _load_agent_spec_for_session,
+    _persist_resource_event,
     _proxy_get_session_resources_to_runner,
     _publish_and_persist_resource_event,
     _publish_and_persist_resource_event_off_loop,
     _publish_changed_files_invalidated,
+    _publish_resource_event,
     _raise_if_runner_session_agent_missing,
     _raise_if_session_agent_missing_payload,
     _read_upload_capped,
@@ -2129,26 +2131,26 @@ def register_resources_routes(
                 conv.git_branch,
             )
 
-        async def _announce_transfer() -> None:
-            await _publish_and_persist_resource_event_off_loop(
-                session_id,
-                "session.resource.deleted",
-                resource_id=terminal_id,
-                resource_type="terminal",
-                conversation_store=conversation_store,
-            )
-            await _publish_and_persist_resource_event_off_loop(
-                target_session_id,
-                "session.resource.created",
-                resource_id=payload.get("id", ""),
-                resource_type="terminal",
-                conversation_store=conversation_store,
-                resource=payload,
-            )
+        # Announce both sides back to back on the loop, as the synchronous calls
+        # did, so no other request's event can land between them. Then append both
+        # in one joined worker call: a request cancelled during the appends still
+        # records the transfer on both sessions.
+        source_item = _publish_resource_event(
+            session_id, "session.resource.deleted", terminal_id, "terminal", None
+        )
+        target_item = _publish_resource_event(
+            target_session_id,
+            "session.resource.created",
+            payload.get("id", ""),
+            "terminal",
+            payload,
+        )
 
-        # Joined as one unit, as the back-to-back synchronous calls were: a request
-        # cancelled during the source's append still announces the target's terminal.
-        await await_joined(_announce_transfer())
+        def _persist_transfer() -> None:
+            _persist_resource_event(session_id, source_item, conversation_store)
+            _persist_resource_event(target_session_id, target_item, conversation_store)
+
+        await to_thread_joined(_persist_transfer)
         return payload
 
     @router.delete(
