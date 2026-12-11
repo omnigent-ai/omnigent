@@ -65,9 +65,26 @@ function wideEnough(): boolean {
   return window.matchMedia(FLOATING_PANES_QUERY).matches;
 }
 
+function useWideEnough(): boolean {
+  return useSyncExternalStore(subscribeToWidth, wideEnough, () => false);
+}
+
 /** Whether the panes float in this window now: the flag on, and 48rem or wider. */
 export function useFloatingPanesShown(): boolean {
   const floatingPanes = useFloatingPanes();
-  const wide = useSyncExternalStore(subscribeToWidth, wideEnough, () => false);
-  return floatingPanes && wide;
+  return useWideEnough() && floatingPanes;
+}
+
+/**
+ * Whether the floating design's controls and behavior apply: wherever its panes can float,
+ * whichever Pane corners this device chose. Corners change only the styling.
+ */
+export function useFloatingLayout(): boolean {
+  return usePaneCorners().available;
+}
+
+/** {@link useFloatingLayout} in this window now: 48rem or wider, where the panes could float. */
+export function useFloatingLayoutShown(): boolean {
+  const available = useFloatingLayout();
+  return useWideEnough() && available;
 }

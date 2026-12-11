@@ -39,7 +39,7 @@ import { cn } from "@/lib/utils";
 import { PANE_ZOOM_LABELS, paneCommandLabel } from "../paneCommandTable";
 import { MOVE_PANE_LABEL, NO_ROOM_TO_MOVE_REASON } from "../paneMove";
 import type { PaneMenuChoice } from "./paneMenu";
-import { useFloatingPanes } from "../useFloatingPanes";
+import { useFloatingLayout } from "../useFloatingPanes";
 import {
   PANE_STRIP_GRIP_ATTRIBUTE,
   type PaneStripZone,
@@ -264,8 +264,8 @@ export function PaneTitleStrip({
   held = false,
 }: PaneTitleStripProps) {
   const movable = onDragStart !== undefined;
-  // With floating panes only the title moves the pane; the rest of the row's space maximizes it.
-  const titleGrip = useFloatingPanes();
+  // In the floating design only the title moves the pane; the rest of the row's space maximizes it.
+  const titleGrip = useFloatingLayout();
   // A movable pane's title is the grip it's dragged by; a compact row's is its icon alone, while
   // the row has room for it.
   const gripShown = movable && layout.icon;
