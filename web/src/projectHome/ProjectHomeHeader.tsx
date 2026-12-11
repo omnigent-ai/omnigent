@@ -198,10 +198,10 @@ export function ProjectHomeHeaderActions({ projectName }: { projectName: string 
       {projectId === null && <ProjectBoardSearch label={searchLabel} />}
       {projectId !== null && (
         <>
-          {boardOpen && (
+          {/* Wider screens open the Lead from the board's tool rail, which phones don't show. */}
+          {boardOpen && isMobile && (
             <ProjectLeadButton
               projectId={projectId}
-              compact={isMobile}
               onOpen={() => useProjectComposerStore.getState().setOpen(false)}
             />
           )}

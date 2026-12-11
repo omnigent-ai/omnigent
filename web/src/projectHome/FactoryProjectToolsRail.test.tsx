@@ -4,7 +4,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes, useLocation, useSearchParams } from "react-router-dom";
-import { afterEach, expect, it } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { factoryKeys } from "@/lib/factoryApi";
 import { FactoryProjectToolsRail, availableProjectTool } from "./FactoryProjectToolsRail";
@@ -40,7 +40,28 @@ function RailJourney({
   );
 }
 
-afterEach(cleanup);
+const ROSTER = {
+  object: "list",
+  data: [{ id: "lead-role", name: "Lead", is_lead: true, active_session_id: SESSION_ID }],
+  next_cursor: null,
+};
+
+/** Answers the roster read the Lead button makes before opening; anything else is a 404. */
+function fakeServer(requests: string[] = []) {
+  return async (input: RequestInfo | URL) => {
+    const url = String(input);
+    requests.push(url);
+    return url.startsWith(`/v1/projects/${PROJECT_ID}/identities?`)
+      ? Response.json(ROSTER)
+      : Response.json({}, { status: 404 });
+  };
+}
+
+beforeEach(() => vi.stubGlobal("fetch", fakeServer()));
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+});
 
 it("opens the existing Lead URL from the rail, shows pressed state, and toggles it closed", async () => {
   const user = userEvent.setup();
@@ -68,7 +89,7 @@ it("opens the existing Lead URL from the rail, shows pressed state, and toggles 
   await user.hover(lead);
   expect(await screen.findByRole("tooltip")).toHaveTextContent("Lead chat");
   await user.click(lead);
-  expect(lead).toHaveAttribute("aria-pressed", "true");
+  await waitFor(() => expect(lead).toHaveAttribute("aria-pressed", "true"));
   expect(lead).toHaveAttribute("aria-controls", "project-session-panel");
   expect(screen.getByLabelText("Location")).toHaveTextContent(
     `/projects/Example?folder=notes&session=${SESSION_ID}`,
@@ -80,7 +101,7 @@ it("opens the existing Lead URL from the rail, shows pressed state, and toggles 
   expect(screen.getByLabelText("Location")).not.toHaveTextContent("session=");
   expect(screen.getByRole("tabpanel", { name: "Files" })).toBeVisible();
   await user.click(lead);
-  expect(lead).toHaveAttribute("aria-pressed", "true");
+  await waitFor(() => expect(lead).toHaveAttribute("aria-pressed", "true"));
   await user.keyboard("{Enter}");
   expect(lead).toHaveAttribute("aria-pressed", "false");
   expect(screen.getByLabelText("Location")).toHaveTextContent("/projects/Example?folder=notes");
@@ -139,57 +160,51 @@ it("preserves attention dots and reason labels for every tool, including Lead ch
   expect(screen.getByRole("tab", { name: "Team" })).toBeInTheDocument();
 });
 
-// Guards the Lead button's avatar: icon until the Lead is known, then the Lead's initials with no new requests.
-it("shows the Lead's avatar, falling back to the chat icon, without new requests", async () => {
+// Guards the Lead button's avatar: icon until the Lead is known, then the Lead's initials with no requests of its own.
+it("shows the Lead's avatar, falling back to the chat icon, without requests of its own", async () => {
   const user = userEvent.setup();
   const requests: string[] = [];
-  const realFetch = globalThis.fetch;
-  globalThis.fetch = (async (input: RequestInfo | URL) => {
-    requests.push(String(input));
-    return Response.json({}, { status: 404 });
-  }) as typeof fetch;
-  try {
-    const client = new QueryClient();
-    client.setQueryData(["projects"], [{ id: PROJECT_ID, name: "Example" }]);
-    const identitiesKey = factoryKeys.identities(PROJECT_ID);
+  vi.stubGlobal("fetch", fakeServer(requests));
+  // A fresh roster isn't re-read, so any request here would come from the avatar.
+  const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity } } });
+  client.setQueryData(["projects"], [{ id: PROJECT_ID, name: "Example" }]);
+  const identitiesKey = factoryKeys.identities(PROJECT_ID);
+  client.setQueryData(identitiesKey, {
+    data: [{ is_lead: true, active_session_id: SESSION_ID }],
+  });
+  render(
+    <QueryClientProvider client={client}>
+      <TooltipProvider delayDuration={0}>
+        <MemoryRouter initialEntries={["/projects/Example"]}>
+          <Routes>
+            <Route
+              path="/projects/:projectName"
+              element={<RailJourney attention={{ lead: "Needs response" }} />}
+            />
+          </Routes>
+        </MemoryRouter>
+      </TooltipProvider>
+    </QueryClientProvider>,
+  );
+  const lead = screen.getByRole("button", { name: "Lead chat: Needs response" });
+  expect(within(lead).queryByTestId("rail-lead-avatar")).toBeNull();
+  act(() => {
     client.setQueryData(identitiesKey, {
-      data: [{ is_lead: true, active_session_id: SESSION_ID }],
+      data: [{ id: "lead-role", name: "Lead", is_lead: true, active_session_id: SESSION_ID }],
     });
-    render(
-      <QueryClientProvider client={client}>
-        <TooltipProvider delayDuration={0}>
-          <MemoryRouter initialEntries={["/projects/Example"]}>
-            <Routes>
-              <Route
-                path="/projects/:projectName"
-                element={<RailJourney attention={{ lead: "Needs response" }} />}
-              />
-            </Routes>
-          </MemoryRouter>
-        </TooltipProvider>
-      </QueryClientProvider>,
-    );
-    const lead = screen.getByRole("button", { name: "Lead chat: Needs response" });
-    expect(within(lead).queryByTestId("rail-lead-avatar")).toBeNull();
-    act(() => {
-      client.setQueryData(identitiesKey, {
-        data: [{ id: "lead-role", name: "Lead", is_lead: true, active_session_id: SESSION_ID }],
-      });
-      client.setQueryData(["session", SESSION_ID], {
-        id: SESSION_ID,
-        harness: "claude-native",
-        agentName: "claude-native-ui",
-      });
+    client.setQueryData(["session", SESSION_ID], {
+      id: SESSION_ID,
+      harness: "claude-native",
+      agentName: "claude-native-ui",
     });
-    const avatar = await within(lead).findByTestId("rail-lead-avatar");
-    expect(avatar).toHaveTextContent("L");
-    expect(within(lead).getByTestId("attention-dot")).toBeInTheDocument();
-    expect(lead).toHaveAccessibleName("Lead chat: Needs response");
-    await user.click(lead);
-    expect(lead).toHaveAttribute("aria-pressed", "true");
-    expect(within(lead).getByTestId("rail-lead-avatar")).toBeInTheDocument();
-    expect(requests).toEqual([]);
-  } finally {
-    globalThis.fetch = realFetch;
-  }
+  });
+  const avatar = await within(lead).findByTestId("rail-lead-avatar");
+  expect(avatar).toHaveTextContent("L");
+  expect(within(lead).getByTestId("attention-dot")).toBeInTheDocument();
+  expect(lead).toHaveAccessibleName("Lead chat: Needs response");
+  await user.click(lead);
+  await waitFor(() => expect(lead).toHaveAttribute("aria-pressed", "true"));
+  expect(within(lead).getByTestId("rail-lead-avatar")).toBeInTheDocument();
+  // Only the open's own roster read; the avatar and its badge add none.
+  expect(requests).toEqual([`/v1/projects/${PROJECT_ID}/identities?limit=100`]);
 });

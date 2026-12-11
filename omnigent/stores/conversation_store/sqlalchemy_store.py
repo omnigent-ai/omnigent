@@ -3724,6 +3724,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         expected: str,
         status: str | None,
         expired_since: int | None = None,
+        created_at: int | None = None,
     ) -> bool:
         from omnigent.stores.automatic_updates import (
             EXPIRED_AUTOMATIC_LABEL,
@@ -3739,6 +3740,9 @@ class SqlAlchemyConversationStore(ConversationStore):
             SqlConversationItem.response_id == PENDING_INPUT_RESPONSE_ID,
             SqlConversationItem.status == encode_item_status(expected),
         )
+        if created_at is not None:
+            # The full primary key lets a created_at-partitioned table touch one partition.
+            match = (*match, SqlConversationItem.created_at == created_at)
         statement = (
             delete(SqlConversationItem).where(*match)
             if status is None
