@@ -1274,6 +1274,58 @@ async def test_a_list_survives_one_sealed_projects_key_failure(
 
 
 @pytest.mark.asyncio
+async def test_a_rename_of_a_sealed_project_survives_a_key_outage(
+    server: Any, db_uri: str, key_service: _CountingKeyService
+) -> None:
+    """A rename commits and returns 200 even when the sealed Factory settings cannot be opened,
+    since the response then shows only the plain Factory flags."""
+    client, _provider, _app = await server("factory")
+    project_id = await _project(client, db_uri)
+    await _set_mandate(client, project_id, "Kept through rename.")
+    clear_opened_settings_cache()
+    key_service.reset()
+    key_service.fail_decrypt = True
+    try:
+        renamed = await client.patch(
+            f"/v1/projects/{project_id}", json={"name": "Renamed project"}, headers=AS_ALICE
+        )
+    finally:
+        key_service.fail_decrypt = False
+    assert renamed.status_code == 200, renamed.text
+    assert renamed.json()["name"] == "Renamed project"
+    assert renamed.json()["config"]["factory"] == {"enabled": True}
+    with Session(get_or_create_engine(db_uri)) as session:
+        row = session.get(SqlProject, (0, project_id))
+        assert row is not None
+        assert row.name == "Renamed project"
+
+
+@pytest.mark.asyncio
+async def test_a_factory_settings_edit_still_fails_closed_during_a_key_outage(
+    server: Any, db_uri: str, key_service: _CountingKeyService
+) -> None:
+    """A Factory settings edit cannot open the sealed settings, so it is refused and the stored
+    settings stay as they were."""
+    client, _provider, _app = await server("factory")
+    project_id = await _project(client, db_uri)
+    await _set_mandate(client, project_id, "Before outage.")
+    before = _stored_text(db_uri, project_id)
+    clear_opened_settings_cache()
+    key_service.reset()
+    key_service.fail_decrypt = True
+    try:
+        edited = await client.patch(
+            f"/v1/projects/{project_id}/factory/settings",
+            json={"mandate": "During outage."},
+            headers=AS_ALICE,
+        )
+    finally:
+        key_service.fail_decrypt = False
+    assert edited.status_code == 503, edited.text
+    assert _stored_text(db_uri, project_id) == before
+
+
+@pytest.mark.asyncio
 async def test_a_config_write_with_factory_off_keeps_sealed_settings_without_a_key_call(
     server: Any, db_uri: str, key_service: _CountingKeyService
 ) -> None:

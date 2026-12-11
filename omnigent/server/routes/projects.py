@@ -73,24 +73,26 @@ def _to_response(
     }
 
 
+def _to_response_or_plain(project: Project, open_settings: bool) -> dict[str, Any]:
+    """Convert a project; if its sealed Factory settings cannot be opened, keep only its plain
+    Factory flags, so a key failure does not fail an ordinary project read or edit."""
+    try:
+        return _to_response(project, open_settings=open_settings)
+    except (EnvelopeCipherUnavailableError, EnvelopeDecodeError) as exc:
+        _logger.warning(
+            "Returned project %s without its Factory settings: %s",
+            project.id,
+            type(exc).__name__,
+        )
+        return _to_response(project, open_settings=False)
+
+
 def _to_responses(projects: list[Project], open_settings: bool) -> list[dict[str, Any]]:
     """Convert several projects; run in a thread, since opening a seal may call a key service.
 
-    A project whose sealed Factory settings cannot be opened is listed without them, so one
-    key failure does not fail the whole list.
+    One unreadable project is listed with its plain Factory flags, so the list still returns.
     """
-    responses: list[dict[str, Any]] = []
-    for project in projects:
-        try:
-            responses.append(_to_response(project, open_settings=open_settings))
-        except (EnvelopeCipherUnavailableError, EnvelopeDecodeError) as exc:
-            _logger.warning(
-                "Listed project %s without its Factory settings: %s",
-                project.id,
-                type(exc).__name__,
-            )
-            responses.append(_to_response(project, open_settings=False))
-    return responses
+    return [_to_response_or_plain(project, open_settings) for project in projects]
 
 
 def _opens_settings(request: Request, user_id: str | None) -> bool:
@@ -356,7 +358,7 @@ def create_projects_router(
         # their projects cache until a full reload.
         announce_projects_changed(user_id)
         open_settings = _opens_settings(request, user_id)
-        return await asyncio.to_thread(_to_response, project, open_settings=open_settings)
+        return await asyncio.to_thread(_to_response_or_plain, project, open_settings)
 
     @router.delete("/projects/{project_id}")
     async def delete_project(request: Request, project_id: str) -> dict[str, Any]:
