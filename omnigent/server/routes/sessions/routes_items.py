@@ -10,6 +10,7 @@ from fastapi import (
     APIRouter,
     Query,
     Request,
+    Response,
 )
 
 from omnigent.entities import Conversation
@@ -48,6 +49,7 @@ from omnigent.server.routes._errors import (
     STALE_CURSOR_RESPONSE,
 )
 from omnigent.server.routes._errors import session_not_found as _session_not_found
+from omnigent.server.routes._json_response import json_model_response
 from omnigent.server.routes._sessions.common import (
     _session_status_cache,
     get_server_runner_router,
@@ -191,7 +193,7 @@ def register_items_routes(
         before: str | None = Query(default=None),
         order: str = Query(default="asc", pattern="^(asc|desc)$"),
         type: str | None = Query(default=None, pattern=_ITEM_TYPE_PATTERN),
-    ) -> PaginatedList:
+    ) -> Response:
         """
         List items in a session with cursor-based pagination.
 
@@ -235,11 +237,13 @@ def register_items_routes(
             type=type,
         )
         data = [m.to_api_dict() for m in page.data]
-        return PaginatedList(
-            data=data,
-            first_id=page.first_id,
-            last_id=page.last_id,
-            has_more=page.has_more,
+        return json_model_response(
+            PaginatedList(
+                data=data,
+                first_id=page.first_id,
+                last_id=page.last_id,
+                has_more=page.has_more,
+            )
         )
 
     # ── GET /sessions/{session_id}/agent_costs ───────────────────
