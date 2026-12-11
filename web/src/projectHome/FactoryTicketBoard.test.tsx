@@ -1690,6 +1690,74 @@ describe("Factory ticket cost", () => {
     },
   );
 
+  it("shows a failed re-read as unavailable instead of the cached cost", async () => {
+    let fail = false;
+    serve({
+      owned: false,
+      level: LEVEL_READ,
+      betaAvailable: true,
+      override: (_method, target) =>
+        target === costPath
+          ? fail
+            ? [500, { error: { code: "internal", message: "Spend store is down" } }]
+            : [200, snapshot(1234567, false)]
+          : undefined,
+    });
+    const client = renderHome(true);
+    const panel = await openTicketCard();
+    expect(await within(panel).findByRole("button", { name: "≈ $1.23" })).toBeInTheDocument();
+    fail = true;
+    await act(async () => {
+      await client.invalidateQueries({
+        queryKey: factoryKeys.ticketSpend(PROJECT_ID, TICKET_ID, 30),
+      });
+    });
+    fireEvent.click(await within(panel).findByRole("button", { name: "Cost unavailable" }));
+    const details = await screen.findByRole("dialog", { name: "Ticket cost details" });
+    expect(details).toHaveTextContent("Spend store is down");
+    expect(within(panel).queryByRole("button", { name: "≈ $1.23" })).toBeNull();
+  });
+
+  it.each([
+    { status: 404, hidden: true },
+    { status: 403, hidden: false },
+  ])(
+    "handles a Calculate refusal with status $status by hiding the cost only on lost access",
+    async ({ status, hidden }) => {
+      serve({
+        owned: false,
+        level: LEVEL_EDIT,
+        betaAvailable: true,
+        override: (method, target) =>
+          target === refreshPath && method === "POST"
+            ? [status, { error: { code: "refused", message: "Refused" } }]
+            : target === costPath
+              ? [200, snapshot(1234567, false)]
+              : undefined,
+      });
+      renderHome(true);
+      const panel = await openTicketCard();
+      fireEvent.click(await within(panel).findByRole("button", { name: "≈ $1.23" }));
+      const details = await screen.findByRole("dialog", { name: "Ticket cost details" });
+      fireEvent.click(within(details).getByRole("button", { name: "Calculate" }));
+      if (hidden) {
+        expect(
+          await within(panel).findByText(
+            "Ticket cost is unavailable. Reload the page to check access again.",
+          ),
+        ).toBeInTheDocument();
+        expect(within(panel).queryByRole("button", { name: "≈ $1.23" })).toBeNull();
+      } else {
+        expect(
+          await within(details).findByText(
+            "Calculating is not allowed. You can still read saved costs.",
+          ),
+        ).toBeInTheDocument();
+        expect(within(panel).getByRole("button", { name: "≈ $1.23" })).toBeInTheDocument();
+      }
+    },
+  );
+
   it("lets an Editor calculate a missing snapshot one bounded step per click, then shows the cost", async () => {
     let steps = 0;
     const recorded = serve({

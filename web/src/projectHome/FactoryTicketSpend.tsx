@@ -38,12 +38,26 @@ export function FactoryTicketSpend({
     refetchOnWindowFocus: false,
     refetchOnReconnect: false,
   });
-  const { canBuild, status, build } = useSpendBuild(projectId, DAYS, permissionLevel, available);
+  const { canBuild, refused, status, build } = useSpendBuild(
+    projectId,
+    DAYS,
+    permissionLevel,
+    available,
+  );
   if (!available || denied(spend.error)) return null;
+  if (refused)
+    return (
+      <>
+        <dt className="text-muted-foreground">Ticket cost · 30-day estimate · Beta</dt>
+        <dd className="min-w-0 text-xs text-muted-foreground" role="status">
+          Ticket cost is unavailable. Reload the page to check access again.
+        </dd>
+      </>
+    );
   const missing = spend.isError && notBuilt(spend.error);
   let label = "Cost unavailable";
   if (missing) label = "Not calculated yet";
-  else if (spend.data && spend.data.micros !== null)
+  else if (!spend.isError && spend.data && spend.data.micros !== null)
     label =
       (spend.data.micros === 0 ? "No cost recorded" : `≈ ${formatMicroUsd(spend.data.micros)}`) +
       (spend.data.partial ? " (partial)" : "");
