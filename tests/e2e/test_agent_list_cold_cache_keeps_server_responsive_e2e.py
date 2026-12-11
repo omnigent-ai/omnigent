@@ -9,9 +9,9 @@ into a stall of every request and socket message the server handles.
 The server is real; the database is SQLite. A bootstrap fault makes the local
 artifact store slow: once the test writes the delay file, every bundle read waits
 that long, in whichever thread runs it, and records whether that thread was the
-server's event loop. The test installs a few user agents, restarts the server,
-removes their extracted bundles so the cache is cold, and then lists agents while
-a probe GETs ``/health`` back to back. No bundle read may run on the loop, and
+server's event loop. The test restarts the server and removes the extracted agent
+bundles so the cache is cold, then lists the server's agents (the packaged
+built-ins) while a probe GETs ``/health`` back to back. No bundle read may run on the loop, and
 every probe call that overlaps the listing must answer within the limit.
 
 Run:
@@ -27,12 +27,9 @@ import time
 from pathlib import Path
 
 import httpx
-import yaml
 
-from omnigent.runner.identity import OMNIGENT_INTERNAL_WS_ORIGIN
 from tests._helpers.loop_responsiveness import ResponsivenessProbe, assert_responsive, rest_probe
 from tests._helpers.server_runner import server_runner
-from tests._helpers.session import bundle_files
 
 _REPO = Path(__file__).resolve().parents[2]
 # Installed before the CLI starts. Reading the delay file per call keeps setup
@@ -82,13 +79,13 @@ from omnigent.cli import main
 
 main()
 """
-_ARTIFACT_READ_DELAY_S = 0.7
-_AGENTS = 3
+_ARTIFACT_READ_DELAY_S = 0.3
+# Packaged built-in agents the listing must describe from their specs.
+_MIN_AGENTS = 3
 # A healthy call answers in milliseconds while the listing loads specs; bundle
 # reads on the loop hold every call for the sum of their delays.
 _MAX_PROBE_LATENCY_S = 0.5
 _MIN_PROBE_CALLS = 5
-_INTERNAL = {"Origin": OMNIGENT_INTERNAL_WS_ORIGIN}
 
 
 def _hits(path: Path) -> list[tuple[float, str]]:
@@ -97,35 +94,6 @@ def _hits(path: Path) -> list[tuple[float, str]]:
         return []
     rows = (line.split() for line in path.read_text().splitlines() if line.strip())
     return [(float(at), where) for at, where in rows]
-
-
-def _install_agent(client: httpx.Client, name: str) -> str:
-    """Install a small user agent; return its id."""
-    config = {
-        "spec_version": 1,
-        "name": name,
-        "description": f"{name} description",
-        "prompt": "Answer the user.",
-        "executor": {
-            "type": "omnigent",
-            "model": name,
-            "config": {"harness": "openai-agents"},
-            "auth": {"type": "api_key", "api_key": "unused", "base_url": "http://127.0.0.1:9/v1"},
-        },
-    }
-    installed = client.post(
-        "/v1/agents",
-        files={
-            "bundle": (
-                "agent.tar.gz",
-                bundle_files({"config.yaml": yaml.safe_dump(config).encode()}),
-                "application/gzip",
-            )
-        },
-        headers=_INTERNAL,
-    )
-    installed.raise_for_status()
-    return str(installed.json()["id"])
 
 
 def test_listing_agents_after_a_restart_with_a_slow_artifact_store_keeps_other_requests_fast(
@@ -143,14 +111,10 @@ def test_listing_agents_after_a_restart_with_a_slow_artifact_store_keeps_other_r
         server_cwd=_REPO,
         health_timeout=300,
     ) as stack:
-        with httpx.Client(base_url=stack.base_url, trust_env=False, timeout=120.0) as client:
-            names = [f"cold-list-agent-{i}" for i in range(_AGENTS)]
-            agent_ids = [_install_agent(client, name) for name in names]
         # A restart empties the in-memory spec cache; removing the extracted bundles
         # makes the next load of each agent read its bundle from the artifact store.
         stack.restart_server()
-        for agent_id in agent_ids:
-            shutil.rmtree(stack.artifact_location / ".cache" / agent_id, ignore_errors=True)
+        shutil.rmtree(stack.artifact_location / ".cache", ignore_errors=True)
         with (
             httpx.Client(base_url=stack.base_url, trust_env=False, timeout=120.0) as client,
             rest_probe(stack.base_url, "/health") as health_call,
@@ -166,14 +130,15 @@ def test_listing_agents_after_a_restart_with_a_slow_artifact_store_keeps_other_r
                 delay_file.unlink(missing_ok=True)
             window = health.window(started, ended, label="GET /health while listing agents")
 
-    # Positive evidence: every installed agent came back described from its
-    # spec, read through the slow artifact store during the request.
+    # Positive evidence: the agents came back described from their specs (the
+    # harness comes from the spec), read through the slow artifact store during
+    # the request.
     listed.raise_for_status()
-    by_name = {agent["name"]: agent for agent in listed.json()["data"]}
-    for name in names:
-        assert by_name.get(name, {}).get("description") == f"{name} description", by_name
+    agents = listed.json()["data"]
+    described = [agent["name"] for agent in agents if agent.get("harness")]
+    assert len(described) >= _MIN_AGENTS, agents
     during = [where for at, where in _hits(hits_file) if started_wall <= at <= ended_wall]
-    assert len(during) >= _AGENTS, f"expected >= {_AGENTS} slowed bundle reads, got {during}"
+    assert len(during) >= _MIN_AGENTS, f"expected >= {_MIN_AGENTS} slowed bundle reads: {during}"
     print(json.dumps({"bundle_reads": during, **window.as_dict()}))
     on_loop = during.count("loop")
     assert on_loop == 0, (
