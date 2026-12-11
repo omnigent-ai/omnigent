@@ -1107,6 +1107,14 @@ export function FactoryTicketBoard({
     from: string;
     owners: string[];
   } | null>(null);
+  // A choice made here stays in force until the URL shows it, even in a render that still reads the old URL.
+  const [pendingSelection, setPendingSelection] = useState<{
+    key: string | null;
+    entry: string;
+    search: string;
+    filters: TicketFilters;
+  } | null>(null);
+  const selectionGeneration = useRef(0);
   // The URL's filters belong to the project and viewer the board opened for; a switch drops them.
   const [opened, setOpened] = useState({ projectId, viewerId });
   const openedProjectId = opened.projectId;
@@ -1115,6 +1123,12 @@ export function FactoryTicketBoard({
     openedProjectId === projectId && (openedViewerId === null || openedViewerId === viewerId);
   const location = useLocation();
   const navigationType = useNavigationType();
+  // A bare load of the first history entry, which the router keys "default".
+  const [bareArrival] = useState(() =>
+    navigationType === "POP" && !hasTicketFilterParams(searchParams) && location.key === "default"
+      ? location.key
+      : null,
+  );
   const hasUrlFilters = hasTicketFilterParams(searchParams);
   // A link return takes the saved choice; Back and Forward show the entry's own filters.
   const restoresSaved = !hasUrlFilters && navigationType !== "POP";
@@ -1142,12 +1156,24 @@ export function FactoryTicketBoard({
     ownerFallback.from === requested.owners.join()
       ? ownerFallback.owners
       : null;
-  const applied: TicketFilters = actionsAvailable
-    ? {
-        needs: requested.needs,
-        owners: fallbackOwners ?? (ownerSupported && ownerAllowed ? requested.owners : []),
-      }
-    : { owners: [] };
+  const pendingFilters =
+    pendingSelection !== null &&
+    pendingSelection.key === filterKey &&
+    pendingSelection.entry === location.key &&
+    searchParams.toString() !== pendingSelection.search
+      ? pendingSelection.filters
+      : null;
+  const applied: TicketFilters = !actionsAvailable
+    ? { owners: [] }
+    : pendingFilters !== null
+      ? {
+          needs: pendingFilters.needs,
+          owners: ownerSupported ? pendingFilters.owners : [],
+        }
+      : {
+          needs: requested.needs,
+          owners: fallbackOwners ?? (ownerSupported && ownerAllowed ? requested.owners : []),
+        };
   const appliedRef = useRef(applied);
   appliedRef.current = applied;
   // A late owner-limit reply reads the URL as it is now, not as the render that asked had it.
@@ -1156,21 +1182,44 @@ export function FactoryTicketBoard({
   const ownerLimited = filterKey !== null && ownerLimitedKey === filterKey;
   const applyFilters = useCallback(
     (next: TicketFilters) => {
+      selectionGeneration.current += 1;
       appliedRef.current = next;
       setOwnerLimitedKey(null);
       setOwnerFallback(null);
-      replaceSearchParams(withTicketFilters(searchParamsRef.current, next));
+      const search = withTicketFilters(searchParamsRef.current, next);
+      setPendingSelection({
+        key: filterKey,
+        entry: location.key,
+        search: search.toString(),
+        filters: next,
+      });
+      replaceSearchParams(search);
       writeSavedTicketFilters(filterKey, next);
       setSaved({ key: filterKey, filters: next });
     },
-    [replaceSearchParams, filterKey],
+    [replaceSearchParams, filterKey, location.key],
   );
   const requestedNeeds = requested.needs;
   const requestedOwnersKey = requested.owners.join();
   const savedFilters = savedChoice;
-  const handledEntry = useRef<string | null>(null);
+  // Set by each new history entry and cleared once a Back or Forward entry is handled.
+  const entryChanged = useRef(true);
+  const bareArrivalPending = useRef(bareArrival !== null);
+  const seenEntry = useRef<string | null>(null);
   useEffect(() => {
-    if (ownerFallback !== null && ownerFallback.from !== requestedOwnersKey) {
+    // A replayed effect under StrictMode is the same entry, so it doesn't count as a new one.
+    if (seenEntry.current === location.key) return;
+    seenEntry.current = location.key;
+    entryChanged.current = true;
+  }, [location.key]);
+  useEffect(() => {
+    if (
+      pendingSelection !== null &&
+      (pendingSelection.entry !== location.key ||
+        searchParams.toString() === pendingSelection.search)
+    ) {
+      setPendingSelection(null);
+    } else if (ownerFallback !== null && ownerFallback.from !== requestedOwnersKey) {
       setOwnerFallback(null);
     } else if (openedViewerId === null && viewerId !== null) {
       // The board opened before identity resolved; the viewer it resolves to is its own.
@@ -1193,14 +1242,14 @@ export function FactoryTicketBoard({
       } else if (openedProjectId !== projectId || openedViewerId !== viewerId) {
         setOpened({ projectId, viewerId });
       }
-    } else if (
-      navigationType === "POP" &&
-      actionsAvailable &&
-      handledEntry.current !== location.key
-    ) {
+    } else if (navigationType === "POP" && actionsAvailable && entryChanged.current) {
       // Each Back or Forward entry is saved once, so a URL change still pending can't undo a new choice.
-      handledEntry.current = location.key;
-      if (JSON.stringify(appliedRef.current) !== JSON.stringify(savedFilters)) {
+      // A bare first load shows the defaults and keeps the remembered choice.
+      const bareFirstLoad =
+        bareArrivalPending.current && bareArrival === location.key && !hasUrlFilters;
+      bareArrivalPending.current = false;
+      entryChanged.current = false;
+      if (!bareFirstLoad && JSON.stringify(appliedRef.current) !== JSON.stringify(savedFilters)) {
         writeSavedTicketFilters(filterKey, appliedRef.current);
         setSaved({ key: filterKey, filters: appliedRef.current });
       }
@@ -1218,23 +1267,27 @@ export function FactoryTicketBoard({
     openedViewerId,
     ownerFallback,
     requestedOwnersKey,
+    pendingSelection,
+    location.key,
     hasUrlFilters,
     urlBelongsHere,
     actionsAvailable,
     savedFilters,
     restoresSaved,
     navigationType,
-    location.key,
     ownerLost,
     requestedNeeds,
+    bareArrival,
   ]);
+  const selectionAtRequest = selectionGeneration.current;
   const actions: TicketActions = actionsAvailable
     ? {
         needs: applied.needs,
         owner: applied.owners.length ? applied.owners.slice().sort() : undefined,
         onUnsupportedOwnerFilter: () => {
-          // A reply for owners the viewer has since changed is out of date.
+          // A reply for a request made before any newer choice is out of date.
           if (
+            selectionGeneration.current !== selectionAtRequest ||
             applied.owners.length < 2 ||
             appliedRef.current.owners.join() !== applied.owners.join()
           )
