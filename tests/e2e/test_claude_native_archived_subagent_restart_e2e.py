@@ -308,19 +308,22 @@ def test_message_to_a_subagent_whose_runner_is_gone_is_recorded_once(
 
         responses = _send_like_a_resending_client(client, child_id)
         items = client.get(f"/v1/sessions/{child_id}/items", params={"limit": 100}).json()["data"]
+        # Item fields may be top-level or under ``data``, depending on the item.
+        fields = [{**item, **(item.get("data") or {})} for item in items]
         messages = [
             item
-            for item in items
+            for item in fields
             if item.get("type") == "message"
-            and (item.get("data") or {}).get("role") == "user"
-            and _PROBE_TEXT in json.dumps((item.get("data") or {}).get("content"))
+            and item.get("role") == "user"
+            and _PROBE_TEXT in json.dumps(item.get("content"))
         ]
-        errors = [item for item in items if item.get("type") == "error"]
+        errors = [item for item in fields if item.get("type") == "error"]
         summary = {
             "statuses": [response.status_code for response in responses],
             "last_body": responses[-1].text[:300],
             "recorded_messages": len(messages),
             "recorded_errors": len(errors),
+            "item_types": [item.get("type") for item in fields],
         }
         print(f"sub-agent with no runner: {json.dumps(summary)}")
 
@@ -335,4 +338,4 @@ def test_message_to_a_subagent_whose_runner_is_gone_is_recorded_once(
         assert reply.get("rejected") is True and reply.get("item_id") == messages[0].get("id"), (
             summary
         )
-        assert (errors[0].get("data") or {}).get("code") == "runner_failed_to_start", summary
+        assert errors[0].get("code") == "runner_failed_to_start", summary
