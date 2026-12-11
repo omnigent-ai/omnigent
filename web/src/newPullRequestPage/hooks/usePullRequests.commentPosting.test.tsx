@@ -180,7 +180,7 @@ it.each([
     await act(async () => result.current.setBody("hello"));
     await act(async () => result.current.post());
     await waitFor(() => expect(posts).toHaveLength(1));
-    // A quote added while it posts, as Quote Reply does.
+    // A quote added while it posts, as Quote reply does.
     await act(async () => result.current.setBody("hello\n\n> quoted"));
     await act(async () => release());
     await waitFor(() => expect(result.current.draft.pending).toBe(false));

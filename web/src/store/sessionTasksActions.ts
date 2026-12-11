@@ -136,6 +136,17 @@ export function openTasksTab(conversationId: string, stepId?: string): void {
 }
 
 /**
+ * Whether a Tasks request picks the Tasks tab. The tabs sidebar keeps the tab each session
+ * last showed, so a session opening leaves it; a click or the agent's first plan still shows Tasks.
+ */
+export function tasksRequestSelectsTab(
+  requestedBy: SessionTasksActionsState["tasksTabRequestedBy"],
+  tabsSidebar: boolean,
+): boolean {
+  return !(tabsSidebar && requestedBy === "session-open");
+}
+
+/**
  * Show a session's Tasks tab beside the chat, not over it on a phone: open it for
  * the agent's first plan, or select it when a session with tasks opens.
  * A session opening keeps a request already waiting for it, e.g. a click that navigated there.

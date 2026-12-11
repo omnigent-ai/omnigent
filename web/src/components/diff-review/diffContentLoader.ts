@@ -153,12 +153,12 @@ export class DiffContentLoader {
     this.pump();
   }
 
-  /** Load `path` next, ahead of files still waiting. */
-  prioritize(path: string): void {
-    const index = this.queue.indexOf(path);
-    if (index <= 0) return;
-    this.queue.splice(index, 1);
-    this.queue.unshift(path);
+  /** Load `paths` next, in their order, ahead of files still waiting. */
+  prioritize(...paths: string[]): void {
+    const first = new Set(paths.filter((path) => this.entries.get(path)?.queued));
+    if (first.size === 0) return;
+    const rest = this.queue.filter((path) => !first.has(path));
+    this.queue.splice(0, this.queue.length, ...first, ...rest);
   }
 
   /** Recompute every loaded diff with or without whitespace changes. */

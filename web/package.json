@@ -20,6 +20,7 @@
     "test:coverage": "vitest run --coverage",
     "build:overlay": "vite build --config vite.update-overlay.config.ts",
     "build:server-selector-v2": "vite build --config vite.server-selector-v2.config.ts",
+    "build:browser-react-desktop": "vite build --config vite.browser-react-desktop.config.ts",
     "dev:server-selector-v2": "vite --config vite.server-selector-v2.config.ts"
   },
   "dependencies": {
@@ -53,7 +54,6 @@
     "@radix-ui/react-use-controllable-state": "^1.2.2",
     "@shikijs/monaco": "catalog:",
     "@streamdown/cjk": "^1.0.4",
-    "@streamdown/code": "^1.1.1",
     "@streamdown/math": "^1.0.2",
     "@streamdown/mermaid": "^1.0.3",
     "@tailwindcss/typography": "^0.5.19",
@@ -72,6 +72,7 @@
     "@tiptap/react": "3.31.4",
     "@tiptap/starter-kit": "3.31.4",
     "@xterm/addon-fit": "^0.11.0",
+    "@xterm/addon-search": "^0.16.0",
     "@xterm/addon-webgl": "^0.19.0",
     "@xterm/xterm": "^6.0.0",
     "@xyflow/react": "^12.11.1",
@@ -147,6 +148,7 @@
     "@vitest/coverage-v8": "catalog:",
     "ai": "^6.0.304",
     "ai-elements": "^1.9.0",
+    "bippy": "0.7.3",
     "fake-indexeddb": "^6.2.5",
     "jsdom": "^29.1.1",
     "lightningcss": "^1.29.1",

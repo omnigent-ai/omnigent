@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from "vitest";
 
 import type { Person } from "@/lib/peopleSearch";
@@ -8,6 +9,7 @@ import {
   completionTokenAt,
   type PullRequestCandidate,
   pullRequestCompletionQuery,
+  rankEmoji,
   rankPullRequests,
 } from "./markdownCompletion";
 
@@ -28,6 +30,10 @@ describe("completionTokenAt", () => {
     ["see #upload|", { kind: "pullRequest", query: "upload" }],
     ["line one\n#4|", { kind: "pullRequest", query: "4" }],
     ["@oc| later", { kind: "person", query: "oc" }],
+    ["here :thinkin|", { kind: "emoji", query: "thinkin" }],
+    [":+1|", { kind: "emoji", query: "+1" }],
+    [":-1|", { kind: "emoji", query: "-1" }],
+    ["(:woman_tech|", { kind: "emoji", query: "woman_tech" }],
   ])("completes %s", (text, expected) => {
     expect(tokenIn(text)).toMatchObject(expected);
   });
@@ -47,6 +53,17 @@ describe("completionTokenAt", () => {
     ["@-x|"],
     ["#4/5|"],
     ["plain text|"],
+    // One character after the colon, a time, a URL's scheme and code complete no emoji.
+    ["here :t|"],
+    ["at 10:30|"],
+    ["https:ex|"],
+    ["`:thinkin|"],
+    ["``a :thinkin|"],
+    ["\t:thinkin|"],
+    ["``a @oc|"],
+    ["\t@oc|"],
+    ["ha :-D|"],
+    [":thin|king"],
   ])("leaves %s alone", (text) => {
     expect(tokenIn(text)).toBeNull();
   });
@@ -55,6 +72,7 @@ describe("completionTokenAt", () => {
     ["after a closed code span", "`code` @oc|"],
     ["on the line after an unclosed backtick", "a ` b\n@oc|"],
     ["after a closed double-backtick span", "`` code `` @oc|"],
+    ["after a closed double-backtick span holding a backtick", "`` a ` b `` @oc|"],
     ["with three spaces of indent", "   @oc|"],
     // Only the token's own line is read: a fenced block's body completes, by design.
     ["inside a fenced block's body", "```\n@oc|"],
@@ -78,6 +96,30 @@ const pullRequest = (number: number, title: string): PullRequestCandidate => ({
   title,
   state: "OPEN",
   isDraft: false,
+});
+
+describe("rankEmoji", () => {
+  it("lists names the query starts first, then names holding it", () => {
+    const names = rankEmoji("thinkin").map((emoji) => emoji.name);
+    expect(names[0]).toBe("thinking");
+    expect(rankEmoji("thinking")[0]).toEqual({ name: "thinking", glyph: "🤔" });
+    // A name holding the query, with none starting with it.
+    expect(rankEmoji("ocket").map((emoji) => emoji.name)).toContain("rocket");
+    const both = rankEmoji("cat", 50).map((emoji) => emoji.name);
+    expect(both.indexOf("cat")).toBeLessThan(both.indexOf("smile_cat"));
+  });
+
+  it("matches case-insensitively, at most the menu's limit, and nothing for unknown names", () => {
+    expect(rankEmoji("TADA")[0]?.name).toBe("tada");
+    expect(rankEmoji("s")).toHaveLength(8);
+    expect(rankEmoji("zzzzqx")).toEqual([]);
+  });
+
+  it("writes a pick as GitHub's `:name:`", () => {
+    expect(completionText({ kind: "emoji", emoji: { name: "thinking", glyph: "🤔" } })).toBe(
+      ":thinking:",
+    );
+  });
 });
 
 describe("rankPullRequests", () => {

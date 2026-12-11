@@ -91,7 +91,12 @@
   --color-destructive: var(--destructive);
   --color-destructive-foreground: var(--destructive-foreground);
   --color-success: var(--success);
+  --color-success-foreground: var(--success-foreground);
   --color-warning: var(--warning);
+  /* The warning amber, deep enough for text and outlines on every palette. */
+  --color-warning-strong: var(--search-match-foreground);
+  /* Warning yellow for small marks, deep enough to stand out on light palettes too. */
+  --color-warning-mark: color-mix(in oklab, var(--warning) 55%, var(--search-match-foreground));
   /* Matched text that finders make prominent, readable on popovers and their active row. */
   --color-search-match: var(--search-match-foreground);
   --color-info: var(--info);
@@ -104,11 +109,12 @@
   /* Pink tag surface (translucent) — generates `bg-tag-pink`. */
   --color-tag-pink: var(--tag-pink);
   /* Named status hues — success/warning/info are repointed to the
-     * green/yellow/blue of this set below, so the two stay in lockstep. */
+     * green/yellow/blue of this set below, except light success, which is deeper for text. */
   --color-status-blue: var(--status-blue);
   --color-status-green: var(--status-green);
   --color-status-yellow: var(--status-yellow);
   --color-status-red: var(--status-red);
+  --color-status-purple: var(--status-purple);
   --color-status-gray: var(--status-gray);
   --color-accent-foreground: var(--accent-foreground);
   --color-accent: var(--accent);
@@ -272,9 +278,10 @@
   --foreground-tertiary: #a1a1aa;
   --destructive: #c8324c;
   --destructive-foreground: #fff;
-  /* success/warning/info repointed onto the named status hues below so
-     * the ~45 existing badges/indicators adopt the brand status palette. */
-  --success: #2ea65c;
+  /* warning/info repointed onto the named status hues below. Success is deeper than
+     * --status-green, near the PR pills' green-700, so it reads on white and its 15% tint. */
+  --success: #147739;
+  --success-foreground: #fff;
   --warning: #d4972a;
   --info: #3b8ff5;
   /* Added and removed lines in diffs: their own role, separate from status text. The line
@@ -314,11 +321,13 @@
   --button-icon-hover-color: #27272a;
   /* Pink tag surface — a translucent wash, so it tints whatever it sits on. */
   --tag-pink: rgba(240, 1, 150, 0.06);
-  /* Named status hues. success/warning/info above mirror green/yellow/blue. */
+  /* Named status hues. warning/info above mirror yellow/blue; success is deeper. */
   --status-blue: #3b8ff5;
   --status-green: #2ea65c;
   --status-yellow: #d4972a;
   --status-red: #f04858;
+  /* Merged pull requests, deep enough to read as text on light surfaces. */
+  --status-purple: #753fcc;
   --status-gray: #8e99a4;
   --chart-1: #3b8ff5;
   --chart-2: #2272b4;
@@ -363,9 +372,11 @@
   --composer-shadow: 0 6px 20px -8px rgb(0 0 0 / 80%);
   --destructive: #e65b77;
   --destructive-foreground: #fff;
-  /* success/warning/info repointed onto the status hues below, mirroring
-     * light mode so dark mode doesn't carry a second green/yellow/blue. */
+  /* success/warning/info repointed onto the status hues below, so dark mode
+     * doesn't carry a second green/yellow/blue. */
   --success: #2ea65c;
+  /* Text on a success fill, as dark mode already draws it. */
+  --success-foreground: var(--foreground);
   --warning: #d4972a;
   --info: #3b8ff5;
   --diff-addition-color: #2ea65c;
@@ -379,6 +390,7 @@
      * the small dot keeps adequate contrast against the dark canvas (the
      * light-mode #2f7fd4 reads too dim here). */
   --session-active: #5ca4f5;
+  --border-weak: color-mix(in srgb, var(--border) 70%, transparent);
   /* Pink tag surface — a heavier wash than light, since 6% all but vanishes
      * against the dark canvas. */
   --tag-pink: rgba(240, 1, 150, 0.15);
@@ -386,6 +398,7 @@
   --status-green: #2ea65c;
   --status-yellow: #d4972a;
   --status-red: #f04858;
+  --status-purple: #bfa8ff;
   --status-gray: #8e99a4;
   --chart-1: oklch(0.64 0.22 254);
   --chart-2: oklch(0.65 0.14 200);
@@ -1438,6 +1451,14 @@ aside[aria-label="Workspace"][data-maximized] {
   .app-shell[data-floating-panes] [data-main-view] .chat-conversation-content.pt-20 {
     padding-top: 1.5rem;
   }
+  /* A terminal-first chat's switch floats over the transcript; at the top, the first message
+   * starts clear of it. */
+  .app-shell[data-floating-panes]
+    [data-main-view="chat"]
+    > main[data-chat-pane-strip-over-chat]
+    .chat-conversation-content.pt-20 {
+    padding-top: 2rem;
+  }
   .app-shell[data-floating-panes] [data-main-view="chat"] .main-terminal-view,
   .app-shell[data-floating-panes] [data-main-view="chat"] .split-panes-main-view {
     padding-top: 0;
@@ -1509,6 +1530,20 @@ aside[aria-label="Workspace"][data-maximized] {
     border-right-width: 0;
     border-radius: var(--radius-lg, 0.5rem) 0 0 var(--radius-lg, 0.5rem);
     background: var(--background);
+  }
+  /* Beside a split, the active border follows the keyboard: while the workspace sidebar has it,
+   * the sidebar's card shows the border and the split's focused pane shows a plain card. */
+  .app-shell[data-floating-panes]
+    [data-main-view]:has([data-pane-focus-shown]:not(aside[aria-label="Workspace"] *))
+    aside[aria-label="Workspace"]:not([data-maximized]):focus-within
+    [data-workspace-panel-content] {
+    border-color: var(--pane-active-border, var(--ring));
+  }
+  .app-shell[data-floating-panes]
+    [data-main-view]:has(aside[aria-label="Workspace"]:not([data-maximized]):focus-within)
+    [data-pane-focus-shown]:not(aside[aria-label="Workspace"] *) {
+    /* A plain card's border-border/60, from the card's own --border: a terminal card sets it. */
+    border-color: color-mix(in oklab, var(--border) 60%, transparent);
   }
   /* Full screen, the body fills the window below the top row: only the corner facing the
    * sidebar is rounded, and it runs flush to the window's right and bottom edges. */
@@ -1699,6 +1734,7 @@ html[data-electron-mac] {
   --mac-traffic-light-width: calc(88px / var(--omnigent-electron-zoom, 1));
   /* The lights plus the collapsed cluster: four 1.5rem icons with 0.25rem gaps. */
   --mac-header-actions-clearance: calc(var(--mac-traffic-light-width) + 6.75rem);
+  --project-board-header-offset: 4px;
 }
 html[data-electron-mac][data-electron-full-screen] {
   --mac-traffic-light-width: 12px;
@@ -1822,6 +1858,11 @@ html[data-electron-mac]
 html[data-electron-mac] .traffic-light-clearance {
   padding-left: var(--mac-header-actions-clearance);
 }
+/* The workspace sidebar, while a pane dragged over it would go back there. */
+aside[data-app-pane-drop-target] {
+  box-shadow: inset 0 0 0 2px var(--primary);
+  background-color: color-mix(in oklab, var(--primary) 8%, transparent);
+}
 /* A pane's strip row at the window corner starts after the lights and the title-bar cluster
  * while the sidebar is closed, the same room the chat header's left slot keeps. */
 .pane-strip-window-inset {
@@ -1939,9 +1980,12 @@ html[data-electron-mac] .breadcrumb-folder {
 
 /* Native shells render beneath the status bar at every width. Keep floating
  * chat controls and the pinned task preview below its safe area. Wide headers
- * have too little space around 44px controls to overlap the status-bar inset. */
+ * have too little space around 44px controls to overlap the status-bar inset.
+ * Devices with a corner status cluster (iPhone Duo) report it as a right inset,
+ * so the header's trailing controls clear it too. */
 :is([data-ios-native], [data-android-native]) .chat-header {
   top: max(0px, calc(var(--omnigent-safe-top) - var(--omnigent-header-top-overlap, 0px)));
+  padding-right: max(1rem, var(--omnigent-safe-right));
 }
 :is([data-ios-native], [data-android-native]) .chat-tasks-preview {
   margin-top: calc(var(--omnigent-header-height) + max(0px, var(--omnigent-safe-top) - 0.5rem));
@@ -1979,10 +2023,15 @@ html[data-electron-mac] .breadcrumb-folder {
      too. Suppressed inline (`transition: none`) while a drag is live so the
      overlay tracks the finger 1:1. */
   :is([data-ios-native], [data-android-native]) .conversations-sidebar {
-    transition-property: transform, translate;
+    transition-property: transform, translate, margin-right, opacity;
     transition-duration: 360ms;
     transition-timing-function: cubic-bezier(0.32, 0.72, 0, 1);
     will-change: transform, translate;
+  }
+
+  /* Docked motion covers only the fixed sidebar width, so it settles faster. */
+  :is([data-ios-native], [data-android-native]) .conversations-sidebar[data-side-by-side] {
+    transition-duration: 150ms;
   }
 
   /* Leading-edge shadow so the drawer reads as a native layer lifted above the
@@ -2546,9 +2595,10 @@ body {
  * a short link like "#3090" stacks one or two characters per line while the
  * prose columns hog the width. `break-word` still wraps overlong URLs, but
  * keeps min-content at the longest unbreakable run so the column can't be
- * squeezed below it. */
+ * squeezed below it. A PR link drawn with its status carries `data-pull-request-state` instead,
+ * since the link rule's color would hide its state's. */
 :is([data-streamdown="table-cell"], [data-streamdown="table-header-cell"])
-  [data-streamdown="link"] {
+  :is([data-streamdown="link"], [data-pull-request-state]) {
   overflow-wrap: break-word;
 }
 
@@ -3310,11 +3360,15 @@ body {
 }
 /* Raw-HTML passthrough blocks (TipTapHtmlPassthrough.ts). Hidden blocks
    (comments, bare wrapper tags) keep the bytes without visual presence;
-   summary blocks render as a dim disclosure line. */
+   other blocks show their text, with summary lines as a dim disclosure line. */
 .tiptap-md-content .ProseMirror .md-html-passthrough-hidden {
   height: 0;
   overflow: hidden;
   margin: 0;
+}
+.tiptap-md-content .ProseMirror .md-html-passthrough-text {
+  margin: 0.5em 0;
+  line-height: 1.7;
 }
 .tiptap-md-content .ProseMirror .md-html-passthrough-summary {
   color: var(--muted-foreground);

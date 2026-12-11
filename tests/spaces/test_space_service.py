@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import contextlib
 import json
+import re
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
+from pathlib import Path
 
 import pytest
 
@@ -13,7 +15,7 @@ from omnigent.spaces import constraints as constraints_module
 from omnigent.spaces import documents as documents_module
 from omnigent.spaces import service as service_module
 from omnigent.spaces.constraints import ConstraintGuard, ConstraintViolation
-from omnigent.spaces.documents import StoreLimits
+from omnigent.spaces.documents import StoreLimits, WriteOutcome
 from omnigent.spaces.service import SpaceError, SpaceService, SpaceViewer
 from omnigent.stores.space_store import (
     CapacityExceeded,
@@ -150,6 +152,27 @@ def test_revision_publication_preserves_data_and_requires_latest_publication_ver
     competing = make_revision(service, app, {})
     with pytest.raises(Conflict):
         service.publish(app["id"], {"revision_id": competing["id"], "if_version": app["version"]})
+
+
+def test_publishing_a_new_revision_of_a_live_space_without_its_version_says_so(
+    spaces: Fixture,
+) -> None:
+    service = spaces.service()
+    app = publish_board(service)
+    revision = make_revision(service, app, CARDS)
+
+    with pytest.raises(Conflict) as refused:
+        service.publish(app["id"], {"revision_id": revision["id"], "if_version": None})
+
+    assert "already published" in str(refused.value)
+    assert "sys_space_get" in str(refused.value)
+    assert refused.value.reason == "already_exists"  # type: ignore[attr-defined]
+    assert refused.value.current_version == app["version"]  # type: ignore[attr-defined]
+    # Publishing the revision that is already live again with no version is a retry: it succeeds.
+    published = service.get(app["id"])
+    service.publish(
+        app["id"], {"revision_id": published["published_revision"], "if_version": None}
+    )
 
 
 def test_publication_retries_and_rollback_preserve_data_and_schema_identity(
@@ -375,7 +398,7 @@ def test_schema_validation_and_session_capability_fail_closed(spaces: Fixture) -
         service.rpc(app["id"], app["published_revision"], "sessions.v1.create", {})
     assert error.value.code == "UNSUPPORTED"
     # A capability no server knows is refused when the revision is uploaded.
-    with pytest.raises(InvalidInput):
+    with pytest.raises(InvalidInput, match=r"sessions\.read or tickets\.read"):
         service.create_revision(
             app["id"],
             {
@@ -385,6 +408,18 @@ def test_schema_validation_and_session_capability_fail_closed(spaces: Fixture) -
                 "collections": CARDS,
             },
         )
+    # Ticket reads are a known capability: the revision uploads, and publishing grants it.
+    revision = service.create_revision(
+        app["id"],
+        {
+            "html": "<main>x</main>",
+            "sdk_version": 1,
+            "capabilities": ["tickets.read"],
+            "collections": CARDS,
+        },
+    )
+    service.publish(app["id"], {"revision_id": revision["id"], "if_version": app["version"]})
+    assert "tickets.read" in service.content(app["id"])["capabilities"]
 
 
 def test_new_server_capabilities_do_not_automatically_expand_an_existing_publication(
@@ -421,6 +456,130 @@ def test_external_frontend_changes_are_detected_before_serving(spaces: Fixture) 
     path.write_text(json.dumps(changed))
     with pytest.raises(CorruptData):
         service.content(app["id"])
+
+
+def _forget_verified_revisions() -> None:
+    service_module._verified_revisions.clear()
+    service_module._verified_revision_bytes = 0
+
+
+def test_a_verified_revision_is_read_again_only_when_its_publication_changes(
+    spaces: Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _forget_verified_revisions()
+    reads: list[str] = []
+    read_frontend = SpaceService._frontend
+
+    def counting_read(self, space, revision_id, **kwargs):  # type: ignore[no-untyped-def]
+        reads.append(revision_id)
+        return read_frontend(self, space, revision_id, **kwargs)
+
+    monkeypatch.setattr(SpaceService, "_frontend", counting_read)
+    service = spaces.service()
+    app = publish_board(service)
+
+    service.content(app["id"])
+    first_read = len(reads)
+    service.content(app["id"])
+    rpc(service, app, "list")
+    # A new service instance, as each request gets one, reuses the same verified revision.
+    spaces.service().content(app["id"])
+    assert len(reads) == first_read
+
+    # The same revision under a publication with another digest is verified again, and fails.
+    space, _ = service._resolve(app["id"])
+    publication = service._publication(space)
+    other_digest = {"value": {**publication["value"], "digest": "0" * 64}}
+    with pytest.raises(CorruptData):
+        service._published(space, other_digest)
+    assert len(reads) == first_read + 1
+
+    revision = service.create_revision(
+        app["id"],
+        {
+            "html": "<main>Second synthetic revision</main>",
+            "sdk_version": 1,
+            "capabilities": ["data.read", "data.write", "sessions.read"],
+            "collections": CARDS,
+        },
+    )
+    app = service.publish(app["id"], {"revision_id": revision["id"], "if_version": app["version"]})
+    before_serving = len(reads)
+    assert service.content(app["id"])["html"] == "<main>Second synthetic revision</main>"
+    assert len(reads) == before_serving + 1
+    service.content(app["id"])
+    assert len(reads) == before_serving + 1
+
+
+def test_a_verified_revision_is_never_served_for_another_space(spaces: Fixture) -> None:
+    _forget_verified_revisions()
+    service = spaces.service()
+    first = publish_board(service)
+    revision_id = first["published_revision"]
+    second = service.create("Second synthetic space")
+    # The same revision ID and content, in a second space: only the space tells them apart.
+    files = spaces.store.space_files(second["id"])
+    files.mkdirs("code/revisions")
+    files.create_json(
+        f"code/revisions/{revision_id}.json",
+        json.loads(spaces.revision_path(first, revision_id).read_text()),
+    )
+    second = service.publish(
+        second["id"], {"revision_id": revision_id, "if_version": second["version"]}
+    )
+    service.content(first["id"])
+
+    path = spaces.revision_path(second, revision_id)
+    changed = json.loads(path.read_text())
+    changed["html"] = "<main>Changed externally</main>"
+    path.write_text(json.dumps(changed))
+    with pytest.raises(CorruptData):
+        service.content(second["id"])
+
+
+def test_the_verified_revision_memo_stays_within_its_byte_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _forget_verified_revisions()
+    content = json.dumps({"id": 0, "pad": "x" * 40}).encode()
+    monkeypatch.setattr(service_module, "MAX_VERIFIED_REVISION_BYTES", 2 * len(content))
+    for index in range(3):
+        service_module._remember_verified_revision(
+            "space", f"rev{index}", "digest", json.dumps({"id": index, "pad": "x" * 40}).encode()
+        )
+    assert service_module._verified_revision_bytes <= 2 * len(content)
+    assert service_module._verified_revision("space", "rev0", "digest") is None
+    assert service_module._verified_revision("space", "rev2", "digest") == {
+        "id": 2,
+        "pad": "x" * 40,
+    }
+
+    service_module._remember_verified_revision(
+        "space", "huge", "digest", b"{" + b"x" * 2 * len(content)
+    )
+    assert service_module._verified_revision("space", "huge", "digest") is None
+
+
+def test_mutating_returned_revision_does_not_change_published_validation(
+    spaces: Fixture,
+) -> None:
+    _forget_verified_revisions()
+    service = spaces.service()
+    app = publish_board(service)
+    space, _ = service._resolve(app["id"])
+    publication = service._publication(space)
+    first = service._published(space, publication)
+    first["collections"]["cards"]["required"].clear()
+    first["collections"]["cards"]["properties"]["title"]["type"] = "number"
+
+    again = service._published(space, publication)
+    assert again["collections"] == CARDS
+    # A hit returns its own object too: changing it leaves the next read as published.
+    again["collections"]["cards"]["required"].clear()
+    third = service._published(space, publication)
+    assert third["collections"] == CARDS
+    with pytest.raises(InvalidInput):
+        rpc(service, app, "create", value={"title": 7}, operation_id="create:typed")
 
 
 def test_external_schema_references_are_rejected_even_for_direct_uploads(
@@ -745,6 +904,509 @@ def test_a_unique_rule_refuses_duplicates_and_frees_a_deleted_value(spaces: Fixt
         value={"title": "Ship", "column": "doing"},
         operation_id="c-b2",
     )
+
+
+def test_bug_burndown_rule_guard_accepts_budgeted_records(spaces: Fixture) -> None:
+    # The TypeScript contract test compares this fixture to the template's actual rules.
+    fixture = json.loads((Path(__file__).parent / "bug_burndown_guard_rules.json").read_text())
+    collections = fixture["collections"]
+    rules = fixture["constraints"]
+    service = SpaceService(spaces.store, spaces.access, SpaceViewer("😀" * 256))
+    app = service.create("Synthetic bug queue")
+    revision = service.create_revision(
+        app["id"],
+        {
+            "html": "<main></main>",
+            "sdk_version": 1,
+            "capabilities": ["data.read", "data.write"],
+            "collections": collections,
+            "constraints": rules,
+        },
+    )
+    app = service.publish(app["id"], {"revision_id": revision["id"], "if_version": None})
+
+    def size(value: object) -> int:
+        return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode())
+
+    queue_id = "q" * 64
+    queue = rpc(
+        service,
+        app,
+        "create",
+        collection="queues",
+        id=queue_id,
+        value={"title": "Bugs", "stage": "planned"},
+        operation_id="q" * 128,
+    )
+    # Fill the unique index with maximum-length record IDs, not typical shorter IDs.
+    for number in range(199):
+        rpc(
+            service,
+            app,
+            "create",
+            collection="issues",
+            id=f"i{number:063d}",
+            value={
+                "queue_id": queue_id,
+                "reference": f"issue-{number:03d}",
+                "title": "Bug",
+                "stage": "done",
+                "open": False,
+            },
+            operation_id=f"{'i' * 125}{number:03d}",
+        )
+    issue_id = f"i{199:063d}"
+    issue = {
+        "queue_id": queue_id,
+        "reference": "issue-199",
+        "title": "Bug",
+        "stage": "done",
+        "open": False,
+        "reproduction": "😀" * 1600,
+        "pr_url": "",
+    }
+    issue["pr_url"] = "x" * (7168 - size(issue))
+    assert size(issue) == 7168 and len(issue["pr_url"]) <= 1000
+    created = rpc(
+        service,
+        app,
+        "create",
+        collection="issues",
+        id=issue_id,
+        value=issue,
+        operation_id="i" * 128,
+    )
+    assert created["value"] == issue
+    # Replacing a unique key at capacity still leaves room for the whole record.
+    renamed = {**issue, "reference": "issue-200"}
+    assert size(renamed) == 7168
+    assert (
+        rpc(
+            service,
+            app,
+            "replace",
+            collection="issues",
+            id=issue_id,
+            value=renamed,
+            if_version=created["version"],
+            operation_id="r" * 128,
+        )["value"]
+        == renamed
+    )
+
+    value = {
+        "title": "Bugs",
+        "stage": "planned",
+        "feedback": [{"text": "😀" * 1000}, {"text": ""}],
+    }
+    value["feedback"][-1]["text"] = "x" * (7168 - size(value))
+    assert size(value) == 7168 and len(value["feedback"][-1]["text"]) <= 4000
+    updated = rpc(
+        service,
+        app,
+        "replace",
+        collection="queues",
+        id=queue_id,
+        value=value,
+        if_version=queue["version"],
+        operation_id="u" * 128,
+    )
+    assert updated["value"] == value
+
+    task = {
+        "queue_id": queue_id,
+        "issue_id": issue_id,
+        "title": "Question",
+        "status": "needs_input",
+        "detail": "😀" * 1000,
+        "ask": "",
+    }
+    task["ask"] = "x" * (7168 - size(task))
+    assert size(task) == 7168 and len(task["ask"]) <= 4000
+    saved = rpc(
+        service,
+        app,
+        "create",
+        collection="tasks",
+        id="t" * 64,
+        value=task,
+        operation_id="t" * 128,
+    )
+    assert saved["value"] == task
+    answered = {**task, "ask": "", "status": "running", "result": "Continuing with more detail."}
+    answered["ask"] = "y" * (7168 - size(answered))
+    assert size(answered) == 7168 and len(answered["ask"]) <= 4000
+    assert (
+        rpc(
+            service,
+            app,
+            "replace",
+            collection="tasks",
+            id="t" * 64,
+            value=answered,
+            if_version=saved["version"],
+            operation_id="a" * 128,
+        )["value"]
+        == answered
+    )
+
+    # The full uniqueness index must leave room for the pending record.
+    oversized = {
+        "title": "Bugs",
+        "stage": "planned",
+        "feedback": [{"text": "😀" * 1000} for _ in range(6)] + [{"text": ""}],
+    }
+    oversized["feedback"][-1]["text"] = "x" * (26624 - size(oversized))
+    assert size(oversized) == 26624 and len(oversized["feedback"][-1]["text"]) <= 4000
+    with pytest.raises(CapacityExceeded, match="too large"):
+        rpc(
+            service,
+            app,
+            "replace",
+            collection="queues",
+            id=queue_id,
+            value=oversized,
+            if_version=updated["version"],
+            operation_id="o" * 128,
+        )
+
+
+def test_bug_burndown_retention_cannot_unlink_waiting_tasks(spaces: Fixture) -> None:
+    fixture = json.loads((Path(__file__).parent / "bug_burndown_guard_rules.json").read_text())
+    service = spaces.service()
+    app = service.create("Synthetic bug queue")
+    revision = service.create_revision(
+        app["id"],
+        {
+            "html": "<main></main>",
+            "sdk_version": 1,
+            "capabilities": ["data.read", "data.write"],
+            "collections": fixture["collections"],
+            "constraints": fixture["constraints"],
+        },
+    )
+    app = service.publish(app["id"], {"revision_id": revision["id"], "if_version": None})
+    queue = rpc(
+        service,
+        app,
+        "create",
+        collection="queues",
+        id="q1",
+        value={"title": "Bugs", "stage": "draining"},
+        operation_id="queue",
+    )
+    issue_value = {
+        "queue_id": "q1",
+        "reference": "example/widgets#1",
+        "title": "A bug",
+        "stage": "done",
+        "open": False,
+    }
+    issue = rpc(
+        service,
+        app,
+        "create",
+        collection="issues",
+        id="i1",
+        value=issue_value,
+        operation_id="issue",
+    )
+    task_value = {
+        "queue_id": "q1",
+        "issue_id": "i1",
+        "title": "Approve merge",
+        "kind": "merge",
+        "status": "needs_approval",
+        "ask": "Merge this fix?",
+    }
+    task = rpc(
+        service, app, "create", collection="tasks", id="t1", value=task_value, operation_id="task"
+    )
+
+    # Retention cannot remove the parent or silently turn this into a queue-level task.
+    with pytest.raises(ConstraintViolation) as error:
+        rpc(
+            service,
+            app,
+            "delete",
+            collection="issues",
+            id="i1",
+            if_version=issue["version"],
+            operation_id="delete-issue",
+        )
+    assert error.value.rule["name"] == "task_issue"
+    assert rpc(service, app, "get", collection="tasks", id="t1")["value"] == task_value
+    assert rpc(service, app, "get", collection="issues", id="i1")["value"] == issue_value
+
+    withdrawn = {**task_value, "status": "skipped", "result": "withdrawn: its record was removed"}
+    saved = rpc(
+        service,
+        app,
+        "replace",
+        collection="tasks",
+        id="t1",
+        value=withdrawn,
+        if_version=task["version"],
+        operation_id="withdraw",
+    )
+    with pytest.raises(ConstraintViolation):
+        rpc(
+            service,
+            app,
+            "delete",
+            collection="issues",
+            id="i1",
+            if_version=issue["version"],
+            operation_id="still-linked",
+        )
+    rpc(
+        service,
+        app,
+        "delete",
+        collection="tasks",
+        id="t1",
+        if_version=saved["version"],
+        operation_id="delete-task",
+    )
+    assert (
+        rpc(
+            service,
+            app,
+            "delete",
+            collection="issues",
+            id="i1",
+            if_version=issue["version"],
+            operation_id="delete-retired",
+        )["deleted"]
+        is True
+    )
+
+    # Deleting the queue still cascades both linked records in one operation.
+    rpc(
+        service,
+        app,
+        "create",
+        collection="issues",
+        id="i2",
+        value={**issue_value, "reference": "example/widgets#2"},
+        operation_id="issue2",
+    )
+    rpc(
+        service,
+        app,
+        "create",
+        collection="tasks",
+        id="t2",
+        value={**task_value, "issue_id": "i2"},
+        operation_id="task2",
+    )
+    assert (
+        rpc(
+            service,
+            app,
+            "delete",
+            collection="queues",
+            id="q1",
+            if_version=queue["version"],
+            operation_id="delete-queue",
+        )["deleted"]
+        is True
+    )
+    assert rpc(service, app, "get", collection="issues", id="i2") is None
+    assert rpc(service, app, "get", collection="tasks", id="t2") is None
+
+
+def test_hill_climber_rule_guard_accepts_budgeted_records(spaces: Fixture) -> None:
+    # Mirrors the template's count and reference rules in hillClimberTemplate.ts.
+    # The 4 KiB headroom below MAX_GUARD_BYTES covers pending-operation metadata,
+    # a maximum-size Unicode actor, and the series reference-index operation.
+    collections = {
+        "climbs": {"type": "object", "properties": {"title": {"type": "string"}}},
+        "suggestions": {"type": "object", "properties": {"status": {"type": "string"}}},
+        "hypotheses": {"type": "object", "properties": {"climb_id": {"type": "string"}}},
+        "tasks": {
+            "type": "object",
+            "properties": {"climb_id": {"type": "string"}, "hypothesis_id": {"type": "string"}},
+        },
+        "series": {"type": "object", "properties": {"climb_id": {"type": "string"}}},
+    }
+    rules = [
+        {"name": "one_climb", "kind": "max_records", "collection": "climbs", "max": 1},
+        {
+            "name": "some_suggestions",
+            "kind": "max_records",
+            "collection": "suggestions",
+            "max": 30,
+            "where": {"status": "open"},
+        },
+        {
+            "name": "retained_suggestions",
+            "kind": "max_records",
+            "collection": "suggestions",
+            "max": 100,
+        },
+        *[
+            {
+                "name": rule_name,
+                "kind": "reference",
+                "collection": collection,
+                "field": "climb_id",
+                "target": "climbs",
+                "on_delete": "cascade",
+            }
+            for rule_name, collection in (
+                ("hypothesis_climb", "hypotheses"),
+                ("task_climb", "tasks"),
+                ("series_climb", "series"),
+            )
+        ],
+        {
+            "name": "task_hypothesis",
+            "kind": "reference",
+            "collection": "tasks",
+            "field": "hypothesis_id",
+            "target": "hypotheses",
+            "on_delete": "unset",
+        },
+    ]
+    service = SpaceService(spaces.store, spaces.access, SpaceViewer("😀" * 256))
+    app = service.create("Synthetic climb")
+    revision = service.create_revision(
+        app["id"],
+        {
+            "html": "<main></main>",
+            "sdk_version": 1,
+            "capabilities": ["data.read", "data.write"],
+            "collections": collections,
+            "constraints": rules,
+        },
+    )
+    app = service.publish(app["id"], {"revision_id": revision["id"], "if_version": None})
+
+    def size(value: object) -> int:
+        return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode())
+
+    climb_id = "c" * 64
+    source_value = {
+        "title": "Metric",
+        "stage": "planned",
+        "owner_session_id": "source-session",
+        "owner_space_id": app["id"],
+        "stall_timer_id": "source-timer",
+    }
+    climb = rpc(
+        service,
+        app,
+        "create",
+        collection="climbs",
+        id=climb_id,
+        value=source_value,
+        operation_id="c" * 128,
+    )
+    spaces.access.share(app, 2, READ)
+    reader = spaces.service(2)
+    copied = reader.copy(app["id"], {"include_data": True})
+    assert copied["id"] != app["id"]
+    assert rpc(reader, copied, "get", collection="climbs", id=climb_id)["value"] == source_value
+    assert rpc(service, app, "get", collection="climbs", id=climb_id)["value"] == source_value
+    value = {
+        "title": "Metric",
+        "stage": "planned",
+        "feedback": [{"text": "😀" * 1000} for _ in range(6)] + [{"text": ""}],
+    }
+    value["feedback"][-1]["text"] = "x" * (26624 - size(value))
+    assert size(value) == 26624
+    assert len(value["feedback"][-1]["text"]) <= 4000
+    updated = rpc(
+        service,
+        app,
+        "replace",
+        collection="climbs",
+        id=climb_id,
+        value=value,
+        if_version=climb["version"],
+        operation_id="u" * 128,
+    )
+    assert updated["value"] == value
+    series = {"climb_id": climb_id, "name": "Metric", "points": []}
+    while size(series) < 26624 - 540:
+        series["points"].append({"value": 1, "label": "l" * 200, "note": "n" * 300})
+    series["points"].append({"value": 1, "label": "", "note": ""})
+    remaining = 26624 - size(series)
+    series["points"][-1]["label"] = "l" * min(remaining, 200)
+    series["points"][-1]["note"] = "n" * max(0, remaining - 200)
+    assert size(series) == 26624
+    assert len(series["points"]) <= 200 and len(series["points"][-1]["note"]) <= 300
+    saved = rpc(
+        service,
+        app,
+        "create",
+        collection="series",
+        id="s" * 64,
+        value=series,
+        operation_id="s" * 128,
+    )
+    assert saved["value"] == series
+    assert rpc(service, app, "get", collection="series", id="s" * 64)["value"] == series
+    oversized = {
+        **series,
+        "points": [
+            *series["points"],
+            *[{"value": 1, "label": "l" * 200, "note": "n" * 300} for _ in range(10)],
+        ],
+    }
+    assert 30720 < size(oversized) < 32768
+    with pytest.raises(CapacityExceeded, match="too large"):
+        rpc(
+            service,
+            app,
+            "create",
+            collection="series",
+            id="z" * 64,
+            value=oversized,
+            operation_id="z" * 128,
+        )
+    for index in range(30):
+        rpc(
+            service,
+            app,
+            "create",
+            collection="suggestions",
+            id=f"s{index}",
+            value={"status": "open"},
+            operation_id=f"open-{index}",
+        )
+    picked = rpc(
+        service,
+        app,
+        "create",
+        collection="suggestions",
+        id="picked",
+        value={"status": "picked"},
+        operation_id="picked",
+    )
+    with pytest.raises(ConstraintViolation):
+        rpc(
+            service,
+            app,
+            "replace",
+            collection="suggestions",
+            id="picked",
+            value={"status": "open"},
+            if_version=picked["version"],
+            operation_id="as-open",
+        )
+    restored = rpc(
+        service,
+        app,
+        "replace",
+        collection="suggestions",
+        id="picked",
+        value={"status": "saved"},
+        if_version=picked["version"],
+        operation_id="as-saved",
+    )
+    assert restored["value"]["status"] == "saved"
 
 
 def test_rule_state_is_bounded_by_its_bytes_not_a_record_count(
@@ -3272,6 +3934,82 @@ def test_the_owner_sees_an_editors_queued_action_but_only_the_editor_carries_it_
     assert running["value"]["state"] == "running"
 
 
+_MISSING_REQUESTER = object()
+_REQUESTERLESS = [
+    pytest.param(_MISSING_REQUESTER, id="key-missing"),
+    pytest.param(None, id="null"),
+    pytest.param("", id="empty"),
+    pytest.param(7, id="number"),
+    pytest.param([person(1)], id="list"),
+]
+
+
+def _ledger_entry_naming_no_requester(
+    service: SpaceService, app: dict, requested_by: object
+) -> dict:
+    """An action entry whose value names no usable requester."""
+    space, _ = service._resolve(app["id"])
+    value: dict = {
+        "action": "run_card",
+        "params": {"cardId": "c1"},
+        "state": "queued",
+        "summary": None,
+        "session_id": None,
+        "revision_id": "rev-requesterless",
+    }
+    if requested_by is not _MISSING_REQUESTER:
+        value["requested_by"] = requested_by
+    return (
+        service._ledger(space)
+        .create("actions", "requesterless-entry", value, "legacy-write", person(1))
+        .to_dict()
+    )
+
+
+@pytest.mark.parametrize("requested_by", _REQUESTERLESS)
+def test_a_ledger_entry_naming_no_requester_is_yours_for_no_one(
+    spaces: Fixture, requested_by: object
+) -> None:
+    owner = spaces.service()
+    app = publish_actions_board(owner)
+    spaces.access.share(app, 2, EDIT)
+    editor = spaces.service(2)
+    entry = _ledger_entry_naming_no_requester(owner, app, requested_by)
+
+    for viewer in (owner, editor):
+        [seen] = viewer.list_actions(app["id"])["items"]
+        assert seen["id"] == entry["id"] and seen["yours"] is False
+
+
+@pytest.mark.parametrize("requested_by", _REQUESTERLESS)
+def test_no_viewer_may_update_a_ledger_entry_naming_no_requester(
+    spaces: Fixture, requested_by: object
+) -> None:
+    owner = spaces.service()
+    app = publish_actions_board(owner)
+    spaces.access.share(app, 2, EDIT)
+    editor = spaces.service(2)
+    entry = _ledger_entry_naming_no_requester(owner, app, requested_by)
+    stored_before = spaces.snapshot()
+
+    for viewer in (owner, editor):
+        with pytest.raises(SpaceError) as error:
+            viewer.update_action(
+                app["id"],
+                {
+                    "id": entry["id"],
+                    "if_version": entry["version"],
+                    "operation_id": "take-requesterless",
+                    "state": "running",
+                },
+            )
+        assert error.value.code == "PERMISSION_DENIED"
+    # A refused update writes nothing, not even a revision or metadata.
+    assert spaces.snapshot() == stored_before
+    [seen] = owner.list_actions(app["id"])["items"]
+    assert seen["value"]["state"] == "queued"
+
+
 def test_each_viewer_keeps_their_own_space_session(spaces: Fixture) -> None:
     owner = spaces.service()
     app = publish_actions_board(owner)
@@ -3295,18 +4033,24 @@ def test_each_viewer_keeps_their_own_space_session(spaces: Fixture) -> None:
 
 
 @pytest.mark.parametrize(
-    "actions",
+    ("actions", "message"),
     [
-        [RUN_CARD_ACTION, RUN_CARD_ACTION],
-        [{"name": "run_card"}],
-        [{**RUN_CARD_ACTION, "handler": "x"}],
-        [{**RUN_CARD_ACTION, "params": {"$ref": "https://example.com/schema"}}],
+        ([RUN_CARD_ACTION, RUN_CARD_ACTION], "Action name run_card is declared twice"),
+        ([{"name": "run_card"}], "Action run_card needs a description"),
+        ([{**RUN_CARD_ACTION, "handler": "x"}], "Each action has a name, a description"),
+        ([{**RUN_CARD_ACTION, "params": {"$ref": "https://example.com/schema"}}], None),
+        (
+            [{"name": "Suggest Next!", "description": "Synthetic"}],
+            "is not allowed: use up to 64 lowercase letters",
+        ),
     ],
 )
-def test_declared_actions_are_checked_at_upload(spaces: Fixture, actions: list) -> None:
+def test_declared_actions_are_checked_at_upload(
+    spaces: Fixture, actions: list, message: str | None
+) -> None:
     service = spaces.service()
     app = service.create("Synthetic action board")
-    with pytest.raises(InvalidInput):
+    with pytest.raises(InvalidInput, match=re.escape(message) if message else None):
         service.create_revision(
             app["id"],
             {
@@ -3409,6 +4153,121 @@ def test_shelf_pins_own_and_shared_spaces_per_viewer(spaces: Fixture) -> None:
     assert owner.shelf()["pinned"] == []
     with pytest.raises(InvalidInput):
         owner.pin(mine["id"], {"pinned": "yes"})
+
+
+def test_a_session_shows_a_space_again_after_hiding_its_last_one(spaces: Fixture) -> None:
+    owner = spaces.service()
+    space = owner.create("Only")
+    session = "Session_R1"
+
+    owner.link_session(space["id"], session, {"linked": True})
+    assert owner.link_session(space["id"], session, {"linked": False})["items"] == []
+    # The hidden space is still one the session can show, marked as hidden.
+    hidden = owner.session_space_choices(session)
+    assert [(item["id"], item["shown"]) for item in hidden["items"]] == [(space["id"], False)]
+    # Shown again with the same change as the first time: the session lists it again.
+    relinked = owner.link_session(space["id"], session, {"linked": True})
+    assert [item["id"] for item in relinked["items"]] == [space["id"]]
+    assert [item["id"] for item in owner.session_spaces(session)["items"]] == [space["id"]]
+    shown = owner.session_space_choices(session)
+    assert [(item["id"], item["shown"]) for item in shown["items"]] == [(space["id"], True)]
+    # A session that never showed a space keeps nothing, and lists nothing.
+    assert owner.session_space_choices("Session_R2")["items"] == []
+    owner.delete(space["id"])
+    assert owner.session_space_choices(session)["items"] == []
+
+
+def test_a_session_keeps_hidden_spaces_newest_first_within_its_cap(
+    spaces: Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(service_module, "MAX_HIDDEN_SESSION_SPACES", 2)
+    owner = spaces.service()
+    first, second, third = (owner.create(name)["id"] for name in ("First", "Second", "Third"))
+    session = "Session_H1"
+
+    for app_id in (first, second, third):
+        owner.link_session(app_id, session, {"linked": True})
+    for app_id in (first, second, third):
+        owner.link_session(app_id, session, {"linked": False})
+    # Hidden last, first in the list; the oldest hidden one falls off the cap.
+    hidden = owner.session_space_choices(session)["items"]
+    assert [(item["id"], item["shown"]) for item in hidden] == [(third, False), (second, False)]
+
+    # Showing one again takes it off the hidden list and puts it in the shown list.
+    owner.link_session(second, session, {"linked": True})
+    choices = owner.session_space_choices(session)["items"]
+    assert [(item["id"], item["shown"]) for item in choices] == [(second, True), (third, False)]
+
+
+def test_session_space_choices_pages_shown_then_hidden_spaces(spaces: Fixture) -> None:
+    owner = spaces.service()
+    ids = [owner.create(name)["id"] for name in ("One", "Two", "Three")]
+    session = "Session_P1"
+    for app_id in ids:
+        owner.link_session(app_id, session, {"linked": True})
+    owner.link_session(ids[0], session, {"linked": False})
+
+    first = owner.session_space_choices(session, limit=2)
+    assert [(item["id"], item["shown"]) for item in first["items"]] == [
+        (ids[1], True),
+        (ids[2], True),
+    ]
+    assert first["next_cursor"] is not None
+    second = owner.session_space_choices(session, limit=2, cursor=first["next_cursor"])
+    assert [(item["id"], item["shown"]) for item in second["items"]] == [(ids[0], False)]
+    assert second["next_cursor"] is None
+    with pytest.raises(InvalidInput):
+        owner.session_space_choices(session, limit=0)
+
+
+def test_a_choices_page_with_an_unreadable_space_still_continues(spaces: Fixture) -> None:
+    owner = spaces.service()
+    gone, kept = owner.create("Gone")["id"], owner.create("Kept")["id"]
+    session = "Session_U1"
+    owner.link_session(gone, session, {"linked": True})
+    owner.link_session(kept, session, {"linked": True})
+    owner.delete(gone)
+
+    # The first entry no longer resolves: its page is empty, but the next page is still there.
+    first = owner.session_space_choices(session, limit=1)
+    assert first["items"] == []
+    assert first["next_cursor"] is not None
+    second = owner.session_space_choices(session, limit=1, cursor=first["next_cursor"])
+    assert [item["id"] for item in second["items"]] == [kept]
+    assert second["next_cursor"] is None
+
+
+def test_hiding_and_showing_a_space_in_a_cited_session_keeps_its_action_session(
+    spaces: Fixture,
+) -> None:
+    owner = spaces.service()
+    space = owner.create("Cited")
+    owner.link_session(space["id"], "Session_A1", {"linked": True})
+    # Cited in another session: shown there without taking the space's actions.
+    owner.link_session(space["id"], "Session_B2", {"linked": True, "handles_actions": False})
+    owner.link_session(space["id"], "Session_B2", {"linked": False})
+    owner.link_session(space["id"], "Session_B2", {"linked": True, "handles_actions": False})
+    assert owner.get_space_session(space["id"])["session_id"] == "Session_A1"
+
+
+def test_a_shelf_written_before_hidden_spaces_were_kept_still_reads(spaces: Fixture) -> None:
+    owner = spaces.service()
+    space = owner.create("Legacy")
+    session = "Session_L1"
+    # A document as an earlier server wrote it: shown spaces only, no hidden list.
+    owner._save_shelf(
+        "sessions",
+        owner._session_key(session),
+        None,
+        {"session_id": session, "spaces": [space["id"]]},
+    )
+
+    assert [item["id"] for item in owner.session_spaces(session)["items"]] == [space["id"]]
+    assert [item["shown"] for item in owner.session_space_choices(session)["items"]] == [True]
+    owner.link_session(space["id"], session, {"linked": False})
+    assert [
+        (item["id"], item["shown"]) for item in owner.session_space_choices(session)["items"]
+    ] == [(space["id"], False)]
 
 
 def test_session_links_show_readable_spaces_and_route_actions(spaces: Fixture) -> None:
@@ -3650,6 +4509,12 @@ def test_concurrent_writes_to_a_ruled_collection_all_land(spaces: Fixture) -> No
     app = publish_ruled_board(service, [{**WIP_LIMIT, "max": 100}])
 
     def create(number: int) -> dict:
+        for _attempt in range(2):
+            try:
+                return card(spaces.service(), app, f"c{number}", "doing")
+            except Conflict as error:
+                if error.reason != "busy":
+                    raise
         return card(spaces.service(), app, f"c{number}", "doing")
 
     with ThreadPoolExecutor(max_workers=12) as pool:
@@ -3698,6 +4563,36 @@ def test_a_revision_derived_by_edits_keeps_the_rest_of_its_base(spaces: Fixture)
     assert service.get_revision(app["id"], renamed["id"])["guide"] == "New"
 
 
+def test_a_revision_derived_without_html_or_edits_carries_the_base_page(spaces: Fixture) -> None:
+    service = spaces.service()
+    app = service.create("Synthetic metadata change")
+    base = service.create_revision(
+        app["id"],
+        {
+            "html": "<main><p>synthetic page</p></main>",
+            "sdk_version": 1,
+            "capabilities": ["data.read"],
+            "collections": CARDS,
+            "guide": "Synthetic guide",
+        },
+    )
+
+    derived = service.create_revision(
+        app["id"],
+        {
+            "base_revision_id": base["id"],
+            "guide": "Changed guide",
+            "actions": [{"name": "scan", "description": "Synthetic scan"}],
+        },
+    )
+
+    got = service.get_revision(app["id"], derived["id"])
+    assert got["html"] == "<main><p>synthetic page</p></main>"
+    assert got["guide"] == "Changed guide"
+    assert got["actions"] == [{"name": "scan", "description": "Synthetic scan"}]
+    assert got["collections"] == service.get_revision(app["id"], base["id"])["collections"]
+
+
 @pytest.mark.parametrize(
     ("edits", "reason", "message"),
     [
@@ -3735,6 +4630,32 @@ def test_a_failed_edit_names_itself_and_creates_nothing(
     if reason is not None:
         assert refused.value.details["reason"] == reason
     assert spaces.snapshot() == before
+
+
+def test_a_revision_without_html_says_html_is_required(spaces: Fixture) -> None:
+    service = spaces.service()
+    app = service.create("Synthetic page")
+    with pytest.raises(InvalidInput, match=r"^html is required"):
+        service.create_revision(
+            app["id"], {"sdk_version": 1, "capabilities": [], "collections": CARDS}
+        )
+
+
+def test_an_undeclared_collection_names_the_declared_ones(spaces: Fixture) -> None:
+    service = spaces.service()
+    app = publish_board(service)
+    with pytest.raises(InvalidInput, match="Collection missing is not declared") as refused:
+        rpc(service, app, "list", collection="missing")
+    assert str(refused.value).endswith("its collections are: cards")
+
+
+def test_updating_a_missing_action_is_not_found_whatever_version_it_sent(spaces: Fixture) -> None:
+    service = spaces.service()
+    app = publish_actions_board(service)
+    with pytest.raises(NotFound, match="does not exist or was deleted"):
+        service.update_action(
+            app["id"], {"id": "no-such-action", "if_version": "not-a-token", "state": "running"}
+        )
 
 
 def test_derived_revisions_need_their_base_and_keep_the_size_limit(spaces: Fixture) -> None:
@@ -3856,3 +4777,108 @@ def test_space_code_never_learns_who_its_viewers_are(spaces: Fixture) -> None:
         assert record["created_by"] == theirs["id"]
         assert record["updated_by"] == theirs["id"]
     assert person(2) not in json.dumps([created, listed, fetched])
+
+
+def test_a_space_made_with_a_description_is_a_draft_until_a_session_takes_it(
+    spaces: Fixture,
+) -> None:
+    service = spaces.service()
+    app = service.create("Reading list", "A reading list for my team")
+    assert app["draft"] == {"description": "A reading list for my team"}
+    assert service.list_owned()["items"][0]["draft"] == app["draft"]
+    # A fresh service, as after a reload of the page, sees the same draft.
+    assert spaces.service().get(app["id"])["draft"] == app["draft"]
+
+    service.set_space_session(app["id"], {"session_id": "s_build"})
+    assert service.get(app["id"])["draft"] is None
+
+
+def test_a_blank_space_is_a_draft_with_no_description_until_it_is_published(
+    spaces: Fixture,
+) -> None:
+    service = spaces.service()
+    app = service.create("Scratch")
+    assert app["draft"] == {"description": ""}
+    revision = ruled_revision(service, app["id"], [])
+    service.publish(app["id"], {"revision_id": revision, "if_version": None})
+    assert service.get(app["id"])["draft"] is None
+
+
+def test_a_shared_space_is_never_a_draft_for_the_viewer_it_is_shared_with(spaces: Fixture) -> None:
+    owner = spaces.service()
+    app = owner.create("Reading list", "Shared later")
+    spaces.access.share(app, 2, READ)
+    assert owner.get(app["id"])["draft"] is not None
+    assert spaces.service(2).get(app["id"])["draft"] is None
+
+
+def test_a_description_too_long_is_refused_before_a_space_is_made(spaces: Fixture) -> None:
+    service = spaces.service()
+    with pytest.raises(InvalidInput):
+        service.create("Too long", "x" * (service_module.MAX_DRAFT_DESCRIPTION_BYTES + 1))
+    # Control characters take six bytes each as JSON: far fewer characters than the bound
+    # still exceed it, and nothing may be left behind.
+    with pytest.raises(InvalidInput):
+        service.create("Escaped", "\x00" * 8000)
+    # Accented text is refused for the same reason: escaped, 3,000 characters are 18 KB.
+    with pytest.raises(InvalidInput):
+        service.create("Accented", "é" * 3000)
+    assert service.list_owned() == {"items": [], "next_cursor": None}
+    # The longest ASCII text the bound takes is accepted.
+    accepted = service.create("Boundary", "x" * 16382)
+    assert accepted["draft"] == {"description": "x" * 16382}
+
+
+def test_a_discarded_draft_is_gone_and_its_description_goes_with_it(spaces: Fixture) -> None:
+    service = spaces.service()
+    app = service.create("Reading list", "Discarded before it was built")
+    assert service.discard_unbuilt(app["id"]) == {"id": app["id"], "deleted": True}
+    assert service.list_owned()["items"] == []
+    with pytest.raises(NotFound):
+        service.get(app["id"])
+    # The viewer's private folder for it, description included, goes with it.
+    own = spaces.store._user_dir(person(1)) / "spaces" / app["id"]
+    assert not own.exists() or not [path for path in own.rglob("*") if path.is_file()]
+
+
+def test_a_failed_draft_write_leaves_neither_space_nor_folder_behind(
+    spaces: Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_create = service_module.ImmutableDocumentStore.create
+
+    def fail_after_the_draft_is_written(self, collection, *args, **kwargs):  # type: ignore[no-untyped-def]
+        result = real_create(self, collection, *args, **kwargs)
+        if collection == "draft":
+            # The write lands, then the request fails: a partial folder is left behind.
+            raise RuntimeError("document write failed")
+        return result
+
+    monkeypatch.setattr(
+        service_module.ImmutableDocumentStore, "create", fail_after_the_draft_is_written
+    )
+    service = spaces.service()
+    with pytest.raises(RuntimeError):
+        service.create("Reading list", "Lost before it was written")
+    assert service.list_owned() == {"items": [], "next_cursor": None}
+    user_dir = spaces.store._user_dir(person(1))
+    assert not [path for path in user_dir.rglob("*") if path.is_file()]
+
+
+def test_only_the_request_that_creates_an_action_reports_it(
+    spaces: Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Two requests with one operation ID can both miss the existence check before either
+    # writes. The later write is answered from the earlier one, which is no new action.
+    service = spaces.service()
+    app = publish_actions_board(service)
+    request = {"action": "run_card", "params": {"cardId": "c1"}, "operation_id": "req-race"}
+    creator, replayer = WriteOutcome(), WriteOutcome()
+
+    first = service.request_action(app["id"], request, outcome=creator)
+    monkeypatch.setattr(
+        SpaceService, "_requested_action", lambda self, ledger, record_id, body: None
+    )
+    late = service.request_action(app["id"], request, outcome=replayer)
+
+    assert late["id"] == first["id"]
+    assert (creator.created, replayer.created) == (True, False)

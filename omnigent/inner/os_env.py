@@ -31,6 +31,7 @@ from urllib.parse import urlparse, urlunparse
 
 from omnigent._platform import IS_WINDOWS, WINDOWS_ENV_PASSTHROUGH
 from omnigent.runner.identity import (
+    EXECUTION_SOURCE_ENV_VAR,
     OMNIGENT_SESSION_ENV_VAR,
     strip_runner_auth_secrets,
 )
@@ -180,6 +181,7 @@ _DEFAULT_ENV_PASSTHROUGH: tuple[str, ...] = (
     # way CLAUDE_CODE / CODEX are visible in their agents' shells. Set on
     # the runner via runner.identity.OMNIGENT_SESSION_ENV_VAR.
     OMNIGENT_SESSION_ENV_VAR,
+    EXECUTION_SOURCE_ENV_VAR,  # server-derived provenance, set per launch
     # Windows system / profile constants (SYSTEMROOT is mandatory for Winsock,
     # USERPROFILE for Path.home(), etc.); a no-op on POSIX. See _platform.
     *WINDOWS_ENV_PASSTHROUGH,
@@ -2383,6 +2385,7 @@ def _shell_impl(
             argv,
             cwd=str(cwd),
             env=_child_shell_env(),
+            stdin=subprocess.DEVNULL,
             text=True,
             capture_output=True,
             timeout=timeout,

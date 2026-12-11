@@ -1,4 +1,4 @@
-// What a group header's right-click, ⋯ and ⌘K offer: Select All in Group where the list selects
+// What a group header's right-click, ⋯ and ⌘K offer: Select all in group where the list selects
 // rows, then the page's own actions. Those on the group's rows wait while it's collapsed, so
 // none acts on rows the user can't see.
 
@@ -35,8 +35,8 @@ export function groupHeaderActions({
     const allChecked = shownUrls.every((url) => selection.has(url));
     actions.push({
       id: "select-group",
-      label: allChecked ? "Deselect All in Group" : "Select All in Group",
-      paletteLabel: `${allChecked ? "Deselect" : "Select"} All Pull Requests in ${title} (${shownUrls.length})`,
+      label: allChecked ? "Deselect all in group" : "Select all in group",
+      paletteLabel: `${allChecked ? "Deselect" : "Select"} all pull requests in ${title} (${shownUrls.length})`,
       icon: allChecked ? SquareDashedIcon : ListChecksIcon,
       keywords: ["selection", "check", "group"],
       onRows: true,

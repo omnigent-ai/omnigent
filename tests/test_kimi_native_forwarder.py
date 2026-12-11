@@ -19,6 +19,7 @@ import shutil
 import time
 from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -1961,6 +1962,8 @@ class TestForwardLoopEdges:
         monkeypatch.setattr(fwd, "_post_conversation_item", _fake_item)
         monkeypatch.setattr(fwd, "_post_reasoning_item", _fake_item)
         monkeypatch.setattr(fwd, "_post_external_session_status", _fake_status)
+        client = _FakeAsyncClient()
+        monkeypatch.setattr(fwd.httpx, "AsyncClient", lambda **_kwargs: client)
 
     async def test_turn_ended_failed_posts_failed_edge(self, tmp_path: Path) -> None:
         rows = [_prompt_row(), _assistant_row("u1", "partial"), _turn_ended_row("failed")]
@@ -2646,6 +2649,38 @@ class TestForwardLoopPostFailures:
 
         rows = [_prompt_row(), _turn_ended_row("failed", error_message="boom")]
         await _drive_loop_until(tmp_path, rows, lambda: bool(posted), quiescence_s=0.2)
+        assert edge_attempts == 4
+        assert posted == [("failed", "boom")]
+
+    async def test_pending_failed_edge_routes_failed_after_quiescence(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Quiescence preserves a failed edge before its retries reach poison drop."""
+        posted: list[tuple[str, str]] = []
+        edge_attempts = 0
+        now = 0.0
+        monkeypatch.setattr(fwd, "time", SimpleNamespace(monotonic=lambda: now, time=time.time))
+
+        async def _fake_item(_client: object, **kwargs: object) -> None:
+            nonlocal now
+            # The prompt has opened the turn; a scheduler pause exhausts its quiet window.
+            now = 301.0
+
+        async def _fake_status(_client: object, **kwargs: object) -> None:
+            nonlocal edge_attempts
+            edge_attempts += 1
+            if edge_attempts <= 3:
+                request = httpx.Request("POST", "http://test")
+                raise httpx.HTTPStatusError(
+                    "404", request=request, response=httpx.Response(404, request=request)
+                )
+            posted.append((str(kwargs["status"]), str(kwargs["output"])))
+
+        monkeypatch.setattr(fwd, "_post_conversation_item", _fake_item)
+        monkeypatch.setattr(fwd, "_post_external_session_status", _fake_status)
+
+        rows = [_prompt_row(), _turn_ended_row("failed", error_message="boom")]
+        await _drive_loop_until(tmp_path, rows, lambda: bool(posted), quiescence_s=300.0)
         assert edge_attempts == 4
         assert posted == [("failed", "boom")]
 

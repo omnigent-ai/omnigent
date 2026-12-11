@@ -86,6 +86,7 @@ function renderHeader(props: {
   actionConversation?: Conversation | null;
   conversationTitle?: string | null;
   projectName?: string | null;
+  showProjectName?: boolean;
   titleLinkTo?: string;
   boundAgent?: Agent;
   wrapperLabel?: string | null;
@@ -125,6 +126,7 @@ function renderHeader(props: {
             actionConversation={props.actionConversation}
             conversationTitle={props.conversationTitle ?? null}
             projectName={props.projectName ?? null}
+            showProjectName={props.showProjectName}
             titleLinkTo={props.titleLinkTo}
             boundAgent={props.boundAgent}
             wrapperLabel={props.wrapperLabel ?? null}
@@ -404,6 +406,24 @@ describe("ChatHeader — open-sidebar toggle visibility", () => {
 });
 
 describe("ChatHeader — conversation breadcrumb", () => {
+  it.each([false, true])(
+    "preserves compact phone headers for a named Factory (mobile=%s)",
+    (mobile) => {
+      isMobileMock.mockReturnValue(mobile);
+      renderHeader({
+        sidebarOpen: true,
+        conversationId: "lead-session",
+        conversationTitle: "Lead",
+        projectName: "Example Factory",
+        showProjectName: true,
+      });
+      if (mobile) expect(screen.queryByRole("navigation", { name: "Conversation" })).toBeNull();
+      else
+        expect(screen.getByRole("navigation", { name: "Conversation" })).toHaveTextContent(
+          "Example Factory/Lead",
+        );
+    },
+  );
   it("renders nothing in the breadcrumb without a resolved title", () => {
     // Landing composer (no conversationId) / snapshot still loading.
     renderHeader({ sidebarOpen: true });

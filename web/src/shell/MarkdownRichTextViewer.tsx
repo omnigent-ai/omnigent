@@ -133,6 +133,7 @@ export function MarkdownRichTextViewer({
   } = useMarkdownEditorSync({
     content,
     path,
+    conversationId,
     isSettled,
     onDirtyChange,
     setContentRef,

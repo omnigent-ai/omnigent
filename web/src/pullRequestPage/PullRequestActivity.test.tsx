@@ -365,7 +365,7 @@ describe("PullRequestActivity", () => {
     renderPage();
     await chooseThreads(user, /^Open/);
     expect(screen.getByText("Nothing matches")).toBeVisible();
-    await user.click(screen.getByRole("button", { name: "Clear Filters" }));
+    await user.click(screen.getByRole("button", { name: "Clear filters" }));
     expect(pill(/^All/)).toHaveAttribute("aria-pressed", "true");
     expect(threads()).toHaveLength(8);
   });
@@ -480,7 +480,7 @@ describe("PullRequestActivity", () => {
     const first = threads()[0]!;
     await user.click(
       within(first).getByRole("button", {
-        name: "Show devtools/server/src/media/objects.rs, Line 273, in Changes",
+        name: "Show devtools/server/src/media/objects.rs, Line 273, in changes",
       }),
     );
     expect(showInChanges).toHaveBeenCalledWith(expect.objectContaining({ id: "thread-0" }));
@@ -488,14 +488,14 @@ describe("PullRequestActivity", () => {
     await user.click(within(first).getByRole("button", { name: /Resolved conversation/ }));
     const comment = within(first).getByRole("article", { name: "Comment by reviewer-bot" });
     await user.click(within(comment).getByRole("button", { name: "Comment actions" }));
-    await user.click(screen.getByRole("menuitem", { name: "Show in Changes" }));
+    await user.click(screen.getByRole("menuitem", { name: "Show in changes" }));
     expect(showInChanges).toHaveBeenCalledTimes(2);
     expect(showInChanges).toHaveBeenLastCalledWith(expect.objectContaining({ id: "thread-0" }));
   });
 
   it("leaves a conversation's location as text where nothing opens it in Changes", () => {
     renderPage();
-    expect(within(threads()[0]!).queryByRole("button", { name: /in Changes$/ })).toBeNull();
+    expect(within(threads()[0]!).queryByRole("button", { name: /in changes$/ })).toBeNull();
   });
 
   it("searches from /, narrowing counts, and clears with Escape", async () => {
@@ -645,7 +645,7 @@ describe("PullRequestActivity", () => {
     expect(conversation()).toBeNull();
   });
 
-  it("sorts newest first by default, and keeps Oldest First or By File once chosen", async () => {
+  it("sorts newest first by default, and keeps Oldest first or By file once chosen", async () => {
     const user = userEvent.setup();
     const view = renderPage();
     const order = () =>
@@ -653,13 +653,13 @@ describe("PullRequestActivity", () => {
         .getAllByRole("listitem")
         .map((item) => item.querySelector("[aria-label]")?.getAttribute("aria-label"));
     expect(order().at(-1)).toBe("Comment by example-ci-bot");
-    await chooseOption(user, "Sort", /^Oldest First/, "menuitemradio");
+    await chooseOption(user, "Sort", /^Oldest first/, "menuitemradio");
     expect(order()[0]).toBe("Comment by example-ci-bot");
     // The choice is this device's: a remounted Overview, or another PR, opens the same way.
     view.unmount();
     renderPage();
     expect(order()[0]).toBe("Comment by example-ci-bot");
-    await chooseOption(user, "Sort", /^By File/, "menuitemradio");
+    await chooseOption(user, "Sort", /^By file/, "menuitemradio");
     expect(order()[0]).toBe("Comment by example-ci-bot");
     expect(order()[1]).toMatch(/edge\.rs/);
   });
@@ -724,7 +724,7 @@ describe("PullRequestActivity", () => {
     expect(screen.getByRole("alert")).toHaveTextContent(
       "Couldn’t refresh review conversations: GitHub is unavailable",
     );
-    await user.click(screen.getByRole("button", { name: "Try Again" }));
+    await user.click(screen.getByRole("button", { name: "Try again" }));
     expect(failed.retry).toHaveBeenCalled();
   });
 
@@ -760,7 +760,7 @@ describe("PullRequestActivity", () => {
     renderPage({ reviews: failing });
     expect(threads()).toHaveLength(8);
     expect(screen.getByRole("alert")).toHaveTextContent(`${title}: GitHub is unavailable`);
-    await user.click(screen.getByRole("button", { name: "Try Again" }));
+    await user.click(screen.getByRole("button", { name: "Try again" }));
     expect(failing.retry).toHaveBeenCalled();
   });
 

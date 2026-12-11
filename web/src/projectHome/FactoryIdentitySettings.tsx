@@ -1,0 +1,468 @@
+// A role's session settings: a sparse overlay on the project's session defaults.
+// Managers change how its sessions think and spend; only the owner changes
+// what runs with their credentials and where, and no mode that skips approval.
+
+import type { ReactNode } from "react";
+import { ComposerAgentIcon } from "@/components/ComposerAgentIcon";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import { useProjectConfig } from "@/hooks/useConversations";
+import { useAvailableAgents } from "@/hooks/useAvailableAgents";
+import { selectableSessionAgents } from "@/lib/agentGrouping";
+import { CLAUDE_NATIVE_PERMISSION_MODES } from "@/lib/claudePermissionMode";
+import {
+  AGY_NATIVE_SKIP_MODES,
+  APPROVAL_SKIPPING_PERMISSION_MODES,
+  CODEX_NATIVE_APPROVAL_MODES,
+  CURSOR_NATIVE_EXEC_MODES,
+  DEVIN_NATIVE_PERMISSION_MODES,
+  canonicalNativeHarness,
+} from "@/lib/nativeHarnessModes";
+import { nativeCodingAgentForAvailableAgent } from "@/lib/nativeCodingAgents";
+import { cn } from "@/lib/utils";
+
+export type SessionOverrides = Record<string, unknown>;
+
+/** Keys that choose what runs with the owner's credentials and where; the owner's alone. */
+export const OWNER_ONLY_OVERRIDE_KEYS = [
+  "harness",
+  "permission_mode",
+  "terminal_launch_args",
+  "host_id",
+  "workspace",
+  "base_branch",
+  "use_worktree",
+  "mcp_services",
+];
+
+const OWNER_SETTING_LABELS: Record<string, string> = {
+  agent_id: "Agent",
+  harness: "Harness",
+  permission_mode: "Permission mode",
+  terminal_launch_args: "Terminal arguments",
+  host_id: "Host",
+  workspace: "Workspace",
+  base_branch: "Base branch",
+  use_worktree: "Worktree",
+  mcp_services: "MCP services",
+};
+
+/** Modes that skip approval, as the server lists them; none is ever offered. */
+export const APPROVAL_SKIPPING_MODES = APPROVAL_SKIPPING_PERMISSION_MODES;
+
+/**
+ * The modes offered for each native harness, from most to least careful. Auto, or
+ * the harness's own reviewer, is the most hands-off; a harness not listed offers none.
+ */
+const OFFERED_MODES: Record<
+  string,
+  { modes: { value: string; label: string }[]; offer: string[] }
+> = {
+  "claude-native": {
+    modes: CLAUDE_NATIVE_PERMISSION_MODES,
+    offer: ["default", "plan", "acceptEdits", "auto"],
+  },
+  "codex-native": {
+    modes: CODEX_NATIVE_APPROVAL_MODES,
+    offer: ["read-only", "ask-for-approval", "approve-for-me"],
+  },
+  "cursor-native": {
+    modes: CURSOR_NATIVE_EXEC_MODES,
+    offer: ["ask", "plan", "auto-review"],
+  },
+  "devin-native": {
+    modes: DEVIN_NATIVE_PERMISSION_MODES,
+    offer: ["accept-edits", "smart"],
+  },
+  "antigravity-native": { modes: AGY_NATIVE_SKIP_MODES, offer: [] },
+};
+
+/** The permission modes a role on *harness* may be given; none that skips approval. */
+export function identityPermissionModes(
+  harness: string | null | undefined,
+): { value: string; label: string }[] {
+  const entry = harness ? OFFERED_MODES[canonicalNativeHarness(harness)] : undefined;
+  if (!entry) return [];
+  return entry.offer.flatMap((value) => {
+    const mode = entry.modes.find((option) => option.value === value);
+    return mode && !APPROVAL_SKIPPING_MODES.has(value) ? [{ value, label: mode.label }] : [];
+  });
+}
+
+/** *overrides* with *key* set to *value*, or without it when *value* is empty. */
+function withOverride(overrides: SessionOverrides, key: string, value: unknown): SessionOverrides {
+  const kept = Object.entries(overrides).filter(([name]) => name !== key);
+  if (value !== undefined && value !== "") kept.push([key, value]);
+  return Object.fromEntries(kept);
+}
+
+/** Normalize free-text settings at submission, including keyboard submission without blur. */
+export function normalizedOverrides(overrides: SessionOverrides): SessionOverrides {
+  let normalized = overrides;
+  for (const key of ["model", "effort"]) {
+    if (typeof overrides[key] === "string")
+      normalized = withOverride(normalized, key, overrides[key].trim());
+  }
+  return normalized;
+}
+
+/** Whether two overlays hold the same settings, whatever their key order. */
+export function sameOverrides(first: SessionOverrides, second: SessionOverrides): boolean {
+  const canonical = (overrides: SessionOverrides) =>
+    JSON.stringify(
+      Object.keys(overrides)
+        .sort()
+        .map((key) => [key, overrides[key]]),
+    );
+  return canonical(first) === canonical(second);
+}
+
+const INHERIT = "__inherit__";
+
+/** Managers edit open settings; hidden owner settings pass through unchanged. */
+export function IdentitySessionSettings({
+  projectId,
+  overrides,
+  onChange,
+  agentId,
+  onAgentChange,
+  agentSelectionSupported,
+  ownerSet,
+  owner,
+  canEdit,
+  className,
+}: {
+  projectId: string;
+  overrides: SessionOverrides;
+  onChange: (next: SessionOverrides) => void;
+  agentId: string | null;
+  onAgentChange: (next: string | null) => void;
+  agentSelectionSupported: boolean;
+  ownerSet?: string[];
+  owner: boolean;
+  canEdit: boolean;
+  className?: string;
+}) {
+  const configuredByOwner = ownerSet ?? [
+    ...(agentId !== null ? ["agent_id"] : []),
+    ...OWNER_ONLY_OVERRIDE_KEYS.filter((key) => key in overrides),
+  ];
+  const set = (key: string, value: unknown) => onChange(withOverride(overrides, key, value));
+  const text = (key: string) => (typeof overrides[key] === "string" ? overrides[key] : "");
+  return (
+    <fieldset
+      className={cn(
+        "flex flex-col gap-3 rounded-lg border border-border/60 p-3 text-sm",
+        className,
+      )}
+    >
+      <legend className="px-1 font-medium">Session settings</legend>
+      <p className="text-muted-foreground">Leave a setting empty to use the project’s default.</p>
+      {!owner && configuredByOwner.length > 0 && (
+        <p className="text-muted-foreground">
+          Set by owner:{" "}
+          {configuredByOwner
+            .map((key) => OWNER_SETTING_LABELS[key] ?? key.replaceAll("_", " "))
+            .join(", ")}
+          .
+        </p>
+      )}
+      <div className="grid gap-3 sm:grid-cols-2">
+        <TextSetting
+          label="Model"
+          value={text("model")}
+          readOnly={!canEdit}
+          onChange={(value) => set("model", value)}
+        />
+        <TextSetting
+          label="Effort"
+          value={text("effort")}
+          readOnly={!canEdit}
+          onChange={(value) => set("effort", value)}
+        />
+        <SwitchSetting
+          label="Cost control"
+          value={text("cost_control")}
+          disabled={!canEdit}
+          onChange={(value) => set("cost_control", value)}
+        />
+        <SwitchSetting
+          label="Subagent routing"
+          value={text("subagent_routing")}
+          disabled={!canEdit}
+          onChange={(value) => set("subagent_routing", value)}
+        />
+      </div>
+      {typeof overrides.permission_mode === "string" &&
+        APPROVAL_SKIPPING_MODES.has(overrides.permission_mode) && (
+          <p role="alert" className="text-destructive">
+            {owner
+              ? "Choose a supported permission mode before saving session settings."
+              : "Ask the project owner to choose a supported permission mode before saving session settings."}{" "}
+            Instructions can still be saved separately.
+          </p>
+        )}
+      {owner && (
+        <OwnerSettings
+          projectId={projectId}
+          overrides={overrides}
+          agentId={agentId}
+          onAgentChange={onAgentChange}
+          agentSelectionSupported={agentSelectionSupported}
+          onChange={onChange}
+          canEdit={canEdit}
+        />
+      )}
+    </fieldset>
+  );
+}
+
+function TextSetting({
+  label,
+  value,
+  readOnly,
+  onChange,
+}: {
+  label: string;
+  value: string;
+  readOnly: boolean;
+  onChange: (value: string) => void;
+}) {
+  return (
+    <label className="flex flex-col gap-1">
+      <span>{label}</span>
+      <Input
+        aria-label={label}
+        value={value}
+        maxLength={200}
+        readOnly={readOnly}
+        placeholder="Project default"
+        onChange={(event) => onChange(event.target.value)}
+        onBlur={() => {
+          if (!readOnly && value !== value.trim()) onChange(value.trim());
+        }}
+      />
+    </label>
+  );
+}
+
+function SettingSelect({
+  label,
+  value,
+  disabled,
+  onChange,
+  options,
+}: {
+  label: string;
+  value: string;
+  disabled: boolean;
+  onChange: (value: string) => void;
+  options: { value: string; label: string; icon?: ReactNode }[];
+}) {
+  return (
+    <label className="flex flex-col gap-1">
+      <span>{label}</span>
+      <Select
+        value={value || INHERIT}
+        disabled={disabled}
+        onValueChange={(next) => onChange(next === INHERIT ? "" : next)}
+      >
+        <SelectTrigger aria-label={label} className="w-full">
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent>
+          {options.map((option) => (
+            <SelectItem key={option.value} value={option.value}>
+              {option.icon}
+              {option.label}
+            </SelectItem>
+          ))}
+        </SelectContent>
+      </Select>
+    </label>
+  );
+}
+
+function SwitchSetting({
+  label,
+  value,
+  disabled,
+  onChange,
+}: {
+  label: string;
+  value: string;
+  disabled: boolean;
+  onChange: (value: string) => void;
+}) {
+  return (
+    <SettingSelect
+      label={label}
+      value={value}
+      disabled={disabled}
+      onChange={onChange}
+      options={[
+        { value: INHERIT, label: "Project default" },
+        { value: "on", label: "On" },
+        { value: "off", label: "Off" },
+      ]}
+    />
+  );
+}
+
+/** The owner's own keys: the agent and its permission mode, and any others set. */
+function OwnerSettings({
+  projectId,
+  overrides,
+  onChange,
+  agentId: ownAgentId,
+  onAgentChange,
+  agentSelectionSupported,
+  canEdit,
+}: {
+  projectId: string;
+  overrides: SessionOverrides;
+  onChange: (next: SessionOverrides) => void;
+  agentId: string | null;
+  onAgentChange: (next: string | null) => void;
+  agentSelectionSupported: boolean;
+  canEdit: boolean;
+}) {
+  const project = useProjectConfig(projectId);
+  const projectConfig = project.data;
+  const ownAgent = ownAgentId ?? "";
+  const agentId = ownAgent || projectConfig?.agent_id || "";
+  const available = useAvailableAgents({ pinnedAgentIds: agentId ? [agentId] : [] });
+  const agents = available.data ?? [];
+  const resolved = project.isSuccess && available.isSuccess && !available.isPlaceholderData;
+  const settingsFailed = project.isError || available.isError;
+  const agentFor = (id: string) => agents.find((agent) => agent.id === id);
+  const harnessOf = (id: string) => nativeCodingAgentForAvailableAgent(agentFor(id))?.harness;
+  const effectiveHarness = (id: string) =>
+    canonicalNativeHarness(
+      (typeof overrides.harness === "string" ? overrides.harness : projectConfig?.harness) ||
+        harnessOf(id) ||
+        "",
+    );
+  const harness = effectiveHarness(agentId);
+  const modes = identityPermissionModes(harness);
+  const mode = typeof overrides.permission_mode === "string" ? overrides.permission_mode : "";
+  const needsExplicitMode = harness === "cursor-native" || harness === "devin-native";
+  const displayedMode = harness === "codex-native" && mode === "default" ? "approve-for-me" : mode;
+  const modeOptions = needsExplicitMode
+    ? modes
+    : [{ value: INHERIT, label: "Project / agent default" }, ...modes];
+  const unsupportedMode =
+    resolved && Boolean(displayedMode && !modes.some((option) => option.value === displayedMode));
+  const defaultAgent = agentFor(projectConfig?.agent_id || "");
+  const agentOptions = [
+    {
+      value: INHERIT,
+      label: "Project default",
+      icon: defaultAgent ? <ComposerAgentIcon agent={defaultAgent} /> : undefined,
+    },
+    ...selectableSessionAgents(agents).map((agent) => ({
+      value: agent.id,
+      label: agent.display_name || agent.name,
+      icon: <ComposerAgentIcon agent={agent} />,
+    })),
+  ];
+  if (ownAgent && !agentOptions.some((option) => option.value === ownAgent)) {
+    agentOptions.push({
+      value: ownAgent,
+      label: ownAgent,
+      icon: <ComposerAgentIcon agent={{ name: ownAgent, harness: null }} />,
+    });
+  }
+  const others = OWNER_ONLY_OVERRIDE_KEYS.filter(
+    (key) => (key !== "permission_mode" || APPROVAL_SKIPPING_MODES.has(mode)) && key in overrides,
+  );
+  function chooseAgent(next: string) {
+    if (!resolved || !agentSelectionSupported) return;
+    let changed = overrides;
+    onAgentChange(next || null);
+    // A mode belongs to its agent's harness, so one the new agent doesn't offer goes.
+    const nextHarness = effectiveHarness(next || projectConfig?.agent_id || "");
+    const offered = identityPermissionModes(nextHarness);
+    const comparableMode =
+      nextHarness === "codex-native" && mode === "default" ? "approve-for-me" : mode;
+    if (!offered.some((option) => option.value === comparableMode)) {
+      const needsMode = nextHarness === "cursor-native" || nextHarness === "devin-native";
+      changed = withOverride(changed, "permission_mode", needsMode ? offered[0]?.value : "");
+    }
+    onChange(changed);
+  }
+  return (
+    <div className="flex flex-col gap-3 border-t border-border/60 pt-3">
+      <p className="text-muted-foreground">
+        Only you can change these settings: they choose what runs as you, and where.
+      </p>
+      <div className="grid gap-3 sm:grid-cols-2">
+        <SettingSelect
+          label="Agent"
+          value={ownAgent}
+          disabled={!canEdit || !resolved || !agentSelectionSupported}
+          onChange={chooseAgent}
+          options={agentOptions}
+        />
+        <SettingSelect
+          label="Permission mode"
+          value={unsupportedMode ? "" : displayedMode}
+          disabled={!canEdit || !resolved || modes.length === 0}
+          onChange={(next) => onChange(withOverride(overrides, "permission_mode", next))}
+          options={modeOptions}
+        />
+      </div>
+      {!agentSelectionSupported && (
+        <p className="text-muted-foreground">Agent selection is unavailable on this server.</p>
+      )}
+      {!resolved && (
+        <p role="status" className="text-muted-foreground">
+          {settingsFailed
+            ? "Couldn't load session defaults or agents. Reopen Team to try again."
+            : "Loading session defaults and agents…"}
+        </p>
+      )}
+      {resolved && harness.endsWith("-native") && modes.length === 0 && (
+        <p role="alert" className="text-destructive">
+          This harness has no supported permission mode for Factory role sessions.
+        </p>
+      )}
+      {(unsupportedMode || (resolved && needsExplicitMode && !mode)) && (
+        <p role="alert" className="text-destructive">
+          {unsupportedMode
+            ? "This permission mode is not offered for the selected harness. New sessions may be refused until it is changed."
+            : "No role permission mode is set. New sessions use the project’s settings and may be refused if those settings are unsupported."}
+        </p>
+      )}
+      {others.length > 0 && (
+        <ul className="flex flex-col gap-1" aria-label="Other settings for this role">
+          {others.map((key) => (
+            <li key={key} className="flex items-center gap-2">
+              <code className="min-w-0 flex-1 truncate text-xs">
+                {key}: {JSON.stringify(overrides[key])}
+              </code>
+              {canEdit && (
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="ghost"
+                  aria-label={`Remove ${key}`}
+                  onClick={() => onChange(withOverride(overrides, key, undefined))}
+                >
+                  Remove
+                </Button>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}

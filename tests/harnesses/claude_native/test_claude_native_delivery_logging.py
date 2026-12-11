@@ -460,7 +460,7 @@ def test_unreadable_status_snapshot_omits_the_claude_version(
 
 
 @pytest.mark.parametrize(
-    ("pane", "expected"),
+    ("pane", "expected", "frame_geometry"),
     [
         (
             "scrollback\n──────\n❯ private draft\n  private second row\n──────\n  footer\n",
@@ -472,6 +472,15 @@ def test_unreadable_status_snapshot_omits_the_claude_version(
                 "composer_pane_rows": "6",
                 "composer_pane_max_columns": "20",
                 "composer_rule_rows": "2",
+            },
+            {
+                "composer_frame_rule_rows": "2",
+                "composer_frame_first_rule_row": "1",
+                "composer_frame_last_rule_row": "4",
+                "composer_previous_rule_row": "1",
+                "composer_previous_rule_indent": "0",
+                "composer_last_rule_row": "4",
+                "composer_last_rule_indent": "0",
             },
         ),
         (
@@ -485,21 +494,82 @@ def test_unreadable_status_snapshot_omits_the_claude_version(
                 "composer_pane_max_columns": "10",
                 "composer_rule_rows": "1",
             },
+            {
+                "composer_frame_rule_rows": "1",
+                "composer_frame_first_rule_row": "1",
+                "composer_frame_last_rule_row": "1",
+                "composer_last_rule_row": "1",
+                "composer_last_rule_indent": "0",
+            },
+        ),
+        (
+            "  ──────\n  ❯ private older\n──────\n❯ private draft\n  private continuation\n",
+            {
+                "composer_box_rows": "2",
+                "composer_box_framed": "False",
+                "composer_box_blank_rows": "0",
+                "composer_first_row_glyph_only": "False",
+                "composer_pane_rows": "5",
+                "composer_pane_max_columns": "22",
+                "composer_rule_rows": "2",
+            },
+            {
+                "composer_frame_rule_rows": "1",
+                "composer_frame_first_rule_row": "2",
+                "composer_frame_last_rule_row": "2",
+                "composer_previous_rule_row": "0",
+                "composer_previous_rule_indent": "2",
+                "composer_last_rule_row": "2",
+                "composer_last_rule_indent": "0",
+            },
+        ),
+        (
+            "──────\n❯ private older\n──────\n❯ private draft\n  private continuation\n",
+            {
+                "composer_box_rows": "2",
+                "composer_box_framed": "False",
+                "composer_box_blank_rows": "0",
+                "composer_first_row_glyph_only": "False",
+                "composer_pane_rows": "5",
+                "composer_pane_max_columns": "22",
+                "composer_rule_rows": "2",
+            },
+            {
+                "composer_frame_rule_rows": "1",
+                "composer_frame_first_rule_row": "2",
+                "composer_frame_last_rule_row": "2",
+                "composer_previous_rule_row": "0",
+                "composer_previous_rule_indent": "0",
+                "composer_last_rule_row": "2",
+                "composer_last_rule_indent": "0",
+            },
         ),
     ],
-    ids=["two-row-draft", "clipped-glyph-row"],
+    ids=["two-row-draft", "clipped-glyph-row", "different-indents", "newer-opening-rule"],
 )
+@pytest.mark.parametrize("geometry_failure", [False, True], ids=["geometry", "broken-geometry"])
 def test_an_uncleared_composer_logs_its_shape_without_text(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
     pane: str,
     expected: dict[str, str],
+    frame_geometry: dict[str, str],
+    geometry_failure: bool,
 ) -> None:
     """A refused clear records the box's shape, so the failing layout can be named later."""
     monkeypatch.setattr(bridge, "_capture_pane", lambda *_args, **_kwargs: pane)
     monkeypatch.setattr(bridge, "_run_tmux", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(bridge.time, "sleep", lambda _s: None)
+    observation_calls = 0
+
+    def broken_geometry(_pane: str) -> dict[str, int]:
+        nonlocal observation_calls
+        observation_calls += 1
+        raise RuntimeError("private geometry error")
+
+    if geometry_failure:
+        monkeypatch.setattr(bridge, "_composer_frame_geometry", broken_geometry, raising=False)
 
     @delivery_diagnostics.trace_delivery(
         session_id_reader=lambda _: "owned-session",
@@ -523,4 +593,11 @@ def test_an_uncleared_composer_logs_its_shape_without_text(
     assert attrs["composer_box_found"] == "True"
     assert attrs["composer_capture_empty"] == "False"
     assert attrs["error_type"] == "ClaudeComposerNotCleared"
+    if geometry_failure:
+        assert observation_calls == 1
+        assert "composer_frame_rule_rows" not in attrs
+    else:
+        assert {key: attrs[key] for key in frame_geometry} == frame_geometry
+        if "composer_previous_rule_row" not in frame_geometry:
+            assert "composer_previous_rule_row" not in attrs
     assert "private" not in json.dumps(row)

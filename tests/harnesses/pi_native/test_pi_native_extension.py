@@ -3452,6 +3452,7 @@ fs.writeFileSync(
     serverUrl: "http://omnigent.test",
     sessionId: "session-1",
     authHeaders: { authorization: "Bearer test" },
+    ...(fs.existsSync(configPath) ? JSON.parse(fs.readFileSync(configPath, "utf8")) : {}),
   }),
 );
 process.env.OMNIGENT_PI_NATIVE_CONFIG = configPath;
@@ -3765,34 +3766,91 @@ def test_policy_transient_budget_refreshes_after_park(tmp_path: Path) -> None:
     _run_policy_node_script(_extension_path(), tmp_path, body)
 
 
-def test_policy_transport_error_fails_closed(tmp_path: Path) -> None:
-    """A persistent transport error fails CLOSED (finding #1).
+@pytest.mark.parametrize(
+    ("failure", "recovery_ms"),
+    [(fault, recovery) for fault in ["transport", "503"] for recovery in [60_000, 200_000]]
+    + [
+        ("connect-timeout", 200_000),
+        ("relay-connect-timeout", 200_000),
+        ("held-then-outage", 260_000),
+        # Slow gateway errors must exhaust the budget rather than look like healthy holds.
+        ("slow-504", 240_000),
+    ],
+)
+def test_policy_transport_error_fails_closed(
+    tmp_path: Path, failure: str, recovery_ms: int
+) -> None:
+    # The generated config must carry the shared outage budget through the JavaScript helper.
+    from omnigent.harnesses.pi_native.bridge import write_extension_files
 
-    PHASE_TOOL_CALL is the sole enforcement point for a native connector tool,
-    so an unevaluable policy must BLOCK, not proceed. Every evaluate POST
-    throws a non-abort transport error; after the transient retry budget
-    elapses the extension returns a deny verdict (fail closed) rather than
-    null, matching omnigent.policies.types.FAIL_CLOSED_PHASES and the Python
-    native hook's fail_closed_hook_output(PreToolUse) → deny.
-    """
-    body = r"""
+    extension, _ = write_extension_files(
+        tmp_path,
+        session_id="session-1",
+        server_url="http://omnigent.test",
+        conversation_url="http://omnigent.test/c/session-1",
+    )
+    body = (
+        "const failure = "
+        + json.dumps(failure)
+        + "; const recoveryMs = "
+        + str(recovery_ms)
+        + r""";
 (async () => {
-  // Always throw a transport error; with fake timers collapsing the backoff
-  // the transient budget elapses quickly and the loop must fail CLOSED.
-  responders = new Array(64).fill("THROW");
+  const started = fakeNow;
+  let held = false;
+  let heldEndedAt = null;
+  const attemptStarts = [];
+  const failUntilRecovery = () => {
+    attemptStarts.push(fakeNow);
+    if (failure === "held-then-outage" && !held) {
+      if (attemptStarts.length === 1) return makeJsonResponse({}, 503);
+      held = true;
+      fakeNow += 200000;
+      heldEndedAt = fakeNow;
+      throw new TypeError("fetch failed", {cause: {code: "UND_ERR_SOCKET"}});
+    }
+    if (fakeNow - started >= recoveryMs) {
+      return makeJsonResponse({result: "POLICY_ACTION_DENY", reason: "server decision"});
+    }
+    if (failure === "slow-504") {
+      fakeNow += 20000;
+      return makeJsonResponse({}, 504);
+    }
+    if (failure.includes("connect-timeout")) {
+      fakeNow += 10000;
+      if (failure === "relay-connect-timeout") return makeJsonResponse({}, 502);
+      throw new TypeError("fetch failed", {cause: {code: "UND_ERR_CONNECT_TIMEOUT"}});
+    }
+    if (failure === "transport") throw new Error("ECONNREFUSED");
+    return makeJsonResponse({}, 503);
+  };
+  responders = new Array(64).fill(failUntilRecovery);
   const verdict = await runToolCall();
-  // Fail closed → a block verdict with the unreachable-server reason.
   assert.equal(verdict && verdict.block, true, JSON.stringify(verdict));
-  assert.match(verdict.reason, /unreachable/);
-  assert.match(verdict.reason, /failing closed/);
-  // It must have actually retried a few times before giving up (not one-shot).
-  assert.ok(evalBodies.length >= 2, "expected retries, got " + evalBodies.length);
+  if (recoveryMs < 180000 || failure === "held-then-outage") {
+    assert.equal(verdict.reason, "server decision");
+    assert.ok(fakeNow - started >= recoveryMs);
+  } else {
+    assert.match(verdict.reason, /failing closed/);
+    assert.ok(fakeNow - started >= 170000 && fakeNow - started <= 200000);
+  }
+  if (failure === "slow-504") {
+    assert.ok(fakeNow - started <= 180000, "the first slow failure must spend the budget");
+    assert.deepEqual(attemptStarts.slice(0, 3), [
+      attemptStarts[0], attemptStarts[0] + 21000, attemptStarts[0] + 43000,
+    ]);
+  }
+  if (failure === "held-then-outage") {
+    assert.equal(attemptStarts[2], heldEndedAt, "a genuine held cut reattaches immediately");
+  }
+  assert.equal(new Set(evalBodies.map(body => body._omnigent_elicitation_id)).size, 1);
 })().catch((error) => {
   console.error(error && error.stack ? error.stack : error);
   process.exit(1);
 });
 """
-    _run_policy_node_script(_extension_path(), tmp_path, body)
+    )
+    _run_policy_node_script(extension, tmp_path, body)
 
 
 @pytest.mark.parametrize("status", [403, 404, 405, 503])
@@ -3842,16 +3900,22 @@ def test_policy_4xx_fails_closed(tmp_path: Path) -> None:
     _run_policy_node_script(_extension_path(), tmp_path, body)
 
 
-def test_policy_malformed_body_fails_closed(tmp_path: Path) -> None:
+@pytest.mark.parametrize("response_body", ["not json", "{}", '{"result":"unknown"}'])
+def test_policy_malformed_body_fails_closed(tmp_path: Path, response_body: str) -> None:
     """A 200 response with an unparseable body fails CLOSED.
 
     A malformed JSON body yields no verdict and is not retryable, so an
     unevaluable PHASE_TOOL_CALL blocks rather than proceeds.
     """
-    body = r"""
+    # Only an explicit allow verdict can release a tool; malformed objects must block.
+    body = (
+        "const responseBody = "
+        + json.dumps(response_body)
+        + ";"
+        + r"""
 (async () => {
   responders = [
-    (_b) => ({ ok: true, status: 200, text: async () => "not json" }),
+    (_b) => ({ ok: true, status: 200, text: async () => responseBody }),
   ];
   const verdict = await runToolCall();
   assert.equal(verdict && verdict.block, true, JSON.stringify(verdict));
@@ -3862,6 +3926,7 @@ def test_policy_malformed_body_fails_closed(tmp_path: Path) -> None:
   process.exit(1);
 });
 """
+    )
     _run_policy_node_script(_extension_path(), tmp_path, body)
 
 

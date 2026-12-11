@@ -10,7 +10,7 @@ import { matchesShortcut, type ShortcutId } from "@/lib/shortcuts/registry";
 import { WORKSPACE_TEXT_SEARCH_COPY } from "@/lib/workspaceTextSearchCopy";
 import { type PaletteCommand, usePaletteCommands } from "@/store/paletteCommands";
 
-export const GO_TO_FILE_LABEL = "Go to File in Workspace…";
+export const GO_TO_FILE_LABEL = "Go to file in workspace…";
 /** Why Go to File can't open, where an entry point shows it unavailable. */
 export const GO_TO_FILE_UNAVAILABLE =
   "Go to File is available once this session's workspace is connected.";

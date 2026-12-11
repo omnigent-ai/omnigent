@@ -4,6 +4,7 @@
 
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import userEvent from "@testing-library/user-event";
 import { type ReactNode, useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -252,6 +253,38 @@ describe("discarding a new line comment", () => {
       });
     });
     expect(textboxNamed("New review comment").value).toBe("");
+  });
+});
+
+describe("deleting in the middle of a new line comment", () => {
+  it.each([
+    ["classic", false],
+    ["new", true],
+  ])("keeps the caret at the deletion on the %s page", async (_page, pageV2) => {
+    stubFetch();
+    const user = userEvent.setup();
+    render(
+      <Page client={newClient()} pageV2={pageV2}>
+        <NewLineComment />
+      </Page>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Select" }));
+    const comment = await openedComposer("New review comment");
+    typeInto(comment, "Hello world");
+    await act(async () => {
+      await new Promise((resolve) => {
+        setTimeout(resolve, 20);
+      });
+    });
+    comment.setSelectionRange(8, 8);
+    await user.keyboard("{Backspace}");
+    await act(async () => {
+      await new Promise((resolve) => {
+        setTimeout(resolve, 20);
+      });
+    });
+    expect(comment.value).toBe("Hello wrld");
+    expect([comment.selectionStart, comment.selectionEnd]).toEqual([7, 7]);
   });
 });
 

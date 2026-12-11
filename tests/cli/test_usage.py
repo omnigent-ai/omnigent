@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 from typing import Any
 
-import httpx
 import pytest
 from click.testing import CliRunner
 
@@ -113,7 +112,7 @@ def _stub_usage_fetch(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("omnigent.cli._load_effective_config", dict)
     monkeypatch.setattr("omnigent.cli._resolve_attach_server", lambda *a, **k: "http://x")
     monkeypatch.setattr("omnigent.chat._remote_headers", lambda **k: {})
-    monkeypatch.setattr(httpx, "Client", _FakeClient)
+    monkeypatch.setattr("omnigent.server_rejection.RateLimitRetryingClient", _FakeClient)
 
 
 @pytest.mark.usefixtures("_stub_usage_fetch")

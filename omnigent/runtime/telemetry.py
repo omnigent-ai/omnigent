@@ -1114,6 +1114,7 @@ def _init_otel_metrics() -> None:
         from opentelemetry import metrics as otel_metrics
         from opentelemetry.sdk.metrics import MeterProvider
         from opentelemetry.sdk.metrics.export import PeriodicExportingMetricReader
+        from opentelemetry.sdk.metrics.view import ExplicitBucketHistogramAggregation, View
         from opentelemetry.sdk.resources import SERVICE_NAME, Resource
 
         exporter = _create_otlp_metric_exporter()
@@ -1122,6 +1123,33 @@ def _init_otel_metrics() -> None:
         provider = MeterProvider(
             metric_readers=[reader],
             resource=Resource.create({SERVICE_NAME: service_name}),
+            views=[
+                View(
+                    instrument_name="omnigent.server.http.request.duration",
+                    # SDK defaults are millisecond-shaped; this instrument records seconds.
+                    aggregation=ExplicitBucketHistogramAggregation(
+                        boundaries=(
+                            0.005,
+                            0.01,
+                            0.025,
+                            0.05,
+                            0.075,
+                            0.1,
+                            0.2,
+                            0.25,
+                            0.5,
+                            0.75,
+                            1.0,
+                            2.5,
+                            5.0,
+                            7.5,
+                            10.0,
+                            30.0,
+                            60.0,
+                        ),
+                    ),
+                ),
+            ],
         )
         otel_metrics.set_meter_provider(provider)
         _metrics_initialized = True
