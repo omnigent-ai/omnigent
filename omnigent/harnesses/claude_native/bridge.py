@@ -268,6 +268,12 @@ _RECENT_LOCAL_COMMAND_LINE_LIMIT = 200
 _RECENT_LOCAL_COMMAND_WINDOW_S = 10.0
 _FORKED_FROM_LINE_LIMIT = 200
 _TOOL_RELAY_FILE = "tool_relay.json"
+_LOST_CONNECTION_MESSAGE = (
+    "Omnigent tools aren't available: this session's connection files are missing. "
+    "If this doesn't clear within a few seconds, restart the session."
+)
+_connection_warning_lock = threading.Lock()
+_connection_warning_folders: dict[Path, None] = {}
 # Shell-sourceable sibling of tool_relay.json so the curl-based hook
 # commands can discover the live relay without a JSON parser. Re-written
 # on every relay start, so hooks survive runner restarts (new port).
@@ -10190,6 +10196,34 @@ def _mcp_tool_schema_from_spec(tool_spec: _JsonObject) -> _JsonObject:
     return descriptor
 
 
+def _warn_lost_connection(
+    bridge_dir: Path, missing_path: Path, session_id: str | None = None
+) -> None:
+    """Warn once per folder, retaining the most recent 256 folders in memory."""
+    try:
+        if (bridge_dir / _CONFIG_FILE).is_file():
+            return
+    except OSError:
+        return
+    with _connection_warning_lock:
+        if bridge_dir in _connection_warning_folders:
+            return
+        if len(_connection_warning_folders) >= 256:
+            del _connection_warning_folders[next(iter(_connection_warning_folders))]
+        _connection_warning_folders[bridge_dir] = None
+    _logger.warning(
+        "%s session=%s missing=%s",
+        _LOST_CONNECTION_MESSAGE,
+        session_id or bridge_dir.name,
+        missing_path,
+    )
+
+
+def warn_if_connection_files_missing(bridge_dir: Path, session_id: str) -> None:
+    """Diagnose lost bridge config without mistaking relay startup for file loss."""
+    _warn_lost_connection(bridge_dir, bridge_dir / _CONFIG_FILE, session_id)
+
+
 def _call_mcp_tool(
     params: object,
     bridge_dir: Path,
@@ -10208,6 +10242,9 @@ def _call_mcp_tool(
     name = params.get("name")
     arguments = params.get("arguments")
     if not isinstance(name, str) or name not in _read_relay_tool_names(bridge_dir):
+        relay = _read_json_file(bridge_dir / _TOOL_RELAY_FILE)
+        if not isinstance(relay.get("token"), str) or not isinstance(relay.get("url"), str):
+            return _mcp_error(_LOST_CONNECTION_MESSAGE)
         return _mcp_error(f"unknown tool: {name!r}")
     if not isinstance(arguments, dict):
         arguments = {}
@@ -10240,6 +10277,8 @@ def _read_relay_tool_specs(bridge_dir: Path) -> list[_JsonObject]:
         relay files return an empty list.
     """
     relay = _read_json_file(bridge_dir / _TOOL_RELAY_FILE)
+    if not relay:
+        _warn_lost_connection(bridge_dir, bridge_dir / _TOOL_RELAY_FILE)
     raw_tools = relay.get("tools") if isinstance(relay, dict) else None
     if not isinstance(raw_tools, list):
         return []
@@ -10264,7 +10303,7 @@ def _call_relay_tool(
     token = relay.get("token")
     url = relay.get("url")
     if not isinstance(token, str) or not isinstance(url, str):
-        return _mcp_error("active Omnigent tool relay is missing url/token")
+        return _mcp_error(_LOST_CONNECTION_MESSAGE)
     payload = json.dumps({"name": name, "arguments": arguments}).encode("utf-8")
     req = request.Request(
         f"{url}/tool",
