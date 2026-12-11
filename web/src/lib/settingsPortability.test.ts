@@ -231,7 +231,7 @@ it("carries hidden session-row quick actions through export and import to a moun
   expect(result.current).toBe(false);
 });
 
-it("carries per-session Workspace panel widths through export and import to a mounted panel", () => {
+it("carries the share-Workspace-panel-width setting through export and import to a mounted hook", () => {
   localStorage.setItem(SHARE_WORKSPACE_PANEL_WIDTH_STORAGE_KEY, "false");
   const exported = collectSettings()!;
   expect(exported.settings[SHARE_WORKSPACE_PANEL_WIDTH_STORAGE_KEY]).toBe("false");
