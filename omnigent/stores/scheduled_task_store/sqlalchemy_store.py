@@ -144,6 +144,14 @@ _PENDING_RUN_FILTER = (
 _EVENT_RATE_WINDOW_SECONDS = 60
 
 
+def _joined_prompt(trigger_config: dict[str, Any] | None, prompt: str) -> str:
+    """The stored prompt, refusing a combination the header can't carry as a 400."""
+    try:
+        return join_event_trigger(trigger_config, prompt)
+    except ValueError as exc:
+        raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
+
+
 def _bounded_trigger_config(trigger_config: dict[str, Any] | None) -> dict[str, Any] | None:
     """Check an event trigger's provider and encoded size before it joins the prompt."""
     if trigger_config is None:
@@ -950,7 +958,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                 account_generation=generation,
                 id=scheduled_task_id,
                 name=name,
-                prompt=join_event_trigger(trigger_config, prompt),
+                prompt=_joined_prompt(trigger_config, prompt),
                 rrule=rrule,
                 user_id=user_id,
                 agent_id=agent_id,
@@ -1241,7 +1249,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                 row.name = name
                 changed = True
             stored_trigger, stored_prompt = split_event_trigger(row.prompt)
-            joined = join_event_trigger(
+            joined = _joined_prompt(
                 stored_trigger if trigger_config is _UNSET else trigger_config,
                 stored_prompt if prompt is None else prompt,
             )
