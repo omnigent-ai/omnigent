@@ -426,23 +426,25 @@ export function GridSessionPane({
       openFile,
       registerNavigationGuard,
       guardFileNavigation: navigateWorkspace,
-      openGithubTab: (prUrl?: string) => {
-        if (tabsSidebar) {
-          onOpenWorkspace();
-          void routeToWorkspaceTabs((tabs) =>
-            tabs.showWorkspacePullRequests(
-              sessionId,
-              prUrl ? { kind: "pull", url: prUrl, overview: true } : { kind: "overview" },
-            ),
-          );
-          return;
-        }
-        navigateWorkspace("", undefined, () => {
-          if (prUrl) selectPullRequestInPanel(queryClient, sessionId, prUrl);
-          showTab("github");
-          onOpenWorkspace();
-        });
-      },
+      openGithubTab: canBrowse
+        ? (prUrl?: string) => {
+            if (tabsSidebar) {
+              onOpenWorkspace();
+              void routeToWorkspaceTabs((tabs) =>
+                tabs.showWorkspacePullRequests(
+                  sessionId,
+                  prUrl ? { kind: "pull", url: prUrl, overview: true } : { kind: "overview" },
+                ),
+              );
+              return;
+            }
+            navigateWorkspace("", undefined, () => {
+              if (prUrl) selectPullRequestInPanel(queryClient, sessionId, prUrl);
+              showTab("github");
+              onOpenWorkspace();
+            });
+          }
+        : undefined,
       openFolder: showFiles
         ? (absolutePath: string) =>
             navigateWorkspace(absolutePath, undefined, () => {
@@ -465,6 +467,7 @@ export function GridSessionPane({
       navigateWorkspace,
       showTab,
       onOpenWorkspace,
+      canBrowse,
       showFiles,
       sessionId,
       environment.data,
@@ -473,7 +476,8 @@ export function GridSessionPane({
     ],
   );
   const rightRailTab =
-    !showFiles && ["files", "changes", "github"].includes(workspace.rightRailTab ?? "")
+    (!showFiles && ["files", "changes"].includes(workspace.rightRailTab ?? "")) ||
+    (!canBrowse && workspace.rightRailTab === "github")
       ? "subagents"
       : (workspace.rightRailTab ?? null);
   return (
@@ -639,6 +643,7 @@ export function GridSessionPane({
                     inert={!selected || !workspacePanel.open}
                     showFilesPanel={showFiles}
                     showGithubTab={showFiles}
+                    showOpenedPullRequests={canBrowse}
                     showTasksTab={
                       (isFeatureEnabled(serverInfo, "workflows") &&
                         serverInfo !== "loading" &&
@@ -690,7 +695,7 @@ export function GridSessionPane({
                     });
                   }}
                   showFilesPanel={showFiles}
-                  showGithubTab={showFiles}
+                  showGithubTab={showFiles || rightRailTab === "github"}
                   showTasksTab={
                     (isFeatureEnabled(serverInfo, "workflows") &&
                       serverInfo !== "loading" &&

@@ -992,6 +992,31 @@ describe("workspace_sidebar_v2", () => {
     expect(screen.getByTestId("search")).toHaveTextContent("");
   });
 
+  it("shows a chat link's pull request without the workspace environment, but offers no PR page", async () => {
+    const environment = vi.mocked(useWorkspaceEnvironment);
+    const original = environment.getMockImplementation()!;
+    environment.mockImplementation(
+      () => ({ data: { available: false, root: null }, isLoading: false }) as never,
+    );
+    onTestFinished(() => {
+      environment.mockImplementation(original);
+    });
+    setViewport(DESKTOP);
+    renderShell(withFlag(true));
+    await screen.findByTestId("tabs-host");
+
+    fireEvent.click(screen.getByRole("button", { name: "Open linked PR" }));
+
+    await waitFor(() =>
+      expect(workspaceTabsSessions.showWorkspacePullRequests).toHaveBeenCalledWith("conv_ws", {
+        kind: "pull",
+        url: LINKED_PR,
+        overview: true,
+      }),
+    );
+    expect(tabs.host).toMatchObject({ showGithubTab: false, showOpenedPullRequests: true });
+  });
+
   it("does nothing with links while a new session waits for its id, not even in the classic sidebar", async () => {
     setViewport(DESKTOP);
     renderShell(withFlag(true), `/c/${TEMP_CONV_ID_PREFIX}draft`);

@@ -733,6 +733,26 @@ describe("a pull request chosen in the Pull requests tab", () => {
   });
 });
 
+describe("an opened Pull requests page the session doesn't offer", () => {
+  it.each([
+    ["shows when opened pull requests can show", { showOpenedPullRequests: true }, true],
+    ["says there are none to show otherwise", {}, false],
+  ])("%s", async (_, overrides, shows) => {
+    renderPanels([{ conversationId: "s-unoffered-pulls", ...overrides }]);
+    await act(async () => {
+      await workspaceTabsSession("s-unoffered-pulls").store.open(
+        { place: { kind: "pulls" } },
+        { opener: "user" },
+      );
+    });
+    expect(placeViews.latest.has("pulls:")).toBe(shows);
+    expect(screen.queryByText("This session has no pull requests to show.") === null).toBe(shows);
+    expect(listedPaletteCommands().map((command) => command.label)).not.toContain(
+      "Open the Pull Requests panel",
+    );
+  });
+});
+
 describe("a changed file's own Diffs tab", () => {
   const changed = (path: string) => ({
     path,

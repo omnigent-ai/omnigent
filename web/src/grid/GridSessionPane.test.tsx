@@ -39,6 +39,7 @@ import { selectPullRequestInPanel } from "@/shell/PullRequestPanel";
 import { conversationRegistry } from "@/store/conversationRegistry";
 import { gridCellComposerKey, useChatStore } from "@/store/chatStore";
 import { clearSessionDrafts, setSessionDraft } from "@/lib/sessionDrafts";
+import { LEVEL_READ } from "@/lib/permissionsApi";
 import { registerClaudeDraftTerminal } from "@/lib/claudeTerminalDraft";
 
 const queryClient = new QueryClient();
@@ -72,6 +73,7 @@ const fixture = vi.hoisted(() => ({
   readOnlySessions: [] as string[],
   launches: {} as Record<string, { stage: string; error: null }>,
   inferenceConfigured: undefined as boolean | undefined,
+  workspaceAvailable: true,
 }));
 vi.mock("@/lib/sessionsApi", async (original) => ({
   ...(await original<typeof SessionsApi>()),
@@ -187,7 +189,11 @@ vi.mock("@/hooks/useSessionLiveness", () => ({
 }));
 vi.mock("@/hooks/useChildSessions", () => ({ useChildSessions: () => ({ children: [] }) }));
 vi.mock("@/hooks/useWorkspaceChangedFiles", () => ({
-  useWorkspaceEnvironment: () => ({ data: { available: true, root: "/workspace" } }),
+  useWorkspaceEnvironment: () => ({
+    data: fixture.workspaceAvailable
+      ? { available: true, root: "/workspace" }
+      : { available: false, root: null },
+  }),
   useWorkspaceChangedFiles: () => ({ data: { data: [] } }),
 }));
 vi.mock("@/hooks/useTerminals", async (importOriginal) => ({
@@ -251,7 +257,11 @@ vi.mock("@/components/chat/SideChatPane", () => ({
         <button type="button" onClick={() => context.openFolder?.("/workspace/experimental")}>
           Open folder
         </button>
-        <button type="button" onClick={() => context.openGithubTab(LINKED_PR)}>
+        <button
+          type="button"
+          disabled={!context.openGithubTab}
+          onClick={() => context.openGithubTab?.(LINKED_PR)}
+        >
           Open PR
         </button>
         {gridComposer?.leading}
@@ -269,6 +279,8 @@ const tabsRouting = vi.hoisted(() => ({
     bindsHistory?: boolean;
     open?: boolean;
     openTerminalTab?: (key: string) => void;
+    showGithubTab?: boolean;
+    showOpenedPullRequests?: boolean;
   }[],
 }));
 vi.mock("@/shell/workspaceTabsRouting", () => ({
@@ -278,6 +290,8 @@ vi.mock("@/shell/workspaceTabsRouting", () => ({
     bindsHistory?: boolean;
     open?: boolean;
     openTerminalTab?: (key: string) => void;
+    showGithubTab?: boolean;
+    showOpenedPullRequests?: boolean;
   }) => {
     tabsRouting.hosts.push(props);
     return <aside aria-label="Workspace tabs" data-testid={`tabs-${props.conversationId}`} />;
@@ -310,6 +324,7 @@ vi.mock("@/shell/WorkspacePanel", () => ({
         data-width={props.width}
         data-terminal={props.selectedTerminalKey ?? ""}
         data-tab={props.rightRailTab ?? ""}
+        data-github-tab={String(props.showGithubTab)}
         data-end-line={props.filePosition?.endLine}
       >
         <span>{props.selectedFilePath ?? "No file"}</span>
@@ -372,6 +387,7 @@ afterEach(() => {
   fixture.readOnlySessions = [];
   fixture.launches = {};
   fixture.inferenceConfigured = undefined;
+  fixture.workspaceAvailable = true;
   shellRead.status = 200;
   shellRead.body = { state: "unknown" };
   shellRead.asked = [];
@@ -660,6 +676,51 @@ it("opens chat-linked folders and PRs in that pane's workspace", () => {
   );
   expect(selectPullRequestInPanel).toHaveBeenCalledWith(queryClient, "second", LINKED_PR);
   expect(workspace).toHaveAttribute("data-tab", "github");
+});
+
+it("opens a pane's PRs while its workspace environment is unavailable, but not for a viewer", () => {
+  fixture.workspaceAvailable = false;
+  const view = render(twoCellGrid());
+  fireEvent.click(
+    within(screen.getByRole("region", { name: "first (active)" })).getByText("Open PR"),
+  );
+  const workspace = screen.getByRole("complementary", { name: "Workspace" });
+  expect(workspace).toHaveAttribute("data-tab", "github");
+  expect(workspace).toHaveAttribute("data-github-tab", "true");
+  view.unmount();
+
+  fixture.permissionLevel = LEVEL_READ;
+  render(twoCellGrid());
+  expect(
+    within(screen.getByRole("region", { name: "first (active)" })).getByText("Open PR"),
+  ).toBeDisabled();
+});
+
+it("lets a pane's tabs show its opened PRs while its workspace environment is unavailable, but not for a viewer", async () => {
+  tabsRouting.enabled = true;
+  tabsRouting.routes = [];
+  tabsRouting.hosts = [];
+  onTestFinished(() => {
+    tabsRouting.enabled = false;
+  });
+  fixture.workspaceAvailable = false;
+  const latestFirstHost = () =>
+    tabsRouting.hosts.filter((host) => host.conversationId === "first").at(-1);
+  const view = render(twoCellGrid());
+  fireEvent.click(
+    within(screen.getByRole("region", { name: "first (active)" })).getByText("Open PR"),
+  );
+  await waitFor(() =>
+    expect(tabsRouting.routes).toEqual([
+      ["showWorkspacePullRequests", "first", { kind: "pull", url: LINKED_PR, overview: true }],
+    ]),
+  );
+  expect(latestFirstHost()).toMatchObject({ showGithubTab: false, showOpenedPullRequests: true });
+  view.unmount();
+
+  fixture.permissionLevel = LEVEL_READ;
+  render(twoCellGrid());
+  expect(latestFirstHost()).toMatchObject({ showOpenedPullRequests: false });
 });
 
 /** Renders the two-cell grid with both cells on claude-native sessions in "Manual" mode. */

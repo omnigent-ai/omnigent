@@ -1,7 +1,7 @@
 import { SidebarDataProvider } from "@/hooks/useSidebarData";
 // The workspace rail's Pull Requests tab is shown whenever the workspace/Files gate is
-// open. Non-git workspaces (not_a_git_repo) show an empty state inside the panel
-// rather than hiding the tab entirely.
+// open, and opens from the composer while the environment is unavailable. Non-git
+// workspaces (not_a_git_repo) show an empty state inside the panel rather than hiding the tab.
 
 import type * as UseTerminalsModule from "@/hooks/useTerminals";
 import type * as UseWorkspaceChangedFilesModule from "@/hooks/useWorkspaceChangedFiles";
@@ -16,6 +16,7 @@ import { cleanup, fireEvent, render, screen, within } from "@testing-library/rea
 import { Link, MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { LEVEL_READ } from "@/lib/permissionsApi";
 import { readSessionWorkspaceState, writeSessionWorkspaceState } from "@/lib/sessionWorkspaceState";
 import { writeWorkspacePanelDefault } from "@/lib/workspacePanelPreferences";
 import { writePinnedWorkspaceTabs } from "@/lib/workspaceTabPreferences";
@@ -109,7 +110,9 @@ import { revealFolderInFilesPanel } from "./FilesPanel";
 import { selectPullRequestInPanel } from "./PullRequestPanel";
 import { isMobileViewport } from "./Sidebar";
 import { usePullRequestInfo } from "@/hooks/usePullRequests";
+import { useWorkspaceEnvironment } from "@/hooks/useWorkspaceChangedFiles";
 import { useConversations } from "@/hooks/useConversations";
+import { useSession } from "@/hooks/useSession";
 
 const usePullRequestInfoMock = vi.mocked(usePullRequestInfo);
 const routeError = new Error("Route rendering failed");
@@ -134,6 +137,8 @@ beforeEach(() => {
   writeWorkspacePanelDefault("open");
   sessionStorage.clear();
   vi.mocked(isMobileViewport).mockReturnValue(false);
+  vi.mocked(useWorkspaceEnvironment).mockReset();
+  vi.mocked(useSession).mockReset();
   usePullRequestInfoMock.mockReset();
   usePullRequestInfoMock.mockReturnValue({ data: undefined, isLoading: true } as ReturnType<
     typeof usePullRequestInfo
@@ -184,10 +189,10 @@ function ChatLinkProbe() {
       <button type="button" onClick={() => registerNavigationGuard?.(() => {})}>
         Hold navigation
       </button>
-      <button type="button" onClick={() => openGithubTab?.()}>
+      <button type="button" disabled={!openGithubTab} onClick={() => openGithubTab?.()}>
         Open PR
       </button>
-      <button type="button" onClick={() => openGithubTab?.(LINKED_PR)}>
+      <button type="button" disabled={!openGithubTab} onClick={() => openGithubTab?.(LINKED_PR)}>
         Open selected PR
       </button>
       <button type="button" onClick={() => openFolder?.(LINKED_FOLDER)}>
@@ -329,6 +334,73 @@ describe("opening Pull Requests from the composer", () => {
       expect(within(drawer).queryByTestId("github-panel")).not.toBeInTheDocument();
     },
   );
+
+  it("opens the desktop Pull Requests tab when the workspace environment is unavailable", () => {
+    vi.mocked(useWorkspaceEnvironment).mockReturnValue({
+      data: { available: false, root: null, home: null, reachable: null },
+      isLoading: false,
+    } as ReturnType<typeof useWorkspaceEnvironment>);
+    renderShell();
+
+    fireEvent.click(screen.getByRole("button", { name: "Open selected PR" }));
+
+    const workspace = screen.getByRole("complementary", { name: "Workspace" });
+    expect(within(workspace).getByRole("tab", { name: "Pull Requests" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    expect(within(workspace).getByTestId("github-panel")).toBeInTheDocument();
+  });
+
+  it("opens and closes the mobile Pull Requests drawer when the workspace environment is unavailable", () => {
+    vi.mocked(isMobileViewport).mockReturnValue(true);
+    vi.mocked(useWorkspaceEnvironment).mockReturnValue({
+      data: { available: false, root: null, home: null, reachable: null },
+      isLoading: false,
+    } as ReturnType<typeof useWorkspaceEnvironment>);
+    renderShell();
+    const drawer = screen.getByTestId("github-panel-drawer");
+    expect(drawer).toHaveAttribute("data-state", "closed");
+
+    fireEvent.click(screen.getByRole("button", { name: "Open selected PR" }));
+
+    expect(drawer).toHaveAttribute("data-state", "open");
+    expect(within(drawer).getByTestId("github-panel")).toBeInTheDocument();
+
+    fireEvent.click(within(drawer).getByRole("button", { name: "Close" }));
+
+    // Stays mounted while closed so the drawer can slide out.
+    expect(drawer).toBeInTheDocument();
+    expect(drawer).toHaveAttribute("data-state", "closed");
+  });
+
+  it("offers no Pull Requests opener to a viewer the workspace isn't shared with", () => {
+    vi.mocked(useSession).mockReturnValue({
+      session: {
+        id: "conv_ws",
+        agentId: "ag_owner",
+        agentName: "developer",
+        runnerId: null,
+        status: "idle",
+        createdAt: 0,
+        title: "Shared read-only session",
+        labels: {},
+        items: [],
+        pendingElicitations: [],
+        permissionLevel: LEVEL_READ,
+        shareWorkspaceFiles: false,
+        parentSessionId: null,
+        subAgentName: null,
+        kind: "default",
+      },
+      isLoading: false,
+      error: null,
+    });
+    renderShell();
+
+    expect(screen.getByRole("button", { name: "Open selected PR" })).toBeDisabled();
+    expect(screen.queryByRole("tab", { name: "Pull Requests" })).not.toBeInTheDocument();
+  });
 
   it("closes the mobile Pull Requests drawer when navigating to another session", () => {
     vi.mocked(isMobileViewport).mockReturnValue(true);
