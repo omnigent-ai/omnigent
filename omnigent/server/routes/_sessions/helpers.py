@@ -506,6 +506,23 @@ def _claude_native_permission_directories(suggestions: Any) -> list[str] | None:
     return directories or None
 
 
+def _claude_native_offers_allow_rule(suggestions: Any) -> bool:
+    """Whether Claude's permission hook offered a standing allow rule for this request.
+
+    Claude omits allow-rule suggestions when such a rule cannot take effect, for
+    example when a ``permissions.ask`` rule covers the tool.
+
+    :param suggestions: Native ``permission_suggestions``, e.g. ``[{"type": "addRules", ...}]``.
+    :returns: True when any suggestion is an ``addRules`` allow update.
+    """
+    return isinstance(suggestions, list) and any(
+        isinstance(suggestion, dict)
+        and suggestion.get("type") == "addRules"
+        and suggestion.get("behavior") == "allow"
+        for suggestion in suggestions
+    )
+
+
 def _allow_auto_mode_eligible(tool_name: str, permission_mode: str | None) -> bool:
     """
     Whether a regular Claude permission prompt may offer a session-scoped auto-mode switch.

@@ -1049,6 +1049,8 @@ def _main_permission_request(argv: list[str]) -> int:
         f"{ap_server_url.rstrip('/')}/v1/sessions/"
         f"{url_component(session_id)}/hooks/permission-request"
     )
+    if config.get("managed_permission_rules_only") is True:
+        payload["omnigent_managed_permission_rules_only"] = True
     is_question = payload.get("tool_name") == "AskUserQuestion"
     resp = _post_hook_with_reattach(
         url,

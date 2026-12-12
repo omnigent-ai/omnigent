@@ -901,16 +901,28 @@ def test_non_session_start_hook_does_not_emit_conversation_url_context(
 
 
 @pytest.mark.parametrize(
-    "persisted_headers",
+    ("persisted_headers", "managed_settings"),
     [
-        {"Authorization": "Bearer xyz"},
+        pytest.param({"Authorization": "Bearer xyz"}, None, id="title-case-only"),
         # The launching CLI's httpx snapshot lowercases its User-Agent.
-        {"Authorization": "Bearer xyz", "user-agent": "omnigent-cli/0.22.0 python-httpx/0.28.1"},
+        pytest.param(
+            {
+                "Authorization": "Bearer xyz",
+                "user-agent": "omnigent-cli/0.22.0 python-httpx/0.28.1",
+            },
+            None,
+            id="persisted-lowercase-user-agent",
+        ),
+        pytest.param(
+            {"Authorization": "Bearer xyz"},
+            {"allowManagedPermissionRulesOnly": True},
+            id="managed-permission-rules-only",
+        ),
     ],
-    ids=["title-case-only", "persisted-lowercase-user-agent"],
 )
 def test_permission_request_hook_posts_to_active_session_from_bridge_config(
     persisted_headers: dict[str, str],
+    managed_settings: dict[str, object] | None,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -920,7 +932,9 @@ def test_permission_request_hook_posts_to_active_session_from_bridge_config(
 
     This fails if the hook bakes in the launch conversation id: after
     Claude ``/clear`` rotates the bridge to a new Omnigent session, approval
-    requests would still appear on the old conversation.
+    requests would still appear on the old conversation. A managed lock on
+    permission rules found at launch is forwarded so the server withholds
+    "don't ask again".
     """
     posted: dict[str, object] = {}
 
@@ -981,6 +995,13 @@ def test_permission_request_hook_posts_to_active_session_from_bridge_config(
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._TRUSTED_PARENT", tmp_path)
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", tmp_path / "root")
     monkeypatch.setattr(native_policy_hook.httpx, "Client", _FakeHttpxClient)
+    if managed_settings is not None:
+        managed_path = tmp_path / "claude-code" / "managed-settings.json"
+        managed_path.parent.mkdir()
+        managed_path.write_text(json.dumps(managed_settings))
+        monkeypatch.setattr(
+            "omnigent.onboarding.ambient.CLAUDE_CODE_MANAGED_SETTINGS_PATHS", (managed_path,)
+        )
     bridge_dir = prepare_bridge_dir(
         "conv_old",
         bridge_id="bridge_shared",
@@ -1010,7 +1031,12 @@ def test_permission_request_hook_posts_to_active_session_from_bridge_config(
     assert isinstance(sent, dict)
     # The hook payload is forwarded verbatim, plus the minted re-attach
     # id the server uses to re-park the prompt across severed polls.
-    assert {k: v for k, v in sent.items() if k != "_omnigent_elicitation_id"} == payload
+    expected = (
+        payload
+        if managed_settings is None
+        else {**payload, "omnigent_managed_permission_rules_only": True}
+    )
+    assert {k: v for k, v in sent.items() if k != "_omnigent_elicitation_id"} == expected
     assert re.fullmatch(r"elicit_claude_[0-9a-f]{32}", sent["_omnigent_elicitation_id"]), (
         f"re-attach id outside the claude-hook namespace: {sent.get('_omnigent_elicitation_id')!r}"
     )

@@ -87,6 +87,7 @@ from omnigent.server.routes._sessions.helpers import (
     _allow_remember_eligible,
     _build_actor,
     _build_evaluation_context,
+    _claude_native_offers_allow_rule,
     _claude_native_permission_directories,
     _claude_native_remember_host,
     _client_supplied_hook_elicitation_id,
@@ -456,16 +457,20 @@ def register_hooks_routes(
             extras["allow_all_edits"] = True
         # Non-edit eligible tools → "don't ask again" (installs a
         # session-scoped allow rule via addRules). Stamped only when the
-        # affordance applies — see _allow_remember_eligible.
+        # affordance applies — see _allow_remember_eligible — and Claude's
+        # own prompt would offer it: an allow suggestion, no managed-only lock.
         # ``remember_scope`` carries the gated tool and, for WebFetch, the
         # request host so the UI can label the button ("… for github.com"
         # vs "… for WebFetch"); the verdict site re-derives the same scope
         # before honoring the flag, never trusting a client-supplied rule.
-        if (
+        remember_offered = (
             is_claude
             and not permission_directories
             and _allow_remember_eligible(tool_name, permission_mode)
-        ):
+            and _claude_native_offers_allow_rule(payload.get("permission_suggestions"))
+            and payload.get("omnigent_managed_permission_rules_only") is not True
+        )
+        if remember_offered:
             remember_scope: dict[str, Any] = {"tool": tool_name}
             remember_host = _claude_native_remember_host(tool_name, tool_input)
             if remember_host is not None:
@@ -675,15 +680,14 @@ def register_hooks_routes(
         #
         # The host is re-derived server-side from the gated tool's input
         # rather than trusting any client-supplied rule, and gated by the
-        # same ``_allow_remember_eligible`` predicate the button was
-        # offered under — so a forged ``remember`` flag on an ineligible
-        # tool (e.g. an edit tool, which takes the setMode path) can't
-        # smuggle in an allow rule.
+        # same ``remember_offered`` check the button was offered under —
+        # so a forged ``remember`` flag on an ineligible tool (e.g. an edit
+        # tool, which takes the setMode path) can't smuggle in an allow rule.
         elif (
             behavior == "allow"
             and isinstance(result.content, dict)
             and result.content.get("remember") is True
-            and _allow_remember_eligible(tool_name, permission_mode)
+            and remember_offered
         ):
             rule: dict[str, Any] = {"toolName": tool_name}
             remember_host = _claude_native_remember_host(tool_name, tool_input)

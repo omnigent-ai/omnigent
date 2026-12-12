@@ -1151,6 +1151,23 @@ async def test_permission_request_hook_edit_plain_accept_has_no_mode_switch(
     assert "updatedPermissions" not in decision
 
 
+def _allow_rule_suggestions(tool_name: str) -> list[dict[str, Any]]:
+    """
+    Build the allow-rule suggestion Claude sends when "don't ask again" can take effect.
+
+    :param tool_name: Gated tool, e.g. ``"Bash"``.
+    :returns: ``permission_suggestions`` in Claude's wire shape.
+    """
+    return [
+        {
+            "type": "addRules",
+            "rules": [{"toolName": tool_name}],
+            "behavior": "allow",
+            "destination": "localSettings",
+        }
+    ]
+
+
 async def _claude_webfetch_payload(url: str = "https://github.com/cli/cli") -> dict[str, Any]:
     """
     Build a Claude PermissionRequest hook body for a WebFetch call.
@@ -1167,6 +1184,7 @@ async def _claude_webfetch_payload(url: str = "https://github.com/cli/cli") -> d
         "hook_event_name": "PermissionRequest",
         "tool_name": "WebFetch",
         "tool_input": {"url": url, "prompt": "summarize"},
+        "permission_suggestions": _allow_rule_suggestions("WebFetch"),
     }
 
 
@@ -1228,21 +1246,23 @@ async def test_permission_request_hook_remember_webfetch_domain_round_trip(
     ]
 
 
+@pytest.mark.parametrize("tool_name", ["Bash", "mcp__example__evaluate_script"])
 async def test_permission_request_hook_remember_tool_wide_fallback(
-    client: httpx.AsyncClient,
+    client: httpx.AsyncClient, tool_name: str
 ) -> None:
     """
-    Non-WebFetch tool (Bash): the ``remember_scope`` carries only the
-    tool (no host), and accepting with ``content.remember`` installs a
-    TOOL-WIDE allow rule — an ``addRules`` entry with ``toolName`` and
-    no ``ruleContent``.
+    Non-WebFetch tool (Bash or an MCP tool): the ``remember_scope``
+    carries only the tool (no host), and accepting with
+    ``content.remember`` installs a TOOL-WIDE allow rule — an
+    ``addRules`` entry with ``toolName`` and no ``ruleContent``.
 
     Same fallback path a WebFetch with a missing/unparseable URL takes:
     when there's no domain to scope to, the rule covers the whole tool.
     """
     agent = await create_test_agent(client, "test-permission-remember-bash")
     session_id = await _create_session(client, agent["id"])
-    payload = await _claude_permission_payload(tool_name="Bash")
+    payload = await _claude_permission_payload(tool_name=tool_name)
+    payload["permission_suggestions"] = _allow_rule_suggestions(tool_name)
 
     drain_task = asyncio.create_task(_drain_until_elicitation(session_id))
     await asyncio.sleep(0.05)
@@ -1255,7 +1275,7 @@ async def test_permission_request_hook_remember_tool_wide_fallback(
 
     event = await drain_task
     # Tool-wide scope: tool only, no host.
-    assert event["params"]["remember_scope"] == {"tool": "Bash"}
+    assert event["params"]["remember_scope"] == {"tool": tool_name}
 
     verdict = await _post_approval(
         client,
@@ -1274,29 +1294,46 @@ async def test_permission_request_hook_remember_tool_wide_fallback(
     assert decision["updatedPermissions"] == [
         {
             "type": "addRules",
-            "rules": [{"toolName": "Bash"}],
+            "rules": [{"toolName": tool_name}],
             "behavior": "allow",
             "destination": "session",
         }
     ]
 
 
-async def test_permission_request_hook_remember_not_offered_for_edit_tool(
-    client: httpx.AsyncClient,
+@pytest.mark.parametrize(
+    ("tool_name", "offered_by_claude", "managed_rules_only"),
+    [
+        ("Edit", True, False),
+        # A permissions.ask rule makes Claude omit allow-rule suggestions and
+        # ignore session allow rules, so every call prompts again.
+        ("mcp__example__evaluate_script", False, False),
+        # Under a managed-only lock Claude still suggests a rule but drops
+        # session rules on the next settings reload.
+        ("mcp__example__evaluate_script", True, True),
+    ],
+)
+async def test_permission_request_hook_remember_not_offered_when_rule_cannot_apply(
+    client: httpx.AsyncClient, tool_name: str, offered_by_claude: bool, managed_rules_only: bool
 ) -> None:
     """
-    Edit tools take the ``acceptEdits``/``setMode`` path, NOT a
-    persistent allow rule, so the endpoint must not stamp
-    ``remember_scope`` for them — and a forged ``content.remember`` on
-    an edit-tool prompt must NOT produce an ``addRules`` decision.
+    The endpoint must not stamp ``remember_scope`` for an edit tool
+    (those take the ``acceptEdits``/``setMode`` path), when Claude
+    offered no allow rule, or under a managed-only rules lock — and a
+    forged ``content.remember`` on any such prompt must NOT produce an
+    ``addRules`` decision.
 
-    Server-side eligibility guard (mirrors the ``allow_all_edits``
-    re-check): without it, a crafted approval payload could smuggle an
-    allow rule onto a tool the affordance was never offered for.
+    Server-side guard (mirrors the ``allow_all_edits`` re-check):
+    without it, a crafted approval payload could smuggle an allow rule
+    onto a prompt the affordance was never offered for.
     """
     agent = await create_test_agent(client, "test-permission-remember-edit-guard")
     session_id = await _create_session(client, agent["id"])
-    payload = await _claude_permission_payload(tool_name="Edit")
+    payload = await _claude_permission_payload(tool_name=tool_name)
+    if offered_by_claude:
+        payload["permission_suggestions"] = _allow_rule_suggestions(tool_name)
+    if managed_rules_only:
+        payload["omnigent_managed_permission_rules_only"] = True
 
     drain_task = asyncio.create_task(_drain_until_elicitation(session_id))
     await asyncio.sleep(0.05)
@@ -1308,10 +1345,9 @@ async def test_permission_request_hook_remember_not_offered_for_edit_tool(
     )
 
     event = await drain_task
-    # No remember hint for edit tools (they get allow_all_edits instead).
     assert "remember_scope" not in event["params"]
 
-    # Forge the flag the UI would never attach to an edit-tool prompt.
+    # Forge the flag the UI would never attach to this prompt.
     verdict = await _post_approval(
         client,
         session_id,
@@ -1325,9 +1361,8 @@ async def test_permission_request_hook_remember_not_offered_for_edit_tool(
     assert resp.status_code == 200, resp.text
     decision = resp.json()["hookSpecificOutput"]["decision"]
     assert decision["behavior"] == "allow"
-    # Server ignores the spoofed flag — no allow rule for an edit tool.
-    # (No allow_all_edits flag was sent either, so no setMode update,
-    # leaving the decision a plain allow with no permission updates.)
+    # Server ignores the spoofed flag. No allow_all_edits flag was sent
+    # either, so the decision is a plain allow with no permission updates.
     assert "updatedPermissions" not in decision
 
 

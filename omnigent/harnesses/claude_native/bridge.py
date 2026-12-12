@@ -2851,14 +2851,16 @@ def build_hook_settings(
     if turn_routing:
         hooks["UserPromptSubmit"].append({"hooks": [_claude_route_turn_hook(bridge_dir, python)]})
     if ap_server_url:
-        _write_json_file(
-            bridge_dir / _PERMISSION_HOOK_FILE,
-            {
-                "ap_server_url": ap_server_url,
-                "ap_auth_headers": ap_auth_headers or {},
-                "updated_at": time.time(),
-            },
-        )
+        from omnigent.onboarding.ambient import claude_code_managed_permission_rules_only
+
+        permission_hook_config: _JsonObject = {
+            "ap_server_url": ap_server_url,
+            "ap_auth_headers": ap_auth_headers or {},
+            "updated_at": time.time(),
+        }
+        if claude_code_managed_permission_rules_only():
+            permission_hook_config["managed_permission_rules_only"] = True
+        _write_json_file(bridge_dir / _PERMISSION_HOOK_FILE, permission_hook_config)
         # ``PermissionRequest`` fires only when Claude is about to
         # show its TUI permission prompt — that's exactly the
         # interception point we want for routing to the web UI.

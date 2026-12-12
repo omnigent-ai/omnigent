@@ -68,6 +68,16 @@ def test_persistent_approval_remembers_webfetch_domain(
                         "url": "https://github.com/cli/cli",
                         "prompt": "summarize this page",
                     },
+                    "permission_suggestions": [
+                        {
+                            "type": "addRules",
+                            "rules": [
+                                {"toolName": "WebFetch", "ruleContent": "domain:github.com"}
+                            ],
+                            "behavior": "allow",
+                            "destination": "localSettings",
+                        }
+                    ],
                 },
                 timeout=60.0,
             )

@@ -1124,6 +1124,36 @@ def test_claude_code_managed_mcp_presence_counts_unparseable_file(tmp_path, monk
 
 
 @pytest.mark.parametrize(
+    ("file_name", "content", "expected"),
+    [
+        (None, None, False),
+        ("managed-settings.json", {"allowManagedPermissionRulesOnly": True}, True),
+        ("managed-settings.d/10-lock.json", {"allowManagedPermissionRulesOnly": True}, True),
+        # Claude Code applies the lock for a mistyped value too.
+        ("managed-settings.json", {"allowManagedPermissionRulesOnly": "yes"}, True),
+        ("managed-settings.json", {"allowManagedPermissionRulesOnly": 0}, True),
+        ("managed-settings.json", {"allowManagedPermissionRulesOnly": 0.0}, True),
+        ("managed-settings.json", {"allowManagedPermissionRulesOnly": None}, False),
+        ("managed-settings.json", {"allowManagedPermissionRulesOnly": False}, False),
+        ("managed-settings.json", {"allowManagedPermissionRulesOnly": "false"}, False),
+        ("managed-settings.d/.10-lock.json", {"allowManagedPermissionRulesOnly": True}, False),
+        ("managed-settings.json", {"permissions": {"allow": ["Bash"]}}, False),
+        ("managed-settings.json", "not json", False),
+    ],
+)
+def test_claude_code_managed_permission_rules_only(
+    tmp_path, monkeypatch, file_name: str | None, content: object, expected: bool
+) -> None:
+    managed_dir = _claude_code_managed_dir(tmp_path, monkeypatch)
+    if file_name is not None:
+        path = managed_dir / file_name
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(content if isinstance(content, str) else json.dumps(content))
+
+    assert ambient.claude_code_managed_permission_rules_only() is expected
+
+
+@pytest.mark.parametrize(
     ("platform", "own_dir", "other_dir"),
     [("darwin", "macos", "linux"), ("linux", "linux", "macos")],
 )
