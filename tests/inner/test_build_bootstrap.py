@@ -10,7 +10,9 @@ import socket
 import subprocess
 import sys
 import sysconfig
+import tempfile
 import tomllib
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -96,21 +98,6 @@ def test_bootstrap_security(case: str, tmp_path: Path, monkeypatch: pytest.Monke
         assert not any("setuid" in arg or "sudo" in arg for arg in command)
         with pytest.raises(ValueError, match="existing setuid"):
             mapping_helper(Path("/bin/false"), ())
-        grants = [
-            ([Path(sys.executable).resolve().parent], []),
-            ([], [Path(sys.executable).resolve()]),
-        ]
-        for roots, files in grants:
-            policy = SandboxPolicy("linux_bwrap", True, None, roots, files, False)
-            with pytest.raises(ValueError, match="write grant"):
-                prepare_builder(
-                    tmp_path / "cache",
-                    FilteredReleaseSource(tmp_path / "no-proxy", tmp_path / "no-ca"),
-                    policy,
-                    tmp_path,
-                    egress_environment={},
-                    snapshotter="native",
-                )
     elif case == "shared-library":
         # The loader maps libpython before Python's own checks run, so its file must be refused.
         if not sysconfig.get_config_var("Py_ENABLE_SHARED"):
@@ -241,20 +228,31 @@ def test_bootstrap_security(case: str, tmp_path: Path, monkeypatch: pytest.Monke
             launch.close()
 
 
-def _copied_interpreter(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """Stage a copy of this interpreter in a venv we own, so ancestry passes on any runner."""
-    executable = tmp_path / "venv" / "bin" / "python"
-    executable.parent.mkdir(parents=True)
-    shutil.copy2(sys.executable, executable)
-    (executable.parent.parent / "pyvenv.cfg").write_text("home = /usr/bin\n")
-    monkeypatch.setattr(sys, "executable", str(executable))
-    return executable
+@pytest.fixture
+def copied_interpreter(monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
+    """Run preparation from a copy of this interpreter whose ancestry is ours.
+
+    pytest's tmp_path can sit under a group-writable directory on some runners, and
+    trusted_path rejects that ancestry. /tmp is root-owned and sticky, so it is trusted.
+    """
+    root = Path(tempfile.mkdtemp(prefix="builder-interpreter-", dir="/tmp"))
+    try:
+        executable = root / "venv" / "bin" / "python"
+        executable.parent.mkdir(parents=True)
+        shutil.copy2(sys.executable, executable)
+        (root / "venv" / "pyvenv.cfg").write_text("home = /usr/bin\n")
+        monkeypatch.setattr(sys, "executable", str(executable))
+        yield executable
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
 
 
 # Preparation must refuse each runtime input before it provisions any builder tool.
 @pytest.mark.parametrize(
     "case",
     [
+        "executable-directory",
+        "executable-file",
         "import-directory",
         "import-module",
         "hardlink-write-root",
@@ -264,17 +262,22 @@ def _copied_interpreter(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path
     ],
 )
 def test_preparation_refuses_runtime_inputs(
-    case: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    case: str, copied_interpreter: Path, tmp_path: Path
 ) -> None:
-    executable = _copied_interpreter(tmp_path, monkeypatch)
+    executable = copied_interpreter
     venv = executable.parent.parent
-    workspace = tmp_path / "workspace"
+    # Hard links need the copy and the alias on one filesystem, so share its /tmp root.
+    workspace = executable.parents[2] / "workspace"
     workspace.mkdir()
     roots: list[Path] = []
     files: list[Path] = []
     error: type[Exception] = ValueError
     message = "write grant"
-    if case == "import-directory":
+    if case == "executable-directory":
+        roots = [executable.parent]
+    elif case == "executable-file":
+        files = [executable]
+    elif case == "import-directory":
         roots = [Path(sysconfig.get_path("stdlib"))]
     elif case == "import-module":
         files = [Path(os.__file__)]
