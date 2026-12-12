@@ -154,10 +154,10 @@ async def initializing_first_start_retry(app_state: Any, task: ScheduledTask) ->
     return doc is not None and doc.payload.get(INITIALIZING_FIELD) == task.id
 
 
-async def clear_manager_initializing(app_state: Any, task: ScheduledTask) -> None:
-    """Drop the first-start marker once the watcher's first prompt is saved to its session."""
+async def record_first_start_failure(app_state: Any, task: ScheduledTask, reason: str) -> None:
+    """Keep why the marked first start gave up, so the watcher reports it while it waits."""
     from omnigent.factory.beta.slack_link import BINDING_KIND, CLAIM_KIND
-    from omnigent.factory.beta.slack_manager import INITIALIZING_FIELD
+    from omnigent.factory.beta.slack_manager import INITIALIZING_FIELD, START_FAILURE_FIELD
 
     target = factory_target(task.prompt)
     factory = _lazy_start_factory(app_state)
@@ -168,7 +168,27 @@ async def clear_manager_initializing(app_state: Any, task: ScheduledTask) -> Non
         target[0],
         BINDING_KIND,
         target[1],
-        {INITIALIZING_FIELD: None},
+        {START_FAILURE_FIELD: reason},
+        claim_kind=CLAIM_KIND,
+        expected_metadata={INITIALIZING_FIELD: task.id},
+    )
+
+
+async def clear_manager_initializing(app_state: Any, task: ScheduledTask) -> None:
+    """Drop the first-start marker once the watcher's first prompt is saved to its session."""
+    from omnigent.factory.beta.slack_link import BINDING_KIND, CLAIM_KIND
+    from omnigent.factory.beta.slack_manager import INITIALIZING_FIELD, START_FAILURE_FIELD
+
+    target = factory_target(task.prompt)
+    factory = _lazy_start_factory(app_state)
+    if target is None or factory is None:
+        return
+    await asyncio.to_thread(
+        factory.beta.update_claim_metadata,
+        target[0],
+        BINDING_KIND,
+        target[1],
+        {INITIALIZING_FIELD: None, START_FAILURE_FIELD: None},
         claim_kind=CLAIM_KIND,
         expected_metadata={INITIALIZING_FIELD: task.id},
     )

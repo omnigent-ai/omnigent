@@ -224,11 +224,18 @@ def manager_state(
         )
     if saved is None or saved.payload.get("created_manager_task_id") != task.id:
         return "needs_repair"
+    if task.state == "paused" and isinstance(saved.payload.get(START_FAILURE_FIELD), str):
+        binding["manager_reason"] = (
+            f"The Slack manager's sandbox didn't start: {saved.payload[START_FAILURE_FIELD]}"
+        )
+        return "needs_repair"
     if not matches(task, project.id, binding) or has_scheduled_task_grants(
         factory.slack_manager_permissions, task.id
     ):
         return "needs_repair"
-    if task.session_id is None or _usable_manager_session(factory, task) is None:
+    if task.session_id is None:
+        return _sessionless_state(factory, task, saved.payload, binding)
+    if _usable_manager_session(factory, task) is None:
         return "needs_repair"
     if task.state != binding.get("desired_state", task.state):
         return "needs_repair"
@@ -239,6 +246,30 @@ def manager_state(
     if not lead_started:
         return "lead_not_started"
     return "active"
+
+
+STARTING_REASON = "Starting the Slack manager… Retrying at the next check if it fails."
+START_FAILURE_FIELD = "manager_start_failure"
+
+
+def _sessionless_state(
+    factory: FactoryRuntime, task: ScheduledTask, payload: dict[str, Any], binding: dict[str, Any]
+) -> str:
+    """A watcher with no session is starting while its marked first start can still run."""
+    failure = payload.get(START_FAILURE_FIELD)
+    if isinstance(failure, str):
+        binding["manager_reason"] = f"The Slack manager's sandbox didn't start: {failure}"
+        return "needs_repair"
+    lazy_start = factory.slack_manager_lazy_start
+    if (
+        task.state == "active"
+        and payload.get(INITIALIZING_FIELD) == task.id
+        and lazy_start is not None
+        and lazy_start()
+    ):
+        binding["manager_reason"] = STARTING_REASON
+        return "starting"
+    return "needs_repair"
 
 
 def _manager_sharing_problem(factory: FactoryRuntime, task: ScheduledTask) -> str | None:

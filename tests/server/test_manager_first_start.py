@@ -226,7 +226,7 @@ async def test_failed_first_starts_retry_fresh_then_the_third_ends_needs_repair(
     from omnigent.server.routes import sessions
     from tests.server.helpers import FakeSandboxLauncher
 
-    app, _project, task, _binding_id = await _sandbox_first_start_watcher(make)
+    app, project, task, binding_id = await _sandbox_first_start_watcher(make)
     _features(app, LAZY_FEATURES)
     fake = FakeSandboxLauncher()
     startup = FakeStartupInputs()
@@ -259,6 +259,12 @@ async def test_failed_first_starts_retry_fresh_then_the_third_ends_needs_repair(
     assert len(failures) == 3
     # Nothing is left provisioned for the watcher once the last attempt failed.
     assert fake.terminated == [f"sb-attempt-{n}" for n in (1, 2, 3)]
+    from omnigent.factory.beta.slack_manager import manager_state
+
+    binding = {"id": binding_id, "manager_task_id": task.id, "channel_id": "C0FIRSTSTART"}
+    state = manager_state(app.state.factory, app.state.factory.project(project), binding)
+    assert state == "needs_repair"
+    assert binding["manager_reason"].startswith("The Slack manager's sandbox didn't start: ")
 
 
 @pytest.mark.asyncio
@@ -280,6 +286,8 @@ async def test_a_sandbox_lead_link_saves_an_active_marked_watcher_and_it_deliver
 
     linked = await _link(client, project)
     assert linked.status_code == 200, linked.text
+    assert linked.json()["manager_state"] == "starting"
+    assert linked.json()["manager_reason"].startswith("Starting the Slack manager")
     binding = linked.json()
     tasks = app.state.scheduled_task_store
     task = tasks.get(binding["manager_task_id"])
@@ -309,3 +317,54 @@ async def test_a_sandbox_lead_link_saves_an_active_marked_watcher_and_it_deliver
     await _fire_on_sandbox(app, task, fake=fake, startup=startup)
     assert tasks.get(task.id).session_id is not None
     assert [item["session_id"] for item in startup.enqueued] == [tasks.get(task.id).session_id]
+
+
+@pytest.mark.asyncio
+async def test_two_overlapping_claims_make_one_session_and_one_sandbox(
+    make: Any,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The scheduler's claim is single-flight: an overlapping claim gets no run, one launch."""
+    from omnigent.server.routes import sessions
+    from tests.server.helpers import FakeSandboxLauncher
+
+    app, _project, task, _binding_id = await _sandbox_first_start_watcher(make)
+    _features(app, LAZY_FEATURES)
+    tasks = app.state.scheduled_task_store
+    due = tasks.get(task.id)
+    first = tasks.claim_scheduled_run(
+        due,
+        now=due.next_run_at,
+        next_run_at=due.next_run_at + 3600,
+        host_id=None,
+        lease_seconds=120,
+    )
+    second = tasks.claim_scheduled_run(
+        due,
+        now=due.next_run_at,
+        next_run_at=due.next_run_at + 3600,
+        host_id=None,
+        lease_seconds=120,
+    )
+    assert first is not None and second is None
+    fake = FakeSandboxLauncher()
+    launched: list[str] = []
+
+    async def launch(**kwargs: Any) -> None:
+        launched.append(kwargs["session_id"])
+        host = app.state.host_store.register_managed_host(
+            host_id=uuid.uuid4().hex,
+            name="claimed",
+            user_id=task.user_id,
+            token="t",
+            token_expires_at=int(time.time()) + 3600,
+            provider=fake.provider,
+            sandbox_id="sb-claimed",
+        )
+        app.state.factory.conversation_store.set_host_id(
+            kwargs["session_id"], host.host_id, workspace="/home/u"
+        )
+
+    monkeypatch.setattr(sessions, "_run_managed_launch", launch)
+    await _fire_on_sandbox(app, task, fake=fake, startup=FakeStartupInputs())
+    assert len(launched) == 1

@@ -92,6 +92,7 @@ from omnigent.factory.slack_manager_fire import (
     clear_manager_initializing,
     initializing_first_start_retry,
     manager_fire_problem,
+    record_first_start_failure,
     skip_disabled_manager_fire,
 )
 from omnigent.factory.slack_trigger import factory_target, manager_marker_policy
@@ -3574,6 +3575,10 @@ async def _end_failed_first_start(deps: FireDeps, task: ScheduledTask, session_i
     if failed >= MAX_FIRST_START_ATTEMPTS:
         # The last attempt has failed: the watcher waits for Repair instead of retrying.
         await asyncio.to_thread(deps.scheduled_task_store.update, task.id, state="paused")
+        latest = next((run for run in runs[0] if run.status == "failed"), None)
+        await record_first_start_failure(
+            deps.app_state, task, (latest.error if latest else None) or "the sandbox did not start"
+        )
 
 
 def _never_bound(
