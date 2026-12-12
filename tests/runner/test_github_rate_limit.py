@@ -204,8 +204,10 @@ def test_a_rate_limit_on_one_host_keeps_another_hosts_failing_sign_in(
     # This host's answered failure stands, unmarked, so the page asks for a sign-in.
     assert [account["state"] for account in here["accounts"]] == ["error"]
     assert "accounts_check" not in here
-    # Only the rate-limited host's check is no answer: its last good account, or none.
-    assert [account["state"] for account in there["accounts"]] == (["success"] if cached else [])
+    # Only the rate-limited host's check is no answer: its last good account, or it unchecked.
+    assert [account["state"] for account in there["accounts"]] == (
+        ["success"] if cached else [None]
+    )
     assert there["accounts_check"] == "failed"
 
     # Next, both hosts' checks are rate limited: a kept listing has this host's rejection,
@@ -220,6 +222,46 @@ def test_a_rate_limit_on_one_host_keeps_another_hosts_failing_sign_in(
     clock[0] = github_resource._ACCOUNTS_LAST_GOOD_SECONDS + 1
     answers.extend([(1, _listing(host=limited, other=limited), ""), _UNAUTHORIZED])
     assert github_resource._reference_info("/root", _PR)["accounts"] == []
+
+
+def _two_logins(octo: str | None = None, work: str | None = None) -> str:
+    """Two logins on ``_HOST``, ``octo`` active: each one's check error, None for a pass."""
+    accounts = []
+    for login, error in (("octo", octo), ("work", work)):
+        account = {"login": login, "active": login == "octo", "host": _HOST}
+        account.update({"state": "error", "error": error} if error else {"state": "success"})
+        accounts.append(account)
+    return json.dumps({"hosts": {_HOST: accounts}})
+
+
+@pytest.mark.parametrize("cache", ["absent", "valid", "expired"])
+def test_a_rate_limited_login_keeps_a_healthy_login_on_its_host_to_switch_to(
+    answers: list[tuple[int | None, str, str]], monkeypatch: pytest.MonkeyPatch, cache: str
+) -> None:
+    monkeypatch.setattr(github_resource.shutil, "which", lambda _: "/bin/gh")
+    monkeypatch.setattr(github_resource, "_known_github_host", lambda _host: True)
+    monkeypatch.setattr(github_resource._config, "github_account_preference", lambda _k: None)
+    clock = [0.0]
+    monkeypatch.setattr(github_resource, "_accounts_clock", lambda: clock[0])
+    if cache != "absent":
+        answers.extend([(0, _two_logins(), ""), _UNAUTHORIZED])
+        github_resource._reference_info("/root", _PR)
+        clock[0] += (
+            github_resource._ACCOUNTS_FRESH_SECONDS + 1
+            if cache == "valid"
+            else github_resource._ACCOUNTS_LAST_GOOD_SECONDS + 1
+        )
+    # The active login's check ran into a limit; the other login's check passed.
+    answers.extend([(1, _two_logins(octo="API rate limit exceeded for user."), ""), _UNAUTHORIZED])
+
+    info = github_resource._reference_info("/root", _PR)
+
+    states = {account["login"]: account["state"] for account in info["accounts"]}
+    # The healthy login stands, and the limited one is still listed, so either can be picked:
+    # as it last checked while that's kept, else as unchecked.
+    assert states == {"work": "success", "octo": "success" if cache == "valid" else None}
+    assert info["selected_account"] == "octo"
+    assert info["accounts_check"] == "failed"
 
 
 def test_a_failure_reports_only_its_own_answers_limit(

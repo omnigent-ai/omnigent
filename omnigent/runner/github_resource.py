@@ -725,51 +725,57 @@ def _read_accounts(root: str) -> _AccountsAnswer:
 _EX_TEMPFAIL = 75
 
 
+def _account_key(account: dict[str, Any]) -> tuple[str, str]:
+    return str(account.get("host")).lower(), str(account.get("login"))
+
+
 def _partly_answered(accounts: list[dict[str, Any]]) -> _AccountsAnswer:
-    """A listing where some hosts' checks were rate limited.
+    """A listing where some accounts' checks were rate limited.
 
     A rate-limited check reads as a failing one, but says nothing about the sign-in, and
-    neither would the plain check. Those hosts keep their last good accounts, or none, and
-    every other host's answer stands, failing sign-ins included.
+    neither would the plain check. Those accounts keep their last good state, or are listed
+    unchecked, and every other account's answer stands, failing sign-ins included.
     """
-    limited = frozenset(
-        str(account.get("host")).lower() for account in accounts if _rate_limited_check(account)
-    )
+    limited = {
+        _account_key(account): account for account in accounts if _rate_limited_check(account)
+    }
     answered = [
         {k: v for k, v in account.items() if k != "_error"}
         for account in accounts
-        if str(account.get("host")).lower() not in limited
+        if _account_key(account) not in limited
     ]
     if not answered:
         return _last_good_unanswered() or _NO_ACCOUNTS
     last_good = _cached_accounts(_ACCOUNTS_LAST_GOOD_SECONDS)
     if last_good is not None:
-        _keep_answered_hosts(answered, limited)
+        _keep_answered_accounts(answered, frozenset(limited))
+    cached = {_account_key(a): a for a in (last_good.accounts if last_good else [])}
     kept = [
-        account
-        for account in (last_good.accounts if last_good else [])
-        if str(account.get("host")).lower() in limited
+        cached.get(key) or {**{k: v for k, v in account.items() if k != "_error"}, "state": None}
+        for key, account in limited.items()
     ]
     listed = answered + kept
     return _AccountsAnswer(
         authenticated=any(account.get("state") == "success" for account in listed),
         accounts=listed,
         listed_at=last_good.listed_at if last_good and kept else time.time(),
-        unanswered_hosts=limited,
+        unanswered_hosts=frozenset(host for host, _ in limited),
     )
 
 
-def _keep_answered_hosts(answered: list[dict[str, Any]], limited: frozenset[str]) -> None:
-    """Put the answered hosts' accounts in the kept listing, so a later check with no answer
-    never brings back an older success. The kept listing keeps its age, and with it the
-    limited hosts' accounts.
+def _keep_answered_accounts(
+    answered: list[dict[str, Any]], limited: frozenset[tuple[str, str]]
+) -> None:
+    """Put the answered accounts in the kept listing, so a later check with no answer never
+    brings back an older success. The kept listing keeps its age, and with it the limited
+    accounts' last good states.
     """
     global _accounts_listed
     with _accounts_lock:
         if (previous := _accounts_listed) is None:
             return
         kept_clock, _, previous_accounts, kept_at = previous
-        kept = [a for a in previous_accounts if str(a.get("host")).lower() in limited]
+        kept = [a for a in previous_accounts if _account_key(a) in limited]
         accounts = [dict(a) for a in answered] + kept
         authenticated = any(a.get("state") == "success" for a in accounts)
         _accounts_listed = (kept_clock, authenticated, accounts, kept_at)

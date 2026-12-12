@@ -101,6 +101,19 @@ describe("a rate-limited read", () => {
     const listed = info({ authenticated: false, pr: null, rate_limited: LIMIT, ...read });
     expect(githubRecovery(listed)?.kind).toBe("rate-limited");
     expect(refreshFailureReason(info(), listed)).toMatch(resumes);
+    // The limited login listed unchecked beside a healthy one: either can be picked.
+    const alternate = info({
+      authenticated: false,
+      pr: null,
+      rate_limited: LIMIT,
+      ...read,
+      accounts: [
+        { login: "octocat", host: "ghe.example.com", active: true, state: null },
+        { login: "work", host: "ghe.example.com", active: false, state: "success" },
+      ],
+      accounts_check: "failed",
+    });
+    expect(githubRecovery(alternate)).toMatchObject({ kind: "rate-limited", canPickAccount: true });
     // A listing whose check was rate limited doesn't read as a sign-out.
     const failedListing = info({ ...HELD, ...read });
     expect(githubRecovery(failedListing)?.kind).toBe("rate-limited");
