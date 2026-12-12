@@ -58,7 +58,8 @@ def test_opened_cache_serves_an_entry_only_until_its_ttl_passes() -> None:
     ("text_length", "stored_within_limit"),
     # Both forms are measured against the limit, so a large random mandate
     # that fits as plain text can still be refused once its seal grows it.
-    [(40_000, True), (60_000, False)],
+    # 58,000 is just under the ceiling this cipher allows for these instructions.
+    [(40_000, True), (58_000, True), (60_000, False)],
 )
 def test_the_size_limit_applies_to_the_sealed_form_too(
     text_length: int, stored_within_limit: bool
@@ -68,15 +69,20 @@ def test_the_size_limit_applies_to_the_sealed_form_too(
     alphabet = string.ascii_letters + string.digits + string.punctuation
     text = "".join(rng.choice(alphabet) for _ in range(text_length))
     config = {"factory": {"enabled": True, "instructions": text}}
-    assert len(json.dumps(config, separators=(",", ":"))) <= _CONFIG_MAX_SERIALIZED_LEN
+    plain_length = len(json.dumps(config, separators=(",", ":")))
+    assert plain_length <= _CONFIG_MAX_SERIALIZED_LEN
     set_envelope_cipher(_XorCipher(), domain=FACTORY_ENVELOPE_DOMAIN)
     try:
         if stored_within_limit:
             assert '"sealed_settings"' in encode_config(config)
         else:
-            with pytest.raises(OmnigentError, match="project config too large") as caught:
+            with pytest.raises(OmnigentError) as caught:
                 encode_config(config)
             assert caught.value.code == ErrorCode.INVALID_INPUT
+            assert str(caught.value) == (
+                f"project config too large: {plain_length:,} bytes of settings as plain text, "
+                f"which is over the {_CONFIG_MAX_SERIALIZED_LEN:,}-byte limit once encrypted"
+            )
     finally:
         set_envelope_cipher(None, domain=FACTORY_ENVELOPE_DOMAIN)
 
