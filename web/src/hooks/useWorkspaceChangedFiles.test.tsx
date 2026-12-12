@@ -42,6 +42,7 @@ import {
   readListingPages,
   relativizeToWorkspace,
   resolveChatFilePath,
+  folderListingRetry,
   runnerOfflineRetryDelay,
   shouldRetryRunnerOffline,
   useSessionActive,
@@ -60,6 +61,7 @@ import {
   useTrailingInvalidate,
 } from "./useWorkspaceChangedFiles";
 import { goToFileSearchState, goToFileStatusMessage } from "@/shell/goToFileSearchStatus";
+import { ApiError } from "@/lib/apiError";
 
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { listDirectoryViaWorkspaceApi, searchFilesViaWorkspaceApi } from "@/lib/workspaceApi";
@@ -904,6 +906,40 @@ describe("useWorkspaceEnvironment gating", () => {
 
     await waitFor(() => expect(result.current.isError).toBe(true));
     expect(result.current.error).toBeInstanceOf(RunnerOfflineError);
+  });
+});
+
+describe("folderListingRetry", () => {
+  it("never asks again after a refusal, which answers the same way every time", () => {
+    for (const clientRetry of [undefined, true, 5, () => true]) {
+      const retry = folderListingRetry(clientRetry);
+      expect(retry(0, new ApiError("Outside reach", 403, null))).toBe(false);
+      expect(retry(0, new ApiError("Outside the workspace", 400, null))).toBe(false);
+    }
+  });
+
+  it("follows the client's own policy for failures another attempt might change", () => {
+    const appDefault = folderListingRetry(undefined); // TanStack's three tries
+    expect(appDefault(0, new ApiError("Bad Gateway", 502, null))).toBe(true);
+    expect(appDefault(0, new ApiError("Slow down", 429, null))).toBe(true);
+    expect(appDefault(0, new TypeError("Failed to fetch"))).toBe(true);
+    expect(appDefault(3, new ApiError("Bad Gateway", 502, null))).toBe(false);
+    expect(folderListingRetry(false)(0, new ApiError("Bad Gateway", 502, null))).toBe(false);
+    expect(folderListingRetry(1)(1, new ApiError("Bad Gateway", 502, null))).toBe(false);
+
+    // A client's own retry function is asked, with the failure count and the error.
+    const asked: [number, Error][] = [];
+    const retry = folderListingRetry((failureCount: number, error: Error) => {
+      asked.push([failureCount, error]);
+      return failureCount < 2;
+    });
+    const transient = new ApiError("Bad Gateway", 502, null);
+    expect(retry(1, transient)).toBe(true);
+    expect(retry(2, transient)).toBe(false);
+    expect(asked).toEqual([
+      [1, transient],
+      [2, transient],
+    ]);
   });
 });
 

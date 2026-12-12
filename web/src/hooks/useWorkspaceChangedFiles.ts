@@ -14,8 +14,9 @@
 // gracefully when the runner has no OS environment for the session
 // (e.g. cloud-only agents).
 
-import { useCallback, useEffect, useRef } from "react";
+import { useCallback, useEffect, useMemo, useRef } from "react";
 import {
+  type DefaultOptions,
   type QueryClient,
   type UseQueryResult,
   useQueries,
@@ -28,7 +29,9 @@ import { isFeatureEnabled } from "@/lib/capabilities";
 import { useConversationEntryValue } from "@/hooks/useConversationEntryState";
 import { useSession } from "@/hooks/useSession";
 import { livenessRowFromSession, useSessionLiveness } from "@/hooks/useSessionLiveness";
+import { apiErrorFromResponse } from "@/lib/apiError";
 import { authenticatedFetch } from "@/lib/identity";
+import { isRetryableRequestError } from "@/lib/queryRetry";
 import { listDirectoryViaWorkspaceApi, searchFilesViaWorkspaceApi } from "@/lib/workspaceApi";
 import { isTempConvId } from "@/lib/tempConversationId";
 import { useChatStore } from "@/store/chatStore";
@@ -974,7 +977,7 @@ async function fetchWorkspaceDirectory(
     const res = await authenticatedFetch(listingPageUrl(conversationId, target, after), {
       signal,
     });
-    if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
+    if (!res.ok) throw await apiErrorFromResponse(res);
     return (await res.json()) as FilesystemListResponse;
   }, signal);
   // The tree addresses children relative to the location it is rooted at, one
@@ -1374,8 +1377,10 @@ export function useWorkspaceDirectory(
   location = "",
 ) {
   const serveable = useWorkspaceServeable(conversationId);
+  const retry = useFolderListingRetry();
   return useQuery({
     ...workspaceDirectoryQuery(conversationId ?? "", dirPath ?? "", location),
+    retry,
     enabled: !!conversationId && !!dirPath && serveable !== false,
   });
 }
@@ -1401,6 +1406,41 @@ export function workspaceDirectoryQuery(
       fetchWorkspaceDirectory(conversationId, dirPath, location, hideIgnored, signal),
     staleTime: 5_000,
   };
+}
+
+/** A query client's default `retry`: a count, a yes/no, a decision per failure, or unset. */
+type ClientRetry = NonNullable<DefaultOptions<Error>["queries"]>["retry"];
+
+/**
+ * A folder listing's `retry` option: a refusal, such as a folder outside the session's reach,
+ * answers the same way every time, so it shows at once. Anything another attempt might change
+ * (a server or network failure, throttling) follows the client's own retry policy.
+ *
+ * @param clientRetry - The query client's default `retry`; `undefined` is TanStack's 3 tries.
+ */
+export function folderListingRetry(
+  clientRetry: ClientRetry,
+): (failureCount: number, error: Error) => boolean {
+  return (failureCount, error) => {
+    if (!isRetryableRequestError(error)) return false;
+    if (typeof clientRetry === "function") return clientRetry(failureCount, error);
+    if (typeof clientRetry === "number") return failureCount < clientRetry;
+    return clientRetry ?? failureCount < 3;
+  };
+}
+
+/**
+ * Why a folder listing was refused, e.g. that the folder is outside what the session can open,
+ * or `null` for a failure another attempt might change, whose status line says nothing useful.
+ */
+export function folderListingRefusal(error: Error | null | undefined): string | null {
+  return error && !isRetryableRequestError(error) ? error.message : null;
+}
+
+/** {@link folderListingRetry} over the current query client's default. */
+export function useFolderListingRetry(): (failureCount: number, error: Error) => boolean {
+  const clientRetry: ClientRetry = useQueryClient().getDefaultOptions().queries?.retry;
+  return useMemo(() => folderListingRetry(clientRetry), [clientRetry]);
 }
 
 /** How many entries of one folder the breadcrumb picker reads, a page at a time. */
@@ -1442,7 +1482,7 @@ export async function fetchWorkspaceFolderListing(
     params.set("limit", String(Math.min(FOLDER_PAGE_SIZE, limit - entries.length)));
     if (after) params.set("after", after);
     const res = await authenticatedFetch(`${url}?${params}`);
-    if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
+    if (!res.ok) throw await apiErrorFromResponse(res);
     const body = (await res.json()) as FilesystemListResponse;
     entries.push(...mapFilesystemEntries(body, target, dirPath));
     if (!body.has_more) return { entries, hasMore: false };
@@ -1472,6 +1512,8 @@ export interface DirectoryResult {
   data: WorkspaceFile[] | undefined;
   isLoading: boolean;
   isError: boolean;
+  /** Why the listing failed, when it did. */
+  error?: Error | null;
 }
 
 /**
@@ -1495,6 +1537,7 @@ export function useWorkspaceDirectories(
   const serveable = useWorkspaceServeable(conversationId);
   const enabled = !!conversationId && serveable !== false;
   const queryClient = useQueryClient();
+  const retry = useFolderListingRetry();
   // `combine` lets TanStack memoize the assembled Map. Its recompute gate is a
   // reference check on the combine fn (`combine !== lastCombine`), so the
   // callback must be stable — an inline closure is a fresh fn every render and
@@ -1502,13 +1545,21 @@ export function useWorkspaceDirectories(
   // memo + widening effect) on every render, including every scroll frame.
   // Keyed on `dirPaths`, which the caller holds stable at its widening fixpoint.
   const combine = useCallback(
-    (results: { data?: WorkspaceFile[]; isLoading: boolean; isError: boolean }[]) => {
+    (
+      results: {
+        data?: WorkspaceFile[];
+        isLoading: boolean;
+        isError: boolean;
+        error: Error | null;
+      }[],
+    ) => {
       const map = new Map<string, DirectoryResult>();
       dirPaths.forEach((dirPath, i) => {
         map.set(dirPath, {
           data: results[i]?.data,
           isLoading: results[i]?.isLoading ?? false,
           isError: results[i]?.isError ?? false,
+          error: results[i]?.error ?? null,
         });
       });
       return map;
@@ -1536,6 +1587,7 @@ export function useWorkspaceDirectories(
             !hideIgnored,
           ).queryKey,
         ),
+      retry,
       enabled,
     })),
     combine,
