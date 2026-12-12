@@ -27,7 +27,7 @@ import threading
 import time
 import uuid
 from collections import OrderedDict
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
 from pathlib import Path
@@ -447,6 +447,11 @@ _CREDENTIAL_PROBE_INTERVAL_S = 300.0
 _CREDENTIAL_PROBE_RECHECK_S = 10.0
 
 
+def _any_path_exists(paths: Sequence[Path]) -> bool:
+    """Whether any of *paths* exists; blocking, so call it off the loop."""
+    return any(path.exists() for path in paths)
+
+
 def _connect_marker_path(log_path: Path) -> Path:
     """Return this launch's marker path next to its process log."""
     return log_path.with_suffix(".connected")
@@ -595,6 +600,12 @@ def _connection_refused(exc: BaseException) -> bool:
 # interpreter, so they start once it settles. The cap keeps a slow dial (a
 # credential helper, a distant server) from holding them back for long.
 _FIRST_DIAL_WARMUP_MAX_WAIT_S = 0.5
+# A server-launched host is sent its first runner launch as soon as it
+# registers. Discovery and warm-up wait this long for that launch to arrive, and
+# this long in all for its runner to connect, so they don't share a small sandbox's CPU.
+_FIRST_LAUNCH_ARRIVAL_WAIT_S = 2.0
+_FIRST_RUNNER_HEAD_START_MAX_S = 10.0
+_FIRST_RUNNER_HEAD_START_POLL_S = 0.05
 _RECONNECT_BASE_S = 0.5
 _RECONNECT_CAP_S = 3.0
 _RECONNECT_JITTER = 0.5
@@ -1479,6 +1490,8 @@ class HostProcess:
         """
         # Server requests wait for this; dialing and registering do not.
         self._credential_setup = credential_setup
+        # Set once background work has waited for the first runner, so it waits only once.
+        self._first_runner_head_start_given = False
         self._credential_setup_wait: asyncio.Future[bool] | None = None
         self._chrome_browser: ChromeBrowserHost | None = None
         self._chrome_profile_setup: ChromeProfileSetup | None = None
@@ -4634,6 +4647,7 @@ class HostProcess:
         self._start_capability_discovery()
         # The model probes below read the owner's Databricks profile too.
         await self._wait_for_credential_setup()
+        await self._give_first_runner_a_head_start()
         # The probes' imports take a few hundred ms; load them off the loop so
         # a launch that follows registration is not stuck behind them.
         with contextlib.suppress(Exception):
@@ -4645,6 +4659,33 @@ class HostProcess:
             self._workspace_socket_task = asyncio.create_task(
                 self._serve_workspace_socket(binding), name="host-workspace-socket-start"
             )
+
+    async def _give_first_runner_a_head_start(self) -> None:
+        """Wait until a server-launched host's first runner has connected.
+
+        Discovery's CLI probes and the warm-up imports are worth seconds of CPU.
+        Returns at once on any other host or once that head start has been
+        given, and gives up when no launch arrives or the launch fails.
+        """
+        from omnigent.host.identity import HOST_TOKEN_ENV_VAR
+
+        if self._first_runner_head_start_given or not os.environ.get(HOST_TOKEN_ENV_VAR):
+            return
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        while (waited := loop.time() - started) < _FIRST_RUNNER_HEAD_START_MAX_S:
+            markers = [
+                handle.connect_marker
+                for handle in self._runners.values()
+                if handle.connect_marker is not None
+            ]
+            if markers:
+                if await asyncio.to_thread(_any_path_exists, markers):
+                    break
+            elif not self._pending_runner_launches and waited >= _FIRST_LAUNCH_ARRIVAL_WAIT_S:
+                break
+            await asyncio.sleep(_FIRST_RUNNER_HEAD_START_POLL_S)
+        self._first_runner_head_start_given = True
 
     def _workspace_reader(self, workspace: str) -> WorkspaceReader:
         """Return the cached reader for an existing workspace directory.
@@ -5773,6 +5814,7 @@ class HostProcess:
             return
         # The probes read the owner's Databricks profile, and their result is kept.
         await self._wait_for_credential_setup()
+        await self._give_first_runner_a_head_start()
         generation = self._capability_generation
         try:
             configured, gateway = await asyncio.wait_for(

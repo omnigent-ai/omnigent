@@ -11530,6 +11530,46 @@ async def test_requests_wait_for_credential_setup(tmp_path: Path) -> None:
     ]
 
 
+@pytest.mark.parametrize("launch", ["connects", "never arrives"])
+async def test_background_work_waits_for_a_launched_hosts_first_runner(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, launch: str
+) -> None:
+    """A server-launched host leaves the CPU to its first runner, but not without limit."""
+    from omnigent.host import connect as host_connect
+    from omnigent.host.identity import HOST_TOKEN_ENV_VAR
+
+    monkeypatch.setenv(HOST_TOKEN_ENV_VAR, "launch-token")
+    monkeypatch.setattr(host_connect, "_FIRST_LAUNCH_ARRIVAL_WAIT_S", 0.2)
+    monkeypatch.setattr(host_connect, "_FIRST_RUNNER_HEAD_START_POLL_S", 0.01)
+    host = _make_host_process()
+    marker = tmp_path / "runner.connected"
+    if launch == "connects":
+        host._runners["runner_first"] = _RunnerHandle(
+            proc=Mock(), log_path=tmp_path / "runner.log", connect_marker=marker
+        )
+
+    waiting = asyncio.create_task(host._give_first_runner_a_head_start())
+    await asyncio.sleep(0.05)
+    assert not waiting.done()
+
+    if launch == "connects":
+        marker.touch()
+    await asyncio.wait_for(waiting, timeout=5)
+    # Given once: a later discovery, e.g. after a reconnect, does not wait again.
+    await asyncio.wait_for(host._give_first_runner_a_head_start(), timeout=0.01)
+
+
+async def test_a_host_nobody_launched_gives_no_head_start(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Without a launch token no runner launch is on its way, so nothing waits."""
+    from omnigent.host.identity import HOST_TOKEN_ENV_VAR
+
+    monkeypatch.delenv(HOST_TOKEN_ENV_VAR, raising=False)
+
+    await asyncio.wait_for(_make_host_process()._give_first_runner_a_head_start(), timeout=0.05)
+
+
 async def test_capability_discovery_waits_for_credential_setup(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
