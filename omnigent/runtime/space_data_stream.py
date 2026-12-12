@@ -116,8 +116,10 @@ class SpaceUpdateHub:
         max_per_viewer: int = MAX_SUBSCRIPTIONS_PER_VIEWER,
         ring_size: int = RING_SIZE,
         max_spaces: int = MAX_LOGGED_SPACES,
+        max_subscribers_per_space: int = MAX_SUBSCRIBERS_PER_SPACE,
     ) -> None:
         self._max_per_viewer = max_per_viewer
+        self._max_subscribers_per_space = max_subscribers_per_space
         self._ring_size = ring_size
         self._max_spaces = max_spaces
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -183,7 +185,7 @@ class SpaceUpdateHub:
         self._loop = asyncio.get_running_loop()
         if self._per_user.get(user_id, 0) >= self._max_per_viewer:
             return None
-        if len(self._by_space.get(space_id, ())) >= MAX_SUBSCRIBERS_PER_SPACE:
+        if len(self._by_space.get(space_id, ())) >= self._max_subscribers_per_space:
             # Bounds the sockets one close or revocation walks.
             return None
         subscriber = Subscriber(space_id, user_id)

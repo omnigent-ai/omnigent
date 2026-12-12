@@ -1377,3 +1377,32 @@ def test_the_grace_period_must_exceed_the_write_deadline_by_the_margin() -> None
             owner_grace_seconds=24.0,
             write_deadline_seconds=20.0,
         )
+
+
+def test_the_per_space_socket_bound_is_configurable_and_closes_with_4429(
+    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OMNIGENT_SPACES_MAX_SOCKETS_PER_SPACE", "2")
+    with _client_for(stores, tmp_path, features="spaces,space_owner_cache") as client:
+        space = _published_sync(client)
+        with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as first:
+            first.send_json(_subscribe(space))
+            assert first.receive_json()["type"] == "snapshot"
+            with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as second:
+                second.send_json(_subscribe(space))
+                assert second.receive_json()["type"] == "snapshot"
+                with pytest.raises(WebSocketDisconnect) as refused:
+                    with client.websocket_connect(
+                        _socket_path(space), headers=_as(ALICE)
+                    ) as third:
+                        third.send_json(_subscribe(space))
+                        third.receive_json()
+                assert refused.value.code == 4429
+
+
+def test_a_non_numeric_socket_bound_is_refused_when_the_router_is_built(
+    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OMNIGENT_SPACES_MAX_SOCKETS_PER_SPACE", "many")
+    with pytest.raises(ValueError, match="must be an integer"):
+        _app(stores, tmp_path, features="spaces,space_owner_cache")

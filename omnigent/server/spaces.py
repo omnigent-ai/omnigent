@@ -18,6 +18,7 @@ import asyncio
 import contextlib
 import itertools
 import json
+import os
 import threading
 import time
 from collections.abc import Awaitable, Callable, Sequence
@@ -581,6 +582,27 @@ SPACE_OWNER_DRAIN_SECONDS = 300.0
 # The longest a Space write may run after it is accepted. The owner's grace period must exceed
 # this by the margin, so a former owner's writes have stopped before a new owner trusts its cache.
 SPACE_WRITE_DEADLINE_SECONDS = 20.0
+# Push sockets one space may hold in this process; a socket past it is closed with 4429 on
+# subscribe. Set by ``OMNIGENT_SPACES_MAX_SOCKETS_PER_SPACE`` unless the router is given a value.
+SPACE_MAX_SOCKETS_PER_SPACE_ENV = "OMNIGENT_SPACES_MAX_SOCKETS_PER_SPACE"
+SPACE_MAX_SOCKETS_PER_SPACE_DEFAULT = 1024
+
+
+def _max_subscribers_per_space(configured: int | None) -> int:
+    """The per-space socket bound: the given value, else the environment's, else the default."""
+    if configured is not None:
+        value: object = configured
+    else:
+        raw = os.environ.get(SPACE_MAX_SOCKETS_PER_SPACE_ENV, "").strip()
+        if not raw:
+            return SPACE_MAX_SOCKETS_PER_SPACE_DEFAULT
+        try:
+            value = int(raw)
+        except ValueError:
+            raise ValueError(f"{SPACE_MAX_SOCKETS_PER_SPACE_ENV} must be an integer") from None
+    if type(value) is not int or value < 1:
+        raise ValueError("the per-space socket bound must be a positive integer")
+    return value
 
 
 def create_spaces_router(
@@ -595,6 +617,7 @@ def create_spaces_router(
     flag_warmup_seconds: float | None = None,
     write_deadline_seconds: float = SPACE_WRITE_DEADLINE_SECONDS,
     drain_seconds: float = SPACE_OWNER_DRAIN_SECONDS,
+    max_subscribers_per_space: int | None = None,
 ) -> APIRouter:
     """Build the spaces router, mounted under ``/v1``.
 
@@ -620,7 +643,9 @@ def create_spaces_router(
         SPACE_OWNER_FLAG_WARMUP_SECONDS if flag_warmup_seconds is None else flag_warmup_seconds
     )
     owner_cache = SpaceCache()
-    hub = SpaceUpdateHub()
+    hub = SpaceUpdateHub(
+        max_subscribers_per_space=_max_subscribers_per_space(max_subscribers_per_space)
+    )
     inflight_snapshots: dict[tuple[Any, ...], asyncio.Task[Any]] = {}
     ownership.on_lost(lambda space_id: hub.close_space(space_id, CLOSE_MOVED))
     # Spaces acquired recently, with when; and those whose grace ended and are catching up.
