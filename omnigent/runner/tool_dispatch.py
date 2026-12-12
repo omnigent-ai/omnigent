@@ -5667,6 +5667,7 @@ _SCHEDULED_TASK_UPDATE_FIELDS = (
     "name",
     "prompt",
     "rrule",
+    "trigger_config",
     "agent_id",
     "timezone",
     "model_override",
