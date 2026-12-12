@@ -329,6 +329,9 @@ def _harness_availability_core(harness: str) -> HarnessAvailability:
         # it can't assess readiness. Fail open (custom/newer harnesses,
         # version skew).
         return True
+    launcher_state = _configured_claude_launcher_availability(canonical)
+    if launcher_state is not None:
+        return launcher_state is True
     install_key = _install_key(canonical)
     availability = _installer_only_availability(install_key)
     # Families that authenticate via file-based credentials (not a CLI login
@@ -957,6 +960,20 @@ def _binary_availability_reason(install_key: str) -> HarnessAvailability:
     return HARNESS_BINARY_MISSING
 
 
+def _configured_claude_launcher_availability(canonical: str) -> HarnessAvailability | None:
+    """Return readiness of a configured native Claude launcher, or ``None`` to check ``claude``.
+
+    The launcher owns the Claude Code install and login it starts, which this
+    host cannot probe, so only its command has to resolve.
+    """
+    from omnigent.host.harness_startup import configured_claude_launcher
+
+    launcher = configured_claude_launcher(canonical)
+    if launcher is None:
+        return None
+    return True if launcher.resolved_path is not None else HARNESS_BINARY_MISSING
+
+
 def _cli_family_availability(canonical: str, install_key: str) -> HarnessAvailability:
     """Two-step availability for a login-command CLI harness.
 
@@ -1005,6 +1022,9 @@ def _harness_availability(canonical: str) -> HarnessAvailability:
         from omnigent.harnesses.codex_native.main import _codex_auth_unavailable_reason
 
         return _codex_auth_unavailable_reason() or True
+    launcher_state = _configured_claude_launcher_availability(canonical)
+    if launcher_state is not None:
+        return launcher_state
     install_key = _AUTH_AWARE_NATIVE_HARNESSES.get(canonical)
     if install_key is not None:
         # Cursor is auth-aware like the other native CLI harnesses, so a missing

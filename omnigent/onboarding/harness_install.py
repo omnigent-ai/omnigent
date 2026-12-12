@@ -35,6 +35,7 @@ when the credentials file is absent — see ``ambient._claude_login_detected``.)
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 import json
 import logging
@@ -712,6 +713,8 @@ def missing_harness_cli(harness: str, timeout: float | None = None) -> HarnessIn
 
     A present binary whose ``--version`` probe times out is let through: the
     probe is inconclusive, and the harness's own boot reports any real failure.
+    Native Claude configured to run another launcher (``harness.claude-native.command``)
+    needs only that command, reported as the spec's ``binary`` when missing.
 
     :param harness: An executor harness identifier, e.g. ``"pi"`` or
         ``"claude-native"``.
@@ -726,6 +729,28 @@ def missing_harness_cli(harness: str, timeout: float | None = None) -> HarnessIn
     spec = required_cli_for_harness(harness)
     if spec is None:
         return None
+    from omnigent.host.harness_startup import configured_claude_launcher
+
+    launcher = configured_claude_launcher(harness)
+    if launcher is not None:
+        if launcher.resolved_path is not None:
+            return None
+        return dataclasses.replace(
+            spec,
+            binary=launcher.command,
+            package=None,
+            login_args=None,
+            logout_args=None,
+            status_args=None,
+            login_status_key=None,
+            auth_hint=None,
+            install_command=None,
+            install_hint=(
+                f"the installer for `{launcher.command}`, which harness.claude-native.command runs"
+            ),
+            min_version=None,
+            max_version_exclusive=None,
+        )
     install_key = _all_harness_name_to_key().get(harness)
     if install_key is None:
         return spec
@@ -753,7 +778,8 @@ def harness_setup_hint(harness: str | None) -> str:
     and no ``package``) is **not** installed by ``omni setup``: pointing a
     native-Cursor user there is a dead end, since setup only configures the
     SDK-based ``cursor`` harness (``cursor-sdk`` + ``CURSOR_API_KEY``). For
-    those, name the vendor installer and the CLI's own login instead.
+    those, name the vendor installer and the CLI's own login instead. A missing
+    configured native Claude launcher is named instead of the Claude installer.
 
     :param harness: An executor harness identifier, e.g. ``"cursor-native"``,
         ``"claude-native"``, or ``"codex"``; ``None`` falls back to the
@@ -763,6 +789,14 @@ def harness_setup_hint(harness: str | None) -> str:
         https://cursor.com/install -fsS | bash`, then run `cursor-agent
         login`"`` for native Cursor, or the ``omni setup`` hint otherwise.
     """
+    from omnigent.host.harness_startup import configured_claude_launcher
+
+    launcher = configured_claude_launcher(harness or "")
+    if launcher is not None and launcher.resolved_path is None:
+        return (
+            f"install `{launcher.command}`, the command harness.claude-native.command "
+            "runs, on that machine"
+        )
     spec = required_cli_for_harness(harness or "")
     if spec is not None and spec.binary == "agy":
         from omnigent.errors import ErrorCode, OmnigentError

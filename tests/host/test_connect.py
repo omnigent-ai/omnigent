@@ -2576,6 +2576,75 @@ async def test_handle_launch_does_not_ask_to_install_a_resolvable_pi_that_never_
     assert result.runner_id is not None
 
 
+@pytest.mark.parametrize("inference_bound", [False, True], ids=["unbound", "bound"])
+@pytest.mark.parametrize("launcher_installed", [True, False], ids=["launcher", "no-launcher"])
+async def test_handle_launch_checks_the_configured_claude_launcher_instead_of_claude(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    inference_bound: bool,
+    launcher_installed: bool,
+) -> None:
+    """Native Claude configured to run another launcher needs that launcher, not ``claude``."""
+    import omnigent._platform as platform
+
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    if launcher_installed:
+        launcher = bindir / "claude-wrapper"
+        launcher.write_text("#!/bin/sh\nexit 0\n")
+        launcher.chmod(0o755)
+    config_home = tmp_path / "config"
+    config_home.mkdir()
+    launch = {"command": "env", "args": ["WRAPPER_MODE=omni", "claude-wrapper", "--"]}
+    (config_home / "config.yaml").write_text(json.dumps({"harness": {"claude-native": launch}}))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(config_home))
+    monkeypatch.delenv("OMNIGENT_CLAUDE_PATH", raising=False)
+    monkeypatch.setenv("PATH", os.pathsep.join([str(bindir), "/usr/bin", "/bin"]))
+    monkeypatch.setattr(platform, "_cli_fallback_dirs", lambda: ())
+    host = _make_host_process()
+    proc = Mock(spec=subprocess.Popen, pid=1234)
+    proc.poll.return_value = None
+    monkeypatch.setattr(
+        host, "_spawn_runner_proc", Mock(return_value=(proc, tmp_path / "runner.log"))
+    )
+    monkeypatch.setattr(host, "_watch_runner", AsyncMock())
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    frame = HostLaunchRunnerFrame(
+        request_id="req_configured_claude_launcher",
+        binding_token="token_launcher",
+        workspace=str(workspace),
+        harness="claude-native",
+        inference_config=(
+            {
+                "providers": {
+                    "work": {
+                        "kind": "key",
+                        "default": ["anthropic"],
+                        "anthropic": {"base_url": "https://api.example.com", "api_key": "sk-test"},
+                    }
+                },
+                "inference": {"harnesses": {"claude-native": {"provider": "work"}}},
+            }
+            if inference_bound
+            else None
+        ),
+    )
+    result = await host._handle_launch(frame)
+
+    if launcher_installed:
+        assert result.status == "launched", result.error
+        assert result.runner_id is not None
+        return
+    assert result.status == "failed"
+    assert result.error_code == HARNESS_NOT_CONFIGURED_ERROR_CODE
+    message = result.error or ""
+    assert "install `claude-wrapper`, the command harness.claude-native.command runs" in message
+    assert "claude.ai/install.sh" not in message
+    assert host._runners == {}
+
+
 async def test_handle_launch_bound_preflight_waits_only_the_readiness_probe_budget(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
