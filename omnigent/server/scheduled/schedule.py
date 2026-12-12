@@ -348,6 +348,10 @@ _TRIGGER_HEADER = re.compile(r"<!-- omnigent-trigger v\d+ [^\n]* -->\n")
 _EVENT_TRIGGER_HEADER = re.compile(r"<!-- omnigent-event-trigger v1 ([^\n]*) -->\n")
 # Any line opening this way is reserved for the store, so prompt text can't pose as one.
 EVENT_TRIGGER_HEADER_PREFIX = "<!-- omnigent-event-trigger"
+TRIGGER_FORM_WITH_EVENT_TRIGGER_MSG = (
+    "An automation made with the trigger form (such as a Slack manager) can't also have "
+    "an event trigger."
+)
 
 
 def reserves_event_trigger_header(prompt: str) -> bool:
@@ -382,6 +386,11 @@ def join_event_trigger(trigger_config: dict[str, Any] | None, prompt: str) -> st
         raise ValueError("A prompt can't start with an omnigent event-trigger line.")
     if trigger_config is None:
         return prompt
+    if _TRIGGER_HEADER.match(prompt):
+        # Readers find the trigger form's header, a Slack manager's marker among them,
+        # only on the first line; an event header there would hide it from servers
+        # that don't know event triggers, and their private-manager guards with it.
+        raise ValueError(TRIGGER_FORM_WITH_EVENT_TRIGGER_MSG)
     return f"<!-- omnigent-event-trigger v1 {encode_event_trigger(trigger_config)} -->\n{prompt}"
 
 
