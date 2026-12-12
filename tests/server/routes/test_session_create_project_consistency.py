@@ -49,7 +49,9 @@ BUILTIN_AGENT_ID = builtin_agent_id(BUILTIN_AGENT_NAME)
 
 
 @pytest.fixture()
-def project_create_app(runtime_init: None, db_uri: str, tmp_path: Path) -> FastAPI:
+def project_create_app(
+    runtime_init: None, db_uri: str, tmp_path: Path, request: pytest.FixtureRequest
+) -> FastAPI:
     artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
     agent_store = SqlAlchemyAgentStore(db_uri)
     agent_store.create(CUSTOM_AGENT_ID, "project-custom", f"{CUSTOM_AGENT_ID}/bundle")
@@ -68,6 +70,8 @@ def project_create_app(runtime_init: None, db_uri: str, tmp_path: Path) -> FastA
         permission_store=SqlAlchemyPermissionStore(db_uri),
         project_store=SqlAlchemyProjectStore(db_uri),
         auth_provider=UnifiedAuthProvider(source="header"),
+        # An indirect parameter supplies the server config, e.g. a family cap.
+        server_config=getattr(request, "param", None),
     )
 
 
@@ -110,6 +114,40 @@ async def test_omitted_values_are_filled_and_membership_is_immediate(
     assert body["agent_id"] == CUSTOM_AGENT_ID
     assert body["workspace"] == "/work/project"
     assert body["project_id"] == project_id
+
+
+@pytest.mark.parametrize("project_create_app", [{"max_session_family_members": 3}], indirect=True)
+async def test_server_config_sets_the_session_family_cap(
+    project_create_client: httpx.AsyncClient,
+) -> None:
+    client = project_create_client
+    project_id = await _project(client, {"agent_id": CUSTOM_AGENT_ID})
+    created = await client.post(
+        "/v1/sessions", json={"project_id": project_id}, headers=_headers()
+    )
+    assert created.status_code == 201, created.text
+    body = {"agent_id": CUSTOM_AGENT_ID, "sibling_source_id": created.json()["id"]}
+    for _ in range(2):
+        admitted = await client.post("/v1/sessions", json=body, headers=_headers())
+        assert admitted.status_code == 201, admitted.text
+    refused = await client.post("/v1/sessions", json=body, headers=_headers())
+    assert refused.status_code == 400, refused.text
+    assert "Session family full: 3 sessions" in refused.text
+
+
+async def test_invalid_session_family_cap_stops_startup(
+    runtime_init: None, db_uri: str, tmp_path: Path
+) -> None:
+    artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
+    with pytest.raises(ValueError, match="max_session_family_members must be an integer"):
+        create_app(
+            agent_store=SqlAlchemyAgentStore(db_uri),
+            file_store=SqlAlchemyFileStore(db_uri),
+            conversation_store=SqlAlchemyConversationStore(db_uri),
+            artifact_store=artifact_store,
+            agent_cache=AgentCache(artifact_store=artifact_store, cache_dir=tmp_path / "cache"),
+            server_config={"max_session_family_members": 0},
+        )
 
 
 @pytest.mark.parametrize("archived_workers", [False, True], ids=["all-live", "archived"])

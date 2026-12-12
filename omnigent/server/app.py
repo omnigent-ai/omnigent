@@ -2663,9 +2663,6 @@ def create_app(
         raise ValueError("plane must be session, project or all")
     from omnigent.planes.guards import CONVERSATION_READS, guard_store
 
-    conversation_store = guard_store(
-        conversation_store, name="conversation", plane=plane, reads=CONVERSATION_READS
-    )
     schema_kwargs: SchemaOptions = {"schema_policy": "verify"} if plane != "all" else {}
     if permission_store is not None and auth_provider is None:
         raise ValueError("auth_provider is required when permission_store is provided")
@@ -2682,11 +2679,19 @@ def create_app(
         load_branding_snapshot,
         load_picker_curation,
         load_server_config,
+        max_session_family_members,
         read_only_code_hosts,
         session_title_instructions,
     )
 
     resolved_server_config = load_server_config() if server_config is None else server_config
+    # Set before guarding: a read-only plane's wrapper refuses attribute writes.
+    conversation_store.max_session_family_members = max_session_family_members(
+        resolved_server_config
+    )
+    conversation_store = guard_store(
+        conversation_store, name="conversation", plane=plane, reads=CONVERSATION_READS
+    )
     branding_snapshot = load_branding_snapshot(resolved_server_config)
     picker_curation = load_picker_curation(resolved_server_config)
     title_instructions = session_title_instructions(resolved_server_config)

@@ -129,6 +129,7 @@ def _build_app(
     automations: bool | Callable[[], bool] | None = None,
     automations_feature: bool = True,
     workflows: bool = False,
+    max_session_family_members: int | None = None,
 ) -> FastAPI:
     from omnigent.server.auth import UnifiedAuthProvider
     from omnigent.stores.host_store import HostStore
@@ -164,7 +165,14 @@ def _build_app(
                 )
             }
         ),
-        server_config={"scheduled_task_scheduler": {"startup_retry_seconds": 0.01}},
+        server_config={
+            "scheduled_task_scheduler": {"startup_retry_seconds": 0.01},
+            **(
+                {}
+                if max_session_family_members is None
+                else {"max_session_family_members": max_session_family_members}
+            ),
+        },
         scheduled_task_dispatch=(
             ScheduledTaskDispatchHooks(AsyncMock(), AsyncMock(return_value=None))
             if persistent

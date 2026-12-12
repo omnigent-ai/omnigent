@@ -301,7 +301,11 @@ FACTORY_STOPPED_BY_LABEL_KEY = "omnigent.factory.stopped_by"
 # Server-owned approval provenance, inherited independently of identity binding.
 ROLE_APPROVAL_REQUIRED_LABEL_KEY = "omnigent.role_approval_required"
 FAMILY_PIN_LABEL_PREFIX = "omnigent.family_pinned."
+# Default family admission cap; the server config's max_session_family_members overrides it.
 MAX_SESSION_FAMILY_MEMBERS = 100
+# Highest configurable cap. Family reads stay bounded by it, so lowering the cap
+# never makes an existing larger family unreadable.
+SESSION_FAMILY_MEMBERS_CEILING = 1000
 
 
 def family_pinned_label_key(user_id: str | None) -> str:
@@ -815,6 +819,8 @@ class ConversationStore(ABC):
         self.conversation_storage_location = conversation_storage_location
         # The app supplies a query-free opt-in while the stuck-call checker is installed.
         self.stuck_tool_call_cleanup_enabled: Callable[[], bool] | None = None
+        # How many sessions one family admits; the app sets it from server config.
+        self.max_session_family_members = MAX_SESSION_FAMILY_MEMBERS
         self._delete_hooks: list[Callable[[Sequence[DeletedConversation]], None]] = []
 
     def has_stored_conversation(self, conversation_id: str) -> bool:

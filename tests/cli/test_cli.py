@@ -2709,6 +2709,24 @@ def test_server_rejects_invalid_preference_authority(monkeypatch, tmp_path, auth
     run.assert_not_called()
 
 
+@pytest.mark.parametrize("cap", ["0", "1001", "'300'"])
+def test_server_rejects_invalid_session_family_cap(monkeypatch, tmp_path, cap):
+    import uvicorn.server
+
+    config = tmp_path / "invalid.yaml"
+    config.write_text(f"max_session_family_members: {cap}\n")
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "data"))
+    run = Mock()
+    monkeypatch.setattr(uvicorn.server.Server, "run", run)
+    result = CliRunner().invoke(
+        cli,
+        ["server", "-c", str(config), "--host", "127.0.0.1", "--port", "0", "--no-open"],
+    )
+    assert result.exit_code == 1
+    assert "max_session_family_members must be an integer from 2 to 1000" in result.output
+    run.assert_not_called()
+
+
 def test_server_with_explicit_db_does_not_reuse_canonical_server(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
