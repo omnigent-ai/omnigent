@@ -1,0 +1,102 @@
+"""Group commit for create-only file writes.
+
+Writes that reach the owner together run their file creates in one flush, concurrently. A
+caller returns only after its own operation has run, and a failure reaches only the caller
+whose operation failed.
+
+A write that finds no flush in progress runs at once, so a lone write is not delayed. When a
+flush is in progress, the next write waits up to ``linger_seconds`` and joins the batch the
+next flush takes.
+"""
+
+from __future__ import annotations
+
+import threading
+import time
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, TypeVar
+
+__all__ = ["GroupCommit"]
+
+_T = TypeVar("_T")
+
+DEFAULT_LINGER_SECONDS = 0.05
+DEFAULT_MAX_BATCH = 64
+DEFAULT_WORKERS = 8
+
+
+class _Slot:
+    """One caller's operation and its outcome."""
+
+    __slots__ = ("done", "error", "operation", "result")
+
+    def __init__(self, operation: Callable[[], Any]) -> None:
+        self.operation = operation
+        self.result: Any = None
+        self.error: Exception | None = None
+        self.done = threading.Event()
+
+
+class GroupCommit:
+    """Runs operations in shared, concurrent batches; see the module docstring."""
+
+    def __init__(
+        self,
+        *,
+        linger_seconds: float = DEFAULT_LINGER_SECONDS,
+        max_batch: int = DEFAULT_MAX_BATCH,
+        workers: int = DEFAULT_WORKERS,
+    ) -> None:
+        self._linger = linger_seconds
+        self._max_batch = max_batch
+        self._lock = threading.Lock()
+        self._open: list[_Slot] | None = None
+        self._flushing = 0
+        self._pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="space-commit")
+
+    def run(self, operation: Callable[[], _T]) -> _T:
+        """Run *operation* in a batch and return its result, or raise its error."""
+        slot = _Slot(operation)
+        with self._lock:
+            if self._open is None or len(self._open) >= self._max_batch:
+                batch: list[_Slot] = [slot]
+                self._open = batch
+                leads = True
+            else:
+                batch = self._open
+                batch.append(slot)
+                leads = False
+        if leads:
+            with self._lock:
+                busy = self._flushing > 0
+            if busy and self._linger > 0:
+                time.sleep(self._linger)
+            with self._lock:
+                if self._open is batch:
+                    self._open = None
+                self._flushing += 1
+            try:
+                self._execute(batch)
+            finally:
+                with self._lock:
+                    self._flushing -= 1
+        slot.done.wait()
+        if slot.error is not None:
+            raise slot.error
+        return slot.result  # type: ignore[return-value]
+
+    def _execute(self, batch: list[_Slot]) -> None:
+        if len(batch) == 1:
+            _run_slot(batch[0])
+            return
+        list(self._pool.map(_run_slot, batch))
+
+
+def _run_slot(slot: _Slot) -> None:
+    try:
+        slot.result = slot.operation()
+    except Exception as error:  # noqa: BLE001 - any failure belongs to this caller alone
+        slot.error = error
+    finally:
+        slot.done.set()

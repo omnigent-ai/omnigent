@@ -1,0 +1,437 @@
+"""The owner's in-memory cache of space files.
+
+A process that owns a space serves its reads from memory and commits its writes through this
+cache. Nothing else writes the space while the owner holds it, so the cache needs no
+revalidation: it is filled only by reads that passed the store's normal checks, updated by the
+owner's own committed writes, and evicted least-recently-used under a byte budget.
+
+Every invalidation bumps the space's epoch. A read captures the epoch before it reaches the
+store and fills the cache only if the epoch has not moved since, so a slow read cannot restore
+state that a write has superseded.
+
+Read-only access checks stay with the caller: the cache holds only what the caller's checked
+reads returned.
+"""
+
+from __future__ import annotations
+
+import bisect
+import contextlib
+import copy
+import json
+import threading
+from collections import OrderedDict
+from collections.abc import Iterator, Sequence
+from typing import Any, Final
+
+from omnigent.stores.space_store import BatchResult, NotFound, SpaceFiles
+from omnigent.stores.space_store.group_commit import GroupCommit
+
+__all__ = ["DEFAULT_MAX_BYTES", "DEFAULT_PER_SPACE_BYTES", "CachedSpaceFiles", "SpaceCache"]
+
+DEFAULT_MAX_BYTES: Final = 2 * 1024**3
+DEFAULT_PER_SPACE_BYTES: Final = 256 * 1024**2
+
+_FILE: Final = "f"
+_LISTING: Final = "l"
+_MISS: Final = object()
+# A file the store reported missing. The owner's own create replaces it, and nothing else writes
+# the space while this process owns it, so it stays valid until then.
+_ABSENT: Final = object()
+# Attributes of the wrapped store that callers may probe with getattr. They are forwarded
+# uncached: the cache serves only the read methods it wraps.
+# Retained Python objects are several times their JSON size; estimates stay conservative.
+_RETAINED_FACTOR: Final = 3
+_OVERHEAD_BYTES: Final = 128
+
+# (space ID, scope, directory, kind, name). A listing uses kind "l" and an empty name.
+EntryKey = tuple[str, str, str, str, str]
+
+
+def _record_key(space_id: str) -> EntryKey:
+    """The space's record shares the space's entries, so dropping the space drops it too."""
+    return (space_id, "", "", "m", "")
+
+
+def _normalized(path: str) -> str:
+    """Paths without empty components, so aliases share one entry."""
+    return "/".join(part for part in path.split("/") if part)
+
+
+def _split(path: str) -> tuple[str, str]:
+    directory, _, name = path.rpartition("/")
+    return directory, name
+
+
+def _ancestors(path: str) -> list[str]:
+    """The root and every directory above *path*: the ones a mkdir of *path* changes."""
+    parts = path.split("/") if path else []
+    return [""] + ["/".join(parts[:end]) for end in range(1, len(parts))]
+
+
+def _size_of(value: object) -> int:
+    if isinstance(value, dict):
+        encoded = len(json.dumps(value, separators=(",", ":"), sort_keys=True))
+        return encoded * _RETAINED_FACTOR + _OVERHEAD_BYTES
+    if isinstance(value, tuple):
+        return sum(len(name) * _RETAINED_FACTOR + 80 for name in value) + _OVERHEAD_BYTES
+    return _OVERHEAD_BYTES
+
+
+def _private(value: Any) -> Any:
+    """A copy the cache owns, so callers cannot change what it holds."""
+    return copy.deepcopy(value)
+
+
+class SpaceCache:
+    """Bounded, in-memory file cache shared by one process's spaces.
+
+    :param max_bytes: Total bytes of cached entries.
+    :param per_space_bytes: Bytes one space may hold; a space over it evicts its own oldest
+        entries first, so one large space cannot push out every other.
+    :param commit: Group commit for writes; a new one by default.
+    """
+
+    def __init__(
+        self,
+        *,
+        max_bytes: int = DEFAULT_MAX_BYTES,
+        per_space_bytes: int = DEFAULT_PER_SPACE_BYTES,
+        commit: GroupCommit | None = None,
+    ) -> None:
+        self._max_bytes = max_bytes
+        self._per_space_bytes = per_space_bytes
+        self.commit = commit if commit is not None else GroupCommit()
+        self._lock = threading.RLock()
+        # Insertion order is LRU order, globally and per space.
+        self._entries: OrderedDict[EntryKey, tuple[int, object]] = OrderedDict()
+        self._space_entries: dict[str, OrderedDict[EntryKey, int]] = {}
+        # One counter feeds every epoch, so a retired space never reuses an epoch a fill holds.
+        self._epochs: dict[str, int] = {}
+        self._epoch_counter = 0
+        self._filling: dict[str, int] = {}
+        self._bytes = 0
+        self._space_bytes: dict[str, int] = {}
+
+    def files(self, inner: SpaceFiles, space_id: str, scope: str) -> CachedSpaceFiles:
+        """*inner*, cached under the space and scope (``"shared"``, or a viewer's key)."""
+        return CachedSpaceFiles(inner, self, space_id, scope)
+
+    def holds_or_filling(self, space_id: str) -> bool:
+        """Whether entries are cached for *space_id* or being filled. Lock-free membership."""
+        return space_id in self._space_entries or space_id in self._filling
+
+    def epoch(self, space_id: str) -> int:
+        """The space's invalidation epoch. A fill is accepted only if it is unchanged."""
+        with self._lock:
+            return self._epochs.get(space_id, 0)
+
+    @contextlib.contextmanager
+    def filling(self, space_id: str) -> Iterator[None]:
+        """Mark a read that may fill the cache for *space_id*, from before its epoch is read."""
+        with self._lock:
+            self._filling[space_id] = self._filling.get(space_id, 0) + 1
+        try:
+            yield
+        finally:
+            with self._lock:
+                remaining = self._filling[space_id] - 1
+                if remaining:
+                    self._filling[space_id] = remaining
+                else:
+                    del self._filling[space_id]
+                self._retire_if_idle(space_id)
+
+    def _bump(self, space_id: str) -> None:
+        self._epoch_counter += 1
+        self._epochs[space_id] = self._epoch_counter
+
+    def _retire_if_idle(self, space_id: str) -> None:
+        """Forget a space's epoch once nothing can hold it: no fill in flight, nothing cached."""
+        if space_id not in self._filling and space_id not in self._space_entries:
+            self._epochs.pop(space_id, None)
+
+    def get(self, key: EntryKey) -> object:
+        with self._lock:
+            item = self._entries.get(key)
+            if item is None:
+                return _MISS
+            self._entries.move_to_end(key)
+            self._space_entries[key[0]].move_to_end(key)
+            return item[1]
+
+    def put(self, key: EntryKey, value: object, epoch: int) -> None:
+        """Cache *value*, unless the space was invalidated since *epoch* was read."""
+        space = key[0]
+        size = _size_of(value)
+        with self._lock:
+            if self._epochs.get(space, 0) != epoch:
+                return
+            if size > self._per_space_bytes or size > self._max_bytes:
+                return
+            if key in self._entries:
+                self._evict(key)
+            # Evict first, then look the space's index up again: evicting its last entry
+            # unregisters the index, and an insert must land in the one that is registered.
+            while self._space_bytes.get(space, 0) + size > self._per_space_bytes:
+                order = self._space_entries.get(space)
+                if not order:
+                    break
+                self._evict(next(iter(order)))
+            while self._bytes + size > self._max_bytes and self._entries:
+                self._evict(next(iter(self._entries)))
+            space_order = self._space_entries.setdefault(space, OrderedDict())
+            self._entries[key] = (size, value)
+            space_order[key] = size
+            self._bytes += size
+            self._space_bytes[space] = self._space_bytes.get(space, 0) + size
+
+    def _evict(self, key: EntryKey) -> None:
+        size, _ = self._entries.pop(key)
+        self._bytes -= size
+        space = key[0]
+        order = self._space_entries.get(space)
+        if order is not None:
+            order.pop(key, None)
+            if not order:
+                del self._space_entries[space]
+        remaining = self._space_bytes.get(space, 0) - size
+        if remaining > 0:
+            self._space_bytes[space] = remaining
+        else:
+            self._space_bytes.pop(space, None)
+        self._retire_if_idle(space)
+
+    def invalidate(self, space_id: str, scope: str, directory: str, name: str | None) -> None:
+        """Drop one cached file (or, with no *name*, the directory's listing)."""
+        with self._lock:
+            self._bump(space_id)
+            key = (
+                (space_id, scope, directory, _LISTING, "")
+                if name is None
+                else (
+                    space_id,
+                    scope,
+                    directory,
+                    _FILE,
+                    name,
+                )
+            )
+            if key in self._entries:
+                self._evict(key)
+
+    def drop_subtree(self, space_id: str, scope: str, path: str) -> None:
+        """Drop everything at or under *path*, and its parent's listing."""
+        prefix = f"{path}/" if path else ""
+        with self._lock:
+            self._bump(space_id)
+            for key in list(self._space_entries.get(space_id, ())):
+                if key[1] != scope:
+                    continue
+                # A file entry is named by its directory and its name, so both forms are matched:
+                # the directory under the path, and the file's own path.
+                if key[2] == path or key[2].startswith(prefix):
+                    self._evict(key)
+                elif key[3] == _FILE:
+                    file_path = f"{key[2]}/{key[4]}" if key[2] else key[4]
+                    if file_path == path or file_path.startswith(prefix):
+                        self._evict(key)
+            parent = path.rpartition("/")[0]
+            listing = (space_id, scope, parent, _LISTING, "")
+            if path and listing in self._entries:
+                self._evict(listing)
+
+    def drop_space(self, space_id: str) -> None:
+        """Forget everything cached for a space, in every scope."""
+        with self._lock:
+            self._bump(space_id)
+            for key in list(self._space_entries.get(space_id, ())):
+                self._evict(key)
+            self._retire_if_idle(space_id)
+
+    def record(self, space_id: str) -> dict | None:
+        """The space's cached record, as a dict, or ``None``."""
+        hit = self.get(_record_key(space_id))
+        return None if hit is _MISS else _private(hit)  # type: ignore[return-value]
+
+    def put_record(self, space_id: str, record: dict, epoch: int) -> None:
+        self.put(_record_key(space_id), _private(record), epoch)
+
+    def forget_record(self, space_id: str) -> None:
+        """Drop the cached record after the space's metadata changed."""
+        with self._lock:
+            self._bump(space_id)
+            key = _record_key(space_id)
+            if key in self._entries:
+                self._evict(key)
+
+    def drop_all(self) -> None:
+        """Forget every cached space, and invalidate every fill in flight."""
+        with self._lock:
+            for space_id in set(self._space_entries) | set(self._filling):
+                self._bump(space_id)
+            for space_id in list(self._space_entries):
+                self.drop_space(space_id)
+
+    def cached_bytes(self) -> int:
+        with self._lock:
+            return self._bytes
+
+
+class CachedSpaceFiles(SpaceFiles):
+    """A :class:`SpaceFiles` whose reads are served from a :class:`SpaceCache`."""
+
+    def __init__(self, inner: SpaceFiles, cache: SpaceCache, space_id: str, scope: str) -> None:
+        self._inner = inner
+        self._cache = cache
+        self._space_id = space_id
+        self._scope = scope
+        self.batches_reads = inner.batches_reads
+        # Reads inside a store lock go to the store: a cached value may predate a write that
+        # the lock holder must see (a tombstone reclaimed by another writer, for one).
+        self._locked = threading.local()
+
+    def _inside_lock(self) -> bool:
+        return getattr(self._locked, "depth", 0) > 0
+
+    def _key(self, directory: str, kind: str, name: str) -> EntryKey:
+        return (self._space_id, self._scope, directory, kind, name)
+
+    @property
+    def supports_delete(self) -> bool:  # type: ignore[override]
+        return self._inner.supports_delete
+
+    def read_json_batch(self, paths: Sequence[str]) -> list[BatchResult]:
+        """Hits are answered from the cache; the misses go to the store as one batch."""
+        normalized = [_normalized(path) for path in paths]
+        results: list[BatchResult | None] = [None] * len(normalized)
+        misses: list[int] = []
+        for index, path in enumerate(normalized):
+            directory, name = _split(path)
+            hit = (
+                None if self._inside_lock() else self._cache.get(self._key(directory, _FILE, name))
+            )
+            if hit is _ABSENT:
+                results[index] = BatchResult(error=NotFound("Space file not found"))
+            elif hit is not _MISS and hit is not None:
+                results[index] = BatchResult(value=_private(hit))
+            else:
+                misses.append(index)
+        if misses:
+            with self._cache.filling(self._space_id):
+                epoch = self._cache.epoch(self._space_id)
+                fetched = self._inner.read_json_batch([normalized[i] for i in misses])
+                for index, outcome in zip(misses, fetched, strict=True):
+                    results[index] = outcome
+                    directory, name = _split(normalized[index])
+                    key = self._key(directory, _FILE, name)
+                    if outcome.error is None:
+                        self._cache.put(key, _private(outcome.value), epoch)
+                    elif isinstance(outcome.error, NotFound):
+                        self._cache.put(key, _ABSENT, epoch)
+        return [result for result in results if result is not None]
+
+    def list_paths_batch(self, paths: Sequence[str]) -> list[BatchResult]:
+        """Cached listings are answered from memory; the rest go to the store as one batch."""
+        normalized = [_normalized(path) for path in paths]
+        results: list[BatchResult | None] = [None] * len(normalized)
+        misses: list[int] = []
+        for index, path in enumerate(normalized):
+            hit = None if self._inside_lock() else self._cache.get(self._key(path, _LISTING, ""))
+            if hit is not _MISS and hit is not None:
+                results[index] = BatchResult(value=list(hit))  # type: ignore[call-overload]
+            else:
+                misses.append(index)
+        if misses:
+            with self._cache.filling(self._space_id):
+                epoch = self._cache.epoch(self._space_id)
+                fetched = self._inner.list_paths_batch([normalized[i] for i in misses])
+                for index, outcome in zip(misses, fetched, strict=True):
+                    results[index] = outcome
+                    if outcome.error is None:
+                        self._cache.put(
+                            self._key(normalized[index], _LISTING, ""),
+                            tuple(outcome.value),
+                            epoch,
+                        )
+        return [result for result in results if result is not None]
+
+    @contextlib.contextmanager
+    def exclusive(self, name: str) -> Iterator[bool]:
+        with self._inner.exclusive(name) as held:
+            depth = getattr(self._locked, "depth", 0)
+            self._locked.depth = depth + 1
+            try:
+                yield held
+            finally:
+                self._locked.depth = depth
+
+    def delete_tree(self, path: str) -> None:
+        path = _normalized(path)
+        self._inner.delete_tree(path)
+        self._cache.drop_subtree(self._space_id, self._scope, path)
+
+    def read_json(self, path: str) -> dict:
+        path = _normalized(path)
+        if self._inside_lock():
+            return self._inner.read_json(path)
+        directory, name = _split(path)
+        key = self._key(directory, _FILE, name)
+        hit = self._cache.get(key)
+        if hit is _ABSENT:
+            raise NotFound("Space file not found")
+        if hit is not _MISS:
+            return _private(hit)
+        with self._cache.filling(self._space_id):
+            epoch = self._cache.epoch(self._space_id)
+            try:
+                value = self._inner.read_json(path)
+            except NotFound:
+                self._cache.put(key, _ABSENT, epoch)
+                raise
+            self._cache.put(key, _private(value), epoch)
+            return value
+
+    def create_json(self, path: str, value: dict) -> None:
+        path = _normalized(path)
+        directory, name = _split(path)
+        self._cache.commit.run(lambda: self._inner.create_json(path, value))
+        # The write is committed. Whatever this path cached for the file before (an absent
+        # answer, say) and for the listing is dropped first, whether or not the fill below lands.
+        self._cache.invalidate(self._space_id, self._scope, directory, name)
+        self._cache.invalidate(self._space_id, self._scope, directory, None)
+        with self._cache.filling(self._space_id):
+            epoch = self._cache.epoch(self._space_id)
+            self._cache.put(self._key(directory, _FILE, name), _private(value), epoch)
+
+    def list_paths(self, path: str) -> list[str]:
+        path = _normalized(path)
+        if self._inside_lock():
+            return self._inner.list_paths(path)
+        key = self._key(path, _LISTING, "")
+        hit = self._cache.get(key)
+        if hit is not _MISS:
+            return list(hit)  # type: ignore[call-overload]
+        with self._cache.filling(self._space_id):
+            epoch = self._cache.epoch(self._space_id)
+            names = self._inner.list_paths(path)
+            self._cache.put(key, tuple(names), epoch)
+            return names
+
+    def list_page(self, path: str, *, after: str | None, limit: int) -> tuple[list[str], bool]:
+        # Only a listing already cached is sliced; a page never fills the cache, so a large
+        # directory keeps the store's own paging.
+        names = None
+        if not self._inside_lock():
+            hit = self._cache.get(self._key(_normalized(path), _LISTING, ""))
+            names = None if hit is _MISS else hit
+        if names is None:
+            return self._inner.list_page(_normalized(path), after=after, limit=limit)
+        start = 0 if after is None else bisect.bisect_right(names, after)  # type: ignore[arg-type]
+        return list(names[start : start + limit]), start + limit < len(names)  # type: ignore[index]
+
+    def mkdirs(self, path: str) -> None:
+        path = _normalized(path)
+        self._inner.mkdirs(path)
+        for directory in _ancestors(path):
+            self._cache.invalidate(self._space_id, self._scope, directory, None)
