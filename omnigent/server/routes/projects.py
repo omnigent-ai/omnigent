@@ -301,7 +301,9 @@ def create_projects_router(
         project = await asyncio.to_thread(project_store.get, project_id, user_id=user_id)
         if project is not None:
             open_settings = _opens_settings(request, user_id)
-            return await asyncio.to_thread(_to_response, project, open_settings=open_settings)
+            return await asyncio.to_thread(
+                _to_response_or_plain, project, open_settings=open_settings
+            )
         shared = await _shared_projects(request, user_id, [project_id])
         if shared:
             return shared[0]

@@ -1277,8 +1277,8 @@ async def test_a_list_survives_one_sealed_projects_key_failure(
 async def test_a_rename_of_a_sealed_project_survives_a_key_outage(
     server: Any, db_uri: str, key_service: _CountingKeyService
 ) -> None:
-    """A rename commits and returns 200 even when the sealed Factory settings cannot be opened,
-    since the response then shows only the plain Factory flags."""
+    """A rename, and then opening the project, return 200 even when the sealed Factory settings
+    cannot be opened, since the responses then show only the plain Factory flags."""
     client, _provider, _app = await server("factory")
     project_id = await _project(client, db_uri)
     await _set_mandate(client, project_id, "Kept through rename.")
@@ -1289,11 +1289,16 @@ async def test_a_rename_of_a_sealed_project_survives_a_key_outage(
         renamed = await client.patch(
             f"/v1/projects/{project_id}", json={"name": "Renamed project"}, headers=AS_ALICE
         )
+        clear_opened_settings_cache()
+        opened = await client.get(f"/v1/projects/{project_id}", headers=AS_ALICE)
     finally:
         key_service.fail_decrypt = False
     assert renamed.status_code == 200, renamed.text
     assert renamed.json()["name"] == "Renamed project"
     assert renamed.json()["config"]["factory"] == {"enabled": True}
+    assert opened.status_code == 200, opened.text
+    assert opened.json()["name"] == "Renamed project"
+    assert opened.json()["config"]["factory"] == {"enabled": True}
     with Session(get_or_create_engine(db_uri)) as session:
         row = session.get(SqlProject, (0, project_id))
         assert row is not None
