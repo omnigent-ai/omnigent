@@ -1067,6 +1067,36 @@ describe("omnigent SDK runtime", () => {
       expect(listsOf("cards").length).toBeGreaterThan(readsWhileLive);
     });
 
+    it("re-reads after a deletion notice that arrives while a read is in flight", async () => {
+      await pushEvent({ event: "space.push", live: true });
+      client.data.collection("cards").watch((snapshot) => snapshots.push(snapshot));
+      answerEveryList([]);
+      await vi.advanceTimersByTimeAsync(0);
+
+      // A create notice starts a read, which is still in flight when the record is deleted.
+      await pushEvent({
+        event: "space.changes",
+        changed: ["cards"],
+        resync: false,
+        entries: { cards: [{ id: "a", version: "1", deleted: false }] },
+      });
+      const inFlight = listsOf("cards").length;
+      await pushEvent({
+        event: "space.changes",
+        changed: ["cards"],
+        resync: false,
+        entries: { cards: [{ id: "a", version: "1", deleted: true }] },
+      });
+      expect(listsOf("cards")).toHaveLength(inFlight);
+
+      // The stale read lands with the record; the deletion must still be read back.
+      answerEveryList([{ id: "a", value: {}, version: "1" }]);
+      await vi.advanceTimersByTimeAsync(0);
+      answerEveryList([]);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(snapshots.at(-1)?.items).toEqual([]);
+    });
+
     it("keeps a failed read's retry backoff when push goes down before it runs", async () => {
       await pushEvent({ event: "space.push", live: true });
       client.data.collection("cards").watch(() => undefined);

@@ -1176,7 +1176,8 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
           // The snapshot is the collection's first records for the largest limit any watch asks for, so
           // this watch compares only the prefix its own limit covers.
           differsFromSnapshot: function (entries) {
-            if (lastReadAt === null || failures > 0 || !Array.isArray(entries)) {
+            // A read under way replaces the held page, so it is compared as out of date.
+            if (inFlight || lastReadAt === null || failures > 0 || !Array.isArray(entries)) {
               return true;
             }
             var own = entries.slice(0, limit);
@@ -1189,7 +1190,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
           },
           // Whether a push frame's entries leave this record's held read out of date.
           differs: function (entries) {
-            if (lastReadAt === null || failures > 0 || !Array.isArray(entries) || entries.length === 0) {
+            if (inFlight || lastReadAt === null || failures > 0 || !Array.isArray(entries) || entries.length === 0) {
               return true;
             }
             return entries.some(function (entry) {
