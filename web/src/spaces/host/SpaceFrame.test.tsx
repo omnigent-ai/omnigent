@@ -1914,6 +1914,64 @@ describe("SpaceFrame", () => {
     });
   });
 
+  describe("on a surface that does not show it", () => {
+    function onSurface(ticketsActive: boolean | undefined) {
+      const element = (shown: boolean | undefined) => (
+        <MemoryRouter>
+          <SpaceFrame
+            app={APP}
+            content={CONTENT}
+            onRevisionChanged={() => {}}
+            ticketsActive={shown}
+          />
+        </MemoryRouter>
+      );
+      const view = render(element(ticketsActive));
+      const frame = view.container.querySelector("iframe") as HTMLIFrameElement;
+      const frameWindow = frame.contentWindow as Window;
+      vi.spyOn(frameWindow, "postMessage").mockImplementation(() => {});
+      const mount = mountOf(frame);
+      greet(frameWindow, { type: SPACE_HELLO_MESSAGE_TYPE, ...mount });
+      const port = FakeMessageChannel.created[0].port1;
+      const sent = () => port.postMessage.mock.calls.map(([message]) => message as Record<string, unknown>);
+      const visibility = () =>
+        sent()
+          .filter((message) => message.event === "ui.visibility")
+          .map((message) => message.hidden);
+      return {
+        sent,
+        visibility,
+        show: (shown: boolean) => view.rerender(element(shown)),
+      };
+    }
+
+    it("tells the frame it is hidden while its surface does not show it, and shown again after", () => {
+      const { sent, visibility, show } = onSurface(false);
+
+      const init = sent().find((message) => message.kind === "init") as {
+        context: { hidden?: boolean };
+      };
+      expect(init.context.hidden).toBe(true);
+      // The bridge hears the same at connect, so it refuses the frame's calls while off screen.
+      expect(visibility()).toEqual([true]);
+
+      show(true);
+      expect(visibility()).toEqual([true, false]);
+      show(false);
+      expect(visibility()).toEqual([true, false, true]);
+    });
+
+    it("leaves a frame whose caller does not say it is hidden on screen", () => {
+      const { sent, visibility } = onSurface(undefined);
+
+      const init = sent().find((message) => message.kind === "init") as {
+        context: { hidden?: boolean };
+      };
+      expect(init.context.hidden).toBe(false);
+      expect(visibility()).toEqual([]);
+    });
+  });
+
   describe("kept off screen by the frame cache", () => {
     const SESSIONS_CONTENT = { ...CONTENT, capabilities: ["data.read", "sessions.read"] };
     function parkable(

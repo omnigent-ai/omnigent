@@ -502,6 +502,14 @@ function newMount(): FrameMount {
  * Runs a space's published HTML in a sandboxed frame (or the host's own frame) and answers its
  * SDK calls over one MessagePort per frame document.
  */
+/**
+ * Whether the frame's page is off screen to it: parked, or on a surface that does not show it now.
+ * A caller that does not say (a template preview) leaves it on screen.
+ */
+function frameOffScreen(parked: boolean, ticketsActive: boolean | undefined): boolean {
+  return parked || ticketsActive === false;
+}
+
 export function SpaceFrame({
   app,
   content,
@@ -513,7 +521,7 @@ export function SpaceFrame({
   commentsStacked = false,
   ticketsProject,
   ticketsViewerId = null,
-  ticketsActive = false,
+  ticketsActive,
   parked = false,
   onStopped,
   onStarted,
@@ -1239,6 +1247,7 @@ export function SpaceFrame({
       const latest = latestRef.current;
       const context: SpaceInitContext = {
         protocol: SPACE_PROTOCOL_VERSION,
+        hidden: frameOffScreen(parkedRef.current, latest.ticketsActive),
         theme: currentSpaceTheme(),
         app: { id: latest.app.id, name: latest.app.name },
         revisionId: latest.content.revision_id,
@@ -1378,6 +1387,8 @@ export function SpaceFrame({
         },
       });
       onStartedRef.current?.();
+      // The context carries the same visibility; this keeps the bridge refusing calls off screen.
+      bridgeRef.current.setHidden(frameOffScreen(parkedRef.current, latest.ticketsActive));
       if (!preview) {
         bridgeRef.current.setAgentStarting(spaceSessionStarting(latest.app.id));
         noteSpaceFrameConnected(latest.app.id);
@@ -1534,13 +1545,17 @@ export function SpaceFrame({
     [],
   );
 
+  // Off screen to the frame, its polls wait and its calls are refused, until it shows again.
+  const offScreen = frameOffScreen(parked, ticketsActive);
+  useEffect(() => {
+    bridgeRef.current?.setHidden(offScreen);
+  }, [offScreen]);
   // Parked, the frame's polls wait and what it showed over the page closes. Shown again while
   // connected, it counts as a frame of its space coming up, for a page waiting for one.
   const wasParkedRef = useRef(parked);
   useEffect(() => {
     const wasParked = wasParkedRef.current;
     wasParkedRef.current = parked;
-    bridgeRef.current?.setHidden(parked);
     if (parked) {
       leavingRef.current.abort();
       leavingRef.current = new AbortController();
@@ -1673,7 +1688,7 @@ export function SpaceFrame({
       )}
       <Dialog
         // Away from a Home space's Home tab, or while parked, the question waits, as a session's does.
-        open={ticketsAccess !== null && !parked && ticketsActive}
+        open={ticketsAccess !== null && !parked && ticketsActive === true}
         onOpenChange={(open) => !open && settleTicketsAccess(false)}
       >
         <DialogContent

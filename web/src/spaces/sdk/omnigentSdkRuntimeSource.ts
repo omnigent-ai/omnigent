@@ -178,6 +178,9 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     }
     if (data.kind === 'init' && initContext === null && data.context && typeof data.context === 'object') {
       initContext = data.context;
+      // Off screen at connect: nothing polls until the page shows.
+      hostHidden = data.context.hidden === true;
+      applyVisibility();
       seeds = Array.isArray(data.context.cachedReads) ? data.context.cachedReads.slice() : [];
       if (data.context.theme) {
         applyTheme(data.context.theme, false);
@@ -427,40 +430,60 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
 
   // Omnigent keeps a page it took off screen running, to show it again at once. Its polls wait
   // meanwhile, so a page nobody sees asks the server nothing, and all run once it shows again.
+  // Hidden: off screen to the host, or a hidden document. Nothing polls while hidden.
   var hostHidden = false;
   var shownWaiters = [];
+  function pageHidden() {
+    return hostHidden || (typeof document !== 'undefined' && document.visibilityState === 'hidden');
+  }
+  var pageWasHidden = pageHidden();
   function setHostHidden(hidden) {
-    var wasHidden = hostHidden;
     hostHidden = hidden;
-    if (hidden || !wasHidden) {
+    applyVisibility();
+  }
+  function applyVisibility() {
+    var hidden = pageHidden();
+    if (hidden === pageWasHidden) {
       return;
     }
+    pageWasHidden = hidden;
+    if (hidden) {
+      clearTimeout(changeFeed.timer);
+      changeFeed.timer = null;
+      feedWatchers.forEach(function (record) {
+        record.hide();
+      });
+      actionWatches.forEach(function (watch) {
+        watch.hide();
+      });
+      return;
+    }
+    // Shown: polls held while it was off screen go out, then the change feed answers at once, and
+    // each watch reads now if it cannot trust its last read (see record.shown).
     var waiters = shownWaiters;
     shownWaiters = [];
     waiters.forEach(function (waiter) {
       waiter();
     });
-    // A poll timed before the page left still waits out its old time: what shows is checked now.
-    if (changeFeed.timer !== null) {
-      scheduleChangeCheck(0);
-    }
-    if (changeFeed.state === 'unsupported') {
-      feedWatchers.forEach(function (record) {
-        record.resume();
-      });
-    }
+    checkChanges();
+    feedWatchers.forEach(function (record) {
+      record.shown();
+    });
     watches.forEach(function (handle) {
       if (typeof handle.refresh === 'function') {
         handle.refresh();
       }
     });
   }
+  if (typeof document !== 'undefined' && document.addEventListener) {
+    document.addEventListener('visibilitychange', applyVisibility);
+  }
   // A poll's call: sent now, or once the page shows again. One sent as the page left the screen
   // is turned away by Omnigent, which is no failure: it is asked again once the page shows.
   function pollCall(method, params, options, watchRead) {
-    if (!hostHidden) {
+    if (!pageHidden()) {
       return call(method, params, options, undefined, watchRead).then(null, function (error) {
-        if (hostHidden && error && error.code === 'UNAVAILABLE') {
+        if (pageHidden() && error && error.code === 'UNAVAILABLE') {
           return pollCall(method, params, options, watchRead);
         }
         throw error;
@@ -663,22 +686,59 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     return null;
   }
 
-  // One change check per frame, shared by its collection watches. A watch re-reads when its own
-  // collection moved, and otherwise only at the safety interval. Until the first answer, watches
-  // hold their first read, so that read follows the cursor it is compared with.
-  var CHANGE_CHECK_MS = 3000;
-  var CHANGE_SAFETY_MS = 60000;
-  var changeFeed = { state: 'idle', cursor: null, timer: null, controller: null, failures: 0, generation: 0 };
+  // One periodic change check per frame, shared by its collection watches. Checks run fast after
+  // activity (CHANGE_CHECK_FAST_MS) and idle otherwise; none while the page is hidden.
+  var CHANGE_CHECK_FAST_MS = 3000;
+  var CHANGE_CHECK_IDLE_MS = 30000;
+  var CHANGE_FAST_WINDOW_MS = 120000;
+  var CHANGE_SAFETY_MS = 300000;
+  var CADENCE_JITTER = 0.1;
+  var changeFeed = { state: 'idle', cursor: null, timer: null, dueAt: 0, controller: null, failures: 0, generation: 0, periodic: true };
+  var changeFastUntil = 0;
   var feedWatchers = new Set();
+
+  // Spreads a delay by CADENCE_JITTER either way, so many frames do not check at the same moment.
+  function jittered(delayMs) {
+    return Math.round(delayMs * (1 - CADENCE_JITTER + 2 * CADENCE_JITTER * Math.random()));
+  }
+
+  function agentActionOpen() {
+    return Array.from(actionWatches).some(function (watch) {
+      return watch.open();
+    });
+  }
+
+  function changeCheckDelay() {
+    if (agentActionOpen() || Date.now() < changeFastUntil) {
+      return CHANGE_CHECK_FAST_MS;
+    }
+    return jittered(CHANGE_CHECK_IDLE_MS);
+  }
 
   function scheduleChangeCheck(delay) {
     clearTimeout(changeFeed.timer);
     changeFeed.timer = null;
-    if (feedWatchers.size === 0 || changeFeed.state === 'unsupported') {
+    // A check in flight schedules the next one when it answers.
+    if (!changeFeed.periodic || feedWatchers.size === 0 || changeFeed.state === 'unsupported' ||
+        changeFeed.controller !== null || pageHidden()) {
       return;
     }
-    var hidden = typeof document !== 'undefined' && document.visibilityState === 'hidden';
-    changeFeed.timer = setTimeout(checkChanges, hidden ? Math.min(delay * 5, LIMITS.maxWatchIntervalMs) : delay);
+    changeFeed.dueAt = Date.now() + delay;
+    changeFeed.timer = setTimeout(checkChanges, delay);
+  }
+
+  // Pulls the next check forward to the fast cadence, and never pushes a pending one back.
+  function hastenChangeCheck() {
+    if (changeFeed.timer === null || changeFeed.dueAt > Date.now() + CHANGE_CHECK_FAST_MS) {
+      scheduleChangeCheck(CHANGE_CHECK_FAST_MS);
+    }
+  }
+
+  // Turns the periodic checks off, for a push source that delivers its changes through deliverChanges.
+  function stopPeriodicChangeChecks() {
+    changeFeed.periodic = false;
+    clearTimeout(changeFeed.timer);
+    changeFeed.timer = null;
   }
 
   // Re-reads the watches that are waiting for their first read, and those whose collection moved.
@@ -690,16 +750,52 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
 
   function releaseWatches(changed, resync) {
     feedWatchers.forEach(function (record) {
-      if (record.deferred || resync || (changed && changed.indexOf(record.collection) !== -1)) {
+      if (record.deferred || record.pendingWhileHidden || resync || (changed && changed.indexOf(record.collection) !== -1)) {
         record.deferred = false;
         record.poll();
       }
     });
   }
 
+  // Every change report, from the periodic check or a later push source, comes through here. The
+  // first answer only sets the cursor, so it does not count as a change.
+  function deliverChanges(changed, resync, firstAnswer) {
+    var moved = resync || (changed || []).some(function (name) {
+      return Array.from(feedWatchers).some(function (record) {
+        return record.collection === name;
+      });
+    });
+    if (moved && !firstAnswer) {
+      changeFastUntil = Date.now() + CHANGE_FAST_WINDOW_MS;
+    }
+    releaseWatches(changed, resync);
+    feedWatchers.forEach(function (record) {
+      record.safetyDue();
+    });
+  }
+
+  // This frame's successful write: its collection's watches read it now, and checks run fast for a while.
+  function noteOwnWrite(name) {
+    changeFastUntil = Date.now() + CHANGE_FAST_WINDOW_MS;
+    feedWatchers.forEach(function (record) {
+      if (record.collection === name) {
+        record.poll();
+      }
+    });
+    scheduleChangeCheck(changeCheckDelay());
+  }
+
+  // Passes a successful write's result on, after this frame's watches of its collection read it.
+  function afterOwnWrite(name) {
+    return function (result) {
+      noteOwnWrite(name);
+      return result;
+    };
+  }
+
   function checkChanges() {
     changeFeed.timer = null;
-    if (changeFeed.controller !== null || feedWatchers.size === 0 || changeFeed.state === 'unsupported') {
+    if (changeFeed.controller !== null || feedWatchers.size === 0 || changeFeed.state === 'unsupported' || pageHidden()) {
       return;
     }
     var generation = changeFeed.generation;
@@ -713,13 +809,11 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
         }
         changeFeed.controller = null;
         changeFeed.failures = 0;
+        var firstAnswer = changeFeed.cursor === null;
         changeFeed.state = 'live';
         changeFeed.cursor = answer.cursor;
-        releaseWatches(answer.changed, answer.resync);
-        feedWatchers.forEach(function (record) {
-          record.safetyDue();
-        });
-        scheduleChangeCheck(answer.more ? 0 : CHANGE_CHECK_MS);
+        deliverChanges(answer.changed, answer.resync, firstAnswer);
+        scheduleChangeCheck(answer.more ? 0 : changeCheckDelay());
       },
       function (error) {
         if (generation !== changeFeed.generation) {
@@ -740,7 +834,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
         changeFeed.state = 'failing';
         releaseWatches(null, false);
         rearmWatches();
-        scheduleChangeCheck(Math.min(CHANGE_CHECK_MS * Math.pow(2, changeFeed.failures), LIMITS.maxWatchBackoffMs));
+        scheduleChangeCheck(Math.min(CHANGE_CHECK_FAST_MS * Math.pow(2, changeFeed.failures), LIMITS.maxWatchBackoffMs));
       }
     );
   }
@@ -802,7 +896,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
           if (options && options.id !== undefined) {
             params.id = requireString(options.id, 'id');
           }
-          return call('data.v1.create', params, options, operationId);
+          return call('data.v1.create', params, options, operationId).then(afterOwnWrite(name));
         });
       },
       replace: function (id, value, options) {
@@ -815,7 +909,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
             ifVersion: requireString(options && options.ifVersion, 'ifVersion', 4096),
             operationId: operationId,
           };
-          return call('data.v1.replace', params, options, operationId);
+          return call('data.v1.replace', params, options, operationId).then(afterOwnWrite(name));
         });
       },
       delete: function (id, options) {
@@ -827,7 +921,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
             ifVersion: requireString(options && options.ifVersion, 'ifVersion', 4096),
             operationId: operationId,
           };
-          return call('data.v1.delete', params, options, operationId);
+          return call('data.v1.delete', params, options, operationId).then(afterOwnWrite(name));
         });
       },
       watch: function (listener, options) {
@@ -852,6 +946,10 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
         var controller = null;
         var inFlight = false;
         var dirty = false;
+        // A read due while the page is hidden waits for it to show.
+        var pendingWhileHidden = false;
+        // When the safety read is due: a jittered interval after the last read finished.
+        var safetyAt = null;
         // Set by a terminal error: the watch stops for good, and no later notice restarts it.
         var stopped = false;
         var snapshot = { status: 'loading', items: [], nextCursor: null, updatedAt: null, error: null };
@@ -871,11 +969,14 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
             }, 0);
           }
         }
+        // Nothing is armed while the page is hidden; showing it reads what is due (see record.shown).
         function armAt(dueMs) {
-          if (!active) {
+          clearTimeout(timer);
+          timer = null;
+          dueAt = null;
+          if (!active || pageHidden()) {
             return;
           }
-          clearTimeout(timer);
           timer = setTimeout(poll, Math.max(0, dueMs - Date.now()));
           dueAt = dueMs;
         }
@@ -890,13 +991,12 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
           armAt(dueMs);
         }
         function schedule(delay) {
-          var hidden = typeof document !== 'undefined' && document.visibilityState === 'hidden';
-          armAt(Date.now() + (hidden ? Math.min(delay * 5, LIMITS.maxWatchIntervalMs) : delay));
+          armAt(Date.now() + delay);
         }
         // While the change feed answers, a watch reads on a change, and at least every CHANGE_SAFETY_MS
-        // of its last read, whatever its interval or the tab's visibility.
+        // of its last read, whatever its interval.
         function scheduleSafetyRead() {
-          armAt(Date.now() + CHANGE_SAFETY_MS);
+          armAt(safetyAt);
         }
         function poll() {
           timer = null;
@@ -907,6 +1007,11 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
             dirty = true;
             return;
           }
+          if (pageHidden()) {
+            pendingWhileHidden = true;
+            return;
+          }
+          pendingWhileHidden = false;
           dirty = false;
           inFlight = true;
           controller = new AbortController();
@@ -918,6 +1023,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
               }
               failures = 0;
               lastReadAt = Date.now();
+              safetyAt = lastReadAt + jittered(CHANGE_SAFETY_MS);
               snapshot = {
                 status: 'live',
                 items: page.items,
@@ -976,7 +1082,8 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
           collection: name,
           deferred: false,
           poll: function () {
-            if (stopped) {
+            // A read the feed or a write asks for waits for the first answer, which releases it.
+            if (stopped || record.deferred) {
               return;
             }
             // A failing watch reads at its retry, so a change only marks it to be read then.
@@ -987,12 +1094,26 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
             clearTimeout(timer);
             poll();
           },
-          // The page shows again: a read that waited for that is this one, so only a watch
-          // with none under way reads.
-          resume: function () {
-            if (!inFlight) {
-              record.poll();
+          // The page shows again: a watch that cannot trust its last read reads now, and any other
+          // waits for its safety read. A read already under way is the one that waited.
+          shown: function () {
+            if (!active || stopped || record.deferred || inFlight) {
+              return;
             }
+            if (pendingWhileHidden || failures > 0 || changeFeed.state === 'unsupported' || changeFeed.state === 'failing') {
+              clearTimeout(timer);
+              timer = null;
+              poll();
+              return;
+            }
+            if (safetyAt !== null) {
+              armAtOrEarlier(safetyAt);
+            }
+          },
+          hide: function () {
+            clearTimeout(timer);
+            timer = null;
+            dueAt = null;
           },
           // The watch's own interval, counted from its last read, once the feed stops answering.
           rearm: function () {
@@ -1000,15 +1121,18 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
             if (record.deferred || failures > 0) {
               return;
             }
-            var fallbackMs = changeFeed.state === 'unsupported' ? intervalMs : CHANGE_SAFETY_MS;
-            armAtOrEarlier((lastReadAt === null ? Date.now() : lastReadAt) + fallbackMs);
+            if (changeFeed.state === 'unsupported') {
+              armAtOrEarlier((lastReadAt === null ? Date.now() : lastReadAt) + intervalMs);
+              return;
+            }
+            armAtOrEarlier(safetyAt === null ? Date.now() : safetyAt);
           },
           // The safety deadline, counted from the last read, once the feed answers again.
           safetyDue: function () {
             if (record.deferred || lastReadAt === null || failures > 0) {
               return;
             }
-            armAtOrEarlier(lastReadAt + CHANGE_SAFETY_MS);
+            armAtOrEarlier(safetyAt);
           },
         };
         var handle = {
@@ -1195,17 +1319,17 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
       }
     }
     function schedule(delay) {
-      if (!active) {
+      if (!active || pageHidden()) {
         return;
       }
-      var hidden = typeof document !== 'undefined' && document.visibilityState === 'hidden';
-      timer = setTimeout(poll, hidden ? Math.min(delay * 5, LIMITS.maxWatchIntervalMs) : delay);
+      timer = setTimeout(poll, delay);
     }
     // Each poll's number; only the latest may emit and schedule the next, so a listener that
     // calls refresh() leaves one poll running.
     var generation = 0;
     function poll() {
-      if (!active) {
+      // Off screen, nothing is read; the page showing again refreshes every action watch.
+      if (!active || pageHidden()) {
         return;
       }
       generation += 1;
@@ -1219,6 +1343,10 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
           failures = 0;
           openAction = !actionIsSettled(result.items, actionIds);
           snapshot = { status: 'live', items: result.items, updatedAt: new Date().toISOString(), error: null };
+          // An open action moves the change checks to their fast cadence at once.
+          if (openAction) {
+            hastenChangeCheck();
+          }
           emit();
           finishRefreshWaiters();
           if (mine === generation) {
@@ -1273,6 +1401,14 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
       },
     };
     var actionWatch = {
+      // Whether the action this watch follows is still open, which keeps change checks fast.
+      open: function () {
+        return active && openAction;
+      },
+      hide: function () {
+        clearTimeout(timer);
+        timer = null;
+      },
       delivered: function (id) {
         if (!active || (actionIds.length && actionIds.indexOf(id) === -1)) return;
         emit();
