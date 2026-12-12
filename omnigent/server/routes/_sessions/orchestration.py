@@ -467,7 +467,9 @@ from omnigent.server.startup_inputs import (
     wake_startup_worker,
 )
 from omnigent.server.subagent_activity import (
+    _is_request_item,
     claude_subagent_completion_markers,
+    discard_claude_subagent_result_status,
     record_claude_subagent_return,
     record_subagent_activity,
 )
@@ -4129,6 +4131,10 @@ async def _persist_external_conversation_item_unlocked(
         session_id, persisted, conversation_store
     )
     await record_claude_subagent_return(session_id, persisted, conversation_store)
+    if _is_request_item(persisted):
+        # A new input in a Claude sub-agent conversation starts a newer run:
+        # its recorded result no longer describes the child.
+        await discard_claude_subagent_result_status(conv, conversation_store)
     return persisted.id
 
 
@@ -4215,12 +4221,22 @@ async def _persist_external_conversation_items(
         if items
         else []
     )
+    claude_child: Conversation | None = None
     for body, persisted in zip(bodies[: len(items)], persisted_items, strict=True):
         if not persisted.deduplicated:
             _publish_persisted_external_item(session_id, body, persisted)
             await _drive_terminal_resolved_elicitation_from_store(
                 session_id, persisted, conversation_store
             )
+            if _is_request_item(persisted):
+                # A new input in a Claude sub-agent conversation starts a newer
+                # run: its recorded result no longer describes the child.
+                if claude_child is None:
+                    claude_child = await asyncio.to_thread(
+                        conversation_store.get_conversation, session_id
+                    )
+                if claude_child is not None:
+                    await discard_claude_subagent_result_status(claude_child, conversation_store)
         await record_claude_subagent_return(session_id, persisted, conversation_store)
     if error is not None:
         raise error
