@@ -1,22 +1,8 @@
-"""The harness's own MCP servers, listed and called for trigger checks only.
+"""The runner's bridge to a session's harness-configured MCP servers.
 
-A trigger source (GitHub, Jira, ...) is often configured as an MCP server of the harness
-itself — Claude Code's user and project config, Cursor's global and project config —
-rather than of the agent, so the session's own tool listing cannot see it. When a trigger
-check names a source, this module resolves that source's servers from the session's
-effective harness configuration (the host inventory's session layers, the harness the
-session actually runs, and the MCP inheritance and saved-disable decisions its launches
-apply) and exposes the tools as ``harness_mcp__<server>__<tool>``. Nothing here enters
-the agent's own tool list, and a server that needs an interactive sign-in is reported,
-never started.
-
-A Codex-native session resolves its servers from the private per-session ``CODEX_HOME``
-its launch materialized; the same launch-time inheritance and saved-disable decisions
-apply. A session whose own configuration cannot be resolved — another harness, an
-unknown harness, a plain Codex session whose home the runner cannot attribute, or a
-Codex home with layers beyond its own table — is reported as a failure, so its check
-stays inconclusive and the poll is sent rather than skipped on partial knowledge.
-"""
+Configuration, admission and connection reuse follow the session's own launch
+environment; anything that cannot be established for that session is refused, so the
+check stays inconclusive. The scheduled README keeps the full lifecycle contract."""
 
 from __future__ import annotations
 
@@ -122,6 +108,8 @@ def _resolve_source(
     excluded = active_disabled_entries(harness_key, runner_mcp_disabled_servers_active_harnesses())
     resolved: list[_ResolvedServer] = []
     skipped: dict[str, str] = {}
+    identities: set[str] = set()
+    ambiguous: set[str] = set()
     for server in configured:
         if server.summary["harness"] != harness_key:
             # Another harness's server is never started, even by a misreporting reader.
@@ -130,19 +118,24 @@ def _resolve_source(
         if not server_matches_source(name, source):
             continue
         plugin = server.summary.get("plugin")
-        # Inheritance applies to the same canonical identity the harness's own launch
-        # enforcement uses, so a strict allowlist's bare name never admits an enabled
-        # plugin that declares that name.
+        # The same canonical identity from two layers is ambiguous: which layer wins is
+        # the harness's launch precedence, not this listing's to guess, and a call must
+        # never first-match between them.
         identity = f"plugin:{plugin}:{name}" if plugin else name
+        if identity in identities:
+            ambiguous.add(identity)
+        identities.add(identity)
         if not inheritance.allows(identity):
             continue
         if any(entry.server == name and entry.plugin == plugin for entry in excluded):
             continue
-        if _needs_interactive_auth(server):
+        if _needs_interactive_auth(server, claude_launch_env):
             skipped[name] = "needs an interactive sign-in"
             continue
         try:
-            config, server_cwd, transport = effective_mcp_config(server)
+            config, server_cwd, transport = effective_mcp_config(
+                server, launch_env=claude_launch_env
+            )
         except PermissionError:
             skipped[name] = "needs a credential that is not available"
             continue
@@ -155,10 +148,16 @@ def _resolve_source(
             server_cwd if harness_key == "codex" and server.config.get("cwd") is not None else cwd
         )
         resolved.append(_ResolvedServer(server, config, launch_cwd or server_cwd, transport))
+    if ambiguous:
+        # Every duplicate identity the source could be served by is unusable, so the
+        # listing fails instead of answering from whichever layer happened to come first.
+        return [], {sorted(ambiguous)[0]: "is configured in more than one layer"}
     return resolved, skipped
 
 
-def _needs_interactive_auth(server: ConfiguredMcpServer) -> bool:
+def _needs_interactive_auth(
+    server: ConfiguredMcpServer, launch_env: Mapping[str, str] | None
+) -> bool:
     """Whether the entry can only authenticate through a sign-in the runner cannot run.
 
     Codex keeps OAuth-managed entries with an ``oauth`` table; without a token variable
@@ -167,7 +166,8 @@ def _needs_interactive_auth(server: ConfiguredMcpServer) -> bool:
     if server.summary["harness"] != "codex" or "oauth" not in server.config:
         return False
     token_var = server.config.get("bearer_token_env_var")
-    return not (isinstance(token_var, str) and os.environ.get(token_var))
+    values = launch_env if launch_env is not None else os.environ
+    return not (isinstance(token_var, str) and values.get(token_var))
 
 
 def _tool_schema(server_name: str, tool: McpToolDef) -> dict[str, Any]:
@@ -333,9 +333,12 @@ class HarnessMcpPool:
         resolved, _ = await asyncio.to_thread(
             _resolve_source, source, harness, cwd, codex_home, claude_launch_env
         )
-        server = next((candidate for candidate in resolved if candidate.name == server_name), None)
-        if server is None:
-            raise LookupError(f"no harness MCP server serving tool {tool_name!r}")
+        matches = [candidate for candidate in resolved if candidate.name == server_name]
+        if len(matches) != 1:
+            # Never first-match: one server is the listing's answer, and anything else
+            # is a refusal the check reads as inconclusive.
+            raise LookupError(f"no single harness MCP server serving tool {tool_name!r}")
+        server = matches[0]
         entry = await self._connection(server)
         async with asyncio.timeout(CALL_TIMEOUT_SECONDS):
             return await entry.connection.call_tool(bare_name, dict(arguments))

@@ -17,117 +17,15 @@ import pytest
 from omnigent.runner import harness_mcp
 from tests._helpers.live_server import reserve_port
 from tests._helpers.polling import poll_until, poll_until_async
+from tests.runner.harness_mcp_stub import (
+    HARNESS_TOOL_NAMES,
+    StubMcpServer,
+    write_stub_script,
+)
 
-# A stand-in MCP server. Its control file decides every reply; every call is logged.
-STUB_SERVER_SOURCE = '''
-import json, os, time
-from mcp.server.fastmcp import FastMCP
+GITHUB_SCHEMA_NAMES = HARNESS_TOOL_NAMES
 
-mcp = FastMCP("stub")
-
-
-def control():
-    with open(os.environ["STUB_CONTROL_FILE"], encoding="utf-8") as handle:
-        return json.load(handle)
-
-
-@mcp.tool()
-def search_issues(query: str, perPage: int = 30) -> str:
-    """Search issues (stand-in)."""
-    return reply("search_issues", {"query": query, "perPage": perPage})
-
-
-@mcp.tool()
-def list_items(query: str) -> str:
-    """List items (stand-in)."""
-    return reply("list_items", {"query": query})
-
-
-def reply(tool, arguments):
-    with open(os.environ["STUB_CALL_LOG"], "a", encoding="utf-8") as log:
-        log.write(json.dumps({"tool": tool, "arguments": arguments}) + chr(10))
-    state = control()
-    if state.get("mode") == "error":
-        raise RuntimeError(state.get("message", "stub error"))
-    if state.get("mode") == "hang":
-        time.sleep(30)
-    return state.get("output", "[]")
-
-
-if __name__ == "__main__":
-    import sys as _sys
-    if os.environ.get("STUB_PID_FILE"):
-        with open(os.environ["STUB_PID_FILE"], "w") as handle:
-            handle.write(str(os.getpid()))
-    if len(_sys.argv) == 3 and _sys.argv[1] == "http":
-        mcp.settings.host = "127.0.0.1"
-        mcp.settings.port = int(_sys.argv[2])
-        mcp.run("streamable-http")
-    else:
-        mcp.run("stdio")
-'''
-
-GITHUB_SCHEMA_NAMES = [
-    "harness_mcp__github__search_issues",
-    "harness_mcp__github__list_items",
-]
 HARNESS_KEY_ENV = "OMNIGENT_RUNNER_MCP_DISABLED_SERVERS_ACTIVE_HARNESSES"
-
-
-class _StubServer:
-    """One configured server name: its config entries, control file and call log."""
-
-    def __init__(self, root: Path, name: str, script: Path) -> None:
-        self.name = name
-        self.script = script
-        self.control = root / f"{name}-control.json"
-        self.log = root / f"{name}-calls.jsonl"
-        self.pid_file = root / f"{name}-pid"
-        self.control.write_text(json.dumps({"mode": "output", "output": "[]"}))
-
-    def _env(self) -> dict[str, str]:
-        return {
-            "STUB_CONTROL_FILE": str(self.control),
-            "STUB_CALL_LOG": str(self.log),
-            "STUB_PID_FILE": str(self.pid_file),
-        }
-
-    def stdio_entry(self) -> dict[str, Any]:
-        """A user-config entry that runs the stub over stdio."""
-        return {
-            "command": sys.executable,
-            "args": ["-I", str(self.script)],
-            "env": self._env(),
-        }
-
-    def set_mode(self, mode: str, output: Any = None, message: str = "") -> None:
-        state: dict[str, Any] = {"mode": mode}
-        if output is not None:
-            state["output"] = output
-        if message:
-            state["message"] = message
-        self.control.write_text(json.dumps(state))
-
-    def calls(self) -> list[dict[str, Any]]:
-        if not self.log.exists():
-            return []
-        return [json.loads(line) for line in self.log.read_text().splitlines() if line.strip()]
-
-    def pid(self) -> int | None:
-        try:
-            return int(self.pid_file.read_text())
-        except (OSError, ValueError):
-            return None
-
-    def alive(self) -> bool:
-        pid = self.pid()
-        if pid is None:
-            return False
-        try:
-            os.kill(pid, 0)
-        except OSError:
-            return False
-        return True
 
 
 @pytest.fixture
@@ -160,11 +58,10 @@ def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 @pytest.fixture
 def stubs(tmp_path: Path):
     """Stub servers named per config entry; the script runs once for the file."""
-    script = tmp_path / "stub_mcp_server.py"
-    script.write_text(STUB_SERVER_SOURCE)
+    script = write_stub_script(tmp_path)
 
-    def make(name: str) -> _StubServer:
-        return _StubServer(tmp_path, name, script)
+    def make(name: str) -> StubMcpServer:
+        return StubMcpServer(tmp_path, name, script)
 
     return SimpleNamespace(make=make, script=script)
 
@@ -237,6 +134,10 @@ async def test_a_session_launch_env_selects_its_own_config(home, tmp_path, stubs
     project = tmp_path / "project"
     project.mkdir()
 
+    # The two servers answer with distinguishable outputs, so the selected identity
+    # is proven by the call, not by the identical schema names.
+    ambient.set_mode("output", "ambient-answer")
+    session.set_mode("output", "session-answer")
     schemas, failures = await harness_mcp.list_harness_tools(
         "github",
         harness="claude-native",
@@ -247,9 +148,64 @@ async def test_a_session_launch_env_selects_its_own_config(home, tmp_path, stubs
 
     assert failures == {}
     assert [schema["name"] for schema in schemas] == GITHUB_SCHEMA_NAMES
+    output = await harness_mcp.call_harness_tool(
+        "github",
+        "harness_mcp__github__search_issues",
+        {"query": "is:issue"},
+        harness="claude-native",
+        cwd=project,
+        codex_home=None,
+        claude_launch_env={"HOME": str(home), "CLAUDE_CONFIG_DIR": str(session_dir)},
+    )
+    assert output == "session-answer"
     # The session's server answered; the ambient one never started.
-    assert session.calls() == []
+    assert [call["arguments"]["query"] for call in session.calls()] == ["is:issue"]
     assert not ambient.log.exists()
+    await harness_mcp.shutdown_harness_mcp()
+
+
+async def test_a_session_token_differs_from_the_runner_environment(
+    home, tmp_path, stubs, monkeypatch
+) -> None:
+    # The runner's environment has one SOURCE_TOKEN; the session's terminal has another
+    # (and the unset case has none). The server's env expansion and its subprocess
+    # environment read the session's, never the runner's.
+    monkeypatch.setenv("SOURCE_TOKEN", "runner-token")
+    github = stubs.make("github")
+    observed = tmp_path / "observed-token"
+    project = tmp_path / "project"
+    project.mkdir()
+    _write_claude_servers(home, {"github": github.token_entry(observed)})
+
+    schemas, failures = await harness_mcp.list_harness_tools(
+        "github",
+        harness="claude-native",
+        cwd=project,
+        codex_home=None,
+        claude_launch_env={"HOME": str(home), "SOURCE_TOKEN": "session-token"},
+    )
+
+    # The subprocess observed the session's token, not the runner's.
+    assert failures == {}
+    assert observed.read_text() == "session-token"
+
+    # With the variable absent from the session's environment, the entry cannot be
+    # configured at all: the listing reports it and never starts a process.
+    observed.unlink()
+    observed2 = tmp_path / "observed-token-2"
+    github2 = stubs.make("github-2")
+    _write_claude_servers(home, {"github": github2.token_entry(observed2)})
+    schemas, failures = await harness_mcp.list_harness_tools(
+        "github",
+        harness="claude-native",
+        cwd=project,
+        codex_home=None,
+        claude_launch_env={"HOME": str(home)},  # no SOURCE_TOKEN: the runner's is not used
+    )
+
+    assert schemas == []
+    assert failures == {"github": "has an unsupported configuration"}
+    assert github2.pid() is None
     await harness_mcp.shutdown_harness_mcp()
 
 
@@ -266,6 +222,41 @@ async def test_a_claude_session_without_a_launch_env_declines(home, tmp_path, st
 
     assert schemas == []
     assert "launch environment" in failures["session"]
+
+
+async def test_a_duplicate_server_name_declines_the_listing(home, tmp_path, stubs) -> None:
+    # A user-level github server and a same-named project override disagree on which
+    # layer wins; the listing refuses rather than answer from whichever came first.
+    user = stubs.make("user-github")
+    _write_claude_servers(home, {"github": user.stdio_entry()})
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / ".mcp.json").write_text(
+        json.dumps({"mcpServers": {"github": {"command": "/bin/sh", "args": []}}})
+    )
+
+    schemas, failures = await harness_mcp.list_harness_tools(
+        "github",
+        harness="claude-native",
+        cwd=project,
+        codex_home=None,
+        claude_launch_env=_launch_env(home),
+    )
+
+    assert schemas == []
+    assert failures == {"github": "is configured in more than one layer"}
+    # Neither layer's server was started, and a call never first-matches one.
+    assert user.pid() is None
+    with pytest.raises(LookupError):
+        await harness_mcp.call_harness_tool(
+            "github",
+            "harness_mcp__github__search_issues",
+            {"query": "is:issue"},
+            harness="claude-native",
+            cwd=project,
+            codex_home=None,
+            claude_launch_env=_launch_env(home),
+        )
 
 
 async def test_an_entry_that_cannot_be_configured_is_reported_not_started(
@@ -322,7 +313,7 @@ async def test_a_session_whose_configuration_cannot_be_resolved_is_declined(
     assert reason in failures["session"]
 
 
-def _codex_stub_tables(stub: _StubServer) -> str:
+def _codex_stub_tables(stub: StubMcpServer) -> str:
     return (
         f'command = "{sys.executable}"\n'
         f'args = ["-I", "{stub.script}"]\n'
@@ -663,7 +654,7 @@ async def test_a_connection_is_keyed_by_its_transport_too(home, tmp_path, stubs)
         server.wait(timeout=10)
 
 
-def _spawn_http_stub(stub: _StubServer, port: int):
+def _spawn_http_stub(stub: StubMcpServer, port: int):
     import subprocess
 
     process = subprocess.Popen(
@@ -892,7 +883,8 @@ async def test_concurrent_listings_start_one_server_process(home, tmp_path, stub
     assert first[1] == second[1] == {}
     assert first[0] == second[0]
     assert [schema["name"] for schema in first[0]] == GITHUB_SCHEMA_NAMES
-    # One warm connection serves both: the stub logged its single startup pid once.
+    # Every startup the stub recorded — one process, started once.
+    assert github.startups() == [github.pid()]
     pid = github.pid()
     assert pid is not None
     await pool.shutdown()

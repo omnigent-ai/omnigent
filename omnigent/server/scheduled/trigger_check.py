@@ -231,6 +231,18 @@ def declared_search_tools(
     return names
 
 
+def part_within_bounds(keys: Sequence[str]) -> bool:
+    """Whether one call's keys fit the central per-part bounds a check may combine.
+
+    The shipped adapters enforce this themselves before returning; this central bound
+    keeps the guarantee for a deployment adapter that does not.
+    """
+    return (
+        len(keys) <= TRIGGER_CHECK_MAX_RECORDS
+        and sum(len(key.encode("utf-8")) for key in keys) <= TRIGGER_CHECK_MAX_RESULT_BYTES
+    )
+
+
 def result_within_bounds(keys: Sequence[str], call: PlannedCall) -> bool:
     """Whether one reply's keys fit the bounds a check may read.
 

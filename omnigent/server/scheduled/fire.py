@@ -209,6 +209,7 @@ from omnigent.server.scheduled.trigger_check import (
     format_since,
     item_key_hash,
     parse_trigger_config,
+    part_within_bounds,
     plan_calls,
     query_since,
     seen_keys,
@@ -1177,7 +1178,9 @@ async def _run_trigger_check(
         if output is None:
             return _inconclusive(task, "call_failed")
         part = await asyncio.to_thread(adapter.items, output, since, call)
-        if part is None:
+        if part is None or not part_within_bounds(part.keys):
+            # A deployment adapter's oversized part would push the combination's
+            # on-loop work past the central bound, so it is read as no answer.
             return _inconclusive(task, "result_unknown")
         parts.append(part)
     result = combine_results(parts)

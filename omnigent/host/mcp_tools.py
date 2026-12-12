@@ -9,6 +9,7 @@ import logging
 import os
 import re
 import sys
+from collections.abc import Mapping
 from dataclasses import asdict
 from pathlib import Path
 from typing import TypedDict, cast
@@ -85,10 +86,21 @@ def _expand(value: str, harness: str, env: dict[str, str]) -> str:
     return re.sub(r"\$\{([^}]+)\}", replace, value)
 
 
-def effective_mcp_config(server: ConfiguredMcpServer) -> tuple[MCPServerConfig, Path, str]:
+def effective_mcp_config(
+    server: ConfiguredMcpServer,
+    *,
+    launch_env: Mapping[str, str] | None = None,
+) -> tuple[MCPServerConfig, Path, str]:
+    """The connection settings of one configured server.
+
+    ``launch_env`` is the environment the owning session's terminal launches with; the
+    process environment is only the fallback for host-level probes. Variable expansion,
+    credential variables and the stdio child's inherited environment all read it, so a
+    session that overrides or unsets a variable is not served the runner's value.
+    """
     raw = server.config
     harness = server.summary["harness"]
-    env = dict(os.environ)
+    env = dict(launch_env) if launch_env is not None else dict(os.environ)
     if server.plugin_root is not None:
         env["CLAUDE_PLUGIN_ROOT"] = str(server.plugin_root)
 
@@ -98,7 +110,7 @@ def effective_mcp_config(server: ConfiguredMcpServer) -> tuple[MCPServerConfig, 
     kind = raw.get("type", "auto")
     if kind not in {"auto", "stdio", "http", "streamable-http", "sse"}:
         raise ValueError("unsupported transport")
-    cwd = Path.home()
+    cwd = Path(env.get("HOME") or os.environ.get("HOME") or ".")
     if harness == "codex" and "cwd" in raw:
         if not isinstance(raw["cwd"], str):
             raise ValueError("invalid working directory")

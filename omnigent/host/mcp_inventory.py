@@ -240,7 +240,11 @@ def _claude_project_config_servers(
     projects = data.get("projects") if data is not None else None
     if not isinstance(projects, Mapping):
         return out
-    wanted = {str(directory) for directory in directories}
+    # Claude keys projects by its physical working directory, so a symlinked
+    # workspace matches by its resolved path too.
+    wanted = {
+        key for directory in directories for key in (str(directory), os.path.realpath(directory))
+    }
     for project_path, project in projects.items():
         if not isinstance(project_path, str) or project_path not in wanted:
             continue
@@ -387,25 +391,9 @@ def session_configured_mcp_servers(
 ) -> list[ConfiguredMcpServer]:
     """The harness-configured servers one session of ``executor`` working in ``cwd`` loads.
 
-    The user-level layers of :func:`configured_mcp_servers` plus the project layers
-    Claude itself reads at ``cwd`` (project ``.mcp.json``, per-project user entries and
-    the project settings that gate plugins). A session's own launch environment and
-    config selection decide which user-level layers those are: pass it as
-    ``claude_launch_env``, resolved the way the terminal launches (it selects a custom
-    ``CLAUDE_CONFIG_DIR``, the legacy config and the custom-OAuth file, exactly as
-    :func:`omnigent.harnesses.claude_native.bridge.claude_global_config_path` reads it).
-    A Codex-native session reads the servers its private ``CODEX_HOME`` materialized
-    instead; pass it as ``codex_home``. Managed Claude config keeps exclusive control,
-    and ``enabled: false`` entries stay out, as in the user-level inventory. The same
-    server named in two layers appears twice, so a caller that needs one authoritative
-    entry per name treats the duplication as unusable rather than picking one.
-
-    :raises ValueError: When the session's own configuration cannot be resolved: an
-        executor whose harness this inventory does not read (it may still configure
-        servers), a Codex executor whose private home is missing or not resolvable, a
-        Claude session whose launch environment is unknown, or a project-layer harness
-        whose ``cwd`` is unknown.
-    """
+    Claude reads its user and project layers through the session's own launch environment
+    and config selection; a native Codex session reads its private per-session home; other
+    harnesses decline. Duplicated names stay visible for the caller to refuse."""
     key = SESSION_MCP_HARNESSES.get(executor or "")
     if key is None:
         raise ValueError(f"no harness MCP configuration for executor {executor!r}")

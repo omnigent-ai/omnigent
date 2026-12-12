@@ -745,20 +745,31 @@ async def test_a_pending_check_does_not_hold_up_another_due_task(store, db_uri: 
     await scheduler.stop()
 
 
-async def test_stop_cancels_a_pending_check(store) -> None:
+async def test_stop_cancels_a_pending_check(store, monkeypatch, db_uri: str) -> None:
     register_trigger_check_adapter("fake", _FakeAdapter(False))
-    gate = asyncio.Event()
-    task = _task(store)
-    scheduler, clock = _scheduler(store, trigger_check=_held_check(gate))
+    conversation_store, conversation_id = _real_conversation(db_uri)
+    gate, entered = asyncio.Event(), asyncio.Event()
+    runner = _HeldListRunner(gate, entered, session_id=conversation_id)
+    _connect(monkeypatch, runner)
+    task = _task(store, session_id=conversation_id)
+    scheduler, clock = _scheduler(
+        store, trigger_check=build_trigger_check(_deps(conversation_store, task_store=store))
+    )
     scheduler._on_fire = AsyncMock()
     clock["now"] = task.next_run_at
 
     await scheduler.poll_once()
+    await _drain(scheduler)
+    await asyncio.wait_for(entered.wait(), timeout=5)
     [pending] = [run.check for run in scheduler._trigger_checks.values()]
     await scheduler.stop()
 
     assert pending.cancelled()
     assert not scheduler._trigger_checks
+    # The held listing never answered, so no run was claimed for this occurrence.
+    runs, _ = store.list_runs(scheduled_task_id=task.id, limit=10)
+    assert runs == []
+    assert runner.entered.is_set()
 
 
 async def test_no_more_than_the_in_flight_bound_of_checks_run_at_once(store, db_uri: str) -> None:
@@ -1574,31 +1585,43 @@ async def test_a_pending_check_is_never_read_for_a_changed_trigger(store, change
 
 
 @pytest.mark.parametrize("via", ["feature-flag", "hook"])
-async def test_a_disabled_trigger_cancels_its_pending_check(store, via: str) -> None:
+async def test_a_disabled_trigger_cancels_its_pending_check(
+    store, monkeypatch, db_uri: str, via: str
+) -> None:
     register_trigger_check_adapter("fake", _FakeAdapter(False))
+    conversation_store, conversation_id = _real_conversation(db_uri)
     gate = asyncio.Event()
+    runner = _HeldListRunner(gate, asyncio.Event(), session_id=conversation_id)
+    _connect(monkeypatch, runner)
     enabled = {"on": True}
-    task = _task(store)
+    task = _task(store, session_id=conversation_id)
+    check = build_trigger_check(_deps(conversation_store, task_store=store))
     if via == "feature-flag":
-        scheduler, clock = _scheduler(
-            store, trigger_check=_held_check(gate), enabled=lambda: enabled["on"]
-        )
+        scheduler, clock = _scheduler(store, trigger_check=check, enabled=lambda: enabled["on"])
     else:
         scheduler, clock = _scheduler(
             store,
-            trigger_check=_held_check(gate),
+            trigger_check=check,
             hook=lambda _task: TriggerPollSettings(check_enabled=enabled["on"]),
         )
-    scheduler._on_fire = AsyncMock()
+    fire = AsyncMock()
+    scheduler._on_fire = fire
     clock["now"] = task.next_run_at
 
     await scheduler.poll_once()
+    await _drain(scheduler)
     [pending] = [run.check for run in scheduler._trigger_checks.values()]
     enabled["on"] = False
     await scheduler.poll_once()
+    await _drain(scheduler)
 
     assert pending.cancelled()
     assert not scheduler._trigger_checks
+    # The cancelled check's occurrence is claimed by the fallback poll.
+    runs, _ = store.list_runs(scheduled_task_id=task.id, limit=10)
+    [run] = runs
+    assert run.scheduled_at == task.next_run_at
+    assert store.get(task.id).next_run_at > task.next_run_at
     await scheduler.stop()
 
 
@@ -1996,13 +2019,18 @@ async def test_a_stalled_identity_hook_sends_the_poll_on_the_following_pass(
 
 
 async def test_a_pending_check_past_its_deadline_is_cancelled_and_the_poll_sent(
-    store, caplog
+    store, monkeypatch, caplog, db_uri: str
 ) -> None:
     caplog.set_level(logging.INFO)
     register_trigger_check_adapter("fake", _FakeAdapter(False))
-    gate = asyncio.Event()  # a check that never answers
-    task = _task(store)
-    scheduler, clock = _scheduler(store, trigger_check=_held_check(gate))
+    conversation_store, conversation_id = _real_conversation(db_uri)
+    gate = asyncio.Event()  # a runner listing that never answers
+    runner = _HeldListRunner(gate, asyncio.Event(), session_id=conversation_id)
+    _connect(monkeypatch, runner)
+    task = _task(store, session_id=conversation_id)
+    scheduler, clock = _scheduler(
+        store, trigger_check=build_trigger_check(_deps(conversation_store, task_store=store))
+    )
     fire = AsyncMock()
     scheduler._on_fire = fire
     clock["now"] = task.next_run_at
@@ -2023,6 +2051,11 @@ async def test_a_pending_check_past_its_deadline_is_cancelled_and_the_poll_sent(
     assert not scheduler._trigger_checks
     fire.assert_awaited_once()
     assert _inconclusive_reasons(caplog) == ["timeout"]
+    # The fallback poll is a claimed occurrence in the store.
+    runs, _ = store.list_runs(scheduled_task_id=task.id, limit=10)
+    [run] = runs
+    assert run.scheduled_at == task.next_run_at
+    assert store.get(task.id).next_run_at > task.next_run_at
     await scheduler.stop()
 
 
@@ -2343,16 +2376,27 @@ async def test_combined_keys_over_the_label_capacity_send_without_state(
     keys_b = tuple(f"b#{n}" for n in range(TRIGGER_CHECK_MAX_RECORDED_KEYS // 2 + 1))
     prompt = _scoped_prompt("a, b")
     handled = keys_a + keys_b[:2]
-    seen = format_seen(
-        NOW - 1200, handled, trigger_config_fingerprint(parse_trigger_config(prompt))
-    )
+    # An accepted run after the seen check, so the handled keys are valid and the case
+    # reaches the label-capacity guard rather than the earlier unseen-item limit.
+    seed_at = NOW - 1200
+    seen = format_seen(seed_at, handled, trigger_config_fingerprint(parse_trigger_config(prompt)))
     runner = _ScriptedRunner({"a": _scope_reply(keys_a), "b": _scope_reply(keys_b)})
     _connect(monkeypatch, runner)
     register_trigger_check_adapter("fake", _ScopedAdapter())
     conversations = _Conversations({SEEN_LABEL: seen})
     task = _task(store, prompt=prompt, last_run_at=NOW - 600)
+    for at in (seed_at, seed_at + 60):
+        store.create_run(
+            uuid.uuid4().hex,
+            task.id,
+            "succeeded",
+            scheduled_at=at,
+            fired_at=at,
+            finished_at=at,
+        )
+    task = store.get(task.id)
 
-    assert await build_trigger_check(_deps(conversations))(task, NOW) is False
+    assert await build_trigger_check(_deps(conversations, task_store=store))(task, NOW) is False
     assert conversations.writes == []
 
 

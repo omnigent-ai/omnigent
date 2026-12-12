@@ -448,14 +448,16 @@ With the `trigger_mcp_check` feature on (default off), a due trigger poll of an 
 source (a registered adapter, a session, and a poll recorded within the last hour) first
 asks the session's runner for one coarse search. Checks run each time a trigger's poll
 comes due — after a skip or a normal poll that is every `TRIGGER_POLL_SECONDS` (two
-minutes by default), on the saved schedule otherwise. Per eligible poll the cost is two
-bounded conversation reads (one projected read of the routing labels and the two trigger
-labels while claiming the occurrence, and one admission read of the same conversation
-before the search), one `tools/list` to the runner for the session's own tools and, only
-when that listing serves no usable search tool, a second `tools/list` for the MCP servers
-the session's harness itself is configured with; then at most five `tools/call`s (one per
-scope entry, when a source has no cross-scope search), and at most one label write per
-check. The runner is read, never woken, and every reply is size-bounded: a listing over
+minutes by default), on the saved schedule otherwise. Per eligible poll the cost is the
+admission reads the fire itself takes (a projected conversation read of the routing and
+trigger labels while claiming the occurrence, an admission read of the same
+conversation, the agent read admission performs, and — since delivery provenance replaced
+the run-time stamp — one bounded, indexed read of the task's recent run rows for its
+capped delivery history), one `tools/list` to the runner for the session's own tools and,
+only when that listing serves no usable search tool, a second `tools/list` for the MCP
+servers the session's harness itself is configured with; then at most five `tools/call`s
+(one per scope entry, when a source has no cross-scope search), and at most one label
+write per check. The runner is read, never woken, and every reply is size-bounded: a listing over
 `TRIGGER_CHECK_MAX_TOOLS` tools or a reply over `TRIGGER_CHECK_RESPONSE_MAX_BYTES` is
 treated as no answer and the poll is sent. A check runs in the background and defers its
 poll, so a slow runner holds up no other task; at most 8 checks are awaited at once per

@@ -29,6 +29,7 @@ from omnigent.runner.resource_registry import SessionResourceRegistry
 from omnigent.runtime.harnesses.process_manager import NoLiveHarnessError
 from omnigent.spec.types import AgentSpec, ApiKeyAuth, DatabricksAuth, ExecutorSpec, ProviderAuth
 from omnigent.tools.mcp import McpElicitationRequired
+from tests.runner.harness_mcp_stub import StubMcpServer, write_stub_script
 
 pytestmark = pytest.mark.asyncio
 
@@ -626,29 +627,6 @@ async def test_retained_operation_with_changed_params_is_a_conflict() -> None:
 # ── /mcp/execute: the harness-tools branch, used by trigger checks only ────
 
 
-STUB_SERVER_SOURCE = '''
-import json, os, time
-from mcp.server.fastmcp import FastMCP
-
-mcp = FastMCP("stub")
-
-
-@mcp.tool()
-def search_issues(query: str, perPage: int = 30) -> str:
-    """Search issues (stand-in)."""
-    with open(os.environ["STUB_CALL_LOG"], "a", encoding="utf-8") as log:
-        log.write(json.dumps({"query": query, "perPage": perPage}) + chr(10))
-    state = json.load(open(os.environ["STUB_CONTROL_FILE"], encoding="utf-8"))
-    if state.get("mode") == "error":
-        raise RuntimeError(state.get("message", "stub error"))
-    return state.get("output", "[]")
-
-
-if __name__ == "__main__":
-    mcp.run("stdio")
-'''
-
-
 @pytest.fixture
 def harness_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """An isolated home whose Claude and Codex configuration the test writes."""
@@ -665,30 +643,15 @@ def harness_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 @pytest.fixture
 def harness_stub(tmp_path: Path) -> Any:
     """A stand-in stdio MCP server the session's harness configuration names."""
-    import sys
-
-    script = tmp_path / "harness_stub_server.py"
-    script.write_text(STUB_SERVER_SOURCE)
-    control = tmp_path / "stub-control.json"
-    log = tmp_path / "stub-calls.jsonl"
-    control.write_text(json.dumps({"mode": "output", "output": "stub-output"}))
-
-    def entry() -> dict[str, Any]:
-        return {
-            "command": sys.executable,
-            "args": ["-I", str(script)],
-            "env": {
-                "STUB_CONTROL_FILE": str(control),
-                "STUB_CALL_LOG": str(log),
-            },
-        }
-
-    def calls() -> list[dict[str, Any]]:
-        if not log.exists():
-            return []
-        return [json.loads(line) for line in log.read_text().splitlines() if line.strip()]
-
-    return SimpleNamespace(entry=entry, calls=calls, control=control)
+    script = write_stub_script(tmp_path)
+    stub = StubMcpServer(tmp_path, "harness-route", script)
+    stub.set_mode("output", "stub-output")
+    return SimpleNamespace(
+        entry=stub.stdio_entry,
+        calls=stub.calls,
+        control=stub.control,
+        set_mode=stub.set_mode,
+    )
 
 
 async def test_a_harness_listing_and_call_serve_one_check(
@@ -715,15 +678,21 @@ async def test_a_harness_listing_and_call_serve_one_check(
         }
     )
 
-    (schema,) = listed["result"]["schemas"]
+    schemas = listed["result"]["schemas"]
+    assert [schema["name"] for schema in schemas] == [
+        "harness_mcp__github__search_issues",
+        "harness_mcp__github__list_items",
+    ]
+    (schema,) = [s for s in schemas if s["name"] == "harness_mcp__github__search_issues"]
     assert schema["type"] == "function"
-    assert schema["name"] == "harness_mcp__github__search_issues"
     assert schema["description"] == "Search issues (stand-in)."
     assert schema["parameters"]["required"] == ["query"]
     assert set(schema["parameters"]["properties"]) >= {"query", "perPage"}
     assert listed["result"]["failures"] == {}
     assert called == {"result": {"output": "stub-output"}}
-    assert harness_stub.calls() == [{"query": "is:issue", "perPage": 30}]
+    assert harness_stub.calls() == [
+        {"tool": "search_issues", "arguments": {"query": "is:issue", "perPage": 30}}
+    ]
     await harness_mcp_shutdown()
 
 
@@ -759,7 +728,10 @@ async def test_a_codex_session_journey_serves_its_private_home(
         }
     )
 
-    assert listed["result"]["tool_names"] == ["harness_mcp__github__search_issues"]
+    assert listed["result"]["tool_names"] == [
+        "harness_mcp__github__search_issues",
+        "harness_mcp__github__list_items",
+    ]
     assert listed["result"]["failures"] == {}
     assert called == {"result": {"output": "stub-output"}}
     await harness_mcp_shutdown()
