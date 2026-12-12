@@ -726,3 +726,115 @@ class SysReminderSetTool(Tool):
                 },
             },
         }
+
+
+class SysTriggerSubscriptionUpdateTool(Tool):
+    """Update filter/mute conditions on the calling session's own ``omnigent`` event trigger.
+
+    Dispatched to ``PATCH /v1/scheduled-tasks/{id}/trigger-subscription``. Scoped
+    server-side to the calling session's continued ``omnigent`` trigger; cannot
+    modify prompt, permission mode, execution target, schedule, state, or other
+    automations.
+    """
+
+    @classmethod
+    def name(cls) -> str:
+        """:returns: ``"sys_trigger_subscription_update"``."""
+        return "sys_trigger_subscription_update"
+
+    @classmethod
+    def description(cls) -> str:
+        """:returns: Human-readable description of the tool."""
+        return (
+            "Mute or unmute sessions, or narrow the event filters, on the omnigent event "
+            "trigger that continues this session (for example, mute a noisy polling "
+            "session, or drop an event). A change that would widen the trigger, such as "
+            "adding an event or clearing a filter, is refused: that needs the person's "
+            "approval through sys_scheduled_task_update. Cannot change the prompt, "
+            "permission mode, schedule, or any other automation. Safety events (input.requested, "
+            "turn.failed, ticket.ask) are never muted. Pass the scheduled_task_id of that "
+            "trigger, as sys_scheduled_task_create returned it."
+        )
+
+    def get_schema(self) -> dict[str, Any]:
+        """:returns: OpenAI-format tool schema."""
+        return {
+            "type": "function",
+            "function": {
+                "name": self.name(),
+                "description": self.description(),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "scheduled_task_id": {
+                            "type": "string",
+                            "description": (
+                                "ID of the omnigent event trigger continuing this session, "
+                                "as sys_scheduled_task_create returned it."
+                            ),
+                        },
+                        "mute_session_ids": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": (
+                                "Session IDs to add to muted_session_ids (suppresses routine "
+                                "turn/status/comment noise; never mutes input.requested, "
+                                "turn.failed or ticket.ask)."
+                            ),
+                        },
+                        "unmute_session_ids": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "Session IDs to remove from muted_session_ids.",
+                        },
+                        "muted_session_ids": {
+                            "type": ["array", "null"],
+                            "items": {"type": "string"},
+                            "description": (
+                                "Replace muted_session_ids wholesale (empty list or null clears). "
+                                "Do not combine with mute_session_ids or unmute_session_ids."
+                            ),
+                        },
+                        "events": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "Replace the subscribed Omnigent event types.",
+                        },
+                        "project_ids": {
+                            "type": ["array", "null"],
+                            "items": {"type": "string"},
+                            "description": "Restrict to these project IDs; null clears.",
+                        },
+                        "agent_ids": {
+                            "type": ["array", "null"],
+                            "items": {"type": "string"},
+                            "description": "Restrict to these agent IDs; null clears.",
+                        },
+                        "session_ids": {
+                            "type": ["array", "null"],
+                            "items": {"type": "string"},
+                            "description": (
+                                "Restrict session events to these session IDs; null clears."
+                            ),
+                        },
+                        "created_by_session_id": {
+                            "type": ["string", "null"],
+                            "description": (
+                                "Restrict to sessions created by this session; null clears."
+                            ),
+                        },
+                        "labels": {
+                            "type": ["object", "null"],
+                            "additionalProperties": {"type": "string"},
+                            "description": "Require matching key-value labels; null clears.",
+                        },
+                        "title_contains": {
+                            "type": ["string", "null"],
+                            "description": "Case-insensitive title substring filter; null clears.",
+                        },
+                    },
+                    "required": ["scheduled_task_id"],
+                    "additionalProperties": False,
+                },
+            },
+        }
