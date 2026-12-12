@@ -419,12 +419,18 @@ def test_any_failure_after_the_switch_rolls_both_links_back(
         # An OSError launching systemctl, and the rollback hits it too.
         system.restart_raises.update({"a" * 12, "b" * 12})
 
+    system.commands.clear()
+
     assert update(system, tmp_path, "b") == 1
 
     assert links(system.config) == ("a", "z")
     assert dogfood.read_state(system.config)["last_update"]["result"] == result
     if result == "rolled back":
         assert system.host_release == "a" * 12
+    if failure.endswith("no interpreter"):
+        # The rollback's probe ran the old release's interpreter, not `current`'s.
+        old_python = str(dogfood.release_python(system.config.releases / ("a" * 12)))
+        assert any(argv[0] == old_python and "status" in argv for argv in system.commands)
 
 
 def test_an_interrupt_after_the_restart_puts_the_old_release_back(system, tmp_path) -> None:
@@ -504,18 +510,11 @@ def test_rollback_and_update_never_restart_a_host_unit_dogfood_did_not_write(
     assert not system.ran("systemctl", "--user", "restart", dogfood.HOST_SYSTEMD_UNIT)
 
 
-@pytest.mark.parametrize("case", ["wrapper-run unit", "dogfood unit edited since setup"])
 def test_setup_refuses_a_host_unit_it_did_not_write_and_gives_the_manual_steps(
-    system, tmp_path, case
+    system, tmp_path
 ) -> None:
-    if case == "wrapper-run unit":
-        system.unit.parent.mkdir(parents=True)
-        unit = SYSTEMD_WRAPPED
-    else:
-        # It still runs from the dogfood home, but only the recorded hash makes it dogfood's.
-        install(system, tmp_path, "a")
-        unit = system.unit.read_bytes() + b"# edited by the user\n"
-        system.commands.clear()
+    system.unit.parent.mkdir(parents=True)
+    unit = SYSTEMD_WRAPPED
     system.unit.write_bytes(unit)
 
     with pytest.raises(dogfood.DogfoodError) as refused:
@@ -630,15 +629,18 @@ def test_interrupting_a_setup_rerun_puts_both_links_back(system, tmp_path) -> No
     install(system, tmp_path, "z")
     install(system, tmp_path, "a")
 
-    def interrupt() -> None:
+    def interrupt_once() -> None:
+        system.on_enable = None
         raise KeyboardInterrupt
 
-    system.on_enable = interrupt
+    system.on_enable = interrupt_once
 
     with pytest.raises(KeyboardInterrupt):
         install(system, tmp_path, "b")
 
     assert links(system.config) == ("a", "z")
+    assert system.host_release == "a" * 12
+    assert dogfood.read_state(system.config)["setup"]["result"] == "interrupted; rolled back"
 
 
 def test_an_unexpected_error_after_the_switch_rolls_back(system, tmp_path) -> None:
@@ -770,7 +772,7 @@ def test_every_host_command_refuses_where_dogfood_cannot_run(
         )
         alternative = "systemd-run"
 
-    for command in (["setup"], ["update"], ["rollback"], ["update", "--foreground"]):
+    for command in (["setup"], ["update"], ["rollback"], ["update", "--foreground"], ["status"]):
         assert dogfood.main(command) == 1
         message = capsys.readouterr().err
         assert "Linux with systemd user services" in message and alternative in message

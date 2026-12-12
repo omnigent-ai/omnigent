@@ -4,6 +4,8 @@ Run your Omnigent host from the latest `main`, and keep it current. Linux with
 systemd user services only, for now (see [Not covered yet](#not-covered-yet)).
 
 `dev/dogfood/dogfood.py` (also `just dogfood …`) uses only the Python standard library.
+It needs `python3` 3.11 or later, git, uv, and systemd 250 or later for user services
+and `systemd-run --setenv=NAME`.
 It keeps its own clone and builds under `~/.omnigent/dogfood`, so your working
 checkout is never what the host runs, and moving the tracked branch never changes
 code under a running host.

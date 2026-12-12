@@ -1139,7 +1139,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         config = load_config(environ)
         if args.command in {"setup", "update", "rollback"}:
             check_wrapper_policy(config, environ)
+        if args.command != "logs":
             check_platform()
+        if args.command in {"setup", "update", "rollback"}:
             check_saved_server(config)
         if args.command in DETACHED_COMMANDS and not args.foreground:
             if not config.server:
