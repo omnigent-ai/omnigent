@@ -686,3 +686,76 @@ def test_enablement_reads_one_snapshot_per_discovery(home, monkeypatch):
     )
     assert [row["enabled"] for row in HostMcpInventory().discover()] == ["false", "true"]
     assert reads == [True]
+
+
+# The session layers: what one session's working directory adds for its own harness.
+
+
+def test_a_claude_session_includes_its_project_mcp_json_layers(home, tmp_path) -> None:
+    _write_json(
+        home / ".claude.json",
+        {"mcpServers": {"github": _stdio()}},
+    )
+    project = tmp_path / "project"
+    _write_json(
+        project / ".mcp.json",
+        {"mcpServers": {"github": _stdio(), "jira": _stdio()}},
+    )
+
+    servers = mcp_inventory.session_configured_mcp_servers("claude-native", project)
+
+    # Both layers stay visible, so a same-named server stays ambiguous to a caller
+    # instead of hiding the project's instance behind the user's.
+    assert [server.summary["name"] for server in servers] == ["github", "github", "jira"]
+
+
+def test_a_claude_session_includes_its_per_project_user_config_entries(home, tmp_path) -> None:
+    project = tmp_path / "project"
+    _write_json(
+        home / ".claude.json",
+        {
+            "mcpServers": {},
+            "projects": {
+                str(project): {"mcpServers": {"github": _stdio()}},
+                "/somewhere/else": {"mcpServers": {"slack": _stdio()}},
+            },
+        },
+    )
+
+    servers = mcp_inventory.session_configured_mcp_servers("claude-sdk", project)
+
+    assert [server.summary["name"] for server in servers] == ["github"]
+
+
+def test_a_managed_config_keeps_exclusive_control_of_a_session_too(
+    home, tmp_path, monkeypatch
+) -> None:
+    _write_json(home / ".claude.json", {"mcpServers": {"github": _stdio()}})
+    project = tmp_path / "project"
+    _write_json(project / ".mcp.json", {"mcpServers": {"jira": _stdio()}})
+    _write_managed_mcp(tmp_path, monkeypatch, {"atlassian": _stdio()})
+
+    servers = mcp_inventory.session_configured_mcp_servers("claude-native", project)
+
+    assert [server.summary["name"] for server in servers] == ["atlassian"]
+
+
+def test_a_cursor_session_includes_its_project_mcp_json(home, tmp_path) -> None:
+    _write_json(home / ".cursor" / "mcp.json", {"mcpServers": {}})
+    project = tmp_path / "project"
+    _write_json(project / ".cursor" / "mcp.json", {"mcpServers": {"github": _stdio()}})
+
+    servers = mcp_inventory.session_configured_mcp_servers("cursor", project)
+
+    assert [server.summary["name"] for server in servers] == ["github"]
+
+
+def test_sessions_of_other_harnesses_never_list_claude_servers(home, tmp_path) -> None:
+    _write_json(home / ".claude.json", {"mcpServers": {"github": _stdio()}})
+    _write_json(home / ".cursor" / "mcp.json", {"mcpServers": {}})
+
+    servers = mcp_inventory.session_configured_mcp_servers("cursor", tmp_path)
+
+    assert servers == []
+    with pytest.raises(ValueError):
+        mcp_inventory.session_configured_mcp_servers("openai-agents", tmp_path)

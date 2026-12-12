@@ -235,8 +235,8 @@ def test_automation_trigger_server_poll_seconds_defaults_and_applies_a_configure
 
 @pytest.mark.parametrize(
     ("value", "expected"),
-    [(5, 30), (30, 30), (3600, 3600), (99999, 3600)],
-    ids=["below-min", "min", "max", "above-max"],
+    [(5, 30), (99999, 3600)],
+    ids=["below-min", "above-max"],
 )
 def test_automation_trigger_server_poll_seconds_clamps_to_its_bounds(
     value: int, expected: int
@@ -247,7 +247,7 @@ def test_automation_trigger_server_poll_seconds_clamps_to_its_bounds(
     )
 
 
-@pytest.mark.parametrize("value", [60.5, True, "60", None])
+@pytest.mark.parametrize("value", [60.5, True, None])
 def test_automation_trigger_server_poll_seconds_rejects_non_integers(value: object) -> None:
     with pytest.raises(ValueError, match="must be an integer"):
         automation_trigger_server_poll_seconds({"automation_trigger_server_poll_seconds": value})

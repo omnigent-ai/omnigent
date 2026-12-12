@@ -133,6 +133,10 @@ def _resolve_databricks_token(profile: str) -> str:
 # excessively.
 _CIRCUIT_BREAKER_COOLDOWN_SECONDS = 30.0
 
+# Bound for ``McpServerConnection.abandon`` to give a cancelled lifecycle's
+# unwinding — which terminates a stdio subprocess — time to finish.
+_ABANDON_TIMEOUT_SECONDS = 10.0
+
 
 class McpServerDisabledError(Exception):
     """
@@ -978,6 +982,36 @@ class McpServerConnection:
         self._close_event = None
         self._ready_future = None
         self._session = None
+
+    async def abandon(self) -> None:
+        """
+        Cancel a lifecycle that never reached steady state, bounded.
+
+        :meth:`close` waits for the lifecycle task to observe its close event,
+        which a transport stuck in ``initialize()`` never does. Cancelling the
+        task instead unwinds its ``AsyncExitStack`` on the task that entered it,
+        terminating a stdio subprocess. The wait for that unwinding is bounded,
+        so a server that even ignores cancellation cannot hold its caller; a
+        task still running past the bound is left to finish on its own.
+        """
+        task = self._lifecycle_task
+        self._lifecycle_task = None
+        self._close_event = None
+        self._ready_future = None
+        self._session = None
+        if task is None or task.done():
+            return
+        task.cancel()
+        # ``asyncio.wait`` never raises the task's own cancellation and does
+        # not cancel it on timeout, unlike ``wait_for``.
+        _done, pending = await asyncio.wait({task}, timeout=_ABANDON_TIMEOUT_SECONDS)
+        if pending:
+            _logger.error(
+                "MCP server %r: cancellation did not finish within %.1fs; "
+                "its cleanup continues in the background",
+                self.config.name,
+                _ABANDON_TIMEOUT_SECONDS,
+            )
 
     def _check_cache(self) -> list[McpToolDef] | None:
         """

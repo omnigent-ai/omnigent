@@ -219,9 +219,14 @@ def is_disabled(key: ServerKey) -> bool:
     return key in read_disabled_servers()
 
 
-def _active_entries(
-    harness: HarnessKey, active_harnesses: Collection[str] | None
+def active_disabled_entries(
+    harness: str, active_harnesses: Collection[str] | None
 ) -> list[ServerKey]:
+    """The saved disables for one harness key, when the launch activation includes it.
+
+    A harness with no saved-disable support (only Claude and Codex have entries) never
+    activates, so any other key reads as empty.
+    """
     if not active_harnesses or harness not in active_harnesses:
         return []
     return [key for key in _read(global_config_path().parent / FILENAME) if key.harness == harness]
@@ -243,7 +248,7 @@ def _claude_inherited_settings_paths(
     sources = {"user", "project", "local"} if setting_sources is None else set(setting_sources)
     paths = [ambient.claude_user_settings_path(cwd, env)] if "user" in sources else []
     if sources & {"project", "local"}:
-        for directory in _claude_project_directories(cwd):
+        for directory in claude_project_directories(cwd):
             if "project" in sources:
                 paths.append(directory / ".claude" / "settings.json")
             if "local" in sources:
@@ -261,7 +266,7 @@ def _claude_inherited_settings_paths(
     return list(dict.fromkeys(paths))
 
 
-def _claude_project_directories(cwd: Path) -> list[Path]:
+def claude_project_directories(cwd: Path) -> list[Path]:
     """The launch directory, its Git root and, for a linked worktree, the main checkout.
 
     Claude versions differ in which of these they read project and local settings
@@ -309,7 +314,7 @@ def _claude_allowlisted_servers(
         user = read(claude_global_config_path(cwd, env))
         projects = user.get("projects")
         tables.append(servers_in(user))
-        for directory in _claude_project_directories(cwd):
+        for directory in claude_project_directories(cwd):
             # Claude keys projects by its physical working directory.
             for key in dict.fromkeys((str(directory), os.path.realpath(directory))):
                 project = projects.get(key) if isinstance(projects, dict) else None
@@ -514,7 +519,7 @@ def apply_claude_settings(
     :raises McpStrictModeError: In strict mode, when the caller's settings or an
         inherited settings file cannot be read as a JSON object.
     """
-    entries = _active_entries("claude", active_harnesses)
+    entries = active_disabled_entries("claude", active_harnesses)
     inheritance = resolve_mcp_inheritance(executor)
     if not entries and inheritance.inherit:
         return settings
@@ -562,7 +567,7 @@ def claude_loaded_anyway(
     loaded_names: Iterable[str], *, active_harnesses: Collection[str] | None
 ) -> tuple[str, ...]:
     """Identify disabled names in an SDK init event, then any outside a strict allowlist."""
-    entries = _active_entries("claude", active_harnesses)
+    entries = active_disabled_entries("claude", active_harnesses)
     loaded = list(dict.fromkeys(loaded_names))
     found = [_claude_name(key) for key in entries if _claude_name(key) in loaded]
     inheritance = resolve_mcp_inheritance("claude-sdk")
@@ -801,7 +806,7 @@ def plan_codex_launch(
         outside the allowlist, since it outranks the ``-c`` disables.
     """
     original = tuple(config_overrides)
-    entries = _active_entries("codex", active_harnesses)
+    entries = active_disabled_entries("codex", active_harnesses)
     inheritance = resolve_mcp_inheritance(executor)
     if not entries and inheritance.inherit:
         return CodexLaunchPlan(original, original, "none", ())

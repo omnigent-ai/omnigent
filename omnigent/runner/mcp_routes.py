@@ -75,18 +75,31 @@ def _harness_request_source(body: _JsonObject) -> str | None:
     return None
 
 
-async def _harness_mcp_execute(method: str, params: _JsonObject, source: str) -> JSONResponse:
-    """List or call the harness's own MCP servers, for a trigger check only.
+async def _harness_mcp_execute(
+    session_id: str,
+    method: str,
+    params: _JsonObject,
+    source: str,
+    session_harness_name: Callable[[str], str | None],
+    session_runtime_cwd: Callable[[str], Coroutine[Any, Any, Path | None]],
+) -> JSONResponse:
+    """List or call the session's harness-configured MCP servers, for a check only.
 
-    A harness listing that could not reach every matching server reports ``failures``,
-    which the check reads as inconclusive and answers with its poll.
+    The session's own harness and working directory select the configuration, so a check
+    never reaches servers another harness or another project's layers define. A listing
+    that could not reach every matching server reports ``failures``, which the check
+    reads as inconclusive and answers with its poll.
     """
     from omnigent.runner import harness_mcp
     from omnigent.tools.mcp import McpElicitationRequired
 
+    harness = session_harness_name(session_id)
+    cwd = await session_runtime_cwd(session_id)
     if method == "tools/list":
         try:
-            schemas, failures = await harness_mcp.list_harness_tools(source)
+            schemas, failures = await harness_mcp.list_harness_tools(
+                source, harness=harness, cwd=cwd
+            )
         except Exception as exc:
             _logger.exception("Harness MCP listing for source %r failed", source)
             return JSONResponse(
@@ -123,7 +136,9 @@ async def _harness_mcp_execute(method: str, params: _JsonObject, source: str) ->
                 content={"error": {"code": -32000, "message": f"Unknown tool: {name!r}"}},
             )
         try:
-            output = await harness_mcp.call_harness_tool(source, name, arguments)
+            output = await harness_mcp.call_harness_tool(
+                source, name, arguments, harness=harness, cwd=cwd
+            )
         except McpElicitationRequired:
             # A check never prompts, so a tool that needs input ends its check here.
             return JSONResponse(
@@ -220,7 +235,14 @@ def register_mcp_routes(
 
         harness_source = _harness_request_source(body)
         if harness_source is not None:
-            return await _harness_mcp_execute(method, params, harness_source)
+            return await _harness_mcp_execute(
+                session_id,
+                method,
+                params,
+                harness_source,
+                _session_harness_name,
+                _session_runtime_cwd,
+            )
 
         raw_operation = body.get("_omnigent_operation")
         if method == "tools/call" and raw_operation is not None:

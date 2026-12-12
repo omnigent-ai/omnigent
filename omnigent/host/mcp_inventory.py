@@ -140,8 +140,14 @@ def managed_claude_mcp_config() -> tuple[bool, Mapping[str, object]]:
     return any(os.path.exists(path) for path in paths), {}
 
 
-def _claude_servers(home: Path, env: Mapping[str, str]) -> list[ConfiguredMcpServer]:
-    """Claude Code's managed ``mcpServers``, or else its user-scope and enabled-plugin ones."""
+def _claude_servers(
+    home: Path, env: Mapping[str, str], cwd: Path | None = None
+) -> list[ConfiguredMcpServer]:
+    """Claude Code's managed ``mcpServers``, or else its user-scope and enabled-plugin ones.
+
+    With ``cwd``, the layers a session working there also loads are included: the project
+    ``.mcp.json`` files and the per-project entries of the user ``.claude.json``.
+    """
     managed_present, managed_table = managed_claude_mcp_config()
     out = [
         ConfiguredMcpServer(summary, config)
@@ -154,13 +160,16 @@ def _claude_servers(home: Path, env: Mapping[str, str]) -> list[ConfiguredMcpSer
         return out
     configured = env.get("CLAUDE_CONFIG_DIR")
     config_dir = Path(configured).expanduser() if configured else None
-    data = _read_config((config_dir or home) / ".claude.json", "claude")
+    config_home = config_dir or home
+    data = _read_config(config_home / ".claude.json", "claude")
     out += [
         ConfiguredMcpServer(summary, config)
         for name, config in _servers_in(data).items()
         if isinstance(config, Mapping)
         and (summary := _summary(name, config, "claude")) is not None
     ]
+    if cwd is not None:
+        out += _claude_project_config_servers(data, cwd)
     ctx = SkillSourceContext(
         roots=(),
         home=home,
@@ -188,6 +197,40 @@ def _claude_servers(home: Path, env: Mapping[str, str]) -> list[ConfiguredMcpSer
     return out
 
 
+def _claude_project_config_servers(
+    data: Mapping[str, object] | None, cwd: Path
+) -> list[ConfiguredMcpServer]:
+    """Claude Code's session-directory layers: project ``.mcp.json`` files and per-project
+    entries of the user ``.claude.json``, keyed by absolute directory."""
+    from omnigent.mcp_disabled_servers import claude_project_directories
+
+    directories = claude_project_directories(cwd)
+    out = [
+        ConfiguredMcpServer(summary, config)
+        for directory in directories
+        for name, config in _servers_in(
+            _read_config(directory / ".mcp.json", "claude project")
+        ).items()
+        if isinstance(config, Mapping)
+        and (summary := _summary(name, config, "claude")) is not None
+    ]
+    projects = data.get("projects") if data is not None else None
+    if not isinstance(projects, Mapping):
+        return out
+    wanted = {str(directory) for directory in directories}
+    for project_path, project in projects.items():
+        if not isinstance(project_path, str) or project_path not in wanted:
+            continue
+        project_data = project if isinstance(project, Mapping) else None
+        out += [
+            ConfiguredMcpServer(summary, config)
+            for name, config in _servers_in(project_data).items()
+            if isinstance(config, Mapping)
+            and (summary := _summary(name, config, "claude")) is not None
+        ]
+    return out
+
+
 def _codex_servers() -> list[ConfiguredMcpServer]:
     """``[mcp_servers.*]`` tables from the user's Codex ``config.toml``."""
     from omnigent.inner.codex_executor import _codex_home_config_source_from_env
@@ -210,15 +253,35 @@ def _codex_servers() -> list[ConfiguredMcpServer]:
     ]
 
 
-def _cursor_servers(home: Path) -> list[ConfiguredMcpServer]:
-    """Global ``~/.cursor/mcp.json``, shared by the Cursor app and ``cursor-agent``."""
-    data = _read_config(home / ".cursor" / "mcp.json", "cursor")
-    return [
-        ConfiguredMcpServer(summary, config)
-        for name, config in _servers_in(data).items()
-        if isinstance(config, Mapping)
-        and (summary := _summary(name, config, "cursor")) is not None
-    ]
+def _cursor_servers(home: Path, cwd: Path | None = None) -> list[ConfiguredMcpServer]:
+    """Global ``~/.cursor/mcp.json``, shared by the Cursor app and ``cursor-agent``.
+
+    With ``cwd``, the project ``mcp.json`` of the launch directory and its Git root is
+    included, as ``cursor-agent`` reads it there.
+    """
+
+    def in_config(data: Mapping[str, object] | None) -> list[ConfiguredMcpServer]:
+        return [
+            ConfiguredMcpServer(summary, config)
+            for name, config in _servers_in(data).items()
+            if isinstance(config, Mapping)
+            and (summary := _summary(name, config, "cursor")) is not None
+        ]
+
+    out = in_config(_read_config(home / ".cursor" / "mcp.json", "cursor"))
+    for directory in _cursor_project_directories(cwd):
+        out += in_config(_read_config(directory / ".cursor" / "mcp.json", "cursor project"))
+    return out
+
+
+def _cursor_project_directories(cwd: Path | None) -> tuple[Path, ...]:
+    """The launch directory and its Git root, where Cursor reads a project ``mcp.json``."""
+    if cwd is None:
+        return ()
+    git_root = next(
+        (directory for directory in (cwd, *cwd.parents) if (directory / ".git").exists()), cwd
+    )
+    return tuple(dict.fromkeys((cwd, git_root)))
 
 
 def _pi_servers(env: Mapping[str, str]) -> list[ConfiguredMcpServer]:
@@ -257,6 +320,55 @@ def configured_mcp_servers() -> list[ConfiguredMcpServer]:
         except Exception:
             _logger.exception("MCP inventory failed for %s", harness)
     return out
+
+
+#: Canonical executor ids whose sessions load harness-configured MCP servers, by the
+#: inventory key that holds them. Codex is here for completeness only: a session's
+#: effective Codex configuration is private to that session (see
+#: :func:`session_configured_mcp_servers`).
+SESSION_MCP_HARNESSES: dict[str, str] = {
+    "claude-native": "claude",
+    "claude-sdk": "claude",
+    "codex-native": "codex",
+    "codex": "codex",
+    "cursor": "cursor",
+    "cursor-native": "cursor",
+    "pi": "pi",
+    "pi-native": "pi",
+}
+
+
+def session_configured_mcp_servers(
+    executor: str | None, cwd: Path | None
+) -> list[ConfiguredMcpServer]:
+    """The harness-configured servers one session of ``executor`` working in ``cwd`` loads.
+
+    The user-level layers of :func:`configured_mcp_servers` plus the project layers the
+    harness itself reads at ``cwd`` (Claude's project ``.mcp.json`` and per-project user
+    entries; Cursor's project ``mcp.json``). Managed Claude config keeps exclusive control,
+    and ``enabled: false`` entries stay out, as in the user-level inventory. The same
+    server named in two layers appears twice, so a caller that needs one authoritative
+    entry per name treats the duplication as unusable rather than picking one.
+
+    :raises ValueError: When the session's own configuration cannot be resolved: an
+        executor whose harness this inventory does not read (it may still configure
+        servers), a Codex executor (its effective configuration is a per-session private
+        ``CODEX_HOME`` plus launch overrides), or a project-layer harness whose ``cwd``
+        is unknown.
+    """
+    key = SESSION_MCP_HARNESSES.get(executor or "")
+    if key is None:
+        raise ValueError(f"no harness MCP configuration for executor {executor!r}")
+    if key == "codex":
+        raise ValueError("a Codex session's MCP configuration cannot be resolved from this host")
+    if cwd is None:
+        raise ValueError(f"the session's working directory is unknown for harness {key!r}")
+    home = Path.home()
+    if key == "claude":
+        return _claude_servers(home, os.environ, cwd)
+    if key == "cursor":
+        return _cursor_servers(home, cwd)
+    return _pi_servers(os.environ)
 
 
 def find_configured_server(

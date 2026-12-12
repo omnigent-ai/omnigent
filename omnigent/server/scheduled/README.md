@@ -444,23 +444,41 @@ tasks, legacy timers and a scheduler with a custom `on_fire` hook (it has no bus
 check) follow the saved schedule, and so does Run now. Of these, only an
 automation whose [overlap mode](#overlap-mode) is `skip` skips an occurrence.
 
-With the `trigger_mcp_check` feature on, a due trigger poll of an eligible source (a registered
-adapter, a session, and a poll recorded within the last hour) first asks the session's runner
-for one coarse search. Per eligible poll the cost is one bounded conversation read (the routing
-labels and the two trigger labels), one `tools/list` and at most five `tools/call`s to the runner (one per scope entry, when a source
-has no cross-scope search),
-and at most one label write. The runner is read, never woken. A check runs in the background
-and defers its poll, so a slow runner holds up no other task; at most 8 checks are awaited at once
-per server process, and a poll beyond that is sent without a check. A check that times out is
-abandoned rather than awaited, so a search it already sent may still run on the runner after the
-poll goes out; the bound counts only awaited checks. Checks run only for the
-built-in GitHub, Jira, Slack and Linear adapters (`trigger_check_adapters.py`) and for adapters a
-deployment registers with `register_trigger_check_adapter`. The search-based adapters search the
-trigger's scope and a time window and ignore its conditions. A Slack or Linear check makes one call
-per scope entry, up to five. Sources with no check: Slack events other than `posted` (direct and
-group messages), Slack scope entries that are neither a channel ID nor a channel name (user and DM
-IDs, names with uppercase letters or spaces), and PagerDuty and Google Calendar, which have no
-adapter yet.
+With the `trigger_mcp_check` feature on (default off), a due trigger poll of an eligible
+source (a registered adapter, a session, and a poll recorded within the last hour) first
+asks the session's runner for one coarse search. Checks run each time a trigger's poll
+comes due — after a skip or a normal poll that is every `TRIGGER_POLL_SECONDS` (two
+minutes by default), on the saved schedule otherwise. Per eligible poll the cost is two
+bounded conversation reads (one projected read of the routing labels and the two trigger
+labels while claiming the occurrence, and one admission read of the same conversation
+before the search), one `tools/list` to the runner for the session's own tools and, only
+when that listing serves no usable search tool, a second `tools/list` for the MCP servers
+the session's harness itself is configured with; then at most five `tools/call`s (one per
+scope entry, when a source has no cross-scope search), and at most one label write per
+check. The runner is read, never woken, and every reply is size-bounded: a listing over
+`TRIGGER_CHECK_MAX_TOOLS` tools or a reply over `TRIGGER_CHECK_RESPONSE_MAX_BYTES` is
+treated as no answer and the poll is sent. A check runs in the background and defers its
+poll, so a slow runner holds up no other task; at most 8 checks are awaited at once per
+server process, and a poll beyond that is sent without a check. A check that times out is
+abandoned rather than awaited, so a search it already sent may still run on the runner
+after the poll goes out; the bound counts only awaited checks. Checks run only for the
+built-in GitHub, Jira, Slack and Linear adapters (`trigger_check_adapters.py`) and for
+adapters a deployment registers with `register_trigger_check_adapter`. The search-based
+adapters search the trigger's scope and a time window and ignore its conditions. A Slack
+or Linear check makes one call per scope entry, up to five. Sources with no check: Slack
+events other than `posted` (direct and group messages), Slack scope entries that are
+neither a channel ID nor a channel name (user and DM IDs, names with uppercase letters or
+spaces), and PagerDuty and Google Calendar, which have no adapter yet.
+
+The harness listing reaches only the session's own harness and its layers: the runner
+resolves the session's effective harness (a routed session runs the harness the server
+pinned) and its working directory, reads that harness's user-level and project
+configuration, and applies the same MCP inheritance and saved-disable decisions its
+launches apply. A server excluded by those settings is never started; a server of another
+harness never is either. Codex sessions always decline the harness listing — a session's
+effective Codex configuration is a private per-session `CODEX_HOME` plus launch overrides
+the runner cannot replay — and so does any harness whose configuration the runner cannot
+resolve, so their polls are sent as before rather than skipped on partial knowledge.
 
 A check makes its calls one after another, and the answer is the union of their keys: it is complete only if every call is, and a failed or unreadable call makes the whole check inconclusive with nothing recorded. Calls beyond five, or a combined result with more keys than the label holds, send the poll without recording state.
 

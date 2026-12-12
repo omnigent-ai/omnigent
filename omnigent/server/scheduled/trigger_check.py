@@ -55,6 +55,10 @@ TRIGGER_CHECK_MAX_SKIP_MIN_SECONDS = 300
 TRIGGER_CHECK_MAX_SKIP_MAX_SECONDS = 86400
 # Bounds the whole check: identity entry, its runner calls and the adapter, and identity exit.
 TRIGGER_CHECK_TIMEOUT_SECONDS = 20.0
+# A runner reply larger than this is never parsed; the check takes it as no answer.
+TRIGGER_CHECK_RESPONSE_MAX_BYTES = 2 * 1024 * 1024
+# A tool listing longer than this is no answer either, so one listing stays bounded.
+TRIGGER_CHECK_MAX_TOOLS = 500
 # Seconds past that deadline before the scheduler gives up a pending check on its own.
 TRIGGER_CHECK_BACKSTOP_MARGIN_SECONDS = 10
 # Checks that may run at once in one server process. A poll beyond that is sent without a check.

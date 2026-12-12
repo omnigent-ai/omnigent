@@ -195,6 +195,8 @@ from omnigent.server.scheduled.trigger_check import (
     TRIGGER_CHECK_MAX_CALLS,
     TRIGGER_CHECK_MAX_HANDLED_PER_POLL,
     TRIGGER_CHECK_MAX_RECORDED_KEYS,
+    TRIGGER_CHECK_MAX_TOOLS,
+    TRIGGER_CHECK_RESPONSE_MAX_BYTES,
     TRIGGER_CHECK_TIMEOUT_SECONDS,
     CheckResult,
     PlannedCall,
@@ -943,11 +945,18 @@ def _inconclusive(task: ScheduledTask, reason: str) -> bool:
     return False
 
 
-def _runner_result(response: Any) -> dict[str, Any] | None:
-    """The ``result`` of a runner MCP reply, or ``None`` for an error or an input request."""
+async def _runner_result(response: Any) -> dict[str, Any] | None:
+    """The ``result`` of a runner MCP reply, or ``None`` for an error or an input request.
+
+    A reply larger than ``TRIGGER_CHECK_RESPONSE_MAX_BYTES`` is never parsed: a bound
+    that turns the reply into an unusable answer keeps a hostile or broken runner from
+    putting unbounded parsing work on the loop. What is parsed is parsed off the loop.
+    """
     if response.status_code != 200:
         return None
-    body = response.json()
+    if len(response.content) > TRIGGER_CHECK_RESPONSE_MAX_BYTES:
+        return None
+    body = await asyncio.to_thread(response.json)
     if not isinstance(body, dict) or body.get("error") is not None:
         return None
     result = body.get("result")
@@ -974,7 +983,7 @@ async def _runner_tools(
     body: dict[str, Any] = {"method": "tools/list"}
     if harness_source is not None:
         body["harness_tools"] = {"source": harness_source}
-    listed = _runner_result(
+    listed = await _runner_result(
         await runner_client.post(
             f"/v1/sessions/{session_id}/mcp/execute",
             json=body,
@@ -984,7 +993,9 @@ async def _runner_tools(
     if listed is None or listed.get("failures"):
         return None
     tools = listed.get("schemas")
-    return tools if isinstance(tools, list) else None
+    if not isinstance(tools, list) or len(tools) > TRIGGER_CHECK_MAX_TOOLS:
+        return None
+    return tools
 
 
 async def _runner_call(
@@ -997,7 +1008,7 @@ async def _runner_call(
     }
     if harness_source is not None:
         body["harness_tools"] = {"source": harness_source}
-    called = _runner_result(
+    called = await _runner_result(
         await runner_client.post(
             f"/v1/sessions/{session_id}/mcp/execute",
             json=body,
@@ -1089,7 +1100,9 @@ async def _run_trigger_check(
     tools = await _runner_tools(runner_client, conversation.id)
     if tools is None:
         return _inconclusive(task, "tools_unavailable")
-    calls = plan_calls(adapter.plan(config, tools, since, check_now))
+    # A plan walks the whole schema list, and a result walk grows with the reply, so both
+    # run off the loop; the reply itself was bounded before parsing.
+    calls = plan_calls(await asyncio.to_thread(adapter.plan, config, tools, since, check_now))
     harness_source: str | None = None
     if not calls and isinstance(source, str):
         # The session's own tools cannot serve the check; ask for the harness's MCP servers,
@@ -1100,7 +1113,7 @@ async def _run_trigger_check(
         tools = await _runner_tools(runner_client, conversation.id, harness_source=harness_source)
         if tools is None:
             return _inconclusive(task, "harness_tools_unavailable")
-        calls = plan_calls(adapter.plan(config, tools, since, check_now))
+        calls = plan_calls(await asyncio.to_thread(adapter.plan, config, tools, since, check_now))
     if not 0 < len(calls) <= TRIGGER_CHECK_MAX_CALLS:
         return _inconclusive(task, "adapter_declined")
     parts: list[CheckResult] = []
@@ -1114,7 +1127,7 @@ async def _run_trigger_check(
         )
         if output is None:
             return _inconclusive(task, "call_failed")
-        part = adapter.items(output, since, call)
+        part = await asyncio.to_thread(adapter.items, output, since, call)
         if part is None:
             return _inconclusive(task, "result_unknown")
         parts.append(part)
