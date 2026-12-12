@@ -4864,6 +4864,8 @@ def test_list_failed_runs_seeks_the_task_status_index(
     store: SqlAlchemyScheduledTaskStore, db_uri: str
 ) -> None:
     """The read is a seek on the task's failed runs, never a walk of its other runs."""
+    if store._engine.dialect.name != "sqlite":
+        pytest.skip("EXPLAIN QUERY PLAN is SQLite's plan syntax")
     from sqlalchemy import event
 
     from omnigent.db.utils import get_or_create_engine
