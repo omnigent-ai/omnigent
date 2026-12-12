@@ -611,7 +611,7 @@ class ImmutableDocumentStore:
             # grows with what the page can still use, not with the window's bound.
             window = min(
                 _LIST_BULK_WINDOW,
-                limit - len(items) + 1,
+                limit - len(items),
                 self._limits.max_scan_per_list - scanned,
             )
             entry = reader.order_entry(collection, last + 1, window)

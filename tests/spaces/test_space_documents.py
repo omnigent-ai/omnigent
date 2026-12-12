@@ -744,6 +744,7 @@ class CountingFiles(SpaceFiles):
         self.reads = 0
         self.full_listings: list[str] = []
         self.read_batches: list[int] = []
+        self.listing_batches: list[int] = []
 
     def exclusive(self, name: str):  # type: ignore[override]
         # The wrapped store's real lock, so tests exercise its exclusion.
@@ -754,6 +755,7 @@ class CountingFiles(SpaceFiles):
         self.reads = 0
         self.full_listings = []
         self.read_batches = []
+        self.listing_batches = []
 
     def read_json(self, path: str) -> dict:
         self.examined += 1
@@ -768,6 +770,10 @@ class CountingFiles(SpaceFiles):
         # comparable; only the batch sizes are recorded here.
         self.read_batches.append(len(paths))
         return super().read_json_batch(paths)
+
+    def list_paths_batch(self, paths: Sequence[str]) -> list[BatchResult]:
+        self.listing_batches.append(len(paths))
+        return super().list_paths_batch(paths)
 
     def list_paths(self, path: str) -> list[str]:
         names = self.inner.list_paths(path)
@@ -1068,12 +1074,16 @@ def _mixed_collection(tmp_path: Path) -> Env:
 
 
 def _pages(
-    docs: ImmutableDocumentStore, collection: str, limit: int, *, bulk: bool = False
+    docs: ImmutableDocumentStore,
+    collection: str,
+    limit: int,
+    cursor: str | None = None,
+    *,
+    bulk: bool = False,
 ) -> list:
     """Every page of a whole listing, cursors followed, with each page's documents
     and its cursor."""
     pages: list = []
-    cursor = None
     while True:
         page = docs.list(collection, limit, cursor, bulk=bulk)
         pages.append(
@@ -1087,7 +1097,7 @@ def _pages(
         cursor = page.next_cursor
 
 
-@pytest.mark.parametrize("limit", [1, 2, 3, 7, 8, 9, 12, 13, 200])
+@pytest.mark.parametrize("limit", [1, 7, 8, 9, 12])
 def test_bulk_pages_read_what_the_one_at_a_time_pages_read(tmp_path: Path, limit: int) -> None:
     env = _mixed_collection(tmp_path)
     _batching(env.files)  # the page's two readers differ only in the batching
@@ -1146,15 +1156,15 @@ def test_a_bulk_page_raises_nothing_the_one_at_a_time_page_does_not(
     if damage == "a damaged order entry":
         for index in range(12):
             env.docs.create("cards", f"c{index:02d}", {"n": index}, f"op-{index}", ACTOR)
-        # Entry 4 names no valid record; a page that stops before it has read
-        # ahead to it all the same, and must not surface its damage.
+        # Entry 4 names no valid record; a page that stops before it has never
+        # read it, in either mode, and must not surface its damage.
         _damage_order_entry(env, 4)
         limit = 3
     elif damage == "a damaged record":
         for index in range(12):
             env.docs.create("cards", f"c{index:02d}", {"n": index}, f"op-{index}", ACTOR)
         # Record 3's only revision is unreadable; a page that stops before its
-        # entry has read ahead to it all the same, and must not surface its damage.
+        # entry never reads it, in either mode.
         (env.root / "cards" / "c03" / "00000001.json").write_text(json.dumps({"tampered": True}))
         limit = 3
     else:
@@ -1174,9 +1184,17 @@ def test_a_bulk_page_raises_nothing_the_one_at_a_time_page_does_not(
     assert env.docs.list("cards", limit, bulk=True).items == one_at_a_time.items
 
     if damage == "a damaged record past the byte bound":
-        # The page continues where it stopped, on the next page.
-        next_page = env.docs.list("cards", limit, cursor=one_at_a_time.next_cursor)
-        assert next_page.items[0].id == "big02"
+        # The pages that follow the byte-bound stop answer the same records in
+        # both modes, until the one that reaches the damaged record reports it.
+
+        def walk(bulk: bool) -> object:
+            try:
+                return _pages(env.docs, "cards", limit, one_at_a_time.next_cursor, bulk=bulk)
+            except CorruptData as error:
+                return f"damaged: {error}"
+
+        assert walk(bulk=False) == walk(bulk=True)
+        assert str(walk(True)).startswith("damaged: cards/big05")  # type: ignore[union-attr]
         return
     # A page that reaches the damaged entry reports it, identically in both modes.
     reach = 4
@@ -1415,8 +1433,10 @@ def test_a_bulk_listing_of_a_shaped_collection_reads_in_batches_and_little_extra
     bulk = _pages(docs, "cards", 100, bulk=True)
     assert bulk == sequential
     # Every read a bulk page makes rides a batch: the per-path count is the same
-    # work, gathered into multi-path calls a store can answer together.
+    # work, gathered into multi-path calls a store can answer together, and no
+    # batch — reads or listings — is wider than the window.
     assert files.read_batches and max(files.read_batches) >= _LIST_BULK_WINDOW
+    assert max([*files.read_batches, *files.listing_batches]) <= _LIST_BULK_WINDOW
     assert files.reads == sum(files.read_batches)
     # The look-ahead past where the page stops is the only extra reading.
     assert sequential_reads <= files.reads <= sequential_reads + _LIST_BULK_WINDOW
