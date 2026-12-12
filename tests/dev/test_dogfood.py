@@ -1082,16 +1082,22 @@ def test_setup_and_update_refuse_a_remote_url_with_credentials(
     assert not (system.config.home / "repo").exists()
 
 
-@pytest.mark.parametrize("target", ["b", "a"])
+@pytest.mark.parametrize(
+    ("target", "old_healthy", "result"),
+    [("b", True, "rolled back"), ("b", False, "rollback failed"), ("a", True, "failed")],
+)
 def test_a_setup_rerun_whose_host_enable_fails_leaves_the_old_host_running(
-    system, tmp_path, target
+    system, tmp_path, capsys, target, old_healthy, result
 ) -> None:
     install(system, tmp_path, "z")
     install(system, tmp_path, "a")
     # Not release-specific, e.g. an expired sign-in: the old release's enable fails too.
     # With target "a", setup re-runs on the commit that is already current.
     system.returncodes["enable"] = 1
+    if not old_healthy:
+        system.broken.add("a" * 12)
     system.events.clear()
+    capsys.readouterr()
 
     assert install(system, tmp_path, target) == 1
 
@@ -1099,6 +1105,10 @@ def test_a_setup_rerun_whose_host_enable_fails_leaves_the_old_host_running(
     assert system.host_pid is not None and system.host_release == "a" * 12
     # The rollback starts the installed unit instead of running `host enable` again.
     assert system.events[-1] == ("start", "a" * 12)
+    # status tells a working rollback from a failed one, and setup names what runs.
+    assert dogfood.read_state(system.config)["setup"]["result"] == result
+    printed = capsys.readouterr().out
+    assert f"on {'a' * 12}" in printed and "b" * 12 not in printed
 
 
 def test_a_link_flip_that_fails_after_the_stop_still_starts_the_old_host(

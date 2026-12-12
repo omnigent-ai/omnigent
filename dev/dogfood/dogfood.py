@@ -1203,16 +1203,18 @@ def do_setup(config: Config, runner: Runner, environ: Mapping[str, str]) -> int:
         if host is not None:
             drain(config, runner, environ, release)
             check_ownership(config, runner, environ, release)
-        healthy, _ = switch_to(
+        healthy, outcome = switch_to(
             config, release, runner, environ, regenerate=True, on_rollback=rolling_back
         )
         current = resolve_link(config.current)
+        running = current.name if current else None
         write_state(
             config,
-            current=current.name if current else None,
-            setup={"finished": now_iso(), "healthy": healthy},
+            current=running,
+            setup={"finished": now_iso(), "healthy": healthy, "result": outcome or "ok"},
         )
-    print(f"Host: {HOST_SYSTEMD_UNIT} on {sha[:12]}")
+    # After a rollback that's the old release, not the commit setup built.
+    print(f"Host: {HOST_SYSTEMD_UNIT} on {running}" + (f" ({outcome})" if outcome else ""))
     print(f"Web UI: run `just dev ui --prod --server {config.server}` from {config.current}")
     return 0 if healthy else 1
 
