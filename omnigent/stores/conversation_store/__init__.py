@@ -2735,6 +2735,22 @@ class ConversationStore(ABC):
         """
         return None
 
+    def list_host_ids_for_runner(self, runner_id: str) -> set[str]:
+        """
+        Return the distinct host ids of the sessions bound to *runner_id*.
+
+        Stores should override this with a metadata-only read; the default
+        loads the bound sessions without labels.
+
+        :param runner_id: Runner identifier, e.g. ``"runner_token_a1b2c3d4..."``.
+        :returns: Host ids, e.g. ``{"host_a1b2c3d4..."}``; empty when none is bound.
+        """
+        return {
+            conversation.host_id
+            for conversation in self.list_conversations_by_runner_id(runner_id, label_keys=())
+            if conversation.host_id
+        }
+
     @abstractmethod
     def list_conversations_by_runner_id(
         self,

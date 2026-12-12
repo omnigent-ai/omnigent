@@ -5221,6 +5221,68 @@ def test_runner_host_lookup_is_bounded(
                 assert "TEMP B-TREE" not in plan, plan
 
 
+def test_list_host_ids_for_runner_reads_metadata_only(
+    conversation_store: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.db.db_models import workspace_scope
+    from omnigent.stores.conversation_store import sqlalchemy_store
+
+    session_ids = sorted(
+        conversation_store.create_conversation(runner_id="runner-target").id for _ in range(5)
+    )
+    # Assign in id order so host "c" sits alone on the last page.
+    for session_id, host_id in zip(
+        session_ids, ["a" * 32, "a" * 32, None, "b" * 32, "c" * 32], strict=True
+    ):
+        conversation_store.set_labels(session_id, {"note": "loaded only by full reads"})
+        if host_id is not None:
+            conversation_store.set_host_id(session_id, host_id, "/workspace")
+    other = conversation_store.create_conversation(runner_id="runner-other")
+    conversation_store.set_host_id(other.id, "e" * 32, "/workspace")
+    with workspace_scope(424242):
+        foreign = conversation_store.create_conversation(runner_id="runner-target")
+        conversation_store.set_host_id(foreign.id, "d" * 32, "/workspace")
+    full_read_host_ids = {
+        conv.host_id
+        for conv in conversation_store.list_conversations_by_runner_id("runner-target")
+        if conv.host_id
+    }
+    # Five sessions in pages of two, so host "c" is read only on the third page.
+    monkeypatch.setattr(sqlalchemy_store, "_RUNNER_HOST_PAGE_SIZE", 2)
+    queries = []
+
+    def capture(_conn, _cursor, statement, parameters, _context, _executemany):
+        if statement.lstrip().upper().startswith("SELECT"):
+            queries.append((statement, parameters))
+
+    engines = {conversation_store._engine, conversation_store._conv_engine}
+    for engine in engines:
+        event.listen(engine, "before_cursor_execute", capture)
+    try:
+        host_ids = conversation_store.list_host_ids_for_runner("runner-target")
+    finally:
+        for engine in engines:
+            event.remove(engine, "before_cursor_execute", capture)
+    assert host_ids == full_read_host_ids == {"a" * 32, "b" * 32, "c" * 32}
+    assert conversation_store.list_host_ids_for_runner("runner-missing") == set()
+    assert len(queries) == 3, queries
+    for statement, _ in queries:
+        assert "omnigent_conversation_metadata" in statement, statement
+        assert "LIMIT" in statement, statement
+        assert not re.search(r"\b(conversations|conversation_labels)\b", statement), statement
+    if conversation_store._engine.dialect.name == "sqlite":
+        with conversation_store._engine.connect() as connection:
+            for index, (statement, parameters) in enumerate(queries):
+                plan = str(
+                    connection.exec_driver_sql("EXPLAIN QUERY PLAN " + statement, parameters).all()
+                )
+                assert "ix_conversation_metadata_runner_id" in plan, plan
+                assert "TEMP B-TREE" not in plan, plan
+                # Later pages must seek past the cursor, not rescan earlier pages.
+                if index:
+                    assert "id>?" in "".join(plan.split()), plan
+
+
 @pytest.mark.parametrize("row_count", [10_000, 10_001])
 def test_runner_host_lookup_fails_closed_at_safety_budget(conversation_store, row_count):
     from sqlalchemy import func, insert, select

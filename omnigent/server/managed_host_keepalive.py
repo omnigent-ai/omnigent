@@ -292,12 +292,7 @@ def _keep_alive_for_runner(runner_id: str) -> None:
         )
         if conversation_store is None or host_store is None or deployment is None:
             return
-        host_ids = {
-            conv.host_id
-            for conv in conversation_store.list_conversations_by_runner_id(runner_id)
-            if conv.host_id
-        }
-        for host_id in host_ids:
+        for host_id in conversation_store.list_host_ids_for_runner(runner_id):
             host = host_store.get_host(host_id)
             # Only a server-provisioned sandbox has one to extend; a CLI host has
             # no sandbox_id / provider and is left alone.

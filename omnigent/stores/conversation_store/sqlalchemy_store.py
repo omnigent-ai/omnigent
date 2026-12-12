@@ -219,6 +219,7 @@ _RECOVERY_LABEL_KEYS = tuple(
 _SESSION_TODOS_STATE_KEY = "_omnigent_native_plan_snapshot_v1"
 _RUNNER_BINDING_LIMIT = 200
 _RUNNER_HOST_LOOKUP_LIMIT = 10_000
+_RUNNER_HOST_PAGE_SIZE = 500
 
 
 def _decode_session_state(
@@ -7704,6 +7705,30 @@ class SqlAlchemyConversationStore(ConversationStore):
             return True
 
         return run_write_transaction(self._session_immediate, "rollback_profiled_runner", write)
+
+    def list_host_ids_for_runner(self, runner_id: str) -> set[str]:
+        """Read the runner's host ids from metadata alone, in keyset pages of the runner index."""
+        host_ids: set[str] = set()
+        after: str | None = None
+        while True:
+            # Filter null hosts here: a host_id predicate lets the planner pick the host index.
+            query = (
+                select(SqlConversationMetadata.id, SqlConversationMetadata.host_id)
+                .where(
+                    SqlConversationMetadata.workspace_id == current_workspace_id(),
+                    SqlConversationMetadata.runner_id == runner_id,
+                )
+                .order_by(SqlConversationMetadata.id)
+                .limit(_RUNNER_HOST_PAGE_SIZE)
+            )
+            if after is not None:
+                query = query.where(SqlConversationMetadata.id > after)
+            with self._session("list_runner_host_ids") as session:
+                rows = session.execute(query).all()
+            host_ids.update(host_id for _, host_id in rows if host_id is not None)
+            if len(rows) < _RUNNER_HOST_PAGE_SIZE:
+                return host_ids
+            after = rows[-1][0]
 
     def list_conversations_by_runner_id(
         self,
