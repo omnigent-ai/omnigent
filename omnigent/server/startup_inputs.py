@@ -125,14 +125,20 @@ def _feature_enabled(app: Any, feature: Feature) -> bool:
 
 
 def _persisted_send_time(raw_time: str) -> float | None:
-    """A stored send time, or None when it is malformed, not finite, or later than now."""
+    """
+    A stored send time, or None when it is malformed or too far ahead of this clock.
+
+    A time ahead of this clock, within the skew allowance, is clamped to now so it
+    can't lengthen the hold.
+    """
     try:
         sent_at = float(raw_time)
     except ValueError:
         return None
-    if not math.isfinite(sent_at) or sent_at > time.time() + _SEND_TIME_CLOCK_SKEW_S:
+    now = time.time()
+    if not math.isfinite(sent_at) or sent_at > now + _SEND_TIME_CLOCK_SKEW_S:
         return None
-    return sent_at
+    return min(sent_at, now)
 
 
 def _settled_startup(conv: Conversation) -> str | None:
@@ -357,6 +363,20 @@ def wake_startup_worker(host_id: str) -> None:
         entry = service._workers.get(key)
         if entry is not None:
             entry[2].set()
+
+
+def _saved_input_waits_behind(items: list[ConversationItem], position: int) -> bool:
+    """Whether a saved input queued after *position* is waiting to go out."""
+    return any(item.status == "in_progress" for item in items[position + 1 :])
+
+
+def awaits_saved_echo(item: ConversationItem | None) -> bool:
+    """Whether *item* is a saved input that was submitted and still awaits its transcript echo."""
+    return (
+        item is not None
+        and item.status == "incomplete"
+        and item.response_id == PENDING_INPUT_RESPONSE_ID
+    )
 
 
 def session_inputs(app: Any) -> ManagedStartupInputs | None:
@@ -1275,7 +1295,8 @@ class ManagedStartupInputs:
                         await self._deliver(app, session_id, deliver, label_keys=label_keys)
                         delay = self._closed_retry_wait(key) or None
                         # The next input may go out when this submission's hold ends.
-                        hold_end = self._hold_end(app, conv, deliver)
+                        if _saved_input_waits_behind(items, items.index(deliver)):
+                            hold_end = self._hold_end(app, conv, deliver)
                     else:
                         # Held back by a submitted input awaiting its receipt, or being delivered.
                         base_seconds = 0.5
@@ -1765,12 +1786,14 @@ class ManagedStartupInputs:
         they were sent. A submitted input awaiting its echo holds back the inputs behind it
         until its hold ends, after which they go out while its receipt watch carries on.
         """
-        for item in items:
+        for position, item in enumerate(items):
             if item.status == "failed":
                 continue
             if item.status == "incomplete":
                 self._watch_receipt(session_id, item.id)
-                if (hold_end := self._hold_end(app, conv, item)) is not None:
+                hold_end = self._hold_end(app, conv, item)
+                # With nothing queued behind it, the hold has nothing to release.
+                if hold_end is not None and _saved_input_waits_behind(items, position):
                     return None, hold_end
                 continue
             return item, None
