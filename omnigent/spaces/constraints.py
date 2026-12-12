@@ -160,6 +160,12 @@ def _epoch_name(number: int) -> str:
 
 
 _GENERATION = re.compile(r"^g([0-9]{1,12})$")
+# How many generations below the committed one a rebuild's retirement deletes by
+# number, instead of listing the index root: the work per retirement is fixed by
+# the window. Generations only step by one, and a retirement that stopped leaves
+# at most its own generation behind, so four sweeps every healthy streak and still
+# catches up to three stopped retirements on the next one.
+_RETIRED_GENERATIONS_PER_REBUILD = 4
 _GUARD_COLLECTION = "epochs"
 _STALE = "stale"
 OVER_CAPACITY_MESSAGE = (
@@ -233,12 +239,6 @@ def _canonical(value: Any) -> bytes:
 
 def _digest(value: Any, length: int = 64) -> str:
     return hashlib.sha256(_canonical(value)).hexdigest()[:length]
-
-
-def _generation_number(name: str) -> int | None:
-    """The number in a reference index generation's directory name, ``g<number>``."""
-    match = _GENERATION.fullmatch(name)
-    return int(match.group(1)) if match else None
 
 
 def validate_guide(value: Any) -> str | None:
@@ -1248,28 +1248,28 @@ class ConstraintGuard:
                 self._retire_index_generations(generation)
 
     def _retire_index_generations(self, current: int) -> None:
-        """Remove the index generations older than *current*, the one the rebuild committed.
+        """Remove a fixed window of the index generations below *current*, the one the
+        rebuild committed.
 
         Generations only grow: a rebuild writes ``ref_generation + 1`` of the state it
         started from, so every rebuild begun after this one committed, or still running,
-        writes a higher generation, whatever rules it is for. Removing only lower ones
+        writes a higher generation, whatever rules it is for. Removing only lower numbers
         therefore never removes entries a later rebuild wrote, however late this runs. The
-        index's top level holds only generations, and each rebuild removes the ones below
-        it, so listing it reads a handful of names. Each removal is one ``delete_tree``,
-        which the store does in bounded work; a store that cannot delete keeps them, and
-        lookups never read them again.
+        work per retirement is fixed by ``_RETIRED_GENERATIONS_PER_REBUILD`` deletes by
+        number, whatever the index holds: no listing reads the index root, whose pending
+        generations a store's deferred cleanup can leave behind without bound.
+
+        Generations more than the window below *current* — ones an earlier stopped
+        retirement left — and pre-generation index folders with non-numeric names are
+        not cleaned up by this; lookups never read them. Space deletion removes the
+        whole index with the space, so they do not outlive it.
         """
         if not self.files.supports_delete:
             return
         root = self._index_root()
-        with contextlib.suppress(NotFound):
-            names, _more = self.files.list_page(root, after=None, limit=MAX_CONSTRAINTS * 4)
-            for name in names:
-                number = _generation_number(name)
-                # Anything else is an index from before generations came first.
-                if number is None or number < current:
-                    with contextlib.suppress(NotFound):
-                        self.files.delete_tree(f"{root}/{name}")
+        for number in range(max(0, current - _RETIRED_GENERATIONS_PER_REBUILD), current):
+            with contextlib.suppress(NotFound):
+                self.files.delete_tree(f"{root}/g{number}")
 
     def _rebuild_record(self, progress: dict, collection: str, record: Document) -> None:
         counting = not progress.get("over")

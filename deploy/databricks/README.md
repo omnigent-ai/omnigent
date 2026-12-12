@@ -262,7 +262,11 @@ Known limitations of the interim store: cleanup of a deleted tree runs in
 bounded steps piggybacked on committed writes, so a large tree takes a while
 to disappear physically after it is already gone logically; each uncached
 store operation costs a Files API round trip (roughly 200 ms); and a writer
-can wait up to 5 s for a deletion's lock.
+can wait up to 5 s for a deletion's lock. A rule-index rebuild retires a
+fixed window of four older generations by number, so its work never grows
+with the index; generations further below and pre-generation folders are not
+cleaned on rebuild — lookups never read them, and the space's deletion
+removes the whole index.
 
 ## Configuration reference
 
