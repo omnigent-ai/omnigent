@@ -73,6 +73,19 @@ class SpaceOwnership(ABC):
             except Exception:
                 _logger.exception("space ownership listener failed")
 
+    def cache_epoch(self) -> int | None:
+        """The owner cache's epoch: 0 while the cache is off, a positive number while it is on.
+
+        Every cache entry is tagged with the epoch it was filled under, and a process serves from
+        its cache only under the epoch it currently observes. A change to a positive epoch is
+        treated like turning the cache on: the cache is dropped and warms up again. So turning the
+        cache back on must use a new, higher epoch than any used before, and an epoch value is
+        never reused. ``None`` (the default) lets the feature flag decide: 1 while the
+        ``space_owner_cache`` feature is on, 0 while it is off. Release features only change at
+        restart, so the default needs no further rule.
+        """
+        return None
+
     def on_lost(self, listener: Callable[[str], None]) -> Callable[[], None]:
         """Call *listener* with a space ID when this process loses it; returns an unsubscribe."""
         return self._subscribe("_lost_listeners", listener)

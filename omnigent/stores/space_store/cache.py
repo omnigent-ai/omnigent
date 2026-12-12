@@ -104,11 +104,13 @@ class SpaceCache:
         self.commit = commit if commit is not None else GroupCommit()
         self._lock = threading.RLock()
         # Insertion order is LRU order, globally and per space.
-        self._entries: OrderedDict[EntryKey, tuple[int, object]] = OrderedDict()
+        self._entries: OrderedDict[EntryKey, tuple[int, object, int]] = OrderedDict()
         self._space_entries: dict[str, OrderedDict[EntryKey, int]] = {}
         # One counter feeds every epoch, so a retired space never reuses an epoch a fill holds.
         self._epochs: dict[str, int] = {}
         self._epoch_counter = 0
+        # The cache epoch (see :meth:`set_epoch`); 0 until the owner turns the cache on.
+        self._epoch_value = 0
         self._filling: dict[str, int] = {}
         self._bytes = 0
         self._space_bytes: dict[str, int] = {}
@@ -151,10 +153,30 @@ class SpaceCache:
         if space_id not in self._filling and space_id not in self._space_entries:
             self._epochs.pop(space_id, None)
 
+    @property
+    def epoch_value(self) -> int:
+        """The cache epoch this cache serves under, read without the lock: 0 means off."""
+        return self._epoch_value
+
+    def set_epoch(self, value: int) -> None:
+        """Serve under the cache epoch *value*. A change drops every cached entry.
+
+        Entries are tagged with the epoch they were filled under, so an entry from another epoch
+        can never be served, even if it survived a drop.
+        """
+        with self._lock:
+            if value == self._epoch_value:
+                return
+            self._epoch_value = value
+            self.drop_all()
+
     def get(self, key: EntryKey) -> object:
         with self._lock:
             item = self._entries.get(key)
             if item is None:
+                return _MISS
+            if item[2] != self._epoch_value:
+                self._evict(key)
                 return _MISS
             self._entries.move_to_end(key)
             self._space_entries[key[0]].move_to_end(key)
@@ -181,13 +203,13 @@ class SpaceCache:
             while self._bytes + size > self._max_bytes and self._entries:
                 self._evict(next(iter(self._entries)))
             space_order = self._space_entries.setdefault(space, OrderedDict())
-            self._entries[key] = (size, value)
+            self._entries[key] = (size, value, self._epoch_value)
             space_order[key] = size
             self._bytes += size
             self._space_bytes[space] = self._space_bytes.get(space, 0) + size
 
     def _evict(self, key: EntryKey) -> None:
-        size, _ = self._entries.pop(key)
+        size, _value, _epoch = self._entries.pop(key)
         self._bytes -= size
         space = key[0]
         order = self._space_entries.get(space)

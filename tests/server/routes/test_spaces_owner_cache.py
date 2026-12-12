@@ -58,13 +58,17 @@ _ROUTING_KEY = re.compile(r"[0-9a-f]{32}")
 
 
 class _Ownership(SpaceOwnership):
-    def __init__(self, answer: bool | None) -> None:
+    def __init__(self, answer: bool | None, epoch: int | None = None) -> None:
         self.answer = answer
+        self.epoch = epoch
         self.asked: list[str] = []
 
     def owns(self, space_id: str) -> bool | None:
         self.asked.append(space_id)
         return self.answer
+
+    def cache_epoch(self) -> int | None:
+        return self.epoch
 
 
 def _app(
@@ -649,3 +653,98 @@ async def test_a_cache_from_before_a_flag_off_period_is_not_served_after_it_is_o
         )
 
     assert fetched.json()["result"]["value"] == {"title": "v2"}
+
+
+async def test_a_replica_that_never_saw_the_off_period_drops_its_cache_at_the_next_epoch(
+    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.stores.space_store import cache as cache_module
+
+    monkeypatch.setattr("omnigent.server.spaces.SPACE_OWNER_FLAG_WARMUP_SECONDS", 0.0)
+    replica = _Ownership(True, epoch=1)
+    app_a = _app(stores, tmp_path / "a", features="spaces,space_owner_cache", ownership=replica)
+    drops: list[int] = []
+    original_set = cache_module.SpaceCache.set_epoch
+
+    def spy(self, value):  # type: ignore[no-untyped-def]
+        drops.append(value)
+        return original_set(self, value)
+
+    monkeypatch.setattr(cache_module.SpaceCache, "set_epoch", spy)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app_a), base_url="http://test"
+    ) as a:
+        space = await _published(a)
+        base = f"/v1/spaces/{space['id']}/rpc"
+        created = await a.post(
+            base,
+            json=_rpc(space, "create", value={"title": "v1"}, operation_id="c1"),
+            headers=_as(ALICE),
+        )
+        record = created.json()["result"]
+        await a.post(
+            base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE)
+        )  # warm at epoch 1
+
+        # Another replica writes while this one sees no requests: its feature is off, so it
+        # writes uncached and its epoch is 0.
+        other = _app(stores, tmp_path / "b", features="spaces", ownership=_Ownership(True))
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=other), base_url="http://test"
+        ) as b:
+            replaced = await b.post(
+                base,
+                json=_rpc(
+                    space,
+                    "replace",
+                    id=record["id"],
+                    if_version=record["version"],
+                    value={"title": "v2"},
+                    operation_id="r1",
+                ),
+                headers=_as(ALICE),
+            )
+            assert replaced.status_code == 200, replaced.text
+
+        replica.epoch = 2  # the next epoch: the feature is turned on again
+        fetched = await a.post(base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE))
+
+    assert fetched.json()["result"]["value"] == {"title": "v2"}
+    assert 2 in drops
+
+
+async def test_an_unchanged_epoch_keeps_the_cache(
+    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.stores.space_store.local import LocalSpaceFiles
+
+    monkeypatch.setattr("omnigent.server.spaces.SPACE_OWNER_FLAG_WARMUP_SECONDS", 0.0)
+    replica = _Ownership(True, epoch=1)
+    app = _app(stores, tmp_path, features="spaces,space_owner_cache", ownership=replica)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        space = await _published(client)
+        base = f"/v1/spaces/{space['id']}/rpc"
+        created = await client.post(
+            base,
+            json=_rpc(space, "create", value={"title": "v1"}, operation_id="c1"),
+            headers=_as(ALICE),
+        )
+        record_id = created.json()["result"]["id"]
+        await client.post(base, json=_rpc(space, "get", id=record_id), headers=_as(ALICE))  # warm
+
+        reads: list[str] = []
+        original = LocalSpaceFiles.read_json
+
+        def counted(self, path):  # type: ignore[no-untyped-def]
+            reads.append(path)
+            return original(self, path)
+
+        monkeypatch.setattr(LocalSpaceFiles, "read_json", counted)
+        fetched = await client.post(
+            base, json=_rpc(space, "get", id=record_id), headers=_as(ALICE)
+        )
+
+    assert fetched.json()["result"]["value"] == {"title": "v1"}
+    assert reads == []  # the same epoch: served from the cache

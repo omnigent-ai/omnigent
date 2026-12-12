@@ -471,43 +471,50 @@ def create_spaces_router(
     ownership.on_lost(_forget_acquisition)
     ownership.on_lost(owner_cache.drop_space)
 
+    def _effective_epoch(enabled: bool) -> int:
+        """The cache epoch this request should serve under: 0 while the feature is off."""
+        if not enabled:
+            return 0
+        provided = ownership.cache_epoch()
+        return 1 if provided is None else provided
+
     def _decide(enabled: bool, space_id: str | None) -> _OwnerDecision:
         """How a space request meets the owner cache.
 
-        Off, this makes no ownership call and reads one dictionary entry, so the off path adds no
-        load. A space cached before the cache went off, or while ownership is unknown, is dropped,
-        so no later read trusts state from before a write this process made uncached. A space
-        acquired recently is served uncached for its grace period, then caught up once.
+        A change of cache epoch (see :meth:`SpaceOwnership.cache_epoch`) drops the cache: to 0 it
+        drops at once; to a positive epoch it also starts the warm-up. A space cached while
+        ownership is unknown is dropped; a space acquired recently is served uncached for its grace
+        period, then caught up once. With the cache off, this reads one number and one dictionary
+        entry, so the off path adds no load.
         """
         if space_id is None or not is_space_id(space_id):
             return _OwnerDecision()
-        if not enabled:
-            if flag_on_since[0] is not None:
-                # The flag went off here: nothing cached may outlive it.
+        current = _effective_epoch(enabled)
+        if current != owner_cache.epoch_value:
+            if current == 0:
                 flag_on_since[0] = None
                 return _OwnerDecision(
-                    drop=lambda _space_id: owner_cache.drop_all(), watched=owner_cache
+                    drop=lambda _space_id: owner_cache.set_epoch(0), watched=owner_cache
                 )
-            return _OwnerDecision(
-                drop=owner_cache.drop_space if owner_cache.holds_or_filling(space_id) else None,
-                watched=owner_cache,
-            )
-        if flag_on_since[0] is None:
-            # Turned on here: whatever this process cached before may have missed writes made
-            # elsewhere while the feature was off, so it is dropped before anything is served.
+            # A new positive epoch: like turning the cache on, its state is dropped before anything
+            # is served, since other replicas may have written while it was off here.
             flag_on_since[0] = clock()
             owns = ownership.owns(space_id)
             if owns is False:
-                # The refusal still drops every cached space: the flag just came on here.
                 return _OwnerDecision(
-                    drop=lambda _space_id: owner_cache.drop_all(),
+                    drop=lambda _space_id: owner_cache.set_epoch(current),
                     routing_key=_routing_key(space_id),
                 )
             return _OwnerDecision(
-                drop=lambda _space_id: owner_cache.drop_all(),
+                drop=lambda _space_id: owner_cache.set_epoch(current),
                 watched=owner_cache,
                 warming=True,
                 unknown=owns is None,
+            )
+        if current == 0:
+            return _OwnerDecision(
+                drop=owner_cache.drop_space if owner_cache.holds_or_filling(space_id) else None,
+                watched=owner_cache,
             )
         dropping = owner_cache.drop_space if owner_cache.holds_or_filling(space_id) else None
         owns = ownership.owns(space_id)
@@ -515,7 +522,8 @@ def create_spaces_router(
             return _OwnerDecision(drop=owner_cache.drop_space, routing_key=_routing_key(space_id))
         if owns is None:
             return _OwnerDecision(drop=dropping, watched=owner_cache, unknown=True)
-        if clock() - flag_on_since[0] < warmup_seconds:
+        started = flag_on_since[0]
+        if started is None or clock() - started < warmup_seconds:
             # The flag was just seen on. Other processes may not have it yet, so nothing is
             # filled or served from the cache until it has been on for the whole warm-up.
             return _OwnerDecision(drop=dropping, watched=owner_cache, warming=True)
