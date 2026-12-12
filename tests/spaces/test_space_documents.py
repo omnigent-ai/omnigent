@@ -1081,18 +1081,19 @@ def _pages(
     *,
     bulk: bool = False,
     recorder: _OrderRecorder | None = None,
+    scans: list | None = None,
 ) -> list:
     """Every page of a whole listing, cursors followed, with each page's documents
-    and its cursor; with a recorder, no page asks for an order entry past the
-    scan budget its own cursor leaves it."""
+    and its cursor; with a recorder, each page's furthest order entry lands in
+    *scans* beside its page, for the caller to bound."""
     pages: list = []
     while True:
         if recorder is not None:
             recorder.pages.append([])
         page = docs.list(collection, limit, cursor, bulk=bulk)
-        if recorder is not None and recorder.pages[-1]:
+        if scans is not None:
             started = 0 if cursor is None else docs._decode_cursor(cursor, collection)
-            assert max(recorder.pages[-1]) <= started + docs.limits.max_scan_per_list
+            scans.append((started, max(recorder.pages[-1], default=started)))
         pages.append(
             (
                 tuple((item.id, item.value, item.version) for item in page.items),
@@ -1113,9 +1114,11 @@ def test_bulk_pages_read_what_the_one_at_a_time_pages_read(tmp_path: Path, limit
 
     # Whole documents — IDs, values and versions — and every cursor, page by
     # page, with neither reader asking for an order entry past its scan budget.
-    assert _pages(docs, "cards", limit, recorder=recorder) == _pages(
-        docs, "cards", limit, bulk=True, recorder=recorder
+    scans: list = []
+    assert _pages(docs, "cards", limit, recorder=recorder, scans=scans) == _pages(
+        docs, "cards", limit, bulk=True, recorder=recorder, scans=scans
     )
+    assert all(furthest <= started + docs.limits.max_scan_per_list for started, furthest in scans)
     # And the pages really did walk everything live the collection holds.
     assert _list_all(docs, "cards") == [
         "one-rev",
@@ -1427,6 +1430,12 @@ def test_a_bulk_listing_of_a_shaped_collection_reads_in_batches_and_little_extra
                 f"op-{index}-{step}",
                 ACTOR,
             )
+
+    files.reset()
+    # A page of one answers one record, reading no wider than its own budget.
+    one = docs.list("cards", 1, bulk=True)
+    assert [item.id for item in one.items] == ["f00"]
+    assert files.read_batches[-1:] and max(files.read_batches[-1:]) <= 1
 
     files.reset()
     sequential = _pages(docs, "cards", 100)
