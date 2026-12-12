@@ -201,6 +201,20 @@ function requestIdOf(port: FakePort, method: string): string {
   throw new Error(`The frame has not sent ${method}`);
 }
 
+/** The newest request of a method that is still open: neither answered by the host nor cancelled by the frame. */
+function outstandingRequestId(port: FakePort, method: string): string | undefined {
+  const settled = new Set<unknown>([
+    ...port.posted.map((message) => (message as { id?: unknown }).id),
+    ...(port.peer?.posted ?? [])
+      .filter((message) => (message as { kind?: string }).kind === "cancel")
+      .map((message) => (message as { id?: unknown }).id),
+  ]);
+  const open = (port.peer?.posted ?? []).filter(
+    (message) => methodOf(message) === method && !settled.has((message as { id?: unknown }).id),
+  );
+  return (open.at(-1) as { id?: string } | undefined)?.id;
+}
+
 function lastFrameMessage(hostPort: FakePort): unknown {
   const sent = hostPort.peer?.posted ?? [];
   return sent[sent.length - 1];
@@ -283,6 +297,15 @@ async function answerPeriodicChecks(
   await vi.advanceTimersByTimeAsync(stepMs);
   await answerChangeCheck(hostPort, { ...RESYNC_ANSWER, resync: false, changed: [] });
   return answerPeriodicChecks(hostPort, count - 1, stepMs);
+}
+
+/** Advances `stepMs` at a time until `done` holds, for at most `maxSteps` steps. */
+async function advanceUntil(done: () => boolean, stepMs: number, maxSteps: number): Promise<void> {
+  if (done() || maxSteps === 0) {
+    return;
+  }
+  await vi.advanceTimersByTimeAsync(stepMs);
+  return advanceUntil(done, stepMs, maxSteps - 1);
 }
 
 /** Runs `step` once per tick, `stepMs` apart, for `count` ticks, letting each tick's work settle first. */
@@ -1216,6 +1239,7 @@ describe("omnigent SDK runtime", () => {
       });
 
       it("restores the 300 s safety read from the last read once the feed recovers", async () => {
+        const startedAt = Date.now();
         client.data.collection("cards").watch(() => undefined, { intervalMs: 120_000 });
         await answerChangeCheck(hostPort);
         await answerListReads(hostPort); // read at 0; the safety read is due at 300 s
@@ -1224,18 +1248,45 @@ describe("omnigent SDK runtime", () => {
         await answerChangeCheck(hostPort, "unavailable");
         await vi.advanceTimersByTimeAsync(270_000);
         await answerListReads(hostPort); // read at 300 s: the next safety read is due at 600 s
-        // Recovery at 315 s with no change: the next read still comes 300 s after the last read.
-        await vi.advanceTimersByTimeAsync(15_000);
-        answerLatest(hostPort, "data.v1.changes", {
+        // Advance until a check is outstanding, then answer it: the feed recovers with a new cursor.
+        // A check the frame has answered or cancelled is settled; only an open one can take an answer.
+        const settledIds = () =>
+          new Set([
+            ...hostPort.posted.map((message) => (message as { id?: unknown }).id),
+            ...(hostPort.peer?.posted ?? [])
+              .filter((message) => (message as { kind?: string }).kind === "cancel")
+              .map((message) => (message as { id?: unknown }).id),
+          ]);
+        let outstanding: Record<string, unknown> | undefined;
+        await advanceUntil(
+          () => {
+            outstanding = requestsWithMethod(hostPort, "data.v1.changes")
+              .filter((request) => !settledIds().has(request.id))
+              .at(-1);
+            return outstanding !== undefined;
+          },
+          1_000,
+          30,
+        );
+        expect(outstanding).toBeDefined();
+        respond(hostPort, {
+          id: outstanding?.id,
           ok: true,
-          result: { ...RESYNC_ANSWER, resync: false, changed: [] },
+          result: { ...RESYNC_ANSWER, resync: false, cursor: "c1.app-1.9.0", changed: [] },
         });
         await vi.advanceTimersByTimeAsync(0);
+        // The answer was accepted: the next check, after the idle interval, asks from its cursor.
+        await vi.advanceTimersByTimeAsync(30_000);
+        expect(requestsWithMethod(hostPort, "data.v1.changes").at(-1)).toMatchObject({
+          params: { since: "c1.app-1.9.0" },
+        });
+        // The next read still comes 300 s after the last read.
         const reads = requestsWithMethod(hostPort, "data.v1.list").length;
 
-        await vi.advanceTimersByTimeAsync(284_999);
+        // The safety read is due 300 s after the read at 300 s, so 600 s after the start.
+        await vi.advanceTimersByTimeAsync(startedAt + 600_000 - 1 - Date.now());
         expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(reads);
-        await vi.advanceTimersByTimeAsync(1_000);
+        await vi.advanceTimersByTimeAsync(1);
         expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(reads + 1);
       });
 
@@ -1584,31 +1635,60 @@ describe("omnigent SDK runtime", () => {
         progress.dispose();
       });
 
-      it("returns checks to the idle cadence once an action watch is refused for good", async () => {
+      it("returns checks to the idle cadence once an open action watch is refused for good", async () => {
         client.data.collection("cards").watch(() => undefined);
         await answerChangeCheck(hostPort);
         await answerListReads(hostPort);
-        const actionSnapshots: { status: string }[] = [];
-        const progress = client.agent.watch((snapshot) => actionSnapshots.push(snapshot), {
-          actionIds: ["not-an-action"],
-        });
-        respond(hostPort, {
-          id: requestIdOf(hostPort, "agent.v1.progress"),
-          ok: false,
-          error: { code: "INVALID_ARGUMENT", message: "bad action id" },
-        });
-        await vi.advanceTimersByTimeAsync(0);
-        expect(actionSnapshots.at(-1)?.status).toBe("stale");
-        const before = requestsWithMethod(hostPort, "data.v1.changes").length;
-
-        // Only the idle cadence applies: a minute of 3 s ticks sees the checks at 30 s and 60 s only.
-        await tick(20, 3_000, () => {
+        const progress = client.agent.watch(() => undefined, { actionIds: ["a1"] });
+        const pending = { id: "a1", status: "running", reason: null, action: "run", params: {} };
+        const answerOpen = () => {
+          answerLatest(hostPort, "agent.v1.progress", { ok: true, result: { items: [pending] } });
           answerLatest(hostPort, "data.v1.changes", {
             ok: true,
             result: { ...RESYNC_ANSWER, resync: false, changed: [] },
           });
+        };
+        const beforeFast = requestsWithMethod(hostPort, "data.v1.changes").length;
+        await tick(5, 3_000, answerOpen);
+        // While the action is open, checks come every 3 s.
+        expect(
+          requestsWithMethod(hostPort, "data.v1.changes").length - beforeFast,
+        ).toBeGreaterThanOrEqual(3);
+
+        // The host refuses the next progress read for good.
+        // The watch's next progress read may not be sent yet: wait until one is outstanding.
+        let progressId = outstandingRequestId(hostPort, "agent.v1.progress");
+        await advanceUntil(
+          () => {
+            progressId = outstandingRequestId(hostPort, "agent.v1.progress");
+            return progressId !== undefined;
+          },
+          1_000,
+          10,
+        );
+        expect(progressId).toBeDefined();
+        respond(hostPort, {
+          id: progressId,
+          ok: false,
+          error: { code: "PERMISSION_DENIED", message: "no" },
         });
-        expect(requestsWithMethod(hostPort, "data.v1.changes")).toHaveLength(before + 2);
+        await vi.advanceTimersByTimeAsync(0);
+        // A check already scheduled at the fast cadence may still run once; after that, idle.
+        await tick(20, 3_000, () =>
+          answerLatest(hostPort, "data.v1.changes", {
+            ok: true,
+            result: { ...RESYNC_ANSWER, resync: false, changed: [] },
+          }),
+        );
+        const idleFrom = requestsWithMethod(hostPort, "data.v1.changes").length;
+        // Two minutes of 3 s ticks: idle checks 30 s apart make four.
+        await tick(40, 3_000, () =>
+          answerLatest(hostPort, "data.v1.changes", {
+            ok: true,
+            result: { ...RESYNC_ANSWER, resync: false, changed: [] },
+          }),
+        );
+        expect(requestsWithMethod(hostPort, "data.v1.changes")).toHaveLength(idleFrom + 4);
         progress.dispose();
       });
 
@@ -2476,6 +2556,34 @@ describe("omnigent SDK runtime", () => {
         await vi.advanceTimersByTimeAsync(0);
         expect(readSnapshots.at(-1)).toMatchObject({ status: "live" });
         expect(readSnapshots.at(-1)?.items).toEqual([ITEM]);
+        watch.dispose();
+      });
+
+      it("delivers a successful action read that answers while the page is hidden", async () => {
+        const hiddenLater = {
+          visibilityState: "visible",
+          listeners: [] as (() => void)[],
+          addEventListener(type: string, listener: () => void) {
+            if (type === "visibilitychange") this.listeners.push(listener);
+          },
+        };
+        const runtime = await connected(
+          loadRuntime({ document: hiddenLater as unknown as Document }),
+        );
+        const readSnapshots: { status: string; items: unknown[] }[] = [];
+        const watch = runtime.client.agent.watch((snapshot) => readSnapshots.push(snapshot), {
+          actionIds: ["a1"],
+        });
+        const readId = requestIdOf(runtime.hostPort, "agent.v1.progress");
+        const sentBefore = requestsWithMethod(runtime.hostPort, "agent.v1.progress").length;
+
+        hiddenLater.visibilityState = "hidden";
+        hiddenLater.listeners.forEach((listener) => listener());
+        respond(runtime.hostPort, { id: readId, ok: true, result: { items: [ITEM] } });
+        await vi.advanceTimersByTimeAsync(0);
+
+        expect(readSnapshots.at(-1)?.items).toEqual([ITEM]);
+        expect(requestsWithMethod(runtime.hostPort, "agent.v1.progress")).toHaveLength(sentBefore);
         watch.dispose();
       });
 
