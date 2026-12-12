@@ -221,6 +221,12 @@ def _import_deferred_graph() -> None:
     optional dependency.
     """
     try:
+        # The MCP SDK (~0.2s): only a runner whose agent has MCP servers needs it.
+        from omnigent.tools import mcp  # noqa: F401
+    except Exception as exc:  # noqa: BLE001 — an optional preload must not kill the forkserver
+        sys.stderr.write(f"zygote: deferred MCP SDK preload failed: {exc!r}\n")
+        sys.stderr.flush()
+    try:
         import databricks.sdk.config  # noqa: F401
 
         from omnigent.inner import databricks_executor  # noqa: F401

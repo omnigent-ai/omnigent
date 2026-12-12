@@ -5,24 +5,52 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
+import importlib
 import json
 import logging
+import sys
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import httpx
-from mcp.types import ElicitRequestParams, ElicitResult
-from mcp.types import Tool as McpToolDef
 
 from omnigent.debug_logging import runner_primary_session_id
 from omnigent.runner.mcp_metrics import record_connection_outcome
 from omnigent.spec.types import AgentSpec, MCPServerConfig, RetryPolicy
 from omnigent.tools.base import is_valid_tool_name
-from omnigent.tools.mcp import McpServerConnection
 from omnigent.util.json_types import JsonObject as _JsonObject
 
+if TYPE_CHECKING:
+    from mcp.types import ElicitRequestParams, ElicitResult
+    from mcp.types import Tool as McpToolDef
+
+    from omnigent.tools.mcp import McpServerConnection
+
 _logger = logging.getLogger(__name__)
+
+# The MCP SDK takes ~0.2s to import, so a runner loads it at its first MCP
+# connection (or inherits it from the zygote) instead of at every start.
+_MCP_CONNECTION_MODULE = "omnigent.tools.mcp"
+
+
+# Set once an import of that module has returned in this process. Its presence
+# in ``sys.modules`` is not enough: a module is listed there while it still runs.
+_mcp_connection_module_ready = False
+
+
+async def _server_connection_class() -> type[McpServerConnection]:
+    """Return :class:`McpServerConnection`, importing the MCP SDK off the loop if needed."""
+    global _mcp_connection_module_ready
+    if not _mcp_connection_module_ready:
+        # Overlapping first connections each wait here, on a worker thread.
+        await asyncio.to_thread(importlib.import_module, _MCP_CONNECTION_MODULE)
+        _mcp_connection_module_ready = True
+    connection_class: type[McpServerConnection] = sys.modules[
+        _MCP_CONNECTION_MODULE
+    ].McpServerConnection
+    return connection_class
 
 
 def _schema_requires_fields(params: ElicitRequestParams) -> bool:
@@ -287,6 +315,9 @@ class RunnerMcpManager:
         :returns: Async callback ``(session_id, params) →
             ElicitResult``.
         """
+        # Only called for a connection, whose class the SDK was imported for.
+        from mcp.types import ElicitResult
+
         server_client = self._server_client
 
         async def _elicit(
@@ -808,7 +839,7 @@ class RunnerMcpManager:
                 if server.connection is not None:
                     return
 
-                conn = McpServerConnection(
+                conn = (await _server_connection_class())(
                     config=server.config,
                     cwd=self._stdio_cwd,
                     elicitation_callback=self._build_elicitation_callback(),

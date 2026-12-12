@@ -32,7 +32,6 @@ from mcp.types import Tool as McpToolDef
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 
-from omnigent.runner import mcp_manager as _mcp_manager_module
 from omnigent.runner import mcp_metrics
 from omnigent.runner.mcp_manager import (
     _POOL_SPEC_CAPACITY,
@@ -135,7 +134,7 @@ def patch_connection(
             return await self._inner.call_tool(name, arguments)
 
     monkeypatch.setattr(
-        "omnigent.runner.mcp_manager.McpServerConnection",
+        "omnigent.tools.mcp.McpServerConnection",
         _PatchedConn,
     )
     # Tests script per-server behavior by mutating these dicts BEFORE
@@ -485,7 +484,7 @@ async def test_call_tool_connects_only_target_namespaced_server(
             calls.append((self._config.name, name, arguments))
             return "ok"
 
-    monkeypatch.setattr(_mcp_manager_module, "McpServerConnection", _TargetedConn)
+    monkeypatch.setattr("omnigent.tools.mcp.McpServerConnection", _TargetedConn)
 
     spec = _make_spec(_make_config("used"), _make_config("unused"))
     manager = RunnerMcpManager()
@@ -569,7 +568,7 @@ async def test_lru_eviction_at_pool_capacity(
             """Unused in this test but required by the interface."""
             return ""
 
-    monkeypatch.setattr(_mcp_manager_module, "McpServerConnection", _CountingConn)
+    monkeypatch.setattr("omnigent.tools.mcp.McpServerConnection", _CountingConn)
 
     manager = RunnerMcpManager()
     # Build capacity + 1 distinct specs (different server.name → different
@@ -627,7 +626,7 @@ async def test_prewarm_registers_without_connecting(
             """Unused in this test."""
             return ""
 
-    monkeypatch.setattr(_mcp_manager_module, "McpServerConnection", _CountingConn)
+    monkeypatch.setattr("omnigent.tools.mcp.McpServerConnection", _CountingConn)
 
     spec = _make_spec(_make_config("slow"))
     manager = RunnerMcpManager()
@@ -679,7 +678,7 @@ async def test_shutdown_cancels_in_flight_schema_connect(
             """Unused."""
             return ""
 
-    monkeypatch.setattr(_mcp_manager_module, "McpServerConnection", _HangingConn)
+    monkeypatch.setattr("omnigent.tools.mcp.McpServerConnection", _HangingConn)
 
     spec = _make_spec(_make_config("hangs"))
     manager = RunnerMcpManager()
@@ -731,7 +730,7 @@ async def test_evicted_spec_closes_late_completed_shared_connect(
         async def call_tool(self, name: str, arguments: dict[str, Any], **_kw: Any) -> str:
             return "ok"
 
-    monkeypatch.setattr(_mcp_manager_module, "McpServerConnection", _SlowConn)
+    monkeypatch.setattr("omnigent.tools.mcp.McpServerConnection", _SlowConn)
 
     spec = _make_spec(_make_config("shared"))
     server_hash = compute_server_hash(spec.mcp_servers[0])
@@ -785,7 +784,7 @@ async def test_shared_connect_survives_one_spec_eviction_while_referenced(
         async def call_tool(self, name: str, arguments: dict[str, Any], **_kw: Any) -> str:
             return "ok"
 
-    monkeypatch.setattr(_mcp_manager_module, "McpServerConnection", _SlowConn)
+    monkeypatch.setattr("omnigent.tools.mcp.McpServerConnection", _SlowConn)
 
     cfg_run = _make_config("shared")
     cfg_run.tools = ["run"]
@@ -879,7 +878,7 @@ async def test_stdio_cwd_threaded_to_connection(
             """Unused."""
             return ""
 
-    monkeypatch.setattr(_mcp_manager_module, "McpServerConnection", _CwdRecorder)
+    monkeypatch.setattr("omnigent.tools.mcp.McpServerConnection", _CwdRecorder)
 
     spec = _make_spec(_make_config("jira"))
     project = Path("/tmp/some-project-root")
@@ -923,3 +922,53 @@ def test_strip_mcp_tool_prefix_preserves_bare_double_underscore() -> None:
     assert _strip_mcp_tool_prefix("bare_name") == "bare_name"
     # Looks-like-prefix but only two parts: preserved.
     assert _strip_mcp_tool_prefix("mcp__missing_third") == "mcp__missing_third"
+
+
+@pytest.mark.asyncio
+async def test_server_connection_class_imports_the_mcp_sdk_off_the_loop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Overlapping first connections both wait for the import without holding the loop."""
+    import sys
+    import threading
+    import time
+
+    from omnigent.runner import mcp_manager
+    from omnigent.tools.mcp import McpServerConnection
+
+    connection_module = sys.modules[mcp_manager._MCP_CONNECTION_MODULE]
+    import_threads: list[bool] = []
+    import_lock = threading.Lock()
+
+    def _slow_import(name: str) -> object:
+        import_threads.append(threading.current_thread() is threading.main_thread())
+        # Like the module lock: a second importer waits for the first to finish.
+        with import_lock:
+            time.sleep(0.2)
+        return connection_module
+
+    monkeypatch.setattr(mcp_manager, "_mcp_connection_module_ready", False)
+    monkeypatch.setattr(mcp_manager.importlib, "import_module", _slow_import)
+
+    longest_gap = 0.0
+
+    async def _heartbeat() -> None:
+        nonlocal longest_gap
+        last = time.monotonic()
+        while True:
+            await asyncio.sleep(0.01)
+            now = time.monotonic()
+            longest_gap, last = max(longest_gap, now - last), now
+
+    heartbeat = asyncio.create_task(_heartbeat())
+    classes = await asyncio.gather(
+        mcp_manager._server_connection_class(), mcp_manager._server_connection_class()
+    )
+    heartbeat.cancel()
+
+    assert classes == [McpServerConnection, McpServerConnection]
+    assert import_threads == [False, False]
+    assert longest_gap < 0.15
+    # Once an import has returned, later lookups import nothing.
+    assert await mcp_manager._server_connection_class() is McpServerConnection
+    assert len(import_threads) == 2
