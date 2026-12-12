@@ -1161,3 +1161,30 @@ def test_status_probes_end_at_the_drain_and_health_deadlines(tmp_path) -> None:
     # The drain gives up as timed out, and an unanswered health check means roll back.
     assert timed_out is True and healthy is False
     assert drained < 4 and waited < 4, (drained, waited)
+
+
+def test_a_rollback_that_cannot_put_the_links_back_is_reported_as_failed(
+    system, tmp_path, monkeypatch
+) -> None:
+    install(system, tmp_path, "z")
+    install(system, tmp_path, "a")
+    real_replace = dogfood.os.replace
+    renames = {"allowed": 1}
+    link_names = {system.config.current, system.config.previous}
+
+    def replace(source, target) -> None:
+        # `current` moves to the new release, then every later link rename fails.
+        if Path(target) in link_names:
+            if renames["allowed"] == 0:
+                raise OSError(28, "No space left on device")
+            renames["allowed"] -= 1
+        real_replace(source, target)
+
+    monkeypatch.setattr(dogfood.os, "replace", replace)
+
+    assert update(system, tmp_path, "b") == 1
+
+    # The host starts on what `current` names: the new release, so it isn't rolled back.
+    assert links(system.config) == ("b", "z")
+    assert system.host_release == "b" * 12
+    assert dogfood.read_state(system.config)["last_update"]["result"] == "rollback failed"

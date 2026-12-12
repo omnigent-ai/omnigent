@@ -797,7 +797,8 @@ def restore(
     A rollback never reruns `host enable`: whatever made it fail (an expired sign-in,
     say) would fail the old release's enable too, and the unit file is still the old
     one. A failed stop or flip is logged, and the start runs anyway, so the host isn't
-    left stopped.
+    left stopped. It succeeds only if both links name the old releases again and the
+    host comes online.
     """
     if host_service_path(environ).exists():
         try:
@@ -808,6 +809,8 @@ def restore(
         switch_links(config, *links)
     except OSError as exc:
         runner.say(f"putting the links back failed: {exc!r}")
+    # What the links name now, whether or not that rename worked (they may never have moved).
+    links_restored = (resolve_link(config.current), resolve_link(config.previous)) == links
     try:
         start()
         healthy = wait_for_health(config, runner, environ, old_pid)
@@ -815,7 +818,10 @@ def restore(
         runner.say(f"starting the host failed: {exc!r}")
         return False
     runner.say("host is online" if healthy else "host did not come online in time")
-    return healthy
+    if not links_restored:
+        # The start still ran, but on whatever `current` names: not a rollback.
+        runner.say("the links weren't put back, so this isn't a rollback")
+    return healthy and links_restored
 
 
 def try_switch(
