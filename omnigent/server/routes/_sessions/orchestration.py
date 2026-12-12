@@ -17,7 +17,7 @@ import secrets
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, cast
 
 import httpx
 from fastapi import (
@@ -172,6 +172,7 @@ from omnigent.server.bundles import (
 )
 from omnigent.server.creation_logging import creation_metadata, creation_stage, session_created
 from omnigent.server.failed_status_diagnostics import failed_status_intake_attributes
+from omnigent.server.feature_flags import Feature, serving_feature_enabled
 from omnigent.server.host_registry import HostConnection, HostRegistry, RunnerExitReports
 from omnigent.server.managed_hosts import (
     MANAGED_REPO_LABEL_KEY,
@@ -2350,11 +2351,18 @@ def _subagent_costs_from_report(data: dict[str, Any]) -> dict[str, float]:
     return costs
 
 
+class _UsageWrite(NamedTuple):
+    """A native usage write: the row it read fresh and the ``session_usage`` it wrote."""
+
+    row: Conversation
+    usage: dict[str, Any]
+
+
 def _persist_native_cumulative_usage(
     session_id: str,
     data: dict[str, Any],
     conversation_store: ConversationStore,
-) -> float | None:
+) -> _UsageWrite | None:
     """
     Persist cumulative cost / token usage reported by a native harness.
 
@@ -2414,10 +2422,9 @@ def _persist_native_cumulative_usage(
     :param session_id: Session/conversation identifier, e.g. ``"conv_abc"``.
     :param data: The ``external_session_usage`` event ``data`` dict.
     :param conversation_store: Store for reading and writing ``session_usage``.
-    :returns: The session's cumulative priced cost in USD after this
-        update (for the caller to broadcast on a ``session.usage``
-        event), or ``None`` when the session is unpriced or no
-        cumulative field was present.
+    :returns: The session's freshly read row and the ``session_usage`` this
+        update wrote to it, or ``None`` when no cumulative field was present or
+        the session wasn't found.
     :raises OmnigentError: When a cumulative field is the wrong type.
     """
     cost = _coerce_cumulative_field(data, "cumulative_cost_usd", numeric=True)
@@ -2609,7 +2616,7 @@ def _persist_native_cumulative_usage(
     _set_usage_and_record_daily_cost(
         session_id, conv, current, max(0.0, new_cost - old_cost), conversation_store
     )
-    return _priced_cost_for_display(current)
+    return _UsageWrite(conv, current) if conv is not None else None
 
 
 async def _persist_external_session_usage(
@@ -2646,6 +2653,37 @@ async def _persist_external_session_usage(
     :returns: The persisted ``context_tokens`` when present, else ``None``.
     :raises OmnigentError: On missing / malformed fields.
     """
+    # Every report counts toward overlap, so a report that took the flag before a
+    # live change still sees the ones that didn't.
+    with _watching_overlapping_usage_reports(session_id) as report:
+        solo = serving_feature_enabled(Feature.SOLO_SESSION_USAGE_ROLLUP)
+        return await _persist_and_publish_external_usage(
+            session_id,
+            body,
+            conversation_store,
+            conv,
+            user_id,
+            host_installation_id,
+            report if solo else None,
+        )
+
+
+async def _persist_and_publish_external_usage(
+    session_id: str,
+    body: SessionEventInput,
+    conversation_store: ConversationStore,
+    conv: Conversation | None,
+    user_id: str | None,
+    host_installation_id: str | None,
+    report: _UsageReport | None,
+) -> int | None:
+    """
+    Do :func:`_persist_external_session_usage`'s work for one report.
+
+    :param report: This report's in-flight record (see
+        :func:`_watching_overlapping_usage_reports`), or ``None`` when
+        ``solo_session_usage_rollup`` was off as it started, so it reads its tree.
+    """
     raw_tokens = body.data.get("context_tokens")
     if raw_tokens is not None and (not isinstance(raw_tokens, int) or raw_tokens < 0):
         raise OmnigentError(
@@ -2677,9 +2715,8 @@ async def _persist_external_session_usage(
 
     # Native harnesses report cumulative cost / tokens (SET semantics) — distinct
     # from the Omnigent relay's per-response accumulation. Persist this session's
-    # own cumulative usage (its priced own-cost return is unused — the badge shows
-    # the subtree total computed below, not own cost).
-    await asyncio.to_thread(
+    # own cumulative usage; a solo session's roll-up below reuses what it wrote.
+    written = await asyncio.to_thread(
         _persist_native_cumulative_usage,
         session_id,
         body.data,
@@ -2727,19 +2764,12 @@ async def _persist_external_session_usage(
     superseded: set[str] = set()
 
     async def publish_now() -> None:
-        # The displayed cost is this session's SUBTREE total (itself + its
-        # sub-agents), matching the GET snapshot. A sub-agent persists its spend on
-        # its own child conversation, so broadcasting only this session's own cost
-        # would drop a parent's badge back to own-cost on every parent flush and
-        # hide in-flight sub-agent spend until the next child flush (the badge would
-        # oscillate own ⇄ subtree). For a childless session the subtree is just
-        # itself, so this equals own cost — one indexed tree query per flush. The
-        # caller's row supplies the root so the tree scan needs no extra row read.
+        # Publish the SUBTREE total, as the GET snapshot does: own cost alone would flip
+        # a parent's badge own ⇄ subtree. A solo root may reuse its own write; see
+        # :func:`_load_publish_rollup`.
+        own_write = written if report is not None and not report.overlapped else None
         subtree_usage, tree = await asyncio.to_thread(
-            load_session_usage_and_tree_usage,
-            session_id,
-            conversation_store,
-            root_conversation_id=root_conversation_id,
+            _load_publish_rollup, session_id, conversation_store, conv, own_write
         )
         subtree_cost = _priced_cost_for_display(subtree_usage)
         usage_by_model = _usage_by_model_for_display(subtree_usage)
@@ -2796,6 +2826,52 @@ async def _persist_external_session_usage(
     if not ran_now and (raw_tokens is not None or raw_window is not None):
         _publish_session_context(session_id, raw_tokens, raw_window)
     return raw_tokens
+
+
+def _load_publish_rollup(
+    session_id: str,
+    conversation_store: ConversationStore,
+    conv: Conversation | None,
+    written: _UsageWrite | None,
+) -> tuple[dict[str, Any], Sequence[Conversation | SpawnTreeUsage]]:
+    """
+    Load the subtree usage a usage flush publishes, and the tree it was summed from.
+
+    A top-level session with no sub-agents is its own whole spawn tree, so its
+    subtree total is the usage the flush just wrote. For that common case this
+    sums that usage after one indexed check for a child, instead of reading the
+    tree. Every other session takes the full tree read, and so do archived roots,
+    since a store may show archived rows only to their owner.
+
+    Sync (store reads); call via :func:`asyncio.to_thread`.
+
+    :param session_id: The reporting session, e.g. ``"conv_abc123"``.
+    :param conversation_store: Store to read from.
+    :param conv: The caller's row for the session, or ``None``; its root is the
+        full read's hint, verified against the tree it produces.
+    :param written: This flush's usage write. Its freshly read row's parent,
+        root and archived flag say whether the session is a childless root.
+        ``None`` when the flush wrote nothing, another report may have written
+        later, or ``solo_session_usage_rollup`` is off.
+    :returns: ``(usage, tree)``, as :func:`load_session_usage_and_tree_usage`
+        returns them.
+    """
+    if (
+        written is not None
+        and written.row.parent_conversation_id is None
+        and written.row.root_conversation_id == session_id
+        and not written.row.archived
+        and not conversation_store.list_child_conversation_ids_page(session_id, limit=1)
+    ):
+        own = SpawnTreeUsage(
+            id=session_id, parent_conversation_id=None, session_usage=written.usage
+        )
+        return _sum_subtree_usage([own], session_id), [own]
+    return load_session_usage_and_tree_usage(
+        session_id,
+        conversation_store,
+        root_conversation_id=conv.root_conversation_id if conv is not None else None,
+    )
 
 
 def _publish_session_context(
@@ -2859,6 +2935,46 @@ _SUBTREE_USAGE_ROLLUPS = TrailingBatchThrottle(
 # Per session, the context fields each running inline roll-up must not
 # overwrite. Entries live only while a roll-up runs.
 _superseded_context: WorkspaceScopedCache[str, list[set[str]]] = WorkspaceScopedCache()
+
+
+class _UsageReport:
+    """One usage report in flight; ``overlapped`` once another for its session runs too."""
+
+    __slots__ = ("overlapped",)
+
+    def __init__(self) -> None:
+        self.overlapped = False
+
+
+# Per session, the usage reports in flight on this process. Entries live only
+# while a report runs.
+_usage_reports_in_flight: WorkspaceScopedCache[str, list[_UsageReport]] = WorkspaceScopedCache()
+
+
+@contextlib.contextmanager
+def _watching_overlapping_usage_reports(session_id: str) -> Iterator[_UsageReport]:
+    """
+    Track one usage report for *session_id* until the block exits.
+
+    A report that starts while others for the session run marks them all, and
+    itself, as overlapped: another's write may land after its own, so none of
+    them can take its own write as the session's stored usage.
+
+    :param session_id: The reporting session, e.g. ``"conv_abc123"``.
+    :returns: A context manager yielding this report's :class:`_UsageReport`.
+    """
+    report = _UsageReport()
+    in_flight = _usage_reports_in_flight.setdefault(session_id, [])
+    for other in in_flight:
+        other.overlapped = True
+    report.overlapped = bool(in_flight)
+    in_flight.append(report)
+    try:
+        yield report
+    finally:
+        in_flight.remove(report)
+        if not in_flight:
+            _usage_reports_in_flight.pop(session_id, None)
 
 
 def _publish_subtree_costs_for_sessions(

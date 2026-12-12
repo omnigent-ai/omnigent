@@ -424,6 +424,44 @@ def test_automation_deferred_starts_follow_serving_capacity_unless_named(
     assert "automation_deferred_starts" not in flags.frontend_dict()
 
 
+@pytest.mark.parametrize(
+    ("override", "enabled"),
+    [
+        ("", False),
+        ("serving_capacity", True),
+        ("serving_capacity,-solo_session_usage_rollup", False),
+        ("solo_session_usage_rollup", True),
+    ],
+)
+def test_solo_session_usage_rollup_follows_serving_capacity_unless_named(
+    override: str, enabled: bool
+) -> None:
+    flags = resolve_feature_flags({FEATURES_ENV_VAR: override})
+
+    assert flags.enabled(Feature.SOLO_SESSION_USAGE_ROLLUP) is enabled
+    assert "solo_session_usage_rollup" not in flags.frontend_dict()
+
+
+def test_a_served_feature_is_off_outside_a_server_and_when_its_provider_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.server import feature_flags
+
+    feature = Feature.SOLO_SESSION_USAGE_ROLLUP
+    monkeypatch.setattr(feature_flags, "_serving_feature_flags", None)
+    assert feature_flags.serving_feature_enabled(feature) is False
+
+    served = resolve_feature_flags({FEATURES_ENV_VAR: "serving_capacity"})
+    monkeypatch.setattr(feature_flags, "_serving_feature_flags", lambda: served)
+    assert feature_flags.serving_feature_enabled(feature) is True
+
+    def failing() -> FeatureFlags:
+        raise RuntimeError("provider unavailable")
+
+    monkeypatch.setattr(feature_flags, "_serving_feature_flags", failing)
+    assert feature_flags.serving_feature_enabled(feature) is False
+
+
 def test_a_following_feature_on_automatic_takes_its_policys_new_value() -> None:
     # The followed feature turning on by default carries Automatic along, but not an explicit off.
     ramped = tuple(

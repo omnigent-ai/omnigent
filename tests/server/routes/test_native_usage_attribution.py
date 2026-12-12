@@ -631,6 +631,7 @@ async def test_flush_with_stale_row_keeps_monotonic_clamp(db_uri: str) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("solo_rollups_on")
 async def test_flush_with_supplied_row_skips_tree_root_rereads(db_uri: str) -> None:
     """The flush's read-only tree walks must reuse the supplied row's root.
 
@@ -648,6 +649,8 @@ async def test_flush_with_supplied_row_skips_tree_root_rereads(db_uri: str) -> N
 
     store = SqlAlchemyConversationStore(db_uri)
     conv = store.create_conversation(title="flush-reads", agent_id=_AGENT_ID)
+    # A sub-agent puts the flush on the tree path; a solo session reads no tree.
+    store.create_conversation(kind="sub_agent", parent_conversation_id=conv.id)
     row = store.get_conversation(conv.id)
     assert row is not None
 
@@ -1367,6 +1370,352 @@ async def test_a_newer_report_supersedes_only_the_context_fields_it_sent(
     await poll_until_async(lambda: _latest_costs(usage_events) == settled, timeout_s=budget(10))
     assert _context_values(usage_events, tree.leaf, "context_tokens") == tokens
     assert _context_values(usage_events, tree.leaf, "context_window") == windows
+
+
+def _serve_flags(monkeypatch: pytest.MonkeyPatch, features: str) -> None:
+    """Serve the flags a server started with ``OMNIGENT_FEATURES=<features>`` reads live."""
+    from omnigent.server.feature_flags import resolve_feature_flags
+
+    flags = resolve_feature_flags({"OMNIGENT_FEATURES": features})
+    monkeypatch.setattr("omnigent.server.feature_flags._serving_feature_flags", lambda: flags)
+
+
+@pytest.fixture
+def solo_rollups_on(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Turn on ``serving_capacity``, which the solo-session roll-up follows."""
+    _serve_flags(monkeypatch, "serving_capacity")
+
+
+def _conversation_child_checks(statements: list[str]) -> list[str]:
+    """Filter captured SQL to listings of one conversation's children."""
+    return [
+        normalized
+        for normalized in (" ".join(raw.split()) for raw in statements)
+        if "FROM conversations" in normalized
+        and "parent_conversation_id = " in normalized.split(" WHERE ", 1)[-1]
+    ]
+
+
+def _solo_root(store: SqlAlchemyConversationStore) -> str:
+    """A top-level session with no sub-agents and some prior spend."""
+    root = store.create_conversation(title="solo", agent_id=_AGENT_ID)
+    store.set_session_usage(
+        root.id,
+        {
+            "total_cost_usd": 1.0,
+            "input_tokens": 10,
+            "by_model": {"m1": {"input_tokens": 10, "total_cost_usd": 1.0}},
+        },
+    )
+    return root.id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("usage_read", [False, True], ids=["full-rows", "usage-read"])
+@pytest.mark.usefixtures("solo_rollups_on")
+async def test_a_childless_root_flush_publishes_its_own_usage_once(
+    db_uri: str,
+    usage_events: list[dict],
+    usage_read: bool,
+) -> None:
+    """A top-level session with no sub-agents publishes its own stored usage, in one event."""
+    store = _UsagePageStore(db_uri) if usage_read else SqlAlchemyConversationStore(db_uri)
+    root = _solo_root(store)
+
+    await _flush(store, root, {"cumulative_cost_usd": 4.5, "model": "m1", "context_tokens": 1234})
+
+    assert usage_events == [
+        {
+            "type": "session.usage",
+            "conversation_id": root,
+            "context_tokens": 1234,
+            "total_cost_usd": 4.5,
+            "usage_by_model": {"m1": {"input_tokens": 10, "total_cost_usd": 4.5}},
+        }
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("solo_rollups_on")
+async def test_a_childless_root_flush_reads_no_tree_and_no_extra_row(
+    db_uri: str,
+    usage_events: list[dict],
+) -> None:
+    """A top-level session with no sub-agents is its whole tree, so its flush lists no tree.
+
+    It sums the usage it just wrote, so its conversation point reads are still the
+    caller's row (read by ``_flush``) and the persist's fresh read.
+    """
+    store = SqlAlchemyConversationStore(db_uri)
+    root = _solo_root(store)
+
+    with _captured_sql(db_uri) as statements:
+        await _flush(store, root, {"cumulative_cost_usd": 4.5})
+
+    assert _conversation_tree_scans(statements) == []
+    assert len(_conversation_child_checks(statements)) == 1, statements
+    assert len(_conversation_point_reads(statements)) == 2, statements
+    assert [(e["conversation_id"], e["total_cost_usd"]) for e in usage_events] == [(root, 4.5)]
+
+
+@pytest.mark.asyncio
+async def test_a_childless_root_flush_with_default_flags_reads_its_tree(
+    db_uri: str,
+    usage_events: list[dict],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With the default flags, a solo session's flush lists its tree and checks for no child."""
+    _serve_flags(monkeypatch, "")
+    store = SqlAlchemyConversationStore(db_uri)
+    root = _solo_root(store)
+
+    with _captured_sql(db_uri) as statements:
+        await _flush(store, root, {"cumulative_cost_usd": 4.5})
+
+    assert len(_conversation_tree_scans(statements)) == 1, statements
+    assert _conversation_child_checks(statements) == [], statements
+    assert len(_conversation_point_reads(statements)) == 2, statements
+    assert [(e["conversation_id"], e["total_cost_usd"]) for e in usage_events] == [(root, 4.5)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("solo_rollups_on")
+async def test_a_root_whose_only_child_is_archived_still_sums_the_childs_spend(
+    db_uri: str,
+    usage_events: list[dict],
+) -> None:
+    """A root with any child, archived ones included, keeps the full tree read and its total."""
+    store = SqlAlchemyConversationStore(db_uri)
+    root = store.create_conversation(title="parent", agent_id=_AGENT_ID)
+    child = store.create_conversation(kind="sub_agent", parent_conversation_id=root.id)
+    store.set_session_usage(child.id, {"total_cost_usd": 2.0})
+    store.update_conversation(child.id, archived=True)
+
+    with _captured_sql(db_uri) as statements:
+        await _flush(store, root.id, {"cumulative_cost_usd": 1.0})
+
+    assert len(_conversation_tree_scans(statements)) == 1
+    assert [(e["conversation_id"], e["total_cost_usd"]) for e in usage_events] == [(root.id, 3.0)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("solo_rollups_on")
+async def test_racing_flushes_on_a_childless_root_settle_on_its_stored_total(
+    db_uri: str,
+    usage_events: list[dict],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two cost reports from one solo session at once leave its badge on the stored total."""
+    from tests._helpers.polling import poll_until_async
+    from tests.budgets import budget
+
+    clock = _frozen_rollups(monkeypatch)
+    store = SqlAlchemyConversationStore(db_uri)
+    root = _solo_root(store)
+
+    await asyncio.gather(
+        _flush(store, root, {"cumulative_cost_usd": 4.5}),
+        _flush(store, root, {"cumulative_cost_usd": 5.0}),
+    )
+    clock.now = 30.0
+    stored = _usage(store, root)["total_cost_usd"]
+    await poll_until_async(
+        lambda: _latest_costs(usage_events).get(root) == stored, timeout_s=budget(10)
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("solo_rollups_on")
+async def test_an_older_report_rolled_up_after_a_newer_one_shows_the_stored_total(
+    db_uri: str,
+    usage_events: list[dict],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A solo session's badge ends on its stored total when two reports' roll-ups cross.
+
+    The older report is slow between its write and its roll-up. Meanwhile a newer
+    report writes and rolls up, and the throttle's interval passes, so the older
+    report's roll-up runs inline last. Its badge must show the stored total, which
+    is the newer report's, not the cost the older report wrote.
+    """
+    import threading
+
+    from tests.budgets import budget
+
+    clock = _frozen_rollups(monkeypatch)
+    store = SqlAlchemyConversationStore(db_uri)
+    root = _solo_root(store)
+    entered, release = threading.Event(), threading.Event()
+    set_labels = store.set_labels
+    held: list[bool] = []
+
+    def hold_the_first_report(*args: Any, **kwargs: Any) -> Any:
+        # The step between a report's usage write and its roll-up.
+        if not held:
+            held.append(True)
+            entered.set()
+            assert release.wait(timeout=budget(10))
+        return set_labels(*args, **kwargs)
+
+    monkeypatch.setattr(store, "set_labels", hold_the_first_report)
+
+    older = asyncio.create_task(_flush(store, root, {"cumulative_cost_usd": 4.5}))
+    assert await asyncio.to_thread(entered.wait, budget(10))
+    await _flush(store, root, {"cumulative_cost_usd": 5.0})
+    assert _latest_costs(usage_events)[root] == 5.0
+    clock.now = 2.0  # past the newer roll-up's interval: the older one runs inline
+    release.set()
+    await older
+
+    assert _usage(store, root)["total_cost_usd"] == 5.0
+    assert _latest_costs(usage_events)[root] == 5.0
+
+
+@pytest.mark.asyncio
+async def test_a_report_made_after_the_flags_change_still_overrides_an_older_ones_total(
+    db_uri: str,
+    usage_events: list[dict],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A solo session's badge ends on its stored total when the flags change between reports.
+
+    The older report starts with ``serving_capacity`` on and is slow between its
+    write and its roll-up. The flags then go back to their defaults, and a newer
+    report writes and rolls up. The older report's roll-up runs inline last, and
+    its badge must show the newer report's stored total.
+    """
+    import threading
+
+    from tests.budgets import budget
+
+    _serve_flags(monkeypatch, "serving_capacity")
+    clock = _frozen_rollups(monkeypatch)
+    store = SqlAlchemyConversationStore(db_uri)
+    root = _solo_root(store)
+    entered, release = threading.Event(), threading.Event()
+    set_labels = store.set_labels
+    held: list[bool] = []
+
+    def hold_the_first_report(*args: Any, **kwargs: Any) -> Any:
+        # The step between a report's usage write and its roll-up.
+        if not held:
+            held.append(True)
+            entered.set()
+            assert release.wait(timeout=budget(10))
+        return set_labels(*args, **kwargs)
+
+    monkeypatch.setattr(store, "set_labels", hold_the_first_report)
+
+    older = asyncio.create_task(_flush(store, root, {"cumulative_cost_usd": 4.5}))
+    assert await asyncio.to_thread(entered.wait, budget(10))
+    _serve_flags(monkeypatch, "")
+    await _flush(store, root, {"cumulative_cost_usd": 5.0})
+    assert _latest_costs(usage_events)[root] == 5.0
+    clock.now = 2.0  # past the newer roll-up's interval: the older one runs inline
+    release.set()
+    await older
+
+    assert _usage(store, root)["total_cost_usd"] == 5.0
+    assert _latest_costs(usage_events)[root] == 5.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("solo_rollups_on")
+async def test_a_root_recreated_as_a_sub_agent_updates_its_new_parents_badge(
+    db_uri: str,
+    usage_events: list[dict],
+) -> None:
+    """A row read before a session was recreated under a parent can't hide the parent's spend.
+
+    The caller holds the session's row from when it was a top-level session. It is
+    then deleted and recreated, under the same id, as a parent's sub-agent. Its
+    report must roll up its new tree, so the parent's badge gains its spend.
+    """
+    from omnigent.server.routes._sessions.orchestration import (
+        _persist_external_session_usage,
+    )
+    from omnigent.server.schemas import SessionEventInput
+
+    store = SqlAlchemyConversationStore(db_uri)
+    session = _solo_root(store)
+    stale_row = store.get_conversation(session)
+    await store.delete_conversation(session)
+    parent = store.create_conversation(title="new parent", agent_id=_AGENT_ID)
+    store.set_session_usage(parent.id, {"total_cost_usd": 1.0})
+    store.create_conversation(
+        conversation_id=session, kind="sub_agent", parent_conversation_id=parent.id
+    )
+
+    await _persist_external_session_usage(
+        session,
+        SessionEventInput(type="external_session_usage", data={"cumulative_cost_usd": 2.0}),
+        store,
+        stale_row,
+    )
+
+    assert _latest_costs(usage_events) == {session: 2.0, parent.id: 3.0}
+
+
+def test_usage_reports_that_run_together_each_read_the_stored_total() -> None:
+    """A report started while another for its session runs marks both, and only those."""
+    from omnigent.server.routes._sessions.orchestration import (
+        _watching_overlapping_usage_reports,
+    )
+
+    with _watching_overlapping_usage_reports("conv_a") as first:
+        assert not first.overlapped
+        with _watching_overlapping_usage_reports("conv_b") as other_session:
+            assert not other_session.overlapped
+        assert not first.overlapped
+        # The earlier report may still write after the later one, so both read.
+        with _watching_overlapping_usage_reports("conv_a") as second:
+            assert first.overlapped and second.overlapped
+    with _watching_overlapping_usage_reports("conv_a") as later:
+        assert not later.overlapped
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("solo_rollups_on")
+async def test_a_first_sub_agent_added_during_a_roots_roll_up_reaches_its_badge(
+    db_uri: str,
+    usage_events: list[dict],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A root's first sub-agent, created as the root's roll-up publishes, reaches the root's badge.
+
+    The root's roll-up counted the root alone. The sub-agent's first report then
+    rolls the root up again, so the root's badge ends on both sessions' spend.
+    """
+    from tests._helpers.polling import poll_until_async
+    from tests.budgets import budget
+
+    clock = _frozen_rollups(monkeypatch)
+    store = SqlAlchemyConversationStore(db_uri)
+    root = _solo_root(store)
+    children: list[str] = []
+    from omnigent.server.routes import sessions as sessions_facade
+
+    recorder = sessions_facade.session_stream
+    publish = recorder.publish
+
+    def add_child_on_root_publish(session_id: str, event: dict) -> None:
+        if session_id == root and not children:
+            children.append(
+                store.create_conversation(kind="sub_agent", parent_conversation_id=root).id
+            )
+        publish(session_id, event)
+
+    monkeypatch.setattr(recorder, "publish", add_child_on_root_publish)
+
+    await _flush(store, root, {"cumulative_cost_usd": 4.5})
+    assert children and _latest_costs(usage_events)[root] == 4.5
+    await _flush(store, children[0], {"cumulative_cost_usd": 2.0})
+    clock.now = 30.0  # the child's roll-up, deferred behind the root's, runs
+    await poll_until_async(
+        lambda: _latest_costs(usage_events).get(root) == 6.5, timeout_s=budget(10)
+    )
+    assert _latest_costs(usage_events)[children[0]] == 2.0
+    assert load_session_usage(root, store)["total_cost_usd"] == 6.5
 
 
 @pytest.mark.asyncio
