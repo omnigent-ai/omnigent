@@ -400,6 +400,9 @@ def _forget_gh_accounts_if_loaded() -> None:
     github_resource = sys.modules.get("omnigent.runner.github_resource")
     if github_resource is not None:
         github_resource._forget_gh_accounts()
+    pr_resource = sys.modules.get("omnigent.runner.pr_resource")
+    if pr_resource is not None:
+        pr_resource.forget_read_budget()
 
 
 @pytest.fixture(autouse=True)
@@ -414,6 +417,18 @@ def _no_workspace_probe(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         "omnigent.host.daemon_lifecycle.probe_workspace_id", lambda url, **_kwargs: None
     )
+
+
+@pytest.fixture(autouse=True)
+def _no_serving_feature_flags(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Start each test outside a server, whose flags would be stamped on runner messages.
+
+    A server app records where it reads its flags process-wide, so one built by an
+    earlier test would otherwise stamp the messages a later test builds.
+    """
+    from omnigent.server import feature_flags
+
+    monkeypatch.setattr(feature_flags, "_serving_feature_flags", None)
 
 
 @pytest.fixture(autouse=True)

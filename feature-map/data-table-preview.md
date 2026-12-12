@@ -20,6 +20,7 @@ CSV, TSV, Excel (`.xlsx`) and Parquet files open as a read-only table in the fil
 ## How to get to it (user POV)
 
 - Files: open the Files panel, choose Explore or Changes, and select a `.csv`, `.tsv`, `.xlsx` or `.parquet` file.
+- Project Files and ticket uploads: open a CSV or TSV in the shared viewer. Preview shows the read-only table; Source shows the text. Download preserves the original file bytes.
 - Chat file link: click a link to a workspace data file in an agent's reply.
 - Deep link: open a conversation URL with `?file=results.csv`.
 - Tool row: click the path on an agent's Read, Write or Edit row for a data file, including one it just created; absolute paths open too.

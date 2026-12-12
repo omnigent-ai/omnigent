@@ -10,6 +10,8 @@ from typing import Any, TypeAlias, cast
 
 import yaml
 
+from omnigent.util import yaml_load
+
 from .datamodel import (
     AgentDef,
     ExecutorSpec,
@@ -109,7 +111,7 @@ def load_agent_def(
     if isinstance(path_or_dict, (str, Path)):
         path = Path(path_or_dict)
         with open(path) as f:
-            data = yaml.load(f, Loader=_OmnigentYamlLoader)
+            data = yaml_load.load(f, _OmnigentYamlLoader)
         instructions_root: Path | None = path.parent
     else:
         data = path_or_dict
@@ -828,6 +830,8 @@ def _parse_terminal_env_spec(data: YamlData | str | bool | None) -> TerminalEnvS
 
 
 def _parse_os_env_sandbox_spec(data: YamlData | str | bool | None) -> OSEnvSandboxSpec:
+    from .datamodel import parse_docker_build
+
     if isinstance(data, str):
         from .sandbox import _resolve_sandbox_type
 
@@ -924,6 +928,7 @@ def _parse_os_env_sandbox_spec(data: YamlData | str | bool | None) -> OSEnvSandb
     mask_paths_raw = data.get("mask_paths")
     return OSEnvSandboxSpec(
         type=sandbox_type,
+        docker_build=parse_docker_build(data.get("docker_build", False)),
         read_paths=data.get("read_paths"),
         write_paths=parsed_write_paths,
         write_files=(

@@ -193,7 +193,7 @@ try:
     )
     from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
     from omnigent.stores.host_store import HostStore
-    from omnigent.stores.memory_store.sqlalchemy_store import SqlAlchemyMemoryStore
+    from omnigent.stores.memory_store import create_memory_store
     from omnigent.stores.permission_store.sqlalchemy_store import (
         SqlAlchemyPermissionStore,
     )
@@ -241,7 +241,6 @@ try:
     permission_store = SqlAlchemyPermissionStore(DB_URI)
     policy_store = SqlAlchemyPolicyStore(DB_URI)
     project_store = SqlAlchemyProjectStore(DB_URI)
-    memory_store = SqlAlchemyMemoryStore(DB_URI)
     host_store = HostStore(DB_URI)
     scheduled_task_store = SqlAlchemyScheduledTaskStore(DB_URI)
 
@@ -255,6 +254,7 @@ try:
     from omnigent.spec import parse_default_policies, parse_server_llm
 
     cfg = load_server_config()
+    memory_store = create_memory_store(None, DB_URI, cfg.get("memory"))
     server_llm = parse_server_llm(cfg.get("llm"))
     routing_settings = parse_routing_settings(cfg.get("routing"))
     routing_backends = _build_routing_backends(cfg, server_llm, routing_settings)
