@@ -1351,11 +1351,11 @@ async def test_each_project_is_read_and_delivered_in_its_workspace_as_its_owner(
 
 
 @pytest.mark.asyncio
-async def test_each_turn_acts_as_its_author_at_their_level_when_delivered(
+async def test_delivered_turns_keep_their_author_but_use_the_roles_authority(
     board: _Board,
     tmp_path: Path,
 ) -> None:
-    """Delivered turns preserve their author and use current grants lowered by any level cap."""
+    """Input trust checks the author's grant, while an admitted turn uses its role's authority."""
     project = board.project()
     lead = board.lead(project)
     builder = board.role(project, "Builder")
@@ -1394,7 +1394,7 @@ async def test_each_turn_acts_as_its_author_at_their_level_when_delivered(
     assert [turn.user_id for turn in board.sent.turns] == [EDITOR]
     assert turn_level(board.factory, project, TurnActor(EDITOR)) == LEVEL_READ
     replied = await call("ticket_comment", EDITOR, ticket_id=ticket, text="Done.")
-    assert replied["isError"] and "Editor" in replied["result"]["output"]
+    assert not replied["isError"], replied
     assert not (await call("ticket_get", EDITOR, ticket_id=ticket))["isError"]
     # A cap lowers the level a turn acts at, and never raises it.
     assert turn_level(board.factory, project, TurnActor(OWNER, level_cap=LEVEL_EDIT)) == LEVEL_EDIT
@@ -3027,6 +3027,59 @@ async def test_an_expiring_reservation_does_not_discard_a_new_ticket(
     assert board.states(project, first["id"], "created") == [NOTIFICATION_SKIPPED]
     assert board.states(project, second["id"], "created") == [NOTIFICATION_SKIPPED]
     assert len(board.sent.turns) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "outage",
+    [SQLAlchemyError, envelope.EnvelopeCipherUnavailableError],
+    ids=["database", "cipher"],
+)
+async def test_an_expired_refused_digest_counts_once_its_receipt_outage_clears(
+    board: _Board, monkeypatch: pytest.MonkeyPatch, outage: type[Exception]
+) -> None:
+    """A receipt outage holds an expired digest pending; it counts once the receipt reads."""
+    from omnigent.stores.automatic_updates import parse_automatic_expiry
+
+    clock = [1_800_000_001]
+    monkeypatch.setattr(ticket_store, "now_epoch", lambda: clock[0])
+    project = board.project()
+    lead = board.lead(project)
+    ticket = tickets.create_ticket(board.factory, board.person(project), title="Receipt outage")
+    [source] = board.factory.tickets.list_events(project.id, ticket["id"]).items
+    board.factory.tickets.set_notification_state(
+        source, NOTIFICATION_DIGEST_PENDING, expected=NOTIFICATION_PENDING
+    )
+    batch = board.factory.tickets.reserve_notification_batch(
+        [source], session_id=lead, text=ticket_batch_turn([source])
+    )
+    assert batch is not None
+    board.sent.refused.add(lead)
+    worker = FactoryNotifications(board.factory, board.sent, clock=lambda: clock[0])
+    assert await worker._deliver_digest(project, batch, batch.input_id)
+    clock[0] += notifications.NO_ROUTER_MAX_AGE_SECONDS
+
+    receipt = board.factory.notification_input_saved
+    storage_down = [True]
+
+    def receipt_when_storage_is_up(*args: Any) -> bool:
+        if storage_down[0]:
+            raise outage("Receipt storage unavailable")
+        return receipt(*args)
+
+    monkeypatch.setattr(board.factory, "notification_input_saved", receipt_when_storage_is_up)
+    worker._attempted_batches.clear()
+    assert await worker._deliver_digest(project, batch, batch.input_id)
+    assert board.states(project, ticket["id"], "created") == [
+        ticket_store.NOTIFICATION_BATCH_PENDING
+    ]
+    assert parse_automatic_expiry(board.conversations.get_automatic_expiry(lead)).count == 0
+
+    storage_down[0] = False
+    worker._attempted_batches.clear()
+    assert not await worker._deliver_digest(project, batch, batch.input_id)
+    assert board.states(project, ticket["id"], "created") == [NOTIFICATION_SKIPPED]
+    assert parse_automatic_expiry(board.conversations.get_automatic_expiry(lead)).count == 1
 
 
 @pytest.mark.asyncio

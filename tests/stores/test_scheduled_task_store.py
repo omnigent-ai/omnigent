@@ -3818,9 +3818,38 @@ def test_uninitialized_discovery_pages_across_workspaces(store):
     assert store.list_uninitialized_tasks() == []
 
 
+def test_deleted_task_purge_pages_are_bounded_and_leave_other_claims_free(store, monkeypatch):
+    page = store._deleted_task_purge_batch_size
+    deleted = _due_task(store, "purged")
+    other = _due_task(store, "other")
+    for index in range(2 * page + 5):
+        store.create_run(_uid(f"purged-{index}"), deleted.id, "succeeded", index)
+    assert store.delete(deleted.id, drain_history=False)
+    assert len(store.list_runs(deleted.id)[0]) == page + 5
+    claim = {"next_run_at": deleted.next_run_at + 3600, "host_id": None, "lease_seconds": 120}
+    assert store.claim_scheduled_run(deleted, now=deleted.next_run_at, **claim) is None
+    original = store._purge_deleted_task_page
+    claimed = []
+
+    def claim_between_pages(task_id, *, after=None):
+        # Runs after a page commits, inside the draining delete below.
+        if after is not None and not claimed:
+            claimed.append(store.claim_scheduled_run(other, now=other.next_run_at, **claim))
+        return original(task_id, after=after)
+
+    monkeypatch.setattr(store, "_purge_deleted_task_page", claim_between_pages)
+    assert not store.delete(deleted.id)
+    assert claimed and claimed[0] is not None
+    assert store.get(deleted.id) is None
+    assert store.list_runs(deleted.id)[0] == []
+    assert not store.delete(deleted.id)
+    assert store.purge_deleted_tasks() is None
+    assert len(store.list_runs(other.id)[0]) == 1
+
+
 def test_interrupted_history_cleanup_resumes_without_losing_live_claim(store, monkeypatch):
     # Bounded retries must each make progress without purging an unfinished dispatch claim.
-    monkeypatch.setattr(store, "_cleanup_batch_size", 2)
+    monkeypatch.setattr(store, "_deleted_task_purge_batch_size", 2)
     with workspace_scope(31):
         task = _due_task(store, "cleanup")
         run = store.claim_scheduled_run(
@@ -3922,7 +3951,7 @@ def test_deleted_running_claim_expires_without_a_read(store, monkeypatch, fired_
 
 
 def test_deleted_cleanup_pages_past_live_claims_across_tasks(store, monkeypatch):
-    monkeypatch.setattr(store, "_cleanup_batch_size", 2)
+    monkeypatch.setattr(store, "_deleted_task_purge_batch_size", 2)
     retained = []
     for workspace in (31, 32):
         with workspace_scope(workspace):
@@ -3976,7 +4005,7 @@ def test_deleted_cleanup_passes_failing_task_and_retries_on_next_scan(
             tasks.append(task)
     cursor = None
     if resume:
-        monkeypatch.setattr(store, "_cleanup_batch_size", 1)
+        monkeypatch.setattr(store, "_deleted_task_purge_batch_size", 1)
         with workspace_scope(31):
             for index in range(2):
                 store.create_run(_uid(f"history-{index}"), tasks[0].id, "succeeded", index)

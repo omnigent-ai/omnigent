@@ -433,7 +433,26 @@ const sshHosts = createSshHostStore(() => path.join(app.getPath("userData"), "ss
   onChange: onSshDestinationChanged,
 });
 const workspaceSshForwards = createWorkspaceSshForwards();
-const sshTargetChecks = createSshTargetChecks({ record: sshHosts.record });
+// Servers the user let read session files over SSH, saved in settings.json.
+const sshFileAccessServers = (settings) =>
+  Array.isArray(settings.ssh_file_access_servers) ? settings.ssh_file_access_servers : [];
+const sshTargetChecks = createSshTargetChecks({
+  record: sshHosts.record,
+  isServerAllowed: (serverUrl) => {
+    try {
+      return sshFileAccessServers(loadSettings({ strict: true })).includes(serverUrl);
+    } catch {
+      return false;
+    }
+  },
+  allowServer: (serverUrl) => {
+    const settings = loadSettings({ strict: true });
+    const servers = sshFileAccessServers(settings);
+    if (servers.includes(serverUrl)) return;
+    settings.ssh_file_access_servers = [...servers, serverUrl];
+    saveSettings(settings);
+  },
+});
 // Preview identity proofs must not approve workspace file access.
 const sshPreviewDestinations = createSshHostStore(
   () => path.join(app.getPath("userData"), "ssh-preview-hosts.json"),
@@ -517,18 +536,21 @@ async function approveTrustedRemoteHost(win, serverUrl, hostId) {
  */
 async function approveSshTarget(win, serverUrl, alias) {
   if (!win || win.isDestroyed()) return null;
+  const { host } = new URL(serverUrl);
   const { response } = await dialog.showMessageBox(win, {
     type: "question",
     buttons: ["Not now", "Allow"],
     defaultId: 0,
     cancelId: 0,
-    message: `Read this session's files over SSH from "${alias}"?`,
+    message: `Read session files over SSH for ${host}?`,
     detail:
-      `${new URL(serverUrl).host} says this session's host runs on the SSH destination "${alias}". ` +
+      `Server: ${serverUrl}\n\n` +
+      `${host} says this session's host runs on the SSH destination "${alias}". ` +
       "Omnigent would connect with your SSH config and keys, check that the host is there, and read files from it directly instead of through the server.\n\n" +
-      `Allow only if you recognize "${alias}".`,
+      "Allow covers every SSH destination this server suggests from now on, so Omnigent won't ask again for it. To be asked again for its new hosts, remove it from ssh_file_access_servers in the app's settings.json.\n\n" +
+      "Allow only if you trust this server.",
   });
-  return response === 1;
+  return win.isDestroyed() || windows.get(win)?.serverUrl !== serverUrl ? null : response === 1;
 }
 
 function startArcaHostConnect(serverUrl, deps) {

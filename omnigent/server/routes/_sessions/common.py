@@ -95,6 +95,10 @@ _STOP_SESSION_TYPE: str = "stop_session"
 _RETRY_SESSION_TYPE: str = "retry_session"
 
 
+# Moves a native session's running tasks to the background (Claude Code's Ctrl+B).
+_RUN_IN_BACKGROUND_TYPE: str = "run_in_background"
+
+
 _EXTERNAL_ASSISTANT_MESSAGE_TYPE: str = "external_assistant_message"
 
 
@@ -596,6 +600,7 @@ CLIENT_SESSION_EVENT_TYPES: frozenset[str] = frozenset(ITEM_TYPE_TO_DATA_CLS.key
     _CLEAR_TYPE,
     _STOP_SESSION_TYPE,
     _RETRY_SESSION_TYPE,
+    _RUN_IN_BACKGROUND_TYPE,
     # The web posts this when the user closes its /btw side chat.
     _EXTERNAL_BTW_DISMISS_TYPE,
 }
@@ -991,6 +996,11 @@ _managed_launch_tasks: set[asyncio.Task[None]] = set()
 # session is bound, whichever replica its host tunnels to finishes the launch.
 # custom-lint: disable-next=workspace-scoped-cache -- set of Task objects
 _unbound_managed_launch_tasks: set[asyncio.Task[Any]] = set()
+# The subset server shutdown cancelled. Only these may hand their session to a host
+# they started; another caller's cancel (a scheduled run's registration timeout)
+# settles the launch itself.
+# custom-lint: disable-next=workspace-scoped-cache -- set of Task objects
+_shutdown_cancelled_managed_launch_tasks: set[asyncio.Task[Any]] = set()
 _MANAGED_LAUNCH_FAILURE_RECORD_TIMEOUT_S = 5.0
 
 
@@ -1295,6 +1305,7 @@ __all__ = [
     "_RUNNER_FORWARD_TIMEOUT",
     "_RUNNER_RELAY_READY_TIMEOUT_S",
     "_RUNNER_SESSION_INIT_TIMEOUT_S",
+    "_RUN_IN_BACKGROUND_TYPE",
     "_SERVER_STREAM_EVENT_ADAPTER",
     "_SESSION_STREAM_HEARTBEAT_INTERVAL_S",
     "_SESSION_TURN_END_HISTORY_LIMIT",
@@ -1358,6 +1369,7 @@ __all__ = [
     "_session_status_cache",
     "_session_terminal_pending_cache",
     "_session_turn_end_notifications",
+    "_shutdown_cancelled_managed_launch_tasks",
     "_unbound_managed_launch_tasks",
     "deny_sentinel",
     "get_server_host_registry",

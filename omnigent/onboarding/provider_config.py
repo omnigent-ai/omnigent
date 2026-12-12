@@ -45,8 +45,11 @@ never ``gemini``.
 
 from __future__ import annotations
 
+import copy
 import logging
 import os
+import threading
+import time
 from dataclasses import dataclass, field, replace
 from typing import Literal
 
@@ -593,23 +596,55 @@ def _config_path() -> str:
     return os.path.join(os.path.expanduser("~"), ".omnigent", "config.yaml")
 
 
+#: The last global config file parsed: ``(identity, mapping)``, where the identity is
+#: the file's path, inode, size, and modification and change times.
+_cached_config: tuple[tuple[str, int, int, int, int], dict[str, object]] | None = None
+_cached_config_lock = threading.Lock()
+#: File timestamps are coarse, so two quick same-size rewrites can share an
+#: identity. A file changed more recently than this is re-read on every call.
+_CONFIG_SETTLE_NS = 1_000_000_000
+
+
 def _load_config() -> dict[str, object]:
     """Load and parse the global config file.
+
+    Every policy-engine build and usage update calls this, on each turn and
+    tool call, so the parsed file is cached: while the file is unchanged, a
+    call costs one ``stat`` and a copy instead of a read and a YAML parse. An
+    edit applies on the next call. Each call returns its own deep copy, which
+    the caller may mutate.
 
     :returns: The parsed YAML mapping, or ``{}`` when the file is missing,
         empty, or unreadable.
     """
+    global _cached_config
     import yaml
 
     path = _config_path()
-    if not os.path.exists(path):
+    try:
+        # Read the clock before the stat: a slow parse must not make a snapshot
+        # that was unsettled when it was taken look settled.
+        checked_at_ns = time.time_ns()
+        stat = os.stat(path)
+    except OSError:
         return {}
+    identity = (path, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+    with _cached_config_lock:
+        cached = _cached_config
+    if cached is not None and cached[0] == identity:
+        return copy.deepcopy(cached[1])
     try:
         with open(path) as f:
             raw = yaml.safe_load(f) or {}
     except (OSError, yaml.YAMLError):
         return {}
-    return raw if isinstance(raw, dict) else {}
+    if not isinstance(raw, dict):
+        return {}
+    if checked_at_ns - max(stat.st_mtime_ns, stat.st_ctime_ns) < _CONFIG_SETTLE_NS:
+        return raw
+    with _cached_config_lock:
+        _cached_config = (identity, raw)
+    return copy.deepcopy(raw)
 
 
 def _expand(key: str, value: str) -> str:

@@ -18,6 +18,7 @@ from __future__ import annotations
 from typing import Any
 
 from omnigent.entities import NON_CONTENT_ITEM_TYPES, Agent, Conversation, ScheduledTask
+from omnigent.factory.slack_trigger import MANAGER_SENDER_FACTS_NOTE, factory_target
 from omnigent.stores.conversation_store import (
     FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY,
     FORK_SOURCE_LABEL_KEY,
@@ -56,11 +57,15 @@ def run_prompt_text(task: ScheduledTask) -> str:
     :param task: The task being fired.
     :returns: The task's prompt. A task with a source session sends its
         instructions as typed, e.g. ``"Do it"``, or :data:`SOURCE_RUN_OPENER`
-        when it has none.
+        when it has none. A Factory Slack manager's run also carries the sender
+        facts note, which its saved prompt doesn't hold.
     """
-    if task.source_session_id is None:
-        return task.prompt
-    return task.prompt.strip() or SOURCE_RUN_OPENER
+    text = task.prompt
+    if task.source_session_id is not None:
+        text = task.prompt.strip() or SOURCE_RUN_OPENER
+    if factory_target(task.prompt) is None:
+        return text
+    return f"{text.rstrip()}\n\n{MANAGER_SENDER_FACTS_NOTE}"
 
 
 def source_copy_title(source_title: str | None, name: str) -> str:

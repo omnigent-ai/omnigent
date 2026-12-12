@@ -56,6 +56,23 @@ describe("decodeFrame", () => {
 });
 
 describe("parseServerMessage", () => {
+  it("reads how new-tab requests ended, keeping only well-formed answers", () => {
+    const message = parseServerMessage(
+      JSON.stringify({
+        type: "state",
+        tab_id: "t1",
+        tabs: [],
+        opened_requests: { r1: "t1", r2: 7 },
+        failed_requests: ["r3", null],
+      }),
+    );
+
+    expect(message?.type === "state" && message.state.requests).toEqual({
+      opened: { r1: "t1" },
+      failed: ["r3"],
+    });
+  });
+
   it("reads state with defaults for missing fields", () => {
     expect(
       parseServerMessage(
@@ -87,12 +104,13 @@ describe("parseServerMessage", () => {
       type: "ready",
       readOnly: true,
       tabControls: false,
+      tabRequests: false,
     });
-    expect(parseServerMessage('{"type":"ready","read_only":false,"tab_controls":true}')).toEqual({
-      type: "ready",
-      readOnly: false,
-      tabControls: true,
-    });
+    expect(
+      parseServerMessage(
+        '{"type":"ready","read_only":false,"tab_controls":true,"tab_requests":true}',
+      ),
+    ).toEqual({ type: "ready", readOnly: false, tabControls: true, tabRequests: true });
     expect(parseServerMessage('{"type":"notice","message":"hi"}')).toEqual({
       type: "notice",
       message: "hi",

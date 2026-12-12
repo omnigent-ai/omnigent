@@ -198,6 +198,8 @@ function loadNavigationHarness({
   refusedChords = [],
   // macOS user defaults the shell reads, e.g. { DeveloperMode: true }.
   userDefaults = null,
+  // A createWorkspaceSshForwards() result to use instead of real SSH forwards.
+  workspaceSshForwards = null,
 } = {}) {
   const userData = fs.mkdtempSync(path.join(os.tmpdir(), "omnigent-navigation-test-"));
   if (savedServerUrl) {
@@ -777,6 +779,12 @@ function loadNavigationHarness({
 
   if (desktopOpenServer) {
     localRequires["./desktopOpenServer"] = { startDesktopOpenServer: desktopOpenServer };
+  }
+
+  if (workspaceSshForwards) {
+    localRequires["./workspaceSshForwards"] = {
+      createWorkspaceSshForwards: () => workspaceSshForwards,
+    };
   }
 
   if (sshPreviewVerification) {
@@ -7870,6 +7878,88 @@ describe("SSH connect IPC", () => {
       [...h.ipc.keys()].filter((channel) => /ssh/i.test(channel)),
       ["omnigent:ssh-connect"],
     );
+  });
+});
+
+describe("the SSH file access question", () => {
+  const server = "https://host.example/ml/omnigents";
+  // SSH would start here; failing it keeps the tests off the network.
+  const forwards = (tried = []) => ({
+    localSocket: async (destination) => {
+      tried.push(destination);
+      throw new Error("no SSH in tests");
+    },
+  });
+  const read = (h, hostId = "0123456789abcdef0123456789abcdef") =>
+    h.ipc.get("omnigent:workspace-socket-request")(
+      { sender: h.webContents, senderFrame: { url: server } },
+      {
+        hostId,
+        sshTarget: "devbox_alpha.ssh",
+        socketPath: "/tmp/omnigent-workspace-abc/workspace.sock",
+        path: "/omnigent.api.workspace.v1alpha1.WorkspaceService/ReadFile",
+        headers: {},
+        body: new Uint8Array(),
+      },
+    );
+  const savedSettings = (h) =>
+    fs.existsSync(h.settingsPath) ? JSON.parse(fs.readFileSync(h.settingsPath)) : {};
+
+  for (const [label, leave] of [
+    ["closed", (h) => (h.win.isDestroyed = () => true)],
+    ["moved to another server", (h) => h.api.setWindowServerUrl(h.win, "https://other.example/")],
+  ]) {
+    it(`saves nothing when Allow comes after its window ${label}`, async (t) => {
+      const h = loadNavigationHarness({ serverUrl: server, workspaceSshForwards: forwards() });
+      t.after(h.cleanup);
+      h.api.registerIpc();
+      const consent = Promise.withResolvers();
+      let asked = 0;
+      h.electron.dialog.showMessageBox = () => {
+        asked++;
+        return consent.promise;
+      };
+      const pending = read(h);
+      await until(() => asked === 1, "the question");
+      leave(h);
+      consent.resolve({ response: 1 });
+
+      await assert.rejects(pending, /not allowed/);
+      assert.equal(savedSettings(h).ssh_file_access_servers, undefined);
+    });
+  }
+
+  it("saves Allow for the server, asks none of its later hosts, and asks again once it is removed", async (t) => {
+    const tried = [];
+    const h = loadNavigationHarness({ serverUrl: server, workspaceSshForwards: forwards(tried) });
+    t.after(h.cleanup);
+    fs.writeFileSync(
+      h.settingsPath,
+      JSON.stringify({ ssh_file_access_servers: ["https://other.example/"] }),
+    );
+    h.api.registerIpc();
+    const questions = [];
+    let answer = 1;
+    h.electron.dialog.showMessageBox = async (_win, options) => {
+      questions.push([options.message, options.detail.split("\n")[0]]);
+      return { response: answer };
+    };
+
+    await assert.rejects(read(h, "a".repeat(32)));
+    assert.deepEqual(questions, [
+      ["Read session files over SSH for host.example?", `Server: ${server}`],
+    ]);
+    assert.deepEqual(savedSettings(h).ssh_file_access_servers, ["https://other.example/", server]);
+
+    await assert.rejects(read(h, "b".repeat(32)));
+    assert.equal(questions.length, 1, "the saved Allow covers the server's next host");
+    assert.deepEqual(tried, ["devbox_alpha.ssh", "devbox_alpha.ssh"], "each host is still probed");
+
+    fs.writeFileSync(h.settingsPath, JSON.stringify({ ssh_file_access_servers: [] }));
+    answer = 0;
+    await assert.rejects(read(h, "c".repeat(32)), /not allowed/);
+    assert.equal(questions.length, 2, "removing the server asks again, with no restart");
+    assert.equal(tried.length, 2, "and no SSH runs after Not now");
   });
 });
 

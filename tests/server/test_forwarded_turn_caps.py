@@ -673,7 +673,7 @@ async def test_saved_cap_survives_a_queue_restart_and_is_bound_before_dispatch(
     # A retried input is capped again when it is claimed, though its earlier end cleared the
     # cap; dropping the claim-time reservation would let the retry run uncapped.
     assert replica.transition_pending_input(sid, saved.id, expected="incomplete", status="failed")
-    assert await recovered.retry(sid)
+    assert (await recovered.retry(sid)).changed
     retried = StartupInputContext(
         app, Headers(), requester, saved.id, factory_level_cap=LEVEL_EDIT
     )
@@ -684,7 +684,7 @@ async def test_saved_cap_survives_a_queue_restart_and_is_bound_before_dispatch(
     # A winner whose cap can't be saved puts the unsent input back, so it fails cleanly
     # rather than looking sent and waiting out a receipt that never comes.
     assert replica.transition_pending_input(sid, saved.id, expected="incomplete", status="failed")
-    assert await recovered.retry(sid)
+    assert (await recovered.retry(sid)).changed
     store.set_labels(sid, {FORWARDED_INPUT_CAP_LABEL: "damaged"})
     with pytest.raises(OmnigentError, match="cannot be saved or read"):
         await retried.claim(SqlAlchemyConversationStore(db_uri), sid)
@@ -864,12 +864,16 @@ async def test_client_input_options_cannot_introduce_a_cap(capped_input):
         data={
             "role": "user",
             "content": [{"type": "input_text", "text": "Ordinary input"}],
-            "startup_options": {"factory_level_cap": LEVEL_EDIT},
+            "startup_options": {
+                "factory_level_cap": LEVEL_EDIT,
+                "factory_source_session_id": "a" * 32,
+            },
         },
     )
     inputs = ManagedStartupInputs(store, None)
     saved = await inputs.enqueue(sid, event, user_id=None, headers=Headers(), first=False)
     assert saved.data.startup_options.factory_level_cap is None
+    assert saved.data.startup_options.factory_source_session_id is None
     assert store.get_labels(sid, (FORWARDED_INPUT_CAP_LABEL,)) == {}
 
 
