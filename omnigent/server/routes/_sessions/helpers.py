@@ -286,6 +286,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _session_status_cache,
     _session_terminal_pending_cache,
     _session_turn_end_notifications,
+    _shutdown_cancelled_managed_launch_tasks,
     _unbound_managed_launch_tasks,
     build_policy_engine,
     deny_sentinel,
@@ -1220,6 +1221,41 @@ def _client_supplied_hook_elicitation_id(
     return raw
 
 
+#: The Claude permission hook mints this id from 128 random bits for each prompt
+#: and re-sends it only for that prompt, so a verdict stored under it answers it.
+_PER_PROMPT_ELICITATION_ID_RE = re.compile(r"^elicit_claude_[0-9a-f]{32}$")
+#: How long such a verdict stays adoptable without a fingerprint; a held poll
+#: cut by a stopping server re-parks within seconds.
+_UNFINGERPRINTED_VERDICT_MAX_AGE_S = 30.0
+
+
+def _verdict_proven_for_re_park(
+    tombstone: _PreResolvedHarnessElicitation,
+    elicitation_id: str,
+    request_fingerprint: str | None,
+) -> bool:
+    """
+    Whether a stored web verdict provably answers the re-parking prompt.
+
+    Equal fingerprints prove it. A server that never saw the prompt, because
+    the server holding it stopped, stores the verdict without a fingerprint;
+    a per-prompt id re-parked soon after still proves it, since no other
+    question carries that id.
+
+    :param tombstone: Verdict-carrying tombstone being consumed.
+    :param elicitation_id: The re-parking hook's id, e.g.
+        ``"elicit_claude_0f3a..."``.
+    :param request_fingerprint: Digest of the re-park's request params.
+    :returns: ``True`` when the verdict may be handed to the re-park.
+    """
+    if tombstone.request_fingerprint is not None:
+        return request_fingerprint == tombstone.request_fingerprint
+    return (
+        _PER_PROMPT_ELICITATION_ID_RE.fullmatch(elicitation_id) is not None
+        and time.time() - tombstone.created_at <= _UNFINGERPRINTED_VERDICT_MAX_AGE_S
+    )
+
+
 def _consume_pre_resolved_harness_elicitation(
     session_id: str,
     elicitation_id: str,
@@ -1233,14 +1269,15 @@ def _consume_pre_resolved_harness_elicitation(
         ``"elicit_codex_abc123"``.
     :param request_fingerprint: Digest of the consuming re-park's request
         params, e.g. a sha256 hex string. A verdict-carrying tombstone
-        is adopted ONLY on a proven same-question match: both sides
-        must carry a fingerprint and they must be equal. Any other
-        combination (either side ``None``, or a mismatch) fails closed
-        — the tombstone is dropped and the prompt is re-published — so
-        a stale approval can never gate a DIFFERENT question that
-        reused this id. Terminal-side tombstones (``result is None``)
-        skip the check: adopting one only fail-asks, and their producer
-        has no params to fingerprint.
+        is adopted ONLY on a proven same-question match: equal
+        fingerprints, or no tombstone fingerprint for a per-prompt
+        Claude hook id within a short window (see
+        :func:`_verdict_proven_for_re_park`). Anything else fails
+        closed — the tombstone is dropped and the prompt is
+        re-published — so a stale approval can never gate a DIFFERENT
+        question that reused this id. Terminal-side tombstones
+        (``result is None``) skip the check: adopting one only
+        fail-asks, and their producer has no params to fingerprint.
     :returns: The consumed tombstone when one matched this session
         (its ``result`` carries the web verdict to honor, or ``None``
         for a terminal-side resolution), or ``None`` when nothing was
@@ -1253,18 +1290,16 @@ def _consume_pre_resolved_harness_elicitation(
     if tombstone.session_id != session_id:
         _harness_pre_resolved_elicitations[elicitation_id] = tombstone
         return None
-    if tombstone.result is not None and (
-        tombstone.request_fingerprint is None
-        or request_fingerprint is None
-        or tombstone.request_fingerprint != request_fingerprint
+    if tombstone.result is not None and not _verdict_proven_for_re_park(
+        tombstone, elicitation_id, request_fingerprint
     ):
         # A verdict is replayed only on a proven same-question match.
         # A differing fingerprint means the id was reused by a LATER,
-        # different question; a missing fingerprint on either side
-        # means the match cannot be proven (e.g. the gap path found no
-        # valid pending prompt to digest). Both fail closed: drop the
-        # tombstone and let the new prompt be published — the safe cost
-        # is one re-ask, never a stale approval gating a new question.
+        # different question; an unproven match (e.g. the gap path found
+        # no valid pending prompt to digest, for an id that can recur)
+        # fails closed too: drop the tombstone and let the new prompt be
+        # published — the safe cost is one re-ask, never a stale
+        # approval gating a new question.
         return None
     return tombstone
 
@@ -7595,6 +7630,7 @@ def _start_managed_launch_task(
     tracker: ManagedLaunchTracker,
     startup: ManagedStartupInputs | None,
     held_runner_id: str | None = None,
+    sandbox_profiles: Any = None,
 ) -> asyncio.Task[None]:
     """
     Run a managed launch in the background, failing saved inputs it can't deliver.
@@ -7612,6 +7648,9 @@ def _start_managed_launch_task(
         server has none.
     :param held_runner_id: The claim a move holds on the session's runner
         while this launch provisions, released if shutdown abandons it.
+    :param sandbox_profiles: The server's sandbox-profile catalog. A session
+        that shutdown hands to its started host is bound with its profile, as
+        the launch's own bind does. ``None`` when profiles are off.
     :returns: The launch task.
     """
     # Read before the launch settles, which forgets a superseded entry.
@@ -7713,13 +7752,68 @@ def _start_managed_launch_task(
             return None
         return lambda: startup.record_launch_failure(session_id, reason, **move_kwargs)
 
+    async def hand_off_to_sandbox_host(conv: Conversation) -> bool:
+        """
+        Bind the session to the host its launch started; return whether it did.
+
+        That host can still connect once this server is gone, and the replica it
+        connects to starts the runner of a bound session whose startup is pending,
+        so a launch only shutdown stopped needn't fail. A launch that already
+        failed has torn its host down. A move keeps its own settlement: its claim
+        and its earlier binding are the move's to settle.
+        """
+        if launch_task not in _shutdown_cancelled_managed_launch_tasks:
+            return False
+        if entry is None or entry.handoff_host is None or entry.error is not None:
+            return False
+        if held_runner_id is not None or conv.archived:
+            return False
+        host_id, workspace = entry.handoff_host
+
+        def bind() -> None:
+            snapshot = (
+                sandbox_profiles.get_session_snapshot(session_id)
+                if sandbox_profiles is not None
+                else None
+            )
+            if snapshot is None:
+                bound = conversation_store.set_host_id(session_id, host_id, workspace)
+            else:
+                conversation_store.bind_profiled_host(session_id, host_id, workspace, snapshot)
+                bound = conversation_store.get_conversation(session_id)
+            if bound is not None:
+                _drop_claude_launch_args_from_another_host(conversation_store, bound)
+
+        try:
+            await asyncio.to_thread(bind)
+        except Exception:  # noqa: BLE001 — failing the launch is still the fallback.
+            _logger.warning(
+                "Shutdown could not hand session %s's managed launch to host %s",
+                session_id,
+                host_id,
+                exc_info=True,
+            )
+            return False
+        entry.host_id = host_id
+        entry.bound.set()
+        _logger.info(
+            "Shutdown handed session %s's managed launch to host %s; the replica the host "
+            "connects to starts its runner",
+            session_id,
+            host_id,
+        )
+        return True
+
     async def record_unbound_launch_failure() -> None:
         # Shutdown gave up on the launch. Bound, the host's replica finishes
-        # it; unbound, no replica can, so fail the saved inputs rather than
-        # leave them pending with nothing to deliver them.
+        # it. Unbound, a host the launch already started takes the session;
+        # otherwise no replica can finish it, so fail the saved inputs rather
+        # than leave them pending with nothing to deliver them.
         assert startup is not None
         conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
         if conv is not None and conv.host_id is None:
+            if await hand_off_to_sandbox_host(conv):
+                return
             await startup.record_launch_failure(
                 session_id,
                 "the server shut down before the sandbox finished launching",
@@ -7762,6 +7856,7 @@ def _start_managed_launch_task(
     _unbound_managed_launch_tasks.add(launch_task)
     launch_task.add_done_callback(_managed_launch_tasks.discard)
     launch_task.add_done_callback(_unbound_managed_launch_tasks.discard)
+    launch_task.add_done_callback(_shutdown_cancelled_managed_launch_tasks.discard)
     return launch_task
 
 
@@ -7774,8 +7869,9 @@ async def cancel_managed_launch_tasks(drain_s: float = 0.0) -> None:
     belongs to, so its sandbox never serves it and its saved messages are
     never delivered. Once bound, whichever replica the host tunnels to
     starts the runner and delivers them, so only the bind is waited for.
-    A launch still unbound after *drain_s* is cancelled and records itself
-    failed. Cancellation stops the TASK only — an already-provisioned
+    A launch still unbound after *drain_s* is cancelled: one whose host has
+    already started binds the session to that host, and any other records
+    itself failed. Cancellation stops the TASK only — an already-provisioned
     sandbox is reaped by the provider lifetime cap.
 
     :param drain_s: Longest wait for unbound launches, in seconds — the
@@ -7804,6 +7900,7 @@ async def cancel_managed_launch_tasks(drain_s: float = 0.0) -> None:
         )
     tasks = list(_managed_launch_tasks)
     for task in tasks:
+        _shutdown_cancelled_managed_launch_tasks.add(task)
         task.cancel()
     await asyncio.gather(*tasks, return_exceptions=True)
 
