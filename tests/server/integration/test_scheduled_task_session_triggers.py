@@ -16,6 +16,7 @@ from omnigent.server.scheduled import session_triggers
 from omnigent.server.scheduled.session_triggers import EVENT_TRIGGER_RULE
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
 from tests.server.conftest import ControllableMockClient
 from tests.server.integration import test_scheduled_tasks_routes as routes_tests
 from tests.server.integration.test_scheduled_tasks_routes import (
@@ -240,3 +241,233 @@ async def test_prompt_text_cannot_pose_as_an_event_trigger(
     assert patched.status_code == 422, patched.text
     fetched = await client.get(f"/v1/scheduled-tasks/{task.json()['id']}", headers=_headers())
     assert fetched.json()["trigger_config"] is None
+
+
+async def test_continued_session_can_edit_only_its_own_omnigent_trigger_subscription(
+    client: httpx.AsyncClient, db_uri: str
+) -> None:
+    from omnigent.runner.identity import (
+        ORCHESTRATION_SOURCE_HEADER,
+        RUNNER_TUNNEL_TOKEN_HEADER,
+        token_bound_runner_id,
+    )
+
+    conversations = SqlAlchemyConversationStore(db_uri)
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    base_body = _trigger_body()
+    agent_id = str(base_body["agent_id"])
+    orch_conv = conversations.create_conversation(
+        agent_id=agent_id,
+        title="Orchestrator",
+        host_id=base_body.get("host_id"),
+        workspace=base_body.get("workspace"),
+    )
+    other_conv = conversations.create_conversation(
+        agent_id=agent_id,
+        title="Other session",
+        host_id=base_body.get("host_id"),
+        workspace=base_body.get("workspace"),
+    )
+    orch_token = "orch-runner-token"
+    other_token = "other-runner-token"
+    conversations.set_runner_id(orch_conv.id, token_bound_runner_id(orch_token))
+    conversations.set_runner_id(other_conv.id, token_bound_runner_id(other_token))
+    permissions.grant("alice@example.com", orch_conv.id, LEVEL_OWNER)
+    permissions.grant("alice@example.com", other_conv.id, LEVEL_OWNER)
+
+    created = await client.post(
+        "/v1/scheduled-tasks",
+        json=_trigger_body(
+            session_mode="continue",
+            session_id=orch_conv.id,
+            trigger_config={
+                "provider": "omnigent",
+                "events": ["turn.completed", "input.requested", "turn.failed"],
+            },
+        ),
+        headers=_headers(),
+    )
+    assert created.status_code == 200, created.text
+    task_id = created.json()["id"]
+
+    # The continued orchestrator session can mute and unmute sessions on its own trigger.
+    orch_headers = {
+        **_headers(),
+        ORCHESTRATION_SOURCE_HEADER: orch_conv.id,
+        RUNNER_TUNNEL_TOKEN_HEADER: orch_token,
+    }
+    muted = await client.patch(
+        f"/v1/scheduled-tasks/{task_id}/trigger-subscription",
+        json={"mute_session_ids": ["s_noisy_1", "s_noisy_2"]},
+        headers=orch_headers,
+    )
+    assert muted.status_code == 200, muted.text
+    body = muted.json()
+    assert body["trigger_config"]["muted_session_ids"] == ["s_noisy_1", "s_noisy_2"]
+    assert set(body["unmutable_events"]) == {"input.requested", "ticket.ask", "turn.failed"}
+
+    unmuted = await client.patch(
+        f"/v1/scheduled-tasks/{task_id}/trigger-subscription",
+        json={"unmute_session_ids": ["s_noisy_1"]},
+        headers=orch_headers,
+    )
+    assert unmuted.status_code == 200, unmuted.text
+    assert unmuted.json()["trigger_config"]["muted_session_ids"] == ["s_noisy_2"]
+
+    # It can narrow its trigger without approval, but not widen it back: dropping an
+    # event or adding a filter narrows; adding an event or clearing a filter widens.
+    narrowed = await client.patch(
+        f"/v1/scheduled-tasks/{task_id}/trigger-subscription",
+        json={"events": ["input.requested", "turn.failed"], "agent_ids": [agent_id]},
+        headers=orch_headers,
+    )
+    assert narrowed.status_code == 200, narrowed.text
+    for widening, field in (
+        ({"events": ["input.requested", "turn.failed", "turn.completed"]}, "events"),
+        ({"agent_ids": None}, "agent_ids"),
+        ({"agent_ids": [agent_id, "another-agent"]}, "agent_ids"),
+    ):
+        refused = await client.patch(
+            f"/v1/scheduled-tasks/{task_id}/trigger-subscription",
+            json=widening,
+            headers=orch_headers,
+        )
+        assert refused.status_code == 403, (widening, refused.text)
+        assert f"widen the trigger ({field})" in refused.text
+    kept = await client.get(f"/v1/scheduled-tasks/{task_id}", headers=_headers())
+    assert kept.json()["trigger_config"]["events"] == ["input.requested", "turn.failed"]
+    assert kept.json()["trigger_config"]["agent_ids"] == [agent_id]
+
+    # Another session owned by the same user cannot edit the orchestrator's subscription.
+    other_headers = {
+        **_headers(),
+        ORCHESTRATION_SOURCE_HEADER: other_conv.id,
+        RUNNER_TUNNEL_TOKEN_HEADER: other_token,
+    }
+    denied = await client.patch(
+        f"/v1/scheduled-tasks/{task_id}/trigger-subscription",
+        json={"mute_session_ids": ["s_x"]},
+        headers=other_headers,
+    )
+    assert denied.status_code == 403, denied.text
+
+    # An agent-marked request without X-Omnigent-Orchestration-Source is rejected.
+    missing_source = await client.patch(
+        f"/v1/scheduled-tasks/{task_id}/trigger-subscription",
+        json={"mute_session_ids": ["s_x"]},
+        headers={**_headers(), RUNNER_TUNNEL_TOKEN_HEADER: "fake-token"},
+    )
+    assert missing_source.status_code == 403, missing_source.text
+
+    # Disallowed fields (prompt, permission_mode, include_own_sessions) are rejected (422).
+    for forbidden_body in (
+        {"prompt": "escalate"},
+        {"permission_mode": "bypassPermissions"},
+        {"include_own_sessions": True},
+    ):
+        bad = await client.patch(
+            f"/v1/scheduled-tasks/{task_id}/trigger-subscription",
+            json=forbidden_body,
+            headers=orch_headers,
+        )
+        assert bad.status_code == 422, (forbidden_body, bad.text)
+
+    # A session_mode="new" event trigger cannot be edited by any agent session.
+    new_mode_task = await client.post(
+        "/v1/scheduled-tasks",
+        json=_trigger_body(session_mode="new"),
+        headers=_headers(),
+    )
+    assert new_mode_task.status_code == 200, new_mode_task.text
+    denied_new = await client.patch(
+        f"/v1/scheduled-tasks/{new_mode_task.json()['id']}/trigger-subscription",
+        json={"mute_session_ids": ["s_x"]},
+        headers=orch_headers,
+    )
+    assert denied_new.status_code == 403, denied_new.text
+
+    # A scheduled (rrule) automation is rejected (400) even by the owner directly.
+    sched = await client.post(
+        "/v1/scheduled-tasks",
+        json={
+            "name": "daily",
+            "prompt": "check",
+            "rrule": "FREQ=DAILY",
+            "agent_id": agent_id,
+        },
+        headers=_headers(),
+    )
+    assert sched.status_code == 200, sched.text
+    not_event = await client.patch(
+        f"/v1/scheduled-tasks/{sched.json()['id']}/trigger-subscription",
+        json={"mute_session_ids": ["s_x"]},
+        headers=_headers(),
+    )
+    assert not_event.status_code == 400, not_event.text
+
+
+async def test_a_subscription_update_merges_into_a_concurrent_edit(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    created = await client.post("/v1/scheduled-tasks", json=_trigger_body(), headers=_headers())
+    task_id = created.json()["id"]
+    url = f"/v1/scheduled-tasks/{task_id}/trigger-subscription"
+    update = SqlAlchemyScheduledTaskStore.update
+    raced: list[bool] = []
+
+    def racing_update(self, scheduled_task_id, **kwargs):  # type: ignore[no-untyped-def]
+        if not raced and "trigger_config" in kwargs:
+            # Another edit lands between the route's read and its write.
+            raced.append(True)
+            current = self.get(scheduled_task_id)
+            update(
+                self,
+                scheduled_task_id,
+                trigger_config={**current.trigger_config, "muted_session_ids": ["s_other"]},
+            )
+        return update(self, scheduled_task_id, **kwargs)
+
+    monkeypatch.setattr(SqlAlchemyScheduledTaskStore, "update", racing_update)
+    muted = await client.patch(url, json={"mute_session_ids": ["s_mine"]}, headers=_headers())
+    assert muted.status_code == 200, muted.text
+    assert muted.json()["trigger_config"]["muted_session_ids"] == ["s_mine", "s_other"]
+
+
+async def test_an_oversized_subscription_update_is_refused(client: httpx.AsyncClient) -> None:
+    created = await client.post(
+        "/v1/scheduled-tasks",
+        json=_trigger_body(
+            trigger_config={
+                **_TRIGGER,
+                "session_ids": [uuid.uuid4().hex for _ in range(128)],
+            }
+        ),
+        headers=_headers(),
+    )
+    assert created.status_code == 200, created.text
+    response = await client.patch(
+        f"/v1/scheduled-tasks/{created.json()['id']}/trigger-subscription",
+        json={"muted_session_ids": [uuid.uuid4().hex for _ in range(256)]},
+        headers=_headers(),
+    )
+    assert response.status_code == 400, response.text
+    assert "larger than" in response.text
+
+
+async def test_a_subscription_update_with_too_many_inputs_is_refused_before_merging(
+    client: httpx.AsyncClient,
+) -> None:
+    created = await client.post(
+        "/v1/scheduled-tasks", json=_trigger_body(trigger_config=_TRIGGER), headers=_headers()
+    )
+    assert created.status_code == 200, created.text
+    task_id = created.json()["id"]
+    # One ID repeated: the merged mute list would hold one entry, but the input is refused.
+    response = await client.patch(
+        f"/v1/scheduled-tasks/{task_id}/trigger-subscription",
+        json={"mute_session_ids": ["s1"] * 10_000},
+        headers=_headers(),
+    )
+    assert response.status_code in (400, 422), response.text
+    fetched = await client.get(f"/v1/scheduled-tasks/{task_id}", headers=_headers())
+    assert fetched.json()["trigger_config"].get("muted_session_ids") in (None, [])

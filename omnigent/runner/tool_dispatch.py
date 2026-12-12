@@ -507,6 +507,7 @@ _SCHEDULED_TASK_TOOLS = frozenset(
         "sys_scheduled_task_update",
         "sys_scheduled_task_delete",
         "sys_reminder_set",
+        "sys_trigger_subscription_update",
     }
 )
 
@@ -5687,6 +5688,19 @@ _SCHEDULED_TASK_UPDATE_FIELDS = (
     "workflow_id",
     "workflow_details",
 )
+# Fields sys_trigger_subscription_update forwards to trigger-subscription PATCH.
+_TRIGGER_SUBSCRIPTION_UPDATE_FIELDS = (
+    "events",
+    "agent_ids",
+    "project_ids",
+    "session_ids",
+    "created_by_session_id",
+    "labels",
+    "title_contains",
+    "muted_session_ids",
+    "mute_session_ids",
+    "unmute_session_ids",
+)
 _SCHEDULED_TASK_UUID_RE = re.compile(r"^[0-9a-fA-F]{32}$")
 # IDs a deployment allocates in another form, limited to characters safe in one path segment.
 _SCHEDULED_TASK_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
@@ -6167,6 +6181,48 @@ async def _execute_scheduled_task_tool(
                 json=payload,
                 timeout=30.0,
                 headers={**(mutation_headers or {}), "x-omnigent-automation-source": "agent"},
+            )
+        elif tool_name == "sys_trigger_subscription_update":
+            if conversation_id is None:
+                return json.dumps(
+                    {
+                        "error": f"{tool_name} requires a live session context so the server "
+                        "can bind the update to the trigger continuing this session"
+                    }
+                )
+            payload = {k: args[k] for k in _TRIGGER_SUBSCRIPTION_UPDATE_FIELDS if k in args}
+            if not payload:
+                return json.dumps(
+                    {
+                        "error": f"{tool_name}: provide at least one filter or mute field "
+                        "(e.g. mute_session_ids, unmute_session_ids, events, project_ids)"
+                    }
+                )
+            trigger_info = await get_server_info()
+            if (
+                trigger_info.status_code >= 400
+                or trigger_info.json().get("scheduled_task_session_triggers") is not True
+            ):
+                return json.dumps(
+                    {
+                        "error": f"{tool_name}: this server does not enable omnigent event "
+                        "triggers (scheduled_task_session_triggers)"
+                    }
+                )
+            task_id = args.get("scheduled_task_id")
+            task_url = _scheduled_task_url(task_id)
+            if task_url is None:
+                return json.dumps(
+                    {
+                        "error": f"{tool_name} requires a scheduled_task_id "
+                        "from sys_scheduled_task_list"
+                    }
+                )
+            resp = await server_client.patch(
+                f"{task_url}/trigger-subscription",
+                json=payload,
+                headers=mutation_headers,
+                timeout=30.0,
             )
         elif tool_name in ("sys_scheduled_task_update", "sys_scheduled_task_delete"):
             task_id = args.get("scheduled_task_id")
