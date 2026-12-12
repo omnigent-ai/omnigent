@@ -100,7 +100,7 @@ def publish_manager_checkpoint(app_state: Any, task: ScheduledTask, payload: Any
         return
     record = payload.get(RECOVERY_FIELD)
     if payload.get(INITIALIZING_FIELD) == task.id and isinstance(record, dict):
-        # Cleared with the marker once this start binds, so a retried start carries it too.
+        # Carried until this start binds, so a retried start carries it too.
         MANAGER_RECOVERY.set(recovery_note(record))
     target = factory_target(task.prompt)
     value = payload.get(CHECKPOINT_FIELD)
@@ -187,10 +187,12 @@ async def record_first_start_failure(app_state: Any, task: ScheduledTask, reason
 
 
 async def clear_manager_initializing(app_state: Any, task: ScheduledTask) -> None:
-    """Drop the first-start marker and its record once the first prompt is saved and bound."""
+    """Drop the first-start marker once the watcher's first prompt is saved and bound.
+
+    A saved Repair record stays on the link until a later Repair replaces it.
+    """
     from omnigent.factory.beta.slack_link import BINDING_KIND, CLAIM_KIND
     from omnigent.factory.beta.slack_manager import INITIALIZING_FIELD, START_FAILURE_FIELD
-    from omnigent.factory.beta.slack_recovery import RECOVERY_FIELD
 
     target = factory_target(task.prompt)
     factory = manager_factory(app_state, task)
@@ -202,7 +204,7 @@ async def clear_manager_initializing(app_state: Any, task: ScheduledTask) -> Non
             target[0],
             BINDING_KIND,
             target[1],
-            {INITIALIZING_FIELD: None, START_FAILURE_FIELD: None, RECOVERY_FIELD: None},
+            {INITIALIZING_FIELD: None, START_FAILURE_FIELD: None},
             claim_kind=CLAIM_KIND,
             expected_metadata={INITIALIZING_FIELD: task.id},
         )

@@ -136,11 +136,14 @@ def read_recovery_record(
     channel_id: str,
     stored: str | None,
     now: datetime,
+    *,
+    fallback: dict[str, Any],
 ) -> dict[str, Any] | None:
-    """Read the old manager's record, or ``None`` when it has no completed reply to read.
+    """Read the old manager's record, or ``None`` when its page shows nothing to carry.
 
-    Raises :class:`RecoveryUnreadable` when a completed reply exists but its record is
-    malformed, cut off by the page, or over the size cap.
+    With no completed reply, its sends are added to *fallback*. Raises
+    :class:`RecoveryUnreadable` when a completed reply exists but its record is malformed,
+    cut off by the page, or over the size cap.
     """
     page = conversations.list_items(session_id, limit=RECOVERY_PAGE_ITEMS, order="desc")
     items = page.data
@@ -156,7 +159,15 @@ def read_recovery_record(
     if reply is None:
         if page.has_more:
             raise RecoveryUnreadable("its last complete reply is too far back to read")
-        return None
+        sends = _deliveries(items, "", channel_id, now)
+        if not any(sends.values()):
+            return None
+        # Sends from a turn that never wrote its record are still never resent.
+        merged = {
+            name: list(dict.fromkeys([*fallback.get(name, []), *values]))
+            for name, values in sends.items()
+        }
+        return _capped({**fallback, **merged})
     turn_start = next(
         (
             index
@@ -171,6 +182,26 @@ def read_recovery_record(
     claimed = CHECKED_THROUGH_PATTERN.findall(text)[-1]
     checked_through = validated_checkpoint(claimed, stored, now)
     window = items[: len(items) if turn_start is None else turn_start]
+    return _capped(
+        {
+            "v": 1,
+            "complete": True,
+            "channel_id": channel_id,
+            "checked_through": checked_through,
+            "threads": _threads(text, channel_id),
+            **_deliveries(window, text, channel_id, now),
+        }
+    )
+
+
+def _capped(record: dict[str, Any]) -> dict[str, Any]:
+    if not recovery_fits(record):
+        raise RecoveryUnreadable("its record is over the size limit")
+    return record
+
+
+def _deliveries(window: list[Any], text: str, channel_id: str, now: datetime) -> dict[str, Any]:
+    """Forwarded, unknown-outcome and refused titles from the manager's own send calls."""
     outputs = {
         item.data.call_id: item.data.output
         for item in window
@@ -197,17 +228,7 @@ def read_recovery_record(
             lists[_send_outcome(outputs.get(data.call_id))].append(ts)
     cutoff = (now - REFUSAL_RETRY_WINDOW).timestamp()
     lists["failed"] = [ts for ts in lists["failed"] if float(ts) >= cutoff]
-    record = {
-        "v": 1,
-        "complete": True,
-        "channel_id": channel_id,
-        "checked_through": checked_through,
-        "threads": _threads(text, channel_id),
-        **{name: list(dict.fromkeys(values)) for name, values in lists.items()},
-    }
-    if not recovery_fits(record):
-        raise RecoveryUnreadable("its record is over the size limit")
-    return record
+    return {name: list(dict.fromkeys(values)) for name, values in lists.items()}
 
 
 def fallback_record(channel_id: str, stored: str | None, linked_at: Any) -> dict[str, Any]:
@@ -236,24 +257,26 @@ def recovery_note(record: dict[str, Any]) -> str:
     position = (
         f"CHECKED_THROUGH: {since}" if isinstance(since, str) else "No CHECKED_THROUGH was saved."
     )
-    if not record.get("complete") or not recovery_fits(record):
+    deliveries = (
+        f"Already forwarded; never resend: {_titles(record, 'sent')}\n"
+        "Outcome unknown; never resend, keep as DELIVERY_PENDING: "
+        f"{_titles(record, 'unknown')}\n"
+        "Refused; retry for up to 24 hours from each message timestamp: "
+        f"{_titles(record, 'failed')}"
+    )
+    if not recovery_fits(record):
+        body = f"{position}\nThe rest of the saved record was over its size limit."
+    elif not record.get("complete"):
         body = (
-            f"{position}\nIts tracked threads and delivery records couldn't be read; search "
-            "from that position and check your own sends before forwarding."
+            f"{position}\nIts tracked threads couldn't be read; search from that position "
+            f"and check your own sends before forwarding.\n{deliveries}"
         )
     else:
         threads = json.dumps(
             [entry for entry in record.get("threads", []) if isinstance(entry, dict)],
             separators=(",", ":"),
         ).replace("<", "\\u003c")
-        body = (
-            f"{position}\nSlack threads: {threads}\n"
-            f"Already forwarded; never resend: {_titles(record, 'sent')}\n"
-            "Outcome unknown; never resend, keep as DELIVERY_PENDING: "
-            f"{_titles(record, 'unknown')}\n"
-            "Refused; retry for up to 24 hours from each message timestamp: "
-            f"{_titles(record, 'failed')}"
-        )
+        body = f"{position}\nSlack threads: {threads}\n{deliveries}"
     return (
         "<omnigent-slack-recovery>\n"
         "The manager this one replaces was removed by Repair. This is the record the server "
@@ -267,15 +290,16 @@ def recovery_residual(record: dict[str, Any]) -> str:
     """What the owner sees after Repair: which deliveries to check by hand."""
     if not record.get("complete"):
         since = record.get("checked_through") or "the last hour"
-        return (
-            "This is not a full recovery: the replaced manager's tracked threads and delivery "
-            f"records couldn't be read. The new manager starts from {since}; check the Lead's "
-            "threads for anything it missed."
-        )
-    parts = [
-        f"Carried {len(record.get('threads', []))} tracked threads and "
-        f"{len(record.get('sent', []))} forwarded messages to the new manager."
-    ]
+        parts = [
+            "This is not a full recovery: the replaced manager's tracked threads and "
+            "delivery records couldn't be read. The new manager starts from "
+            f"{since}; check the Lead's threads for anything it missed."
+        ]
+    else:
+        parts = [
+            f"Carried {len(record.get('threads', []))} tracked threads and "
+            f"{len(record.get('sent', []))} forwarded messages to the new manager."
+        ]
     if record.get("unknown"):
         parts.append(
             "These deliveries have an unknown outcome and are not resent; check the Lead's "

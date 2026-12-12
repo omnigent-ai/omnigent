@@ -1285,10 +1285,21 @@ def _settle_and_read(
                     code=ErrorCode.CONFLICT,
                 )
     stored = payload.get(CHECKPOINT_FIELD)
+    # A saved record is newer than a watcher that never wrote its own, such as a replacement.
+    fallback = (
+        record
+        if record is not None
+        else fallback_record(payload["channel_id"], stored, payload.get("linked_at"))
+    )
     try:
         found = (
             read_recovery_record(
-                conversations, session_id, payload["channel_id"], stored, datetime.now(UTC)
+                conversations,
+                session_id,
+                payload["channel_id"],
+                stored,
+                datetime.now(UTC),
+                fallback=fallback,
             )
             if session is not None and session_id is not None and conversations is not None
             else None
@@ -1303,12 +1314,7 @@ def _settle_and_read(
                 guard=lambda current: _require_repair_snapshot(current, paused),
             )
         raise
-    if found is not None:
-        return found
-    # A replacement that never replied still owes the record it was started from.
-    if record is not None and payload.get(INITIALIZING_FIELD) == task.id:
-        return record
-    return fallback_record(payload["channel_id"], stored, payload.get("linked_at"))
+    return found if found is not None else fallback
 
 
 def _delete_watcher(

@@ -330,10 +330,8 @@ async def test_after_a_crash_a_later_repair_restores_one_watcher_from_the_saved_
         assert "Slack threads:" not in prompt.split("<omnigent-slack-recovery>")[1]
     else:
         _assert_full_record(prompt, residual, facts)
-    # Bound: the marker and its record are cleared, so later polls carry no record.
-    assert "slack_recovery" not in {
-        key for key, value in _binding_payload(app, project, binding["id"]).items() if value
-    }
+    # Bound: the marker is cleared, so later polls carry no record.
+    assert _binding_payload(app, project, binding["id"]).get("manager_initializing") is None
 
 
 @pytest.mark.asyncio
@@ -600,3 +598,52 @@ async def test_the_record_is_read_from_one_fixed_size_page(
     repaired = await _repair(client, project, binding)
     assert repaired.status_code == 200, repaired.text
     assert pages == [(RECOVERY_PAGE_ITEMS, "desc", None)]
+
+
+@pytest.mark.asyncio
+async def test_sends_from_a_poll_that_never_wrote_its_record_are_carried(
+    make: Any,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """No completed reply, but the turn's own sends still reach the replacement."""
+    fake = _fake_launcher()
+    app, client, project, binding, watcher = await _old_watcher(make, fake, monkeypatch)
+    sent, unknown = _ts(400), _ts(300)
+    app.state.factory.conversation_store.append(
+        watcher.session_id,
+        [
+            _message("user", "Poll Slack."),
+            *_send("call_sent", sent, json.dumps({"queued": True})),
+            *_send("call_unknown", unknown, None),
+        ],
+    )
+    repaired = await _repair(client, project, binding)
+    assert repaired.status_code == 200, repaired.text
+    residual = repaired.json()["manager_residual"]
+    assert residual.startswith("This is not a full recovery")
+    assert f"Slack {CHANNEL} {unknown}" in residual
+    _replacement, prompt = await _deliver(
+        app, repaired.json()["manager_task_id"], fake, monkeypatch
+    )
+    lines = prompt.splitlines()
+    assert next(line for line in lines if line.startswith("Already forwarded")).endswith(sent)
+    assert next(line for line in lines if line.startswith("Outcome unknown")).endswith(unknown)
+
+
+@pytest.mark.asyncio
+async def test_a_bound_replacement_that_never_replied_is_repaired_from_the_same_record(
+    make: Any,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The record outlives the replacement's bind until that replacement writes its own."""
+    fake = _fake_launcher()
+    app, client, project, binding, watcher = await _old_watcher(make, fake, monkeypatch)
+    facts = _seed_record(app, watcher.session_id)
+    first = await _repair(client, project, binding)
+    assert first.status_code == 200, first.text
+    replacement, _prompt = await _deliver(app, first.json()["manager_task_id"], fake, monkeypatch)
+    _finish_runs(app, replacement.id)
+    repaired = await _repair(client, project, binding)
+    assert repaired.status_code == 200, repaired.text
+    _second, prompt = await _deliver(app, repaired.json()["manager_task_id"], fake, monkeypatch)
+    _assert_full_record(prompt, repaired.json()["manager_residual"], facts)
