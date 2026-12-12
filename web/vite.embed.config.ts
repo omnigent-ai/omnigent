@@ -216,14 +216,22 @@ function resolveExternalCjsRequire(externals: readonly string[]): Plugin {
   };
 }
 
-// The host's process shim can make rspack miscompile Monaco's guarded Node
-// detection. Resolve the browser-only embed's process reference before rebundling.
+// The host's process shim can make rspack miscompile Monaco's guarded Node detection,
+// and xterm's `"title" in process` reads the shim as Node (so isMac is false).
+// Resolve the browser-only embed's process reference in those modules before rebundling.
+const BROWSER_PLATFORM_MODULE_SUFFIXES = [
+  "/monaco-editor/esm/vs/base/common/platform.js",
+  // xterm's core and its WebGL addon each inline their own copy of the Node check.
+  "/@xterm/xterm/lib/xterm.mjs",
+  "/@xterm/addon-webgl/lib/addon-webgl.mjs",
+];
+
 export function forceMonacoBrowserPlatform(): Plugin {
   return {
     name: "force-monaco-browser-platform",
     enforce: "pre",
     transform(code, id) {
-      if (!id.endsWith("/monaco-editor/esm/vs/base/common/platform.js")) return;
+      if (!BROWSER_PLATFORM_MODULE_SUFFIXES.some((suffix) => id.endsWith(suffix))) return;
       return transformWithOxc(code, id, {
         define: { process: "undefined" },
         sourcemap: true,
