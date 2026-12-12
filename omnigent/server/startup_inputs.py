@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import math
 import random
 import re
 import time
@@ -76,6 +77,14 @@ _FAILED_INPUT_NOTE = (
 # echo, which never comes if the CLI takes it unrecorded (e.g. a TUI-only slash command).
 # Matches the in-memory pending-input TTL and restarts while the runner reports it held.
 _RECEIPT_TIMEOUT_S = 600.0
+# How long a submitted input still awaiting its echo holds back the saved inputs behind
+# it. After that they go out in order; its receipt watch still runs to _RECEIPT_TIMEOUT_S.
+_RECEIPT_HOLD_S = 30.0
+# "<item id>:<unix time>" of the input last submitted to a native harness, so its hold
+# survives a server restart. Written only with saved-message delivery on.
+SENT_AT_LABEL = "omnigent.startup.sent"
+# A stored send time may run this far ahead of this server's clock before it is rejected.
+_SEND_TIME_CLOCK_SKEW_S = 5.0
 _UNCONFIRMED_INPUT_NOTE = (
     "The agent never confirmed it received this message. Check the terminal; "
     "if the agent didn't act on it, send it again."
@@ -113,6 +122,23 @@ def _feature_enabled(app: Any, feature: Feature) -> bool:
     if flags is None:
         flags = resolve_feature_flags({})
     return flags.enabled(feature)
+
+
+def _persisted_send_time(raw_time: str) -> float | None:
+    """
+    A stored send time, or None when it is malformed or too far ahead of this clock.
+
+    A time ahead of this clock, within the skew allowance, is clamped to now so it
+    can't lengthen the hold.
+    """
+    try:
+        sent_at = float(raw_time)
+    except ValueError:
+        return None
+    now = time.time()
+    if not math.isfinite(sent_at) or sent_at > now + _SEND_TIME_CLOCK_SKEW_S:
+        return None
+    return min(sent_at, now)
 
 
 def _settled_startup(conv: Conversation) -> str | None:
@@ -339,6 +365,20 @@ def wake_startup_worker(host_id: str) -> None:
             entry[2].set()
 
 
+def _saved_input_waits_behind(items: list[ConversationItem], position: int) -> bool:
+    """Whether a saved input queued after *position* is waiting to go out."""
+    return any(item.status == "in_progress" for item in items[position + 1 :])
+
+
+def awaits_saved_echo(item: ConversationItem | None) -> bool:
+    """Whether *item* is a saved input that was submitted and still awaits its transcript echo."""
+    return (
+        item is not None
+        and item.status == "incomplete"
+        and item.response_id == PENDING_INPUT_RESPONSE_ID
+    )
+
+
 def session_inputs(app: Any) -> ManagedStartupInputs | None:
     """The queue for existing sessions, including deployments without managed launches."""
     return getattr(app.state, "session_inputs", None) or getattr(app.state, "startup_inputs", None)
@@ -473,6 +513,8 @@ class ManagedStartupInputs:
         self._runner_workers: dict[tuple[int, str], tuple[Any, asyncio.Task[None]]] = {}
         self._deliveries: dict[tuple[int, str], asyncio.Task[Any]] = {}
         self._receipt_watches: dict[tuple[int, str, str], asyncio.Task[None]] = {}
+        # When each submitted input still awaiting its echo was sent, for its hold.
+        self._sent_at: dict[tuple[int, str, str], float] = {}
         # Sessions without a managed host, each drained by its own task while it has inputs.
         self._drains: dict[tuple[int, str], tuple[asyncio.Task[None], asyncio.Event]] = {}
         #: The session access the server's projects confer. Saved inputs are delivered
@@ -1178,9 +1220,16 @@ class ManagedStartupInputs:
         if not self.drains_here(app, conv):
             return False
         wake = asyncio.Event()
+        # The send time is only written and read with saved-message delivery on.
+        drain_label_keys = (STARTUP_LABEL,)
+        if _feature_enabled(app, Feature.SAVED_MESSAGE_DELIVERY):
+            drain_label_keys = (STARTUP_LABEL, SENT_AT_LABEL)
         task = asyncio.create_task(
             self._drain(
-                app, key, wake, label_keys=(STARTUP_LABEL,) if label_keys is not None else None
+                app,
+                key,
+                wake,
+                label_keys=drain_label_keys if label_keys is not None else None,
             ),
             name=f"session-inputs-{session_id}",
         )
@@ -1204,6 +1253,7 @@ class ManagedStartupInputs:
             while True:
                 wake.clear()
                 delay: float | None = None
+                hold_end: float | None = None
                 base_seconds = 0.25
                 try:
                     conv = await asyncio.to_thread(
@@ -1228,26 +1278,33 @@ class ManagedStartupInputs:
                                 )
                             continue
                         await self._finish(session_id)
-                    head = next((item for item in items if item.status != "failed"), None)
-                    if head is None:
+                    if all(item.status == "failed" for item in items):
                         await self._finish(session_id)
                         # Stay registered so shutdown can join this task. An input
                         # saved after the last read wakes it for another pass.
                         if not await self.has_undelivered(session_id) and not wake.is_set():
                             return
                         continue
-                    if head.id != input_id:
-                        input_id = head.id
-                        attempts = 0
-                    if head.status == "in_progress" and (wait := self._closed_retry_wait(key)):
+                    deliver, hold_end = self._next_input(app, session_id, conv, items)
+                    if deliver is not None and deliver.id != input_id:
+                        input_id = deliver.id
+                        # Released past an unconfirmed input, the backoff keeps climbing.
+                        if not any(
+                            item.status == "incomplete" for item in items[: items.index(deliver)]
+                        ):
+                            attempts = 0
+                    if deliver is not None and (wait := self._closed_retry_wait(key)):
                         delay = wait
-                    elif head.status == "in_progress" and key not in self._deliveries:
-                        await self._deliver(app, session_id, head, label_keys=label_keys)
+                    elif deliver is not None and key not in self._deliveries:
+                        await self._deliver(app, session_id, deliver, label_keys=label_keys)
                         delay = self._closed_retry_wait(key) or None
+                        # The next input may go out when this submission's hold ends.
+                        if _feature_enabled(
+                            app, Feature.SAVED_MESSAGE_DELIVERY
+                        ) and _saved_input_waits_behind(items, items.index(deliver)):
+                            hold_end = self._hold_end(app, conv, deliver)
                     else:
-                        # Submitted and waiting for its receipt, or being delivered.
-                        if head.status == "incomplete":
-                            self._watch_receipt(session_id, head.id)
+                        # Held back by a submitted input awaiting its receipt, or being delivered.
                         base_seconds = 0.5
                 except Exception:
                     _logger.exception("Unable to deliver saved inputs for session %s", session_id)
@@ -1255,6 +1312,8 @@ class ManagedStartupInputs:
                 attempts += 1
                 if delay is None:
                     delay = retry_delay(attempts, base_seconds=base_seconds, max_seconds=30.0)
+                if hold_end is not None:
+                    delay = min(delay, max(0.0, hold_end - time.time()))
                 with contextlib.suppress(TimeoutError):
                     await asyncio.wait_for(wake.wait(), timeout=delay)
         finally:
@@ -1452,7 +1511,24 @@ class ManagedStartupInputs:
                         cleared_pending_id=pending_inputs.make_pending_id(session_id, item.id),
                     )
                 elif pending_id := response.get("pending_id"):
+                    sent_at = time.time()
+                    self._sent_at[(current_workspace_id(), session_id, item.id)] = sent_at
                     self._watch_receipt(session_id, item.id, str(pending_id))
+                    # Only with saved-message delivery: the flag-off path must add no write.
+                    if _feature_enabled(app, Feature.SAVED_MESSAGE_DELIVERY):
+                        try:
+                            await asyncio.to_thread(
+                                self.conversations.set_labels,
+                                session_id,
+                                {SENT_AT_LABEL: f"{item.id}:{sent_at}"},
+                            )
+                        except Exception:
+                            # The receipt watch and hold already run from memory.
+                            _logger.warning(
+                                "Unable to record the send time for session %s",
+                                session_id,
+                                exc_info=True,
+                            )
                 # A Stop committed during delivery must remain cancelled.
                 await asyncio.to_thread(
                     self.conversations.replace_label_if,
@@ -1699,7 +1775,50 @@ class ManagedStartupInputs:
             name=f"startup-input-receipt-{session_id}",
         )
         self._receipt_watches[key] = watch
-        watch.add_done_callback(lambda _done: self._receipt_watches.pop(key, None))
+
+        def forget(_done: asyncio.Task[None]) -> None:
+            self._receipt_watches.pop(key, None)
+            self._sent_at.pop(key, None)
+
+        watch.add_done_callback(forget)
+
+    def _next_input(
+        self, app: Any, session_id: str, conv: Conversation, items: list[ConversationItem]
+    ) -> tuple[ConversationItem | None, float | None]:
+        """
+        The saved input to deliver now, else when the submitted one holding the rest ends.
+
+        Inputs go out strictly in saved order, so a restart rebuilds receipts in the order
+        they were sent. A submitted input awaiting its echo holds back the inputs behind it
+        until its hold ends, after which they go out while its receipt watch carries on.
+        """
+        for position, item in enumerate(items):
+            if item.status == "failed":
+                continue
+            if item.status == "incomplete":
+                self._watch_receipt(session_id, item.id)
+                # Without saved-message delivery, nothing goes out past an unconfirmed input.
+                if not _feature_enabled(app, Feature.SAVED_MESSAGE_DELIVERY):
+                    return None, None
+                hold_end = self._hold_end(app, conv, item)
+                # With nothing queued behind it, the hold has nothing to release.
+                if hold_end is not None and _saved_input_waits_behind(items, position):
+                    return None, hold_end
+                continue
+            return item, None
+        return None, None
+
+    def _hold_end(self, app: Any, conv: Conversation, item: ConversationItem) -> float | None:
+        """When a submitted input awaiting its echo stops holding back the inputs behind it."""
+        sent_at = self._sent_at.get((current_workspace_id(), conv.id, item.id))
+        if sent_at is None and _feature_enabled(app, Feature.SAVED_MESSAGE_DELIVERY):
+            # After a restart only the input last sent has its send time recorded.
+            recorded_id, _, raw_time = (conv.labels.get(SENT_AT_LABEL) or "").partition(":")
+            if recorded_id == item.id:
+                sent_at = _persisted_send_time(raw_time)
+        if sent_at is None or time.time() - sent_at >= _RECEIPT_HOLD_S:
+            return None
+        return sent_at + _RECEIPT_HOLD_S
 
     async def _expire_unconfirmed(self, session_id: str, item_id: str, pending_id: str) -> None:
         """Fail a submitted input whose transcript echo never came, freeing the ones behind it."""

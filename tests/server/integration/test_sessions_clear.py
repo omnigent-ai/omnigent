@@ -45,6 +45,7 @@ from omnigent.server.routes.sessions import routes_core
 from omnigent.server.scheduled.dispatch_scheduler import StartupLease
 from omnigent.server.scheduled.fire import ClaimedRunExecutor, FireDeps
 from omnigent.server.scheduled.schedule import next_scheduled_time, timer_rule
+from omnigent.server.startup_inputs import SENT_AT_LABEL
 from omnigent.stores.conversation_store import (
     LOOP_TIMER_LABEL_KEY,
     LOOP_TIMER_SUPERSEDED_LABEL_KEY,
@@ -322,6 +323,28 @@ async def test_claude_sdk_clear_keeps_the_browser_tools_mode_without_the_header(
     fork = store.get_conversation(resp.json()["session_id"])
     assert fork is not None
     assert fork.labels["omnigent.browser_agent_tools"] == "on"
+
+
+async def test_claude_sdk_clear_leaves_the_send_time_with_the_source(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    live_runner: LiveRunner,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A submitted input's send time stays with the source; the fresh session starts clean."""
+    resolve_harness_as(monkeypatch, "claude-sdk")
+    store = SqlAlchemyConversationStore(db_uri)
+    source_id = await create_placed_session(client, store)
+    store.set_labels(source_id, {SENT_AT_LABEL: f"{uuid.uuid4().hex}:{time.time()}"})
+
+    resp = await client.post(
+        f"/v1/sessions/{source_id}/events", json={"type": "clear", "data": {}}
+    )
+
+    assert resp.status_code == 202, resp.text
+    fresh = store.get_conversation(resp.json()["session_id"])
+    assert fresh is not None
+    assert SENT_AT_LABEL not in fresh.labels
 
 
 async def test_claude_sdk_clear_keeps_the_browser_tools_mode_over_the_header(

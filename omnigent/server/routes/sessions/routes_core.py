@@ -6320,6 +6320,10 @@ def register_core_routes(
         )
 
         dropped_label_keys_set |= {FACTORY_STARTED_BY_LABEL_KEY, FACTORY_STOPPED_BY_LABEL_KEY}
+        # A send time belongs to the source's submitted input, which the new session lacks.
+        from omnigent.server.startup_inputs import SENT_AT_LABEL
+
+        dropped_label_keys_set.add(SENT_AT_LABEL)
         if launch_args_set:
             dropped_label_keys_set |= {
                 _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY,
