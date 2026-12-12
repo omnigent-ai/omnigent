@@ -142,6 +142,11 @@ class HostMaintenanceJanitor:
 
             return await _run_sync_stage(reap_orphaned_native_bridge_dirs)
 
+        async def _reap_codex_homes() -> object:
+            from omnigent.inner.codex_staging import reap_orphaned_codex_homes
+
+            return await _run_sync_stage(reap_orphaned_codex_homes)
+
         async def _sweep_snapshot_stores() -> object:
             from omnigent.host.workspace_git import snapshots
 
@@ -153,6 +158,7 @@ class HostMaintenanceJanitor:
                 ("codex_process_registry", _reconcile_codex_processes),
                 ("terminal_orphans", _reap_terminals),
                 ("native_bridge_orphans", _reap_native_bridge_dirs),
+                ("codex_home_orphans", _reap_codex_homes),
                 # Stores left by hosts that died, swept by live hosts too, not just at startup.
                 ("working_copy_snapshot_stores", _sweep_snapshot_stores),
             ),

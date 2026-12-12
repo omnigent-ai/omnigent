@@ -96,6 +96,8 @@ from .codex_staging import (
     codex_home_staging_root,
     link_codex_skills_dir,
     prepare_codex_skills_dir,
+    remove_codex_home,
+    write_codex_home_owner,
 )
 from .codex_worker import (
     BROKERED_CODEX_ALLOWED_ENV,
@@ -3385,6 +3387,11 @@ class _CodexAppServerSession:
         )
         home_stat = self._codex_home_dir.lstat()
         self._codex_home_identity = (home_stat.st_dev, home_stat.st_ino)
+        try:
+            # Lets a later sweep remove this home if the runner dies without closing it.
+            write_codex_home_owner(self._codex_home_dir)
+        except Exception:  # best-effort: a missing marker only delays the sweep
+            logger.warning("could not record the Codex home owner", exc_info=True)
         os.chmod(self._codex_home_dir, 0o700)
         home_stat = self._codex_home_dir.lstat()
         # Windows chmod cannot set POSIX modes; unsigned homes rely on per-user temp ACLs.
@@ -4029,7 +4036,7 @@ class _CodexAppServerSession:
                 current = self._codex_home_dir.lstat()
                 identity = (current.st_dev, current.st_ino)
                 if stat.S_ISDIR(current.st_mode) and identity == self._codex_home_identity:
-                    shutil.rmtree(self._codex_home_dir, ignore_errors=True)
+                    remove_codex_home(self._codex_home_dir)
             except OSError:
                 pass
             self._codex_home_dir = None
