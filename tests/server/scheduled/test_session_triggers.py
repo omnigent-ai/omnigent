@@ -8,6 +8,7 @@ IDs-only prompt a run sends.
 from __future__ import annotations
 
 import hashlib
+import time
 import uuid
 from collections.abc import Iterator
 from typing import Any
@@ -910,3 +911,35 @@ def test_apply_trigger_subscription_update_mutes_filters_and_rejects_disallowed_
         apply_trigger_subscription_update(
             base, {"muted_session_ids": ["s1"], "mute_session_ids": ["s2"]}
         )
+
+
+@pytest.mark.parametrize("moved", ["source", "destination"])
+def test_an_event_that_left_the_tasks_project_before_it_fired_is_not_delivered(
+    stores: _Stores, moved: str
+) -> None:
+    p_project, q_project = uuid.uuid4().hex, uuid.uuid4().hex
+    watcher = stores.session(project_id=p_project)
+    task = stores.task(session_mode="continue", session_id=watcher.id)
+    source = stores.session(project_id=p_project, title="P plans")
+    _notify("turn.completed", source.id, occurrence="r1")
+    [pending] = stores.tasks.list_pending_runs()
+    # Before the run fires, the source session moves to Q, or the task is rebound to Q.
+    if moved == "source":
+        stores.conversations.set_conversation_project(source.id, q_project)
+        stores.conversations.update_conversation(source.id, title="Q secrets")
+    else:
+        stores.tasks.update(task.id, session_id=stores.session(project_id=q_project).id)
+    claimed = stores.tasks.claim_pending_run(pending, now=int(time.time()), lease_seconds=60)
+    assert claimed is not None
+    claimed_task, run = claimed
+    with pytest.raises(session_triggers.EventOutOfScope):
+        render_event_prompt(
+            claimed_task.prompt, run.trigger_key, owner_user_id=ALICE, task=claimed_task
+        )
+    # Without the move the same run is delivered with its details.
+    stores.conversations.set_conversation_project(source.id, p_project)
+    stores.tasks.update(task.id, session_id=watcher.id)
+    fresh = stores.tasks.get(task.id)
+    assert fresh is not None
+    rendered = render_event_prompt(fresh.prompt, run.trigger_key, owner_user_id=ALICE, task=fresh)
+    assert f'"project_id": "{p_project}"' in rendered

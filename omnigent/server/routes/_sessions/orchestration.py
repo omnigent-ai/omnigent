@@ -8743,7 +8743,9 @@ async def _report_runner_turn_completed(
         return
     raw_id = response.get("id") if isinstance(response, dict) else None
     response_id = raw_id if isinstance(raw_id, str) and raw_id else None
-    session_triggers.notify("turn.completed", session_id, occurrence=response_id)
+    session_triggers.notify(
+        "turn.completed", session_id, occurrence=response_id, conversation=conv
+    )
 
 
 def _native_pane_harness(

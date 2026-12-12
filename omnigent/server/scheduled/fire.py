@@ -4074,17 +4074,25 @@ class ClaimedRunExecutor:
                         error_code="session_triggers_off",
                     )
                     return
-                # The run's key names its event; details are read now, as the owner.
-                task = replace(
-                    task,
-                    prompt=await asyncio.to_thread(
+                # The run's key names its event; details are read now, as the owner,
+                # once the event is checked to still be within the task's projects.
+                try:
+                    prompt = await asyncio.to_thread(
                         session_triggers.render_event_prompt,
                         task.prompt,
                         lease.run.trigger_key,
                         owner_user_id=task.user_id,
                         status_lookup=_session_status_from_cache,
-                    ),
-                )
+                        task=task,
+                    )
+                except session_triggers.EventOutOfScope as exc:
+                    await recorder.finish(
+                        "skipped",
+                        error=f"The event was not delivered: {exc}.",
+                        error_code="event_out_of_scope",
+                    )
+                    return
+                task = replace(task, prompt=prompt)
             if task.kind == "timer":
                 await _fire_timer(
                     self._deps,
