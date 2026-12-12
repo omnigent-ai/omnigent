@@ -1199,13 +1199,32 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
         if (remembered !== null) {
           snapshot = { status: 'live', items: remembered.items, nextCursor: remembered.nextCursor, updatedAt: remembered.readAt, error: null, cached: true };
         }
+        // Settled records only: a pending create is listed in the pending list, not in items.
         function shownItems() {
           return pendingWrites.reduce(function (items, write) {
-            return applyWriteToItems(items, write);
+            return write.kind === 'create' ? items : applyWriteToItems(items, write);
           }, baseItems);
         }
+        // The pending creates, with the value a queued replace or delete has left them at.
+        function shownPending() {
+          var entries = [];
+          pendingWrites.forEach(function (write) {
+            if (write.kind === 'create') {
+              entries.push({ id: write.id, value: write.item.value });
+            } else if (write.kind === 'replace') {
+              entries.forEach(function (entry) {
+                if (entry.id === write.id) entry.value = write.item.value;
+              });
+            } else {
+              entries = entries.filter(function (entry) {
+                return entry.id !== write.id;
+              });
+            }
+          });
+          return entries;
+        }
         function emit() {
-          snapshot = Object.assign({}, snapshot, { items: shownItems() });
+          snapshot = Object.assign({}, snapshot, { items: shownItems(), pending: shownPending() });
           var frozen = Object.freeze(Object.assign({}, snapshot));
           try {
             listener(frozen);

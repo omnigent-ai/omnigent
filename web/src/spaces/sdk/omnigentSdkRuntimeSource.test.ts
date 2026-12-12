@@ -1070,9 +1070,12 @@ describe("omnigent SDK runtime", () => {
       await vi.advanceTimersByTimeAsync(0);
 
       const write = client.data.collection("cards").create({ title: "New" });
-      const shown = snapshots.at(-1)?.items ?? [];
-      expect(shown.map((item) => item.value)).toEqual([{ title: "New" }, { title: "A" }]);
-      expect(shown[0]?.id.startsWith("pending-")).toBe(true);
+      // The pending create is listed apart from the settled records, so a typed listener never sees it in items.
+      const current = snapshots.at(-1);
+      expect(current?.items.map((item) => item.value)).toEqual([{ title: "A" }]);
+      expect(current?.pending).toEqual([
+        { id: expect.stringMatching(/^pending-/), value: { title: "New" } },
+      ]);
 
       respond(hostPort, {
         id: lastRequestId(hostPort),
@@ -1080,8 +1083,9 @@ describe("omnigent SDK runtime", () => {
         result: { id: "card-9", version: "1", value: { title: "New" } },
       });
       await write;
-      const settled = snapshots.at(-1)?.items ?? [];
-      expect(settled.map((item) => item.id)).toEqual(["card-9", "a"]);
+      const settled = snapshots.at(-1);
+      expect(settled?.items.map((item) => item.id)).toEqual(["card-9", "a"]);
+      expect(settled?.pending).toEqual([]);
     });
 
     const lastRequest = (method: string) => {
@@ -1100,7 +1104,7 @@ describe("omnigent SDK runtime", () => {
       await vi.advanceTimersByTimeAsync(0);
 
       const created = client.data.collection("cards").create({ title: "New" });
-      const pendingId = snapshots.at(-1)?.items[0]?.id ?? "";
+      const pendingId = snapshots.at(-1)?.pending?.[0]?.id ?? "";
       const replaced = client.data
         .collection("cards")
         .replace(pendingId, { title: "Edited" }, { ifVersion: "pending" });
@@ -1137,7 +1141,7 @@ describe("omnigent SDK runtime", () => {
       await vi.advanceTimersByTimeAsync(0);
 
       const created = client.data.collection("cards").create({ title: "New" });
-      const pendingId = snapshots.at(-1)?.items[0]?.id ?? "";
+      const pendingId = snapshots.at(-1)?.pending?.[0]?.id ?? "";
       const replaced = client.data
         .collection("cards")
         .replace(pendingId, { title: "Edited" }, { ifVersion: "pending" });
@@ -1167,7 +1171,7 @@ describe("omnigent SDK runtime", () => {
       await vi.advanceTimersByTimeAsync(0);
 
       const created = client.data.collection("cards").create({ title: "New" });
-      const pendingId = snapshots.at(-1)?.items[0]?.id ?? "";
+      const pendingId = snapshots.at(-1)?.pending?.[0]?.id ?? "";
       const replaced = client.data
         .collection("cards")
         .replace(pendingId, { title: "Edited" }, { ifVersion: "pending" });
@@ -1213,7 +1217,7 @@ describe("omnigent SDK runtime", () => {
       let queued: Promise<unknown> | null = null;
       let queuing = false;
       client.data.collection("cards").watch((snapshot) => {
-        const pending = snapshot.items.find((item) => item.id.startsWith("pending-"));
+        const pending = snapshot.pending?.find((item) => item.id.startsWith("pending-"));
         // Set before the call: the queued write re-enters this listener while the create is pending.
         if (pending && !queuing) {
           queuing = true;
@@ -1292,7 +1296,7 @@ describe("omnigent SDK runtime", () => {
       await vi.advanceTimersByTimeAsync(0);
 
       const created = client.data.collection("cards").create({ title: "New" });
-      const pendingId = snapshots.at(-1)?.items[0]?.id ?? "";
+      const pendingId = snapshots.at(-1)?.pending?.[0]?.id ?? "";
       const replaced = client.data
         .collection("cards")
         .replace(pendingId, { title: "Edited" }, { ifVersion: "pending" });
@@ -1314,6 +1318,77 @@ describe("omnigent SDK runtime", () => {
       answerLast("data.v1.delete", { ok: true, result: { id: "card-9", version: "2" } });
       await outcomes;
       expect(ids()).toEqual(["a"]);
+    });
+
+    it("never shows a pending create in items, so a typed listener reading each version is safe", async () => {
+      await pushEvent({ event: "space.push", live: true });
+      const seen: OmnigentWatchSnapshot[] = [];
+      client.data.collection("cards").watch((snapshot) => {
+        // Reads each settled record's version as the typed API promises; a pending create would fail here.
+        snapshot.items.forEach((item) => item.version.slice(0, 8));
+        seen.push(snapshot);
+      });
+      answerLatestList([{ id: "a", value: {}, version: "1" }]);
+      await vi.advanceTimersByTimeAsync(0);
+
+      const write = client.data.collection("cards").create({ title: "New" });
+      expect(seen.at(-1)?.items.map((item) => item.id)).toEqual(["a"]);
+      expect(seen.at(-1)?.pending).toHaveLength(1);
+      answerLast("data.v1.create", { ok: true, result: { id: "card-9", version: "1", value: {} } });
+      await write;
+      expect(seen.at(-1)?.pending).toEqual([]);
+    });
+
+    it("updates a pending create's value when a queued replace follows it, and removes it on a queued delete", async () => {
+      await pushEvent({ event: "space.push", live: true });
+      client.data.collection("cards").watch((snapshot) => snapshots.push(snapshot));
+      answerLatestList([{ id: "a", value: {}, version: "1" }]);
+      await vi.advanceTimersByTimeAsync(0);
+
+      const created = client.data.collection("cards").create({ title: "New" });
+      const pendingId = snapshots.at(-1)?.pending?.[0]?.id ?? "";
+      const replaced = client.data
+        .collection("cards")
+        .replace(pendingId, { title: "Edited" }, { ifVersion: "pending" });
+      expect(snapshots.at(-1)?.pending).toEqual([{ id: pendingId, value: { title: "Edited" } }]);
+      expect(snapshots.at(-1)?.items.map((item) => item.id)).toEqual(["a"]);
+      const outcomes = Promise.allSettled([created, replaced]);
+
+      answerLast("data.v1.create", {
+        ok: true,
+        result: { id: "card-9", version: "1", value: { title: "Edited" } },
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      answerLast("data.v1.replace", {
+        ok: true,
+        result: { id: "card-9", version: "2", value: { title: "Edited" } },
+      });
+      await outcomes;
+      expect(snapshots.at(-1)?.pending).toEqual([]);
+      expect(snapshots.at(-1)?.items.map((item) => [item.id, item.version])).toEqual([
+        ["card-9", "2"],
+        ["a", "1"],
+      ]);
+    });
+
+    it("drops a failed create from pending and re-reads its collection", async () => {
+      await pushEvent({ event: "space.push", live: true });
+      client.data.collection("cards").watch((snapshot) => snapshots.push(snapshot));
+      answerLatestList([{ id: "a", value: {}, version: "1" }]);
+      await vi.advanceTimersByTimeAsync(0);
+      const reads = listsOf("cards").length;
+
+      const write = client.data.collection("cards").create({ title: "New" });
+      expect(snapshots.at(-1)?.pending).toHaveLength(1);
+      const outcome = write.then(
+        () => "ok",
+        (error: unknown) => error,
+      );
+      answerLast("data.v1.create", { ok: false, error: { code: "CONFLICT", message: "taken" } });
+      await outcome;
+
+      expect(snapshots.at(-1)?.pending).toEqual([]);
+      expect(listsOf("cards")).toHaveLength(reads + 1);
     });
 
     it("rolls a failed write back and re-reads its collection", async () => {
@@ -1461,6 +1536,7 @@ describe("omnigent SDK runtime", () => {
         expect(snapshots[0]).toEqual({
           status: "live",
           items: [{ id: "c1" }],
+          pending: [],
           nextCursor: "n1",
           updatedAt: "2026-01-02T03:04:05.000Z",
           error: null,
@@ -1501,7 +1577,14 @@ describe("omnigent SDK runtime", () => {
         }));
         client.data.collection("cards").watch((snapshot) => snapshots.push(snapshot));
         expect(snapshots).toEqual([
-          { status: "loading", items: [], nextCursor: null, updatedAt: null, error: null },
+          {
+            status: "loading",
+            items: [],
+            pending: [],
+            nextCursor: null,
+            updatedAt: null,
+            error: null,
+          },
         ]);
       });
 
@@ -1514,6 +1597,7 @@ describe("omnigent SDK runtime", () => {
       const emptyLoading = {
         status: "loading",
         items: [],
+        pending: [],
         nextCursor: null,
         updatedAt: null,
         error: null,

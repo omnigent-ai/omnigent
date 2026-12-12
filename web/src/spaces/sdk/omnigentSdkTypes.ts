@@ -73,10 +73,22 @@ export interface OmnigentConditionalOptions extends OmnigentMutationOptions {
 
 export type OmnigentWatchStatus = "loading" | "live" | "reconnecting" | "stale";
 
+/** A create from this page the server has not answered yet. It has no version or metadata. */
+export interface OmnigentPendingRecord<T extends JsonValue = JsonValue> {
+  /** A temporary ID that starts with `pending-`, until the server answers the create. */
+  id: string;
+  value: T;
+}
+
 export interface OmnigentWatchSnapshot<T extends JsonValue = JsonValue> {
   status: OmnigentWatchStatus;
-  /** Last successfully read first page; kept while reconnecting or stale. */
+  /** Last successfully read first page; kept while reconnecting or stale. Settled records only. */
   items: OmnigentDocument<T>[];
+  /**
+   * Creates from this page the server has not answered yet, in the order they were made. Pages that
+   * want creates to show at once render these too; others see a create once it is in `items`.
+   */
+  pending?: OmnigentPendingRecord<T>[];
   nextCursor: string | null;
   /** Time of the last successful read (ISO 8601), or null before the first one. */
   updatedAt: string | null;
