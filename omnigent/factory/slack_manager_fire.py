@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 
 from omnigent.factory.project_settings import factory_enabled
 from omnigent.factory.slack_trigger import factory_target
+from omnigent.server.feature_flags import Feature
 from omnigent.server.routes.scheduled_task_permissions import (
     owns_scheduled_task,
     scheduled_task_owner_id,
@@ -67,3 +68,22 @@ async def manager_fire_problem(
         _logger.warning("scheduled fire: Slack manager %s did not run: %s", task.id, problem)
         return problem, "factory_slack_binding_unavailable"
     return None
+
+
+async def load_manager_checkpoint(app_state: Any, task: ScheduledTask) -> None:
+    """Name a replaced manager's checkpoint in this run's prompt; flag-off reads nothing."""
+    from omnigent.factory.beta.slack_manager import manager_checkpoint
+    from omnigent.server.scheduled.source_session import MANAGER_CHECKPOINT
+
+    target = factory_target(task.prompt)
+    flags = getattr(app_state, "feature_flags", None)
+    factory = getattr(app_state, "factory", None)
+    checkpoint = None
+    if (
+        target is not None
+        and factory is not None
+        and flags is not None
+        and flags.enabled(Feature.FACTORY_SLACK_MANAGER_LAZY_START)
+    ):
+        checkpoint = await asyncio.to_thread(manager_checkpoint, factory, target)
+    MANAGER_CHECKPOINT.set(checkpoint)

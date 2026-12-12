@@ -5182,6 +5182,21 @@ def test_a_factory_slack_manager_run_sends_the_sender_note_with_its_saved_prompt
     assert text.index(MANAGER_SENDER_FACTS_NOTE) < text.index("<omnigent-automation-context>")
 
 
+def test_a_slack_manager_run_names_the_checkpoint_it_carries_only_while_set() -> None:
+    """A replaced manager's checkpoint reaches the run's text, and only that run's."""
+    from omnigent.factory.beta.slack_manager import manager_configuration
+    from omnigent.server.scheduled.source_session import MANAGER_CHECKPOINT
+
+    task = _task(prompt=manager_configuration("1" * 32, "2" * 32, "C0FORWARD")["prompt"])
+    token = MANAGER_CHECKPOINT.set("2026-12-11T10:00:00Z")
+    try:
+        carried = run_prompt_text(task)
+    finally:
+        MANAGER_CHECKPOINT.reset(token)
+    assert "CHECKED_THROUGH: 2026-12-11T10:00:00Z" in carried
+    assert "omnigent-slack-checkpoint" not in run_prompt_text(task)
+
+
 def test_a_run_from_a_session_sends_its_instructions_or_the_opener_when_empty() -> None:
     assert run_prompt_text(_task(prompt="Do the work.")) == "Do the work."
     assert run_prompt_text(_task(source_session_id="conv_source", prompt=" ")) == (

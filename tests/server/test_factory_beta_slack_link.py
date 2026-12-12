@@ -8,7 +8,9 @@ import re
 import uuid
 from contextlib import contextmanager
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -17,7 +19,7 @@ import pytest_asyncio
 import sqlalchemy as sa
 from fastapi import FastAPI
 
-from omnigent.errors import OmnigentError
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.beta import slack_link
 from omnigent.factory.beta.slack_link import SlackLinkBody
 from omnigent.factory.beta.store import WORKSPACE_SCOPE
@@ -1136,3 +1138,259 @@ async def test_ticket_thread_labels_validate_both_writes_against_live_links(
             f"{path}/{existing.json()['id']}", json={"add_labels": [label]}
         )
         assert refused.status_code == 400, refused.text
+
+
+# ── Lazy Repair: the replacement is prepared off the pointer, then swapped in ─────────
+
+LAZY_FEATURES = "factory,factory_slack_manager_lazy_start"
+
+
+def _hold_repair_preparation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[asyncio.Event, asyncio.Event]:
+    """Park a Repair inside the replacement's host preparation until the test releases it."""
+    from omnigent.server.routes import _workspace_validation
+
+    reached, release = asyncio.Event(), asyncio.Event()
+    stat = _workspace_validation._ask_host_stat
+
+    async def hold(**fields: Any) -> Any:
+        reached.set()
+        await asyncio.wait_for(release.wait(), 30)
+        return await stat(**fields)
+
+    monkeypatch.setattr(_workspace_validation, "_ask_host_stat", hold)
+    return reached, release
+
+
+def _ago(hours: float) -> str:
+    return (datetime.now(UTC) - timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _seed_checkpoint(app: FastAPI, session_id: str, checked_through: str) -> None:
+    from omnigent.entities import MessageData, NewConversationItem
+
+    text = f"Forwarded the thread.\n\nCHECKED_THROUGH: {checked_through}"
+    app.state.factory.conversation_store.append(
+        session_id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id="turn",
+                data=MessageData(
+                    role="assistant",
+                    agent="manager",
+                    content=[{"type": "output_text", "text": text}],
+                ),
+            )
+        ],
+    )
+
+
+def _stored_binding(app: FastAPI, project: str, binding_id: str) -> dict[str, Any]:
+    return app.state.factory.beta.get_doc(project, slack_link.BINDING_KIND, binding_id).payload
+
+
+@pytest.mark.asyncio
+async def test_lazy_repair_keeps_the_working_watcher_until_the_swap(
+    make: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """While the replacement prepares, the working watcher still holds the binding and session."""
+    app, client, project, binding, original = await _manager(make)
+    _features(app, LAZY_FEATURES)
+    reached, release = _hold_repair_preparation(monkeypatch)
+    path = f"{_links(project)}/{binding['id']}"
+    repairing = asyncio.create_task(client.post(path + "/repair"))
+    try:
+        await asyncio.wait_for(reached.wait(), 30)
+        during = app.state.scheduled_task_store.get(original.id)
+        assert during.state == "active" and during.session_id == original.session_id
+    finally:
+        release.set()
+        result = await repairing
+    assert result.status_code == 200, result.text
+    assert result.json()["manager_task_id"] != original.id
+    assert app.state.scheduled_task_store.get(original.id) is None
+
+
+@pytest.mark.asyncio
+async def test_lazy_repair_carries_the_checkpoint_into_the_replacement_run(make: Any) -> None:
+    """The replaced manager's CHECKED_THROUGH is stored and named in the replacement's run."""
+    from omnigent.factory.slack_manager_fire import load_manager_checkpoint
+    from omnigent.server.scheduled.source_session import run_prompt_text
+
+    app, client, project, binding, original = await _manager(make)
+    checked = _ago(2)
+    _seed_checkpoint(app, original.session_id, checked)
+    _features(app, LAZY_FEATURES)
+    result = await client.post(f"{_links(project)}/{binding['id']}/repair")
+    assert result.status_code == 200, result.text
+    assert _stored_binding(app, project, binding["id"])["slack_checked_through"] == checked
+    assert result.json()["manager_residual"].startswith("Deliveries the replaced manager")
+    replacement = app.state.scheduled_task_store.get(result.json()["manager_task_id"])
+    assert f"CHECKED_THROUGH: {checked}" not in replacement.prompt
+    await load_manager_checkpoint(app.state, replacement)
+    assert f"CHECKED_THROUGH: {checked}" in run_prompt_text(replacement)
+
+
+@pytest.mark.asyncio
+async def test_a_failed_lazy_attach_leaves_the_working_watcher_and_no_replacement(
+    make: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An attach that fails after the session exists discards the session and the replacement."""
+    from omnigent.factory.beta import slack_manager
+    from omnigent.factory.slack_trigger import factory_target
+
+    app, client, project, binding, original = await _manager(make)
+    _features(app, LAZY_FEATURES)
+    attached: list[str] = []
+    real_prepare = slack_manager._prepare_manager_session
+
+    def prepare_then_record(factory: Any, task: Any, target: Any) -> Any:
+        prepared = real_prepare(factory, task, target)
+        attached.append(prepared.session_id)
+        return prepared
+
+    def attach_fails(factory: Any, project_id: str, binding_id: str, operation: Any) -> None:
+        raise OmnigentError("The Lead's host went away", code=ErrorCode.CONFLICT)
+
+    monkeypatch.setattr(slack_manager, "_prepare_manager_session", prepare_then_record)
+    monkeypatch.setattr(slack_manager, "_require_repair_operation", attach_fails)
+    result = await client.post(f"{_links(project)}/{binding['id']}/repair")
+    assert result.status_code != 200, result.text
+    tasks = app.state.scheduled_task_store
+    assert tasks.get(original.id).state == "active"
+    stored = _stored_binding(app, project, binding["id"])
+    assert stored["manager_task_id"] == original.id
+    assert stored.get("manager_candidate_task_id") is None
+    managers = [
+        task
+        for task in tasks.list(owner_user_id=ALICE)
+        if factory_target(task.prompt) == (project, binding["id"])
+    ]
+    assert [task.id for task in managers] == [original.id]
+    assert [app.state.factory.conversation_store.get_conversation(sid) for sid in attached] == [
+        None
+    ]
+
+
+@pytest.mark.asyncio
+async def test_pause_during_a_lazy_repair_governs_the_replacement(
+    make: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A Pause accepted while the replacement prepares leaves the swapped-in watcher paused."""
+    app, client, project, binding, _original = await _manager(make)
+    _features(app, LAZY_FEATURES)
+    reached, release = _hold_repair_preparation(monkeypatch)
+    path = f"{_links(project)}/{binding['id']}"
+    repairing = asyncio.create_task(client.post(path + "/repair"))
+    try:
+        await asyncio.wait_for(reached.wait(), 30)
+        paused = await client.post(path + "/pause")
+        assert paused.status_code == 200, paused.text
+    finally:
+        release.set()
+        result = await repairing
+    assert result.status_code == 200, result.text
+    current = app.state.scheduled_task_store.get(result.json()["manager_task_id"])
+    assert current.state == "paused" and result.json()["desired_state"] == "paused"
+
+
+@pytest.mark.asyncio
+async def test_unlink_during_a_lazy_repair_is_refused_and_leaves_no_orphan(
+    make: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Unlink cannot take the repair's claim; the swapped-in watcher stays the link's manager."""
+    app, client, project, binding, _original = await _manager(make)
+    _features(app, LAZY_FEATURES)
+    reached, release = _hold_repair_preparation(monkeypatch)
+    path = f"{_links(project)}/{binding['id']}"
+    repairing = asyncio.create_task(client.post(path + "/repair"))
+    try:
+        await asyncio.wait_for(reached.wait(), 30)
+        removed = await asyncio.wait_for(client.delete(path), 10)
+        assert removed.status_code == 409, removed.text
+    finally:
+        release.set()
+        result = await repairing
+    assert result.status_code == 200, result.text
+    assert (
+        _stored_binding(app, project, binding["id"])["manager_task_id"]
+        == result.json()["manager_task_id"]
+    )
+
+
+@pytest.mark.asyncio
+async def test_flag_off_repair_keeps_the_binding_checkpoint_and_replaces_as_before(
+    make: Any,
+) -> None:
+    """Mixed versions: an eager Repair keeps a checkpoint a newer replica wrote."""
+    app, client, project, binding, original = await _manager(make)
+    checked = _ago(2)
+    _seed_checkpoint(app, original.session_id, checked)
+    _features(app, LAZY_FEATURES)
+    assert (await client.post(f"{_links(project)}/{binding['id']}/repair")).status_code == 200
+    _features(app, "factory")
+    result = await client.post(f"{_links(project)}/{binding['id']}/repair")
+    assert result.status_code == 200, result.text
+    assert _stored_binding(app, project, binding["id"])["slack_checked_through"] == checked
+    assert "manager_residual" not in result.json()
+    assert app.state.scheduled_task_store.get(result.json()["manager_task_id"]).state == "active"
+
+
+@pytest.mark.parametrize(
+    ("claimed", "stored", "expected"),
+    [
+        ("{one_hour_ago}", None, "{one_hour_ago}"),
+        ("{one_hour_ahead}", None, None),
+        ("{three_hours_ago}", "{one_hour_ago}", "{one_hour_ago}"),
+        ("2026-12-11 10:00:00", None, None),
+    ],
+)
+def test_the_carried_checkpoint_is_bounded_and_strict(
+    claimed: str, stored: str | None, expected: str | None
+) -> None:
+    """The agent wrote the checkpoint, so keep only a strict, not-future, non-regressing value."""
+    from omnigent.factory.beta.slack_manager import carried_checkpoint
+
+    now = datetime.now(UTC)
+    values = {
+        "one_hour_ago": (now - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "one_hour_ahead": (now + timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "three_hours_ago": (now - timedelta(hours=3)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+    text = f"Done.\n\nCHECKED_THROUGH: {claimed.format(**values)}"
+    from omnigent.entities import MessageData
+
+    message = MessageData(
+        role="assistant", agent="manager", content=[{"type": "output_text", "text": text}]
+    )
+    page = SimpleNamespace(data=[SimpleNamespace(data=message)])
+    factory = SimpleNamespace(
+        conversation_store=SimpleNamespace(list_items=lambda *_a, **_k: page)
+    )
+    previous = SimpleNamespace(session_id="conv_previous")
+    stored_value = stored.format(**values) if stored else None
+    expected_value = expected.format(**values) if expected else None
+    assert carried_checkpoint(factory, previous, stored_value, now) == expected_value
+
+
+@pytest.mark.asyncio
+async def test_flag_off_a_manager_run_reads_no_checkpoint() -> None:
+    """With the lazy-start flag off, a run reads no binding and names no checkpoint."""
+    from omnigent.factory.beta.slack_manager import manager_configuration
+    from omnigent.factory.slack_manager_fire import load_manager_checkpoint
+    from omnigent.server.feature_flags import resolve_feature_flags
+    from omnigent.server.scheduled.source_session import MANAGER_CHECKPOINT
+
+    class _ExplodingBeta:
+        def get_doc_after_gate(self, *_args: Any) -> None:
+            raise AssertionError("a flag-off run read the binding")
+
+    app_state = SimpleNamespace(
+        feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": "factory"}),
+        factory=SimpleNamespace(beta=_ExplodingBeta()),
+    )
+    prompt = manager_configuration("1" * 32, "2" * 32, CHANNEL)["prompt"]
+    await load_manager_checkpoint(app_state, SimpleNamespace(prompt=prompt))
+    assert MANAGER_CHECKPOINT.get() is None

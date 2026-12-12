@@ -741,7 +741,12 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         request: Request, binding_id: str, caller: BetaCaller = owner
     ) -> dict[str, Any]:
         """Repair a link's private manager without changing its channel."""
-        from omnigent.factory.beta.slack_manager import ensure_manager, manager_state
+        from omnigent.factory.beta.slack_manager import (
+            ensure_manager,
+            manager_state,
+            repair_manager_lazily,
+        )
+        from omnigent.server.feature_flags import Feature
 
         key = parse_id(binding_id)
         if key is None:
@@ -774,20 +779,24 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             ).result()
             return chosen, ()
 
+        lazy = request.app.state.feature_flags.enabled(Feature.FACTORY_SLACK_MANAGER_LAZY_START)
         found = await request.app.state.factory.slack_manager_executor.run(
-            ensure_manager,
+            repair_manager_lazily if lazy else ensure_manager,
             request.app.state.factory,
             caller.project,
             key,
             resolve_agent,
             placement=placement,
         )
+        residual = found.get("manager_residual")
         await sync_manager(request, found["manager_task_id"])
         current = await asyncio.to_thread(
             beta(request).get_doc, caller.project.id, BINDING_KIND, key
         )
         if current is not None:
             found = _link_json(key, current.payload)
+        if residual is not None:
+            found["manager_residual"] = residual
         found["manager_state"] = await asyncio.to_thread(
             manager_state, request.app.state.factory, caller.project, found
         )
