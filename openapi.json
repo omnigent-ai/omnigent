@@ -10676,6 +10676,78 @@
         "title": "SessionCreatedEvent",
         "type": "object"
       },
+      "SessionDocumentAdd": {
+        "additionalProperties": false,
+        "properties": {
+          "url": {
+            "maxLength": 4096,
+            "minLength": 1,
+            "title": "Url",
+            "type": "string"
+          }
+        },
+        "required": [
+          "url"
+        ],
+        "title": "SessionDocumentAdd",
+        "type": "object"
+      },
+      "SessionDocumentEntry": {
+        "additionalProperties": false,
+        "description": "An explicitly linked URL and server-generated Unix microsecond timestamp.",
+        "properties": {
+          "added_at": {
+            "format": "int64",
+            "maximum": 9007199254740991.0,
+            "minimum": 1.0,
+            "title": "Added At",
+            "type": "integer"
+          },
+          "document_url": {
+            "maxLength": 2048,
+            "title": "Document Url",
+            "type": "string"
+          }
+        },
+        "required": [
+          "document_url",
+          "added_at"
+        ],
+        "title": "SessionDocumentEntry",
+        "type": "object"
+      },
+      "SessionDocumentResponse": {
+        "properties": {
+          "entries": {
+            "items": {
+              "$ref": "#/components/schemas/SessionDocumentEntry"
+            },
+            "title": "Entries",
+            "type": "array"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor"
+          },
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id",
+          "entries"
+        ],
+        "title": "SessionDocumentResponse",
+        "type": "object"
+      },
       "SessionErrorItem": {
         "description": "`error` item: common fields plus `ErrorData`.",
         "properties": {
@@ -30338,6 +30410,179 @@
         "summary": "Rewind Session",
         "tags": [
           "sessions"
+        ]
+      }
+    },
+    "/v1/sessions/{session_id}/session-documents": {
+      "get": {
+        "description": "List newest first. Follow `next_cursor` with `after` until it is null.",
+        "operationId": "read_documents_v1_sessions__session_id__session_documents_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 50,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "after",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "pattern": "^[0-9]{1,16}:[A-Za-z0-9_-]{1,2048}$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "After"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionDocumentResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Read Documents",
+        "tags": [
+          "session-documents"
+        ]
+      },
+      "post": {
+        "operationId": "add_document_v1_sessions__session_id__session_documents_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SessionDocumentAdd"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionDocumentResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Add Document",
+        "tags": [
+          "session-documents"
+        ]
+      }
+    },
+    "/v1/sessions/{session_id}/session-documents/{document_id}": {
+      "delete": {
+        "operationId": "remove_document_v1_sessions__session_id__session_documents__document_id__delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "document_id",
+            "required": true,
+            "schema": {
+              "title": "Document Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionDocumentResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Remove Document",
+        "tags": [
+          "session-documents"
         ]
       }
     },

@@ -47,6 +47,7 @@ import {
   WORKSPACE_IMAGE_ATTR,
 } from "@/components/ai-elements/streamdown-security";
 import { WorkspaceMarkdownImage } from "./WorkspaceMarkdownImage";
+import { GoogleDocsChatLink } from "./GoogleDocsChatLink";
 import { ConversationScopeContext } from "@/components/chat/conversationScope";
 import { ZoomableImage } from "@/components/ImageLightbox";
 import { COMMAND_TOKEN_CLASS } from "@/components/composer/commandToken";
@@ -532,23 +533,25 @@ function WorkspaceFileLink({
     );
     if (!video) {
       return (
-        <ChatLinkPin href={rebased} conversationId={conversationId} label={children}>
-          <WithChatPullRequestMenu
-            href={rebased}
-            reference={{
-              linkProps: { ...props, onClick },
-              plain: {
-                className: cn(STREAMDOWN_LINK_CLASS, className),
-                title: linkTitle,
-                attributes: STREAMDOWN_LINK_DATA,
-                children: label,
-              },
-              written: children === href ? undefined : children,
-            }}
-          >
-            {link}
-          </WithChatPullRequestMenu>
-        </ChatLinkPin>
+        <GoogleDocsChatLink url={rebased} sessionId={conversationId}>
+          <ChatLinkPin href={rebased} conversationId={conversationId} label={children}>
+            <WithChatPullRequestMenu
+              href={rebased}
+              reference={{
+                linkProps: { ...props, onClick },
+                plain: {
+                  className: cn(STREAMDOWN_LINK_CLASS, className),
+                  title: linkTitle,
+                  attributes: STREAMDOWN_LINK_DATA,
+                  children: label,
+                },
+                written: children === href ? undefined : children,
+              }}
+            >
+              {link}
+            </WithChatPullRequestMenu>
+          </ChatLinkPin>
+        </GoogleDocsChatLink>
       );
     }
     return (
