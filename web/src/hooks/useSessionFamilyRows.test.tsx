@@ -1,4 +1,4 @@
-// Families loaded only through pins must stay reachable, and metadata changes
+// Pinned-only and archived families must stay reachable, and metadata changes
 // must reach the title menu without a rename or membership change.
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, renderHook } from "@testing-library/react";
@@ -11,7 +11,7 @@ import { useSessionFamilyRows } from "./useSessionFamilyRows";
 afterEach(cleanup);
 
 it.each(["conversations", "project-sessions", "pinned-conversations"] as const)(
-  "reads and refreshes family rows from %s without changing titles",
+  "keeps complete families and fresh metadata from %s",
   (root) => {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     const family = { id: "family", representative_id: "parent", pinned: true };
@@ -26,7 +26,8 @@ it.each(["conversations", "project-sessions", "pinned-conversations"] as const)(
       );
     };
     writeRows([nested, parent]);
-    const { result, unmount } = renderHook(() => useSessionFamilyRows("nested"), {
+    const { result, rerender, unmount } = renderHook(({ id }) => useSessionFamilyRows(id), {
+      initialProps: { id: "nested" },
       wrapper: ({ children }: { children: ReactNode }) => (
         <QueryClientProvider client={client}>{children}</QueryClientProvider>
       ),
@@ -50,6 +51,17 @@ it.each(["conversations", "project-sessions", "pinned-conversations"] as const)(
     const refreshed = result.current;
     act(() => client.setQueryData(["unrelated"], { ready: true }));
     expect(result.current).toBe(refreshed);
+
+    act(() => writeRows([{ ...parent, archived: true }, nested]));
+    expect(result.current.map((row) => row.id)).toEqual(["nested"]);
+    act(() =>
+      writeRows([
+        { ...parent, archived: true },
+        { ...nested, archived: true },
+      ]),
+    );
+    rerender({ id: "parent" });
+    expect(result.current.map((row) => row.id)).toEqual(["parent", "nested"]);
     unmount();
     client.clear();
   },

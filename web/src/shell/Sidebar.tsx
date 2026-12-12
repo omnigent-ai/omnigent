@@ -2560,6 +2560,7 @@ function ProjectFolder({
           marker={marker}
           muted={menuActions.mute?.muted}
           conversations={draftRow ? [draftRow, ...display.rows] : display.rows}
+          familyConversations={conversations}
           heldConversations={expanded ? undefined : [...(draftRow ? [draftRow] : []), ...heldRows]}
           listRef={listRef}
           activeConversationId={activeConversationId}
@@ -5679,6 +5680,7 @@ function ConversationSection({
   muted,
   active,
   conversations,
+  familyConversations = conversations,
   heldConversations,
   activeConversationId,
   pinnedConversationIds,
@@ -5718,6 +5720,8 @@ function ConversationSection({
   /** Whether this section header represents the current page context. */
   active?: boolean;
   conversations: Conversation[];
+  /** Complete loaded family data before display pagination. */
+  familyConversations?: Conversation[];
   /** Rows still listed while collapsed (a project folder's open session). */
   heldConversations?: Conversation[];
   /** The active conversation's resolved top-level root id, or null — each row
@@ -5804,14 +5808,14 @@ function ConversationSection({
   // Title-menu families list only their head, which stands in for the open nested agent.
   const headsOnly = collapsedFamilies === EVERY_SESSION_FAMILY_COLLAPSED;
   const activeFamilyId = headsOnly
-    ? conversations.find(
+    ? familyConversations.find(
         (row) =>
           row.id === activeConversationId ||
           (activeDraftSourceId !== null && row.nested_draft_source_id === activeDraftSourceId),
       )?.family?.id
     : undefined;
   // Counts every loaded nested session, including those a collapsed folder doesn't list.
-  const fullFamilies = headsOnly ? sessionFamilyGroups(conversations) : families;
+  const fullFamilies = headsOnly ? sessionFamilyGroups(familyConversations) : families;
   const familyMenuCount = (row: Conversation) => {
     if (!headsOnly || !row.family) return undefined;
     const members = fullFamilies.get(row.family.id);

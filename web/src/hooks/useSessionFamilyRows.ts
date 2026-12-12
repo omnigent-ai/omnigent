@@ -20,7 +20,7 @@ const NO_FAMILY: readonly Conversation[] = [];
  *
  * @param queryClient - The app QueryClient.
  * @param id - Any member's session id.
- * @returns The family's unarchived members (plus `id` itself), or none when it has no family.
+ * @returns The family's live members, or all peers when the open member is archived.
  */
 export function cachedSessionFamilyRows(
   queryClient: QueryClient,
@@ -29,13 +29,13 @@ export function cachedSessionFamilyRows(
   const pinned =
     queryClient.getQueryData<PinnedConversationsResult>(PINNED_CONVERSATIONS_KEY)?.conversations ??
     NO_FAMILY;
-  const familyId = (findCachedListRow(queryClient, id) ?? pinned.find((row) => row.id === id))
-    ?.family?.id;
+  const current = findCachedListRow(queryClient, id) ?? pinned.find((row) => row.id === id);
+  const familyId = current?.family?.id;
   if (!familyId) return NO_FAMILY;
   const members = new Map<string, Conversation>();
   const include = (row: Conversation) => {
     if (row.family?.id !== familyId || members.has(row.id)) return;
-    if (!row.archived || row.id === id) members.set(row.id, row);
+    if (current?.archived || !row.archived || row.id === id) members.set(row.id, row);
   };
   for (const root of LIST_ROW_QUERY_ROOTS) {
     const caches = queryClient.getQueriesData<ConversationsInfiniteData>({ queryKey: [root] });

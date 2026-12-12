@@ -35,7 +35,7 @@ afterEach(cleanup);
 
 describe("HeaderTitle", () => {
   it.each([false, true])(
-    "opens from the rename shortcut and saves on Enter (family menu=%s)",
+    "opens from the rename shortcut and restores the idle control on Enter (family menu=%s)",
     (familyMenu) => {
       renderTitle(
         <HeaderTitle
@@ -60,7 +60,9 @@ describe("HeaderTitle", () => {
       fireEvent.keyDown(input, { code: "KeyR", ctrlKey: true, altKey: true, repeat: true });
       expect(input).toHaveValue("Roadmap");
       fireEvent.keyDown(input, { key: "Enter" });
-      expect(mocks.rename).toHaveBeenCalledExactlyOnceWith({ id: "conv-1", title: "Roadmap" });
+      if (!familyMenu)
+        expect(mocks.rename).toHaveBeenCalledExactlyOnceWith({ id: "conv-1", title: "Roadmap" });
+      expect(screen.queryByRole("textbox", { name: "Session name" })).toBeNull();
       if (familyMenu)
         expect(screen.getByRole("button", { name: "Choose family" })).toBeInTheDocument();
     },

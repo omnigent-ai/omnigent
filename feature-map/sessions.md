@@ -2324,6 +2324,8 @@ its discoverability.
   cannot create siblings. Shared viewers see flat rows.
 - Families are bounded to 100 retained members, including archived members.
   Use the row chevron to **Collapse session family** or **Expand session family**.
+  Desktop title placement removes that chevron across sidebar lists; use the
+  session title menu to switch family members, including in Archived.
 - Nested creation and same-sandbox fork selection are enabled by default.
   Set `OMNIGENT_FEATURES=-sibling_sessions` to disable them and reload the UI.
   Opening a saved **Add nested agent** link while disabled or on an older server

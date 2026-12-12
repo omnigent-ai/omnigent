@@ -11,6 +11,7 @@ import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { LEVEL_OWNER } from "@/lib/permissionsApi";
 import { writeNestedAgentsPlacement } from "@/lib/nestedAgentsPlacementPreferences";
+import { writeProjectFolderPageSize } from "@/lib/projectFolderPaginationPreferences";
 import { Sidebar } from "./Sidebar";
 import { COLLAPSED_SESSION_FAMILIES_STORAGE_KEY } from "./sidebarNav";
 
@@ -125,6 +126,7 @@ describe("a collapsed project folder", () => {
     async (mobile) => {
       setViewport(mobile);
       writeNestedAgentsPlacement("title");
+      writeProjectFolderPageSize(1);
       await openAt("conv_nested_a", mobile ? "conv_nested_a" : "conv_coordinator");
 
       expect(listedIds()).toEqual(
