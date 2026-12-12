@@ -227,6 +227,11 @@ from omnigent.server.server_config import (
     PickerCuration,
 )
 from omnigent.server.session_instructions import register_session_instructions_provider
+from omnigent.server.traffic_limits import (
+    WebSocketLimitsSource,
+    WebSocketMessageLimitsMiddleware,
+    websocket_limits_from_config,
+)
 from omnigent.server.ws_origin import WebSocketOriginMiddleware
 from omnigent.spaces.access import PermissionStoreSpaceAccess, SpaceAccess
 from omnigent.spaces.accounts import DeletedAccountSpaces
@@ -2436,6 +2441,7 @@ def create_app(
     session_events: "SessionEvents | None" = None,
     role_sessions: "RoleSessions | None" = None,
     chrome_browser_profile_setup: ChromeBrowserProfileSetup | None = None,
+    websocket_limits: WebSocketLimitsSource | None = None,
 ) -> FastAPI:
     """
     Build and return the FastAPI application with all routes mounted.
@@ -2500,6 +2506,12 @@ def create_app(
         needs a managed sign-in, sent to capable hosts while the ``chrome_browser``
         feature is on. ``None`` reads ``OMNIGENT_CHROME_BROWSER_PROFILE_SETUP``
         (JSON); unset or invalid sends nothing, so hosts use their own variable.
+    :param websocket_limits: Inbound frame limits per connection, and connection
+        limits per user, for WebSocket endpoints (see
+        :mod:`omnigent.server.traffic_limits`). A static value or a
+        zero-arg callable read once per new connection; ``None`` reads
+        ``traffic_limits.websocket`` from the server config, which is empty
+        (nothing limited) unless configured.
     :param automations: Whether this request's caller can use automations. A static
         bool or a zero-arg callable resolved per request; ``None`` enables them.
         When off, the ``/v1/scheduled-tasks`` routes return 404 and ``GET /v1/info``
@@ -3979,6 +3991,13 @@ def create_app(
             app.state.feature_flags.enabled(Feature.SERVING_CAPACITY) and single_flight_enabled()
         ),
     )
+    resolved_websocket_limits = (
+        websocket_limits_from_config(resolved_server_config)
+        if websocket_limits is None
+        else websocket_limits
+    )
+    if callable(resolved_websocket_limits) or resolved_websocket_limits.endpoints:
+        app.add_middleware(WebSocketMessageLimitsMiddleware, limits=resolved_websocket_limits)
     app.add_middleware(_WebSocketMetricsMiddleware, metrics=server_metrics)
     # CSWSH guard: reject cross-origin WebSocket handshakes before any
     # route accepts them. Added after the metrics middleware so it is the

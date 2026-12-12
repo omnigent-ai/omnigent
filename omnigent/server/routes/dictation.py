@@ -64,7 +64,7 @@ import anyio
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect, WebSocketException
 from starlette import status
 
-from omnigent.debug_logging import debug_event
+from omnigent.debug_logging import debug_event, set_current_user_id
 from omnigent.server.auth import AuthProvider
 from omnigent.server.dictation import (
     DictationEngine,
@@ -109,11 +109,15 @@ def create_dictation_router(
     @router.websocket("/dictation/stream")
     async def dictation_stream(websocket: WebSocket) -> None:
         """Transcribe one dictation take (see module docstring)."""
-        if auth_provider is not None and auth_provider.get_user_id(websocket) is None:
+        user_id = auth_provider.get_user_id(websocket) if auth_provider is not None else None
+        if auth_provider is not None and user_id is None:
             raise WebSocketException(
                 code=status.WS_1008_POLICY_VIOLATION,
                 reason="authentication required",
             )
+        # Attribute the stream (logs, per-user WebSocket limits) to its user, as the
+        # server's other WebSocket endpoints do; the handler task is per-connection.
+        set_current_user_id(user_id)
         await websocket.accept()
         _logger.info(
             "dictation stream connected",
