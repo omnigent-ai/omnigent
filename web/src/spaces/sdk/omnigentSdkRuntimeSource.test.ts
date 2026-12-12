@@ -1598,6 +1598,51 @@ describe("omnigent SDK runtime", () => {
         expect(partialSnapshots.at(-1)?.items.map((item) => item.id)).toEqual(["card-7"]);
       });
 
+      it("reads a change that arrived while hidden as soon as the page shows, without another check", async () => {
+        const document = {
+          visibilityState: "visible",
+          listeners: [] as (() => void)[],
+          addEventListener(type: string, listener: () => void) {
+            if (type === "visibilitychange") this.listeners.push(listener);
+          },
+        };
+        const pending = await connected(loadRuntime({ document: document as unknown as Document }));
+        const cardSnapshots: { items: { id: string }[] }[] = [];
+        pending.client.data.collection("cards").watch((snapshot) => cardSnapshots.push(snapshot));
+        await answerChangeCheck(pending.hostPort);
+        await answerListReads(pending.hostPort); // read at 0; the safety read is due at 300 s
+
+        // A check is outstanding when the page is hidden; its answer reports a change to cards.
+        await vi.advanceTimersByTimeAsync(30_000);
+        const checkId = outstandingRequestId(pending.hostPort, "data.v1.changes");
+        document.visibilityState = "hidden";
+        document.listeners.forEach((listener) => listener());
+        respond(pending.hostPort, {
+          id: checkId,
+          ok: true,
+          result: { ...RESYNC_ANSWER, resync: false, cursor: "c1.app-1.1.0", changed: ["cards"] },
+        });
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(requestsWithMethod(pending.hostPort, "data.v1.list")).toHaveLength(1);
+
+        // Shown again, well before the safety deadline: the held read goes out at once.
+        const sentBeforeShowing = requestsWithMethod(pending.hostPort, "data.v1.list").length;
+        document.visibilityState = "visible";
+        document.listeners.forEach((listener) => listener());
+        await vi.advanceTimersByTimeAsync(0);
+        expect(requestsWithMethod(pending.hostPort, "data.v1.list")).toHaveLength(
+          sentBeforeShowing + 1,
+        );
+
+        respond(pending.hostPort, {
+          id: outstandingRequestId(pending.hostPort, "data.v1.list"),
+          ok: true,
+          result: { items: [{ id: "card-8", version: "1", value: {} }], nextCursor: null },
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(cardSnapshots.at(-1)?.items.map((item) => item.id)).toEqual(["card-8"]);
+      });
+
       it.each([
         [0, 27_000],
         [0.999, 32_994],
