@@ -5088,20 +5088,12 @@ class HostProcess:
     def _model_check_failed(
         frame: HostModelOptionsFrame,
         answer: ModelCheckAnswer[ModelOptionsResult],
-        harness_label: str,
     ) -> HostModelOptionsResultFrame:
-        """The picker's answer while a model check runs or after it failed."""
-        from omnigent.harnesses.claude_native.main import claude_model_probe_timeout_s
+        """The picker's answer while a model check runs or after it failed.
 
-        if answer.reason == PROBE_PENDING:
-            error = f"Still checking which {harness_label} models this host can use."
-        elif answer.reason == PROBE_TIMEOUT:
-            error = (
-                f"{harness_label} didn't answer the model check within "
-                f"{claude_model_probe_timeout_s():.0f} s on this host — see the host log."
-            )
-        else:
-            error = f"the {harness_label.lower()} model probe failed — see the host log"
+        The text is for the picker; ``reason`` and the host log keep the cause.
+        """
+        error = "Loading models…" if answer.reason == PROBE_PENDING else "Couldn't load models."
         retry_after = answer.retry_after_s
         return HostModelOptionsResultFrame(
             request_id=frame.request_id,
@@ -5141,7 +5133,7 @@ class HostProcess:
                     models=with_source(probed.models),
                     routable_models=probed.routable_models,
                 )
-            return self._model_check_failed(frame, answer, "Codex")
+            return self._model_check_failed(frame, answer)
 
         if harness in ("pi-native", "pi"):
             # ``pi`` is a canonical harness id (the gateway-wrapped headless
@@ -5273,7 +5265,7 @@ class HostProcess:
                 models=with_source(probed.models),
                 routable_models=probed.routable_models,
             )
-        return self._model_check_failed(frame, answer, "Claude")
+        return self._model_check_failed(frame, answer)
 
     @staticmethod
     def _dispatch_fs_op(

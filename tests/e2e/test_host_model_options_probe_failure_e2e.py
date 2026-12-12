@@ -206,7 +206,7 @@ def test_a_hung_model_check_is_reported_with_a_reason_and_not_restarted_on_every
         assert isinstance(answer.body, dict)
         assert answer.body.get("status") == "unsupported", answer.body
         assert answer.body.get("models") == []
-        assert answer.harness in _reason_text(answer), answer.body
+        assert _reason_text(answer) == "Uses the default model.", answer.body
 
     # While the check runs the picker hears "still checking"; then the failure, with a reason.
     statuses = [a.body.get("status") for a in claude if isinstance(a.body, dict)]

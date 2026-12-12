@@ -1397,11 +1397,6 @@ def last_claude_model_probe_failure(*, since: float) -> str | None:
     return failure[0]
 
 
-def claude_model_probe_timeout_s() -> float:
-    """Seconds one Claude model probe may run before it is stopped, e.g. ``60.0``."""
-    return _CLAUDE_MODEL_PROBE_TIMEOUT_S
-
-
 def _parse_claude_legacy_models(stdout: str) -> list[dict[str, Any]]:
     """Read aliases from /model help only when structured discovery is unavailable."""
     for line in stdout.splitlines():

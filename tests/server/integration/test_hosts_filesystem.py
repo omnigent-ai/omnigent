@@ -462,9 +462,7 @@ async def test_host_model_options_returns_prelaunch_catalog(
             {
                 "status": "unsupported",
                 "reason": "unsupported_harness",
-                "error": (
-                    "codex doesn't list its models before launch, so new sessions use its default."
-                ),
+                "error": "Uses the default model.",
                 "retry_after_s": None,
             },
             id="older-host-unsupported-harness",
@@ -472,14 +470,14 @@ async def test_host_model_options_returns_prelaunch_catalog(
         pytest.param(
             "claude-native",
             {
-                "error": "Still checking which Claude models this host can use.",
+                "error": "Loading models…",
                 "reason": "probe_pending",
                 "retry_after_s": 5.0,
             },
             {
                 "status": "pending",
                 "reason": "probe_pending",
-                "error": "Still checking which Claude models this host can use.",
+                "error": "Loading models…",
                 "retry_after_s": 5.0,
             },
             id="check-still-running",
@@ -487,14 +485,14 @@ async def test_host_model_options_returns_prelaunch_catalog(
         pytest.param(
             "claude-native",
             {
-                "error": "Claude didn't answer the model check within 60 s on this host.",
+                "error": "Couldn't load models.",
                 "reason": "probe_timeout",
                 "retry_after_s": 58.5,
             },
             {
                 "status": "unavailable",
                 "reason": "probe_timeout",
-                "error": "Claude didn't answer the model check within 60 s on this host.",
+                "error": "Couldn't load models.",
                 "retry_after_s": 58.5,
             },
             id="check-timed-out",

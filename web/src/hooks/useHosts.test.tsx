@@ -1283,9 +1283,7 @@ describe("host model check answers", () => {
       wrapper,
     });
     await waitFor(() => expect(result.current.error).toBeInstanceOf(HostModelCatalogUnavailable));
-    expect(result.current.error?.message).toBe(
-      "Still checking which Claude models this host can use.",
-    );
+    expect(result.current.error?.message).toBe("Loading models…");
     await act(async () => vi.advanceTimersByTimeAsync(4_000));
     expect(fetchMock).toHaveBeenCalledTimes(1);
     await act(async () => vi.advanceTimersByTimeAsync(2_500));
@@ -1293,7 +1291,7 @@ describe("host model check answers", () => {
     await waitFor(() =>
       expect((result.current.error as HostModelCatalogUnavailable).status).toBe("unavailable"),
     );
-    expect(result.current.error?.message).toContain("didn't answer the model check");
+    expect(result.current.error?.message).toBe("Couldn't load models.");
     // The failed check waits out the host's backoff, not the 15 s poll.
     await act(async () => vi.advanceTimersByTimeAsync(55_000));
     expect(fetchMock).toHaveBeenCalledTimes(2);
@@ -1315,9 +1313,7 @@ describe("host model check answers", () => {
     await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
     expect(result.current.isFetching).toBe(true);
     expect(result.current.isLoading).toBe(false);
-    expect(result.current.error?.message).toBe(
-      "Still checking which Claude models this host can use.",
-    );
+    expect(result.current.error?.message).toBe("Loading models…");
     await act(async () => slowPoll.resolve(ready()));
     await waitFor(() => expect(result.current.isSuccess).toBe(true));
     expect(result.current.error).toBeNull();
@@ -1377,7 +1373,7 @@ describe("host model check answers", () => {
     await act(async () => vi.advanceTimersByTimeAsync(599_000));
     expect(fetchMock).toHaveBeenCalledTimes(10);
     for (const surface of [result.current.hostPicker, result.current.sessionPicker]) {
-      expect(surface.error?.message).toContain("didn't answer the model check");
+      expect(surface.error?.message).toBe("Couldn't load models.");
     }
   });
 
@@ -1452,7 +1448,7 @@ describe("host model check answers", () => {
     await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
     expect(fetchMock.mock.calls[1][0]).toBe(CATALOG_URL);
     // The reason stays up during that poll, so Try again can be clicked mid-poll.
-    expect(result.current.options.error?.message).toContain("didn't answer the model check");
+    expect(result.current.options.error?.message).toBe("Couldn't load models.");
     act(() => {
       result.current.retry();
       result.current.retry();

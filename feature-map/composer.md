@@ -692,12 +692,11 @@ and opens the composer with its prompt`).
   opens the agent/model picker here.
 - Press Ctrl+Alt+M or Ctrl+Alt+E to cycle models or effort before launch.
   The menu previews the choice briefly while focus stays in the message box.
-- When the selected host can't list a harness's models yet, the model menu says
-  why: "Still checking which Claude models this host can use." while its check
-  runs, then the failure (for example "Claude didn't answer the model check
-  within 60 s on this host — see the host log.") with **Try again**, which runs
-  the check once more; Default stays launchable. A harness with no pre-launch
-  catalog says so and isn't asked again.
+- When the selected host can't list a harness's models yet, the model menu reads
+  "Loading models…" while the host checks, then "Couldn't load models." with
+  **Try again**, which runs the check once more; Default stays launchable. A
+  harness with no pre-launch catalog reads "Uses the default model." and isn't
+  asked again. The cause stays in the host log and the answer's `reason`.
 - With a managed sandbox selected and no connected host, the model picker lists
   the sandbox's default catalog when `/v1/info` advertises `default_models` (an
   unbound gateway with `sandbox.model_discovery`, or a provider hook): rows under

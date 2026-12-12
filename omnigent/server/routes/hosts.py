@@ -302,16 +302,14 @@ def _model_options_without_catalog(
     :returns: The picker's 200 answer.
     """
     error = result.get("error")
-    error = error if isinstance(error, str) and error else "the host's model check failed"
+    error = error if isinstance(error, str) and error else "Couldn't load models."
     reason = result.get("reason")
     if not isinstance(reason, str) or reason not in _MODEL_OPTIONS_STATUS_BY_REASON:
         legacy_unsupported = error.startswith(_LEGACY_UNSUPPORTED_HARNESS_ERROR)
         reason = "unsupported_harness" if legacy_unsupported else "probe_failed"
     status = _MODEL_OPTIONS_STATUS_BY_REASON[reason]
     if status == "unsupported":
-        error = (
-            f"{harness} doesn't list its models before launch, so new sessions use its default."
-        )
+        error = "Uses the default model."
     retry_after = result.get("retry_after_s")
     _logger.info(
         "Host model options without a catalog: host=%s harness=%s status=%s reason=%s",

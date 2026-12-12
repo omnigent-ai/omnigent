@@ -209,7 +209,7 @@ export type HostModelCatalogStatus = "pending" | "unavailable" | "unsupported";
 /**
  * The host answered but has no catalog for the harness: its model check is
  * still running, it failed, or the harness lists none before launch. The
- * message is the host's reason, written for the picker.
+ * message is the picker's text for that status; `reason` keeps the cause.
  */
 export class HostModelCatalogUnavailable extends Error {
   readonly status: HostModelCatalogStatus;
@@ -239,7 +239,12 @@ export const HOST_MODEL_CHECK_RECHECK_MAX_MS = 600_000;
 /** Re-asks are spread ±20% so pickers that heard the same answer don't return together. */
 export const HOST_MODEL_CHECK_RECHECK_JITTER = 0.2;
 
-const HOST_MODEL_CATALOG_STATUSES = new Set<string>(["pending", "unavailable", "unsupported"]);
+/** What the picker says for each catalog-less answer, whatever text the host sent. */
+const HOST_MODEL_CATALOG_MESSAGES: Record<HostModelCatalogStatus, string> = {
+  pending: "Loading models…",
+  unavailable: "Couldn't load models.",
+  unsupported: "Uses the default model.",
+};
 
 /**
  * When to ask a host again after it answered without a catalog.
@@ -301,10 +306,11 @@ async function fetchHostModelOptions(
     retry_after_s?: number | null;
   };
   const models = body.models ?? [];
-  if (body.status !== undefined && HOST_MODEL_CATALOG_STATUSES.has(body.status)) {
+  if (body.status !== undefined && Object.hasOwn(HOST_MODEL_CATALOG_MESSAGES, body.status)) {
+    const status = body.status as HostModelCatalogStatus;
     throw new HostModelCatalogUnavailable(
-      body.error || "Models unavailable",
-      body.status as HostModelCatalogStatus,
+      HOST_MODEL_CATALOG_MESSAGES[status],
+      status,
       body.reason ?? null,
       typeof body.retry_after_s === "number" ? body.retry_after_s * 1_000 : null,
     );

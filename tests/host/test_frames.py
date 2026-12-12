@@ -837,7 +837,7 @@ def test_model_options_frames_round_trip() -> None:
     pending = HostModelOptionsResultFrame(
         request_id="req_models",
         status="failed",
-        error="Still checking which Claude models this host can use.",
+        error="Loading models…",
         reason="probe_pending",
         retry_after_s=5.0,
     )

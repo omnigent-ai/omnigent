@@ -2,9 +2,9 @@
 
 A real server and host run from this checkout and serve the built SPA. The
 host's configured ``claude`` answers ``--version`` but never answers the model
-check, as a stuck CLI does. The model menu says the check is still running,
-then that it failed and why, with a way to try again, instead of a bare
-gateway error after a minute of spinning.
+check, as a stuck CLI does. The model menu says it's loading, then that it
+couldn't load models, with a way to try again, instead of spinning on gateway
+errors.
 """
 
 from __future__ import annotations
@@ -114,7 +114,7 @@ def _hung_claude_stack(tmp_path: Path) -> Iterator[str]:
 def test_new_chat_model_menu_says_why_the_host_has_no_claude_models(
     request: pytest.FixtureRequest, tmp_path: Path
 ) -> None:
-    """The menu reads "still checking", then the failure and its reason, then retries."""
+    """The menu reads "Loading models…", then "Couldn't load models." with Try again."""
     with _hung_claude_stack(tmp_path) as base_url:
         page: Page = request.getfixturevalue("page")
         forced_checks: list[str] = []
@@ -130,20 +130,13 @@ def test_new_chat_model_menu_says_why_the_host_has_no_claude_models(
         ).click()
 
         reason = page.get_by_test_id("new-chat-model-catalog-reason")
-        expect(reason).to_have_text(
-            "Still checking which Claude models this host can use.", timeout=45_000
-        )
-        expect(reason).to_contain_text(
-            "Claude didn't answer the model check within 60 s on this host",
-            timeout=_CHECK_GIVES_UP_MS,
-        )
+        expect(reason).to_have_text("Loading models…", timeout=45_000)
+        expect(reason).to_contain_text("Couldn't load models.", timeout=_CHECK_GIVES_UP_MS)
         retry = page.get_by_test_id("new-chat-model-check-retry")
         expect(retry).to_be_visible()
         retry.click()
         # The retry asks the host to run the check again, which is running once more.
-        expect(reason).to_have_text(
-            "Still checking which Claude models this host can use.", timeout=30_000
-        )
+        expect(reason).to_have_text("Loading models…", timeout=30_000)
         assert forced_checks, "Try again did not ask the host to check again"
         if os.environ.get("OMNIGENT_E2E_RECORD_DIR"):
             page.wait_for_timeout(2_000)

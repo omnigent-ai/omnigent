@@ -647,7 +647,7 @@ async def test_handle_model_options_claude_probe_failure_is_failed(
     assert result == HostModelOptionsResultFrame(
         request_id="req_models",
         status="failed",
-        error="the claude model probe failed — see the host log",
+        error="Couldn't load models.",
         reason="probe_failed",
         retry_after_s=60.0,
     )
@@ -878,7 +878,7 @@ async def test_handle_model_options_codex_probe_failure_is_failed(
     assert result == HostModelOptionsResultFrame(
         request_id="req_models",
         status="failed",
-        error="the codex model probe failed — see the host log",
+        error="Couldn't load models.",
         reason="probe_failed",
         retry_after_s=60.0,
     )
