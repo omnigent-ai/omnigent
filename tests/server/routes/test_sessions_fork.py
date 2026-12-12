@@ -36,6 +36,7 @@ from omnigent.server.auth import (
     AuthProvider,
     UnifiedAuthProvider,
 )
+from omnigent.server.feature_flags import resolve_feature_flags
 from omnigent.server.managed_hosts import (
     MANAGED_REPO_LABEL_KEY,
     REQUESTED_HOST_ID_LABEL_KEY,
@@ -2863,6 +2864,87 @@ async def test_fork_managed_rejects_unoffered_provider(
     assert resp.status_code == 400, f"got {resp.status_code}: {resp.text}"
     assert "is not configured on this server" in resp.json()["error"]["message"]
     assert launches == []
+
+
+@pytest.mark.asyncio
+async def test_fork_managed_rejects_private_repo_without_github_connection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A private github.com repo with no GitHub connection fails the POST with a
+    400 pointing at Connect GitHub, instead of an anonymous clone failing inside
+    the started sandbox."""
+
+    class _NoConnectionStore:
+        def get(self, user_id: str, with_tokens: bool = False) -> None:
+            return None
+
+    class _PrivateRepoClient:
+        async def is_publicly_readable(self, full_name: str) -> bool:
+            return False
+
+    conv = _make_conversation()
+    conv_store = _ConversationStore(conversations={"e9f8f58523cec9a57d3bdf93be543e8c": conv})
+    app = _build_app(conv_store, auth_provider=UnifiedAuthProvider(source="header"))
+    launches = _arm_managed_app(app, monkeypatch)
+    app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "private_clone_preflight"}
+    )
+    app.state.github_store = _NoConnectionStore()
+    app.state.github_client = _PrivateRepoClient()
+    client = TestClient(app)
+
+    resp = client.post(
+        "/v1/sessions/e9f8f58523cec9a57d3bdf93be543e8c/fork",
+        json={"host_type": "managed", "workspaces": ["https://github.com/example-org/private"]},
+        headers={"X-Forwarded-Email": "forker@example.com"},
+    )
+
+    assert resp.status_code == 400, f"got {resp.status_code}: {resp.text}"
+    message = resp.json()["error"]["message"]
+    assert "Connect GitHub" in message
+    assert "example-org/private" in message
+    assert launches == []
+
+
+@pytest.mark.asyncio
+async def test_fork_managed_skips_private_clone_preflight_when_flag_off(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With ``private_clone_preflight`` off (the default) the launch proceeds
+    without touching the GitHub store or client, so a sandbox that clones with a
+    shared token keeps working for an owner who has not linked GitHub."""
+
+    class _Untouched:
+        """Records every attribute read, so any store or client use shows up."""
+
+        def __init__(self) -> None:
+            self.touched: list[str] = []
+
+        def __getattr__(self, name: str) -> Any:
+            self.touched.append(name)
+            raise AttributeError(name)
+
+    store = _Untouched()
+    github_client = _Untouched()
+    conv = _make_conversation()
+    conv_store = _ConversationStore(conversations={"e9f8f58523cec9a57d3bdf93be543e8c": conv})
+    app = _build_app(conv_store, auth_provider=UnifiedAuthProvider(source="header"))
+    launches = _arm_managed_app(app, monkeypatch)
+    app.state.feature_flags = resolve_feature_flags({})
+    app.state.github_store = store
+    app.state.github_client = github_client
+    client = TestClient(app)
+
+    resp = client.post(
+        "/v1/sessions/e9f8f58523cec9a57d3bdf93be543e8c/fork",
+        json={"host_type": "managed", "workspaces": ["https://github.com/example-org/private"]},
+        headers={"X-Forwarded-Email": "forker@example.com"},
+    )
+
+    assert resp.status_code == 201, f"got {resp.status_code}: {resp.text}"
+    assert len(launches) == 1
+    assert store.touched == []
+    assert github_client.touched == []
 
 
 @pytest.mark.asyncio

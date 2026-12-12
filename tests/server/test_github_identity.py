@@ -11,8 +11,10 @@ from __future__ import annotations
 import asyncio
 
 import httpx
+import pytest
 
 from omnigent.db.utils import now_epoch
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server import github_identity as gi
 from omnigent.server.github_app import GitHubAppError, GitHubTokenSet
 
@@ -122,3 +124,72 @@ def test_persist_failure_still_returns_refreshed_token() -> None:
     store = _Store(_Conn("ghu_old", "ghr", now_epoch() + 60))
     store.raise_on_update = True
     assert _resolve(store, _Client(result=_fresh("ghu_new"))) == "ghu_new"
+
+
+class _VisibilityClient(_Client):
+    def __init__(self, visibility: dict[str, bool | None]) -> None:
+        super().__init__()
+        self._visibility = visibility
+        self.checked: list[str] = []
+
+    async def is_publicly_readable(self, full_name: str) -> bool | None:
+        self.checked.append(full_name)
+        return self._visibility.get(full_name)
+
+
+def _require(urls: list[str], store: _Store, client: _VisibilityClient) -> None:
+    asyncio.run(
+        gi.require_connection_for_private_clones(
+            urls,
+            user_id="u@example.com",
+            store=store,  # type: ignore[arg-type]
+            client=client,  # type: ignore[arg-type]
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://github.com/example-org/private.git",
+        "https://github.com/example-org/private.git/",
+    ],
+)
+def test_private_repo_without_connection_is_rejected(url) -> None:
+    client = _VisibilityClient({"example-org/private": False})
+    with pytest.raises(OmnigentError) as excinfo:
+        _require([url], _Store(None), client)
+    assert client.checked == ["example-org/private"]
+    assert excinfo.value.code == ErrorCode.INVALID_INPUT
+    assert "Connect GitHub" in str(excinfo.value)
+    assert "example-org/private" in str(excinfo.value)
+
+
+@pytest.mark.parametrize("visibility", [True, None])
+def test_public_or_unknown_repo_without_connection_is_allowed(visibility) -> None:
+    client = _VisibilityClient({"example-org/app": visibility})
+    _require(["https://github.com/example-org/app"], _Store(None), client)
+    assert client.checked == ["example-org/app"]
+
+
+def test_connected_user_skips_visibility_check() -> None:
+    client = _VisibilityClient({"example-org/private": False})
+    _require(
+        ["https://github.com/example-org/private"],
+        _Store(_Conn("ghu_live", "ghr", None)),
+        client,
+    )
+    assert client.checked == []
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "git@github.com:example-org/private.git",
+        "https://git.example.com/example-org/private.git",
+    ],
+)
+def test_repos_outside_the_broker_are_not_checked(url) -> None:
+    client = _VisibilityClient({"example-org/private": False})
+    _require([url], _Store(None), client)
+    assert client.checked == []

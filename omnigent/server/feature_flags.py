@@ -97,6 +97,7 @@ class Feature(StrEnum):
     HOST_SAVED_INPUT_SCAN = "host_saved_input_scan"
     SERVING_CAPACITY = "serving_capacity"
     SAVED_MESSAGE_DELIVERY = "saved_message_delivery"
+    PRIVATE_CLONE_PREFLIGHT = "private_clone_preflight"
 
 
 class FeatureIntent(StrEnum):
@@ -157,6 +158,17 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         description=(
             "Use the newer saved-message delivery: bounded recovery, receipts, retries "
             "and session-status handling"
+        ),
+        owner="server",
+        review_by_release="0.32.0",
+        frontend_visible=False,
+        default_enabled=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.PRIVATE_CLONE_PREFLIGHT,
+        description=(
+            "Reject a sandbox launch for a private github.com repository when the owner "
+            "has no GitHub connection; leave off where sandboxes clone with a shared token"
         ),
         owner="server",
         review_by_release="0.32.0",

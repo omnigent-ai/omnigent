@@ -523,6 +523,10 @@ the header menu), and each place is a separate entry point.
   Each repository starts on its current branch if pushed, otherwise its original
   launch branch. A quiet note explains an unpushed branch's fallback; unavailable
   source workspaces retain their original selections.
+  Where the server offers GitHub and you haven't connected it, the picker links
+  **Connect GitHub** to Settings → Sandbox Integrations, for searching your
+  repositories and cloning private ones. Public repository URLs can still be
+  pasted without a connection.
 - `fork-access`: require read access to the source and, for a custom target,
   its owning session. The caller owns the fork; source grants are not copied.
 - `unsupported-sandbox-actions`: Databricks Sandbox and Arclet host-switch
