@@ -54,14 +54,8 @@ const SIGN_IN_ONLY = { signIn: true, copySignIns: false };
 
 // Whether the server serves the setup routes; an older server doesn't.
 let serverHasSetup = true;
-// Whether agents' browser tools drive the host's Chrome.
-let agentToolsOn = false;
-
 vi.mock("@/lib/CapabilitiesContext", () => ({
-  useServerInfo: () => ({
-    chrome_browser_profile_setup: serverHasSetup,
-    features: { chrome_browser_agent_tools: agentToolsOn },
-  }),
+  useServerInfo: () => ({ chrome_browser_profile_setup: serverHasSetup }),
 }));
 
 // Where a page this tab can't open goes instead: true when the in-app or system browser took it.
@@ -197,7 +191,6 @@ beforeEach(() => {
     vi.mocked(call).mockReset();
   }
   serverHasSetup = true;
-  agentToolsOn = false;
   network = settingsRouteTable([]);
   vi.stubGlobal("fetch", network.fetch);
   vi.mocked(startChromeBrowserSetup).mockResolvedValue({ status: "started" });
@@ -2087,13 +2080,14 @@ describe("ChromeBrowserPane on a new tab", () => {
     ...STATE,
     url: "about:blank",
     title: "about:blank",
+    opened_by_page: false,
     can_go_back: false,
     tabs: [{ id: "t1", title: "about:blank", url: "about:blank" }],
   };
   const startScreen = () => screen.queryByTestId("chrome-browser-start-screen");
   const addressBar = () => screen.getByRole("textbox", { name: "Address bar" });
 
-  async function goLiveOnBlank(readOnly = false, state = BLANK) {
+  async function goLiveOnBlank(readOnly = false, state: Record<string, unknown> = BLANK) {
     await act(async () => {
       socket().receiveJson({ type: "ready", read_only: readOnly });
       socket().receiveJson(state);
@@ -2117,21 +2111,35 @@ describe("ChromeBrowserPane on a new tab", () => {
     expect(startScreen()).toBeNull();
   });
 
+  it("shows a pop-up a page filled in, though it is blank and untitled", async () => {
+    // As after window.open("") and popup.document.body.innerHTML = "...".
+    render(<ChromeBrowserPane conversationId="conv_1" />);
+    await goLiveOnBlank(false, { ...BLANK, title: "", opened_by_page: true });
+
+    expect(startScreen()).toBeNull();
+  });
+
+  it("shows no start screen for a host that doesn't say who opened the tab", async () => {
+    const { opened_by_page: _omitted, ...fromOlderHost } = BLANK;
+    render(<ChromeBrowserPane conversationId="conv_1" />);
+    await goLiveOnBlank(false, fromOlderHost);
+
+    expect(startScreen()).toBeNull();
+  });
+
+  it("lets clicks through the start screen to the page", async () => {
+    render(<ChromeBrowserPane conversationId="conv_1" />);
+    await goLiveOnBlank();
+
+    // Hit testing is the browser's; jsdom can only show the overlay opts out of it.
+    expect(startScreen()).toHaveClass("pointer-events-none");
+  });
+
   it("shows a page written into a blank popup, which has a title of its own", async () => {
     render(<ChromeBrowserPane conversationId="conv_1" />);
     await goLiveOnBlank(false, { ...BLANK, title: "Your receipt" });
 
     expect(startScreen()).toBeNull();
-  });
-
-  it("offers the agent where agents' browser tools drive this Chrome", async () => {
-    agentToolsOn = true;
-    render(<ChromeBrowserPane conversationId="conv_1" />);
-    await goLiveOnBlank();
-
-    expect(startScreen()).toHaveTextContent(
-      "Enter a URL above, or ask the agent to open a page here.",
-    );
   });
 
   it("tells a view-only viewer that nothing is open", async () => {

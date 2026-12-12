@@ -47,6 +47,8 @@ export interface ChromeBrowserState {
   tabs: ChromeBrowserTab[];
   /** From a host that answers requests by id; an older one leaves it out. */
   requests?: TabRequestAnswers;
+  /** Whether a page opened the shown tab, as a pop-up; an older host leaves it out. */
+  openedByPage?: boolean;
 }
 
 /** Whether the host's Chrome profile can open the shown page; see the runner's `chrome_browser_profile.py`. */
@@ -232,6 +234,9 @@ export function parseServerMessage(text: string): ChromeBrowserServerMessage | n
         tabId: typeof message.tab_id === "string" ? message.tab_id : null,
         tabs: tabsFrom(message.tabs),
         ...(requestAnswersFrom(message) && { requests: requestAnswersFrom(message) }),
+        ...(typeof message.opened_by_page === "boolean" && {
+          openedByPage: message.opened_by_page,
+        }),
       },
     };
   }

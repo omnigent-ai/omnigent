@@ -25,7 +25,6 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { useSessionLabel } from "@/hooks/useSessionLabel";
-import { isFeatureEnabled } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import {
   type ChromeBrowserTabsReport,
@@ -972,15 +971,16 @@ export function ChromeBrowserPane({
   }, [drawing]);
   // Input reaches the page only while it's visible, editable and not held still by Draw.
   const interactive = pageVisible && !viewOnly && !drawing;
-  // A popup a page writes into keeps about:blank, but usually gets a title of its own.
+  // A blank tab the user or the host opened. A page can write into a blank pop-up without
+  // changing its address or title, and an older host doesn't say who opened the tab.
   const onNewTab =
     browser !== null &&
+    browser.openedByPage === false &&
     isNewTabUrl(browser.url) &&
     (browser.title === "" || browser.title === "about:blank");
   // Chrome's new tab is an empty white page; the pane says what to do instead. It stays off
   // while a page loads, so a typed address shows its progress at once.
   const startScreen = pageVisible && !drawing && onNewTab && !browser?.loading;
-  const agentCanBrowse = isFeatureEnabled(info, "chrome_browser_agent_tools");
   const onFocusedRef = useRef(onFocused);
   onFocusedRef.current = onFocused;
   useEffect(() => {
@@ -1483,9 +1483,7 @@ export function ChromeBrowserPane({
               : undefined
           }
         />
-        {startScreen && (
-          <ChromeBrowserStartScreen viewOnly={viewOnly} agentCanBrowse={agentCanBrowse} />
-        )}
+        {startScreen && <ChromeBrowserStartScreen viewOnly={viewOnly} />}
         {profileMessage !== null && (
           <div className="absolute inset-0 flex items-center justify-center bg-muted px-6 text-center text-muted-foreground text-sm">
             <p role="status">{profileMessage}</p>
