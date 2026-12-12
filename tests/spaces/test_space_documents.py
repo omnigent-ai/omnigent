@@ -739,6 +739,7 @@ class CountingFiles(SpaceFiles):
     def __init__(self, inner: SpaceFiles) -> None:
         self.inner = inner
         self.supports_delete = inner.supports_delete
+        self.batches_reads = inner.batches_reads
         self.examined = 0
         self.reads = 0
         self.full_listings: list[str] = []
@@ -1009,6 +1010,14 @@ def test_only_the_write_that_lands_reports_it(env: Env, monkeypatch: pytest.Monk
 
 # -- list pages read in bulk ------------------------------------------------------
 
+
+def _batching(files: SpaceFiles) -> SpaceFiles:
+    """The local store has no native batching; declare it, so the bulk reader runs
+    over the same per-path hooks a native store would forward through."""
+    files.batches_reads = True
+    return files
+
+
 MIXED = StoreLimits(
     max_revisions_per_record=12,
     revisions_per_segment=3,
@@ -1058,26 +1067,23 @@ def _mixed_collection(tmp_path: Path) -> Env:
     return env
 
 
-def _pages(docs: ImmutableDocumentStore, collection: str, limit: int, *, bulk: bool) -> list[list]:
-    """Every page of a whole listing, cursors followed, with each page's cursor."""
-    pages: list[list] = []
+def _pages(
+    docs: ImmutableDocumentStore, collection: str, limit: int, *, bulk: bool = False
+) -> list:
+    """Every page of a whole listing, cursors followed, with each page's documents
+    and its cursor."""
+    pages: list = []
     cursor = None
     while True:
         page = docs.list(collection, limit, cursor, bulk=bulk)
-        pages.append([[item.id for item in page.items], page.next_cursor])
+        pages.append(
+            (
+                tuple((item.id, item.value, item.version) for item in page.items),
+                page.next_cursor,
+            )
+        )
         if page.next_cursor is None:
             return pages
-        cursor = page.next_cursor
-
-
-def _walk_bulk(docs: ImmutableDocumentStore, collection: str, limit: int) -> list:
-    items: list = []
-    cursor = None
-    while True:
-        page = docs.list(collection, limit, cursor, bulk=True)
-        items.extend(page.items)
-        if page.next_cursor is None:
-            return items
         cursor = page.next_cursor
 
 
@@ -1085,9 +1091,8 @@ def _walk_bulk(docs: ImmutableDocumentStore, collection: str, limit: int) -> lis
 def test_bulk_pages_read_what_the_one_at_a_time_pages_read(tmp_path: Path, limit: int) -> None:
     env = _mixed_collection(tmp_path)
 
-    assert _pages(env.docs, "cards", limit, bulk=False) == _pages(
-        env.docs, "cards", limit, bulk=True
-    )
+    # Whole documents — IDs, values and versions — and every cursor, page by page.
+    assert _pages(env.docs, "cards", limit) == _pages(env.docs, "cards", limit, bulk=True)
     # And the pages really did walk everything live the collection holds.
     assert _list_all(env.docs, "cards") == [
         "one-rev",
@@ -1101,6 +1106,29 @@ def test_bulk_pages_read_what_the_one_at_a_time_pages_read(tmp_path: Path, limit
     ]
 
 
+def test_a_bulk_list_of_a_store_without_native_batching_reads_as_it_always_has(
+    tmp_path: Path,
+) -> None:
+    env = _mixed_collection(tmp_path)
+    files = CountingFiles(env.files)
+    docs = ImmutableDocumentStore(files, "data", limits=MIXED, clock=env.clock)
+    # The local store does not declare batching, so a bulk page is read exactly
+    # as the one-at-a-time page is: the same paths, one at a time, with no window
+    # of look-ahead and no batch call at all.
+    sequential = docs.list("cards", 200)
+    one_at_a_time = files.reads
+    files.reset()
+
+    bulk = docs.list("cards", 200, bulk=True)
+
+    assert [(item.id, item.value, item.version) for item in bulk.items] == [
+        (item.id, item.value, item.version) for item in sequential.items
+    ]
+    assert bulk.next_cursor == sequential.next_cursor
+    assert files.reads == one_at_a_time
+    assert files.read_batches == []
+
+
 def _damage_order_entry(env: Env, number: int) -> None:
     (env.root / ".order" / "cards" / "s00000001" / f"{number:08d}.json").write_text(
         json.dumps({"id": "not-an-id", "first": "no"})
@@ -1108,7 +1136,7 @@ def _damage_order_entry(env: Env, number: int) -> None:
 
 
 @pytest.mark.parametrize(
-    "damage", ["a damaged order entry", "a damaged record", "past the byte bound"]
+    "damage", ["a damaged order entry", "a damaged record", "a damaged record past the byte bound"]
 )
 def test_a_bulk_page_raises_nothing_the_one_at_a_time_page_does_not(
     tmp_path: Path, damage: str
@@ -1132,16 +1160,21 @@ def test_a_bulk_page_raises_nothing_the_one_at_a_time_page_does_not(
             env.docs.create(
                 "cards", f"big{index:02d}", {"text": "y" * 20_000}, f"op-b{index}", ACTOR
             )
-        # Two of these fill a page's byte bound; the damaged entry sits past it.
-        _damage_order_entry(env, 12)
+        # Two of these fill a page's byte bound, and the damage sits inside the
+        # window the page read ahead all the same: entry 5's record, never reached.
+        (env.root / "cards" / "big05" / "00000001.json").write_text(json.dumps({"tampered": True}))
         limit = 200
+    _batching(env.files)
 
     one_at_a_time = env.docs.list("cards", limit)
     assert one_at_a_time.next_cursor is not None
     # The page stops before the damage in both modes; neither raises.
     assert env.docs.list("cards", limit, bulk=True).items == one_at_a_time.items
 
-    if damage == "past the byte bound":
+    if damage == "a damaged record past the byte bound":
+        # The page continues where it stopped, on the next page.
+        next_page = env.docs.list("cards", limit, cursor=one_at_a_time.next_cursor)
+        assert next_page.items[0].id == "big02"
         return
     # A page that reaches the damaged entry reports it, identically in both modes.
     reach = 5 if damage == "a damaged order entry" else 6
@@ -1157,6 +1190,7 @@ class _WrittenWhileListing(SpaceFiles):
     def __init__(self, inner: SpaceFiles, on_listing: Callable[[str], None]) -> None:
         self.inner = inner
         self.supports_delete = inner.supports_delete
+        self.batches_reads = inner.batches_reads
         self.on_listing = on_listing
 
     def exclusive(self, name: str):  # type: ignore[override]
@@ -1198,9 +1232,8 @@ def test_a_revision_landing_between_the_probes_and_the_listing_is_not_reported_d
             assert current is not None
             env.docs.replace("cards", "c1", {"n": 4}, current.version, "c1-4", ACTOR)
 
-    docs = ImmutableDocumentStore(
-        _WrittenWhileListing(env.files, append_now), "data", limits=SMALL, clock=env.clock
-    )
+    files = _WrittenWhileListing(env.files, append_now)
+    docs = ImmutableDocumentStore(_batching(files), "data", limits=SMALL, clock=env.clock)
     page = docs.list("cards", 10, bulk=bulk)
     assert listed
     assert [item.id for item in page.items] == ["c1"]
@@ -1210,22 +1243,27 @@ def test_a_revision_landing_between_the_probes_and_the_listing_is_not_reported_d
 def test_a_bulk_listing_stays_valid_while_another_thread_creates_and_replaces(
     tmp_path: Path,
 ) -> None:
-    _files, docs, _clock = _counting(tmp_path)
+    files, docs, _clock = _counting(tmp_path)
+    _batching(files)
     for index in range(6):
         docs.create("cards", f"c{index:02d}", {"n": index}, f"op-{index}", ACTOR)
     # The versions c00 may be replaced into while the listing runs.
     allowed = {f"c{index:02d}": {index} for index in range(36)}
     allowed["c00"] |= {100 + index for index in range(7, 36, 7)}
+    writer_failed: list[BaseException] = []
 
     def writer() -> None:
-        for index in range(6, 36):
-            docs.create("cards", f"c{index:02d}", {"n": index}, f"op-{index}", ACTOR)
-            if index % 7 == 0:
-                current = docs.get("cards", "c00")
-                assert current is not None
-                docs.replace(
-                    "cards", "c00", {"n": 100 + index}, current.version, f"rep-{index}", ACTOR
-                )
+        try:
+            for index in range(6, 36):
+                docs.create("cards", f"c{index:02d}", {"n": index}, f"op-{index}", ACTOR)
+                if index % 7 == 0:
+                    current = docs.get("cards", "c00")
+                    assert current is not None
+                    docs.replace(
+                        "cards", "c00", {"n": 100 + index}, current.version, f"rep-{index}", ACTOR
+                    )
+        except BaseException as error:  # surfaced by the assertion below
+            writer_failed.append(error)
 
     thread = threading.Thread(target=writer)
     thread.start()
@@ -1243,6 +1281,7 @@ def test_a_bulk_listing_stays_valid_while_another_thread_creates_and_replaces(
     finally:
         thread.join(10)
     assert not thread.is_alive()
+    assert not writer_failed
     # Once the writer is done, the one-at-a-time read agrees on what is live.
     assert _list_all(docs, "cards") == [f"c{index:02d}" for index in range(36)]
 
@@ -1264,6 +1303,7 @@ def test_a_bulk_listing_of_a_shaped_collection_reads_in_batches_and_little_extra
             purge_abandon_s=30,
         ),
     )
+    _batching(files)
     for index in range(25):
         depth = 1 if index < 11 else 2 if index < 21 else 3 if index < 24 else 4
         docs.create("cards", f"f{index:02d}", {"n": 1}, f"op-{index}", ACTOR)
@@ -1280,14 +1320,13 @@ def test_a_bulk_listing_of_a_shaped_collection_reads_in_batches_and_little_extra
             )
 
     files.reset()
-    one_at_a_time = _list_all_with_versions(docs)
-    assert len(one_at_a_time) == 25
+    sequential = _pages(docs, "cards", 100)
     sequential_reads = files.reads
     sequential_listings = len(files.full_listings)
 
     files.reset()
-    bulk = _walk_bulk(docs, "cards", 100)
-    assert [(item.id, item.value) for item in bulk] == one_at_a_time
+    bulk = _pages(docs, "cards", 100, bulk=True)
+    assert bulk == sequential
     # Every read a bulk page makes rides a batch: the per-path count is the same
     # work, gathered into multi-path calls a store can answer together.
     assert files.read_batches and max(files.read_batches) >= _LIST_BULK_WINDOW
@@ -1295,14 +1334,3 @@ def test_a_bulk_listing_of_a_shaped_collection_reads_in_batches_and_little_extra
     # The look-ahead past where the page stops is the only extra reading.
     assert sequential_reads <= files.reads <= sequential_reads + _LIST_BULK_WINDOW
     assert len(files.full_listings) == sequential_listings
-
-
-def _list_all_with_versions(docs: ImmutableDocumentStore) -> list[tuple[str, dict]]:
-    items: list[tuple[str, dict]] = []
-    cursor = None
-    while True:
-        page = docs.list("cards", 100, cursor)
-        items.extend((item.id, item.value) for item in page.items)
-        if page.next_cursor is None:
-            return items
-        cursor = page.next_cursor

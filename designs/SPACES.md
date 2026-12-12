@@ -91,9 +91,9 @@ action ledger, rule state, and each viewer's shelf) is a revisioned JSON documen
   interface a deployment implements is four calls (`read_json`, `create_json`, `list_paths`,
   `mkdirs`, plus an optional `delete_tree`; a store that deletes must also supply
   `exclusive`, a lock shared by every process using the storage). Two more optional
-  reads, `read_json_batch` and `list_paths_batch`, default to the one-at-a-time calls
-  and are used only by the records list read, so a store whose reads are remote calls
-  can answer a page's reads together. A store that can't delete
+  reads, `read_json_batch` and `list_paths_batch`, default to the one-at-a-time calls;
+  a store whose reads are remote calls declares `batches_reads` and answers them
+  together, and only then does the records list read its page ahead through them. A store that can't delete
   never gives capacity back: a deleted record's slot stays used, and the rules' bookkeeping
   starts a new record only when the current one nears its revision limit, so a space with
   rules can take about 10,000 × 5 million guarded writes there.

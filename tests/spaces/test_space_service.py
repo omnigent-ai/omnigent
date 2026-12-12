@@ -4907,8 +4907,10 @@ def test_data_list_rides_the_batch_reads_and_the_other_reads_do_not(
         batched.append(len(paths))
         return _original(self, paths, *args, **kwargs)
 
-    # The service reads through wrapping scopes, so the hook's default is what runs.
+    # The service reads through wrapping scopes, so the hook's default is what
+    # runs; the store is declared native for the page, as a remote-call one is.
     monkeypatch.setattr(SpaceFiles, "read_json_batch", counting)
+    monkeypatch.setattr(SpaceFiles, "batches_reads", True)
 
     listed = rpc(service, app, "list", limit=100)["items"]
     assert [item["id"] for item in listed] == [f"c{index:02d}" for index in range(10)]
@@ -4918,5 +4920,13 @@ def test_data_list_rides_the_batch_reads_and_the_other_reads_do_not(
     # A record read, and a change poll, read one path at a time as before.
     batched.clear()
     assert rpc(service, app, "get", id="c00")["value"] == {"title": "Card 0"}
-    rpc(service, app, "changes", since=None)
+    answer = rpc(service, app, "changes", since=None)
+    assert answer["resync"] is True and answer["changed"] == []
+    assert batched == []
+
+    # A store that does not declare batching reads its list page as it always has.
+    monkeypatch.setattr(SpaceFiles, "batches_reads", False)
+    batched.clear()
+    listed = rpc(service, app, "list", limit=100)["items"]
+    assert [item["id"] for item in listed] == [f"c{index:02d}" for index in range(10)]
     assert batched == []

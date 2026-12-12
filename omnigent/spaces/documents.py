@@ -591,14 +591,22 @@ class ImmutableDocumentStore:
         With ``bulk`` the same page is read through the files' batch hooks
         (:meth:`~omnigent.stores.space_store.SpaceFiles.read_json_batch` and
         :meth:`~omnigent.stores.space_store.SpaceFiles.list_paths_batch`) in windows
-        of :data:`_LIST_BULK_WINDOW` entries; see :class:`_BulkListReader` for what
-        that changes, and what it never may.
+        of :data:`_LIST_BULK_WINDOW` entries — but only where the store declares
+        the hooks answer several paths more cheaply than one at a time
+        (:attr:`~omnigent.stores.space_store.SpaceFiles.batches_reads`); a store
+        without native batching reads exactly as it always has, so ``bulk`` never
+        costs one. See :class:`_BulkListReader` for what a native batch changes,
+        and what it never may.
         """
         _validate_identifier(collection, "collection")
         if type(limit) is not int or not 1 <= limit <= self._limits.max_list_limit:
             raise InvalidInput(f"limit must be an integer in 1..{self._limits.max_list_limit}")
         last = self._decode_cursor(cursor, collection) if cursor is not None else 0
-        reader = _BulkListReader(self, collection) if bulk else _SingleListReader(self)
+        reader = (
+            _BulkListReader(self, collection)
+            if bulk and self._files.batches_reads
+            else _SingleListReader(self)
+        )
         items: list[Document] = []
         page_bytes = _PAGE_OVERHEAD_BYTES
         more = True

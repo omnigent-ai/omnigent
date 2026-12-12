@@ -196,6 +196,11 @@ class SpaceFiles(ABC):
 
     #: Whether :meth:`delete_tree` is implemented.
     supports_delete: bool = False
+    #: Whether the batch hooks (:meth:`read_json_batch`, :meth:`list_paths_batch`)
+    #: answer several paths more cheaply than reading them one at a time. A store
+    #: whose reads are remote calls sets this; the document store's bulk list read
+    #: then reads ahead through the hooks, and otherwise reads as it always has.
+    batches_reads: bool = False
 
     def delete_tree(self, path: str) -> None:
         """Delete a file, or a directory with everything under it; nothing if it is missing.
@@ -308,6 +313,7 @@ class PrefixedFiles(SpaceFiles):
         self._inner = inner
         self._prefix = prefix
         self.supports_delete = inner.supports_delete
+        self.batches_reads = inner.batches_reads
 
     def _path(self, path: str) -> str:
         validate_relative_path(path)
