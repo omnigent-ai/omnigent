@@ -1091,6 +1091,7 @@ def test_compaction_model_failure_code_survives_its_budget_text() -> None:
         ("output_limit_exceeded", "output length"),
         ("databricks_sign_in_pending", "Databricks sign-in"),
         ("agent_startup_pending", "still starting"),
+        ("codex_hook_review_pending", "review of new or changed hooks"),
         ("codex_thread_not_started", "never ran"),
         ("codex_compaction_model_failed", "previous model"),
         ("codex_provider_auth_failed", "model provider's sign-in command"),

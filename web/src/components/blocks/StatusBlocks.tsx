@@ -96,6 +96,8 @@ const FAILURE_CODE_DESCRIPTIONS: Record<string, string> = {
   codex_turn_error: "Codex ran into an error during this turn.",
   databricks_sign_in_pending: "The agent is waiting for a Databricks sign-in.",
   agent_startup_pending: "The agent is still starting in the session terminal.",
+  codex_hook_review_pending:
+    "Codex is waiting for a review of new or changed hooks in the session terminal.",
   databricks_sign_in_completed: "The Databricks sign-in completed and the agent is ready.",
   codex_thread_not_started: "Codex stopped before it could start, so this turn never ran.",
   native_turn_error: "The agent ran into an error during this turn.",

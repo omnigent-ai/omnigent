@@ -25,7 +25,7 @@ import urllib.parse
 import uuid
 from collections.abc import Awaitable, Callable, Coroutine, Mapping, MutableMapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Protocol
 
 from omnigent.util.claude_launch_args import (
     claude_legacy_launch_prompt,
@@ -500,8 +500,9 @@ _TERMINAL_INTERACTIVE_TIMEOUT_S = 180.0
 _TERMINAL_INTERACTIVE_POLL_INTERVAL_S = 0.15
 # Sign-in may stay open indefinitely; limit its liveness subprocess rate.
 _CODEX_LOGIN_EXIT_POLL_INTERVAL_S = 1.0
-# How often a starting pane is read for a launcher sign-in prompt.
-_CODEX_SIGN_IN_POLL_INTERVAL_S = 2.0
+# How often a starting pane is read for a launcher sign-in prompt or Codex's hook review.
+_CODEX_STARTUP_PROMPT_POLL_INTERVAL_S = 2.0
+_CodexStartupPrompt = Literal["sign_in", "hook_review"]
 
 # Background Codex app-server instances for host-spawned codex-native
 # runners, kept referenced so they aren't garbage-collected mid-run.
@@ -6509,12 +6510,12 @@ class _CodexTerminalExited(RuntimeError):
         super().__init__(_terminal_exit_summary(instance, "Codex", before_thread=True))
 
 
-class _CodexSignInPromptSeen(RuntimeError):
-    """The live pane shows a stable launcher sign-in prompt before any thread started."""
+class _CodexStartupPromptSeen(RuntimeError):
+    """The live pane shows a stable sign-in prompt or hook review before any thread started."""
 
     def __init__(self, instance: TerminalInstance) -> None:
         self.instance = instance
-        super().__init__("Codex pane is parked on a sign-in prompt")
+        super().__init__("Codex pane is parked on a startup prompt")
 
 
 async def _codex_pane_screen(instance: TerminalInstance) -> str:
@@ -6532,50 +6533,68 @@ async def _codex_pane_screen(instance: TerminalInstance) -> str:
     return raw_screen if isinstance(raw_screen, str) else ""
 
 
+def _codex_startup_prompt(screen: str) -> tuple[_CodexStartupPrompt, str] | None:
+    """Return the startup prompt on *screen* and what identifies it, or ``None``.
+
+    A launcher sign-in is identified by its address and wins over Codex's hook review.
+    """
+    from omnigent.harnesses.codex_native.bridge import codex_hook_review_shown
+    from omnigent.harnesses.diagnostics import detect_sign_in_prompt
+
+    sign_in = detect_sign_in_prompt(screen)
+    if sign_in is not None:
+        return "sign_in", sign_in.url
+    if codex_hook_review_shown(screen):
+        return "hook_review", "hook_review"
+    return None
+
+
 async def _wait_for_codex_thread_or_terminal_exit(
     thread_started: Awaitable[str],
     instance: TerminalInstance,
     *,
     poll_interval_s: float = _TERMINAL_INTERACTIVE_POLL_INTERVAL_S,
-    watch_sign_in: bool = False,
+    watch_prompts: bool = False,
+    recorded_prompt: _CodexStartupPrompt | None = None,
 ) -> str:
     """
     Stop startup discovery promptly without following a replacement terminal.
 
-    With *watch_sign_in* the pane is also read every
-    ``_CODEX_SIGN_IN_POLL_INTERVAL_S`` for a launcher sign-in prompt; the same
-    address on two consecutive reads raises :class:`_CodexSignInPromptSeen` so
-    the caller can record it well before the thread-start budget expires.
+    With *watch_prompts* the pane is also read every
+    ``_CODEX_STARTUP_PROMPT_POLL_INTERVAL_S`` for a launcher sign-in prompt or
+    Codex's hook review; the same prompt on two consecutive reads raises
+    :class:`_CodexStartupPromptSeen` so the caller can record it well before
+    the thread-start budget expires. A prompt of the *recorded_prompt* kind is
+    already recorded, so it does not raise again.
     """
-    from omnigent.harnesses.diagnostics import detect_sign_in_prompt
 
     async def wait_for_exit() -> None:
         while await instance.is_alive():
             await asyncio.sleep(poll_interval_s)
 
-    async def wait_for_sign_in_prompt() -> None:
-        previous_url: str | None = None
+    async def wait_for_startup_prompt() -> None:
+        previous: tuple[_CodexStartupPrompt, str] | None = None
         while True:
-            await asyncio.sleep(_CODEX_SIGN_IN_POLL_INTERVAL_S)
-            prompt = detect_sign_in_prompt(await _codex_pane_screen(instance))
-            if prompt is not None and prompt.url == previous_url:
+            await asyncio.sleep(_CODEX_STARTUP_PROMPT_POLL_INTERVAL_S)
+            current = _codex_startup_prompt(await _codex_pane_screen(instance))
+            if current is not None and current == previous and current[0] != recorded_prompt:
                 return
-            previous_url = prompt.url if prompt is not None else None
+            previous = current
 
     thread_task = asyncio.ensure_future(thread_started)
     exit_task = asyncio.create_task(wait_for_exit())
-    sign_in_task = asyncio.create_task(wait_for_sign_in_prompt()) if watch_sign_in else None
+    prompt_task = asyncio.create_task(wait_for_startup_prompt()) if watch_prompts else None
     tasks: list[asyncio.Future[Any]] = [thread_task, exit_task]
-    if sign_in_task is not None:
-        tasks.append(sign_in_task)
+    if prompt_task is not None:
+        tasks.append(prompt_task)
     try:
         done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         # A discovered thread remains usable through the app-server after TUI exit.
         if thread_task in done:
             return await thread_task
-        if sign_in_task is not None and sign_in_task in done:
-            await sign_in_task
-            raise _CodexSignInPromptSeen(instance)
+        if prompt_task is not None and prompt_task in done:
+            await prompt_task
+            raise _CodexStartupPromptSeen(instance)
         # Propagate probe failures instead of reporting a normal terminal exit.
         await exit_task
         # Let an already-queued notification reach the discovery waiter.
@@ -6597,36 +6616,50 @@ async def _record_agent_startup_pending(
     terminal_instance: TerminalInstance,
     routing_summary: str,
     waited_seconds: float,
-) -> bool:
+) -> _CodexStartupPrompt | None:
     """
-    Record that Codex is still starting behind a live pane, noting a sign-in prompt it shows.
+    Record that Codex is still starting behind a live pane, noting a prompt it shows.
 
-    A launcher wrapper can park the pane on a sign-in prompt. The wait records
-    this as soon as the prompt is stable on screen, including after the
-    thread-start budget, and records a still-starting cause at the budget when
-    the pane shows something else. Chat turns fail fast on a sign-in record with
-    the next step, and wait on a still-starting one; the discovery wait then
-    continues without a deadline and clears the record once the thread starts.
+    A launcher wrapper can park the pane on a sign-in prompt, and Codex itself
+    on its review of untrusted hooks. The wait records either as soon as it is
+    stable on screen, including after the thread-start budget, and records a
+    still-starting cause at the budget when the pane shows something else. Chat
+    turns fail fast on a prompt record with the next step, and wait on a
+    still-starting one; the discovery wait then continues without a deadline
+    and clears the record once the thread starts.
 
     :param session_id: Omnigent session/conversation id.
     :param bridge_dir: Native Codex bridge directory for this session.
     :param terminal_instance: The live TUI pane, read once for its screen text.
     :param routing_summary: One-line description of the resolved launch routing.
     :param waited_seconds: How long discovery has waited for the thread so far.
-    :returns: ``True`` when the pane showed a sign-in prompt and that was recorded.
+    :returns: The kind of prompt the pane showed and that was recorded, or
+        ``None`` for a still-starting record.
     """
     from omnigent.harnesses.codex_native.bridge import (
         CODEX_STARTUP_PENDING_CODE,
         write_bridge_startup_error,
     )
-    from omnigent.harnesses.diagnostics import detect_sign_in_prompt, sign_in_next_step
+    from omnigent.harnesses.diagnostics import sign_in_next_step
 
-    prompt = detect_sign_in_prompt(await _codex_pane_screen(terminal_instance))
-    if prompt is not None:
+    prompt = _codex_startup_prompt(await _codex_pane_screen(terminal_instance))
+    prompt_kind = prompt[0] if prompt is not None else None
+    if prompt_kind == "sign_in":
         code = "databricks_sign_in_pending"
         title = "Codex can't start until you sign in to Databricks"
         message = "Codex is waiting for a sign-in in this session's terminal."
         remediation = sign_in_next_step("Codex")
+    elif prompt_kind == "hook_review":
+        # Only the person may decide whether hooks that can run outside the sandbox are trusted.
+        code = "codex_hook_review_pending"
+        title = "Codex can't start until its hooks are reviewed"
+        message = (
+            "Codex is waiting for a review of new or changed hooks in this session's terminal."
+        )
+        remediation = (
+            "Open the session terminal and choose how Codex handles the hooks, then send "
+            "your message again."
+        )
     else:
         # Nothing on screen asks for a sign-in, so report a slow start rather than a login wait.
         code = CODEX_STARTUP_PENDING_CODE
@@ -6651,7 +6684,8 @@ async def _record_agent_startup_pending(
         "harness": "codex-native",
         "phase": "thread_discovery",
         "waited_s": round(waited_seconds, 1),
-        "sign_in_prompt_detected": prompt is not None,
+        "sign_in_prompt_detected": prompt_kind == "sign_in",
+        "hook_review_detected": prompt_kind == "hook_review",
         "code": code,
     }
     _logger.warning(
@@ -6660,10 +6694,13 @@ async def _record_agent_startup_pending(
         session_id,
         waited_seconds,
         code,
-        " (a sign-in prompt is on screen)" if prompt is not None else "",
+        {
+            "sign_in": " (a sign-in prompt is on screen)",
+            "hook_review": " (a hook review is on screen)",
+        }.get(prompt_kind or "", ""),
         extra=pending_event,
     )
-    return prompt is not None
+    return prompt_kind
 
 
 async def _apply_codex_launch_plan_mode(
@@ -6769,11 +6806,11 @@ async def _codex_discover_thread_and_forward(
     :param thread_start_timeout_seconds: Configured-command thread-start
         allowance. ``None`` preserves the forwarder's ordinary 30-second
         default. While *terminal_instance* is running, a stable sign-in
-        prompt on its screen, or the budget expiring, records a pending
-        cause (see :func:`_record_agent_startup_pending`) and the wait
-        continues without a deadline, still watching for a sign-in prompt
-        until one is recorded; only a pane exit or an ended event stream
-        tears down.
+        prompt or hook review on its screen, or the budget expiring, records
+        a pending cause (see :func:`_record_agent_startup_pending`) and the
+        wait continues without a deadline, still watching for a prompt of
+        another kind than the one recorded; only a pane exit or an ended
+        event stream tears down.
     :param apply_plan_mode: Switches the discovered thread into Plan mode, or
         ``None``. Awaited before the bridge state is written, because the
         executor gates the first queued web turn on that state.
@@ -6829,7 +6866,8 @@ async def _codex_discover_thread_and_forward(
 
     discovery_started_at = time.monotonic()
     startup_pending_recorded = False
-    sign_in_recorded = False
+    # The login wait's record already sends the person to sign in.
+    recorded_prompt: _CodexStartupPrompt | None = "sign_in" if login_required else None
     cancelled = False
     try:
         while True:
@@ -6856,15 +6894,16 @@ async def _codex_discover_thread_and_forward(
                             if login_required or startup_pending_recorded
                             else _TERMINAL_INTERACTIVE_POLL_INTERVAL_S
                         ),
-                        # Turns wait on a still-starting record, so a sign-in prompt
-                        # shown later must still replace it with the sign-in step.
-                        watch_sign_in=not (login_required or sign_in_recorded),
+                        # Turns wait on a still-starting record and fail fast on a
+                        # prompt record, so a different prompt shown later replaces it.
+                        watch_prompts=True,
+                        recorded_prompt=recorded_prompt,
                     )
                 )
                 break
             except (TimeoutError, RuntimeError) as exc:
                 if terminal_instance is not None and (
-                    isinstance(exc, _CodexSignInPromptSeen)
+                    isinstance(exc, _CodexStartupPromptSeen)
                     or (
                         not startup_pending_recorded
                         and isinstance(exc, TimeoutError)
@@ -6872,10 +6911,10 @@ async def _codex_discover_thread_and_forward(
                     )
                 ):
                     # The pane is still running: parked on a launcher sign-in
-                    # prompt, or slow past its budget. Record why chat turns
-                    # cannot run yet and keep listening; a pane exit still ends
-                    # discovery below.
-                    sign_in_recorded = await _record_agent_startup_pending(
+                    # prompt or the hook review, or slow past its budget. Record
+                    # why chat turns cannot run yet and keep listening; a pane
+                    # exit still ends discovery below.
+                    recorded_prompt = await _record_agent_startup_pending(
                         session_id=session_id,
                         bridge_dir=bridge_dir,
                         terminal_instance=terminal_instance,
@@ -7022,8 +7061,8 @@ async def _codex_discover_thread_and_forward(
                     )
                 return
 
-        if login_required or sign_in_recorded:
-            # The sign-in is done: a turn arriving during Plan setup waits for the state.
+        if login_required or recorded_prompt is not None:
+            # The prompt was answered: a turn arriving during Plan setup waits for the state.
             clear_bridge_startup_error(bridge_dir)
         if apply_plan_mode is not None:
             await apply_plan_mode(thread_id)
