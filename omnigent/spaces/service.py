@@ -848,7 +848,7 @@ class SpaceService:
             ``None`` shows the IDs.
         :param cache: The owner's cache, when this process owns the space; ``None`` reads
             the store directly.
-        :param publish: Called as ``publish(space_id, scope, change, viewer_key)`` after each
+        :param publish: Called as ``publish(space_id, scope, change, user_id)`` after each
             committed data write, to push it to watching sockets; ``None`` pushes nothing.
         """
         self.store = store
@@ -3082,7 +3082,7 @@ class SpaceService:
                 "deleted": deleted,
             }
             try:
-                publisher(space.id, scope, change, self.viewer.key)
+                publisher(space.id, scope, change, self.viewer.user_id)
             except Exception:  # noqa: BLE001 - the write is committed; the push is best effort
                 _log.warning("could not push a committed space change", exc_info=True)
 

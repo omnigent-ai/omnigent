@@ -312,19 +312,25 @@ def _parse_subscribe(message: dict[str, Any]) -> tuple[str, list[tuple[str, int]
     return revision_id, parsed
 
 
-def _coalesce(batch: Sequence[tuple[str, Any]], names: frozenset[str]) -> list[dict[str, Any]]:
-    """The ``changed`` frames for a batch of hub changes to the subscribed collections: one per
-    scope, the last version of each record, and a resync flag where a collection is too large."""
+def _coalesce(
+    batch: Sequence[dict[str, Any]], names: frozenset[str], floor: int
+) -> list[dict[str, Any]]:
+    """The ``changed`` frames for a batch of changes to the subscribed collections, after *floor*:
+    one per scope, the last version of each record, the highest sequence in each frame, and a
+    resync flag where a collection is too large."""
     by_scope: dict[str, dict[str, dict[str, dict[str, Any]]]] = {}
-    for kind, payload in batch:
-        if kind != "change" or payload["collection"] not in names:
+    highest: dict[str, int] = {}
+    for event in batch:
+        if event["seq"] <= floor or event["collection"] not in names:
             continue
-        records = by_scope.setdefault(payload["scope"], {}).setdefault(payload["collection"], {})
-        records[payload["id"]] = {
-            "id": payload["id"],
-            "version": payload["version"],
-            "deleted": payload["deleted"],
+        scope = event["scope"]
+        records = by_scope.setdefault(scope, {}).setdefault(event["collection"], {})
+        records[event["id"]] = {
+            "id": event["id"],
+            "version": event["version"],
+            "deleted": event["deleted"],
         }
+        highest[scope] = max(highest.get(scope, 0), event["seq"])
     frames: list[dict[str, Any]] = []
     for scope, collections in by_scope.items():
         resync = any(
@@ -335,7 +341,15 @@ def _coalesce(batch: Sequence[tuple[str, Any]], names: frozenset[str]) -> list[d
             for name, records in collections.items()
             if len(records) <= SPACE_UPDATES_MAX_IDS_PER_COLLECTION
         }
-        frames.append({"type": "changed", "scope": scope, "changed": changed, "resync": resync})
+        frames.append(
+            {
+                "type": "changed",
+                "scope": scope,
+                "seq": highest[scope],
+                "changed": changed,
+                "resync": resync,
+            }
+        )
     return frames
 
 
@@ -1259,11 +1273,12 @@ def create_spaces_router(
 
         Client frames: ``{"type": "subscribe", "revision_id", "collections": [{"name", "limit"}]}``
         (a later subscribe replaces the set), and ``{"type": "unsubscribe"}``. Server frames:
-        ``snapshot`` (the first ``limit`` records of each collection, as ``{id, version}``),
-        ``changed`` (a coalesced burst of writes, scope ``shared`` or ``viewer``), ``revoked``, and
-        ``heartbeat``. Close codes: 4404 when the feature is off, the space is unknown or
-        unreadable, 4403 when read access ends, 4409 when this process loses the space
-        (reconnect with the routing key), and 4429 past the per-viewer socket cap.
+        ``snapshot`` (the first ``limit`` records of each collection, as ``{id, version}``, with
+        the sequence ``seq`` it reflects), ``changed`` (a coalesced burst of writes after that
+        sequence, scope ``shared`` or ``viewer``), ``revoked``, and ``heartbeat``.
+        Close codes: 4404 when the feature is off, the space is unknown or unreadable,
+        4403 when read access ends, 4409 when this process loses the space (reconnect with the
+        routing key), and 4429 past the per-viewer socket cap.
         """
         await websocket.accept()
         state = websocket.app.state
@@ -1282,7 +1297,7 @@ def create_spaces_router(
         except OmnigentError:
             await websocket.close(code=4403)
             return
-        subscriber = hub.subscribe(app_id, viewer.key, viewer.user_id)
+        subscriber = hub.subscribe(app_id, viewer.user_id)
         if subscriber is None:
             await websocket.close(code=CLOSE_TOO_MANY)
             return
@@ -1296,8 +1311,9 @@ def create_spaces_router(
         while True:
             decision = _decide(True, app_id)
             if decision.catch_up is not None:
-                await asyncio.to_thread(decision.catch_up, app_id)
-                return decision.cache
+                if await asyncio.to_thread(decision.catch_up, app_id):
+                    return decision.cache
+                continue
             if not decision.warming or decision.flag_warming:
                 return decision.cache
             await asyncio.sleep(0.25)
@@ -1308,14 +1324,18 @@ def create_spaces_router(
         revision_id: str,
         collections: list[tuple[str, int]],
         cache: SpaceCache | None,
-    ) -> dict[str, Any]:
-        """The first records of each collection as ``{id, version}``, loaded once per subscribe.
+        *,
+        shared: bool,
+    ) -> tuple[dict[str, Any], int]:
+        """The first records of each collection as ``{id, version}``, and the sequence they show.
 
-        One service answers every collection, so the viewer's access is resolved once.
-        Concurrent subscribes with the same set share one load.
+        The sequence is read before the records, so every change at or below it is in the answer.
+        One service answers every collection, so the viewer's access is resolved once. With
+        *shared*, concurrent subscribes with the same set share one load.
         """
 
-        def load() -> dict[str, Any]:
+        def load() -> tuple[dict[str, Any], int]:
+            seq = hub.current_seq(app_id)
             service = SpaceService(
                 space_store, space_access, viewer, None, _display_names, cache=cache
             )
@@ -1332,8 +1352,10 @@ def create_spaces_router(
                 answers[name] = [
                     {"id": item["id"], "version": item["version"]} for item in items["items"]
                 ]
-            return {"collections": answers, "errors": errors}
+            return {"collections": answers, "errors": errors}, seq
 
+        if not shared:
+            return await asyncio.to_thread(load)
         key = (app_id, viewer.key, revision_id, tuple(collections))
         return await asyncio.shield(
             _single_flight(inflight_snapshots, key, lambda: asyncio.to_thread(load))
@@ -1342,15 +1364,54 @@ def create_spaces_router(
     async def _serve_space_updates(
         websocket: WebSocket, app_id: str, viewer: SpaceViewer, subscriber: Subscriber
     ) -> None:
-        # What the socket watches: its revision and collections. Changes wait in ``held`` until
-        # the snapshot for a subscribe has been sent, so the snapshot and the live frames fence.
-        watching: dict[str, Any] = {"revision_id": None, "names": frozenset()}
+        # ``watching`` is what the socket is subscribed to. ``pending`` holds changes not yet sent,
+        # bounded on every append. Changes are sent only after the snapshot that opened the set.
+        watching: dict[str, Any] = {
+            "revision_id": None,
+            "collections": [],
+            "names": frozenset(),
+            "seq": 0,
+        }
         live = asyncio.Event()
-        held: list[tuple[str, Any]] = []
+        changed = asyncio.Event()
+        pending: list[dict[str, Any]] = []
+        resync_needed = [False]
+        snapshot_lock = asyncio.Lock()
 
         async def send(frame: dict[str, Any]) -> None:
             # Encoded off the loop: a snapshot can be hundreds of kilobytes.
             await websocket.send_text(await asyncio.to_thread(json.dumps, frame))
+
+        async def take_snapshot() -> None:
+            async with snapshot_lock:
+                live.clear()
+                cache = await _until_warm(app_id)
+                answer, seq = await _snapshot_of(
+                    app_id,
+                    viewer,
+                    watching["revision_id"],
+                    watching["collections"],
+                    cache,
+                    shared=True,
+                )
+                replay = hub.replay_since(app_id, viewer.user_id, seq)
+                if replay is None:
+                    # The ring no longer reaches back to the shared snapshot: take our own.
+                    answer, seq = await _snapshot_of(
+                        app_id,
+                        viewer,
+                        watching["revision_id"],
+                        watching["collections"],
+                        cache,
+                        shared=False,
+                    )
+                    replay = []
+                pending.extend(replay)
+                watching["seq"] = seq
+                await send({"type": "snapshot", "seq": seq, **answer})
+                if pending:
+                    changed.set()
+                live.set()
 
         async def reader() -> None:
             while True:
@@ -1364,49 +1425,27 @@ def create_spaces_router(
                 if not isinstance(message, dict):
                     continue
                 if message.get("type") == "unsubscribe":
-                    watching.update(revision_id=None, names=frozenset())
+                    watching.update(revision_id=None, collections=[], names=frozenset())
+                    pending.clear()
                     live.set()
                     continue
                 if message.get("type") != "subscribe":
                     continue
                 revision_id, collections = _parse_subscribe(message)
-                # A subscribe replaces the set; changes for the old set are no longer sent.
-                watching.update(revision_id=None, names=frozenset())
-                live.clear()
-                cache = await _until_warm(app_id)
+                # A subscribe replaces the set; changes for the old set are dropped.
+                watching.update(
+                    revision_id=revision_id,
+                    collections=collections,
+                    names=frozenset(name for name, _ in collections),
+                )
+                pending.clear()
                 try:
-                    answer = await _snapshot_of(app_id, viewer, revision_id, collections, cache)
+                    await take_snapshot()
                 except (NotFound, SpaceError):
                     raise _Close(4404) from None
-                snapshot = {"type": "snapshot", **answer}
-                watching.update(
-                    revision_id=revision_id, names=frozenset(name for name, _ in collections)
-                )
-                await send(snapshot)
-                live.set()
 
-        async def hold_until_live() -> None:
-            """Waits for the snapshot to be sent. Revocation and close events still arrive here."""
-            while not live.is_set():
-                getter = asyncio.ensure_future(subscriber.queue.get())
-                waiter = asyncio.ensure_future(live.wait())
-                done, _pending = await asyncio.wait(
-                    {getter, waiter}, return_when=asyncio.FIRST_COMPLETED
-                )
-                if getter not in done:
-                    getter.cancel()
-                    continue
-                waiter.cancel()
-                kind, payload = getter.result()
-                if kind == "close":
-                    raise _Close(payload)
-                if kind == "revoked":
-                    await send({"type": "revoked"})
-                    raise _Close(4403)
-                held.append((kind, payload))
-
-        async def pusher() -> None:
-            loop = asyncio.get_running_loop()
+        async def pump() -> None:
+            # Always drains the subscriber's queue, so a snapshot in progress never lets it fill.
             while True:
                 kind, payload = await subscriber.queue.get()
                 if kind == "close":
@@ -1414,25 +1453,40 @@ def create_spaces_router(
                 if kind == "revoked":
                     await send({"type": "revoked"})
                     raise _Close(4403)
-                held.append((kind, payload))
-                deadline = loop.time() + SPACE_UPDATES_COALESCE_SECONDS
-                while (remaining := deadline - loop.time()) > 0:
-                    try:
-                        kind, payload = await asyncio.wait_for(subscriber.queue.get(), remaining)
-                    except TimeoutError:
-                        break
-                    if kind == "close":
-                        raise _Close(payload)
-                    if kind == "revoked":
-                        await send({"type": "revoked"})
-                        raise _Close(4403)
-                    held.append((kind, payload))
-                    if len(held) > SPACE_UPDATES_MAX_HELD_EVENTS:
+                if kind == "overflow":
+                    subscriber.overflowed = False
+                    pending.clear()
+                    if resync_needed[0]:
+                        # Overflowed again before the resync it asked for: it stays behind.
                         raise _Close(CLOSE_MOVED)
-                await hold_until_live()
-                for frame in _coalesce(held, watching["names"]):
+                    resync_needed[0] = True
+                    changed.set()
+                    continue
+                if watching["revision_id"] is None:
+                    continue
+                pending.append(payload)
+                if len(pending) > SPACE_UPDATES_MAX_HELD_EVENTS:
+                    pending.clear()
+                    if resync_needed[0]:
+                        raise _Close(CLOSE_MOVED)
+                    resync_needed[0] = True
+                changed.set()
+
+        async def sender() -> None:
+            while True:
+                await changed.wait()
+                changed.clear()
+                await asyncio.sleep(SPACE_UPDATES_COALESCE_SECONDS)
+                await live.wait()
+                if resync_needed[0]:
+                    resync_needed[0] = False
+                    pending.clear()
+                    await take_snapshot()
+                    continue
+                batch = pending[:]
+                pending.clear()
+                for frame in _coalesce(batch, watching["names"], watching["seq"]):
                     await send(frame)
-                held.clear()
 
         async def keepalive() -> None:
             while True:
@@ -1448,7 +1502,9 @@ def create_spaces_router(
                 ):
                     raise _Close(4404)
 
-        tasks = [asyncio.create_task(run()) for run in (reader, pusher, keepalive, flag_watch)]
+        tasks = [
+            asyncio.create_task(run()) for run in (reader, pump, sender, keepalive, flag_watch)
+        ]
         try:
             done, _pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         finally:

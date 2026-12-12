@@ -415,6 +415,7 @@ def test_a_subscribe_gets_a_snapshot_of_the_listed_records_then_the_pushed_write
     assert snapshot["type"] == "snapshot"
     assert "cursor" not in snapshot and "resync" not in snapshot
     assert snapshot["collections"]["cards"] == [{"id": first["id"], "version": first["version"]}]
+    assert pushed["seq"] > snapshot["seq"]
     assert pushed["type"] == "changed" and pushed["scope"] == "shared"
     assert pushed["changed"]["cards"] == [
         {"id": second["id"], "version": second["version"], "deleted": False}
