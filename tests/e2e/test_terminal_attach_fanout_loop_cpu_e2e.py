@@ -443,11 +443,15 @@ def measured(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Measured]:
         shutil.rmtree(runner_tmp, ignore_errors=True)
 
 
-_CSV_ROW = re.compile(rb"^(\d+,[0-9.]+,\d+,\d+,ok)\r?$", re.MULTILINE)
+_CSV_ROW = re.compile(rb"\d+,[0-9.]+,\d+,\d+,ok")
+# Terminal control sequences a shell may write at a line's start, such as bash 5.1+
+# turning bracketed paste off (``ESC [?2004l``) right before a command's first output.
+_CONTROL_SEQUENCE = re.compile(rb"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\r")
 
 
 def _csv_rows(stream: bytes) -> list[bytes]:
-    return _CSV_ROW.findall(stream)
+    lines = (_CONTROL_SEQUENCE.sub(b"", line) for line in stream.split(b"\n"))
+    return [line for line in lines if _CSV_ROW.fullmatch(line)]
 
 
 def _expected_row(index: int) -> bytes:
