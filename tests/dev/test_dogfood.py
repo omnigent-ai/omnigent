@@ -237,6 +237,8 @@ class FakeSystem:
         self.drop_ins: list[str] = []
         self.fragment: str | None = None
         self.on_enable: Callable[[], None] | None = None
+        # Runs when the host unit is started, before it comes up.
+        self.on_start: Callable[[], None] | None = None
         # Runs during the release build, e.g. to install a foreign unit meanwhile.
         self.on_build: Callable[[], None] | None = None
         # Host lifecycle steps in order, with the release `current` named at each.
@@ -354,6 +356,8 @@ class FakeSystem:
             and dogfood.HOST_SYSTEMD_UNIT in argv
         ):
             self.events.append((argv[2], self.running_release()))
+            if self.on_start is not None:
+                self.on_start()
             if self.running_release() in self.restart_raises:
                 raise OSError("systemctl: Exec format error")
             code = 1 if self.running_release() in self.restart_fails else 0
@@ -1221,3 +1225,24 @@ def test_update_checks_the_host_unit_again_right_before_the_switch(system, tmp_p
     assert system.unit.read_bytes() == SYSTEMD_WRAPPED
     assert system.events == [] and system.host_pid == pid
     assert links(system.config) == ("a", None)
+
+
+def test_a_stop_signal_doesnt_cut_short_the_same_commit_restart(system, tmp_path, monkeypatch):
+    install(system, tmp_path, "z")
+    install(system, tmp_path, "a")
+    use_environ(monkeypatch, system, tmp_path)
+    system.latest = "a" * 40
+    # Setup re-runs on the current commit, its `host enable` fails, and systemd sends
+    # SIGTERM while the installed unit is being started again.
+    system.returncodes["enable"] = 1
+
+    def stop_once() -> None:
+        system.on_start = None
+        os.kill(os.getpid(), signal.SIGTERM)
+
+    system.on_start = stop_once
+
+    assert dogfood.main(["setup"]) == 1
+
+    assert links(system.config) == ("a", "z")
+    assert system.host_pid is not None and system.host_release == "a" * 12
