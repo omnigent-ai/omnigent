@@ -748,10 +748,12 @@ def _post_hook_with_reattach(
     watches on a headless sub-agent. Re-POSTs with one stable
     ``_omnigent_elicitation_id`` so the server re-parks the SAME
     elicitation and can hand back a gap verdict via its pre-resolved
-    tombstone. Retries transport errors and 5xx; a 4xx is final.
+    tombstone. Retries transport errors, 429 and 5xx; any other 4xx is final.
 
-    Transient transport errors and 5xx responses back off within the request's
-    day-long human-answer window. A connection held for at least the healthy
+    Transient transport errors, 429 and 5xx responses back off within the
+    request's day-long human-answer window; a 429 waits at least its
+    ``Retry-After``, and one that outlasts the time left ends the wait. A
+    connection held for at least the healthy
     poll floor and then severed re-POSTs immediately, resetting the backoff.
     Every retry carries the same elicitation id. A hard 4xx is final.
 
@@ -791,9 +793,9 @@ def _post_hook_with_reattach(
         parked wait still rides out an unreachable server. ``None`` keeps the
         day-long deadline alone.
     :returns: The successful (2xx) response, or ``None`` when the server
-        rejects the request (a 4xx, including an auth rejection that can't be
-        re-minted before any held poll), or when the answer
-        window, or deadline runs out.
+        rejects the request (a 4xx other than 429, including an auth rejection
+        that can't be re-minted before any held poll), or when the answer
+        window or deadline runs out, or a rate limit outlasts it.
     """
     body = {
         **payload,
@@ -806,6 +808,7 @@ def _post_hook_with_reattach(
         _is_login_redirect_or_unauthorized,
         is_loopback_url,
     )
+    from omnigent.util.http_retry import parse_retry_after, retry_wait_seconds
 
     # The request deadline also bounds outages and repeated proxy severs.
     deadline = time.monotonic() + _PERMISSION_TIMEOUT_S - _PERMISSION_DEADLINE_MARGIN_S
@@ -838,6 +841,7 @@ def _post_hook_with_reattach(
                 read=min(_PERMISSION_POLL_READ_TIMEOUT_S, remaining_s),
             )
             never_connected = False
+            rate_limited: httpx.Response | None = None
             try:
                 with httpx.Client(
                     headers=headers,
@@ -892,23 +896,29 @@ def _post_hook_with_reattach(
                     _sleep_before_retry(backoff_s, retry_by)
                     backoff_s = min(backoff_s * 2, _PERMISSION_RETRY_MAX_BACKOFF_S)
                     continue
-                if exc.response.status_code < 500:
+                if exc.response.status_code == 429:
+                    # A rate limiter turned the request away before the server took it:
+                    # re-POST the same elicitation once its Retry-After allows.
+                    rate_limited = exc.response
+                    is_hard_failure = True
+                elif exc.response.status_code < 500:
                     print(
                         f"omnigent {hook_label} hook: Omnigent request rejected: {exc}",
                         file=sys.stderr,
                     )
                     return None
-                # A fast 5xx is a sick server (the spin). One that arrives only
-                # after the poll was held past the floor is a gateway timing out
-                # an idle long-poll (a 504 at 300s) — a held-poll sever.
-                held_s = time.monotonic() - attempt_started
-                is_hard_failure = held_s < _PERMISSION_HELD_POLL_FLOOR_S
-                kind = "sick" if is_hard_failure else "held-poll severed by gateway"
-                print(
-                    f"omnigent {hook_label} hook: Omnigent request failed "
-                    f"({kind}); retrying: {exc}",
-                    file=sys.stderr,
-                )
+                else:
+                    # A fast 5xx is a sick server (the spin). One that arrives only
+                    # after the poll was held past the floor is a gateway timing out
+                    # an idle long-poll (a 504 at 300s) — a held-poll sever.
+                    held_s = time.monotonic() - attempt_started
+                    is_hard_failure = held_s < _PERMISSION_HELD_POLL_FLOOR_S
+                    kind = "sick" if is_hard_failure else "held-poll severed by gateway"
+                    print(
+                        f"omnigent {hook_label} hook: Omnigent request failed "
+                        f"({kind}); retrying: {exc}",
+                        file=sys.stderr,
+                    )
             except httpx.HTTPError as exc:
                 # Classify by HOW it failed, not by elapsed time (a proxy severs a
                 # legitimately-held poll in seconds-to-minutes, so wall-clock can't
@@ -951,8 +961,30 @@ def _post_hook_with_reattach(
                     file=sys.stderr,
                 )
                 return None
+            retry_delay_s = backoff_s
+            if rate_limited is not None:
+                # Never re-POST before the limit's Retry-After. One that outlasts the
+                # time left to answer ends the wait, as an exhausted retry budget does.
+                time_left_s = retry_by - time.monotonic()
+                if (
+                    parse_retry_after(rate_limited.headers.get("retry-after")) or 0.0
+                ) > time_left_s:
+                    print(
+                        f"omnigent {hook_label} hook: Omnigent rate limit outlasts the time "
+                        "left to answer — failing ask",
+                        file=sys.stderr,
+                    )
+                    return None
+                retry_delay_s = retry_wait_seconds(
+                    rate_limited, backoff=backoff_s, max_hint=time_left_s
+                )
+                print(
+                    f"omnigent {hook_label} hook: Omnigent rate limited the request; "
+                    f"retrying in {retry_delay_s:.0f}s",
+                    file=sys.stderr,
+                )
             # Two-line backoff; not worth a retry lib in this dependency-light hook.
-            _sleep_before_retry(backoff_s, retry_by)
+            _sleep_before_retry(retry_delay_s, retry_by)
             backoff_s = min(backoff_s * 2, _PERMISSION_RETRY_MAX_BACKOFF_S)
 
 
