@@ -141,25 +141,42 @@ def _write_parts_of_a_compressible_multi_member_archive(root: Path) -> list[Path
     return parts
 
 
+def _write_byte_slices_of_one_archive(root: Path) -> list[Path]:
+    """Split one gzip archive into three raw byte slices, as deploy.py does."""
+    asset = "".join(f"export const c{line} = {line};\n" for line in range(40_000)).encode()
+    data = _make_spa_archive(root, asset=asset).read_bytes()
+    (root / "web-ui.tar.gz").unlink()
+    size = len(data) // 3 + 1
+    parts = []
+    for index in range(3):
+        part = root / f"web-ui.tar.gz.part-{index:03d}"
+        part.write_bytes(data[index * size : (index + 1) * size])
+        parts.append(part)
+    return parts
+
+
 @pytest.mark.parametrize("damage", ["drop-middle", "drop-last", "shorten-last"])
 def test_app_extractor_reports_a_damaged_part_as_a_fallback_error(
     tmp_path: Path, damage: str
 ) -> None:
     """app.py falls back on these errors; anything else would crash startup."""
     extractor, module = _load_archive_extractor()
-    parts = _write_parts_of_a_compressible_multi_member_archive(tmp_path)
-    if damage == "shorten-last":
-        parts[-1].write_bytes(parts[-1].read_bytes()[: len(parts[-1].read_bytes()) // 2])
+    if damage == "drop-middle":
+        parts = _write_parts_of_a_compressible_multi_member_archive(tmp_path)
+        parts[1].unlink()
     else:
-        parts[1 if damage == "drop-middle" else 2].unlink()
+        parts = _write_byte_slices_of_one_archive(tmp_path)
+        if damage == "drop-last":
+            parts[2].unlink()
+        else:
+            parts[2].write_bytes(parts[2].read_bytes()[: len(parts[2].read_bytes()) // 2])
     destination = tmp_path / "extracted"
     destination.mkdir()
 
-    with pytest.raises((OSError, ValueError, tarfile.TarError)):
+    with pytest.raises(ValueError):
         extractor(module.find_web_ui_archive_parts(tmp_path), destination)
-    if damage == "drop-middle":
-        # Refused before extraction, so no partial web UI is left to serve.
-        assert list(destination.iterdir()) == []
+    # Refused before extraction, so no partial web UI is left to serve.
+    assert list(destination.iterdir()) == []
 
 
 def test_app_extractor_refuses_a_stream_whose_crc_does_not_match(tmp_path: Path) -> None:
