@@ -3163,6 +3163,7 @@ async def test_session_create_never_replaces_an_identitys_live_session(
         (False, "input"),
         (False, "input-after-connect"),
         (False, "winner-failure"),
+        (False, "winner-torn-read"),
         (False, "identity"),
         (False, "identity-success"),
         (False, "abandoned"),
@@ -3177,6 +3178,7 @@ async def test_session_create_never_replaces_an_identitys_live_session(
         "durable-input",
         "durable-input-after-pass",
         "winner-failure",
+        "winner-torn-read",
         "identity-result",
         "identity-committed",
         "abandoned",
@@ -3451,14 +3453,50 @@ async def test_two_servers_racing_to_start_an_identity_keep_one_session(
         return result
 
     monkeypatch.setattr(SqlAlchemyProjectIdentityStore, "set_active_session", bind_winner_first)
-    if race_kind == "winner-failure":
+    if race_kind in {"winner-failure", "winner-torn-read"}:
         redirecting = threading.Event()
         wait_ready = FactoryRuntime.wait_identity_session_ready
         grant = SqlAlchemyPermissionStore.grant
+        winner_deleted = threading.Event()
+        loser_read = threading.local()
 
         async def observe_redirect(self, session_id):
+            if race_kind == "winner-torn-read" and not redirecting.is_set():
+                # The loser's first read of the winner gets its row, then the winner's undo
+                # deletes it before its labels are read: a live-looking row with no labels.
+                get = self._sessions.get_conversation
+
+                def first_read_torn(conversation_id, **kwargs):
+                    loser_read.on = conversation_id == session_id
+                    try:
+                        return get(conversation_id, **kwargs)
+                    finally:
+                        loser_read.on = False
+
+                monkeypatch.setattr(self._sessions, "get_conversation", first_read_torn)
             redirecting.set()
             return await wait_ready(self, session_id)
+
+        if race_kind == "winner-torn-read":
+            from omnigent.stores.conversation_store import sqlalchemy_store as conversation_sql
+
+            fetch_labels = conversation_sql._fetch_labels
+            delete = SqlAlchemyConversationStore.delete_conversation
+
+            def labels_after_the_delete(session, conversation_id, keys=None):
+                if getattr(loser_read, "on", False) and not winner_deleted.is_set():
+                    assert winner_deleted.wait(10)
+                return fetch_labels(session, conversation_id, keys=keys)
+
+            async def delete_then_signal(self, conversation_id, *args, **kwargs):
+                deleted = await delete(self, conversation_id, *args, **kwargs)
+                winner_deleted.set()
+                return deleted
+
+            monkeypatch.setattr(conversation_sql, "_fetch_labels", labels_after_the_delete)
+            monkeypatch.setattr(
+                SqlAlchemyConversationStore, "delete_conversation", delete_then_signal
+            )
 
         def fail_winner_grant(self, user_id, session_id, *args, **kwargs):
             session = SqlAlchemyConversationStore(db_uri).get_conversation(session_id)
@@ -3512,8 +3550,10 @@ async def test_two_servers_racing_to_start_an_identity_keep_one_session(
         ),
         losing,
     )
-    if race_kind == "winner-failure":
-        assert [response.status_code for response in responses] == [409, 409]
+    if race_kind in {"winner-failure", "winner-torn-read"}:
+        assert [response.status_code for response in responses] == [409, 409], [
+            r.text for r in responses
+        ]
         conversations = SqlAlchemyConversationStore(db_uri)
         assert all(conversations.get_conversation(session_id) is None for session_id in made)
         monkeypatch.setattr(FactoryRuntime, "identity_session_fields", read)
