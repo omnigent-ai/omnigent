@@ -716,7 +716,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                         )
                 if previous is not None:
                     # Again once the watcher is gone: a first start that registered in between
-                    # saw it still present. The reaper retries a failed stop from the tombstone.
+                    # saw it still present. Unlink does not retry a failed stop here.
                     try:
                         teardown_link_sandbox(
                             request.app.state.factory, previous, payload, (caller.project.id, key)

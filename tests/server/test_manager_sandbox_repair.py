@@ -203,6 +203,44 @@ async def _deliver(app: Any, task_id: str, fake: Any, monkeypatch: Any) -> tuple
     return replacement, prompts[0]
 
 
+async def _manager_turn_forwards(
+    app: Any, client: Any, db_uri: str, session_id: str, title: str, *, token: str | None = None
+) -> Any:
+    """One manager turn's ``sys_session_message`` to the Lead, as its runner sends it."""
+    from omnigent.runner.identity import (
+        ORCHESTRATION_SOURCE_HEADER,
+        RUNNER_TUNNEL_TOKEN_HEADER,
+        token_bound_runner_id,
+    )
+    from tests.server.integration.test_sessions_attribution import (
+        _RUNNER_BINDING_TOKEN,
+        _bind_runner,
+    )
+
+    session = app.state.factory.conversation_store.get_conversation(session_id)
+    if session.runner_id != token_bound_runner_id(_RUNNER_BINDING_TOKEN):
+        _bind_runner(db_uri, session_id)
+    headers = {
+        RUNNER_TUNNEL_TOKEN_HEADER: token or _RUNNER_BINDING_TOKEN,
+        ORCHESTRATION_SOURCE_HEADER: session_id,
+    }
+    message = f"{title}\n<untrusted>A new mention from the test channel</untrusted>"
+    return await client.post(
+        "/v1/sessions/lead/events",
+        headers=headers,
+        json={"type": "session_message", "data": {"message": message}},
+    )
+
+
+def _lead_inputs(app: Any, project: str) -> list[str]:
+    factory = app.state.factory
+    lead = factory.live_router_session(factory.project(project))
+    return [
+        json.dumps(item.data.model_dump())
+        for item in factory.conversation_store.list_pending_inputs(lead.id)
+    ]
+
+
 def _assert_full_record(prompt: str, residual: str, facts: dict[str, str]) -> None:
     """The checkpoint, one valid thread and both delivery lists reach the first prompt."""
     lines = prompt.splitlines()
@@ -246,6 +284,7 @@ async def _old_watcher(
 )
 async def test_after_a_crash_a_later_repair_restores_one_watcher_from_the_saved_record(
     make: Any,  # noqa: F811
+    db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
     crash: str,
 ) -> None:
@@ -257,6 +296,16 @@ async def test_after_a_crash_a_later_repair_restores_one_watcher_from_the_saved_
     tasks = app.state.scheduled_task_store
     owner = watcher.user_id
     facts = _seed_record(app, watcher.session_id)
+    from tests.server.integration.test_sessions_web_send_stable_id import _stub_runner
+
+    runner = _stub_runner(monkeypatch)
+    app.state.factory_forwarded_caps_enabled = lambda: True
+    # Before Repair the old watcher's session is a working route to the Lead.
+    earlier = await _manager_turn_forwards(
+        app, client, db_uri, watcher.session_id, f"Slack {CHANNEL} {_ts(6)}"
+    )
+    assert earlier.status_code == 202, earlier.text
+    assert len(_lead_inputs(app, project)) == 1
     if crash == "no_watcher":
         # A link saved by a server that could not start a sandbox manager has no watcher.
         app.state.factory.beta.update_claim_metadata(
@@ -332,6 +381,31 @@ async def test_after_a_crash_a_later_repair_restores_one_watcher_from_the_saved_
         _assert_full_record(prompt, residual, facts)
     # Bound: the marker is cleared, so later polls carry no record.
     assert _binding_payload(app, project, binding["id"]).get("manager_initializing") is None
+    # A later mention: the restored watcher's own turn forwards it, and the Lead receives it.
+    try:
+        mention = f"Slack {CHANNEL} {_ts(5)}"
+        forged = await _manager_turn_forwards(
+            app, client, db_uri, replacement.session_id, mention, token="not-this-runner"
+        )
+        assert forged.status_code == 403 and "bound runner" in forged.text, forged.text
+        assert len(_lead_inputs(app, project)) == 1
+        forwarded = await _manager_turn_forwards(
+            app, client, db_uri, replacement.session_id, mention
+        )
+        # Observed on the Lead's side, apart from the watcher's own queued first prompt.
+        received = [text for text in _lead_inputs(app, project) if mention in text]
+        assert len(received) == 1, forwarded.text
+        assert replacement.session_id in received[0]
+        assert forwarded.status_code == 202, forwarded.text
+        # The retired watcher's session, once a working route, is refused as a manager.
+        stale = await _manager_turn_forwards(
+            app, client, db_uri, watcher.session_id, f"Slack {CHANNEL} {_ts(4)}"
+        )
+        assert stale.status_code == 403, stale.text
+        assert "Slack forwarding is not available" in stale.text
+        assert len(_lead_inputs(app, project)) == 2
+    finally:
+        await runner.aclose()
 
 
 @pytest.mark.asyncio
