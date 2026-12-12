@@ -136,8 +136,14 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     return Math.min(Math.max(number, min), max);
   }
 
+  // A rejection made before anything is sent: the server never saw the call.
   function rejected(code, message, operationId) {
-    return Promise.reject(new OmnigentError(code, message, false, operationId));
+    var error = new OmnigentError(code, message, false, operationId);
+    error.notSent = true;
+    var promise = Promise.reject(error);
+    promise.notSent = true;
+    promise.notSentError = error;
+    return promise;
   }
 
   // Values keep non-ASCII text (font family names) but no control characters, escapes, braces,
@@ -889,7 +895,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     });
   }
 
-  function rollbackOptimistic(name, write) {
+  function rollbackOptimistic(name, write, skipRead) {
     var records = watchesOf(name);
     records.forEach(function (record) {
       record.endWrite(write, null, true);
@@ -897,6 +903,9 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     records.forEach(function (record) {
       record.publish();
     });
+    if (skipRead) {
+      return;
+    }
     records.forEach(function (record) {
       record.poll();
     });
@@ -1073,6 +1082,14 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
       done.reject(error);
       throw error;
     }
+    if (pending.notSent === true) {
+      // Refused before it was sent: nothing to show, and nothing for the watches to reconcile.
+      if (writeChains.get(key) === write) {
+        writeChains.delete(key);
+      }
+      done.reject(pending.notSentError);
+      return pending;
+    }
     // The request is sent before the watches show the pending view, as before optimistic writes.
     beginOptimistic(name, write);
     return pending.then(function (result) {
@@ -1106,7 +1123,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
         writeChains.delete(key);
       }
       done.reject(error);
-      rollbackOptimistic(name, write);
+      rollbackOptimistic(name, write, error && error.notSent === true);
       throw error;
     });
   }
@@ -1324,6 +1341,8 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
         }
         // Orders write answers against reads: a read sent after an answer reflects it.
         var completedReadSent = 0;
+        // The send time of the read under way, so a settlement can reuse a read that already follows its answer.
+        var inFlightSent = 0;
         // Settled answers that the last completed read may not reflect, in order.
         var unreconciled = [];
         var pendingWrites = [];
@@ -1414,6 +1433,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
           inFlight = true;
           controller = new AbortController();
           var sentAt = ++operationSeq;
+          inFlightSent = sentAt;
           pollCall('data.v1.list', { collection: name, limit: limit }, { signal: controller.signal }, true).then(
             function (page) {
               inFlight = false;
@@ -1570,8 +1590,9 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
               if (completedReadSent > answeredAt) {
                 // A read sent after the answer already reflects it; applying the answer now would undo that read.
               } else if (settled.kind === 'create' && !appendFits(baseItems, baseNextCursor)) {
-                // An incomplete page cannot take the record; a read brings the page up to date.
-                reread = true;
+                // An incomplete page cannot take the record; a read brings the page up to date, and one already
+                // under way after this answer does that.
+                reread = !(inFlight && inFlightSent > answeredAt);
               } else {
                 baseItems = applyWriteToItems(baseItems, settled);
                 unreconciled.push({ settled: settled, answeredAt: answeredAt });

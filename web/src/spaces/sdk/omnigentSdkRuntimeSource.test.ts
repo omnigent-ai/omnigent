@@ -1875,6 +1875,7 @@ describe("omnigent SDK runtime", () => {
       await vi.advanceTimersByTimeAsync(0);
       expect(snapshots.at(-1)?.items.map((item) => item.id)).toEqual(["r1", "r2"]);
 
+      const readsBefore = listsOf("cards").length;
       void client.data
         .collection("cards")
         .create({ title: "own" })
@@ -1882,6 +1883,8 @@ describe("omnigent SDK runtime", () => {
       answerLast("data.v1.create", { ok: true, result: { id: "own", version: "1", value: {} } });
       await vi.advanceTimersByTimeAsync(0);
       expect(snapshots.at(-1)?.items.map((item) => item.id)).toEqual(["r1", "r2"]);
+      // The read the answer started is the only one: settlement does not add a second.
+      expect(listsOf("cards")).toHaveLength(readsBefore + 1);
     });
 
     it("rejects a queued write with CANCELLED when its caller aborts while the create is unanswered", async () => {
@@ -2012,6 +2015,38 @@ describe("omnigent SDK runtime", () => {
         result: { id: "card-9", version: "2", value: { title: "Edited" } },
       });
       expect(await outcome).toBe("ok");
+    });
+    it("refuses an already-aborted write without showing it or reconciling the watch", async () => {
+      await pushEvent({ event: "space.push", live: true });
+      client.data.collection("cards").watch((snapshot) => snapshots.push(snapshot));
+      answerEveryList([{ id: "a", value: {}, version: "1" }]);
+      await vi.advanceTimersByTimeAsync(0);
+      const before = snapshots.at(-1);
+      const reads = listsOf("cards").length;
+      const emittedBefore = snapshots.length;
+
+      const controller = new AbortController();
+      controller.abort();
+      const refused = client.data
+        .collection("cards")
+        .delete("a", { ifVersion: "1", signal: controller.signal });
+      const outcome = refused.then(
+        () => "ok",
+        (error: { code?: string }) => error.code,
+      );
+      expect(await outcome).toBe("CANCELLED");
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(requestsWithMethod(hostPort, "data.v1.delete")).toHaveLength(0);
+      expect(listsOf("cards")).toHaveLength(reads);
+      expect(snapshots.at(-1)?.status).toBe("live");
+      expect(snapshots.at(-1)?.items).toEqual(before?.items);
+      // Nothing was shown while the write was refused: no snapshot dropped the record.
+      expect(
+        snapshots
+          .slice(emittedBefore)
+          .every((snapshot) => snapshot.items.map((item) => item.id).join() === "a"),
+      ).toBe(true);
     });
   });
 
