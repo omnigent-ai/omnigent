@@ -5,9 +5,17 @@ import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type * as ReconnectBackoffModule from "@/lib/reconnectBackoff";
+import { nextReconnectDelay } from "@/lib/reconnectBackoff";
 import { type SettingsRoute, settingsRouteTable } from "@/test/settingsPageRoutes";
 import { ChromeBrowserSettingsGroup } from "./ChromeBrowserSettingsGroup";
 import * as hostChromeApi from "./chromeBrowserHostChromeApi";
+
+// The real backoff, watched: a retry is scheduled exactly when this is asked for a delay.
+vi.mock("@/lib/reconnectBackoff", async (importOriginal) => {
+  const actual = await importOriginal<typeof ReconnectBackoffModule>();
+  return { ...actual, nextReconnectDelay: vi.fn(actual.nextReconnectDelay) };
+});
 
 const SWITCH = { name: "Run a Chrome browser on this host" };
 
@@ -86,6 +94,8 @@ async function reconnectHost(table: ReturnType<typeof settingsRouteTable>, clien
 
 beforeEach(() => {
   vi.spyOn(hostChromeApi, "getHostChrome");
+  // Reset, not just cleared: a test that overrides the delay mustn't leak it into the next.
+  vi.mocked(nextReconnectDelay).mockReset();
 });
 
 afterEach(() => {
@@ -240,6 +250,173 @@ describe("Run a Chrome browser on this host", () => {
     await reconnectHost(table, client);
 
     expect(await screen.findByRole("switch", SWITCH)).toBeEnabled();
+    expect(row().queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("retries a failed read with backoff while the host stays online", async () => {
+    const { table } = renderGroup([
+      hostsRoute([host("h1", "laptop")]),
+      {
+        url: "/v1/hosts/h1/chrome_browser/host_chrome",
+        status: 504,
+        body: { detail: "host did not read the host's Chrome browser within 15s" },
+      },
+      profileSetupRoute("h1"),
+    ]);
+    expect(await row().findByRole("alert")).toHaveTextContent("within 15s");
+
+    // No reconnect: the retry alone brings the switch back once the host answers.
+    table.set(hostChromeRoute("h1", { enabled: true, saved: true }));
+    const toggle = await screen.findByRole("switch", SWITCH, { timeout: 5000 });
+    expect(toggle).toBeChecked();
+    expect(row().queryByRole("alert")).not.toBeInTheDocument();
+    expect(
+      table
+        .answered()
+        .filter((request) => request === "GET /v1/hosts/h1/chrome_browser/host_chrome").length,
+    ).toBeGreaterThanOrEqual(2);
+  });
+
+  it.each([
+    [
+      "the feature turned off on the server",
+      { error: { code: "not_found", message: "The Chrome browser is turned off on this server." } },
+      "turned off on this server",
+    ],
+    ["an unknown host", { detail: "host not found" }, "host not found"],
+  ])("doesn't retry or offer Try again for %s", async (_case, body, shown) => {
+    renderGroup([
+      hostsRoute([host("h1", "laptop")]),
+      { url: "/v1/hosts/h1/chrome_browser/host_chrome", status: 404, body },
+      profileSetupRoute("h1"),
+    ]);
+
+    expect(await row().findByRole("alert")).toHaveTextContent(shown);
+    expect(nextReconnectDelay).not.toHaveBeenCalled();
+    expect(row().queryByRole("button", { name: /Try reading/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("switch")).not.toBeInTheDocument();
+  });
+
+  it("stops retrying a failing read after six retries", async () => {
+    // No waiting between retries, so all of them run now.
+    vi.mocked(nextReconnectDelay).mockReturnValue(0);
+    const { table } = renderGroup([
+      hostsRoute([host("h1", "laptop")]),
+      {
+        url: "/v1/hosts/h1/chrome_browser/host_chrome",
+        status: 504,
+        body: { detail: "host did not read the host's Chrome browser within 15s" },
+      },
+      profileSetupRoute("h1"),
+    ]);
+    const reads = () =>
+      table
+        .answered()
+        .filter((request) => request === "GET /v1/hosts/h1/chrome_browser/host_chrome").length;
+
+    await waitFor(() => expect(reads()).toBe(7));
+    // Once the last read's answer is in, a retry would be due at once (the delay is 0): let
+    // timers and the network run, then the seventh read is still the last.
+    await act(async () => {
+      await vi.mocked(hostChromeApi.getHostChrome).mock.results.at(-1)?.value;
+      await new Promise((resolve) => {
+        setTimeout(resolve, 0);
+      });
+    });
+    await waitFor(() => expect(table.inFlight()).toEqual([]));
+    expect(reads()).toBe(7);
+    expect(nextReconnectDelay).toHaveBeenCalledTimes(6);
+    expect(
+      row().getByRole("button", { name: "Try reading this host's Chrome browser again" }),
+    ).toBeInTheDocument();
+  });
+
+  it("offers Try again for a read that may pass, which reads afresh", async () => {
+    const { table } = renderGroup([
+      hostsRoute([host("h1", "laptop")]),
+      {
+        url: "/v1/hosts/h1/chrome_browser/host_chrome",
+        status: 504,
+        body: { detail: "host did not read the host's Chrome browser within 15s" },
+      },
+      profileSetupRoute("h1"),
+    ]);
+    const user = userEvent.setup();
+    const tryAgain = await row().findByRole("button", {
+      name: "Try reading this host's Chrome browser again",
+    });
+    expect(nextReconnectDelay).toHaveBeenCalled();
+
+    table.set(hostChromeRoute("h1", { enabled: true, saved: true }));
+    await user.click(tryAgain);
+    expect(await screen.findByRole("switch", SWITCH)).toBeChecked();
+    expect(row().queryByRole("alert")).not.toBeInTheDocument();
+    expect(row().queryByRole("button", { name: /Try reading/ })).not.toBeInTheDocument();
+  });
+
+  it("keeps a change's answer over a retry that started while the change was in flight", async () => {
+    const { table, client } = renderGroup([
+      hostsRoute([host("h1", "laptop")]),
+      hostChromeRoute("h1", { enabled: true, saved: true }),
+      profileSetupRoute("h1"),
+    ]);
+    const user = userEvent.setup();
+    const toggle = await screen.findByRole("switch", SWITCH);
+
+    // A reconnect read fails, so a retry is scheduled.
+    table.set({
+      url: "/v1/hosts/h1/chrome_browser/host_chrome",
+      status: 504,
+      body: { detail: "host did not read the host's Chrome browser within 15s" },
+    });
+    await reconnectHost(table, client);
+    await row().findByRole("alert");
+
+    // The change is held; the retry starts meanwhile, and is held too, still saying "on".
+    let releaseChange: () => void = () => {};
+    let releaseRetry: () => void = () => {};
+    table.set(
+      hostChromeRoute(
+        "h1",
+        {},
+        {
+          method: "PUT",
+          hold: new Promise<void>((resolve) => {
+            releaseChange = resolve;
+          }),
+        },
+      ),
+    );
+    table.set(
+      hostChromeRoute(
+        "h1",
+        { enabled: true, saved: true },
+        {
+          hold: new Promise<void>((resolve) => {
+            releaseRetry = resolve;
+          }),
+        },
+      ),
+    );
+    await user.click(toggle);
+    await waitFor(() =>
+      expect(table.inFlight()).toEqual(
+        expect.arrayContaining([
+          "PUT /v1/hosts/h1/chrome_browser/host_chrome",
+          "GET /v1/hosts/h1/chrome_browser/host_chrome",
+        ]),
+      ),
+    );
+
+    releaseChange();
+    await waitFor(() => expect(toggle).not.toBeChecked());
+    const lateRead = vi.mocked(hostChromeApi.getHostChrome).mock.results.at(-1)?.value;
+    await act(async () => {
+      releaseRetry();
+      await lateRead;
+    });
+    expect(toggle).not.toBeChecked();
+    expect(row().getByRole("status")).toHaveTextContent("The host stopped its Chrome");
     expect(row().queryByRole("alert")).not.toBeInTheDocument();
   });
 

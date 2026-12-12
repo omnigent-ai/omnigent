@@ -42,6 +42,7 @@ from omnigent.runner.mcp_execution_registry import (
 )
 from omnigent.runner.mcp_manager import McpSchemasResult
 from omnigent.runner.tool_dispatch import MCP_PROXY_CALL_TIMEOUT_S
+from omnigent.runtime.tool_call_deadline import cover_tool_call_deadline
 from omnigent.spec.types import AgentSpec
 from omnigent.util.json_types import JsonObject as _JsonObject
 
@@ -346,6 +347,14 @@ class ProxyMcpManager:
             self._registry_services = {
                 c.name for c in spec.mcp_servers if c.transport == "registry"
             }
+            # Same owner as runner routing: the longest matching ``<server>__`` prefix.
+            owner = max(
+                (c for c in spec.mcp_servers if tool_name.startswith(f"{c.name}__")),
+                key=lambda c: len(c.name),
+                default=None,
+            )
+            if owner is not None and owner.timeout is not None:
+                cover_tool_call_deadline(owner.timeout)
 
         operation_id = f"mcpop_{uuid.uuid4().hex}"
         registry = self._execution_registry

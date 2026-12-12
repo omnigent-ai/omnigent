@@ -5,6 +5,9 @@ the session's frame finds it cached. A reopen after another view reuses that con
 requesting it again, and goes to the session it opened the space beside before asking the
 server. Runs with a 150 ms round trip, where each serial request is visible in the timing. A
 space's page is static, so no LLM or host runs.
+
+When the server names another session for the space, the viewer is moved there, unless they
+have already gone elsewhere.
 """
 
 from __future__ import annotations
@@ -17,7 +20,13 @@ from urllib.parse import urlparse
 
 from playwright.sync_api import Page, Route, expect
 
-from tests.e2e_ui.spaces.space_setup import STORY, session, space_with_session, story
+from tests.e2e_ui.spaces.space_setup import (
+    STORY,
+    session,
+    show_in_session,
+    space_with_session,
+    story,
+)
 
 _UI_MS = 20_000
 _ROUND_TRIP_MS = 150
@@ -223,3 +232,82 @@ def test_opening_from_spaces_after_another_view_does_not_wait_on_the_link(
         "Network.emulateNetworkConditions",
         {"offline": False, "latency": 0, "downloadThroughput": -1, "uploadThroughput": -1},
     )
+
+
+def test_opening_from_spaces_moves_on_when_another_session_now_holds_the_space(
+    page: Page, spaces_server: str
+) -> None:
+    base = spaces_server
+    name = f"Moved space {time.time_ns() % 1_000_000}"
+    space_id, session_a = space_with_session(base, name)
+    session_b = session(base)
+    page.set_viewport_size({"width": 1280, "height": 800})
+
+    # Opened from the list, the space is shown beside session A, which this tab remembers.
+    page.goto(f"{base}/space", wait_until="load")
+    _open_from_spaces_list(page, name)
+    expect(page).to_have_url(re.compile(rf"/c/{session_a}(\?|$)"), timeout=_UI_MS)
+    expect(story(page)).to_have_text(STORY, timeout=_UI_MS)
+
+    # Another tab then shows the space beside session B, so B is the space's session now.
+    _go_to_session(page, f"/c/{session_b}")
+    show_in_session(base, space_id, session_b)
+    sent: list[str] = []
+    page.on("request", lambda request: sent.append(f"{request.method} {_path(request.url)}"))
+
+    _open_from_spaces_list(page, name)
+
+    # The viewer ends on B, and the space is not linked back to A.
+    expect(page).to_have_url(re.compile(rf"/c/{session_b}(\?|$)"), timeout=_UI_MS)
+    expect(story(page)).to_have_text(STORY, timeout=_UI_MS)
+    assert f"PUT /v1/spaces/{space_id}/sessions/{session_a}" not in sent, "linked back to A"
+    assert f"PUT /v1/spaces/{space_id}/sessions/{session_b}" in sent, "B was not linked"
+
+
+def test_opening_from_spaces_leaves_a_viewer_who_went_elsewhere(
+    page: Page, spaces_server: str
+) -> None:
+    base = spaces_server
+    name = f"Left alone {time.time_ns() % 1_000_000}"
+    space_id, session_a = space_with_session(base, name)
+    session_b = session(base)
+    session_c = session(base)
+    page.set_viewport_size({"width": 1280, "height": 800})
+
+    page.goto(f"{base}/space", wait_until="load")
+    _open_from_spaces_list(page, name)
+    expect(page).to_have_url(re.compile(rf"/c/{session_a}(\?|$)"), timeout=_UI_MS)
+    expect(story(page)).to_have_text(STORY, timeout=_UI_MS)
+
+    # Another tab shows the space beside session B. This tab's reopen goes to A at once, and its
+    # lookup of the space's session is held until the viewer has gone on to session C.
+    _go_to_session(page, f"/c/{session_b}")
+    show_in_session(base, space_id, session_b)
+    lookup_path = f"/v1/spaces/{space_id}/session"
+    held: list[Route] = []
+    sent: list[str] = []
+
+    def is_lookup(url: str) -> bool:
+        return _path(url) == lookup_path
+
+    def hold(route: Route) -> None:
+        held.append(route)
+
+    page.route(is_lookup, hold)
+    page.on("request", lambda request: sent.append(f"{request.method} {_path(request.url)}"))
+    with page.expect_request(lambda request: is_lookup(request.url), timeout=_UI_MS):
+        _open_from_spaces_list(page, name)
+    expect(page).to_have_url(re.compile(rf"/c/{session_a}(\?|$)"), timeout=_UI_MS)
+    deadline = time.perf_counter() + _UI_MS / 1000
+    while not held and time.perf_counter() < deadline:
+        page.wait_for_timeout(10)
+    assert len(held) == 1, f"the session lookup was held {len(held)} times"
+    _go_to_session(page, f"/c/{session_c}")
+
+    with page.expect_response(lambda response: _path(response.url) == lookup_path, timeout=_UI_MS):
+        held[0].continue_()
+    # Given time for the page to act on the answer, if it were going to.
+    page.wait_for_timeout(500)
+    expect(page).to_have_url(re.compile(rf"/c/{session_c}(\?|$)"), timeout=_UI_MS)
+    assert f"PUT /v1/spaces/{space_id}/sessions/{session_b}" not in sent, "viewer was moved to B"
+    page.unroute(is_lookup)

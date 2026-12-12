@@ -533,6 +533,71 @@ async def test_goal_read_preserves_failure_for_a_loaded_or_failed_bridge(
     assert session.codex.requests == []
 
 
+_NOT_RUNNING_DETAIL = (
+    "Codex isn't running in this session, so its goal can't be read until Codex starts."
+)
+_BRIDGE_ERROR = {
+    "error": "codex_native_goal_failed",
+    "detail": "Codex-native goal read requires a loaded Codex bridge.",
+}
+
+
+@pytest.mark.parametrize(
+    "bridge_files",
+    [
+        "none",
+        "still-starting",
+        "startup-failure",
+        "malformed-state",
+        "other-session-state",
+    ],
+)
+async def test_goal_read_without_bridge_state(
+    client: httpx.AsyncClient, native_session: _NativeSession, bridge_files: str
+) -> None:
+    """A missing state reads as unavailable unless the session's bridge says why it failed."""
+    session = native_session
+    await session.reap(clear_bridge=True)
+    bridge_dir = session.codex.bridge_dir
+    if bridge_files == "still-starting":
+        bridge.write_bridge_startup_error(
+            bridge_dir, "Codex is still starting.", code=bridge.CODEX_STARTUP_PENDING_CODE
+        )
+    elif bridge_files == "startup-failure":
+        bridge.write_bridge_startup_error(
+            bridge_dir, "Codex stopped before it could start.", code="codex_thread_not_started"
+        )
+    elif bridge_files == "malformed-state":
+        (bridge_dir / "state.json").write_text("{not json", encoding="utf-8")
+    elif bridge_files == "other-session-state":
+        bridge.write_bridge_state(
+            bridge_dir,
+            bridge.CodexNativeBridgeState(
+                session_id="other-session",
+                socket_path="ws://127.0.0.1:1",
+                thread_id="other-thread",
+                codex_home=str(bridge_dir / "codex-home"),
+            ),
+        )
+    path = f"/v1/sessions/{session.session_id}/codex_goal"
+
+    background = await client.get(path)
+    strict = await client.get(path, headers={"X-Omnigent-Codex-Goal-Read": "strict"})
+
+    if bridge_files in ("none", "still-starting"):
+        assert background.status_code == 200, background.text
+        assert background.json() == {"goal": None, "available": False}
+        assert strict.status_code == 503, strict.text
+        assert strict.json() == {**_BRIDGE_ERROR, "detail": _NOT_RUNNING_DETAIL}
+    else:
+        for response in (background, strict):
+            assert response.status_code == 502, response.text
+            assert response.json() == _BRIDGE_ERROR
+    assert session.codex.launches == 1
+    assert session.codex.requests == []
+
+
+@pytest.mark.parametrize("clear_bridge", [False, True], ids=["stale-bridge", "missing-bridge"])
 @pytest.mark.parametrize(
     ("method", "suffix", "body"),
     [
@@ -547,15 +612,16 @@ async def test_goal_mutations_keep_refusal_after_idle_reap(
     method: str,
     suffix: str,
     body: dict[str, str] | None,
+    clear_bridge: bool,
 ) -> None:
     session = native_session
-    await session.reap(clear_bridge=False)
+    await session.reap(clear_bridge=clear_bridge)
 
     response = await client.request(
         method, f"/v1/sessions/{session.session_id}/codex_goal{suffix}", json=body
     )
 
-    assert response.status_code == 503, response.text
+    assert response.status_code == (502 if clear_bridge else 503), response.text
     assert session.codex.launches == 1
     assert session.codex.requests == []
 
