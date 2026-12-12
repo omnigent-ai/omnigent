@@ -37,7 +37,6 @@ UI_SYSTEMD_UNIT = "omnigent-dogfood-ui.service"
 UI_LAUNCHD_LABEL = "ai.omnigent.dogfood-ui"
 UPDATE_UNIT_PREFIX = "omnigent-dogfood-update"
 READY_MARKER = ".dogfood-ready"
-RECOVERY_SETTLE_S = 90
 DEFAULT_REMOTE = "https://github.com/omnigent-ai/omnigent.git"
 # Variables the calling agent session sets for itself; a host must not inherit them.
 SESSION_ENV_PREFIXES = ("OMNIGENT_RUNNER_", "HARNESS_", "TMUX")
@@ -109,7 +108,6 @@ class Config:
     uv_sync_args: tuple[str, ...]
     drain_timeout: float
     health_timeout: float
-    resume: bool
     allow_unwrapped: bool
     pass_env: tuple[str, ...]
 
@@ -142,29 +140,22 @@ class Config:
         return f"http://{self.ui_host}:{self.ui_port}/"
 
 
-# name -> (default, description); the README documents the same table.
-SETTINGS: dict[str, tuple[str, str]] = {
-    "OMNIGENT_DOGFOOD_SERVER": ("", "Omnigent server URL the host and UI use (required)."),
-    "OMNIGENT_DOGFOOD_HOME": ("~/.omnigent/dogfood", "State root: clone, releases, logs."),
-    "OMNIGENT_DOGFOOD_REMOTE": (DEFAULT_REMOTE, "Git remote to clone."),
-    "OMNIGENT_DOGFOOD_REF": ("main", "Branch to track."),
-    "OMNIGENT_DOGFOOD_KEEP": ("2", "Releases to keep on disk (at least 2)."),
-    "OMNIGENT_DOGFOOD_UI": ("1", "Build and serve the web UI (1/0)."),
-    "OMNIGENT_DOGFOOD_UI_HOST": ("127.0.0.1", "Address the UI listens on."),
-    "OMNIGENT_DOGFOOD_UI_PORT": ("6790", "Port the UI listens on."),
-    "OMNIGENT_DOGFOOD_DATABRICKS_PROFILE": ("", "Databricks CLI profile the UI proxy uses."),
-    "OMNIGENT_DOGFOOD_UV_SYNC_ARGS": ("--frozen --extra all", "Arguments for `uv sync`."),
-    "OMNIGENT_DOGFOOD_DRAIN_TIMEOUT": ("900", "Seconds to wait for running turns."),
-    "OMNIGENT_DOGFOOD_HEALTH_TIMEOUT": ("120", "Seconds for the new host to come online."),
-    "OMNIGENT_DOGFOOD_RESUME": ("0", "Opt the host into interrupted-turn recovery (1/0)."),
-    "OMNIGENT_DOGFOOD_PASS_ENV": (
-        "",
-        "Extra variable names (comma-separated) a detached update inherits.",
-    ),
-    "OMNIGENT_DOGFOOD_ALLOW_UNWRAPPED": (
-        "0",
-        "Run the host from source where OMNIGENT_REQUIRE_WRAPPER is set (1/0).",
-    ),
+# name -> default; the README's Settings table describes each one.
+SETTINGS: dict[str, str] = {
+    "OMNIGENT_DOGFOOD_SERVER": "",
+    "OMNIGENT_DOGFOOD_HOME": "~/.omnigent/dogfood",
+    "OMNIGENT_DOGFOOD_REMOTE": DEFAULT_REMOTE,
+    "OMNIGENT_DOGFOOD_REF": "main",
+    "OMNIGENT_DOGFOOD_KEEP": "2",
+    "OMNIGENT_DOGFOOD_UI": "1",
+    "OMNIGENT_DOGFOOD_UI_HOST": "127.0.0.1",
+    "OMNIGENT_DOGFOOD_UI_PORT": "6790",
+    "OMNIGENT_DOGFOOD_DATABRICKS_PROFILE": "",
+    "OMNIGENT_DOGFOOD_UV_SYNC_ARGS": "--frozen --extra all",
+    "OMNIGENT_DOGFOOD_DRAIN_TIMEOUT": "900",
+    "OMNIGENT_DOGFOOD_HEALTH_TIMEOUT": "120",
+    "OMNIGENT_DOGFOOD_PASS_ENV": "",
+    "OMNIGENT_DOGFOOD_ALLOW_UNWRAPPED": "0",
 }
 
 
@@ -173,7 +164,7 @@ def _truthy(value: str) -> bool:
 
 
 def default_home(environ: Mapping[str, str]) -> Path:
-    raw = environ.get("OMNIGENT_DOGFOOD_HOME") or SETTINGS["OMNIGENT_DOGFOOD_HOME"][0]
+    raw = environ.get("OMNIGENT_DOGFOOD_HOME") or SETTINGS["OMNIGENT_DOGFOOD_HOME"]
     return Path(os.path.expanduser(raw))
 
 
@@ -206,7 +197,7 @@ def resolved_settings(environ: Mapping[str, str]) -> dict[str, str]:
     saved = read_env_file(default_home(environ) / "config.env")
     return {
         name: environ[name] if name in environ else saved.get(name, default)
-        for name, (default, _) in SETTINGS.items()
+        for name, default in SETTINGS.items()
     }
 
 
@@ -238,7 +229,6 @@ def load_config(environ: Mapping[str, str]) -> Config:
         uv_sync_args=tuple(shlex.split(get("OMNIGENT_DOGFOOD_UV_SYNC_ARGS"))),
         drain_timeout=drain_timeout,
         health_timeout=health_timeout,
-        resume=_truthy(get("OMNIGENT_DOGFOOD_RESUME")),
         allow_unwrapped=_truthy(get("OMNIGENT_DOGFOOD_ALLOW_UNWRAPPED")),
         pass_env=tuple(
             name.strip() for name in get("OMNIGENT_DOGFOOD_PASS_ENV").split(",") if name.strip()
@@ -296,7 +286,6 @@ class ExistingHost:
     path: Path
     command: tuple[str, ...]
     ours: bool
-    wrapper: tuple[str, ...]
 
 
 def host_service_path(environ: Mapping[str, str], system: str) -> Path:
@@ -320,7 +309,7 @@ def service_command(content: bytes, system: str) -> tuple[str, ...]:
 def classify_host_service(
     path: Path, content: bytes, home: Path, system: str, recorded: object = None
 ) -> ExistingHost:
-    """Tell a dogfood host from a user's own one, and name its wrapper if it has one.
+    """Tell a dogfood host from a user's own one.
 
     :param recorded: ``state.json``'s ``host_unit`` record of the unit dogfood last wrote.
     """
@@ -331,10 +320,7 @@ def classify_host_service(
         and recorded.get("path") == str(path)
         and recorded.get("sha256") == hashlib.sha256(content).hexdigest()
     )
-    wrapper: tuple[str, ...] = ()
-    if "host-service-entry" in command:
-        wrapper = command[: command.index("host-service-entry")]
-    return ExistingHost(path=path, command=command, ours=ours, wrapper=wrapper)
+    return ExistingHost(path=path, command=command, ours=ours)
 
 
 def existing_host(config: Config, environ: Mapping[str, str]) -> ExistingHost | None:
@@ -356,17 +342,6 @@ def record_host_unit(config: Config, environ: Mapping[str, str]) -> None:
     if path.exists():
         digest = hashlib.sha256(path.read_bytes()).hexdigest()
         write_state(config, host_unit={"path": str(path), "sha256": digest})
-
-
-def describe_wrapper_drop(host: ExistingHost) -> str:
-    """Explain to the user what replacing a wrapper-run host gives up."""
-    wrapper = shlex.join(host.wrapper)
-    return (
-        f"Your host service ({host.path}) runs through the wrapper `{wrapper}`.\n"
-        "The dogfood host runs the release's own omnigent without that wrapper, so it drops\n"
-        "whatever the wrapper does before it starts omnigent (for example its own omnigent\n"
-        "build, its server default, sign-in and harness tool setup)."
-    )
 
 
 # --- releases and symlinks ------------------------------------------------------------
@@ -632,33 +607,15 @@ def host_pid(daemons: Sequence[Mapping[str, object]]) -> object:
     return None
 
 
-def drain(config: Config, runner: Runner, environ: Mapping[str, str]) -> tuple[list[str], bool]:
-    """Wait for running turns; return the ones running at the start and whether it timed out."""
-    started = running_session_ids(host_status(config, runner, environ))
+def drain(config: Config, runner: Runner, environ: Mapping[str, str]) -> bool:
+    """Wait a bounded time for running turns; return whether some were still running."""
     deadline = time.monotonic() + config.drain_timeout
-    running = started
+    running = running_session_ids(host_status(config, runner, environ))
     while running and time.monotonic() < deadline:
         runner.say(f"waiting for {len(running)} running session(s) to finish")
         time.sleep(10)
         running = running_session_ids(host_status(config, runner, environ))
-    return started, bool(running)
-
-
-# `omnigent config set` takes only top-level keys, so this uses the CLI's config helper.
-SET_RESUME_CODE = (
-    "from omnigent.cli import _save_global_config; "
-    "_save_global_config({'host': {'recover_interrupted_sessions': True}}, (), ('host',))"
-)
-
-
-def enable_resume(config: Config, runner: Runner, environ: Mapping[str, str]) -> None:
-    """Set ``host.recover_interrupted_sessions: true`` in the user's omnigent config."""
-    python = [str(release_python(config.current)), "-P", "-c", SET_RESUME_CODE]
-    runner.run(python, env=host_enable_environment(config, environ))
-    runner.say(
-        "set host.recover_interrupted_sessions: true in your omnigent config.yaml; "
-        "it applies to any host you run (see README, Removing it)"
-    )
+    return bool(running)
 
 
 def enable_host(config: Config, runner: Runner, environ: Mapping[str, str]) -> None:
@@ -819,8 +776,6 @@ def restart_services(
     Only setup regenerates the host unit. Updates and rollbacks restart it as installed:
     its ExecStart goes through ``current``, and its environment is the one setup saw.
     """
-    if config.resume:
-        enable_resume(config, runner, environ)
     if regenerate:
         enable_host(config, runner, environ)
         record_host_unit(config, environ)
@@ -896,28 +851,6 @@ def switch_to(
     return False, "rollback failed"
 
 
-def session_summary(
-    config: Config, runner: Runner, environ: Mapping[str, str], ids: Sequence[str]
-) -> dict[str, object]:
-    """Report where the sessions that were running before the restart ended up.
-
-    Recovery re-dispatches interrupted turns about every 30 s, so wait a bounded
-    while for them to leave the stale ``running`` state first.
-    """
-    deadline = time.monotonic() + (RECOVERY_SETTLE_S if ids else 0)
-    while True:
-        sessions: dict[str, object] = {}
-        for daemon in host_status(config, runner, environ):
-            for session in daemon.get("sessions") or []:
-                if isinstance(session, dict):
-                    session_id = str(session.get("id") or session.get("session_id"))
-                    sessions[session_id] = session.get("status")
-        after = {sid: sessions.get(sid) for sid in ids}
-        if "running" not in after.values() or time.monotonic() >= deadline:
-            return {"interrupted": list(ids), "status_after": after}
-        time.sleep(10)
-
-
 def do_update(config: Config, runner: Runner, environ: Mapping[str, str], *, force: bool) -> int:
     with update_lock(config):
         write_state(config, last_update={"started": now_iso(), "result": "running"})
@@ -932,7 +865,7 @@ def do_update(config: Config, runner: Runner, environ: Mapping[str, str], *, for
                 return 0
             require_own_host(config, environ)
             release = build_release(config, sha, runner, environ)
-            started, timed_out = drain(config, runner, environ)
+            timed_out = drain(config, runner, environ)
             healthy, outcome = switch_to(config, release, runner, environ)
         except SWITCH_ERRORS as exc:
             runner.say(f"update failed: {exc}")
@@ -950,7 +883,6 @@ def do_update(config: Config, runner: Runner, environ: Mapping[str, str], *, for
                 "result": "ok" if healthy else "unhealthy",
                 "sha": sha,
                 "drain_timed_out": timed_out,
-                "sessions": session_summary(config, runner, environ, started),
             },
         )
         return 0 if healthy else 1
@@ -996,19 +928,6 @@ def prune(config: Config, runner: Runner) -> None:
         remove_release(config, path, runner)
 
 
-def lingering() -> bool:
-    """Whether systemd keeps this user's services running without a login session."""
-    if shutil.which("loginctl") is None:
-        return True
-    result = subprocess.run(
-        ["loginctl", "show-user", str(os.getuid()), "--property=Linger"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    return result.returncode != 0 or result.stdout.strip() == "Linger=yes"
-
-
 def wrapper_required(environ: Mapping[str, str]) -> bool:
     return _truthy(environ.get("OMNIGENT_REQUIRE_WRAPPER", ""))
 
@@ -1037,11 +956,9 @@ def check_tools(config: Config) -> list[str]:
 
 def manual_replace_steps(host: ExistingHost) -> str:
     """What the user does by hand to switch from their own host service to dogfood."""
-    wrapper = describe_wrapper_drop(host) + "\n" if host.wrapper else ""
     return (
         f"A host service dogfood didn't install exists: {host.path}\n"
         f"  runs: {shlex.join(host.command)}\n"
-        f"{wrapper}"
         "dogfood never replaces a host service it didn't write. To switch to dogfood:\n"
         f"  1. Keep a copy of {host.path} to go back to later.\n"
         "  2. Remove it the way you installed it, e.g. `omnigent host disable`.\n"
@@ -1078,11 +995,6 @@ def refuse_foreign_daemon(
 
 def do_setup(config: Config, runner: Runner, environ: Mapping[str, str]) -> int:
     setup_preflight(config, environ)
-    if platform.system() == "Linux" and not lingering():
-        runner.say(
-            "warning: user services stop when you log out. "
-            "Keep them running with: loginctl enable-linger"
-        )
     write_env_file(config.home / "config.env", saved_settings(config, environ))
     install_self(config)
     with update_lock(config):

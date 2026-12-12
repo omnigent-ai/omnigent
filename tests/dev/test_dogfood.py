@@ -99,15 +99,12 @@ ExecStart="/opt/tools/corp" "omni" "host-service-entry" "--server" "https://omni
 """
 
 
-def test_classify_tells_own_units_from_users_and_names_the_wrapper(tmp_path: Path) -> None:
+def test_classify_tells_own_units_from_users(tmp_path: Path) -> None:
     host = dogfood.classify_host_service(
         Path("/u/omnigent-host.service"), SYSTEMD_WRAPPED, tmp_path, "Linux"
     )
     assert not host.ours
-    assert host.wrapper == ("/opt/tools/corp", "omni")
-    message = dogfood.describe_wrapper_drop(host)
-    assert "`/opt/tools/corp omni`" in message
-    assert "without that wrapper" in message
+    assert host.command[:3] == ("/opt/tools/corp", "omni", "host-service-entry")
 
     home = tmp_path / "home"
     python = f"{home}/current/.venv/bin/python"
@@ -116,8 +113,7 @@ def test_classify_tells_own_units_from_users_and_names_the_wrapper(tmp_path: Pat
     plist = plistlib.dumps(
         {"ProgramArguments": ["/usr/bin/python3", "-m", "omnigent.host.service_entry"]}
     )
-    host = dogfood.classify_host_service(Path("p"), plist, home, "Darwin")
-    assert (host.ours, host.wrapper) == (False, ())
+    assert not dogfood.classify_host_service(Path("p"), plist, home, "Darwin").ours
 
 
 def test_prune_keeps_current_previous_and_newest(tmp_path: Path) -> None:
@@ -235,7 +231,6 @@ class FakeSystem:
         self.latest = "b" * 40
         self.host_pid: int | None = None
         self.broken: set[str] = set()
-        self.global_config: dict[str, object] = {"host": {"name": "box"}}
         self.returncodes: dict[str, int] = {}
         self.launchd_loaded = 0
         self.commands: list[list[str]] = []
@@ -287,13 +282,6 @@ class FakeSystem:
             return 0, ""
         return 0, ""
 
-    def python(self, code: str, argv: list[str]) -> tuple[int, str]:
-        if code == dogfood.SET_RESUME_CODE:
-            host = self.global_config.setdefault("host", {})
-            assert isinstance(host, dict)
-            host["recover_interrupted_sessions"] = True
-        return 0, ""
-
     def __call__(self, argv, cwd=None, env=None, **kwargs):
         argv = [str(part) for part in argv]
         self.commands.append(argv)
@@ -310,16 +298,12 @@ class FakeSystem:
                 dogfood.shutil.rmtree(argv[-1], ignore_errors=True)
         elif argv[0] == "uv":
             code = self.code("uv")
-        elif "-c" in argv:
-            code, out = self.python(argv[argv.index("-c") + 1], argv)
         elif "-m" in argv and "omnigent" in argv:
             code, out = self.omnigent(argv[argv.index("omnigent") + 1 :], dict(env or {}))
         elif argv[0] == "systemctl" and "restart" in argv and dogfood.HOST_SYSTEMD_UNIT in argv:
             code = 1 if self.running_release() in self.restart_fails else 0
             if not code:
                 self.host_pid = (self.host_pid or 100) + 1
-        elif argv[0] == "loginctl":
-            out = "Linger=yes\n"
         elif argv[0] == "launchctl" and argv[1] == "print":
             code = 0 if self.launchd_loaded else 113
             self.launchd_loaded = max(0, self.launchd_loaded - 1)
@@ -342,7 +326,6 @@ def system(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeSystem:
     monkeypatch.setattr(dogfood.time, "sleep", lambda seconds: None)
     monkeypatch.setattr(dogfood.platform, "system", lambda: "Linux")
     monkeypatch.setattr(dogfood.shutil, "which", lambda name: f"/usr/bin/{name}")
-    monkeypatch.setattr(dogfood, "RECOVERY_SETTLE_S", 0)
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
     return fake
 
@@ -481,7 +464,7 @@ def test_setup_refuses_a_host_unit_it_did_not_write_and_gives_the_manual_steps(
     message = str(refused.value)
     assert "never replaces a host service it didn't write" in message
     assert "omnigent host disable" in message and "Keep a copy of" in message
-    assert ("without that wrapper" in message) == (unit == SYSTEMD_WRAPPED)
+    assert shlex.join(dogfood.service_command(unit, "Linux")) in message
     assert system.unit.read_bytes() == unit
     assert system.commands == []
 
@@ -495,15 +478,6 @@ def test_setup_refuses_a_running_host_it_did_not_start(system, tmp_path) -> None
     assert not system.ran("host", "enable")
     assert dogfood.resolve_link(system.config.current) is None
     assert system.host_pid == 4242
-
-
-def test_recovery_opt_in_is_off_unless_asked_for(system, tmp_path) -> None:
-    install(system, tmp_path, "a")
-    assert "recover_interrupted_sessions" not in system.global_config["host"]
-
-    object.__setattr__(system.config, "resume", True)
-    install(system, tmp_path, "a")
-    assert system.global_config["host"]["recover_interrupted_sessions"] is True
 
 
 def test_the_installed_copy_reinstalls_itself_without_error(tmp_path, monkeypatch) -> None:

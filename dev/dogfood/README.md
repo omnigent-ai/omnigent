@@ -86,12 +86,14 @@ passed with `--setenv=NAME`, never tokens. Add other names with
 ## Restarts and running sessions
 
 A host restart ends its runners and their terminals. Idle sessions start a new
-runner on their next message. With `OMNIGENT_DOGFOOD_RESUME=1`, setup and update
-set `host.recover_interrupted_sessions: true` in your omnigent `config.yaml`. Turns
-cut off by the restart are then resumed after it, on servers that allow recovery
-(the stock `omnigent server` does). That setting applies to any host you run, and
-dogfood doesn't undo it (see [Removing it](#removing-it)). `status` lists the
-sessions the last update interrupted and their state afterwards.
+runner on their next message. To have turns cut off by a restart resumed after it,
+on servers that allow recovery (the stock `omnigent server` does), add this to the
+`host:` section of your omnigent `config.yaml`. It applies to any host you run.
+
+```yaml
+host:
+  recover_interrupted_sessions: true
+```
 
 ## Manual steps
 
@@ -107,8 +109,8 @@ already built and `current` points at it. Sign in with it, then run setup again:
 ### Switching from your own host
 
 Setup refuses while a host service it didn't write exists. It prints that unit and
-the command it runs, and, if a wrapper starts it, what running without that
-wrapper drops. To switch:
+the command it runs. If a wrapper starts it, the dogfood host won't: it drops
+whatever the wrapper sets up before omnigent starts. To switch:
 
 1. Keep a copy of the unit setup printed, e.g.
    `cp ~/.config/systemd/user/omnigent-host.service ~/omnigent-host.service.mine`
@@ -129,8 +131,8 @@ terminal), setup refuses too. Stop it once its sessions are idle, e.g.
    `systemctl --user daemon-reload`. On macOS:
    `launchctl bootout gui/$(id -u)/ai.omnigent.dogfood-ui`, then
    `rm ~/Library/LaunchAgents/ai.omnigent.dogfood-ui.plist`.
-3. If you used `OMNIGENT_DOGFOOD_RESUME=1`, remove `recover_interrupted_sessions`
-   from the `host:` section of your omnigent `config.yaml`, unless you want it.
+3. If you added `recover_interrupted_sessions` to your omnigent `config.yaml`,
+   remove it unless you want it for your own host.
 4. Put your own host back, e.g. copy your saved unit back and run
    `systemctl --user daemon-reload && systemctl --user enable --now omnigent-host`,
    or run your usual `omnigent host enable`.
@@ -152,7 +154,6 @@ terminal), setup refuses too. Stop it once its sessions are idle, e.g.
 | `OMNIGENT_DOGFOOD_UV_SYNC_ARGS` | `--frozen --extra all` | `uv sync` arguments. With a package mirror, drop `--frozen` and set `UV_INDEX_URL`. |
 | `OMNIGENT_DOGFOOD_DRAIN_TIMEOUT` | `900` | Seconds to wait for running turns before restarting. |
 | `OMNIGENT_DOGFOOD_HEALTH_TIMEOUT` | `120` | Seconds for the new host to come online before rolling back. |
-| `OMNIGENT_DOGFOOD_RESUME` | `0` | Opt the host into interrupted-turn recovery. |
 | `OMNIGENT_DOGFOOD_PASS_ENV` | unset | Extra variable names (comma-separated) a detached update inherits. |
 | `OMNIGENT_DOGFOOD_ALLOW_UNWRAPPED` | `0` | Run the host from source where `OMNIGENT_REQUIRE_WRAPPER` is set. |
 
