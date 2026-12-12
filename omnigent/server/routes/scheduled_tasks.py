@@ -2277,7 +2277,7 @@ def create_scheduled_tasks_router(
         for r in runs:
             session = sessions.get(r.conversation_id) if r.conversation_id is not None else None
             if r.conversation_id is not None and session is not None:
-                last_seen, explicit_unread = _read_state_entry(viewer_id, r.conversation_id)
+                last_seen, explicit_unread, _ = _read_state_entry(viewer_id, r.conversation_id)
                 pending_approvals = pending_counts[r.conversation_id]
                 live = liveness.get(r.conversation_id)
                 # A disconnected runner's persisted count can outlive its approval requests.

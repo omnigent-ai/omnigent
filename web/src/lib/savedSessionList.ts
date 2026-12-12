@@ -123,6 +123,7 @@ const SAVED_ROW_FIELDS: { [Field in keyof Conversation]-?: FieldCheck } = {
   shared_with_others: nullable(isBoolean),
   viewer_last_seen: nullable(isNumber),
   viewer_unread: optional(isBoolean),
+  viewer_read_state_revision: nullable(isNumber),
   search_snippet: nullable(isString),
   parent_session_id: nullable(isString),
   project_id: nullable(isString),
