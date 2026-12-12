@@ -2372,6 +2372,7 @@ def register_events_routes(
                 sender_session_id=await _admitted_sender_session_id(
                     request, current, body, conversation_store, peer_source
                 ),
+                sender_is_person=human_input,
             )
             await startup.deliver_pending(request.app, session_id, current)
             return {
@@ -4810,6 +4811,7 @@ def register_events_routes(
                 sender_session_id=await _admitted_sender_session_id(
                     request, conv, body, conversation_store, peer_source
                 ),
+                sender_is_person=human_input,
             )
             await startup.deliver_pending(request.app, session_id, conv)
             return {
@@ -4822,6 +4824,8 @@ def register_events_routes(
             if peer_source is not None
             else await _startup_input_sender(request.sender_session_id, conversation_store)
             if isinstance(request, StartupInputContext) and request.sender_session_id
+            else request.user_id
+            if isinstance(request, StartupInputContext) and request.sender_is_person
             else NO_SENDER_NOTE
             if isinstance(request, StartupInputContext)
             else await _runner_notice_sender(request, conv, body, conversation_store)

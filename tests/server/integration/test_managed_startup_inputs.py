@@ -1584,20 +1584,19 @@ async def test_queued_parent_runner_message_names_the_parent_on_first_delivery(
     assert "alice" not in notice
 
 
-async def test_queued_input_with_no_verified_source_gets_no_note(
-    auth_app: FastAPI,
-    auth_client: httpx.AsyncClient,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    auth_client.headers["X-Forwarded-Email"] = "alice"
+async def _pending_session(auth_app: FastAPI, auth_client: httpx.AsyncClient) -> str:
     agent = await create_test_agent(auth_client)
     response = await auth_client.post("/v1/sessions", json={"agent_id": agent["id"]})
     assert response.status_code == 201, response.text
     session_id = response.json()["id"]
+    auth_app.state.startup_inputs.conversations.set_labels(session_id, {STARTUP_LABEL: "pending"})
+    return session_id
+
+
+async def _first_turn(
+    auth_app: FastAPI, monkeypatch: pytest.MonkeyPatch, session_id: str
+) -> dict[str, Any]:
     startup = auth_app.state.startup_inputs
-    startup.conversations.set_labels(session_id, {STARTUP_LABEL: "pending"})
-    response = await auth_client.post(f"/v1/sessions/{session_id}/events", json=_INPUT)
-    assert response.status_code == 202, response.text
     [entry] = startup.conversations.list_pending_inputs(session_id)
     forwarded: list[dict[str, Any]] = []
     runner = _stub_runner(monkeypatch, forwarded)
@@ -1606,6 +1605,58 @@ async def test_queued_input_with_no_verified_source_gets_no_note(
     finally:
         await runner.aclose()
     [turn] = [event for event in forwarded if event.get("type") == "message"]
+    return turn
+
+
+# A person's own message queued during startup is named as that person on first delivery.
+# Factory is off.
+async def test_person_message_queued_during_startup_names_that_person(
+    auth_app: FastAPI, auth_client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    auth_client.headers["X-Forwarded-Email"] = "alice"
+    session_id = await _pending_session(auth_app, auth_client)
+    response = await auth_client.post(f"/v1/sessions/{session_id}/events", json=_INPUT)
+    assert response.status_code == 202, response.text
+    turn = await _first_turn(auth_app, monkeypatch, session_id)
+    [notice] = framework_notices(turn["content"])
+    assert notice.startswith('Message sender: "alice"')
+
+
+# A client's copy of the server-only sender fields is dropped; the authenticated person still wins.
+async def test_client_supplied_sender_fields_cannot_change_the_person_named(
+    auth_app: FastAPI, auth_client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    auth_client.headers["X-Forwarded-Email"] = "alice"
+    session_id = await _pending_session(auth_app, auth_client)
+    forged = {
+        "type": "message",
+        "data": {
+            "role": "user",
+            "content": _INPUT["data"]["content"],
+            "startup_options": {"sender_is_person": False, "sender_session_id": session_id},
+        },
+    }
+    response = await auth_client.post(f"/v1/sessions/{session_id}/events", json=forged)
+    assert response.status_code == 202, response.text
+    turn = await _first_turn(auth_app, monkeypatch, session_id)
+    [notice] = framework_notices(turn["content"])
+    assert notice.startswith('Message sender: "alice"')
+
+
+# A queued input saved with no sender marker, as before this change, still gets no note.
+async def test_queued_input_with_no_sender_marker_gets_no_note(
+    auth_app: FastAPI, auth_client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    auth_client.headers["X-Forwarded-Email"] = "alice"
+    session_id = await _pending_session(auth_app, auth_client)
+    await auth_app.state.startup_inputs.enqueue(
+        session_id,
+        SessionEventInput.model_validate(_INPUT),
+        user_id="alice",
+        headers=Headers({}),
+        first=False,
+    )
+    turn = await _first_turn(auth_app, monkeypatch, session_id)
     assert framework_notices(turn["content"]) == []
 
 

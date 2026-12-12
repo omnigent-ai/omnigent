@@ -363,6 +363,8 @@ class StartupInputOptions(BaseModel):
     factory_source_session_id: SkipJsonSchema[str | None] = None
     #: Server-only: the verified session that sent this input, named in its sender note.
     sender_session_id: SkipJsonSchema[str | None] = None
+    #: Server-only: the authenticated person who posted this input; named as its sender.
+    sender_is_person: SkipJsonSchema[bool] = False
 
 
 # Longest message phase or origin label kept, e.g. Codex ``"partial_answer"``.
@@ -375,7 +377,7 @@ RUNTIME_MESSAGE_ORIGIN = "runtime"
 
 #: Startup options that only the server may set; a client's copies are dropped on write.
 SERVER_ONLY_STARTUP_OPTIONS = frozenset(
-    {"factory_level_cap", "factory_source_session_id", "sender_session_id"}
+    {"factory_level_cap", "factory_source_session_id", "sender_session_id", "sender_is_person"}
 )
 
 
