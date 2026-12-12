@@ -99,18 +99,27 @@ describe("a space's link", () => {
 
   it("opens the space docked on a fresh tab when the viewer last viewed it docked, leaving the memory as it is", async () => {
     rememberSpaceFullScreen("board", false);
+    const real = await vi.importActual<typeof SpaceSessionModule>("@/spaces/host/spaceSession");
+    onTestFinished(() => {
+      real.forgetSpaceSessionStarts();
+      transport.fetch.mockReset();
+    });
     vi.mocked(getSpace).mockResolvedValue(BOARD);
-    vi.mocked(openSpaceFullScreen).mockImplementation(async (_space, navigate) =>
-      navigate("/c/conv_7"),
-    );
+    vi.mocked(openSpaceFullScreen).mockImplementation(real.openSpaceFullScreen);
+    serve(() => Promise.resolve(answer(CONV_7_IS_ITS_SESSION)));
+
     renderWithSpaces(<SpaceOpenPage />, { path: "/space/board", route: "/space/:spaceId" });
 
     await waitFor(() =>
       expect(screen.getByLabelText("location")).toHaveTextContent(/^\/c\/conv_7$/),
     );
-    expect(openSpaceFullScreen).toHaveBeenCalledWith(BOARD, expect.any(Function), {
-      fullScreen: false,
+    // The session's panel is asked to show the space docked, and the link carries no full screen.
+    expect(useSpaceRailRequest.getState().requested).toEqual({
+      conversationId: "conv_7",
+      key: "space:board",
+      maximize: false,
     });
+    expect(links()).toHaveLength(1);
     expect(spaceOpensFullScreen("board")).toBe(false);
   });
 

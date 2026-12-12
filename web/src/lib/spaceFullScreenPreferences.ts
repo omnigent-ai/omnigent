@@ -1,14 +1,5 @@
-// Full-screen modes the viewer last chose for spaces, kept in this browser so they survive reloads
-// and new tabs. Two scopes: a space on its own (the Spaces menu and space links use it), and a
-// space as one session's side panel shows it (that session's panel uses it).
-//
-// Stored under one key as JSON:
-//   {"version":1,
-//    "spaces":[{"space":"<id>","fullScreen":true}],
-//    "sessionSpaces":[{"session":"<id>","space":"<id>","fullScreen":false}]}
-// Each list keeps its most recent entries: past its limit the least recently written are dropped.
-// A missing, unreadable or malformed entry falls back to the defaults, and a failed write only
-// loses the preference.
+// Remembers the full-screen mode per space (in every session) and per session's panel. Each list
+// keeps its most recently written entries and drops the least recently written past its limit.
 
 export const SPACE_FULL_SCREEN_STORAGE_KEY = "omnigent:space-full-screen";
 export const MAX_REMEMBERED_SPACES = 200;
@@ -79,10 +70,26 @@ function parseEntries<T>(
   return map;
 }
 
-/** The remembered modes in this browser, or none when storage can't be read. */
-export function readSpaceFullScreenModes(): SpaceFullScreenModes {
+/** `map` keeping only its `limit` most recent entries. Returns `map` itself when it fits. */
+export function trimMostRecent<T>(map: Map<string, T>, limit: number): Map<string, T> {
+  if (map.size <= limit) return map;
+  const trimmed = new Map(map);
+  for (const key of [...trimmed.keys()].slice(0, trimmed.size - limit)) trimmed.delete(key);
+  return trimmed;
+}
+
+/**
+ * The remembered modes in this browser. Missing or malformed storage reads as nothing remembered;
+ * `null` means storage itself could not be read, so the caller keeps what it has.
+ */
+export function readSpaceFullScreenModes(): SpaceFullScreenModes | null {
+  let raw: string | null;
   try {
-    const raw = window.localStorage.getItem(SPACE_FULL_SCREEN_STORAGE_KEY);
+    raw = window.localStorage.getItem(SPACE_FULL_SCREEN_STORAGE_KEY);
+  } catch {
+    return null;
+  }
+  try {
     if (raw === null) return emptySpaceFullScreenModes();
     const parsed: unknown = JSON.parse(raw);
     if (!isRecord(parsed) || parsed.version !== STORAGE_VERSION) {
@@ -111,31 +118,35 @@ export function readSpaceFullScreenModes(): SpaceFullScreenModes {
       }),
     };
   } catch {
-    // Unreadable or malformed storage falls back to the defaults.
+    // Malformed content falls back to the defaults.
     return emptySpaceFullScreenModes();
   }
 }
 
 /**
- * Stores the remembered modes. Empty modes remove the key, so a fresh browser stores nothing.
+ * Stores the remembered modes, each list trimmed to its limit. Empty modes remove the key. Returns
+ * false when storage refused the write, so the caller keeps the modes in memory only.
  */
-export function writeSpaceFullScreenModes(modes: SpaceFullScreenModes): void {
+export function writeSpaceFullScreenModes(modes: SpaceFullScreenModes): boolean {
+  const spaces = trimMostRecent(modes.spaces, MAX_REMEMBERED_SPACES);
+  const sessionSpaces = trimMostRecent(modes.sessionSpaces, MAX_REMEMBERED_SESSION_SPACES);
   try {
-    if (modes.spaces.size === 0 && modes.sessionSpaces.size === 0) {
+    if (spaces.size === 0 && sessionSpaces.size === 0) {
       window.localStorage.removeItem(SPACE_FULL_SCREEN_STORAGE_KEY);
-      return;
+      return true;
     }
     const stored = {
       version: STORAGE_VERSION,
-      spaces: [...modes.spaces].map(([space, fullScreen]) => ({ space, fullScreen })),
-      sessionSpaces: [...modes.sessionSpaces.values()].map((mode) => ({
+      spaces: [...spaces].map(([space, fullScreen]) => ({ space, fullScreen })),
+      sessionSpaces: [...sessionSpaces.values()].map((mode) => ({
         session: mode.sessionId,
         space: mode.spaceId,
         fullScreen: mode.fullScreen,
       })),
     };
     window.localStorage.setItem(SPACE_FULL_SCREEN_STORAGE_KEY, JSON.stringify(stored));
+    return true;
   } catch {
-    // Storage that is full or blocked only loses the preference.
+    return false;
   }
 }

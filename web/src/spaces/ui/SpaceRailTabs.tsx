@@ -471,6 +471,8 @@ export function useSpaceRailTabState(
   }, [draft, spaces]);
   // Until the server says whether it has spaces, a saved space tab may still come back.
   const loading = useServerInfo() === "loading" || (enabled && !settled);
+  // Whether the session's spaces are known: a failed first load leaves them unknown.
+  const listKnown = !enabled || isTempConvId(conversationId) || listed !== undefined;
 
   // The panel isn't keyed by session, so a switch reads the next session's saved tab at once.
   const controlled = selection !== undefined;
@@ -749,9 +751,6 @@ export function useSpaceRailTabState(
       // session they belong to. A space the viewer can't read is refused, and the session shows.
       // Showing keeps the space's action session where it is. A later navigation or tab
       // choice supersedes this request.
-      if (!mobile && !requestedFullScreen(conversationId, key)) {
-        rememberSpaceFullScreenInSession(conversationId, urlSpace, true);
-      }
       requestSpaceRailTab(conversationId, key, { maximize: true });
       const request = useSpaceRailRequest.getState().requested;
       urlRequestRef.current = request;
@@ -771,9 +770,6 @@ export function useSpaceRailTabState(
       return;
     }
     if (fullScreenSpaceId === urlSpace) return;
-    if (!mobile && !requestedFullScreen(conversationId, key)) {
-      rememberSpaceFullScreenInSession(conversationId, urlSpace, true);
-    }
     requestSpaceRailTab(conversationId, key, { maximize: true });
   }, [
     urlSpace,
@@ -860,15 +856,28 @@ export function useSpaceRailTabState(
   }, [shownSpaceId]);
   useEffect(() => () => setShownSpaceId(null), []);
   // Opening a session whose panel shows a space takes that session's own full screen mode for the
-  // space, docked when it has none. The opening applies once the session's spaces have loaded.
-  const openingRef = useRef<{ conversationId: string; applied: boolean } | null>(null);
+  // space, docked when it has none. It waits for the session's spaces to load, so a failed first
+  // load doesn't use up the choice. A request, a link or a choice the viewer made since the session
+  // opened decides instead.
+  const restoreRef = useRef<{ conversationId: string; done: boolean } | null>(null);
+  const viewerChoseRef = useRef(false);
   useEffect(() => {
-    if (openingRef.current?.conversationId !== conversationId) {
-      openingRef.current = { conversationId, applied: false };
+    if (restoreRef.current?.conversationId !== conversationId) {
+      restoreRef.current = { conversationId, done: false };
+      viewerChoseRef.current = false;
     }
-    if (openingRef.current.applied || loading) return;
-    openingRef.current.applied = true;
-    if (!routed || mobile || !showing || !panelOpen || selected === null || urlSpace !== null) {
+    if (restoreRef.current.done || loading || !listKnown) return;
+    restoreRef.current.done = true;
+    if (
+      !routed ||
+      mobile ||
+      !showing ||
+      !panelOpen ||
+      selected === null ||
+      urlSpace !== null ||
+      maximized ||
+      viewerChoseRef.current
+    ) {
       return;
     }
     const spaceId = spaceIdFromRailKey(selected);
@@ -876,7 +885,18 @@ export function useSpaceRailTabState(
     if (sessionSpaceOpensFullScreen(conversationId, spaceId)) {
       requestSpaceRailTab(conversationId, selected, { maximize: true });
     }
-  }, [conversationId, loading, routed, mobile, showing, panelOpen, selected, urlSpace]);
+  }, [
+    conversationId,
+    loading,
+    listKnown,
+    routed,
+    mobile,
+    showing,
+    panelOpen,
+    selected,
+    urlSpace,
+    maximized,
+  ]);
   const spaceTabShown = (mobile ? mobileOpen : showing && panelOpen) && railSpaceId !== null;
   useEffect(() => {
     if (spaceTabShown) emitOmnigentAnalytics({ type: "page_view", pageId: "spaces.panel" });
@@ -934,9 +954,10 @@ export function useSpaceRailTabState(
     newItems,
     selected,
     loading,
-    listKnown: !enabled || isTempConvId(conversationId) || listed !== undefined,
+    listKnown,
     select: (key) => {
       // The viewer's own choice ends any request still being kept.
+      viewerChoseRef.current = true;
       clearSpaceRailRequest();
       choose(key, mobile ? true : undefined);
       if (!mobile) onShowRef.current();
@@ -1348,9 +1369,8 @@ export const SpaceNewSessionPanel = memo(function SpaceNewSessionPanel({
     const marker = `${location.key}\n${urlSpace}`;
     if (handledUrlRef.current === marker) return;
     handledUrlRef.current = marker;
-    if (!mobile) rememberSpaceFullScreen(spaceId, true);
     setSpaceNewSessionTabMaximized(true);
-  }, [shown, urlSpace, spaceId, location.key, mobile]);
+  }, [shown, urlSpace, spaceId, location.key]);
   // A link that fills the composer without naming the space, such as a request from the space
   // before its session exists, shows the composer. Following the link rather than leaving full
   // screen before it keeps the URL write below from replacing the link with the page before it.

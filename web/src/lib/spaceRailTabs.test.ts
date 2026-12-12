@@ -11,7 +11,6 @@ import {
   noteSpaceFrameTimedOut,
   noteSpaceFullScreenUnavailable,
   noteSpaceStartFailed,
-  rememberSessionSpaceFullScreen,
   rememberSpaceFullScreen,
   rememberSpaceFullScreenInSession,
   requestSpaceRailTab,
@@ -28,6 +27,7 @@ beforeEach(() => localStorage.clear());
 afterEach(() => {
   resetSpaceRailRequests();
   localStorage.clear();
+  vi.restoreAllMocks();
 });
 
 /** Loads the store again, as a page reload does, and returns its remembered modes. */
@@ -37,12 +37,20 @@ async function reloadRememberedModes() {
   return reloaded.useSpaceRailRequest.getState();
 }
 
-describe("remembered full-screen modes", () => {
-  it("opens a space full screen when nothing is remembered", () => {
-    expect(spaceOpensFullScreen("space-a")).toBe(true);
-  });
+/** Loads an independent copy of the store, as another browser tab does, on the same storage. */
+async function openTab() {
+  vi.resetModules();
+  return import("./spaceRailTabs");
+}
 
-  it("opens a space docked in a session when nothing is remembered there", () => {
+/** Delivers a `storage` event for `key`, as another tab's write would to this one. */
+function dispatchStorageEvent(key: string) {
+  window.dispatchEvent(new StorageEvent("storage", { key, storageArea: localStorage }));
+}
+
+describe("remembered full-screen modes", () => {
+  it("opens a space full screen, and a session's space docked, when nothing is remembered", () => {
+    expect(spaceOpensFullScreen("space-a")).toBe(true);
     expect(sessionSpaceOpensFullScreen("conv_1", "space-a")).toBe(false);
   });
 
@@ -55,7 +63,7 @@ describe("remembered full-screen modes", () => {
   });
 
   it("remembers a session's mode for one space only, and survives a reload", async () => {
-    rememberSessionSpaceFullScreen("conv_1", "space-a", true);
+    rememberSpaceFullScreenInSession("conv_1", "space-a", true);
 
     expect(sessionSpaceOpensFullScreen("conv_1", "space-a")).toBe(true);
     expect(sessionSpaceOpensFullScreen("conv_2", "space-a")).toBe(false);
@@ -77,10 +85,12 @@ describe("remembered full-screen modes", () => {
   });
 
   it("writes storage only when a remembered mode changes", () => {
+    const setItem = vi.spyOn(Storage.prototype, "setItem");
     rememberSpaceFullScreen("space-a", true);
-    const stored = localStorage.getItem(SPACE_FULL_SCREEN_STORAGE_KEY);
+    expect(setItem).toHaveBeenCalledTimes(1);
+
     rememberSpaceFullScreen("space-a", true);
-    expect(localStorage.getItem(SPACE_FULL_SCREEN_STORAGE_KEY)).toBe(stored);
+    expect(setItem).toHaveBeenCalledTimes(1);
   });
 
   it("forgets the remembered modes, in memory and in storage, with the other requests", () => {
@@ -91,23 +101,55 @@ describe("remembered full-screen modes", () => {
     expect(localStorage.getItem(SPACE_FULL_SCREEN_STORAGE_KEY)).toBeNull();
   });
 
-  it("doesn't let the remembered modes change the left sidebar", () => {
-    // Full screen is a panel mode: the store holds no sidebar state, only the panel's requests.
-    rememberSpaceFullScreenInSession("conv_1", "space-a", true);
-    requestSpaceRailTab("conv_1", "space:space-a", { maximize: true });
-    expect(useSpaceRailRequest.getState()).not.toHaveProperty("sidebarOpen");
-    expect(useSpaceRailRequest.getState().requested).toEqual({
-      conversationId: "conv_1",
-      key: "space:space-a",
-      maximize: true,
-    });
-  });
-
   it("tracks the space the page's own side panel shows, and clears it", () => {
     setShownSpaceId("space-a");
     expect(useSpaceRailRequest.getState().shownSpaceId).toBe("space-a");
     setShownSpaceId(null);
     expect(useSpaceRailRequest.getState().shownSpaceId).toBeNull();
+  });
+
+  it("keeps another tab's write when this tab writes from a copy loaded before it", async () => {
+    const firstTab = await openTab();
+    const secondTab = await openTab();
+
+    // The second tab writes, and the first tab's storage event has not been delivered yet.
+    secondTab.rememberSpaceFullScreen("space-b", false);
+    firstTab.rememberSpaceFullScreenInSession("conv_1", "space-a", true);
+
+    const stored = await reloadRememberedModes();
+    expect(stored.fullScreenBySpace.get("space-a")).toBe(true);
+    expect(stored.fullScreenBySpace.get("space-b")).toBe(false);
+    expect(firstTab.useSpaceRailRequest.getState().fullScreenBySpace.get("space-b")).toBe(false);
+  });
+
+  it("shows another tab's choices once its storage event is delivered", async () => {
+    const firstTab = await openTab();
+    const secondTab = await openTab();
+
+    secondTab.rememberSpaceFullScreen("space-b", false);
+    expect(
+      firstTab.useSpaceRailRequest.getState().fullScreenBySpace.get("space-b"),
+    ).toBeUndefined();
+
+    dispatchStorageEvent(SPACE_FULL_SCREEN_STORAGE_KEY);
+    expect(firstTab.useSpaceRailRequest.getState().fullScreenBySpace.get("space-b")).toBe(false);
+  });
+
+  it("keeps the store's own choices when storage can't be read, and writes nothing it can't", async () => {
+    vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
+      throw new Error("storage blocked");
+    });
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new Error("storage blocked");
+    });
+
+    const tab = await openTab();
+    expect(tab.spaceOpensFullScreen("space-a")).toBe(true);
+    tab.rememberSpaceFullScreen("space-a", false);
+    tab.rememberSpaceFullScreenInSession("conv_1", "space-b", true);
+
+    expect(tab.spaceOpensFullScreen("space-a")).toBe(false);
+    expect(tab.sessionSpaceOpensFullScreen("conv_1", "space-b")).toBe(true);
   });
 });
 

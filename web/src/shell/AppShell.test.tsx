@@ -36,6 +36,7 @@ import type * as ResumeSandboxCommandModule from "@/shell/resumeSandboxCommand";
 import type * as ClaudeTerminalDraftModule from "@/lib/claudeTerminalDraft";
 import type * as UseTerminalsModule from "@/hooks/useTerminals";
 import type { TerminalInfo } from "@/lib/terminals";
+import type * as UsePullRequestsModule from "@/hooks/usePullRequests";
 import type * as UseChildSessionsModule from "@/hooks/useChildSessions";
 import type * as UseSessionModule from "@/hooks/useSession";
 import type * as UseHostsModule from "@/hooks/useHosts";
@@ -141,7 +142,9 @@ vi.mock("@/hooks/useWorkspaceChangedFiles", async (importOriginal) => ({
 // loading here (tab visible, matching the Files gate's no-flash default) so
 // no network-backed query fires. Tab visibility itself is covered in
 // AppShell.pullRequestTabVisibility.test.tsx.
-vi.mock("@/hooks/usePullRequests", () => ({
+vi.mock("@/hooks/usePullRequests", async (importOriginal) => ({
+  // The tabs sidebar reads the rest of this module, so only the one hook is replaced.
+  ...(await importOriginal<typeof UsePullRequestsModule>()),
   usePullRequestInfo: vi.fn(() => ({ data: undefined, isLoading: true })),
 }));
 
@@ -3145,6 +3148,10 @@ describe("Workspace rail maximize", () => {
 describe("space full screen contract", () => {
   const BOARD = spaceFixture({ id: "board", name: "Board" });
   const SPACES_ON = serverInfo({ features: { spaces: true } });
+  // The tabs sidebar's own toolbar, whose Full screen button calls the shell's toggle directly.
+  const TABS_SIDEBAR_SPACES_ON = serverInfo({
+    features: { spaces: true, floating_panes: true, workspace_sidebar_v2: true },
+  });
 
   beforeEach(() => {
     mockConversations([{ id: "conv_abc", permission_level: null }]);
@@ -3168,10 +3175,10 @@ describe("space full screen contract", () => {
     );
   }
 
-  function renderSession(entry: string, content: ReactNode = null) {
+  function renderSession(entry: string, content: ReactNode = null, info: ServerInfo = SPACES_ON) {
     const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     render(
-      <CapabilitiesProvider info={SPACES_ON}>
+      <CapabilitiesProvider info={info}>
         {shellTree(
           qc,
           entry,
@@ -3197,12 +3204,14 @@ describe("space full screen contract", () => {
   }
 
   it.each([
-    ["with the sidebar open", true],
-    ["with the sidebar collapsed", false],
+    { panel: "the classic side panel", info: SPACES_ON, open: true },
+    { panel: "the classic side panel", info: SPACES_ON, open: false },
+    { panel: "the tabs sidebar", info: TABS_SIDEBAR_SPACES_ON, open: true },
+    { panel: "the tabs sidebar", info: TABS_SIDEBAR_SPACES_ON, open: false },
   ])(
-    "leaves the sidebar as it was for a space opened from inside Omnigent, %s",
-    async (_case, open) => {
-      renderSession("/c/conv_abc", <OpenSpace state={IN_APP_SPACE_OPEN} />);
+    "leaves the sidebar as it was for a space opened from inside Omnigent in $panel, with the sidebar open: $open",
+    async ({ info, open }) => {
+      renderSession("/c/conv_abc", <OpenSpace state={IN_APP_SPACE_OPEN} />, info);
       if (open) fireEvent.click(screen.getByRole("button", { name: /open sidebar/i }));
       expect(sidebar()).toHaveAttribute("data-open", String(open));
 
@@ -3214,9 +3223,13 @@ describe("space full screen contract", () => {
       fireEvent.click(within(rail()).getByRole("button", { name: "Open session" }));
       await waitFor(() => expect(rail()).not.toHaveClass("md:absolute"));
       expect(sidebar()).toHaveAttribute("data-open", String(open));
-      // Clicking Full screen from the right sidebar re-enters full screen and keeps the sidebar as-is.
+      // The panel's Full screen button enters full screen again, keeping the sidebar as it is.
       fireEvent.click(within(rail()).getByRole("button", { name: "Full screen" }));
       await expectSpaceFullScreen();
+      expect(sidebar()).toHaveAttribute("data-open", String(open));
+      // And leaves it again, with the sidebar still as it was.
+      fireEvent.click(within(rail()).getByRole("button", { name: "Open session" }));
+      await waitFor(() => expect(rail()).not.toHaveClass("md:absolute"));
       expect(sidebar()).toHaveAttribute("data-open", String(open));
     },
   );
@@ -3229,20 +3242,6 @@ describe("space full screen contract", () => {
     fireEvent.click(screen.getByRole("button", { name: "open space" }));
 
     await expectSpaceFullScreen();
-    expect(sidebar()).toHaveAttribute("data-open", "true");
-  });
-
-  it("leaves the sidebar as it was when the viewer enters and leaves full screen from the rail", async () => {
-    renderSession("/c/conv_abc", <OpenSpace state={IN_APP_SPACE_OPEN} />);
-    fireEvent.click(screen.getByRole("button", { name: /open sidebar/i }));
-    fireEvent.click(screen.getByRole("button", { name: "open space" }));
-    await expectSpaceFullScreen();
-
-    fireEvent.click(within(rail()).getByRole("button", { name: "Open session" }));
-    await waitFor(() => expect(rail()).not.toHaveClass("md:absolute"));
-    fireEvent.click(within(rail()).getByRole("button", { name: "Full screen" }));
-    await expectSpaceFullScreen();
-
     expect(sidebar()).toHaveAttribute("data-open", "true");
   });
 

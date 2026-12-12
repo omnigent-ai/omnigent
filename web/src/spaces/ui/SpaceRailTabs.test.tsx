@@ -11,6 +11,7 @@ import {
   noteSpaceFrameConnected,
   noteSpaceStartFailed,
   rememberSpaceFullScreen,
+  rememberSpaceFullScreenInSession,
   requestSpaceCreateSessionMenu,
   requestSpaceRailTab,
   beginSpaceOpening,
@@ -43,7 +44,8 @@ import {
 } from "./SpaceRailTabs";
 import { QueryClient } from "@tanstack/react-query";
 import { ApiError } from "@/lib/sessionsApi";
-import { spaceKey } from "./spaceQueries";
+import { sessionSpacesKey, spaceKey } from "./spaceQueries";
+import { saveSessionWorkspaceState } from "@/lib/sessionWorkspaceState";
 import { SPACES_INFO, renderWithSpaces, spaceFixture } from "./testUtils";
 import { useLocation, useNavigate } from "@/lib/routing";
 import { resetSpaceDrafts } from "./spaceDrafts";
@@ -605,7 +607,11 @@ describe("space tabs in a session's side panel", () => {
       path: "/c/conv_1?space=2",
     });
     await waitFor(() => expect(screen.getByLabelText("full screen")).toHaveTextContent("yes"));
-    expect(useSpaceRailRequest.getState().fullScreenBySpace.get("2")).toBe(true);
+    // Opening the link's full screen view is not a choice: nothing is remembered for it.
+    expect(useSpaceRailRequest.getState().fullScreenBySpace.get("2")).toBeUndefined();
+    expect(
+      useSpaceRailRequest.getState().fullScreenBySessionSpace.get(sessionSpaceKey("conv_1", "2")),
+    ).toBeUndefined();
 
     // Leaving full screen remembers docked mode for space 2 alone.
     fireEvent.click(screen.getByRole("button", { name: "Toggle panel full screen" }));
@@ -627,7 +633,7 @@ describe("space tabs in a session's side panel", () => {
     expect(useSpaceRailRequest.getState().fullScreenBySpace.get("2")).toBe(false);
   });
 
-  it("opens a session with its space in full screen only when that session remembers it", async () => {
+  it("opens a session with its space in the mode that session remembers, and remembers each toggle per session", async () => {
     // The same space, last viewed full screen in conv_1 and docked in conv_2.
     const first = renderWithSpaces(<Rail conversationId="conv_1" />, { path: "/c/conv_1" });
     await screen.findByRole("tab", { name: "Board" });
@@ -651,27 +657,48 @@ describe("space tabs in a session's side panel", () => {
     await waitFor(() => expect(screen.getByLabelText("full screen")).toHaveTextContent("no"));
     // Opening the session did not rewrite the space's own remembered mode.
     expect(useSpaceRailRequest.getState().fullScreenBySpace.get("1")).toBe(true);
+
+    // A toggle in conv_2 is remembered for conv_2 and for the space, and conv_1 keeps its own.
+    fireEvent.click(screen.getByRole("button", { name: "Toggle panel full screen" }));
+    await waitFor(() => expect(screen.getByLabelText("full screen")).toHaveTextContent("yes"));
+    const sessionSpaces = useSpaceRailRequest.getState().fullScreenBySessionSpace;
+    expect(sessionSpaces.get(sessionSpaceKey("conv_2", "1"))).toMatchObject({
+      sessionId: "conv_2",
+      spaceId: "1",
+      fullScreen: true,
+    });
+    expect(sessionSpaces.get(sessionSpaceKey("conv_1", "1"))?.fullScreen).toBe(true);
+    expect(useSpaceRailRequest.getState().fullScreenBySpace.get("1")).toBe(true);
     docked.unmount();
 
     renderWithSpaces(<Rail conversationId="conv_1" initiallyShowing />, { path: "/c/conv_1" });
     await waitFor(() => expect(screen.getByLabelText("full screen")).toHaveTextContent("yes"));
   });
 
-  it("remembers a toggle for the space and for the session it was toggled in", async () => {
-    renderWithSpaces(<Rail conversationId="conv_1" />, { path: "/c/conv_1" });
-    await screen.findByRole("tab", { name: "Board" });
-    fireEvent.click(screen.getByRole("tab", { name: "Board" }));
-    fireEvent.click(screen.getByRole("button", { name: "Toggle panel full screen" }));
-    await waitFor(() => expect(screen.getByLabelText("full screen")).toHaveTextContent("yes"));
+  it("applies a session's remembered mode once its spaces load after a failed first load", async () => {
+    rememberSpaceFullScreenInSession("conv_2", "1", true);
+    saveSessionWorkspaceState("conv_2", { selectedSpaceKey: "space:1" });
+    vi.mocked(getSessionSpaces).mockRejectedValueOnce(new Error("Spaces are unavailable."));
 
-    const sessionSpaces = useSpaceRailRequest.getState().fullScreenBySessionSpace;
-    expect(sessionSpaces.get(sessionSpaceKey("conv_1", "1"))).toMatchObject({
-      sessionId: "conv_1",
-      spaceId: "1",
-      fullScreen: true,
+    const { queryClient } = renderWithSpaces(<Rail conversationId="conv_2" initiallyShowing />, {
+      path: "/c/conv_2",
     });
-    expect(sessionSpaces.get(sessionSpaceKey("conv_2", "1"))).toBeUndefined();
-    expect(useSpaceRailRequest.getState().fullScreenBySpace.get("1")).toBe(true);
+    // The first load has failed, and the panel has shown that: no tab yet, and the remembered mode
+    // is still to be applied.
+    await waitFor(() =>
+      expect(queryClient.getQueryState(sessionSpacesKey("conv_2"))?.status).toBe("error"),
+    );
+    expect(screen.queryByRole("tab", { name: "Board" })).toBeNull();
+    expect(screen.getByLabelText("full screen")).toHaveTextContent("no");
+
+    // The next load of the session's spaces succeeds, and the remembered full screen applies.
+    await act(async () => {
+      await queryClient.invalidateQueries({ queryKey: sessionSpacesKey("conv_2") });
+    });
+    await waitFor(() =>
+      expect(screen.getByRole("tab", { name: "Board" })).toHaveAttribute("aria-selected", "true"),
+    );
+    await waitFor(() => expect(screen.getByLabelText("full screen")).toHaveTextContent("yes"));
   });
 
   it("exits maximized mode when a docked space open is requested while another tab is maximized", async () => {

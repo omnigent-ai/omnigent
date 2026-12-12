@@ -5,6 +5,8 @@ import { create } from "zustand";
 
 import {
   type SessionSpaceFullScreen,
+  type SpaceFullScreenModes,
+  SPACE_FULL_SCREEN_STORAGE_KEY,
   emptySpaceFullScreenModes,
   MAX_REMEMBERED_SESSION_SPACES,
   MAX_REMEMBERED_SPACES,
@@ -98,15 +100,15 @@ export interface SpacePromptReview {
   fromSelection?: boolean;
 }
 
-const rememberedModes = readSpaceFullScreenModes();
+const initialModes = readSpaceFullScreenModes() ?? emptySpaceFullScreenModes();
 
 export const useSpaceRailRequest = create<SpaceRailState>(() => ({
   requested: null,
   exitFullScreen: null,
   newSessionMaximized: false,
   fullScreenSpaceId: null,
-  fullScreenBySpace: rememberedModes.spaces,
-  fullScreenBySessionSpace: rememberedModes.sessionSpaces,
+  fullScreenBySpace: initialModes.spaces,
+  fullScreenBySessionSpace: initialModes.sessionSpaces,
   shownSpaceId: null,
   createSessionMenuRequested: false,
   sessionMenuRequested: null,
@@ -145,53 +147,92 @@ export function setFullScreenSpace(spaceId: string | null): void {
     useSpaceRailRequest.setState({ fullScreenSpaceId: spaceId });
 }
 
-/** Writes the remembered modes to this browser. */
-function persistFullScreenModes(): void {
+/**
+ * Applies one change to the remembered modes as storage holds them now, so another tab's write
+ * since this tab last looked is kept. If storage can't be read, this tab's own copy is the base.
+ */
+function changeRememberedModes(
+  change: (modes: SpaceFullScreenModes) => SpaceFullScreenModes,
+): void {
   const state = useSpaceRailRequest.getState();
-  writeSpaceFullScreenModes({
+  const current = readSpaceFullScreenModes() ?? {
     spaces: state.fullScreenBySpace,
     sessionSpaces: state.fullScreenBySessionSpace,
-  });
-}
-
-/** Remembers the viewer's desktop full-screen choice for `spaceId`, in every session. */
-export function rememberSpaceFullScreen(spaceId: string, fullScreen: boolean): void {
-  const current = useSpaceRailRequest.getState().fullScreenBySpace;
-  if (current.get(spaceId) === fullScreen) return;
+  };
+  const next = change(current);
+  if (next !== current) writeSpaceFullScreenModes(next);
   useSpaceRailRequest.setState({
-    fullScreenBySpace: rememberMostRecent(current, spaceId, fullScreen, MAX_REMEMBERED_SPACES),
+    fullScreenBySpace: next.spaces,
+    fullScreenBySessionSpace: next.sessionSpaces,
   });
-  persistFullScreenModes();
 }
 
-/** Remembers the desktop full-screen choice for `spaceId` in one session's side panel. */
-export function rememberSessionSpaceFullScreen(
+function withSpaceMode(
+  modes: SpaceFullScreenModes,
+  spaceId: string,
+  fullScreen: boolean,
+): SpaceFullScreenModes {
+  if (modes.spaces.get(spaceId) === fullScreen) return modes;
+  return {
+    ...modes,
+    spaces: rememberMostRecent(modes.spaces, spaceId, fullScreen, MAX_REMEMBERED_SPACES),
+  };
+}
+
+function withSessionSpaceMode(
+  modes: SpaceFullScreenModes,
   sessionId: string,
   spaceId: string,
   fullScreen: boolean,
-): void {
-  const current = useSpaceRailRequest.getState().fullScreenBySessionSpace;
+): SpaceFullScreenModes {
   const key = sessionSpaceKey(sessionId, spaceId);
-  if (current.get(key)?.fullScreen === fullScreen) return;
-  useSpaceRailRequest.setState({
-    fullScreenBySessionSpace: rememberMostRecent(
-      current,
+  if (modes.sessionSpaces.get(key)?.fullScreen === fullScreen) return modes;
+  return {
+    ...modes,
+    sessionSpaces: rememberMostRecent(
+      modes.sessionSpaces,
       key,
       { sessionId, spaceId, fullScreen },
       MAX_REMEMBERED_SESSION_SPACES,
     ),
-  });
-  persistFullScreenModes();
+  };
 }
 
-/** Remembers a viewer's full-screen choice for a space, both on its own and in `sessionId`. */
+/**
+ * Remembers a viewer's desktop full-screen choice for `spaceId` on its own, which every session
+ * then opens with, and in `sessionId`'s side panel.
+ */
 export function rememberSpaceFullScreenInSession(
   sessionId: string,
   spaceId: string,
   fullScreen: boolean,
 ): void {
-  rememberSpaceFullScreen(spaceId, fullScreen);
-  rememberSessionSpaceFullScreen(sessionId, spaceId, fullScreen);
+  changeRememberedModes((modes) =>
+    withSessionSpaceMode(withSpaceMode(modes, spaceId, fullScreen), sessionId, spaceId, fullScreen),
+  );
+}
+
+/** Remembers the viewer's choice for `spaceId` on its own, leaving every session's mode alone. */
+export function rememberSpaceFullScreen(spaceId: string, fullScreen: boolean): void {
+  changeRememberedModes((modes) => withSpaceMode(modes, spaceId, fullScreen));
+}
+
+if (typeof window !== "undefined") {
+  // Another tab's write arrives as a `storage` event; a null key means the store was cleared.
+  window.addEventListener("storage", (event) => {
+    try {
+      if (event.storageArea !== null && event.storageArea !== window.localStorage) return;
+    } catch {
+      // Unreadable storage: the read below keeps this tab's copy.
+    }
+    if (event.key !== null && event.key !== SPACE_FULL_SCREEN_STORAGE_KEY) return;
+    const stored = readSpaceFullScreenModes();
+    if (stored === null) return;
+    useSpaceRailRequest.setState({
+      fullScreenBySpace: stored.spaces,
+      fullScreenBySessionSpace: stored.sessionSpaces,
+    });
+  });
 }
 
 /** Whether opening `spaceId` from the Spaces menu or a space link fills the screen (default true). */
@@ -410,8 +451,8 @@ export function resetSpaceRailRequests(): void {
     exitFullScreen: null,
     newSessionMaximized: false,
     fullScreenSpaceId: null,
-    fullScreenBySpace: emptySpaceFullScreenModes().spaces,
-    fullScreenBySessionSpace: emptySpaceFullScreenModes().sessionSpaces,
+    fullScreenBySpace: new Map(),
+    fullScreenBySessionSpace: new Map(),
     shownSpaceId: null,
     createSessionMenuRequested: false,
     sessionMenuRequested: null,
@@ -424,5 +465,5 @@ export function resetSpaceRailRequests(): void {
     handoffCover: null,
     opening: null,
   });
-  persistFullScreenModes();
+  writeSpaceFullScreenModes(emptySpaceFullScreenModes());
 }
