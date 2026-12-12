@@ -87,7 +87,10 @@ from omnigent.entities import Conversation, ScheduledTask, ScheduledTaskRun
 from omnigent.entities.workflow import Workflow
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.slack_manager_fire import (
+    MAX_FIRST_START_ATTEMPTS,
     clear_manager_checkpoint_after_send,
+    clear_manager_initializing,
+    initializing_first_start_retry,
     manager_fire_problem,
     skip_disabled_manager_fire,
 )
@@ -1436,9 +1439,15 @@ async def _release_replaceable_session(deps: FireDeps, task: ScheduledTask) -> S
     assert session_id is not None  # guarded by the caller
     start_fire_stage("session_validation", session_id=session_id)
     conv = await asyncio.to_thread(deps.conversation_store.get_conversation, session_id)
-    if conv is not None and not await _sandbox_never_started(deps, task, conv):
+    # A marked first start that failed before its host bound starts again with a fresh session.
+    retry = (
+        conv is not None
+        and conv.host_id is None
+        and await initializing_first_start_retry(deps.app_state, task)
+    )
+    if conv is not None and not retry and not await _sandbox_never_started(deps, task, conv):
         return task
-    if factory_target(task.prompt) is not None:
+    if factory_target(task.prompt) is not None and not retry:
         # A manager's session is only replaced through Repair, never silently.
         raise _CannotLaunchScheduledFire(
             "The Slack manager's session is missing; use Repair",
@@ -3528,6 +3537,7 @@ def _make_managed_sandbox_start(deps: FireDeps) -> ManagedLaunchStart:
                     f"managed sandbox failed to launch: {exc}",
                     _launch_error_code(tracker, conv.id, begun, error_codes),
                 )
+                await _end_failed_first_start(deps, task, conv.id)
                 raise
             if begun is not None and begun.error is not None:
                 await _fail_running_run(
@@ -3536,6 +3546,10 @@ def _make_managed_sandbox_start(deps: FireDeps) -> ManagedLaunchStart:
                     f"managed sandbox launch failed: {begun.error}",
                     _launch_error_code(tracker, conv.id, begun, error_codes),
                 )
+                await _end_failed_first_start(deps, task, conv.id)
+            else:
+                # Bound and running: the marked first start is usable, so it ends here.
+                await clear_manager_initializing(deps.app_state, task)
 
         return _start_managed_launch_task(
             conv.id,
@@ -3547,6 +3561,19 @@ def _make_managed_sandbox_start(deps: FireDeps) -> ManagedLaunchStart:
         )
 
     return _start
+
+
+async def _end_failed_first_start(deps: FireDeps, task: ScheduledTask, session_id: str) -> None:
+    """Tear down the sandbox of a marked first start whose launch failed, before any retry."""
+    if not await initializing_first_start_retry(deps.app_state, task):
+        return
+    host_id = continued_sandbox_host_id(task.id, task.workspace_id)
+    await _terminate_run_sandbox(deps, host_id, session_id)
+    runs = await asyncio.to_thread(deps.scheduled_task_store.list_runs, task.id)
+    failed = sum(1 for run in runs[0] if run.status == "failed")
+    if failed >= MAX_FIRST_START_ATTEMPTS:
+        # The last attempt has failed: the watcher waits for Repair instead of retrying.
+        await asyncio.to_thread(deps.scheduled_task_store.update, task.id, state="paused")
 
 
 def _never_bound(

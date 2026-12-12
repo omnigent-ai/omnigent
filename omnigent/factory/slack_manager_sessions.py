@@ -109,6 +109,14 @@ def configure_slack_managers(runtime: FactoryRuntime, state: Any) -> None:
 
     runtime.slack_manager_discard_session = discard_manager_session
 
+    def lazy_start_enabled() -> bool:
+        from omnigent.server.feature_flags import Feature
+
+        flags = getattr(state, "feature_flags", None)
+        return flags is not None and flags.enabled(Feature.FACTORY_SLACK_MANAGER_LAZY_START)
+
+    runtime.slack_manager_lazy_start = lazy_start_enabled
+
 
 async def check_private_manager_host(
     deps: FireDeps,
@@ -141,6 +149,10 @@ async def check_private_manager_host(
     # Check the Lead even when keeping a valid pin: preparation cannot safely
     # attach a sandbox continuation, and must not disturb the working manager.
     if lead_host is not None and lead_host.sandbox_provider is not None:
+        lazy_start = factory.slack_manager_lazy_start
+        if lazy_start is not None and lazy_start():
+            # The marked watcher's first fire provisions a sandbox for this Lead.
+            return ManagerPlacement(execution_target="managed_sandbox")
         raise OmnigentError(
             "The Slack manager can't run yet when the Lead runs in a managed sandbox",
             code=ErrorCode.CONFLICT,

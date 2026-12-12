@@ -265,7 +265,48 @@ def _binding_problem(
         return problem
     if task.session_id and _usable_manager_session(factory, task) is not None:
         return None
+    if _initializing_first_start(factory, task, payload):
+        return _first_start_refusal(factory, task)
     return "Use Connections to repair this Slack watcher's private session."
+
+
+# The binding marks the one watcher whose first start creates its session on its first fire.
+INITIALIZING_FIELD = "manager_initializing"
+
+
+def _first_start_refusal(factory: FactoryRuntime, task: ScheduledTask) -> str | None:
+    """Refuse a marked first start once its attempts run out, naming the last failure."""
+    from omnigent.factory.slack_manager_fire import MAX_FIRST_START_ATTEMPTS
+
+    store = factory.slack_manager_tasks()
+    if store is None:
+        return None
+    failed = [run for run in store.list_runs(task.id)[0] if run.status == "failed"]
+    if len(failed) < MAX_FIRST_START_ATTEMPTS:
+        return None
+    reason = failed[0].error or "the sandbox did not start"
+    return f"The Slack manager's sandbox didn't start: {reason}"
+
+
+def _sandbox_first_start(factory: FactoryRuntime, placement: ManagerPlacement) -> bool:
+    """Whether a new watcher is a sandbox first start, which the flag enables."""
+    lazy_start = factory.slack_manager_lazy_start
+    return (
+        placement.execution_target == "managed_sandbox" and lazy_start is not None and lazy_start()
+    )
+
+
+def _initializing_first_start(
+    factory: FactoryRuntime, task: ScheduledTask, payload: dict[str, Any]
+) -> bool:
+    """Whether *task* is the marked watcher whose first fire may create its session."""
+    lazy_start = factory.slack_manager_lazy_start
+    return (
+        task.session_id is None
+        and payload.get(INITIALIZING_FIELD) == task.id
+        and lazy_start is not None
+        and lazy_start()
+    )
 
 
 def pause_unbound_manager(
@@ -896,12 +937,16 @@ def ensure_manager(
         prepared_session = None
         attached = False
         created = None
+        marked = _sandbox_first_start(factory, placement)
         try:
             if not factory.beta.cleanup_claim_metadata(
                 project.id,
                 BINDING_KIND,
                 binding_id,
-                {"manager_creation_pending": False},
+                {
+                    "manager_creation_pending": False,
+                    **({INITIALIZING_FIELD: task_id} if marked else {}),
+                },
                 claim_kind=CLAIM_KIND,
                 expected_metadata={
                     "manager_task_id": task_id,
@@ -919,24 +964,31 @@ def ensure_manager(
                 "UTC",
                 session_mode="continue",
                 kind="automation",
-                state="paused",
+                # A marked first start is active now: its first fire creates the session.
+                state="active" if marked else "paused",
                 host_id=placement.host_id,
                 execution_target=placement.execution_target,
             )
             if previous is not None and generated:
                 _pause_repair_snapshot(tasks, previous, (project.id, binding_id))
-            prepared_session = _prepare_manager_session(factory, created, (project.id, binding_id))
+            if not marked:
+                prepared_session = _prepare_manager_session(
+                    factory, created, (project.id, binding_id)
+                )
             _require_repair_operation(
                 factory, project.id, binding_id, payload["manager_operation"]
             )
-            saved = tasks.update(
-                task_id,
-                session_id=prepared_session.session_id,
-                host_id=prepared_session.host_id,
-                guard=lambda current: _require_retirement_snapshot(current, created),
-            )
-            if saved is None:
-                raise OmnigentError("The Slack watcher changed; retry", code=ErrorCode.CONFLICT)
+            if prepared_session is not None:
+                saved = tasks.update(
+                    task_id,
+                    session_id=prepared_session.session_id,
+                    host_id=prepared_session.host_id,
+                    guard=lambda current: _require_retirement_snapshot(current, created),
+                )
+                if saved is None:
+                    raise OmnigentError(
+                        "The Slack watcher changed; retry", code=ErrorCode.CONFLICT
+                    )
             # The target is committed: the prepared session is the watcher's,
             # and nothing after this point may discard it.
             attached = True
@@ -946,7 +998,7 @@ def ensure_manager(
             # the store skips it, the firing marks the session anyway, and a
             # failed write must not pause the watcher or drop its session.
             conversations = factory.conversation_store
-            if conversations is not None:
+            if conversations is not None and prepared_session is not None:
                 try:
                     conversations.note_continuation_target(prepared_session.session_id, None)
                 except Exception:

@@ -123,3 +123,52 @@ async def clear_manager_checkpoint_after_send(app_state: Any) -> None:
         _logger.warning(
             "Could not clear the checkpoint of Slack manager %s", task_id, exc_info=True
         )
+
+
+MAX_FIRST_START_ATTEMPTS = 3
+
+
+def _lazy_start_factory(app_state: Any) -> Any | None:
+    """The factory, when the lazy first-start flag is on; ``None`` costs no read."""
+    flags = getattr(app_state, "feature_flags", None)
+    factory = getattr(app_state, "factory", None)
+    if factory is None or flags is None:
+        return None
+    if not flags.enabled(Feature.FACTORY_SLACK_MANAGER_LAZY_START):
+        return None
+    return factory
+
+
+async def initializing_first_start_retry(app_state: Any, task: ScheduledTask) -> bool:
+    """Whether a marked watcher's failed first start may be retried with a fresh session."""
+    from omnigent.factory.beta.slack_link import BINDING_KIND
+    from omnigent.factory.beta.slack_manager import INITIALIZING_FIELD
+
+    target = factory_target(task.prompt)
+    factory = _lazy_start_factory(app_state)
+    if target is None or factory is None:
+        return False
+    doc = await asyncio.to_thread(
+        factory.beta.get_doc_after_gate, target[0], BINDING_KIND, target[1]
+    )
+    return doc is not None and doc.payload.get(INITIALIZING_FIELD) == task.id
+
+
+async def clear_manager_initializing(app_state: Any, task: ScheduledTask) -> None:
+    """Drop the first-start marker once the watcher's first prompt is saved to its session."""
+    from omnigent.factory.beta.slack_link import BINDING_KIND, CLAIM_KIND
+    from omnigent.factory.beta.slack_manager import INITIALIZING_FIELD
+
+    target = factory_target(task.prompt)
+    factory = _lazy_start_factory(app_state)
+    if target is None or factory is None:
+        return
+    await asyncio.to_thread(
+        factory.beta.update_claim_metadata,
+        target[0],
+        BINDING_KIND,
+        target[1],
+        {INITIALIZING_FIELD: None},
+        claim_kind=CLAIM_KIND,
+        expected_metadata={INITIALIZING_FIELD: task.id},
+    )

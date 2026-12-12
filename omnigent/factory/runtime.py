@@ -335,6 +335,8 @@ class FactoryRuntime:
             Callable[[ScheduledTask, dict[str, str]], PreparedManagerSession] | None
         ) = None
         self.slack_manager_discard_session: Callable[[str], None] | None = None
+        # Whether a marked watcher may run its first start with no session yet.
+        self.slack_manager_lazy_start: Callable[[], bool] | None = None
         self.slack_manager_session_problem: (
             Callable[[ScheduledTask, Conversation], tuple[str, str] | None] | None
         ) = None
