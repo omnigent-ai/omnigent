@@ -12,6 +12,9 @@ from pathlib import Path
 
 import pytest
 
+from omnigent.cli import _build_host_daemon_env
+from omnigent.host import service as host_service
+
 SCRIPT = Path(__file__).resolve().parents[2] / "dev/dogfood/dogfood.py"
 spec = importlib.util.spec_from_file_location("dogfood", SCRIPT)
 dogfood = importlib.util.module_from_spec(spec)
@@ -163,7 +166,7 @@ def test_ui_unit_serves_the_current_release_against_the_server(tmp_path: Path) -
 def test_detached_update_passes_only_allowlisted_names_and_never_writes_tokens(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    config = make_config(tmp_path, OMNIGENT_DOGFOOD_PASS_ENV="EXTRA_FLAG")
+    config = make_config(tmp_path, OMNIGENT_DOGFOOD_PASS_ENV="EXTRA_FLAG,MULTILINE")
     calls: list[tuple[list[str], dict[str, str]]] = []
 
     def fake_run(argv, **kwargs):
@@ -180,6 +183,7 @@ def test_detached_update_passes_only_allowlisted_names_and_never_writes_tokens(
         "DATABRICKS_TOKEN": "tok-secret-2",
         "OPENAI_API_KEY": "tok-secret-3",
         "EXTRA_FLAG": "1",
+        "MULTILINE": "first\nsecond",
         "OMNIGENT_DOGFOOD_SERVER": "https://omnigent.example.com",
     }
 
@@ -189,6 +193,7 @@ def test_detached_update_passes_only_allowlisted_names_and_never_writes_tokens(
     (argv, env), (second_argv, _) = calls
     assert "--setenv=PATH" in argv and "--setenv=EXTRA_FLAG" in argv
     assert "OMNIGENT_DOGFOOD_SERVER" in env and "GITHUB_TOKEN" not in env
+    assert env["MULTILINE"] == "first\nsecond" and "--setenv=MULTILINE" in argv
     assert not any("tok-secret" in part for part in argv)
     assert argv[-2:] == ["update", "--foreground"]
     unit_names = {next(a for a in args if a.startswith("--unit=")) for args in (argv, second_argv)}
@@ -274,11 +279,18 @@ class FakeSystem:
                 self.on_enable()
             if self.code("enable"):
                 return self.code("enable"), ""
-            kept = [f'Environment="{k}={v}"' for k, v in sorted(env.items()) if k != "PATH"]
+            # The real CLI's daemon environment and unit serialization, minus the service manager.
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(os, "environ", dict(env))
+                environment = _build_host_daemon_env(server_url=self.config.server)
             python = self.config.current / ".venv" / "bin" / "python"
+            command = [str(python), "-P", "-m", "omnigent.host.service_entry"]
             self.unit.parent.mkdir(parents=True, exist_ok=True)
-            self.unit.write_text(
-                "[Service]\n" + "\n".join(kept) + f'\nExecStart="{python}" "-P" "-m"\n'
+            self.unit.write_bytes(
+                host_service._systemd_unit(
+                    command=[*command, "--server", self.config.server],
+                    environment=host_service._clean_environment(environment),
+                )
             )
             self.host_pid = (self.host_pid or 100) + 1
             return 0, ""
@@ -341,7 +353,12 @@ def runner() -> "dogfood.Runner":
 
 
 def environ_for(tmp_path: Path, **extra: str) -> dict[str, str]:
-    return {"PATH": "/usr/bin", "XDG_CONFIG_HOME": str(tmp_path / "xdg"), **extra}
+    return {
+        "PATH": "/usr/bin",
+        "XDG_CONFIG_HOME": str(tmp_path / "xdg"),
+        "OMNIGENT_CONFIG_HOME": str(tmp_path / "omnigent-config"),
+        **extra,
+    }
 
 
 def install(system: FakeSystem, tmp_path: Path, sha: str, **extra: str) -> int:
@@ -361,8 +378,19 @@ def update(system: FakeSystem, tmp_path: Path, sha: str, *, force: bool = False)
 
 
 def test_update_moves_both_links_and_restarts_the_installed_unit(system, tmp_path) -> None:
-    install(system, tmp_path, "a", OMNIGENT_DISABLE_KEYRING="1")
+    headers = "x-coding-agent-mode: true\nx-coding-agent: claude-code"
+    install(
+        system,
+        tmp_path,
+        "a",
+        OMNIGENT_DISABLE_KEYRING="1",
+        OMNIGENT_RUNNER_ENV_PASSTHROUGH="ANTHROPIC_CUSTOM_HEADERS",
+        ANTHROPIC_CUSTOM_HEADERS=headers,
+    )
     installed = system.unit.read_bytes()
+    # A multiline value forwarded to the host reaches its unit, escaped by the CLI's own code.
+    escaped = 'Environment="ANTHROPIC_CUSTOM_HEADERS=x-coding-agent-mode: true\\nx-coding-agent:'
+    assert escaped.encode() in installed
     pid = system.host_pid
 
     assert update(system, tmp_path, "b") == 0

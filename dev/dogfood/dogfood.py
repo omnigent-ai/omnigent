@@ -263,8 +263,6 @@ def caller_environment(environ: Mapping[str, str]) -> dict[str, str]:
         and key not in SESSION_ENV_NAMES
         and (key == RUNNER_PASSTHROUGH_ENV or not key.startswith(SESSION_ENV_PREFIXES))
         and not python_override(key)
-        and "\n" not in value
-        and "\x00" not in value
     }
 
 
