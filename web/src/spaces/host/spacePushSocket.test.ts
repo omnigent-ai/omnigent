@@ -291,6 +291,19 @@ describe("SpacePushHub", () => {
     expect(opened.at(-1)?.url).toBe(`ws://test/app-1?key=${KEY_B}`);
   });
 
+  it("sends a fresh subscribe on the open socket when a joining frame brings a new revision", () => {
+    hub.subscribe("app-1", { revisionId: "r1", hidden: false }, listenerLog().listener);
+    lastSocket().open();
+    lastSocket().receive({ type: "snapshot", collections: {} });
+
+    hub.subscribe("app-1", { revisionId: "r2", hidden: false }, listenerLog().listener);
+    expect(lastSocket().subscribes().at(-1)).toEqual({
+      type: "subscribe",
+      revision_id: "r2",
+      collections: [],
+    });
+  });
+
   it("does not reopen a refused space for a frame that mounts after the others left", () => {
     const first = hub.subscribe(
       "app-1",

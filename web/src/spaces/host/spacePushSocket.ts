@@ -240,7 +240,12 @@ export class SpacePushHub {
     const current = channel;
     const subscriber: Subscriber = { listener, hidden: options.hidden };
     current.subscribers.add(subscriber);
+    // A new revision asks the open socket for a fresh subscribe, so the server knows the revision.
+    const revisionChanged = current.revisionId !== options.revisionId;
     current.revisionId = options.revisionId;
+    if (revisionChanged && current.socket !== null && current.subscribed) {
+      current.socket.send(this.subscribeMessage(current));
+    }
     // A visible frame joining a parked space brings its socket back, whatever the park timer says.
     if (!options.hidden) this.unpark(current);
     this.evaluate(current);
@@ -412,7 +417,7 @@ export class SpacePushHub {
     if (channel.retryTimer !== null) clearTimeout(channel.retryTimer);
     channel.retryTimer = setTimeout(
       () => this.connect(channel),
-      nextReconnectDelay(channel.failures, !visible),
+      nextReconnectDelay(channel.failures, !visible, true),
     );
   }
 
