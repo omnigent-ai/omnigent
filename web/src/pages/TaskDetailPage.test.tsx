@@ -107,7 +107,9 @@ vi.mock("@/components/ui/toast", () => ({ showToast: (...args: unknown[]) => sho
 const defaultSessionSnapshot = (sessionId: string | null | undefined) =>
   sessionId ? { title: "Weekly rubric copy" } : null;
 const sessionSnapshot = vi.fn(defaultSessionSnapshot);
-vi.mock("@/hooks/useSession", () => ({
+vi.mock("@/hooks/useSession", async (importOriginal) => ({
+  sessionQueryOptions: (await importOriginal<{ sessionQueryOptions: unknown }>())
+    .sessionQueryOptions,
   useSession: (sessionId: string | null | undefined) => ({
     session: sessionSnapshot(sessionId),
     isLoading: false,

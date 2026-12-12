@@ -116,7 +116,6 @@ user-visible behavior. It then uses exactly these four H2 sections in order:
 - [Factory ticket responsibility](./factory-ticket-owner.md) covers the ticket property and its access/recovery states.
 - [Factory ticket creation and media](./factory-ticket-media.md) covers inline
   filing and image/video context in descriptions and comments.
-- [Factory ticket cost](./factory-ticket-cost.md) covers the ticket property and its access/recovery states.
 
 - [Factory Rules navigation](./factory-rules.md) covers the Factory-only Rules shell,
   stable views and existing dialog shortcuts.
