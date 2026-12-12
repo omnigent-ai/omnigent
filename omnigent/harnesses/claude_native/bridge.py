@@ -3816,23 +3816,99 @@ def _transcript_root_record(bridge_dir: Path) -> Path:
     return bridge_dir.parent / _TRANSCRIPT_ROOT_RECORD_DIR_NAME / bridge_dir.name
 
 
-def _pin_transcript_root(root: Path) -> tuple[str, str, int, int]:
+def _open_directory_chain(path: Path) -> int:
     """
-    Create *root* if needed and pin it; it must be a real directory, not a symlink.
+    Create the missing folders of an absolute, symlink-free *path* and return it open.
+
+    Each component is made and opened relative to its parent with ``O_NOFOLLOW``, so a
+    component swapped for a link after the caller's check is refused, not followed.
+
+    :param path: Resolved absolute directory, e.g. ``Path("/home/user/.claude/projects")``.
+    :returns: A read-only descriptor for the directory; the caller closes it.
+    :raises OSError: When a component is a symlink or not a directory, or cannot be made.
+    """
+    # Path traversal needs only search permission; ``O_PATH`` (Linux) and ``O_SEARCH``
+    # (BSD, macOS 13+) grant that without read, and older systems fall back to read.
+    flags = (
+        (getattr(os, "O_PATH", 0) or getattr(os, "O_SEARCH", 0) or os.O_RDONLY)
+        | os.O_DIRECTORY
+        | os.O_NOFOLLOW
+        | os.O_CLOEXEC
+    )
+    descriptor = os.open(os.sep, flags)
+    try:
+        for part in path.parts[1:]:
+            with contextlib.suppress(FileExistsError):
+                os.mkdir(part, 0o700, dir_fd=descriptor)
+            child = os.open(part, flags, dir_fd=descriptor)
+            os.close(descriptor)
+            descriptor = child
+    except BaseException:
+        os.close(descriptor)
+        raise
+    return descriptor
+
+
+def _symlink_target_authorized(target: str, grants: Sequence[str], masks: Sequence[str]) -> bool:
+    """
+    Whether a real path reached through a symlink may hold a sandboxed session's transcripts.
+
+    It must lie under a write grant and outside every explicit mask. Dot-prefixed folders
+    below the grant are refused too, since the sandbox hides them by default.
+
+    :param target: The resolved real path, e.g. ``"/home/user/repo/relcfg/projects/-x"``.
+    :param grants: The sandbox's resolved write grants.
+    :param masks: The sandbox's resolved explicit masks.
+    :returns: ``True`` when some grant covers *target* without a mask or hidden folder.
+    """
+    if any(target == mask or _under(target, mask) for mask in masks):
+        return False
+    return any(
+        (target == grant or _under(target, grant))
+        and not any(part.startswith(".") for part in Path(target).relative_to(grant).parts)
+        for grant in grants
+    )
+
+
+def _pin_transcript_root(
+    root: Path, write_roots: Sequence[Path], masked_roots: Sequence[Path]
+) -> tuple[str, str, int, int]:
+    """
+    Create *root* if needed and pin it, reaching it only through authorized folders.
+
+    The real path is resolved first. A root whose path crosses a symlink is accepted
+    only when that real path is authorized by *write_roots* and not hidden by
+    *masked_roots*. The folders are then created and opened one component at a time
+    with ``O_NOFOLLOW``.
 
     :param root: The session's own transcript folder, absolute.
+    :param write_roots: The sandbox's directory write grants, e.g. the workspace folder.
+    :param masked_roots: The sandbox's explicit masks, which hide paths beneath them.
     :returns: Its trusted path, real path, ``st_dev`` and ``st_ino``.
-    :raises RuntimeError: When *root* is a symlink or not a directory.
+    :raises RuntimeError: When *root* is reached through a symlink that is not authorized,
+        or a symlink or non-directory appears while it is opened.
     """
     trusted = os.path.normpath(os.path.abspath(root))
-    os.makedirs(trusted, mode=0o700, exist_ok=True)
-    named = os.lstat(trusted)
-    if not stat.S_ISDIR(named.st_mode):
-        raise RuntimeError("the sandboxed transcript root must be a real directory")
     resolved = os.path.realpath(trusted)
-    status = os.stat(resolved)
-    if (status.st_dev, status.st_ino) != (named.st_dev, named.st_ino):
-        raise RuntimeError("the sandboxed transcript root changed while it was pinned")
+    grants = [os.path.realpath(grant) for grant in write_roots]
+    masks = [os.path.realpath(mask) for mask in masked_roots]
+    if resolved != trusted and not _symlink_target_authorized(resolved, grants, masks):
+        raise RuntimeError(
+            "the sandboxed transcript root must be a real directory, or be reached "
+            "through a symlink to an unhidden folder inside the sandbox's write grants"
+        )
+    if any(_under(resolved, mask) or _under(mask, resolved) or mask == resolved for mask in masks):
+        raise RuntimeError("the sandboxed transcript root must not overlap a masked folder")
+    try:
+        descriptor = _open_directory_chain(Path(resolved))
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise RuntimeError("the sandboxed transcript root must be a real directory") from exc
+        raise
+    try:
+        status = os.fstat(descriptor)
+    finally:
+        os.close(descriptor)
     return trusted, resolved, status.st_dev, status.st_ino
 
 
@@ -3852,7 +3928,13 @@ def transcript_root_records_writable(bridge_dir: Path, write_grants: Iterable[Pa
     return False
 
 
-def set_sandboxed_transcript_root(bridge_dir: Path, root: Path | None) -> None:
+def set_sandboxed_transcript_root(
+    bridge_dir: Path,
+    root: Path | None,
+    *,
+    write_roots: Sequence[Path] = (),
+    masked_roots: Sequence[Path] = (),
+) -> None:
     """
     Record, or clear, the transcript root a sandboxed session's reads must stay under.
 
@@ -3860,8 +3942,12 @@ def set_sandboxed_transcript_root(bridge_dir: Path, root: Path | None) -> None:
     :param root: The session's own transcript folder, ``None`` for an
         unsandboxed session, or :data:`REFUSE_TRANSCRIPT_READS` for a sandboxed
         session whose folder isn't known yet, which refuses every read.
+    :param write_roots: The sandbox's directory write grants; a root reached through a
+        symlink is accepted only inside one of them.
+    :param masked_roots: The sandbox's explicit masks, which such a symlink may not reach.
     :raises ValueError: When *root* is not an absolute path.
-    :raises RuntimeError: When *root* is a symlink or not a directory.
+    :raises RuntimeError: When *root* is reached through a symlink outside *write_roots*,
+        or is not a real directory.
     """
     if root is not None and not root.is_absolute():
         raise ValueError("a sandboxed transcript root must be absolute")
@@ -3875,7 +3961,7 @@ def set_sandboxed_transcript_root(bridge_dir: Path, root: Path | None) -> None:
         # A record without a root reads as one that refuses every read.
         _write_json_file(record, {})
     else:
-        path, resolved, device, inode = _pin_transcript_root(root)
+        path, resolved, device, inode = _pin_transcript_root(root, write_roots, masked_roots)
         trusted = PinnedTranscriptRoot(path, resolved=resolved, device=device, inode=inode)
         _ensure_secure_dir(record.parent)
         _write_json_file(
@@ -3987,6 +4073,10 @@ def contained_transcript_path(path: str | Path, root: Path | None) -> Path | Non
     except (OSError, ValueError):
         return None
     if not (_under(named, trusted) or _under(named, resolved)) or not _under(real, resolved):
+        return None
+    # open_transcript walks this suffix below its base; the sandbox hides dot-prefixed folders.
+    base = trusted if _under(named, trusted) else resolved
+    if any(part.startswith(".") for part in Path(named).relative_to(base).parts):
         return None
     return Path(named)
 

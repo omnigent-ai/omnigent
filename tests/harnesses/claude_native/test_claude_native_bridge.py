@@ -19721,9 +19721,15 @@ def test_sandboxed_bridge_reads_through_a_symlinked_config_folder(tmp_path: Path
     config = tmp_path / ".claude"
     config.symlink_to(real_config, target_is_directory=True)
     root = config / "projects" / "-workspace"
+    # A symlinked folder is an alias only when a write grant authorizes its real target.
+    with pytest.raises(RuntimeError, match="write grants"):
+        claude_native_bridge.prepare_bridge_dir(
+            "conv_linked_config", workspace=tmp_path / "workspace", sandboxed_transcript_root=root
+        )
     bridge_dir = claude_native_bridge.prepare_bridge_dir(
-        "conv_linked_config", workspace=tmp_path / "workspace", sandboxed_transcript_root=root
+        "conv_linked_config", workspace=tmp_path / "workspace"
     )
+    claude_native_bridge.set_sandboxed_transcript_root(bridge_dir, root, write_roots=[real_config])
     transcript = root / "session-1.jsonl"
     transcript.write_text(_ASSISTANT_LINE, encoding="utf-8")
     pinned = claude_native_bridge.sandboxed_transcript_root(bridge_dir)
@@ -19733,6 +19739,114 @@ def test_sandboxed_bridge_reads_through_a_symlinked_config_folder(tmp_path: Path
 
     assert read_transcript_path(bridge_dir) == transcript
     assert [item.item_type for item in _read_items(transcript, pinned)] == ["message"]
+
+
+@pytest.mark.parametrize("hazard", ["hidden-folder", "explicit-mask"])
+def test_sandboxed_bridge_refuses_a_symlink_into_a_hidden_or_masked_folder(
+    tmp_path: Path, hazard: str
+) -> None:
+    # The sandbox hides dot-folders and its masks, so a grant does not make them readable.
+    workspace = tmp_path / "workspace"
+    target_folder = ".secrets" if hazard == "hidden-folder" else "masked"
+    target = workspace / target_folder / "projects" / "-workspace"
+    target.mkdir(parents=True)
+    root = workspace / "relcfg" / "projects" / "-workspace"
+    root.parent.mkdir(parents=True)
+    root.symlink_to(target, target_is_directory=True)
+    masks = [] if hazard == "hidden-folder" else [workspace / "masked"]
+    bridge_dir = claude_native_bridge.prepare_bridge_dir(
+        "conv_hidden_target", workspace=tmp_path / "bridge-workspace"
+    )
+
+    with pytest.raises(RuntimeError, match="unhidden folder"):
+        claude_native_bridge.set_sandboxed_transcript_root(
+            bridge_dir, root, write_roots=[workspace], masked_roots=masks
+        )
+
+
+def test_sandboxed_read_refuses_a_transcript_in_a_hidden_folder_under_its_root(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "projects" / "-workspace"
+    hidden = root / ".secrets" / "session-1.jsonl"
+    hidden.parent.mkdir(parents=True)
+    hidden.write_text(_ASSISTANT_LINE, encoding="utf-8")
+    bridge_dir = claude_native_bridge.prepare_bridge_dir(
+        "conv_hidden_read", workspace=tmp_path / "workspace", sandboxed_transcript_root=root
+    )
+    pinned = claude_native_bridge.sandboxed_transcript_root(bridge_dir)
+
+    assert claude_native_bridge.contained_transcript_path(hidden, pinned) is None
+    with pytest.raises(PermissionError):
+        claude_native_bridge.open_transcript(hidden, pinned)
+
+
+@pytest.mark.parametrize("placement", ["mask-inside-root", "root-inside-mask"])
+def test_sandboxed_bridge_refuses_a_root_overlapping_a_masked_folder(
+    tmp_path: Path, placement: str
+) -> None:
+    masked = tmp_path / "masked"
+    if placement == "mask-inside-root":
+        root = tmp_path / "projects" / "-workspace"
+        mask = root / "masked"
+    else:
+        root = masked / "projects" / "-workspace"
+        mask = masked
+    root.mkdir(parents=True)
+    bridge_dir = claude_native_bridge.prepare_bridge_dir(
+        "conv_masked_root", workspace=tmp_path / "workspace"
+    )
+
+    with pytest.raises(RuntimeError, match="masked folder"):
+        claude_native_bridge.set_sandboxed_transcript_root(bridge_dir, root, masked_roots=[mask])
+
+
+def test_sandboxed_read_refuses_a_hidden_suffix_once_its_root_alias_is_retargeted(
+    tmp_path: Path,
+) -> None:
+    real_root = tmp_path / "real" / "projects" / "-workspace"
+    (real_root / ".hidden").mkdir(parents=True)
+    (real_root / ".hidden" / "session-1.jsonl").write_text(_ASSISTANT_LINE, encoding="utf-8")
+    (real_root / "visible").mkdir()
+    alias = tmp_path / "alias"
+    alias.symlink_to(real_root, target_is_directory=True)
+    bridge_dir = claude_native_bridge.prepare_bridge_dir(
+        "conv_retargeted_alias", workspace=tmp_path / "workspace"
+    )
+    claude_native_bridge.set_sandboxed_transcript_root(
+        bridge_dir, alias, write_roots=[tmp_path / "real"]
+    )
+    pinned = claude_native_bridge.sandboxed_transcript_root(bridge_dir)
+    # The alias now leads to a decoy whose .hidden folder shows the visible one.
+    decoy = tmp_path / "decoy"
+    decoy.mkdir()
+    (decoy / ".hidden").symlink_to(real_root / "visible", target_is_directory=True)
+    alias.unlink()
+    alias.symlink_to(decoy, target_is_directory=True)
+    hidden_suffix = alias / ".hidden" / "session-1.jsonl"
+
+    assert claude_native_bridge.contained_transcript_path(hidden_suffix, pinned) is None
+    with pytest.raises(PermissionError):
+        claude_native_bridge.open_transcript(hidden_suffix, pinned)
+
+
+@pytest.mark.skipif(not hasattr(os, "O_PATH"), reason="needs search-only traversal")
+@pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root reads every folder")
+def test_sandboxed_bridge_pins_a_folder_beneath_a_search_only_ancestor(tmp_path: Path) -> None:
+    # The ancestor grants its owner search and write, but not read; the pin only traverses it.
+    ancestor = tmp_path / "search-only"
+    root = ancestor / "projects" / "-workspace"
+    root.mkdir(parents=True)
+    bridge_dir = claude_native_bridge.prepare_bridge_dir(
+        "conv_search_only", workspace=tmp_path / "bridge-workspace"
+    )
+    ancestor.chmod(0o311)
+    try:
+        claude_native_bridge.set_sandboxed_transcript_root(bridge_dir, root)
+
+        assert claude_native_bridge.sandboxed_transcript_root(bridge_dir) is not None
+    finally:
+        ancestor.chmod(0o755)
 
 
 def test_sandboxed_bridge_refuses_a_root_symlink_planted_before_preparation(
