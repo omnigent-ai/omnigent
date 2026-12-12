@@ -2,7 +2,7 @@
 // session would, and recovers when naming it is refused or fails.
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { Link, MemoryRouter } from "react-router-dom";
+import { Link, MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -20,6 +20,8 @@ import { createSession } from "@/lib/sessionsApi";
 import type * as SessionsApiModule from "@/lib/sessionsApi";
 import { testAgent } from "@/test/agentFixtures";
 import { toast } from "sonner";
+
+import { useMainSessionLink } from "@/shell/useMainSessionLink";
 
 import { MainSessionPage } from "./MainSessionPage";
 
@@ -57,7 +59,7 @@ const CODEX = testAgent("ag_codex_native", "codex-native-ui", {
 interface Server {
   mainSessionId: string | null;
   /** Answers each `GET /v1/main-session`, in order; then it reads `mainSessionId`. */
-  getAnswers: Response[];
+  getAnswers: (Response | Promise<Response>)[];
   /** Answers each `PUT /v1/main-session`, in order; then it accepts. */
   putAnswers: Response[];
   puts: string[];
@@ -192,6 +194,48 @@ describe("MainSessionPage", () => {
       expect(navigate).toHaveBeenCalledWith("/c/conv_elsewhere", { replace: true }),
     );
     expect(createSession).not.toHaveBeenCalled();
+  });
+
+  it("doesn't open a Main session from a read that began before the visit", async () => {
+    const server = newServer({ mainSessionId: "conv_archived" });
+    // The sidebar's read is still on its way when the logo is clicked.
+    let releaseSidebarRead: (response: Response) => void = () => {};
+    server.getAnswers.push(
+      new Promise((resolve) => {
+        releaseSidebarRead = resolve;
+      }),
+    );
+    function Logo() {
+      const link = useMainSessionLink();
+      return link ? <Link to={link.to}>Main logo</Link> : null;
+    }
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, features: { main_session: true } }}>
+          <TooltipProvider>
+            <MemoryRouter initialEntries={["/"]}>
+              <Logo />
+              <Routes>
+                <Route path="/main" element={<MainSessionPage />} />
+                <Route path="*" element={null} />
+              </Routes>
+            </MemoryRouter>
+          </TooltipProvider>
+        </CapabilitiesProvider>
+      </QueryClientProvider>,
+    );
+    await waitFor(() => expect(authenticatedFetch).toHaveBeenCalledOnce());
+    // Main is archived elsewhere, then the logo opens the Main page.
+    server.mainSessionId = null;
+    fireEvent.click(screen.getByRole("link", { name: "Main logo" }));
+    expect(await screen.findByTestId("main-session-setup")).toBeInTheDocument();
+
+    // The sidebar's older answer arrives last.
+    await act(async () => releaseSidebarRead(Response.json({ session_id: "conv_archived" })));
+    await act(async () => {});
+    expect(screen.getByTestId("main-session-setup")).toBeInTheDocument();
+    expect(navigate).not.toHaveBeenCalledWith("/c/conv_archived", { replace: true });
   });
 
   it("starts as New session would, with the agent and host it last used", async () => {

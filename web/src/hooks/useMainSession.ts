@@ -48,12 +48,16 @@ function useMainSessionKey() {
   ];
 }
 
+// A 404 is an answer: this server doesn't offer Main.
+const retryUnlessUnsupported = (failures: number, error: Error) =>
+  !isMainSessionUnsupported(error) && failures < 3;
+
 /**
  * The caller's Main session where the server offers it; ``state`` is undefined while loading,
  * where it is not offered, or where the server that answered doesn't know it (404), so callers
- * treat all three as off. ``fresh`` reads it again on mount rather than trust the cache.
+ * treat all three as off.
  */
-export function useMainSession({ fresh = false }: { fresh?: boolean } = {}) {
+export function useMainSession() {
   const info = useServerInfo();
   const advertised = isFeatureEnabled(info, "main_session");
   const queryKey = useMainSessionKey();
@@ -61,11 +65,41 @@ export function useMainSession({ fresh = false }: { fresh?: boolean } = {}) {
     queryKey,
     enabled: advertised,
     staleTime: 60_000,
-    refetchOnMount: fresh ? "always" : true,
-    // A 404 is an answer: this server doesn't offer Main.
-    retry: (failures, error) => !isMainSessionUnsupported(error) && failures < 3,
+    retry: retryUnlessUnsupported,
     queryFn: async () => readJson(await authenticatedFetch("/v1/main-session")),
   });
+  return mainSessionResult(advertised, query);
+}
+
+/**
+ * The caller's Main session as read for one visit, by ``visit`` (the navigation's key). Each
+ * visit starts its own request, never sharing one that began before it, such as the sidebar's,
+ * and copies the answer into the shared cache.
+ */
+export function useMainSessionVisit(visit: string) {
+  const info = useServerInfo();
+  const advertised = isFeatureEnabled(info, "main_session");
+  const queryClient = useQueryClient();
+  const sharedKey = useMainSessionKey();
+  const query = useQuery({
+    queryKey: [...sharedKey, "visit", visit],
+    enabled: advertised,
+    staleTime: 0,
+    gcTime: 0,
+    retry: retryUnlessUnsupported,
+    queryFn: async () => {
+      const state = await readJson(await authenticatedFetch("/v1/main-session"));
+      queryClient.setQueryData(sharedKey, state);
+      return state;
+    },
+  });
+  return mainSessionResult(advertised, query);
+}
+
+function mainSessionResult(
+  advertised: boolean,
+  query: ReturnType<typeof useQuery<MainSessionState>>,
+) {
   const available = advertised && !isMainSessionUnsupported(query.error);
   // Cached data a failed read left behind may name a session since archived elsewhere.
   const state = available && !query.isError ? query.data : undefined;

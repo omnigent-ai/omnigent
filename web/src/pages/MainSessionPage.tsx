@@ -1,6 +1,6 @@
 // The Main session's page: it opens the caller's Main session, or, before they have one, sets
 // it up. Its host, agent and model start as New session's do.
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { Loader2Icon } from "lucide-react";
 import { toast } from "sonner";
@@ -14,8 +14,9 @@ import {
   MainSessionError,
   isMainSessionUnsupported,
   useChooseMainSession,
-  useMainSession,
+  useMainSessionVisit,
 } from "@/hooks/useMainSession";
+import { randomUUID } from "@/lib/randomUUID";
 import { useLocation, useNavigate } from "@/lib/routing";
 import { MainSessionConversationPreview, MainSessionExplainers } from "@/pages/MainSessionIntro";
 
@@ -139,19 +140,13 @@ function MainSessionSetup({
 export function MainSessionPage() {
   const navigate = useNavigate();
   // A cached Main session may since have been archived, or one made elsewhere: open it only once
-  // a read started on this visit succeeds. Each visit is a navigation, even to this same page
-  // (the logo while setup shows), so a new location reads again without remounting the page.
-  const { available, state, query } = useMainSession({ fresh: true });
-  const { key: visit } = useLocation();
-  const [visitStartedAt, setVisitStartedAt] = useState(() => Date.now());
-  const firstVisit = useRef(visit);
-  const { refetch } = query;
-  useEffect(() => {
-    if (visit === firstVisit.current) return;
-    setVisitStartedAt(Date.now());
-    void refetch();
-  }, [visit, refetch]);
-  const settled = query.isSuccess && query.dataUpdatedAt >= visitStartedAt;
+  // a read of this visit's own succeeds. Each navigation, even to this same page (the logo while
+  // setup shows), is a new visit that reads again without remounting the page.
+  const { key: navigationKey } = useLocation();
+  // A router's first location always has the same key, so a remount adds its own id.
+  const [mountId] = useState(randomUUID);
+  const { available, state, query } = useMainSessionVisit(`${mountId}:${navigationKey}`);
+  const settled = query.isSuccess;
   const sessionId = settled ? (state?.session_id ?? null) : null;
   // Kept here, not in the setup, which an error screen can replace while a read is failing.
   const [created, setCreated] = useState<string | null>(null);
