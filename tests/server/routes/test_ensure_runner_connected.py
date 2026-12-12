@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
@@ -364,3 +365,83 @@ def _async_return(value: Any):
         return value
 
     return _fn
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("provider_running", "host_age", "runner_age", "runner_connected", "recover", "wakes"),
+    [
+        pytest.param(True, 0, 0, True, False, False, id="both-live"),
+        pytest.param(True, 0, None, False, False, False, id="host-live"),
+        pytest.param(True, None, 0, True, False, False, id="runner-live"),
+        pytest.param(True, 600, 600, True, False, True, id="stale-transports"),
+        pytest.param(True, None, None, False, False, True, id="absent-transports"),
+        pytest.param(True, None, None, True, False, True, id="unknown-runner-age"),
+        pytest.param(False, 0, 0, True, False, True, id="provider-paused"),
+        pytest.param(None, 0, 0, True, False, True, id="unknown-provider"),
+        pytest.param(True, 600, 600, True, True, False, id="recovered-during-lookup"),
+    ],
+)
+async def test_managed_wake_preserves_only_confirmed_live_transports(
+    monkeypatch: pytest.MonkeyPatch,
+    provider_running: bool | None,
+    host_age: float | None,
+    runner_age: float | None,
+    runner_connected: bool,
+    recover: bool,
+    wakes: bool,
+) -> None:
+    """A stale host row cannot retire recent traffic on a running sandbox."""
+    host = SimpleNamespace(status="offline", updated_at=0)
+    connection = (
+        SimpleNamespace(last_frame_at=orchestration.time.time() - host_age)
+        if host_age is not None
+        else None
+    )
+    runner = object() if runner_connected else None
+    transport_state = {"runner_age": runner_age}
+    host_registry = SimpleNamespace(get=lambda _host_id: connection, deregister=Mock())
+    tunnel_registry = SimpleNamespace(
+        get=lambda _runner_id: runner,
+        seconds_since_last_frame=lambda _session: transport_state["runner_age"],
+        deregister=Mock(),
+    )
+
+    def provider_lookup(*_args: Any) -> bool | None:
+        if recover:
+            transport_state["runner_age"] = 0
+        return provider_running
+
+    monkeypatch.setattr(orchestration, "host_resume_supported", lambda *_args: True)
+    monkeypatch.setattr(orchestration, "host_sandbox_is_running", provider_lookup)
+    monkeypatch.setattr(
+        orchestration, "_raise_if_managed_wake_misses_host_tunnel", _async_return(None)
+    )
+    relaunched: list[str] = []
+
+    async def relaunch(**kwargs: Any) -> bool:
+        relaunched.append(kwargs["session_id"])
+        return True
+
+    monkeypatch.setattr(orchestration, "_maybe_relaunch_managed_sandbox", relaunch)
+    conv = _conv(host_id="host_1", runner_id="runner_1")
+    result = await orchestration._maybe_wake_stale_resumable_managed_sandbox(
+        session_id=conv.id,
+        conv=conv,
+        app_state=SimpleNamespace(
+            host_store=SimpleNamespace(get_host=lambda _host_id: host),
+            sandbox_config=object(),
+            host_registry=host_registry,
+            tunnel_registry=tunnel_registry,
+        ),
+        conversation_store=_Store(conv),
+    )
+
+    assert result is wakes
+    assert relaunched == ([conv.id] if wakes else [])
+    if wakes:
+        host_registry.deregister.assert_called_once_with("host_1")
+        tunnel_registry.deregister.assert_called_once_with("runner_1", retire=False)
+    else:
+        host_registry.deregister.assert_not_called()
+        tunnel_registry.deregister.assert_not_called()
