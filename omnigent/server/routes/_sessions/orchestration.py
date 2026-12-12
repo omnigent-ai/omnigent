@@ -15413,24 +15413,28 @@ async def _child_session_summaries_from_conversations(
     """
     if not children:
         return []
-    child_ids = [child.id for child in children]
-    message_items_by_child = await asyncio.to_thread(
-        conv_store.list_latest_message_items_for_conversations,
-        child_ids,
-        10,
-    )
-    previews = {
-        child_id: _latest_message_preview(message_items)
-        for child_id, message_items in message_items_by_child.items()
-    }
-    return [
-        _child_session_summary_from_conversation(
-            child,
-            (parent_ids or {}).get(child.id, parent_session_id),
-            previews.get(child.id),
+
+    def build() -> list[ChildSessionSummary]:
+        # The summaries are built in the same worker as the read: at a
+        # thousand children that build is tens of milliseconds of Python.
+        message_items_by_child = conv_store.list_latest_message_items_for_conversations(
+            [child.id for child in children],
+            10,
         )
-        for child in children
-    ]
+        previews = {
+            child_id: _latest_message_preview(message_items)
+            for child_id, message_items in message_items_by_child.items()
+        }
+        return [
+            _child_session_summary_from_conversation(
+                child,
+                (parent_ids or {}).get(child.id, parent_session_id),
+                previews.get(child.id),
+            )
+            for child in children
+        ]
+
+    return await asyncio.to_thread(build)
 
 
 # A successful runner ``/mcp/execute`` reply is ``JSONResponse({"result": {"output": output}})``:

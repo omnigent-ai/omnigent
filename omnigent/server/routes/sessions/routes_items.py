@@ -52,6 +52,7 @@ from omnigent.server.routes._errors import (
     STALE_CURSOR_RESPONSE,
 )
 from omnigent.server.routes._errors import session_not_found as _session_not_found
+from omnigent.server.routes._json_response import json_model_response
 from omnigent.server.routes._sessions.common import (
     _session_status_cache,
     get_server_runner_router,
@@ -373,7 +374,7 @@ def register_items_routes(
         session_name: str | None = Query(default=None),
         descendants: bool = Query(default=False),
         max_depth: int = Query(default=_DEFAULT_DESCENDANT_DEPTH, ge=1, le=_MAX_DESCENDANT_DEPTH),
-    ) -> PaginatedList:
+    ) -> Response:
         """
         List sub-agent (child) sessions under a parent session.
 
@@ -443,7 +444,7 @@ def register_items_routes(
                 request, parent, may_settle, limit=limit, after=after, max_depth=max_depth
             )
             if subtree is not None:
-                return subtree
+                return json_model_response(subtree)
         title_filter: str | None = None
         if tool and session_name:
             title_filter = f"{tool}:{session_name}"
@@ -465,11 +466,13 @@ def register_items_routes(
             session_id,
             conversation_store,
         )
-        return PaginatedList(
-            data=data,
-            first_id=page.first_id,
-            last_id=page.last_id,
-            has_more=page.has_more,
+        return json_model_response(
+            PaginatedList(
+                data=data,
+                first_id=page.first_id,
+                last_id=page.last_id,
+                has_more=page.has_more,
+            )
         )
 
     async def _list_descendant_sessions(
