@@ -533,6 +533,7 @@ class ScheduledTaskStore(ABC):
         finished_at: int | None = None,
         error: str | None = None,
         error_code: str | None = None,
+        prompt_dispatch: str | None = None,
     ) -> ScheduledTaskRun:
         """
         Insert a new scheduled-task-run row.

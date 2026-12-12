@@ -210,9 +210,10 @@ class ScheduledTaskRun:
         ``"rate_limited"``) for future retry logic; ``None`` unless
         ``status == "failed"``.
     :param prompt_dispatch: ``"not_started"`` from the claim until the run's
-        prompt is about to leave its executor, then ``"started"``. ``None`` on a
-        run that was never claimed, or was claimed by a release that doesn't
-        record it.
+        prompt is about to leave its executor, then ``"started"``; ``"accepted"``
+        once the runner took the prompt, recorded while the task's trigger checks
+        are enabled. ``None`` on a run that was never claimed, or was claimed by a
+        release that doesn't record it.
     """
 
     id: str

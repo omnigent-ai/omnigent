@@ -162,9 +162,7 @@ def _resolve_source(
         if any(_restriction_matches(entry, server) for entry in deny_entries):
             # The session's launch would not load this server.
             continue
-        if allow_entries and not any(
-            _restriction_matches(entry, server) for entry in allow_entries
-        ):
+        if allow_entries and not _admitted_by_allowlist(allow_entries, server):
             continue
         if _needs_interactive_auth(server, effective_launch_env):
             skipped[name] = "needs an interactive sign-in"
@@ -301,6 +299,37 @@ def _restriction_matches(entry: Mapping[str, Any], server: ConfiguredMcpServer) 
     if not isinstance(configured, str) or not isinstance(arguments, list):
         return False
     return command == [configured, *arguments]
+
+
+def _admitted_by_allowlist(
+    allow_entries: list[dict[str, Any]], server: ConfiguredMcpServer
+) -> bool:
+    """Whether the launch's allowlist admits the server, by the launch's own rules.
+
+    Claude's allowlist admission is transport-specific — the same rules
+    ``mcp_disabled_servers`` enforces and documents in its strict-mode checks
+    (``_claude_inherited_denials``): once the allowlist carries ``serverCommand``
+    entries, stdio servers are admitted by command only and the name entries no
+    longer apply to them; once it carries ``serverUrl`` entries, remote servers
+    are admitted by URL only. A name entry never lets a server of one transport
+    in through the other transport's rule, so a same-named server running a
+    different command is not admitted by the name entry.
+    """
+    if any("serverCommand" in entry for entry in allow_entries):
+        if server.summary["transport"] == "stdio":
+            return any(
+                _restriction_matches(entry, server)
+                for entry in allow_entries
+                if "serverCommand" in entry
+            )
+    if any("serverUrl" in entry for entry in allow_entries):
+        if server.summary["transport"] != "stdio":
+            return any(
+                _restriction_matches(entry, server)
+                for entry in allow_entries
+                if "serverUrl" in entry
+            )
+    return any(_restriction_matches(entry, server) for entry in allow_entries)
 
 
 def _read_json_if_parseable(path: Path) -> dict[str, Any] | None:

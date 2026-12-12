@@ -154,10 +154,13 @@ SCHEDULED_TASK_RUN_TRIGGER_KIND: dict[str, int] = {
     "retry": 3,
 }
 
-# Whether a claimed run's prompt has left the executor that claimed it.
+# Whether a claimed run's prompt has left the executor that claimed it, and
+# whether the runner took it (the affirmative delivery evidence a trigger check
+# reads; a run without that mark proves nothing either way).
 SCHEDULED_TASK_RUN_PROMPT_DISPATCH: dict[str, int] = {
     "not_started": 1,
     "started": 2,
+    "accepted": 3,
 }
 
 # Journal entry kinds. The column has no CHECK, so a new kind needs no migration.

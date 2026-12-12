@@ -1006,9 +1006,15 @@ async def test_the_label_read_and_write_round_trip_through_the_real_conversation
 
 
 def _record_poll(store, task_id: str, at: int) -> None:
-    """Record a poll the runner accepted: a succeeded run, and the task's run stamp."""
+    """Record a poll the runner accepted: a succeeded run carrying the accepted mark."""
     store.create_run(
-        uuid.uuid4().hex, task_id, "succeeded", scheduled_at=at, fired_at=at, finished_at=at
+        uuid.uuid4().hex,
+        task_id,
+        "succeeded",
+        scheduled_at=at,
+        fired_at=at,
+        finished_at=at,
+        prompt_dispatch="accepted",
     )
     store.update(task_id, last_run_at=at)
 
@@ -2247,7 +2253,9 @@ async def test_a_busy_session_keeps_the_item_new_until_a_poll_goes_out(
     )
 
     async def deliver(delivered_task, lease):
-        # The external delivery is the only fake: the run is recorded and stamped for real.
+        # The external delivery is the only fake: the runner's acceptance, the run
+        # and the stamp are recorded for real.
+        store.mark_prompt_accepted(lease.run.id, now=lambda: clock["now"])
         await lease.finish("succeeded", conversation_id=conversation_id)
         store.update(delivered_task.id, last_run_at=clock["now"])
 
@@ -2794,3 +2802,140 @@ async def test_a_refused_prompt_keeps_the_origin_run_status_with_checks_off(
     [fire_run] = runs
     assert fire_run.status == "succeeded"
     assert fire_run.error_code is None
+
+
+async def test_a_flag_off_refused_prompt_never_validates_seen_keys_after_reenabling(
+    store, monkeypatch, github_builtin, db_uri: str
+) -> None:
+    # The review's sequence: with checks enabled, a check finds X and stores its
+    # prospective key; the flag turns off before the poll; the runner refuses the
+    # prompt, which the off path records as a plain succeeded run — no accepted
+    # mark, the same bytes a release without the feature writes. Checks re-enable,
+    # and that run still proves nothing: X answers "new" and the poll goes out.
+    from omnigent.server.routes import sessions as route_sessions
+
+    conversation_store, conversation_id = _real_conversation(db_uri)
+    runner = _github_runner(_search(ITEM_A), conversation_id)
+    _connect(monkeypatch, runner)
+    task_id = _task(store, prompt=GITHUB_PROMPT, session_id=conversation_id).id
+    enabled = {"value": True}
+    check = build_trigger_check(
+        _deps(conversation_store, task_store=store),
+        _resolver(enabled=lambda: enabled["value"]),
+    )
+
+    # With checks on, the check finds A and stores its prospective key.
+    assert await check(store.get(task_id), NOW) is False
+    saved = conversation_store.get_conversation(
+        conversation_id, label_keys=(SINCE_LABEL, SEEN_LABEL)
+    ).labels
+    _, hashes = parse_seen(saved[SEEN_LABEL], GITHUB_FP)
+    assert hashes == {item_key_hash(ITEM_A)}
+
+    # The flag turns off, the runner refuses the prompt, and the off path records
+    # the origin outcome: succeeded, no accepted mark.
+    enabled["value"] = False
+    refused = route_sessions._SessionEventDispatchResult(
+        item_id=None, pending_id=None, accepted=False
+    )
+    monkeypatch.setattr(
+        route_sessions, "_dispatch_session_event_to_runner", AsyncMock(return_value=refused)
+    )
+    monkeypatch.setattr(route_sessions, "_ensure_runner_session_initialized", AsyncMock())
+    monkeypatch.setattr(fire_mod, "_agent_revision", AsyncMock(return_value=None))
+    monkeypatch.setattr(fire_mod, "_check_timer_wake", AsyncMock())
+    monkeypatch.setattr(
+        route_sessions,
+        "ensure_runner_connected",
+        AsyncMock(side_effect=lambda **kwargs: (object(), kwargs["conv"])),
+    )
+    from omnigent.server.scheduled.dispatch_scheduler import StartupLease
+
+    task = store.get(task_id)
+    run = store.claim_scheduled_run(
+        task,
+        now=task.next_run_at,
+        next_run_at=task.next_run_at + 600,
+        host_id=uuid.uuid4().hex,
+        lease_seconds=600,
+    )
+    assert run is not None
+    lease = StartupLease(store, run, now=lambda: task.next_run_at, lease_seconds=600)
+    fire_deps = _deps(conversation_store, task_store=store)
+    fire_deps.trigger_poll_resolver = _resolver(enabled=False)
+    await fire_mod.ClaimedRunExecutor(fire_deps).fire(task, lease)
+
+    runs, _ = store.list_runs(scheduled_task_id=task_id, limit=10)
+    [refused_run] = runs
+    assert refused_run.status == "succeeded"
+    assert refused_run.prompt_dispatch != "accepted"
+
+    # Checks re-enable: the same complete result still answers "new".
+    enabled["value"] = True
+    assert await check(store.get(task_id), NOW + 180) is False
+    saved = conversation_store.get_conversation(
+        conversation_id, label_keys=(SINCE_LABEL, SEEN_LABEL)
+    ).labels
+    _, still = parse_seen(saved[SEEN_LABEL], GITHUB_FP)
+    assert still == {item_key_hash(ITEM_A)}
+    assert SINCE_LABEL not in saved
+
+
+async def test_an_accepted_prompt_marks_the_run_and_validates_seen_keys(
+    store, monkeypatch, github_builtin, db_uri: str
+) -> None:
+    # The affirmative counterpart: a real fire whose runner accepts the prompt
+    # records the accepted mark on its run, and that run validates the keys the
+    # check before it stored.
+    from omnigent.server.routes import sessions as route_sessions
+
+    conversation_store, conversation_id = _real_conversation(db_uri)
+    runner = _github_runner(_search(ITEM_A), conversation_id)
+    _connect(monkeypatch, runner)
+    task_id = _task(store, prompt=GITHUB_PROMPT, session_id=conversation_id).id
+    check = build_trigger_check(_deps(conversation_store, task_store=store))
+
+    assert await check(store.get(task_id), NOW) is False
+
+    accepted = route_sessions._SessionEventDispatchResult(
+        item_id="item-1", pending_id=None, accepted=True
+    )
+    monkeypatch.setattr(
+        route_sessions, "_dispatch_session_event_to_runner", AsyncMock(return_value=accepted)
+    )
+    monkeypatch.setattr(route_sessions, "_ensure_runner_session_initialized", AsyncMock())
+    monkeypatch.setattr(fire_mod, "_agent_revision", AsyncMock(return_value=None))
+    monkeypatch.setattr(fire_mod, "_check_timer_wake", AsyncMock())
+    monkeypatch.setattr(
+        route_sessions,
+        "ensure_runner_connected",
+        AsyncMock(side_effect=lambda **kwargs: (object(), kwargs["conv"])),
+    )
+    from omnigent.server.scheduled.dispatch_scheduler import StartupLease
+
+    task = store.get(task_id)
+    run = store.claim_scheduled_run(
+        task,
+        now=task.next_run_at,
+        next_run_at=task.next_run_at + 600,
+        host_id=uuid.uuid4().hex,
+        lease_seconds=600,
+    )
+    assert run is not None
+    lease = StartupLease(store, run, now=lambda: task.next_run_at, lease_seconds=600)
+    fire_deps = _deps(conversation_store, task_store=store)
+    fire_deps.trigger_poll_resolver = _resolver(enabled=True)
+    await fire_mod.ClaimedRunExecutor(fire_deps).fire(task, lease)
+
+    runs, _ = store.list_runs(scheduled_task_id=task_id, limit=10)
+    delivered = next(r for r in runs if r.prompt_dispatch == "accepted")
+    assert delivered.fired_at is not None
+
+    # The next check with nothing new answers "nothing new": the accepted run
+    # both validates the seen keys and anchors the window.
+    runner.reply = {"result": {"output": _search()}}
+    # The fire stamped the real clock; the synthetic timeline resumes from the
+    # accepted run's start, before the next occurrence is due.
+    store.update(task_id, last_run_at=delivered.fired_at)
+    fresh = store.get(task_id)
+    assert await check(fresh, fresh.next_run_at - 60) is True

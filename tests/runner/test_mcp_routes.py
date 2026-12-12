@@ -1808,3 +1808,55 @@ async def test_a_runner_only_secret_never_reaches_a_codex_transport(
     assert listed["result"]["failures"] == {}
     assert token_observed.read_text() == "${RUNNER_ONLY_SECRET}"
     assert marker_observed.read_text() == "<unset>"
+
+
+@pytestmark_procfs
+async def test_a_name_entry_never_admits_past_a_command_entry(
+    harness_home, harness_stub, tmp_path
+) -> None:
+    # The launch's own precedence: with a command entry in the allowlist, stdio
+    # servers are admitted by command only, so the name entry cannot admit a
+    # same-named server running a different command. The same allowlist with the
+    # server's actual command admits it.
+    entry = harness_stub.entry()
+    (harness_home / ".claude.json").write_text(
+        json.dumps({"mcpServers": {"github": entry}})
+    )
+    settings = harness_home / ".claude" / "settings.json"
+    settings.parent.mkdir()
+    settings.write_text(
+        json.dumps(
+            {
+                "allowedMcpServers": [
+                    {"serverName": "github"},
+                    {"serverCommand": ["/bin/approved-mcp", "--serve"]},
+                ]
+            }
+        )
+    )
+    h = Harness(harness_name="claude-native", workspace=tmp_path)
+    h.claude_terminals[(SESSION, "claude", "main")] = _claude_terminal(
+        harness_home, tmp_path, SESSION, [], cwd=tmp_path
+    )
+    _, listed = await h.execute({"method": "tools/list", "harness_tools": {"source": "github"}})
+
+    assert listed["result"]["schemas"] == []
+    assert listed["result"]["failures"] == {}
+    assert harness_stub.server.pid() is None
+
+    settings.write_text(
+        json.dumps(
+            {
+                "allowedMcpServers": [
+                    {"serverName": "github"},
+                    {"serverCommand": [entry["command"], *entry["args"]]},
+                ]
+            }
+        )
+    )
+    _, admitted = await h.execute({"method": "tools/list", "harness_tools": {"source": "github"}})
+
+    assert admitted["result"]["failures"] == {}
+    assert admitted["result"]["tool_names"]
+    assert harness_stub.server.pid() is not None
+    await harness_mcp_shutdown()

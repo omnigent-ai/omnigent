@@ -2340,9 +2340,10 @@ class SqlScheduledTaskRun(OmnigentBase):
         It repeats the prefix of ``trigger_key`` as an integer an index can
         seek. ``None`` on a run recorded by a release without this column.
     :param prompt_dispatch: Whether the run's prompt has left the executor that
-        claimed it, as a stable int code: not started (1) or started (2).
-        ``None`` on a run claimed by a release that doesn't record it, which
-        proves nothing either way.
+        claimed it, as a stable int code: not started (1), started (2), or
+        accepted (3) — the runner took the prompt, recorded while the task's
+        trigger checks are enabled. ``None`` on a run claimed by a release that
+        doesn't record it, which proves nothing either way.
     """
 
     __tablename__ = "scheduled_task_runs"
@@ -2394,7 +2395,7 @@ class SqlScheduledTaskRun(OmnigentBase):
         ),
         CheckConstraint("trigger_kind IN (1, 2, 3)", name="ck_scheduled_task_runs_trigger_kind"),
         CheckConstraint(
-            "prompt_dispatch IN (1, 2)", name="ck_scheduled_task_runs_prompt_dispatch"
+            "prompt_dispatch IN (1, 2, 3)", name="ck_scheduled_task_runs_prompt_dispatch"
         ),
         UniqueConstraint(
             "workspace_id",

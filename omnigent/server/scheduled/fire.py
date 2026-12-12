@@ -1043,10 +1043,12 @@ async def _delivered_prompt_at(
 ) -> int | None:
     """The start of the run that delivered the poll a check precedes, or ``None``.
 
-    A failed run still stamps ``last_run_at``, so that stamp cannot prove delivery;
-    only a run recorded as delivered into the session or still running its accepted
-    prompt does. When ``checked_at`` — the check's own time — is given, the run must
-    also have started at or after it, so an older run that merely finishes later
+    Delivery is affirmative only: the run carries the accepted-prompt mark, recorded
+    when the runner took the prompt while the task's checks were enabled. A
+    ``succeeded`` run without it — a legacy run, a flag-off fire, an older server, or
+    one whose prompt the runner refused — proves nothing, so its keys stay new and
+    the poll goes out. When ``checked_at`` — the check's own time — is given, the run
+    must also have started at or after it, so an older run that merely finishes later
     never validates keys its prompt predates. Without a check time the latest
     delivered run still anchors the window (a burst past one poll's keys writes no
     seen label to check against). The return is the run's start, not its finish:
@@ -1060,9 +1062,13 @@ async def _delivered_prompt_at(
         list_runs, scheduled_task_id=task.id, limit=_DELIVERED_RUN_SCAN
     )
     for run in runs:
-        if run.status in _DELIVERED_RUN_STATUSES and run.fired_at is not None:
-            if checked_at is None or run.fired_at >= checked_at:
-                return run.fired_at
+        if (
+            run.status in _DELIVERED_RUN_STATUSES
+            and run.fired_at is not None
+            and run.prompt_dispatch == "accepted"
+            and (checked_at is None or run.fired_at >= checked_at)
+        ):
+            return run.fired_at
     return None
 
 
@@ -1071,17 +1077,40 @@ def _live_check_enabled(resolver: TriggerPollResolver, task: ScheduledTask, now:
     return resolver.resolve(task, now).check_enabled
 
 
-def _refusal_needs_recording(deps: FireDeps, task: ScheduledTask) -> bool:
-    """Whether a refused prompt fails its run: only while this task's checks run.
+def _checks_enabled_for(deps: FireDeps, task: ScheduledTask) -> bool:
+    """Whether this task's trigger checks run, read live at each use.
 
-    Read live through the same resolver the check uses, so a flag flip between
-    runs is honored without a restart. Without a resolver the origin behavior
-    stands: the refusal logs and the run records as it did before the feature.
+    Read through the same resolver the check uses, so a flag flip between runs is
+    honored without a restart. Without a resolver the origin behavior stands: the
+    flag-dependent fire-path behaviors (recording a refused prompt as a failed run,
+    recording the runner's acceptance) do not happen.
     """
     resolver = deps.trigger_poll_resolver
     if resolver is None:
         return False
     return resolver.resolve(task, int(time.time())).check_enabled
+
+
+async def _record_prompt_accepted(deps: FireDeps, task: ScheduledTask) -> None:
+    """Mark the claimed run's prompt accepted: the check's delivery evidence.
+
+    Only a run claimed by this executor and carrying dispatch state is marked, and
+    only while the task's checks run, so a flag-off fire records exactly what a
+    release without the feature recorded. A failure to mark is swallowed: the run
+    then reads as no evidence, which only sends an extra poll.
+    """
+    if not _checks_enabled_for(deps, task):
+        return
+    context = current_scheduled_run()
+    if context is None or context.run_id is None:
+        return
+    marker = getattr(deps.scheduled_task_store, "mark_prompt_accepted", None)
+    if marker is None:
+        return
+    try:
+        await asyncio.to_thread(marker, context.run_id, now=time.time)
+    except Exception:  # noqa: BLE001 — marking only feeds check evidence
+        return
 
 
 async def _run_trigger_check(
@@ -3885,7 +3914,7 @@ def _make_reuse_dispatch(deps: FireDeps) -> LaunchDispatch:
                 await _raise_if_runner_alive(deps, host_conn, conv.runner_id)
                 raise RuntimeError(f"no runner can be reached or woken for session {conv.id}")
         accepted = await _send_prompt(deps, conv, runner_client, task)
-        if not accepted and _refusal_needs_recording(deps, task):
+        if not accepted and _checks_enabled_for(deps, task):
             # The continued run must say its prompt never went in: a `succeeded`
             # run is the accepted-delivery evidence a later trigger check relies
             # on, and this refusal is not a delivery. Only a task whose checks
@@ -3941,6 +3970,7 @@ async def _send_prompt(
         )
         if result.accepted:
             log_prompt_sent(conv.id, dispatch_id=dispatch_id)
+            await _record_prompt_accepted(deps, task)
             return True
         log_delivery(
             "scheduled_run_prompt_not_accepted",
