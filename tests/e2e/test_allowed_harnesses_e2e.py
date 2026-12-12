@@ -43,7 +43,7 @@ def _agents_by_name(client: httpx.Client) -> dict[str, str]:
 
 
 def _session_ids(client: httpx.Client) -> set[str]:
-    response = client.get("/v1/sessions", headers=_HEADERS)
+    response = client.get("/v1/sessions", params={"visibility": "all"}, headers=_HEADERS)
     assert response.status_code == 200, response.text
     return {session["id"] for session in response.json()["data"]}
 
