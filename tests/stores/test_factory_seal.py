@@ -35,23 +35,23 @@ class _Clock:
 def test_opened_cache_evicts_the_least_recently_used_entry_past_its_byte_bound() -> None:
     """Eviction keeps memory bounded, and a read keeps an entry from being the next to go."""
     cache = _OpenedSettingsCache(max_bytes=10, ttl_seconds=100.0, clock=_Clock())
-    cache.put("first", "aaaaa")
-    cache.put("second", "bbbbb")
-    assert cache.get("first") == "aaaaa"
-    cache.put("third", "ccccc")
-    assert cache.get("second") is None
-    assert cache.get("first") == "aaaaa" and cache.get("third") == "ccccc"
+    cache.put((0, "first"), "aaaaa")
+    cache.put((0, "second"), "bbbbb")
+    assert cache.get((0, "first")) == "aaaaa"
+    cache.put((0, "third"), "ccccc")
+    assert cache.get((0, "second")) is None
+    assert cache.get((0, "first")) == "aaaaa" and cache.get((0, "third")) == "ccccc"
 
 
 def test_opened_cache_serves_an_entry_only_until_its_ttl_passes() -> None:
     """A revoked key stops being served once the entry expires, so it decrypts again."""
     clock = _Clock()
     cache = _OpenedSettingsCache(max_bytes=100, ttl_seconds=600.0, clock=clock)
-    cache.put("digest", '{"mandate":"Ship."}')
+    cache.put((0, "digest"), '{"mandate":"Ship."}')
     clock.now = 599.0
-    assert cache.get("digest") == '{"mandate":"Ship."}'
+    assert cache.get((0, "digest")) == '{"mandate":"Ship."}'
     clock.now = 600.0
-    assert cache.get("digest") is None
+    assert cache.get((0, "digest")) is None
 
 
 @pytest.mark.parametrize(
