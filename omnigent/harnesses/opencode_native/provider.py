@@ -937,7 +937,7 @@ def _user_mcp_servers(user: Mapping[str, object]) -> dict[str, object]:
 
 
 def maybe_merge_user_provider_config(
-    config: dict[str, object], *, include_user_mcp_servers: bool = True
+    config: dict[str, object], *, include_user_mcp_servers: bool | frozenset[str] = True
 ) -> dict[str, object]:
     """
     Merge the user's global OpenCode config into the synthesized v2 config.
@@ -951,11 +951,9 @@ def maybe_merge_user_provider_config(
     Synthesized entries always win; the user's model applies only when none is set.
 
     :param config: The synthesized config dict.
-    :param include_user_mcp_servers: Whether to copy ambient user MCP servers.
-        Bridge-owned sessions normally disable this: their declared agent-spec
-        servers plus the Omnigent relay are the complete task-scoped allowlist.
-        Copying an unrelated global tool inventory both weakens that boundary
-        and can exhaust a smaller local model before its first reply.
+    :param include_user_mcp_servers: Copy all user MCP servers (``True``), none
+        (``False``), or only the supplied names. Bridge-owned sessions pass a
+        set of names, empty by default.
     :returns: A new dict with the user's entries merged in.
     """
     user = _read_user_opencode_config()
@@ -987,6 +985,10 @@ def maybe_merge_user_provider_config(
         result["plugins"] = plugins
 
     user_servers = _user_mcp_servers(user) if include_user_mcp_servers else {}
+    if not isinstance(include_user_mcp_servers, bool):
+        user_servers = {
+            name: entry for name, entry in user_servers.items() if name in include_user_mcp_servers
+        }
     if user_servers:
         mcp = result.get("mcp")
         if isinstance(mcp, Mapping) and "servers" not in mcp:

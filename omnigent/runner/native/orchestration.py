@@ -2034,6 +2034,7 @@ async def _auto_create_opencode_terminal(
         write_opencode_instructions,
         write_opencode_provider_config,
     )
+    from omnigent.mcp_inheritance import resolve_mcp_inheritance
 
     # Synthesize the per-session v2 opencode.json: providers/model, MCP servers,
     # plugins, instructions, and an ask-all permission ruleset so every tool call
@@ -2146,11 +2147,9 @@ async def _auto_create_opencode_terminal(
         instructions=str(instructions_path) if instructions_path is not None else None,
         extra_providers=extra_providers,
     )
-    # The per-session XDG_CONFIG_HOME hides the user's global config; carry over
-    # providers, the default model, and plugins, but never ambient user MCP
-    # servers. The agent spec plus the Omnigent relay above are the complete
-    # task-scoped tool allowlist for this bridge-owned session.
-    config = maybe_merge_user_provider_config(config, include_user_mcp_servers=False)
+    # Keep the user's providers, model and plugins, but only explicitly named MCP servers.
+    inheritance = resolve_mcp_inheritance("opencode-native")
+    config = maybe_merge_user_provider_config(config, include_user_mcp_servers=inheritance.allow)
     write_opencode_provider_config(
         xdg_config_home,
         config,

@@ -21,7 +21,7 @@ def test_missing_config_inherits_everything():
     assert inheritance.allows("anything")
 
 
-def test_global_setting_applies_to_every_launch_executor():
+def test_global_setting_applies_to_claude_and_codex():
     cfg = {"mcp": {"inherit": False, "allow": ["docs", "omnigent"]}}
     for executor in ("claude-native", "claude-sdk", "codex-native", "codex"):
         inheritance = resolve_mcp_inheritance(executor, cfg)
@@ -29,6 +29,19 @@ def test_global_setting_applies_to_every_launch_executor():
         assert inheritance.allowed_names() == ("omnigent", "docs")
         assert inheritance.allows("omnigent") and inheritance.allows("docs")
         assert not inheritance.allows("mail")
+
+
+def test_opencode_requires_explicit_harness_names():
+    cfg: dict[str, object] = {"mcp": {"inherit": False, "allow": ["shared"]}}
+    assert resolve_mcp_inheritance("opencode-native", cfg) == McpInheritance(False)
+    cfg["harness"] = {"opencode-native": {"mcp": {"inherit": True}}}
+    assert resolve_mcp_inheritance("opencode-native", cfg) == McpInheritance(False)
+    cfg["harness"] = {"opencode-native": {"mcp": {"allow": ["notes", 1]}}}
+    assert resolve_mcp_inheritance("opencode-native", cfg) == McpInheritance(False)
+    cfg["harness"] = {"opencode-native": {"mcp": {"allow": ["notes", "omnigent"]}}}
+    assert resolve_mcp_inheritance("opencode-native", cfg) == McpInheritance(
+        False, frozenset({"notes"})
+    )
 
 
 def test_harness_entry_overrides_global_fields_and_canonicalizes_aliases():
@@ -127,11 +140,15 @@ def test_reads_user_config_and_ignores_project_config(config_home, tmp_path, mon
         yaml.safe_dump(
             {
                 "mcp": {"inherit": True, "allow": ["project-only"]},
-                "harness": {"codex": {"mcp": {"inherit": True, "allow": ["extra"]}}},
+                "harness": {
+                    "codex": {"mcp": {"inherit": True, "allow": ["extra"]}},
+                    "opencode-native": {"mcp": {"allow": ["project-only"]}},
+                },
             }
         )
     )
     assert resolve_mcp_inheritance("codex") == McpInheritance(False, frozenset({"docs"}))
+    assert resolve_mcp_inheritance("opencode-native") == McpInheritance(False)
 
 
 @pytest.mark.parametrize("failure", ["malformed", "not-a-mapping", "permission"])
@@ -151,3 +168,4 @@ def test_unreadable_user_config_warns_once_and_inherits(config_home, caplog, mon
         record for record in caplog.records if "cannot read MCP inheritance" in record.getMessage()
     ]
     assert len(warnings) == 1
+    assert resolve_mcp_inheritance("opencode-native") == McpInheritance(False)

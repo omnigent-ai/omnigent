@@ -1,4 +1,4 @@
-"""User-configured MCP inheritance for Omnigent-launched Claude and Codex sessions.
+"""User-configured MCP inheritance for Claude, Codex and native OpenCode.
 
 ``mcp: {inherit: false, allow: [names]}`` in the user config, optionally refined
 per harness under ``harness.<id>.mcp``, keeps a launched session from loading the
@@ -80,29 +80,33 @@ def resolve_mcp_inheritance(
     :param executor: Canonical harness id, e.g. ``"claude-sdk"`` or ``"codex-native"``.
     :param cfg: User config; ``None`` reads the user-level ``config.yaml``.
     :returns: Per-harness fields over global ``mcp`` fields over inheriting everything.
+        Native OpenCode accepts only names listed under its own harness.
     """
+    named_only = executor == "opencode-native"
+    defaults = McpInheritance(inherit=not named_only)
     if cfg is None:
         import yaml
 
         from omnigent.config import global_config_path, load_global_config
 
+        fallback = "inheriting no MCP servers" if named_only else "inheriting all MCP servers"
         try:
             cfg = load_global_config()
         except (OSError, ValueError, yaml.YAMLError) as error:
             _warn_once(
                 f"cannot read MCP inheritance from {global_config_path()}: "
-                f"{type(error).__name__}; inheriting all MCP servers"
+                f"{type(error).__name__}, {fallback}"
             )
-            return McpInheritance()
+            return defaults
         if not isinstance(cfg, Mapping):
             _warn_once(
                 f"cannot read MCP inheritance from {global_config_path()}: "
-                "not a mapping; inheriting all MCP servers"
+                f"not a mapping, {fallback}"
             )
-            return McpInheritance()
+            return defaults
     if not isinstance(cfg, Mapping):
-        return McpInheritance()
-    fields = _parse(cfg.get("mcp"), "mcp")
+        return defaults
+    fields: _Fields = {} if named_only else _parse(cfg.get("mcp"), "mcp")
     harness = cfg.get("harness")
     if isinstance(harness, dict):
         from omnigent.harness_aliases import canonicalize_harness
@@ -114,6 +118,9 @@ def resolve_mcp_inheritance(
                 and (canonicalize_harness(key) or key) == executor
             ):
                 fields.update(_parse(entry.get("mcp"), f"harness.{key}.mcp"))
+    if named_only:
+        # Only the runner can supply the relay, even on launches without one.
+        return McpInheritance(False, fields.get("allow", frozenset()) - {OMNIGENT_SERVER})
     return McpInheritance(
         inherit=fields.get("inherit", True), allow=fields.get("allow", frozenset())
     )
