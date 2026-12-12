@@ -413,7 +413,7 @@ def test_a_long_occurrence_is_hashed_into_the_key() -> None:
 
 
 def test_a_mirrored_approval_is_reported_once_by_the_session_that_asked(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, stores: _Stores
 ) -> None:
     seen: list[tuple[str, str, dict[str, Any]]] = []
     monkeypatch.setattr(

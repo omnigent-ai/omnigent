@@ -8714,7 +8714,10 @@ def _opens_codex_side_chat(harness: str | None, body: SessionEventInput) -> bool
 
 
 async def _report_runner_turn_completed(
-    session_id: str, response: object, conversation_store: ConversationStore
+    session_id: str,
+    response: object,
+    conversation_store: ConversationStore,
+    conversation: Conversation | None = None,
 ) -> None:
     """Report a finished turn of a harness the runner drives to session triggers.
 
@@ -8725,11 +8728,14 @@ async def _report_runner_turn_completed(
     :param session_id: Session whose turn completed, e.g. ``"conv_abc"``.
     :param response: The event's ``response`` object, whose ``id`` keys the occurrence.
     :param conversation_store: Store read for the session's harness.
+    :param conversation: The session as this relay hop already read it, if it did.
     """
     if not session_triggers.enabled():
         return
     try:
-        conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+        conv = conversation or await asyncio.to_thread(
+            conversation_store.get_conversation, session_id
+        )
         if conv is None or is_native_harness(await asyncio.to_thread(_native_pane_harness, conv)):
             return
     except Exception:  # noqa: BLE001 — a read error must not kill the relay
@@ -11867,7 +11873,10 @@ async def _relay_runner_stream_once(
                             )
                     if evt_type == "response.completed":
                         await _report_runner_turn_completed(
-                            session_id, event.get("response"), conversation_store
+                            session_id,
+                            event.get("response"),
+                            conversation_store,
+                            conversation=terminal_snapshot,
                         )
                     if evt_type in _TERMINAL_RESPONSE_EVENT_TYPES:
                         # Persist every terminal turn's usage (failed/stopped turns also made

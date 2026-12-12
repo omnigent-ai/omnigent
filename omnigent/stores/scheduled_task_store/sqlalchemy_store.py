@@ -84,6 +84,7 @@ from omnigent.server.scheduled.schedule import (
     continued_sandbox_host_id,
     deferred_start_delay_s,
     earlier_trigger_keys,
+    encode_event_trigger,
     fits_reminder,
     is_event_trigger_key,
     is_queued_trigger_key,
@@ -150,8 +151,7 @@ def _bounded_trigger_config(trigger_config: dict[str, Any] | None) -> dict[str, 
     provider = trigger_config.get("provider")
     if not isinstance(provider, str) or not provider:
         raise ValueError("An event trigger needs a provider.")
-    encoded = json.dumps(trigger_config, separators=(",", ":"), sort_keys=True)
-    if len(encoded) > MAX_TRIGGER_CONFIG_CHARS:
+    if len(encode_event_trigger(trigger_config)) > MAX_TRIGGER_CONFIG_CHARS:
         raise ValueError(f"An event trigger exceeds {MAX_TRIGGER_CONFIG_CHARS} characters.")
     return dict(trigger_config)
 
@@ -2625,8 +2625,6 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                 )
             ):
                 return "duplicate"
-            # The task's runs from the last minute, by the scheduled-at index; at most the
-            # cap's worth of event runs establishes saturation.
             # The task's newest runs from the last minute, by the scheduled-at index, at most
             # twice the cap: past that many runs of any kind in a minute is over the cap too.
             recent_keys = session.scalars(

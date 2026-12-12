@@ -382,13 +382,17 @@ def join_event_trigger(trigger_config: dict[str, Any] | None, prompt: str) -> st
         raise ValueError("A prompt can't start with an omnigent event-trigger line.")
     if trigger_config is None:
         return prompt
+    return f"<!-- omnigent-event-trigger v1 {encode_event_trigger(trigger_config)} -->\n{prompt}"
+
+
+def encode_event_trigger(trigger_config: dict[str, Any]) -> str:
+    """*trigger_config* as the stored header holds it; size limits measure this text."""
     # Escaping < and > keeps a value such as "-->" from ending the comment early.
-    encoded = (
+    return (
         json.dumps(trigger_config, separators=(",", ":"), sort_keys=True)
         .replace("<", "\\u003c")
         .replace(">", "\\u003e")
     )
-    return f"<!-- omnigent-event-trigger v1 {encoded} -->\n{prompt}"
 
 
 def strip_trigger_header(prompt: str) -> str:

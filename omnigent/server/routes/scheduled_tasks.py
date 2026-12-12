@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import json
 import logging
 import math
 import time
@@ -27,7 +26,7 @@ import weakref
 from collections.abc import AsyncIterator, Callable
 from dataclasses import replace
 from datetime import UTC, datetime
-from typing import Any, Literal, cast
+from typing import Annotated, Any, Literal, cast
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -116,6 +115,7 @@ from omnigent.server.scheduled.schedule import (
     LOOP_TIMER_NAME,
     continued_sandbox_host_id,
     continued_task_sandbox_host_id,
+    encode_event_trigger,
     fits_reminder,
     is_trigger_automation,
     is_trigger_prompt,
@@ -450,6 +450,9 @@ class UpdateScheduledTaskRequest(BaseModel):
 _SUBSCRIPTION_UPDATE_ATTEMPTS = 3
 
 
+_SubscriptionId = Annotated[str, Field(min_length=1, max_length=64)]
+
+
 class UpdateTriggerSubscriptionRequest(BaseModel):
     """Body for ``PATCH /v1/scheduled-tasks/{id}/trigger-subscription``.
 
@@ -460,16 +463,18 @@ class UpdateTriggerSubscriptionRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    events: list[OmnigentEventType] | None = None
-    agent_ids: list[str] | None = None
-    project_ids: list[str] | None = None
-    session_ids: list[str] | None = None
+    # Inputs are bounded here, before the merge iterates them: the trigger's own limits
+    # apply only to the merged result, which duplicates in the input could keep small.
+    events: list[OmnigentEventType] | None = Field(default=None, max_length=64)
+    agent_ids: list[_SubscriptionId] | None = Field(default=None, max_length=64)
+    project_ids: list[_SubscriptionId] | None = Field(default=None, max_length=64)
+    session_ids: list[_SubscriptionId] | None = Field(default=None, max_length=128)
     created_by_session_id: str | None = None
-    labels: dict[str, str] | None = None
+    labels: dict[str, str] | None = Field(default=None, max_length=16)
     title_contains: str | None = None
-    muted_session_ids: list[str] | None = None
-    mute_session_ids: list[str] | None = None
-    unmute_session_ids: list[str] | None = None
+    muted_session_ids: list[_SubscriptionId] | None = Field(default=None, max_length=256)
+    mute_session_ids: list[_SubscriptionId] | None = Field(default=None, max_length=256)
+    unmute_session_ids: list[_SubscriptionId] | None = Field(default=None, max_length=256)
 
     @model_validator(mode="after")
     def _validate_subscription_patch(self) -> UpdateTriggerSubscriptionRequest:
@@ -783,7 +788,7 @@ def _validate_trigger_or_400(
             f"invalid trigger_config: {details}", code=ErrorCode.INVALID_INPUT
         ) from exc
     stored = config.model_dump(exclude_none=True)
-    if len(json.dumps(stored, separators=(",", ":"), sort_keys=True)) > MAX_TRIGGER_CONFIG_CHARS:
+    if len(encode_event_trigger(stored)) > MAX_TRIGGER_CONFIG_CHARS:
         raise OmnigentError(
             f"trigger_config is larger than {MAX_TRIGGER_CONFIG_CHARS} characters",
             code=ErrorCode.INVALID_INPUT,
