@@ -4405,6 +4405,9 @@ def register_events_routes(
                         "The runner for this session is not available — "
                         "it may have failed to start. See the host logs."
                     )
+                if isinstance(request, StartupInputContext):
+                    # Raise without persisting: the saved input fails once via its delivery path.
+                    raise OmnigentError(failure_message, code=ErrorCode.RUNNER_UNAVAILABLE)
                 offline_error = ErrorData(
                     source="execution",
                     code="runner_failed_to_start",
