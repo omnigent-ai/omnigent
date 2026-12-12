@@ -138,6 +138,7 @@ from omnigent.tools.builtins.spawn import (
     _CLOSED_TITLE_INFIX,
     _HISTORY_DEFAULT_TAIL,
     _HISTORY_MAX_TOTAL_CHARS,
+    SysSessionCreateTool,
     _bound_history_content_chars,
     _clamp_history_content_chars,
     _clamp_history_offset_chars,
@@ -1223,8 +1224,15 @@ def should_dispatch_locally(tool_name: str, agent_spec: object = None) -> bool:
 # guards against id reuse after the spec is garbage-collected. The routing answer
 # is part of the key because it gates ``sys_advise_models``, so a flip is seen
 # on the next call without clearing the cache.
-_granted_tool_names_cache: dict[
-    tuple[int, str | None, bool], tuple[weakref.ref[AgentSpec], frozenset[str]]
+@dataclass(frozen=True)
+class _GrantedToolSurface:
+    names: frozenset[str]
+    # Advertised parameter schema per granted ``sys_*`` tool.
+    parameters: dict[str, _JsonObject]
+
+
+_granted_tool_surface_cache: dict[
+    tuple[int, str | None, bool], tuple[weakref.ref[AgentSpec], _GrantedToolSurface]
 ] = {}
 _GRANTED_TOOL_NAMES_CACHE_MAX = 256
 
@@ -1250,6 +1258,13 @@ def _effective_harness_name(agent_spec: AgentSpec, effective_harness: str | None
 
 
 def _granted_tool_names(agent_spec: AgentSpec, harness: str | None = None) -> frozenset[str]:
+    """Return the names in the cached tool surface of *agent_spec* on *harness*."""
+    return _granted_tool_surface(agent_spec, harness).names
+
+
+def _granted_tool_surface(
+    agent_spec: AgentSpec, harness: str | None = None
+) -> _GrantedToolSurface:
     """Return the non-MCP tool surface advertised for *agent_spec* on *harness*.
 
     Mirrors advertisement: the names ``ToolManager`` registers and spec-local
@@ -1269,28 +1284,62 @@ def _granted_tool_names(agent_spec: AgentSpec, harness: str | None = None) -> fr
     from omnigent.runtime import routing_stamp
 
     cache_key = (id(agent_spec), harness, routing_stamp())
-    cached = _granted_tool_names_cache.get(cache_key)
+    cached = _granted_tool_surface_cache.get(cache_key)
     if cached is not None and cached[0]() is agent_spec:
         return cached[1]
     manager = ToolManager(agent_spec, os_env_schema_only=True)
     try:
         names = set(manager.get_tool_names())
+        parameters: dict[str, _JsonObject] = {}
+        for name in names:
+            tool = manager.get_tool(name)
+            if name.startswith("sys_") and tool is not None:
+                parameters[name] = tool.get_schema()["function"]["parameters"]
     finally:
         manager.shutdown()
     names.update(info.name for info in agent_spec.local_tools)
     if is_native_harness(harness):
         names.difference_update(_OS_ENV_TOOLS)
-    granted = frozenset(names)
-    if len(_granted_tool_names_cache) >= _GRANTED_TOOL_NAMES_CACHE_MAX:
-        _granted_tool_names_cache.clear()
-    _granted_tool_names_cache[cache_key] = (weakref.ref(agent_spec), granted)
+    granted = _GrantedToolSurface(frozenset(names), parameters)
+    if len(_granted_tool_surface_cache) >= _GRANTED_TOOL_NAMES_CACHE_MAX:
+        _granted_tool_surface_cache.clear()
+    _granted_tool_surface_cache[cache_key] = (weakref.ref(agent_spec), granted)
     return granted
+
+
+def _unknown_tool_argument_reason(
+    tool_name: str, args: _JsonObject, parameters: _JsonObject
+) -> str | None:
+    """Refuse argument keys a closed top-level schema does not list.
+
+    Only ``additionalProperties: false`` schemas are enforced, and only key
+    names: value validation stays with each tool's handler. Keys matching
+    ``patternProperties`` are accepted.
+
+    :returns: An error naming the unknown and the accepted keys, or ``None``.
+    """
+    if parameters.get("additionalProperties") is not False:
+        return None
+    properties = _string_object_dict(parameters.get("properties")) or {}
+    patterns = _string_object_dict(parameters.get("patternProperties")) or {}
+    unknown = sorted(
+        key
+        for key in args
+        if key not in properties and not any(re.search(p, key) for p in patterns)
+    )
+    if not unknown:
+        return None
+    accepted = ", ".join(sorted(properties)) or "(none; this tool takes no arguments)"
+    return (
+        f"{tool_name}: unknown argument(s): {', '.join(unknown)}. Accepted arguments: {accepted}."
+    )
 
 
 def _ungranted_tool_reason(
     tool_name: str,
     agent_spec: AgentSpec | None,
     effective_harness: str | None = None,
+    arguments: _JsonObject | None = None,
 ) -> str | None:
     """Return why *tool_name* is refused for *agent_spec*, or ``None`` if allowed.
 
@@ -1306,6 +1355,9 @@ def _ungranted_tool_reason(
     :param effective_harness: The session's harness override, so a session
         running a harness its spec never declared is judged on the surface it
         was actually advertised. ``None`` falls back to the spec.
+    :param arguments: When given, also refuse argument keys a granted
+        ``sys_*`` tool's closed parameter schema does not list. Without a spec
+        only ``sys_session_create``'s static schema is checked.
     """
     from omnigent.spec.types import AgentSpec as _AgentSpec
 
@@ -1315,9 +1367,13 @@ def _ungranted_tool_reason(
             "so its tool_groups.files setting can't be checked"
         )
     if not isinstance(agent_spec, _AgentSpec):
+        if tool_name == SysSessionCreateTool.name() and arguments is not None:
+            return _unknown_tool_argument_reason(
+                tool_name, arguments, SysSessionCreateTool().get_schema()["function"]["parameters"]
+            )
         return None
     try:
-        granted = _granted_tool_names(
+        granted = _granted_tool_surface(
             agent_spec, _effective_harness_name(agent_spec, effective_harness)
         )
     except Exception as exc:
@@ -1326,7 +1382,11 @@ def _ungranted_tool_reason(
             f"tool {tool_name!r} is not enabled: the agent's granted tool surface "
             f"could not be resolved ({type(exc).__name__}: {exc})"
         )
-    if tool_name in granted:
+    if tool_name in granted.names:
+        if arguments is not None and tool_name in granted.parameters:
+            return _unknown_tool_argument_reason(
+                tool_name, arguments, granted.parameters[tool_name]
+            )
         return None
     return (
         f"tool {tool_name!r} is not enabled for this agent "
@@ -8827,7 +8887,7 @@ async def execute_tool(
     # MCP dispatch resolves the target against the spec inside the MCP
     # manager; every other branch is gated on the spec's granted surface.
     if mcp_manager is None:
-        refusal = _ungranted_tool_reason(tool_name, agent_spec, effective_harness)
+        refusal = _ungranted_tool_reason(tool_name, agent_spec, effective_harness, args)
         if refusal is not None:
             return json.dumps({"error": refusal})
     from omnigent.sandbox.copy_on_write import has_copy_on_write
