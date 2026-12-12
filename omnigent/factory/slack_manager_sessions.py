@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from typing import TYPE_CHECKING, Any
 
 from omnigent.entities import Conversation, ScheduledTask
@@ -183,7 +184,12 @@ async def prepare_private_manager_session(
         if problem is not None:
             raise OmnigentError(problem[0], code=problem[1])
         conv = await _fire._create_session(
-            deps, task, labels={**_fire._session_labels(task), **labels}, workflow=None
+            deps,
+            task,
+            labels={**_fire._session_labels(task), **labels},
+            workflow=None,
+            # Date placeholders in the session name render at this start, like a Run now.
+            scheduled_at=int(time.time()),
         )
     except _fire._CannotLaunchScheduledFire as error:
         if error.error_code in ("no_online_host", "host_registry_unavailable", "host_offline"):
