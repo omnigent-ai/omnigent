@@ -258,7 +258,7 @@ A server or client without event triggers sees an ordinary weekly automation who
 - Session events: `session.created`, `session.renamed`, `session.archived`, `session.unarchived`, `turn.completed`, `turn.failed`, `input.requested` (an approval or question), `input.resolved`, and `comment.created`.
 - Project ticket events (Factory): `ticket.created`, `ticket.updated`, `ticket.ask` and `ticket.comment`.
 - Optional filters: `agent_id`/`agent_ids`, `project_id`/`project_ids`, `session_ids`, `created_by_session_id`, `labels`, `title_contains`, and `muted_session_ids`. A muted session no longer starts runs for routine events; `input.requested`, `turn.failed` and `ticket.ask` are never muted. `include_own_sessions` (default `false`) keeps the task's own sessions from triggering it.
-- Only events on sessions the owner holds a grant on, and tickets in projects the owner can read, start runs.
+- Only events on sessions the owner holds a grant on, and tickets in projects the owner can read, start runs. An automation that continues a session filed in a project hears only that project.
 - Each event starts one run, within the scheduler's poll (15 seconds by default). Its prompt lists the event after the task's prompt inside `<omnigent-trigger-events>`, with the session title, status, failure or question summary, or ticket title and stage the owner can read when the run starts. The run stores no event data; its trigger key names the event.
 - A task that continues one session gets each event as a message in that session, also while the session is busy; the session takes it when its turn allows.
 - A task starts at most 10 event runs a minute; dropped events are recorded as one `skipped` run (`rate_limited`) per minute.

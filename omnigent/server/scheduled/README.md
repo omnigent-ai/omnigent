@@ -596,6 +596,11 @@ and `comment.created`; and, when Factory runs, on project ticket activity:
 - Only sessions the owner holds a grant on (their own, or shared with them)
   fire; admin access and public sessions don't count. A sub-agent session is
   checked through its root.
+- A task that continues a session filed in a project (or whose root is) hears
+  only that project's sessions and tickets, whatever its trigger says. A
+  project-scoped agent must also set `project_ids` to its own projects when it
+  creates or edits a trigger. A sub-agent filed nowhere counts as its root's
+  project.
 - By default a task ignores the sessions it created or continues, and their
   sub-agents, so its own turns cannot trigger it again. Routine events from a
   session any event automation created or continues are ignored too, so two
