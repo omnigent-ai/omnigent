@@ -257,12 +257,19 @@ def eventually(predicate: Callable[[], object | None], *, timeout: float) -> obj
         return None
 
 
-def eventually_round_trip(driver: SessionDriver, report: ScenarioReport) -> None:
-    """Wait for the host and runner, then check that a fresh turn completes."""
+def eventually_round_trip(
+    driver: SessionDriver, report: ScenarioReport, *, runner_stopped: bool = False
+) -> None:
+    """Wait for the host and runner, then check that a fresh turn completes.
+
+    :param runner_stopped: The session's runner was stopped, as by an accepted Stop, so
+        only the host reconnects and the next message starts the runner again.
+    """
 
     def _online() -> bool | None:
         snapshot = driver.lab.snapshot(driver.session_id)
-        return True if snapshot.get("host_online") and snapshot.get("runner_online") else None
+        runner_ready = runner_stopped or snapshot.get("runner_online")
+        return True if snapshot.get("host_online") and runner_ready else None
 
     try:
         wait_for(_online, timeout=SETTLE_S, what="the host and runner to reconnect")

@@ -80,7 +80,10 @@ def test_s5_host_offline_user_acts(
         ended = time.time()
         _check_outcome(report, lab, driver, entered, action, accepted)
         contract.check_settled_idle(report, lab, session_id)
-        contract.eventually_round_trip(driver, report)
+        # An accepted Stop ends the runner; the next message starts it again.
+        contract.eventually_round_trip(
+            driver, report, runner_stopped=accepted and action == "stop"
+        )
         if outage_s < contract.GRACE_S:
             contract.check_no_failure(
                 report, watcher, started, max(time.time(), ended + contract.SETTLE_S)
