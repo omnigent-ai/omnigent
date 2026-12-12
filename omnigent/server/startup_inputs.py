@@ -991,6 +991,7 @@ class ManagedStartupInputs:
             after = None
             idle_delay = 0.25
             scan_busy = False
+            fast_retry_used = False
             while self.hosts.get(host_id) is connection:
                 if not _feature_enabled(app, Feature.HOST_SAVED_INPUT_SCAN):
                     return
@@ -1008,10 +1009,16 @@ class ManagedStartupInputs:
                             app, session_id, connection, housekeeping_enabled=housekeeping_enabled
                         )
                     after = next_after
+                    if after is None:
+                        # A scan that ends without an error closes the failure run.
+                        fast_retry_used = False
                 except Exception:
                     _logger.exception("Unable to recover startup messages on host %s", host_id)
-                    # A failure past the first page is not an idle end of scan; retry soon.
-                    scan_busy |= after is not None
+                    # A failure past the first page is not an idle end of scan, so retry once
+                    # soon. A repeat failure backs off as usual, so it adds no sustained load.
+                    if after is not None and not fast_retry_used:
+                        scan_busy = True
+                        fast_retry_used = True
                     after = None
                 if after is None:
                     # Full pages alone must not reset the backoff for an idle host.

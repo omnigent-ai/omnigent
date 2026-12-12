@@ -2597,6 +2597,7 @@ async def test_runner_recovery_full_failed_queue_stays_bounded(
         (33, "wake_between_pages"),
         (33, "failed_reads"),
         (33, "later_page_fails"),
+        (33, "later_page_keeps_failing"),
     ],
     ids=[
         "idle_two_pages",
@@ -2606,6 +2607,7 @@ async def test_runner_recovery_full_failed_queue_stays_bounded(
         "wake_between_pages",
         "failed_reads",
         "later_page_fails",
+        "later_page_keeps_failing",
     ],
 )
 async def test_host_recovery_backs_off_per_scan_not_per_page(
@@ -2628,7 +2630,7 @@ async def test_host_recovery_backs_off_per_scan_not_per_page(
     first_page = session_ids[:32]
     # Work appears in the scan after the idle wait has reached its 30 s cap.
     active_scan = 7
-    # The third scan's second page raises once, after its first page was read.
+    # The third scan's second page raises, once or on every scan from then on.
     failing_scan = 2
     later_page_failed = False
     completed_scans = 0
@@ -2642,10 +2644,10 @@ async def test_host_recovery_backs_off_per_scan_not_per_page(
             completed_scans += 1
             raise RuntimeError("temporarily unavailable")
         if (
-            scenario == "later_page_fails"
+            scenario in ("later_page_fails", "later_page_keeps_failing")
             and after is not None
-            and completed_scans == failing_scan
-            and not later_page_failed
+            and completed_scans >= failing_scan
+            and (scenario == "later_page_keeps_failing" or not later_page_failed)
         ):
             later_page_failed = True
             # The failed scan still ends, as a short page would end it.
@@ -2692,8 +2694,8 @@ async def test_host_recovery_backs_off_per_scan_not_per_page(
     if scenario in ("busy_first_page", "wake_between_pages"):
         # The active scan revisits soon, even though its last page found nothing.
         idle_delays[active_scan] = 0.25
-    if scenario == "later_page_fails":
-        # A scan that fails past its first page retries soon, and the idle backoff restarts.
+    if scenario in ("later_page_fails", "later_page_keeps_failing"):
+        # One fast retry follows the failed scan; after it, the idle backoff doubles again.
         idle_delays[failing_scan:] = [0.25, 0.5, 1, 2, 4, 8]
     # A scan that spans two pages waits a short fixed gap between them.
     spans_two_pages = session_count >= 32 and scenario != "failed_reads"
