@@ -29,12 +29,13 @@ the header menu), and each place is a separate entry point.
   Ordinary forks remain standalone and may reuse the source host.
 
 - `main-session`: with `main_session` (off by default), the sidebar's logo opens
-  the viewer's Main session instead of New session. Before they have one it opens
-  `/main`, a setup page whose host, directory, agent and model start as New
-  session's do (the last-used host and agent); **Start** creates the session
-  and makes it Main (`PUT /v1/main-session`). A viewer has
-  one: archiving or deleting it sends the logo back to setup, and unarchiving it
-  before another is made restores it.
+  `/main` instead of New session. That page reads the viewer's Main session
+  (`GET /v1/main-session`) and opens it, or, before they have one, shows setup:
+  host, directory, agent and model start as New session's do (the last-used host
+  and agent), and **Start** creates the session and makes it Main
+  (`PUT /v1/main-session`). A viewer has one: archiving or deleting it, alone,
+  in bulk or with its project, brings setup back, and unarchiving it before
+  another is made restores it.
 
 - `session-grid`: with `grid_sessions_display_ui` (on by default), drag sidebar sessions into a
   conversation to split left/right or top/bottom with a hover preview. Up to four
@@ -1533,6 +1534,11 @@ composer is read-only (for example a Read grant) gets neither **Reply** nor
 **Desktop browser:** choose **+ → Browser** in the Workspace panel or press
 ⌘/Ctrl+T. Agent browser requests and chat links with in-app opening enabled
 create or select a closable Browser soft tab automatically.
+
+**Main session:** with `OMNIGENT_FEATURES=main_session` on the server, click the
+sidebar's logo. Before there is a Main session it opens setup; after, the Main
+session. `web/src/pages/MainSessionPage.test.tsx` and
+`tests/server/routes/test_main_session_routes.py` cover the page and the routes.
 
 **Desktop recent sessions:** hold Control and press Tab to open the five most
 recent sessions. Continue pressing Tab (or Shift+Tab) to cycle, release Control

@@ -1,4 +1,4 @@
-import { type QueryClient, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { isFeatureEnabled } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { getOmnigentHostGeneration, getOmnigentServerIdentity } from "@/lib/host";
@@ -46,20 +46,6 @@ function useMainSessionKey() {
     getOmnigentServerIdentity() ?? `mount:${getOmnigentHostGeneration()}`,
     viewerId,
   ];
-}
-
-/**
- * Reads the Main session again after sessions were archived, restored or deleted. A cached Main
- * among `retired` (archived or deleted) is dropped at once, so nothing opens it while the read
- * is in flight or if it fails.
- */
-export function refreshMainSession(queryClient: QueryClient, retired: readonly string[]): void {
-  if (retired.length > 0) {
-    queryClient.setQueriesData<MainSessionState>({ queryKey: [MAIN_SESSION_QUERY_KEY] }, (old) =>
-      old?.session_id != null && retired.includes(old.session_id) ? { session_id: null } : old,
-    );
-  }
-  void queryClient.invalidateQueries({ queryKey: [MAIN_SESSION_QUERY_KEY] });
 }
 
 /**

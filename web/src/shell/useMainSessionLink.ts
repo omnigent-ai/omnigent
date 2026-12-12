@@ -1,13 +1,11 @@
 import { useMainSession } from "@/hooks/useMainSession";
 
 /**
- * Where the sidebar's logo goes where the server offers Main: the viewer's Main session, or its
- * setup page before they have one. Null otherwise, when the logo opens New session as before.
+ * Where the sidebar's logo goes where the server offers Main: the Main page, which reads the
+ * viewer's Main session afresh and opens it, or its setup before they have one. Null where Main
+ * isn't offered, or the answering server doesn't know it, when the logo opens New session.
  */
 export function useMainSessionLink(): { to: string } | null {
-  const { state } = useMainSession();
-  if (state === undefined) return null;
-  return {
-    to: state.session_id === null ? "/main" : `/c/${encodeURIComponent(state.session_id)}`,
-  };
+  const { available } = useMainSession();
+  return available ? { to: "/main" } : null;
 }
