@@ -678,10 +678,9 @@ def _record(event: SessionEvent, conversation: Conversation | None) -> None:
         if not enabled():
             return
         try:
-            scope = _continued_project(wiring, task, projects)
-            if scope is not None and _session_project(conv, root) != scope:
-                continue
-            _record_for_task(wiring, task, event, conv, root, root_id, now, from_automation)
+            _record_for_task(
+                wiring, task, event, conv, root, root_id, now, from_automation, projects
+            )
         except Exception:
             # One task's failure (a store error, a bad row) must not cost later matches their run.
             _logger.exception(
@@ -701,9 +700,16 @@ def _record_for_task(
     root_id: str,
     now: int,
     from_automation: bool = False,
+    projects: dict[str, str | None] | None = None,
 ) -> None:
+    continued_projects: dict[str, str | None] = {} if projects is None else projects
+
     def matches(task: ScheduledTask, config: SessionTriggerConfig) -> bool:
         if event.type not in config.events or not config.matches(event.type, conv, root):
+            return False
+        # Checked on every try, so a task rebound to another session is checked again.
+        scope = _continued_project(wiring, task, continued_projects)
+        if scope is not None and _session_project(conv, root) != scope:
             return False
         if not config.include_own_sessions and (
             from_automation or _is_own_session(task, conv, root)
@@ -787,8 +793,14 @@ def _record_ticket(change: TicketActivityChange) -> None:
         listed, actor, actor_root
     )
 
+    projects: dict[str, str | None] = {}
+
     def matches(task: ScheduledTask, config: SessionTriggerConfig) -> bool:
         if not config.matches_ticket(event_type, ticket):
+            return False
+        # Checked on every try, so a task rebound to another session is checked again.
+        scope = _continued_project(wiring, task, projects)
+        if scope is not None and ticket.project_id != scope:
             return False
         if (
             not config.include_own_sessions
@@ -807,14 +819,10 @@ def _record_ticket(change: TicketActivityChange) -> None:
         # Check project read access for the task's owner.
         return wiring.permission_store is None or _reads_project(factory, project, task.user_id)
 
-    projects: dict[str, str | None] = {}
     for task, _config in matched:
         if not enabled():
             return
         try:
-            scope = _continued_project(wiring, task, projects)
-            if scope is not None and ticket.project_id != scope:
-                continue
             outcome = _record_matching(wiring, task, matches, trigger_key, now)
             if outcome is None:
                 continue

@@ -5695,6 +5695,12 @@ def _publish_status(
                     else None
                 ),
             )
+        # A newer status already won, but the ended turn's own end still reaches
+        # session triggers, keyed by its response so a replay records nothing new.
+        if persist_live_status and status == "idle" and reports_turn_end and response_id:
+            session_triggers.notify("turn.completed", session_id, occurrence=response_id)
+        elif persist_live_status and status == "failed":
+            session_triggers.notify("turn.failed", session_id, occurrence=response_id)
         return
     # ``failed`` is sticky against a trailing ``idle``. A turn error is
     # terminal — it must not be silently downgraded to ``idle`` by a

@@ -825,3 +825,52 @@ def test_a_trigger_continuing_a_filed_session_hears_only_its_project(stores: _St
     for conv in (in_project, elsewhere):
         _notify("turn.completed", conv.id, occurrence="r")
     assert [e["session_id"] for e in stores.events(task)] == [in_project.id]
+
+
+def test_a_turn_end_overtaken_by_a_newer_status_is_still_reported(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.server.routes._sessions import helpers
+
+    seen: list[tuple[str, str, dict[str, Any]]] = []
+    monkeypatch.setattr(
+        helpers.session_triggers,
+        "notify",
+        lambda event_type, session_id, **kwargs: seen.append((event_type, session_id, kwargs)),
+    )
+    monkeypatch.setattr(helpers.session_live_state, "persist_live_status", lambda *_: None)
+    monkeypatch.setattr(
+        helpers.session_live_state, "persist_scheduled_run_completion", lambda *_, **__: None
+    )
+    monkeypatch.setattr(helpers.session_pull_requests, "notify_turn_end", lambda _: None)
+    session = "c0ffee00c0ffee00c0ffee00c0ffee02"
+    monkeypatch.delitem(helpers._session_status_cache, session, raising=False)
+    # The next turn's running edge is applied first; the ended turn's idle arrives late.
+    ended_intake = helpers._next_status_intake()
+    helpers._publish_status(session, "running", response_id="resp_2")
+    helpers._publish_status(
+        session,
+        "idle",
+        response_id="resp_1",
+        turn_completed=True,
+        reports_turn_end=True,
+        status_intake=ended_intake,
+    )
+    assert helpers._session_status_cache[session] == "running"
+    assert seen == [("turn.completed", session, {"occurrence": "resp_1"})]
+
+
+def test_a_task_rebound_to_another_projects_session_hears_only_that_project(
+    stores: _Stores,
+) -> None:
+    p_project, q_project = uuid.uuid4().hex, uuid.uuid4().hex
+    in_p = stores.session(project_id=p_project)
+    in_q = stores.session(project_id=q_project)
+    task = stores.task(session_mode="continue", session_id=in_p.id)
+    # This replica caches the task while it continues P's session; another rebinds it to Q's.
+    session_triggers._session_triggered_tasks(session_triggers._wiring)  # type: ignore[arg-type]
+    stores.tasks.update(task.id, session_id=in_q.id)
+    p_event = stores.session(project_id=p_project)
+    _notify("turn.completed", p_event.id, occurrence="r1")
+    # The retry against the stored task checks Q's project, so P's event isn't delivered.
+    assert stores.events(task) == []
