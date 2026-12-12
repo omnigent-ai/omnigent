@@ -8170,17 +8170,19 @@ def test_set_permission_mode_is_a_noop_when_already_in_target(
     assert fake.presses == 0, f"Expected no shift+tab presses, got {fake.presses}."
 
 
+@pytest.mark.parametrize("start", ["default", "acceptEdits", "plan"])
 def test_set_permission_mode_raises_when_target_not_in_cycle(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    start: str,
 ) -> None:
     """
-    An unreachable mode fails loud instead of landing somewhere else.
+    An unreachable mode fails loud and leaves the session where it started.
 
     ``auto`` is only in the cycle for accounts that have the mode. A
     fixed press count would silently leave the session in whatever mode
-    it happened to land on, so the cycler gives up and reports the modes
-    it actually saw.
+    it happened to land on, so the cycler gives up, reports the modes
+    it actually saw, and cycles back to the mode the session was in.
     """
     bridge_dir = tmp_path / "bridge"
     write_tmux_target(
@@ -8189,11 +8191,14 @@ def test_set_permission_mode_raises_when_target_not_in_cycle(
         tmux_target="claude:0.0",
     )
     # No ``auto`` in this session's cycle.
-    fake = _FakeModeCycleTmux(["default", "acceptEdits", "plan"])
+    fake = _FakeModeCycleTmux(["default", "acceptEdits", "plan"], start=start)
     monkeypatch.setattr("subprocess.run", fake.run)
 
-    with pytest.raises(RuntimeError, match="not available in this session's cycle"):
+    with pytest.raises(RuntimeError, match="not available in this session's cycle") as raised:
         claude_native_bridge.set_permission_mode(bridge_dir, mode="auto", timeout_s=5.0)
+
+    assert fake.cycle[fake.index] == start
+    assert f"The session is back in {start!r} mode." in str(raised.value)
 
 
 @pytest.mark.parametrize(

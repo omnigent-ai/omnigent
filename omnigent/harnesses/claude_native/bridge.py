@@ -6617,9 +6617,45 @@ def set_permission_mode(
             "Claude Code did not render a permission-mode footer, so its current "
             f"mode could not be read.{_format_terminal_failure_tail(pane)}"
         )
+    start = current
     seen = [current]
+    current = _cycle_permission_mode_to(socket_path, tmux_target, current, mode, seen)
+    if current == mode:
+        return current
+    reached = sorted(set(seen))
+    # A failed switch must not leave the session in a mode nobody chose. Only
+    # walk back when the start mode is in the cycle (``dontAsk`` never is).
+    if start in seen[1:]:
+        current = _cycle_permission_mode_to(socket_path, tmux_target, current, start, seen)
+    where = "back in" if current == start else "left in"
+    raise RuntimeError(
+        f"Could not switch Claude Code to {mode!r} mode: cycled shift+tab "
+        f"{_MODE_CYCLE_MAX_PRESSES} times and only reached {reached}. "
+        "The mode is not available in this session's cycle. "
+        f"The session is {where} {current!r} mode."
+    )
+
+
+def _cycle_permission_mode_to(
+    socket_path: str,
+    tmux_target: str,
+    current: str,
+    target: str,
+    seen: list[str],
+) -> str:
+    """
+    Press shift+tab until the pane's mode footer reads *target*.
+
+    :param socket_path: tmux socket path, e.g. ``/tmp/example/tmux.sock``.
+    :param tmux_target: tmux pane target, e.g. ``claude:0.0``.
+    :param current: Mode the footer shows now, e.g. ``"default"``.
+    :param target: Mode to stop on, e.g. ``"auto"``.
+    :param seen: Modes read so far; each newly read mode is appended.
+    :returns: The mode rendered after at most :data:`_MODE_CYCLE_MAX_PRESSES`
+        presses; it differs from *target* when the target was not reached.
+    """
     for _ in range(_MODE_CYCLE_MAX_PRESSES):
-        if current == mode:
+        if current == target:
             return current
         # No ``-l``: tmux must interpret ``BTab`` as the shift+tab key.
         _run_tmux(socket_path, "send-keys", "-t", tmux_target, "BTab")
@@ -6627,13 +6663,7 @@ def set_permission_mode(
         if settled is not None:
             current = settled
             seen.append(current)
-    if current == mode:
-        return current
-    raise RuntimeError(
-        f"Could not switch Claude Code to {mode!r} mode: cycled shift+tab "
-        f"{_MODE_CYCLE_MAX_PRESSES} times and only reached {sorted(set(seen))}. "
-        "The mode is not available in this session's cycle."
-    )
+    return current
 
 
 def confirm_dialog_if_open(bridge_dir: Path, *, hint: str) -> bool:
