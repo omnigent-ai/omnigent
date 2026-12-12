@@ -255,6 +255,15 @@ export const SESSION_ROW_QUICK_ACTIONS_ENTRY = settingsEntry({
   keywords: ["pin", "archive", "hover", "quick actions", "row buttons", "sidebar", "accidental"],
 });
 
+export const NESTED_AGENTS_PLACEMENT_ENTRY = settingsEntry({
+  id: "nested-agents-placement",
+  section: "appearance",
+  label: "Nested agents",
+  description: "Choose where to find and switch between a session and its nested agents.",
+  keywords: ["nested", "agents", "sessions", "family", "sidebar", "title", "switch", "group"],
+  choices: ["In the sidebar", "In the session title"],
+});
+
 export const PROJECT_FOLDER_PAGINATION_ENTRY = settingsEntry({
   id: "project-folder-pagination",
   section: "appearance",
@@ -287,4 +296,5 @@ export const APPEARANCE_SETTINGS = [
   DEFAULT_WORKSPACE_TAB_ENTRY,
   SESSION_ROW_QUICK_ACTIONS_ENTRY,
   PROJECT_FOLDER_PAGINATION_ENTRY,
+  NESTED_AGENTS_PLACEMENT_ENTRY,
 ] as const;

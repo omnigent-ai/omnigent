@@ -54,6 +54,7 @@ class Feature(StrEnum):
     AUTOMATION_OVERLAP_MODE = "automation_overlap_mode"
     AUTOMATION_OVERLAP_QUEUE = "automation_overlap_queue"
     AUTOMATION_RUN_HISTORY_CHART = "automation_run_history_chart"
+    AUTOMATION_IDLE_ARCHIVE = "automation_idle_archive"
     SESSION_TIMERS = "session_timers"
     SESSION_LOOPS = "session_loops"
     SPLITTABLE_TERMINAL_VIEW_UI = "splittable_terminal_view_ui"
@@ -301,6 +302,17 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         ),
         owner="web",
         review_by_release="0.27.0",
+    ),
+    FeatureDefinition(
+        feature=Feature.AUTOMATION_IDLE_ARCHIVE,
+        description=(
+            "Idle-retention sweep that archives automation-created sessions once "
+            "automation_idle_archive_seconds is also set to a positive window"
+        ),
+        owner="server",
+        review_by_release="0.27.0",
+        frontend_visible=False,
+        default_enabled=False,
     ),
     FeatureDefinition(
         feature=Feature.SESSION_LOOPS,
@@ -582,7 +594,6 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         description="Float the session's panes as rounded cards on the sidebar's color",
         owner="web",
         review_by_release="0.27.0",
-        follows=Feature.WORKSPACE_SIDEBAR_V2,
     ),
     FeatureDefinition(
         feature=Feature.REDUCED_UI_POLLING,

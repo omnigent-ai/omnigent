@@ -404,7 +404,12 @@ class FakeConversationStore:
         return None
 
     def update_scheduled_run_label(
-        self, conversation_id: str, run_id: str, *, action: str
+        self,
+        conversation_id: str,
+        run_id: str,
+        *,
+        action: str,
+        note_continuation: bool = False,
     ) -> None:
         from omnigent.stores.conversation_store import SCHEDULED_TASK_RUN_LABEL_KEY
 
@@ -4110,7 +4115,12 @@ async def test_a_continued_dispatch_that_fails_keeps_the_label_honest(
             return conv
 
         def update_scheduled_run_label(
-            self, conversation_id: str, run_id: str, *, action: Any
+            self,
+            conversation_id: str,
+            run_id: str,
+            *,
+            action: Any,
+            note_continuation: bool = False,
         ) -> None:
             if action != "begin" and failure in {"settlement_failure", "abandoned_pending"}:
                 raise RuntimeError("settlement storage unavailable")
@@ -4121,7 +4131,7 @@ async def test_a_continued_dispatch_that_fails_keeps_the_label_honest(
                     stamp_entered.set()
                     assert stamp_released.wait(10)
             SqlAlchemyConversationStore(db_uri).update_scheduled_run_label(
-                conversation_id, run_id, action=action
+                conversation_id, run_id, action=action, note_continuation=note_continuation
             )
 
     overlapping = failure.startswith("two_before_send")

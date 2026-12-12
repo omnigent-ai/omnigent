@@ -41,6 +41,7 @@ internal class OmnigentWebViewClient(
     private val onMainFrameHttpError: (statusCode: Int) -> Unit = {},
     private val workspaceSession: () -> DatabricksWebSession? = { null },
     private val onWorkspaceSessionInvalid: (status: Int?) -> Unit = {},
+    private val onWorkspaceRootExhausted: () -> Unit = {},
     private val onWorkspaceSignOut: () -> Unit = {},
     private val bridgeScript: () -> String = { NativeBridgeScript.source },
     /** True when the shell took over a pinned-origin page load (a native OIDC auth route). */
@@ -51,6 +52,9 @@ internal class OmnigentWebViewClient(
     // Bare-root -> /omnigent bounces since the last app page loaded; see
     // workspaceRootTarget for why they're capped.
     private var rootBounces = 0
+
+    // A root can be reported by both page-start and history callbacks.
+    private var rootBouncePending = false
 
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -65,6 +69,9 @@ internal class OmnigentWebViewClient(
         val scheme = url?.let { Uri.parse(it).scheme?.lowercase() }
         val pinned = pinnedOrigin()
         val session = workspaceSession()
+        // Each page-start is a new main-frame navigation; a later history
+        // callback for that same landing must not spend the budget twice.
+        rootBouncePending = false
         if (session != null && isHttpScheme(scheme)) {
             val parsed = runCatching { url?.let(::URI) }.getOrNull()
             if (parsed != null && session.isSignOutUri(parsed)) {
@@ -155,10 +162,12 @@ internal class OmnigentWebViewClient(
         url: String?,
     ) {
         super.onPageFinished(view, url)
+        // WebView may report a cancelled navigation after it has moved on.
+        if (workspaceSession() != null && view.url != null && view.url != url) return
         val onPinnedOrigin = originOf(url) == pinnedOrigin()
         // An app page loaded, so the mount works: re-arm the bounce budget for
         // the next time the user lands back on the workspace root.
-        if (onPinnedOrigin && databricksWorkspaceUiUrl(url) == null) rootBounces = 0
+        if (onPinnedOrigin && databricksWorkspaceUiUrl(url) == null) resetWorkspaceRootBounce()
         // Databricks workspace-hosted Omnigent renders inside the workspace's
         // top-nav chrome (the SPA is a workspace page). Hide it by overlaying
         // Omnigent's own root — see [WorkspaceChromeScript], which also explains why
@@ -220,6 +229,8 @@ internal class OmnigentWebViewClient(
         val pinned = pinnedOrigin()
         if (origin == pinned) {
             if (handlesNavigation(url.toString())) return true
+            // An override is a new navigation, not a duplicate history callback.
+            rootBouncePending = false
             val target = workspaceRootTarget(url.toString()) ?: return false
             bounce(view, target)
             return true
@@ -290,21 +301,27 @@ internal class OmnigentWebViewClient(
         return true
     }
 
-    /**
-     * The `/omnigent` URL to bounce to when [url] is a bare Databricks workspace
-     * root — the workspace's own landing page rather than the app — or null when
-     * there's nothing to do.
-     *
-     * Budgeted, and spent by the caller that acts on it: a workspace that answers
-     * `/omnigent` with a redirect back to the root (e.g. the mount isn't enabled
-     * there) would otherwise loop forever. One bounce per app page load, so a
-     * failed bounce leaves the user on the workspace root and [onPageFinished]
-     * re-arms the budget as soon as an app page loads.
-     */
+    /** Reset when a new native connection starts or a non-root page finishes. */
+    fun resetWorkspaceRootBounce() {
+        rootBounces = 0
+        rootBouncePending = false
+    }
+
+    /** Bounce once, then recover a native workspace session if the mount returns to root. */
     private fun workspaceRootTarget(url: String?): String? {
         val target = databricksWorkspaceUiUrl(url) ?: return null
-        if (rootBounces >= MAX_ROOT_BOUNCES) return null
+        if (rootBouncePending) return null
+        if (rootBounces >= MAX_ROOT_BOUNCES) {
+            rootBouncePending = true
+            if (workspaceSession() != null) {
+                onWorkspaceSessionInvalid(null)
+            } else {
+                onWorkspaceRootExhausted()
+            }
+            return null
+        }
         rootBounces++
+        rootBouncePending = true
         return target
     }
 

@@ -3166,7 +3166,12 @@ class SpaceService:
             else None
         )
         if method == "data.v1.list":
-            return store.list(collection, params.get("limit", 100), params.get("cursor")).to_dict()
+            # The only list that rides a user's turn: read it through the files' batch
+            # hooks, which a store can answer together; copying, comments and the
+            # ledger keep the one-at-a-time read.
+            return store.list(
+                collection, params.get("limit", 100), params.get("cursor"), bulk=True
+            ).to_dict()
         record_id = params.get("id")
         if method == "data.v1.create" and record_id is None:
             # Stable across retries of one logical operation, unlike a fresh record ID.
