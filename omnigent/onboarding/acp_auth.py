@@ -29,6 +29,7 @@ This module is pure read + settings-builder (mirroring
 from __future__ import annotations
 
 import re
+import shlex
 import shutil
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -278,6 +279,62 @@ def command_binary_on_path(command: str) -> bool:
     if not parts:
         return False
     return shutil.which(parts[0]) is not None
+
+
+def resolve_acp_cli_executable(harness: str, config: dict[str, object] | None = None) -> str:
+    """Resolve the executable path for a builtin ACP CLI harness.
+
+    Precedence: the runner's per-harness path override, the config
+    ``harness.<name>.command`` path, then PATH plus the common global install
+    dirs, falling back to the bare binary name.
+
+    :param harness: The catalog row key, e.g. ``"grok"``.
+    :param config: A pre-loaded config mapping; ``None`` loads the global config.
+    :returns: The executable to launch.
+    """
+    from omnigent._platform import resolve_cli_binary
+    from omnigent.harness_startup_config import (
+        config_harness_path_override,
+        resolve_harness_path,
+    )
+
+    row = ACP_CLI_HARNESSES[harness]
+    cfg = load_config() if config is None else config
+    return (
+        resolve_harness_path(harness)
+        or config_harness_path_override(harness, cfg)
+        or resolve_cli_binary(row.binary)
+        or row.binary
+    )
+
+
+def resolve_acp_harness_entry(
+    harness: str, config: dict[str, object] | None = None
+) -> AcpAgentEntry | None:
+    """Resolve an ``acp``, ``acp:<slug>`` or builtin ACP CLI id to an agent entry.
+
+    A bare ``acp`` resolves to the first configured agent.
+
+    :param harness: The harness id, e.g. ``"acp:kilocode"`` or ``"grok"``.
+    :param config: A pre-loaded config mapping; ``None`` loads the global config.
+    :returns: The matching :class:`AcpAgentEntry`, or ``None`` when unconfigured.
+    """
+    if harness.startswith("acp:"):
+        return resolve_acp_agent(harness.split(":", 1)[1].strip(), config)
+    if harness in ACP_CLI_HARNESSES:
+        row = ACP_CLI_HARNESSES[harness]
+        executable = resolve_acp_cli_executable(harness, config)
+        return AcpAgentEntry(
+            slug=harness,
+            name=row.label,
+            command=shlex.join([executable, *row.args]),
+            omnigent_mcp=row.omnigent_mcp,
+            env_passthrough=row.env_passthrough,
+        )
+    if harness == "acp":
+        entries = acp_agents(config)
+        return entries[0] if entries else None
+    return None
 
 
 @dataclass(frozen=True)

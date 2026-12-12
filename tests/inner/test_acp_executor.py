@@ -42,6 +42,7 @@ from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
 from omnigent.inner.executor import (
     ExecutorConfig,
     ExecutorError,
+    ModelOptionsReported,
     ReasoningChunk,
     SubAgentCompleted,
     SubAgentStarted,
@@ -3159,3 +3160,292 @@ async def test_prompt_input_item_id_is_current_or_null(fresh_session, tail, expe
         assert prompts[0]["params"]["prompt"] == [{"type": "text", "text": ""}]
     if fresh_session and tail.get("role") == "user":
         assert "old reply" in prompts[0]["params"]["prompt"][0]["text"]
+
+
+# ---------------------------------------------------------------------------
+# reasoning effort (``thought_level`` config option)
+# ---------------------------------------------------------------------------
+
+
+def _effort_option(current: str, *values: str, option_id: str = "thought_level") -> dict:
+    """A ``thought_level`` config option advertising *values*."""
+    return {
+        "id": option_id,
+        "category": "thought_level",
+        "currentValue": current,
+        "options": [{"value": v, "name": v.title()} for v in values],
+    }
+
+
+def test_effort_option_records_ladder_in_omnigent_vocabulary() -> None:
+    """The agent's spellings fold to canonical levels, keeping the wire value to send back."""
+    ex = AcpExecutor(AcpAgentConfig(command="x"))
+    ex._note_config_options([_effort_option("Off", "Off", "Low", "Extra-High")])
+
+    assert ex._active_effort == "none"
+    assert ex._effort_wire_by_level == {"none": "Off", "low": "Low", "xhigh": "Extra-High"}
+
+
+def test_effort_option_found_by_name_when_category_is_missing() -> None:
+    ex = AcpExecutor(AcpAgentConfig(command="x"))
+    ex._note_config_options(
+        [{"id": "reasoning_effort", "currentValue": "high", "options": [{"value": "high"}]}]
+    )
+    assert ex._effort_option_id == "reasoning_effort"
+
+
+def test_effort_option_does_not_disturb_model_tracking() -> None:
+    ex = AcpExecutor(AcpAgentConfig(command="x"))
+    echoed = ex._note_config_options(
+        [_effort_option("low", "low", "high"), {"id": "model", "currentValue": "m1"}]
+    )
+    assert echoed == "m1"
+    assert ex._active_effort == "low"
+
+
+@pytest.mark.asyncio
+async def test_effort_override_switches_warm_with_the_agents_wire_value() -> None:
+    ex = AcpExecutor(AcpAgentConfig(command="x"))
+    ex._note_config_options([_effort_option("Low", "Low", "High")])
+    calls: list[tuple[str, dict]] = []
+
+    async def fake_rpc(method, params, timeout=30.0):
+        calls.append((method, params))
+        return {"result": {"configOptions": [_effort_option(params["value"], "Low", "High")]}}
+
+    ex._rpc = fake_rpc  # type: ignore[assignment]
+    await ex._apply_effort_override("s1", "high")
+
+    assert calls == [
+        (
+            "session/set_config_option",
+            {"sessionId": "s1", "configId": "thought_level", "value": "High"},
+        )
+    ]
+    assert ex._active_effort == "high"
+
+
+@pytest.mark.asyncio
+async def test_effort_override_restores_the_agents_starting_level_when_cleared() -> None:
+    ex = AcpExecutor(AcpAgentConfig(command="x"))
+    ex._note_config_options([_effort_option("low", "low", "high")])
+    ex._initial_effort = ex._active_effort
+    ex._rpc = AsyncMock(return_value={"result": {}})  # type: ignore[assignment]
+
+    await ex._apply_effort_override("s1", "high")
+    await ex._apply_effort_override("s1", None)
+
+    assert [call.args[1]["value"] for call in ex._rpc.await_args_list] == ["high", "low"]
+    assert ex._active_effort == "low"
+
+
+@pytest.mark.asyncio
+async def test_effort_override_skips_noop_unknown_level_and_missing_option() -> None:
+    """No round trip when unchanged, outside the agent's ladder, or the agent has no selector."""
+    ex = AcpExecutor(AcpAgentConfig(command="x"))
+    ex._rpc = AsyncMock()  # type: ignore[assignment]
+    await ex._apply_effort_override("s1", "high")  # agent exposes no effort option
+
+    ex._note_config_options([_effort_option("low", "low", "high")])
+    await ex._apply_effort_override("s1", "low")  # already active
+    await ex._apply_effort_override("s1", "max")  # not on the ladder
+
+    ex._rpc.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_effort_override_rejection_keeps_the_current_level() -> None:
+    ex = AcpExecutor(AcpAgentConfig(command="x"))
+    ex._note_config_options([_effort_option("low", "low", "high")])
+    ex._rpc = AsyncMock(return_value={"error": {"message": "nope"}})  # type: ignore[assignment]
+
+    await ex._apply_effort_override("s1", "high")
+
+    assert ex._active_effort == "low"
+
+
+def test_model_options_carry_the_effort_ladder_and_starting_level() -> None:
+    ex = AcpExecutor(AcpAgentConfig(command="x", default_model=""))
+    ex._note_config_options(
+        [
+            {"id": "model", "currentValue": "m1", "options": [{"value": "m1"}, {"value": "m2"}]},
+            _effort_option("medium", "low", "medium", "high"),
+        ]
+    )
+    ex._initial_model = ex._active_model
+    ex._initial_effort = ex._active_effort
+
+    efforts = [{"reasoningEffort": level} for level in ("low", "medium", "high")]
+    assert ex._model_options() == [
+        {
+            "id": model_id,
+            "displayName": model_id,
+            "isDefault": model_id == "m1",
+            "supportedReasoningEfforts": efforts,
+            "defaultReasoningEffort": "medium",
+        }
+        for model_id in ("m1", "m2")
+    ]
+
+
+def test_effort_only_agent_gets_a_row_for_its_active_model() -> None:
+    ex = AcpExecutor(AcpAgentConfig(command="x", default_model=""))
+    ex._active_model = "solo"
+    ex._initial_model = "solo"
+    ex._note_config_options([_effort_option("low", "low", "high")])
+
+    assert [row["id"] for row in ex._model_options()] == ["solo"]
+
+
+def test_reset_session_state_forgets_effort_state() -> None:
+    ex = AcpExecutor(AcpAgentConfig(command="x"))
+    ex._note_config_options([_effort_option("low", "low", "high")])
+    ex._initial_effort = "low"
+
+    ex._reset_session_state()
+
+    assert (ex._effort_option_id, ex._effort_wire_by_level) == (None, {})
+    assert (ex._active_effort, ex._initial_effort) == (None, None)
+
+
+_FAKE_EFFORT_AGENT = r"""
+import sys, json
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+MODEL = {"id": "model", "currentValue": "m1", "options": [{"value": "m1"}]}
+
+def option(current):
+    return {"id": "thought_level", "category": "thought_level", "currentValue": current,
+            "options": [{"value": "low"}, {"value": "high"}]}
+
+level = "low"
+for line in sys.stdin:
+    msg = json.loads(line)
+    mid, method = msg.get("id"), msg.get("method")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1,
+              "agentCapabilities": {"promptCapabilities": {}}}})
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": mid,
+              "result": {"sessionId": "s1", "configOptions": [MODEL, option(level)]}})
+    elif method == "session/set_config_option":
+        level = msg["params"]["value"]
+        send({"jsonrpc": "2.0", "id": mid, "result": {"configOptions": [MODEL, option(level)]}})
+    elif method == "session/prompt":
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "s1",
+              "update": {"sessionUpdate": "agent_message_chunk",
+                         "content": {"type": "text", "text": "effort=" + level}}}})
+        send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+"""
+
+
+@pytest.mark.asyncio
+async def test_turn_applies_the_requested_effort_and_a_reset_restores_the_start(
+    tmp_path: Path,
+) -> None:
+    """A turn's ``reasoning_effort`` reaches the agent; clearing it returns to the agent's own."""
+    agent_path = tmp_path / "fake_effort_agent.py"
+    agent_path.write_text(_FAKE_EFFORT_AGENT)
+    ex = AcpExecutor(AcpAgentConfig(command=shlex.join([sys.executable, str(agent_path)])))
+    replies: list[str] = []
+    reported: list[ModelOptionsReported] = []
+
+    async def turn(config: ExecutorConfig) -> None:
+        events = [
+            event
+            async for event in ex.run_turn([{"role": "user", "content": "hi"}], [], "", config)
+        ]
+        assert not [e for e in events if isinstance(e, ExecutorError)]
+        replies.append("".join(e.text for e in events if isinstance(e, TextChunk)))
+        reported.extend(e for e in events if isinstance(e, ModelOptionsReported))
+
+    try:
+        await turn(ExecutorConfig(extra={"reasoning_effort": "high"}))
+        await turn(ExecutorConfig())
+    finally:
+        await ex.close()
+
+    assert replies == ["effort=high", "effort=low"]
+    assert reported[0].models[0]["supportedReasoningEfforts"] == [
+        {"reasoningEffort": "low"},
+        {"reasoningEffort": "high"},
+    ]
+
+
+def _per_level_catalog_executor() -> AcpExecutor:
+    """An agent that lists each model per effort level and also has a selector."""
+    ex = AcpExecutor(AcpAgentConfig(command="x", default_model=""))
+    ex._note_config_options(
+        [
+            {
+                "id": "model",
+                "currentValue": "neon",
+                "options": [{"value": "neon"}, {"value": "c"}],
+            },
+            _effort_option("high", "low", "high"),
+        ]
+    )
+    ex._note_session_models(_models_result("neon-high", "neon-high", "neon-low"))
+    ex._initial_model, ex._initial_effort = ex._active_model, ex._active_effort
+    return ex
+
+
+@pytest.mark.asyncio
+async def test_effort_selector_prefers_the_model_option_over_a_per_level_catalog() -> None:
+    ex = _per_level_catalog_executor()
+    assert [row["id"] for row in ex._model_options()] == ["neon", "c"]
+    assert ex._active_model == "neon"
+    ex._rpc = AsyncMock(return_value={"result": {}})  # type: ignore[assignment]
+
+    await ex._apply_model_override("s1", "c")
+    # An id only the catalog has (e.g. a configured one) still goes through it.
+    await ex._apply_model_override("s1", "neon-low")
+
+    assert [call.args[0] for call in ex._rpc.await_args_list] == [
+        "session/set_config_option",
+        "session/set_model",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_no_requested_effort_keeps_a_level_the_agent_chose_itself() -> None:
+    ex = AcpExecutor(AcpAgentConfig(command="x"))
+    ex._note_config_options([_effort_option("high", "low", "high")])
+    ex._initial_effort = "high"
+    ex._note_config_options([_effort_option("low", "low", "high")])
+    ex._rpc = AsyncMock()  # type: ignore[assignment]
+
+    await ex._apply_effort_override("s1", None)
+
+    ex._rpc.assert_not_awaited()
+    assert ex._active_effort == "low"
+
+
+@pytest.mark.asyncio
+async def test_switch_reply_wins_over_a_notification_sent_before_it() -> None:
+    """A queued notification about the previous change must not overwrite the reply."""
+    ex = AcpExecutor(AcpAgentConfig(command="x"))
+    ex._note_config_options([_effort_option("high", "low", "high")])
+
+    async def fake_rpc(method, params, timeout=30.0):
+        ex._queue.put_nowait(
+            {
+                "method": "session/update",
+                "params": {
+                    "update": {
+                        "sessionUpdate": "config_option_update",
+                        "configOptions": [_effort_option("high", "low", "high")],
+                    }
+                },
+            }
+        )
+        return {"result": {"configOptions": [_effort_option("low", "low", "high")]}}
+
+    ex._rpc = fake_rpc  # type: ignore[assignment]
+    await ex._apply_effort_override("s1", "low")
+    await ex._drain_stale_queue()
+
+    assert ex._active_effort == "low"

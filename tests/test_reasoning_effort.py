@@ -264,3 +264,12 @@ def test_efforts_for_harness_resolves_aliases() -> None:
 
     canonical = canonicalize_harness("claude-code") or "claude-code"
     assert efforts_for_harness("claude-code") == efforts_for_harness(canonical)
+
+
+def test_acp_harnesses_accept_any_canonical_effort() -> None:
+    """The ACP agent decides which levels it supports, so every canonical level passes."""
+    from omnigent.util.reasoning_effort import EFFORT_VALUES, efforts_for_harness
+
+    assert efforts_for_harness("acp") == EFFORT_VALUES
+    assert efforts_for_harness("acp:kilocode") == EFFORT_VALUES
+    assert efforts_for_harness("grok") == EFFORT_VALUES

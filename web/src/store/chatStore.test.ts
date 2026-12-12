@@ -5532,6 +5532,7 @@ describe("chatStore — session configuration scope", () => {
   );
 
   interface SnapshotOverrides {
+    harness?: string;
     labels?: Record<string, string>;
     reasoning_effort?: string | null;
     model_override?: string | null;
@@ -5553,6 +5554,7 @@ describe("chatStore — session configuration scope", () => {
           created_at: 0,
           items: [],
           labels: overrides.labels ?? {},
+          harness: overrides.harness ?? null,
           reasoning_effort: overrides.reasoning_effort ?? null,
           model_override: overrides.model_override ?? null,
           cost_control_mode_override: overrides.cost_control_mode_override ?? null,
@@ -6118,6 +6120,23 @@ describe("chatStore — session configuration scope", () => {
     expect(patchCallsFor("conv_custom")).toEqual([]);
     expect(useChatStore.getState().sessionReasoningEffort).toBeNull();
   });
+
+  it.each(["acp", "acp:antigravity"])(
+    "PATCHes and rehydrates effort on a %s session the server catalog does not list",
+    async (harness) => {
+      // The default catalog has no row for an agent configured only on a host.
+      seedSession("conv_acp", []);
+      withSnapshot("conv_acp", { harness, reasoning_effort: "low" });
+      await useChatStore.getState().switchTo("conv_acp");
+      expect(useChatStore.getState().sessionReasoningEffort).toBe("low");
+      fetchMock.mockClear();
+
+      await useChatStore.getState().setEffort("high");
+
+      expect(patchCallsFor("conv_acp")).toEqual([{ reasoning_effort: "high" }]);
+      expect(useChatStore.getState().sessionReasoningEffort).toBe("high");
+    },
+  );
 
   it("PATCHes effort on an active claude-native session", async () => {
     seedSession("conv_supported", []);

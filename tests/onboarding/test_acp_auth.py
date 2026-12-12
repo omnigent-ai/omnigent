@@ -5,6 +5,7 @@ import pytest
 from omnigent.onboarding.acp_auth import (
     acp_agents,
     acp_agents_settings,
+    resolve_acp_harness_entry,
     shadowed_builtin_acp_rows,
 )
 
@@ -188,3 +189,39 @@ def test_acp_agents_workspace_file_mentions_parsing_and_map() -> None:
 
     cfg["acp"]["agents"][1]["workspace_file_mentions"] = "true"
     assert acp_file_mentions_map(cfg) == {"acp:coder": True, "acp:chat": False}
+
+
+_ACP_CONFIG = {
+    "acp": {
+        "agents": [
+            {"name": "Kilocode", "command": "kilo acp"},
+            {"name": "Other", "command": "other acp"},
+        ]
+    }
+}
+
+
+def test_resolve_acp_harness_entry_resolves_slug_and_bare_acp() -> None:
+    """``acp:<slug>`` picks that agent; bare ``acp`` picks the first one."""
+    assert resolve_acp_harness_entry("acp:other", _ACP_CONFIG).command == "other acp"
+    assert resolve_acp_harness_entry("acp", _ACP_CONFIG).slug == "kilocode"
+
+
+def test_resolve_acp_harness_entry_returns_none_when_unconfigured() -> None:
+    assert resolve_acp_harness_entry("acp:missing", _ACP_CONFIG) is None
+    assert resolve_acp_harness_entry("acp", {}) is None
+    assert resolve_acp_harness_entry("claude", _ACP_CONFIG) is None
+
+
+def test_resolve_acp_harness_entry_builds_builtin_cli_entry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A builtin ACP CLI id resolves its executable plus the row's launch args."""
+    monkeypatch.setattr(
+        "omnigent.onboarding.acp_auth.resolve_acp_cli_executable",
+        lambda harness, config=None: "/opt/bin/grok",
+    )
+    entry = resolve_acp_harness_entry("grok", {})
+    assert entry is not None
+    assert entry.slug == "grok"
+    assert entry.command.startswith("/opt/bin/grok ")

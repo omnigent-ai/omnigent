@@ -491,3 +491,36 @@ def test_load_agent_spec_for_session_reuses_only_the_bound_agent(
     assert spec is cache.load.return_value.spec
     assert store.get.call_count == store_reads
     assert cache.load.call_args.args[:2] == ("agent_1", "b://acp")
+
+
+def test_acp_push_keeps_well_formed_effort_metadata_only() -> None:
+    conv = _conv(harness_override="acp")
+    pushed = {
+        "id": "model-a",
+        "supportedReasoningEfforts": [
+            {"reasoningEffort": "low", "junk": 1},
+            {"reasoningEffort": ""},
+            {"nope": "x"},
+            "high",
+        ],
+        "defaultReasoningEffort": "low",
+    }
+    with patch.object(session_helpers, "_publish_model_options"):
+        session_helpers._persist_external_model_options(
+            "conv_effort",
+            conv,
+            _models_push([pushed, {"id": "model-b", "defaultReasoningEffort": 3}]),
+        )
+    try:
+        assert orch._pushed_model_options_cache["conv_effort"] == [
+            {
+                "id": "model-a",
+                "displayName": "model-a",
+                "isDefault": False,
+                "supportedReasoningEfforts": [{"reasoningEffort": "low"}],
+                "defaultReasoningEffort": "low",
+            },
+            {"id": "model-b", "displayName": "model-b", "isDefault": False},
+        ]
+    finally:
+        orch._pushed_model_options_cache.pop("conv_effort", None)

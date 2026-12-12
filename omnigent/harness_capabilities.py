@@ -61,6 +61,9 @@ class EffortFamily(str, Enum):
     # The real codex process is the per-model authority on reasoning levels
     # (Sol reaches ``ultra``); the SDK codex wire caps at ``xhigh``.
     CODEX_NATIVE = "codex-native"
+    # Generic ACP agents advertise their own levels (``thought_level``), so any
+    # canonical effort is accepted and the agent decides what it supports.
+    ACP = "acp"
 
 
 class ModelFamily(str, Enum):
