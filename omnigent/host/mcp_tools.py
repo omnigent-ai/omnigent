@@ -85,7 +85,7 @@ def _expand(value: str, harness: str, env: dict[str, str]) -> str:
     return re.sub(r"\$\{([^}]+)\}", replace, value)
 
 
-def _effective_config(server: ConfiguredMcpServer) -> tuple[MCPServerConfig, Path, str]:
+def effective_mcp_config(server: ConfiguredMcpServer) -> tuple[MCPServerConfig, Path, str]:
     raw = server.config
     harness = server.summary["harness"]
     env = dict(os.environ)
@@ -173,7 +173,7 @@ class HostMcpTools:
         servers = await asyncio.to_thread(configured_mcp_servers)
         server = find_configured_server(harness, name, plugin, source_id, servers=servers)
         try:
-            config, cwd, transport = _effective_config(server)
+            config, cwd, transport = effective_mcp_config(server)
         except PermissionError:
             return _result("needs_auth")
         except (ValueError, TypeError):

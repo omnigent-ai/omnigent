@@ -59,6 +59,100 @@ _logger = logging.getLogger("omnigent.runner.app")
 _runner_llm_client: LLMClient | None = None
 
 
+def _harness_request_source(body: _JsonObject) -> str | None:
+    """The trigger source of a harness-tools request, or ``None`` for an ordinary one.
+
+    Only a trigger check sends the field, so its presence selects the harness branch; an
+    older runner reading the same body ignores it and lists the session's own tools.
+    """
+    request = body.get("harness_tools")
+    if (
+        isinstance(request, Mapping)
+        and isinstance(request.get("source"), str)
+        and request["source"]
+    ):
+        return request["source"]
+    return None
+
+
+async def _harness_mcp_execute(method: str, params: _JsonObject, source: str) -> JSONResponse:
+    """List or call the harness's own MCP servers, for a trigger check only.
+
+    A harness listing that could not reach every matching server reports ``failures``,
+    which the check reads as inconclusive and answers with its poll.
+    """
+    from omnigent.runner import harness_mcp
+    from omnigent.tools.mcp import McpElicitationRequired
+
+    if method == "tools/list":
+        try:
+            schemas, failures = await harness_mcp.list_harness_tools(source)
+        except Exception as exc:
+            _logger.exception("Harness MCP listing for source %r failed", source)
+            return JSONResponse(
+                status_code=200,
+                content={
+                    "error": {
+                        "code": -32000,
+                        "message": _client_safe_error_detail(exc, context="harness MCP listing"),
+                    }
+                },
+            )
+        return JSONResponse(
+            content={
+                "result": {
+                    "schemas": schemas,
+                    "tool_names": [schema["name"] for schema in schemas],
+                    "failures": failures,
+                }
+            }
+        )
+    if method == "tools/call":
+        name = params.get("name")
+        arguments = params.get("arguments")
+        if not isinstance(name, str) or not name:
+            return JSONResponse(
+                status_code=200,
+                content={"error": {"code": -32000, "message": "Missing tool name"}},
+            )
+        if not name.startswith(harness_mcp.HARNESS_MCP_TOOL_PREFIX) or not isinstance(
+            arguments, Mapping
+        ):
+            return JSONResponse(
+                status_code=200,
+                content={"error": {"code": -32000, "message": f"Unknown tool: {name!r}"}},
+            )
+        try:
+            output = await harness_mcp.call_harness_tool(source, name, arguments)
+        except McpElicitationRequired:
+            # A check never prompts, so a tool that needs input ends its check here.
+            return JSONResponse(
+                status_code=200,
+                content={
+                    "error": {
+                        "code": -32000,
+                        "message": f"Tool {name!r} requires input a check cannot provide",
+                    }
+                },
+            )
+        except Exception as exc:
+            _logger.exception("Harness MCP dispatch failed for %s", name)
+            return JSONResponse(
+                status_code=200,
+                content={
+                    "error": {
+                        "code": -32000,
+                        "message": _client_safe_error_detail(exc, context="harness MCP dispatch"),
+                    }
+                },
+            )
+        return JSONResponse(content={"result": {"output": output}})
+    return JSONResponse(
+        status_code=200,
+        content={"error": {"code": -32601, "message": f"Method not found: {method!r}"}},
+    )
+
+
 def _get_runner_llm_client() -> LLMClient:
     """Return the runner-process LLM client, creating it on first use.
 
@@ -123,6 +217,10 @@ def register_mcp_routes(
             )
         method: str = body.get("method") or ""
         params: _JsonObject = body.get("params") or {}
+
+        harness_source = _harness_request_source(body)
+        if harness_source is not None:
+            return await _harness_mcp_execute(method, params, harness_source)
 
         raw_operation = body.get("_omnigent_operation")
         if method == "tools/call" and raw_operation is not None:

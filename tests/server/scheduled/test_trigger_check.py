@@ -169,7 +169,12 @@ class _Response:
 
 
 class _Runner:
-    """A runner whose ``/mcp/execute`` lists ``schemas`` and answers calls with ``reply``."""
+    """A runner whose ``/mcp/execute`` lists ``schemas`` and answers calls with ``reply``.
+
+    A listing that carries ``harness_tools`` is answered from ``harness_schemas`` when set,
+    from ``harness_reply`` when set, and otherwise with the session's own listing, as a
+    runner without the harness bridge does.
+    """
 
     def __init__(
         self,
@@ -180,6 +185,10 @@ class _Runner:
         delay: float = 0.0,
         session_id=SESSION_ID,
         failures=None,
+        harness_schemas=None,
+        harness_failures=None,
+        harness_status=200,
+        harness_reply=None,
     ) -> None:
         self.schemas = [{"name": TOOL, "parameters": {}}] if schemas is None else schemas
         self.reply = {"result": {"output": {"items": []}}} if reply is None else reply
@@ -187,6 +196,10 @@ class _Runner:
         self.status = status
         self.delay = delay
         self.session_id = session_id
+        self.harness_schemas = harness_schemas
+        self.harness_failures = {} if harness_failures is None else harness_failures
+        self.harness_status = harness_status
+        self.harness_reply = harness_reply
         self.calls: list[dict] = []
 
     async def post(self, path: str, *, json: dict, timeout: float) -> _Response:
@@ -195,8 +208,21 @@ class _Runner:
         if self.delay:
             await asyncio.sleep(self.delay)
         if json["method"] == "tools/list":
-            listed = {"schemas": self.schemas, "tool_names": [], "failures": self.failures}
-            return _Response({"result": listed}, self.status)
+            if "harness_tools" not in json:
+                listed = {"schemas": self.schemas, "tool_names": [], "failures": self.failures}
+                return _Response({"result": listed}, self.status)
+            if self.harness_reply is not None:
+                return _Response(self.harness_reply, self.harness_status)
+            if self.harness_schemas is None:
+                # An older runner ignores the field and answers with its session listing.
+                listed = {"schemas": self.schemas, "tool_names": [], "failures": self.failures}
+                return _Response({"result": listed}, self.status)
+            listed = {
+                "schemas": self.harness_schemas,
+                "tool_names": [],
+                "failures": self.harness_failures,
+            }
+            return _Response({"result": listed}, self.harness_status)
         return _Response(self.reply, self.status)
 
 
@@ -455,6 +481,113 @@ async def test_nothing_new_skips_and_advances_the_cursor(store, monkeypatch) -> 
         "name": TOOL,
         "arguments": {"since": adapter.since[0].isoformat()},
     }
+
+
+# The harness fallback: a check whose session tools serve nothing asks the runner for the
+# MCP servers the harness itself is configured with.
+HARNESS_TOOL = "harness_mcp__fake_source__list_items"
+
+
+async def test_session_tools_win_without_asking_the_harness(store, monkeypatch) -> None:
+    runner = _Runner(harness_schemas=[{"name": HARNESS_TOOL, "parameters": {}}])
+    _connect(monkeypatch, runner)
+    conversations = _Conversations()
+    register_trigger_check_adapter("fake", _FakeAdapter(False))
+
+    assert await build_trigger_check(_deps(conversations))(_task(store), NOW) is True
+
+    assert [call["method"] for call in runner.calls] == ["tools/list", "tools/call"]
+    assert all("harness_tools" not in call for call in runner.calls)
+
+
+async def test_a_session_without_the_tool_falls_back_to_the_harness(store, monkeypatch) -> None:
+    runner = _Runner(schemas=[], harness_schemas=[{"name": HARNESS_TOOL, "parameters": {}}])
+    _connect(monkeypatch, runner)
+    conversations = _Conversations()
+
+    assert await _check(store, conversations, _task(store), adapter_answer=False) is True
+
+    assert [call["method"] for call in runner.calls] == ["tools/list", "tools/list", "tools/call"]
+    assert "harness_tools" not in runner.calls[0]
+    assert runner.calls[1]["harness_tools"] == {"source": "fake"}
+    assert runner.calls[2]["harness_tools"] == {"source": "fake"}
+    assert runner.calls[2]["params"]["name"] == HARNESS_TOOL
+    assert conversations.writes == [{SINCE_LABEL: format_since(NOW, FAKE_FP)}]
+
+
+@pytest.mark.parametrize(
+    "runner",
+    [
+        pytest.param(
+            _Runner(schemas=[], harness_schemas=[], harness_failures={"fake": "unreachable"}),
+            id="partial-listing",
+        ),
+        pytest.param(
+            _Runner(schemas=[], harness_reply={"error": {"code": -32000, "message": "boom"}}),
+            id="error-reply",
+        ),
+        pytest.param(_Runner(schemas=[], harness_schemas=[], harness_status=500), id="http-error"),
+    ],
+)
+async def test_an_unavailable_harness_listing_sends_the_poll(
+    store, monkeypatch, caplog, runner
+) -> None:
+    caplog.set_level(logging.INFO)
+    _connect(monkeypatch, runner)
+    conversations = _Conversations()
+
+    assert await _check(store, conversations, _task(store), adapter_answer=False) is False
+
+    assert [call["method"] for call in runner.calls] == ["tools/list", "tools/list"]
+    assert conversations.writes == []
+    assert _inconclusive_reasons(caplog) == ["harness_tools_unavailable"]
+
+
+async def test_an_older_runner_without_the_bridge_declines_again(
+    store, monkeypatch, caplog
+) -> None:
+    # The runner ignores the field and repeats its session listing, whose tools the
+    # adapter already declined, so the check declines again and the poll is sent.
+    caplog.set_level(logging.INFO)
+    runner = _Runner(schemas=[])
+    _connect(monkeypatch, runner)
+    conversations = _Conversations()
+
+    assert await _check(store, conversations, _task(store), adapter_answer=False) is False
+
+    assert [call["method"] for call in runner.calls] == ["tools/list", "tools/list"]
+    assert runner.calls[1]["harness_tools"] == {"source": "fake"}
+    assert conversations.writes == []
+    assert _inconclusive_reasons(caplog) == ["adapter_declined"]
+
+
+async def test_a_check_disabled_after_its_first_listing_never_asks_the_harness(
+    store, monkeypatch, caplog
+) -> None:
+    caplog.set_level(logging.INFO)
+    enabled = {"on": True}
+
+    class _Disabling(_Runner):
+        """A runner that turns the feature flag off once its session listing was read."""
+
+        async def post(self, path: str, *, json: dict, timeout: float) -> _Response:
+            response = await super().post(path, json=json, timeout=timeout)
+            if json["method"] == "tools/list" and "harness_tools" not in json:
+                enabled["on"] = False
+            return response
+
+    runner = _Disabling(schemas=[])
+    _connect(monkeypatch, runner)
+    conversations = _Conversations()
+    register_trigger_check_adapter("fake", _FakeAdapter(False))
+
+    check = build_trigger_check(_deps(conversations), _resolver(enabled=lambda: enabled["on"]))
+
+    assert await check(_task(store), NOW) is False
+
+    assert [call["method"] for call in runner.calls] == ["tools/list"]
+    assert conversations.writes == []
+    assert _inconclusive_reasons(caplog) == ["disabled"]
 
 
 async def test_a_label_for_another_scope_does_not_move_this_window(store, monkeypatch) -> None:

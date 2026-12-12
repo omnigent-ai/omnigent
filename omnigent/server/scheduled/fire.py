@@ -959,17 +959,24 @@ def _runner_result(response: Any) -> dict[str, Any] | None:
 # server's tool policy. These helpers are the only place to route checks through policy.
 
 
-async def _runner_tools(runner_client: Any, session_id: str) -> list[Any] | None:
+async def _runner_tools(
+    runner_client: Any, session_id: str, *, harness_source: str | None = None
+) -> list[Any] | None:
     """The session's tool schemas, or ``None`` when the runner did not list all of them.
 
     A reply that reports discovery ``failures`` (a server whose tools were not listed) is
     unavailable too: a search over the surviving tools can come back empty while the failed
-    server holds new items.
+    server holds new items. With ``harness_source``, the runner instead lists the MCP
+    servers the harness itself is configured with for that trigger source, and any server
+    of them that cannot be listed makes the whole listing unavailable.
     """
+    body: dict[str, Any] = {"method": "tools/list"}
+    if harness_source is not None:
+        body["harness_tools"] = {"source": harness_source}
     listed = _runner_result(
         await runner_client.post(
             f"/v1/sessions/{session_id}/mcp/execute",
-            json={"method": "tools/list"},
+            json=body,
             timeout=TRIGGER_CHECK_TIMEOUT_SECONDS,
         )
     )
@@ -979,15 +986,20 @@ async def _runner_tools(runner_client: Any, session_id: str) -> list[Any] | None
     return tools if isinstance(tools, list) else None
 
 
-async def _runner_call(runner_client: Any, session_id: str, planned: PlannedCall) -> Any | None:
+async def _runner_call(
+    runner_client: Any, session_id: str, planned: PlannedCall, *, harness_source: str | None = None
+) -> Any | None:
     """The output of the planned tool call, or ``None`` when the runner gave no result."""
+    body: dict[str, Any] = {
+        "method": "tools/call",
+        "params": {"name": planned.tool_name, "arguments": planned.arguments},
+    }
+    if harness_source is not None:
+        body["harness_tools"] = {"source": harness_source}
     called = _runner_result(
         await runner_client.post(
             f"/v1/sessions/{session_id}/mcp/execute",
-            json={
-                "method": "tools/call",
-                "params": {"name": planned.tool_name, "arguments": planned.arguments},
-            },
+            json=body,
             timeout=TRIGGER_CHECK_TIMEOUT_SECONDS,
         )
     )
@@ -1071,10 +1083,23 @@ async def _run_trigger_check(
     # Enablement may have changed while the runner was being looked up.
     if not _live_check_enabled(resolver, task, now):
         return _inconclusive(task, "disabled")
+    source = config.get("source")
+    check_now = datetime.fromtimestamp(now, tz=UTC)
     tools = await _runner_tools(runner_client, conversation.id)
     if tools is None:
         return _inconclusive(task, "tools_unavailable")
-    calls = plan_calls(adapter.plan(config, tools, since, datetime.fromtimestamp(now, tz=UTC)))
+    calls = plan_calls(adapter.plan(config, tools, since, check_now))
+    harness_source: str | None = None
+    if not calls and isinstance(source, str):
+        # The session's own tools cannot serve the check; ask for the harness's MCP servers,
+        # which a source's search tool is often configured on instead of on the agent.
+        if not _live_check_enabled(resolver, task, now):
+            return _inconclusive(task, "disabled")
+        harness_source = source
+        tools = await _runner_tools(runner_client, conversation.id, harness_source=harness_source)
+        if tools is None:
+            return _inconclusive(task, "harness_tools_unavailable")
+        calls = plan_calls(adapter.plan(config, tools, since, check_now))
     if not 0 < len(calls) <= TRIGGER_CHECK_MAX_CALLS:
         return _inconclusive(task, "adapter_declined")
     parts: list[CheckResult] = []
@@ -1083,7 +1108,9 @@ async def _run_trigger_check(
         # failure in any call makes the whole check inconclusive, and nothing is recorded.
         if not _live_check_enabled(resolver, task, now):
             return _inconclusive(task, "disabled")
-        output = await _runner_call(runner_client, conversation.id, call)
+        output = await _runner_call(
+            runner_client, conversation.id, call, harness_source=harness_source
+        )
         if output is None:
             return _inconclusive(task, "call_failed")
         part = adapter.items(output, since, call)

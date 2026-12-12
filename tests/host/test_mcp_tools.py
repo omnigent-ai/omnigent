@@ -13,7 +13,7 @@ import pytest
 
 from omnigent.host import mcp_tools
 from omnigent.host.mcp_inventory import ConfiguredMcpServer
-from omnigent.host.mcp_tools import HostMcpTools, _effective_config
+from omnigent.host.mcp_tools import HostMcpTools, effective_mcp_config
 from tests.budgets import budget
 
 SERVER_SCRIPT = """import json, os, subprocess, sys, time
@@ -121,7 +121,7 @@ async def test_stdio_caps_pagination_private_output_and_cleanup(
 async def test_timeout_reaps_stdio_tree(tmp_path, monkeypatch, startup_delay):
     entry = _stdio(tmp_path, HANG="1", STARTUP_DELAY=str(startup_delay))
     monkeypatch.setattr(mcp_tools, "configured_mcp_servers", lambda: [entry])
-    config, cwd, transport = _effective_config(entry)
+    config, cwd, transport = effective_mcp_config(entry)
     payload = json.dumps({"config": asdict(config), "cwd": str(cwd), "transport": transport})
     worker = asyncio.create_task(mcp_tools._probe_worker(payload))
 
@@ -251,16 +251,16 @@ def test_effective_config_expansion_and_inheritance(tmp_path, monkeypatch):
         }
     )
     entry.plugin_root = tmp_path
-    config, _cwd, _transport = _effective_config(entry)
+    config, _cwd, _transport = effective_mcp_config(entry)
     assert config.command == f"{tmp_path}/run"
     assert config.args == ["fallback"]
     assert config.env["TOKEN"] == "value"
     assert "OMNIGENT_RUNNER_TOKEN" not in config.env
-    config, _, _ = _effective_config(
+    config, _, _ = effective_mcp_config(
         _entry({"command": "fixture", "env_vars": ["EXPLICIT_TOKEN"]}, harness="codex")
     )
     assert config.env["EXPLICIT_TOKEN"] == "value"
-    config, _, _ = _effective_config(
+    config, _, _ = effective_mcp_config(
         _entry(
             {
                 "url": "https://example.test/mcp",
@@ -271,7 +271,7 @@ def test_effective_config_expansion_and_inheritance(tmp_path, monkeypatch):
         )
     )
     assert config.headers == {"Authorization": "Bearer value", "X-Token": "value"}
-    config, _, _ = _effective_config(
+    config, _, _ = effective_mcp_config(
         _entry({"command": "fixture", "args": ["${env:EXPLICIT_TOKEN}"]}, harness="cursor")
     )
     assert config.args == ["value"]
