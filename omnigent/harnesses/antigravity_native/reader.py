@@ -1023,6 +1023,7 @@ async def _watch_for_rotation(
     interval_s: float,
     skip_cascade_ids: frozenset[str],
     on_rotation: Callable[[str], None],
+    open_turn: Callable[[], _StepKey | None],
     on_quiescent: Callable[[], Awaitable[None]] | None = None,
 ) -> None:
     """
@@ -1060,6 +1061,7 @@ async def _watch_for_rotation(
     :param skip_cascade_ids: Cascade ids a prior rotation attempt failed to bind;
         never re-signalled.
     :param on_rotation: Called once with the detected new cascade id.
+    :param open_turn: Identity of the currently mirrored open user turn.
     :param on_quiescent: Optional turn-close BACKSTOP, awaited once the bound
         cascade has reported idle on :data:`_QUIESCENT_TICKS_TO_CLOSE`
         consecutive ticks. Unlike ``on_rotation`` this does NOT end the detector:
@@ -1069,8 +1071,10 @@ async def _watch_for_rotation(
     :returns: None.
     """
     idle_ticks = 0
+    previous_turn: _StepKey | None = None
     while True:
         await _sleep(interval_s)
+        sampled_turn = open_turn()
         try:
             body = await asyncio.to_thread(get_all_cascade_trajectories, port)
         except httpx.ConnectError as exc:
@@ -1100,7 +1104,15 @@ async def _watch_for_rotation(
         if not isinstance(summaries, dict):
             continue
         if on_quiescent is not None:
-            if _cascade_is_idle(summaries, bound_cascade_id):
+            # A turn can start and be interrupted entirely between two polls.
+            if sampled_turn != previous_turn:
+                idle_ticks = 0
+            previous_turn = sampled_turn
+            if (
+                sampled_turn is not None
+                and sampled_turn == open_turn()
+                and _cascade_is_idle(summaries, bound_cascade_id)
+            ):
                 idle_ticks += 1
                 if idle_ticks == _QUIESCENT_TICKS_TO_CLOSE:
                     await on_quiescent()
@@ -1325,6 +1337,7 @@ async def supervise_reader(
             interval_s=detect_rotation_interval_s,
             skip_cascade_ids=skip_cascade_ids,
             on_rotation=_on_rotation,
+            open_turn=lambda: state.last_user_step if state.turn_active else None,
             on_quiescent=_close_turn_if_stranded,
         ),
         name="antigravity-rotation-detector",
@@ -1474,6 +1487,7 @@ class _ReaderState:
     delta_chunks: dict[int, int] = field(default_factory=dict)
     reasoning_prefixes: dict[int, str] = field(default_factory=dict)
     turn_active: bool = False
+    last_user_step: _StepKey | None = None
     posted_model_enum: str | None = None
     model_catalog: dict[str, object] | None = None
     port: int = 0
@@ -1699,6 +1713,8 @@ async def _process_committed_step(
     """
     key = _step_key(step)
     if key not in state.seen:
+        if _is_user_turn_step(step):
+            state.last_user_step = key
         if _is_settled(step):
             state.seen.add(key)
         # Close any live block for this step BEFORE its committed item. Done

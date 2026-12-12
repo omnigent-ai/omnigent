@@ -20,7 +20,7 @@ a TUI-typed turn as a real ``CORTEX_STEP_TYPE_USER_INPUT`` step (what the read
 driver keys on); the careful inject (draft-clear + bracketed paste +
 footer-verified submit) handles the attended-TUI race. RPC remains the
 read/control transport only (``StreamAgentStateUpdates`` /
-``GetAllCascadeTrajectories`` / ``CancelCascadeSteps`` /
+``GetAllCascadeTrajectories`` / ``CancelCascadeInvocation`` /
 ``HandleCascadeUserInteraction``). The same path serves mid-turn steering.
 
 Because agy owns its own model loop and emits output via the read path, this
@@ -62,6 +62,8 @@ import os
 from collections.abc import AsyncIterator
 from pathlib import Path
 
+import httpx
+
 from omnigent.harnesses.antigravity_native.bridge import (
     ANTIGRAVITY_NATIVE_BRIDGE_DIR_ENV_VAR,
     ANTIGRAVITY_NATIVE_REQUEST_SESSION_ID_ENV_VAR,
@@ -70,7 +72,9 @@ from omnigent.harnesses.antigravity_native.bridge import (
     read_bridge_state,
 )
 from omnigent.harnesses.antigravity_native.rpc import (
-    cancel_cascade_steps,
+    cancel_cascade_invocation,
+    get_all_cascade_trajectories,
+    get_trajectory_steps,
     resolve_language_server_port,
 )
 from omnigent.inner.executor import (
@@ -145,22 +149,10 @@ class AntigravityNativeExecutor(Executor):
 
     async def interrupt_session(self, session_key: str) -> bool:
         """
-        Interrupt the active native Antigravity turn via ``CancelCascadeSteps``.
+        Interrupt this session's native foreground generation.
 
-        Resolves the cascade id from bridge state (the cascade id IS the
-        conversation id), discovers agy's connect-RPC port, and asks agy to
-        cancel the running cascade
-        (:func:`omnigent.harnesses.antigravity_native.rpc.cancel_cascade_steps`).
-
-        .. note:: **Scope — RUNNING cascades only (live-verified, C3).**
-           ``CancelCascadeSteps`` stops an in-flight (generating) cascade — the
-           case this serves: the user hits stop during generation. It is a
-           **NO-OP on a step that is WAITING for a user interaction**
-           (ask-question / command-permission): agy returns HTTP 200 but the
-           WAITING step does not transition. A WAITING step is unblocked by
-           delivering a DENY through the interaction bridge
-           (:mod:`omnigent.harnesses.antigravity_native.interactions`), NOT here — this
-           method deliberately does not attempt to handle that case.
+        The native interaction bridge owns approval decisions. Interrupt requests
+        leave pending interactions and background tasks in place.
 
         :param session_key: Adapter session key. Unused; the native bridge is
             per conversation.
@@ -170,28 +162,10 @@ class AntigravityNativeExecutor(Executor):
             failed.
         """
         del session_key
-        state = await asyncio.to_thread(read_bridge_state, self._bridge_dir)
-        if state is None or not _session_is_active(state.session_id, self._request_session_id):
-            return False
-        cascade_id = state.conversation_id
-        # No live cascade exists before agy mints its real id, so never RPC the
-        # ``agy_conv_*`` placeholder.
-        if is_placeholder_conversation_id(cascade_id):
-            return False
-        port = await asyncio.to_thread(resolve_language_server_port, cascade_id)
-        if port is None:
-            _logger.warning(
-                "antigravity native interrupt: no connect-RPC port for conversation=%s",
-                cascade_id,
-            )
-            return False
-        cancelled = await asyncio.to_thread(cancel_cascade_steps, port, cascade_id)
-        _logger.info(
-            "antigravity native interrupt via CancelCascadeSteps: conversation=%s accepted=%s",
-            cascade_id,
-            cancelled,
+        accepted = await asyncio.to_thread(
+            interrupt_active_cascade, self._bridge_dir, self._request_session_id
         )
-        return cancelled
+        return accepted is True
 
     async def run_turn(
         self,
@@ -266,7 +240,7 @@ class AntigravityNativeExecutor(Executor):
         (draft-clear + bracketed paste + footer-verified submit) handles the
         attended-TUI race. RPC remains the read/control transport
         (``StreamAgentStateUpdates`` / ``GetAllCascadeTrajectories`` /
-        ``CancelCascadeSteps`` / ``HandleCascadeUserInteraction``).
+        ``CancelCascadeInvocation`` / ``HandleCascadeUserInteraction``).
 
         Unlike the RPC path, this needs no cascade id, port, or per-turn model
         resolution up front: the TUI owns its cascade and its selected model, and
@@ -302,6 +276,43 @@ class AntigravityNativeExecutor(Executor):
                 state.session_id,
             )
             return None
+
+
+def interrupt_active_cascade(bridge_dir: Path, request_session_id: str | None) -> bool | None:
+    """Cancel an owned running cascade. Return None before the native turn is bound."""
+    state = read_bridge_state(bridge_dir)
+    if state is None or is_placeholder_conversation_id(state.conversation_id):
+        return None
+    if not _session_is_active(state.session_id, request_session_id):
+        return False
+    cascade_id = state.conversation_id
+    port = resolve_language_server_port(cascade_id)
+    if port is None:
+        _logger.warning("No native Antigravity interrupt port for cascade=%s", cascade_id)
+        return False
+    try:
+        steps = get_trajectory_steps(port, cascade_id)
+        # Pending native approvals are answered by the interaction bridge.
+        if not steps or any(
+            not isinstance(step, dict)
+            or not isinstance(step.get("status"), str)
+            or step["status"] == "CORTEX_STEP_STATUS_WAITING"
+            for step in steps
+        ):
+            return False
+        summaries = get_all_cascade_trajectories(port).get("trajectorySummaries")
+    except (httpx.HTTPError, ValueError):
+        _logger.warning(
+            "Could not read native Antigravity turn to interrupt: session=%s",
+            state.session_id,
+            exc_info=True,
+        )
+        return False
+    summary = summaries.get(cascade_id) if isinstance(summaries, dict) else None
+    if not isinstance(summary, dict) or summary.get("status") != "CASCADE_RUN_STATUS_RUNNING":
+        return False
+    # A fork or /clear can transfer the bridge while native discovery is in flight.
+    return read_bridge_state(bridge_dir) == state and cancel_cascade_invocation(port, cascade_id)
 
 
 def _bridge_dir_from_env() -> Path:

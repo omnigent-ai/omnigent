@@ -12080,6 +12080,15 @@ async def _session_labels_for_runner_spawn(
         ``"conv_abc123"``.
     :returns: String label mapping. Empty on lookup failure.
     """
+    return await _fetch_session_labels(server_client=server_client, session_id=session_id) or {}
+
+
+async def _fetch_session_labels(
+    *,
+    server_client: httpx.AsyncClient,
+    session_id: str,
+) -> dict[str, str] | None:
+    """Fetch the session's labels, returning None if ownership cannot be resolved."""
     from omnigent.inner.databricks_executor import DatabricksAuthError
 
     path = f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}/labels"
@@ -12095,7 +12104,7 @@ async def _session_labels_for_runner_spawn(
             type(exc).__name__,
             extra={"session_id": session_id},
         )
-        return {}
+        return None
     except (httpx.HTTPError, DatabricksAuthError) as exc:
         # DatabricksAuthError: the host credential service couldn't sign the
         # request. Like any other lookup failure, that must not fail the turn.
@@ -12105,7 +12114,7 @@ async def _session_labels_for_runner_spawn(
             type(exc).__name__,
             extra={"session_id": session_id},
         )
-        return {}
+        return None
     if resp.status_code != 200:
         _logger.warning(
             "Failed to resolve session labels; session=%s status=%s",
@@ -12113,9 +12122,9 @@ async def _session_labels_for_runner_spawn(
             resp.status_code,
             extra={"session_id": session_id},
         )
-        return {}
+        return None
     try:
-        labels = resp.json().get("labels")
+        body = resp.json()
     except ValueError:
         # A 200 with a non-JSON body (e.g. an empty response from the
         # Databricks Apps proxy when the server event loop is starved,
@@ -12128,9 +12137,10 @@ async def _session_labels_for_runner_spawn(
             resp.status_code,
             extra={"session_id": session_id},
         )
-        return {}
+        return None
+    labels = body.get("labels") if isinstance(body, dict) else None
     if not isinstance(labels, dict):
-        return {}
+        return None
     return {str(key): str(value) for key, value in labels.items()}
 
 
