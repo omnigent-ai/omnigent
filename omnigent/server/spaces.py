@@ -498,8 +498,10 @@ def create_spaces_router(
             flag_on_since[0] = clock()
             owns = ownership.owns(space_id)
             if owns is False:
+                # The refusal still drops every cached space: the flag just came on here.
                 return _OwnerDecision(
-                    drop=owner_cache.drop_space, routing_key=_routing_key(space_id)
+                    drop=lambda _space_id: owner_cache.drop_all(),
+                    routing_key=_routing_key(space_id),
                 )
             return _OwnerDecision(
                 drop=lambda _space_id: owner_cache.drop_all(),
