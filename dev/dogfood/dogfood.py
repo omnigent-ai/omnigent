@@ -936,12 +936,24 @@ def do_rollback(config: Config, runner: Runner, environ: Mapping[str, str]) -> i
         return 0 if healthy else 1
 
 
+RELEASE_NAME = re.compile(r"[0-9a-f]{12}")
+
+
+def built_releases(config: Config) -> list[Path]:
+    """The releases dogfood built; anything else under ``releases/`` is left alone."""
+    if not config.releases.exists():
+        return []
+    return [
+        path
+        for path in config.releases.iterdir()
+        if RELEASE_NAME.fullmatch(path.name)
+        and not path.is_symlink()
+        and (path / READY_MARKER).is_file()
+    ]
+
+
 def prune(config: Config, runner: Runner) -> None:
-    releases = (
-        [path for path in config.releases.iterdir() if path.is_dir()]
-        if config.releases.exists()
-        else []
-    )
+    releases = built_releases(config)
     protected = [resolve_link(config.current), resolve_link(config.previous)]
     for path in releases_to_prune(releases, config.keep, protected):
         runner.say(f"pruning release {path.name}")

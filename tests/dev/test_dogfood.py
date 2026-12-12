@@ -625,3 +625,24 @@ def test_a_stop_signal_mid_switch_puts_both_links_back(system, tmp_path, monkeyp
     assert stopped.value.code == 128 + signal.SIGTERM
     assert links(system.config) == ("a", "z")
     assert signal.getsignal(signal.SIGTERM) is handler
+
+
+def test_prune_deletes_only_releases_dogfood_built(system, tmp_path) -> None:
+    install(system, tmp_path, "a")
+    assert update(system, tmp_path, "b") == 0
+    releases = system.config.releases
+    (releases / "photos").mkdir()
+    (releases / "photos" / "keep.txt").write_text("mine")
+    (releases / "0123456789ab").mkdir()
+    for path in (releases / "photos", releases / "0123456789ab"):
+        os.utime(path, (0, 0))
+
+    assert update(system, tmp_path, "c") == 0
+
+    assert sorted(path.name for path in releases.iterdir()) == [
+        "0123456789ab",
+        "b" * 12,
+        "c" * 12,
+        "photos",
+    ]
+    assert (releases / "photos" / "keep.txt").read_text() == "mine"

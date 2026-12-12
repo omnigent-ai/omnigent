@@ -86,6 +86,7 @@ passed with `--setenv=NAME`, never tokens. Add other names with
    Stopping the update's unit (`systemctl --user stop`, or logging out without
    linger) mid-switch puts both links back too.
 6. Deletes releases beyond `OMNIGENT_DOGFOOD_KEEP`, never `current` or `previous`.
+   It deletes only the `releases/<sha12>` directories it built, nothing else there.
 
 ## Restarts and running sessions
 
