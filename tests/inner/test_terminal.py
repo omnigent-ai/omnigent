@@ -9,6 +9,7 @@ import logging
 import os
 import shlex
 import shutil
+import socket
 import ssl
 import stat
 import subprocess
@@ -3956,19 +3957,39 @@ def test_reap_orphaned_terminals_reaps_only_dead_owner_dirs(
     assert unmarked_dir.exists()
 
 
+@pytest.mark.parametrize(
+    ("platform", "socket_parent", "candidate_kind", "expected_reaped"),
+    [
+        pytest.param("linux", ".", "socket", 1, id="legacy"),
+        pytest.param("linux", "control", "socket", 1, id="isolated"),
+        pytest.param("linux", ".", "symlink", 0, id="legacy-symlink"),
+        pytest.param("linux", "control", "symlink", 1, id="isolated-legacy-symlink"),
+        pytest.param("linux", ".", "file", 0, id="legacy-file"),
+        pytest.param("linux", "control", "legacy-socket", 1, id="isolated-legacy-socket"),
+        pytest.param("darwin", ".", "socket", 1, id="darwin-planted-control"),
+    ],
+)
 def test_reap_orphaned_terminals_kills_server_for_dead_owner_socket(
-    tmp_path: Path,
+    short_tmp_parent: Path,
     monkeypatch: pytest.MonkeyPatch,
+    platform: str,
+    socket_parent: str,
+    candidate_kind: str,
+    expected_reaped: int,
 ) -> None:
     """
-    A dead-owner instance with a socket gets ``tmux kill-server``.
+    Guard socket provenance across layouts, including planted legacy paths after socket removal.
 
     Removing the dir alone leaves the detached tmux server running on
     the unlinked socket — the actual resource leak — so the sweep must
     issue ``kill-server`` against that socket before deleting.
 
-    :param tmp_path: Fake temp root the sweep scans.
+    :param short_tmp_parent: Short fake temp root that fits Unix socket paths.
     :param monkeypatch: Pytest monkeypatch fixture.
+    :param platform: Host platform that determines which socket layouts are possible.
+    :param socket_parent: Persistent socket layout of the instance.
+    :param candidate_kind: Socket or untrusted replacement to place in the instance.
+    :param expected_reaped: Number of instance directories safe to remove.
     :returns: None.
     """
     kill_calls: list[list[str]] = []
@@ -3978,28 +3999,44 @@ def test_reap_orphaned_terminals_kills_server_for_dead_owner_socket(
         kill_calls.append(list(argv))
         return SimpleNamespace(returncode=0)
 
-    monkeypatch.setattr(terminal_mod, "_terminals_tmp_root", lambda: tmp_path)
+    monkeypatch.setattr(terminal_mod, "_terminals_tmp_root", lambda: short_tmp_parent)
     monkeypatch.setattr(terminal_mod, "_tmux_available", lambda: True)
     monkeypatch.setattr(
         terminal_mod,
         "subprocess",
         SimpleNamespace(run=_record_run, TimeoutExpired=TimeoutError),
     )
-    dead_dir = _write_instance_dir(tmp_path, "omnigent-terminal-dead2", _dead_pid())
-    socket_path = dead_dir / "tmux.sock"
-    socket_path.touch()
+    dead_dir = _write_instance_dir(short_tmp_parent, "omnigent-terminal-dead2", _dead_pid())
+    if platform == "darwin":
+        (dead_dir / "control").mkdir()
+    socket_path = dead_dir / socket_parent / "tmux.sock"
+    socket_path.parent.mkdir(exist_ok=True)
+    with socket.socket(socket.AF_UNIX) as server:
+        if candidate_kind == "socket":
+            server.bind(str(socket_path))
+        elif candidate_kind == "file":
+            socket_path.touch()
+        else:
+            candidate_path = dead_dir / "tmux.sock"
+            if candidate_kind == "symlink":
+                peer_socket = short_tmp_parent / "peer.sock"
+                server.bind(str(peer_socket))
+                candidate_path.symlink_to(peer_socket)
+            else:
+                server.bind(str(candidate_path))
 
-    reaped = terminal_mod.reap_orphaned_terminals()
+        monkeypatch.setattr(sys, "platform", platform)
+        reaped = terminal_mod.reap_orphaned_terminals()
 
-    assert reaped == 1
-    assert not dead_dir.exists()
-    # kill-server targeted exactly this instance's socket; a missing
-    # call means the tmux server (the real leak) survives dir removal.
-    assert kill_calls == [["tmux", "-S", str(socket_path), "kill-server"]]
+    assert reaped == expected_reaped
+    assert dead_dir.exists() is (expected_reaped == 0)
+    assert kill_calls == (
+        [["tmux", "-S", str(socket_path), "kill-server"]] if candidate_kind == "socket" else []
+    )
 
 
 def test_reap_orphaned_terminals_logs_what_it_killed(
-    tmp_path: Path,
+    short_tmp_parent: Path,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -4009,12 +4046,12 @@ def test_reap_orphaned_terminals_logs_what_it_killed(
     "no server running on <socket>" exit, so a reaped terminal can be
     tied to the session it failed rather than read as an unexplained loss.
 
-    :param tmp_path: Fake temp root the sweep scans.
+    :param short_tmp_parent: Short fake temp root that fits Unix socket paths.
     :param monkeypatch: Pytest monkeypatch fixture.
     :param caplog: Captures emitted log records.
     :returns: None.
     """
-    monkeypatch.setattr(terminal_mod, "_terminals_tmp_root", lambda: tmp_path)
+    monkeypatch.setattr(terminal_mod, "_terminals_tmp_root", lambda: short_tmp_parent)
     monkeypatch.setattr(terminal_mod, "_tmux_available", lambda: True)
     monkeypatch.setattr(
         terminal_mod,
@@ -4024,12 +4061,12 @@ def test_reap_orphaned_terminals_logs_what_it_killed(
         ),
     )
     dead_pid = _dead_pid()
-    dead_dir = _write_instance_dir(tmp_path, "omnigent-terminal-dead3", dead_pid)
+    dead_dir = _write_instance_dir(short_tmp_parent, "omnigent-terminal-dead3", dead_pid)
     socket_path = dead_dir / "tmux.sock"
-    socket_path.touch()
-
-    with caplog.at_level(logging.WARNING, logger=terminal_mod.logger.name):
-        assert terminal_mod.reap_orphaned_terminals() == 1
+    with socket.socket(socket.AF_UNIX) as server:
+        server.bind(str(socket_path))
+        with caplog.at_level(logging.WARNING, logger=terminal_mod.logger.name):
+            assert terminal_mod.reap_orphaned_terminals() == 1
 
     reap_logs = [r.getMessage() for r in caplog.records if "orphan sweep reaped" in r.getMessage()]
     assert len(reap_logs) == 1
@@ -4087,28 +4124,27 @@ def test_reap_orphaned_terminals_logs_reap_when_socket_is_already_gone(
     sys.platform not in ("linux", "darwin"),
     reason="sandbox backends only resolve on Linux (bwrap) or macOS (seatbelt)",
 )
+@pytest.mark.parametrize("symlinked_tools", [False, True], ids=["system-bin", "symlinked-bin"])
 def test_create_terminal_instance_denies_control_socket_but_keeps_private_dir_writable(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    symlinked_tools: bool,
 ) -> None:
-    """
-    A sandboxed terminal keeps its ``private_dir`` writable yet denies
-    the pane access to the tmux control socket inside it.
-
-    The socket must stay at ``private_dir/tmux.sock`` so the
-    orphan-reaper (which kills ``<instance-dir>/tmux.sock``) still
-    works, and ``private_dir`` must remain a write root so a forked
-    workspace is usable. The escape is closed instead by adding the
-    socket to ``deny_unix_socket_paths`` — bwrap masks it with
-    /dev/null and seatbelt emits a unix-socket deny. We assert all
-    three facts on the resolved policy at once because they are
-    co-dependent: dropping any one re-opens the escape or breaks
-    usability.
-    """
-    import shutil
-
-    # Construction enforces tmux compatibility but does not launch tmux.
+    """Guard socket isolation and resolved tool grants without hiding writable terminal state."""
     monkeypatch.setattr(terminal_mod, "_require_supported_tmux", lambda: None)
+    tool_bin = tmp_path / "bin"
+    tool_bin.mkdir()
+    real_bin = tmp_path / "runtime"
+    real_bin.mkdir()
+    executable_paths = []
+    for tool in ("git", "gh", "claude", "codex"):
+        executable = (real_bin if symlinked_tools else tool_bin) / tool
+        executable.write_text("#!/bin/sh\nexit 0\n")
+        executable.chmod(0o755)
+        if symlinked_tools:
+            (tool_bin / tool).symlink_to(executable)
+        executable_paths.append(executable)
+    monkeypatch.setenv("PATH", f"{tool_bin}{os.pathsep}{os.environ['PATH']}")
 
     backend_type = "linux_bwrap" if sys.platform == "linux" else "darwin_seatbelt"
     spec = TerminalEnvSpec(
@@ -4123,10 +4159,12 @@ def test_create_terminal_instance_denies_control_socket_but_keeps_private_dir_wr
     result = create_terminal_instance(name="bash", session_key="s1", spec=spec)
     instance = result.instance
     try:
-        assert instance.socket_path.parent == instance.private_dir, (
-            "socket must live inside private_dir so reap_orphaned_terminals "
-            "(which kills <instance-dir>/tmux.sock) can still reach it"
+        expected_socket_dir = (
+            instance.private_dir / "control"
+            if backend_type == "linux_bwrap"
+            else instance.private_dir
         )
+        assert instance.socket_path.parent == expected_socket_dir
         policy = instance.sandbox_policy
         assert policy is not None and policy.active, "expected an active sandbox policy"
 
@@ -4142,6 +4180,13 @@ def test_create_terminal_instance_denies_control_socket_but_keeps_private_dir_wr
             "private_dir dropped from write roots — a forked workspace would "
             "become read-only inside the pane"
         )
+        if backend_type == "linux_bwrap":
+            assert policy.mask_paths is not None
+            assert expected_socket_dir in policy.mask_paths
+            assert policy.read_roots is not None
+            assert set(executable_paths).issubset(policy.read_roots)
+            assert tool_bin not in policy.read_roots
+            assert real_bin not in policy.read_roots
     finally:
         shutil.rmtree(instance.private_dir, ignore_errors=True)
 
@@ -4505,7 +4550,7 @@ async def test_terminal_model_relay_rejects_missing_or_wrong_placeholder(
     monkeypatch: pytest.MonkeyPatch,
     terminal_proxy_ca: None,
 ) -> None:
-    """A terminal's unauthenticated proxy port cannot resolve model credentials alone."""
+    """Proxy authentication does not replace the model placeholder requirement."""
     credential = Mock(return_value="parent-only-key")
     access = ClaudeModelAccess("https://model.test", "x-api-key", credential)
     instance = TerminalInstance(
@@ -4545,6 +4590,20 @@ async def test_terminal_model_relay_rejects_missing_or_wrong_placeholder(
         trust = ssl.create_default_context(cafile=str(handle.ca_bundle_path))
         async with httpx.AsyncClient(
             proxy=f"http://127.0.0.1:{handle.relay_port}",
+            verify=trust,
+            trust_env=False,
+            timeout=5,
+        ) as client:
+            with pytest.raises(httpx.ProxyError, match="407"):
+                await client.post(
+                    "https://model.test/v1/messages",
+                    json={"model": "claude-test", "messages": []},
+                    headers={"x-api-key": access.placeholder},
+                )
+        assert instance._target_environment_path is not None
+        target_environment = json.loads(instance._target_environment_path.read_text())
+        async with httpx.AsyncClient(
+            proxy=target_environment["overrides"]["HTTPS_PROXY"],
             verify=trust,
             trust_env=False,
             timeout=5,

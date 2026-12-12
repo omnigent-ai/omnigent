@@ -49,12 +49,15 @@ from ._subprocess_lifecycle import await_cleanup_task
 from .agent_env import strip_desktop_session_env
 from .claude_gateway_shim import gateway_body_transform
 from .claude_model_access import ClaudeModelAccess
+from .credential_proxy import prepare_credential_proxy_runtime
 from .datamodel import OSEnvSandboxSpec, OSEnvSpec, TerminalEnvSpec
 from .egress import EgressProxyHandle, apply_egress_env, start_egress_proxy
 from .git_ssh import GitSshBroker, apply_git_ssh_env, start_git_ssh_broker
 from .os_env import (
     OSEnvironment,
+    _build_credential_proxy_parent_env,
     _copy_tree,
+    _write_credential_proxy_files,
     build_helper_env,
     create_os_environment,
 )
@@ -1044,8 +1047,21 @@ def reap_orphaned_terminals() -> int:
         claim = owner_claim.read_owner_claim(entry)
         if claim is None or not owner_claim.owner_is_gone(claim, process_alive=_process_alive):
             continue
-        socket_path = entry / "tmux.sock"
-        had_socket = socket_path.exists()
+        control_dir = entry / "control"
+        # Only linux_bwrap isolates control; seatbelt and jobobject use the legacy socket.
+        # On Linux, control is masked from sandboxed panes, so they cannot plant it.
+        isolated_layout = sys.platform.startswith("linux") and control_dir.is_dir()
+        socket_path = (control_dir if isolated_layout else entry) / "tmux.sock"
+        try:
+            socket_info = socket_path.lstat()
+        except FileNotFoundError:
+            had_socket = False
+        except OSError:
+            continue
+        else:
+            if not stat.S_ISSOCK(socket_info.st_mode):
+                continue
+            had_socket = True
         if had_socket:
             try:
                 result = subprocess.run(
@@ -1257,6 +1273,7 @@ class TerminalInstance:
     # Unix socket don't outlive the terminal.
     _egress_handle: EgressProxyHandle | None = field(default=None, repr=False)
     _egress_tmpdir: Path | None = field(default=None, repr=False)
+    _target_environment_path: Path | None = field(default=None, init=False, repr=False)
     _git_ssh_broker: GitSshBroker | None = field(default=None, repr=False)
     _git_ssh_tmpdir: Path | None = field(default=None, repr=False)
     _tcp_egress_broker: TcpEgressBroker | None = field(default=None, repr=False)
@@ -1817,7 +1834,17 @@ class TerminalInstance:
     async def _create_exec_launcher(
         self, cli_path: str, policy: SandboxPolicy, *, cwd: str | None = None
     ) -> str:
-        if cwd is None:
+        if self._target_environment_path is not None:
+            build_task = asyncio.create_task(
+                asyncio.to_thread(
+                    create_exec_launcher,
+                    cli_path,
+                    policy,
+                    cwd=cwd,
+                    target_environment_path=str(self._target_environment_path),
+                )
+            )
+        elif cwd is None:
             build_task = asyncio.create_task(
                 asyncio.to_thread(create_exec_launcher, cli_path, policy)
             )
@@ -1903,6 +1930,8 @@ class TerminalInstance:
         sandbox_for_launcher: SandboxPolicy | None = self.sandbox_policy
         if sandbox_for_launcher is not None and sandbox_for_launcher.active:
             env = strip_desktop_session_env(env)
+            if sandbox_for_launcher.credential_proxy is not None and not self.egress_rules:
+                raise ValueError("Terminal credential proxy requires explicit egress rules")
             if self.egress_rules or self.model_access is not None:
                 bootstrap_task = asyncio.create_task(
                     asyncio.to_thread(self._bootstrap_egress_proxy, sandbox_for_launcher, env)
@@ -2178,6 +2207,21 @@ class TerminalInstance:
         """
         assert self.egress_rules or self.model_access is not None
         self._egress_tmpdir = create_private_tmpdir()
+        credential_runtime = None
+        if sandbox.credential_proxy is not None:
+            credential_runtime = prepare_credential_proxy_runtime(
+                sandbox.credential_proxy,
+                parent_env=_build_credential_proxy_parent_env(
+                    helper_env=env,
+                    parent_env=os.environ,
+                    spec=sandbox.credential_proxy,
+                ),
+                sandbox=sandbox,
+                cwd=Path(self.launch_cwd or os.getcwd()),
+            )
+            for entry in sandbox.credential_proxy.entries:
+                if entry.source.kind == "env" and entry.source.env:
+                    env.pop(entry.source.env, None)
         if self.model_access is not None:
             sandbox = self.model_access.protect_sources(
                 sandbox, Path(self.launch_cwd or os.getcwd())
@@ -2185,6 +2229,11 @@ class TerminalInstance:
             home = self._egress_tmpdir / "home"
             (home / ".claude").mkdir(parents=True)
             self.model_access.worker_environment(env, home)
+        if credential_runtime is not None:
+            env.update(credential_runtime.helper_env_updates)
+            _write_credential_proxy_files(
+                env, credential_runtime.sandbox_files, self._egress_tmpdir
+            )
         # Add the scratch tmpdir to write_roots BEFORE encoding the
         # policy into the launcher. Without this, bwrap won't bind
         # the tmpdir into the namespace and the CA bundle /
@@ -2195,16 +2244,10 @@ class TerminalInstance:
             rules=self.egress_rules or [],
             tmpdir=self._egress_tmpdir,
             allow_private_destinations=self.egress_allow_private_destinations,
-            # Terminal path uses ``require_auth=False``: tmux closes
-            # inherited FDs before exec, so we have no out-of-band
-            # channel for a Proxy-Authorization token. Embedding the
-            # token in HTTP_PROXY (the alternative) would leak it via
-            # ``ps -E`` on every shell child anyway. The relay's
-            # other defenses (random ephemeral port, default-deny on
-            # private destinations, allow-list per :attr:`egress_rules`)
-            # still apply; see the controller's docstring for the
-            # full trade-off discussion.
-            require_auth=False,
+            require_auth=True,
+            credential_rewrites=credential_runtime.rewrites
+            if credential_runtime is not None
+            else None,
             model_access=self.model_access,
             request_body_transform=gateway_body_transform(self.model_access.base_url)
             if self.model_access is not None
@@ -2216,6 +2259,22 @@ class TerminalInstance:
             ca_bundle_path=self._egress_handle.ca_bundle_path,
             auth_token=None,
         )
+        target_overrides: dict[str, str] = {}
+        apply_egress_env(
+            target_overrides,
+            relay_port=self._egress_handle.relay_port,
+            ca_bundle_path=self._egress_handle.ca_bundle_path,
+            auth_token=self._egress_handle.auth_token,
+        )
+        self._target_environment_path = self._egress_tmpdir / "target-environment.json"
+        descriptor = os.open(
+            self._target_environment_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600
+        )
+        with os.fdopen(descriptor, "w", encoding="utf-8") as target_environment:
+            json.dump(
+                {"inherit": True, "unset": [], "variables": {}, "overrides": target_overrides},
+                target_environment,
+            )
         return replace(
             sandbox,
             allow_network=False,
@@ -2284,6 +2343,7 @@ class TerminalInstance:
         if self._egress_tmpdir is not None:
             cleanup_private_tmpdir(self._egress_tmpdir)
             self._egress_tmpdir = None
+        self._target_environment_path = None
         self._stop_git_ssh()
         self._stop_tcp_egress()
 
@@ -3402,6 +3462,19 @@ def create_terminal_instance(
                 if sandbox.active:
                     if os_env is not None:
                         os_env.prepare_sandbox(sandbox)
+                    if sandbox.backend_type == "linux_bwrap":
+                        control_dir = private_dir / "control"
+                        control_dir.mkdir(mode=0o700)
+                        socket_path = control_dir / "tmux.sock"
+                        sandbox = replace(
+                            sandbox, mask_paths=[*(sandbox.mask_paths or []), control_dir]
+                        )
+                        executable_paths = [
+                            Path(os.path.realpath(executable))
+                            for tool in ("git", "gh", "claude", "codex")
+                            if (executable := shutil.which(tool)) is not None
+                        ]
+                        sandbox = with_additional_read_roots(sandbox, executable_paths)
                     # Add the private dir to write roots so a forked working
                     # tree (``private_dir/root``) and the instance dir stay
                     # writable inside the pane.
