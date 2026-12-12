@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import time
 import uuid
 from collections.abc import Callable
 from contextlib import suppress
@@ -399,7 +400,7 @@ def pause_unbound_manager(
         if loaded is not None and binding is not None:
             loaded["binding"] = binding.payload
         if binding is not None and binding.payload.get("manager_candidate_task_id") == task.id:
-            return _candidate_preflight(factory, task, target, binding.payload)
+            return _candidate_preflight(factory, tasks, task, target, binding.payload)
 
         if binding is not None and binding.payload.get("v") == 1:
             generated = (
@@ -451,13 +452,38 @@ def pause_unbound_manager(
 
 
 def _candidate_preflight(
-    factory: FactoryRuntime, task: ScheduledTask, target: tuple[str, str], payload: dict[str, Any]
+    factory: FactoryRuntime,
+    tasks: ScheduledTaskStore,
+    task: ScheduledTask,
+    target: tuple[str, str],
+    payload: dict[str, Any],
 ) -> str | None:
-    """Hold a replacement's start during a link change; remove one its link no longer wants."""
+    """Hold a replacement's start during a link change; remove one its link no longer wants.
+
+    A bound replacement with no start still running ended without its swap, such as after a
+    restart; it is swapped in or removed here, before any prompt can reach it.
+    """
+    from omnigent.server.scheduled.run_reconciler import STALE_RUN_MAX_AGE_SECONDS
+
     if payload.get("manager_operation") is not None:
         return "The Slack link is being changed; polling is held."
     problem = _binding_problem(factory, task, payload, target)
     if problem is None:
+        conversation = factory.conversation_store
+        conv = (
+            conversation.get_conversation(task.session_id)
+            if conversation and task.session_id
+            else None
+        )
+        if conv is not None and conv.host_id is not None:
+            now = int(time.time())
+            in_flight = tasks.get_in_flight_run_for_conversation(
+                conv.id, now=now, running_since=now - STALE_RUN_MAX_AGE_SECONDS
+            )
+            if in_flight is None:
+                if adopt_candidate(factory, target[0], target[1], task.id):
+                    return "The Slack manager's replacement took over; this run was skipped."
+                return "The Slack manager's replacement was not activated; it was removed."
         return None
     try:
         with manager_operation(factory.beta, target[0], target[1], deleting=True):
@@ -770,7 +796,8 @@ def cleanup_pending_manager(
         _require_owner(snapshot, actor)
     if snapshot is not None:
         # Stop the displaced watcher's sandbox before its task goes; a failure keeps it pending.
-        teardown_automation_sandbox(factory, snapshot)
+        # A pending watcher was link-created when it was displaced; the pending record shows it.
+        teardown_link_sandbox(factory, snapshot, {"created_manager_task_id": task_id}, target)
     if clear:
         _require_repair_operation(
             factory, project_id, binding_id, payload.get("manager_operation")
@@ -1410,6 +1437,7 @@ def adopt_candidate(
             or payload.get("manager_candidate_task_id") != candidate_id
             or payload.get("manager_operation") is not None
             or payload.get("desired_state", "active") != "active"
+            or _usable_manager_session(factory, candidate) is None
         ):
             raise OmnigentError("The Slack link changed; retry", code=ErrorCode.CONFLICT)
         swap, _carried = _swap_in_candidate(
@@ -1462,6 +1490,15 @@ def give_up_candidate(
         reason=reason,
     )
     return True
+
+
+def teardown_link_sandbox(
+    factory: FactoryRuntime, task: ScheduledTask, payload: dict[str, Any], target: tuple[str, str]
+) -> None:
+    """Stop a watcher's sandbox only if this link created the watcher for its own target."""
+    if payload.get("created_manager_task_id") != task.id or factory_target(task.prompt) != target:
+        return
+    teardown_automation_sandbox(factory, task)
 
 
 def teardown_automation_sandbox(factory: FactoryRuntime, task: ScheduledTask) -> None:

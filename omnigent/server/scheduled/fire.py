@@ -88,6 +88,7 @@ from omnigent.entities.workflow import Workflow
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.slack_manager_fire import (
     MAX_FIRST_START_ATTEMPTS,
+    _lazy_start_factory,
     adopt_replacement,
     clear_manager_checkpoint_after_send,
     clear_manager_initializing,
@@ -1449,8 +1450,9 @@ async def _release_replaceable_session(deps: FireDeps, task: ScheduledTask) -> S
     if (
         conv is not None
         and factory_target(task.prompt) is not None
-        and (conv.host_id is None or await is_candidate_fire(deps.app_state, task))
+        and _lazy_start_factory(deps.app_state) is not None
         and await asyncio.to_thread(_active_attach_run, deps, conv.id) is not None
+        and (conv.host_id is None or await is_candidate_fire(deps.app_state, task))
     ):
         # A poll during a manager's start leaves its session for that start to bind.
         raise _CannotLaunchScheduledFire(
