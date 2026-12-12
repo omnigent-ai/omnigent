@@ -1166,7 +1166,8 @@ into a project. Settings → Appearance → Sidebar → Nested agents → In the
 session title replaces a desktop family's title with a tree menu for switching
 members and adding a **New nested agent**. Its row details follow sidebar
 Property visibility. The rename shortcut still works, and phones keep nested
-agents in the sidebar. Sub-agent sessions hide owner-only
+agents in the sidebar. Unsent nested-agent drafts stay in the sidebar for
+resuming or **Delete draft**, regardless of placement. Sub-agent sessions hide owner-only
 actions. On phones, the sidebar toggle has a circular glass surface; host,
 harness/model, background tasks, and session actions share the top-right glass
 group. Buttons are 44px tall with 20px icons. These surfaces use the shared

@@ -5,8 +5,8 @@ import { PINNED_LABEL_KEY } from "./sessionListCache";
 export type CollapsedSessionFamilies = Pick<ReadonlySet<string>, "has">;
 
 /**
- * Every family lists only its head, for nested agents switched from the session title.
- * The head then stands in for an open nested agent in the sidebar.
+ * Persisted family members switch from the session title; local drafts keep their
+ * sidebar navigation and discard action. The head stands in for an open nested agent.
  */
 export const EVERY_SESSION_FAMILY_COLLAPSED: CollapsedSessionFamilies = { has: () => true };
 
@@ -55,7 +55,11 @@ export function orderSessionFamilies(
     const members = row.family ? families.get(row.family.id)! : [row];
     const collapsed = row.family && collapsedFamilies?.has(row.family.id);
     for (const member of members) {
-      if (!emitted.has(member.id) && (!collapsed || member === members[0])) result.push(member);
+      const retainDraft =
+        collapsedFamilies === EVERY_SESSION_FAMILY_COLLAPSED &&
+        (member.provisional || member.nested_draft_source_id !== undefined);
+      if (!emitted.has(member.id) && (!collapsed || member === members[0] || retainDraft))
+        result.push(member);
       emitted.add(member.id);
     }
   }
@@ -80,7 +84,9 @@ export function heldFolderRows(
     familyId,
   )!;
   if (!collapsedFamilies.has(familyId) || members[0] === open) return members;
-  return collapsedFamilies === EVERY_SESSION_FAMILY_COLLAPSED ? [members[0]] : [open];
+  return collapsedFamilies === EVERY_SESSION_FAMILY_COLLAPSED
+    ? orderSessionFamilies(members, collapsedFamilies)
+    : [open];
 }
 
 export function isIndentedSibling(row: Conversation): boolean {

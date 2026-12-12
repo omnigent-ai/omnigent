@@ -29,14 +29,18 @@ export function cachedSessionFamilyRows(
   const pinned =
     queryClient.getQueryData<PinnedConversationsResult>(PINNED_CONVERSATIONS_KEY)?.conversations ??
     NO_FAMILY;
-  const current = findCachedListRow(queryClient, id) ?? pinned.find((row) => row.id === id);
+  const current =
+    findCachedListRow(queryClient, id) ??
+    pinned.find((row) => row.id === id) ??
+    queryClient.getQueryData<Conversation | null>(["conversation-backfill", id]);
   const familyId = current?.family?.id;
-  if (!familyId) return NO_FAMILY;
+  if (!current || !familyId) return NO_FAMILY;
   const members = new Map<string, Conversation>();
   const include = (row: Conversation) => {
     if (row.family?.id !== familyId || members.has(row.id)) return;
     if (current?.archived || !row.archived || row.id === id) members.set(row.id, row);
   };
+  include(current);
   for (const root of LIST_ROW_QUERY_ROOTS) {
     const caches = queryClient.getQueriesData<ConversationsInfiniteData>({ queryKey: [root] });
     for (const [, data] of caches) {
@@ -63,6 +67,7 @@ export function useSessionFamilyRows(id: string | null): readonly Conversation[]
             const root = event.query.queryKey[0];
             if (
               root === PINNED_CONVERSATIONS_KEY[0] ||
+              (root === "conversation-backfill" && event.query.queryKey[1] === id) ||
               LIST_ROW_QUERY_ROOTS.some((listRoot) => listRoot === root)
             )
               onChange();

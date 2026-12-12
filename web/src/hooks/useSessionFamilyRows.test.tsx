@@ -66,3 +66,35 @@ it.each(["conversations", "project-sessions", "pinned-conversations"] as const)(
     client.clear();
   },
 );
+
+it("keeps an archived backfill member and its live peers reachable with fresh metadata", () => {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const family = { id: "family", representative_id: "parent", pinned: false };
+  const parent = wireListRow("parent", { family, created_at: 1 });
+  const nested = wireListRow("nested", { family, created_at: 2, archived: true });
+  client.setQueryData(["conversations"], {
+    pages: [{ data: [parent], has_more: false }],
+    pageParams: [undefined],
+  });
+  client.setQueryData(["conversation-backfill", nested.id], nested);
+  const { result, unmount } = renderHook(() => useSessionFamilyRows(nested.id), {
+    wrapper: ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={client}>{children}</QueryClientProvider>
+    ),
+  });
+  expect(result.current.map((row) => row.id)).toEqual(["parent", "nested"]);
+  act(() => {
+    client.setQueryData(["conversation-backfill", nested.id], {
+      ...nested,
+      git_branch: "feature",
+      host_id: "host-b",
+    });
+  });
+  expect(result.current[1]).toMatchObject({
+    archived: true,
+    git_branch: "feature",
+    host_id: "host-b",
+  });
+  unmount();
+  client.clear();
+});

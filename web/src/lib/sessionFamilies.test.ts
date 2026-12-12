@@ -69,5 +69,19 @@ describe("session families", () => {
     expect(ids(orderSessionFamilies(rows, EVERY_SESSION_FAMILY_COLLAPSED))).toEqual(["x", "a"]);
     expect(ids(heldFolderRows(rows, "b", EVERY_SESSION_FAMILY_COLLAPSED))).toEqual(["a"]);
     expect(ids(heldFolderRows(rows, "x", EVERY_SESSION_FAMILY_COLLAPSED))).toEqual(["x"]);
+    const draft = { ...member("temp:draft", 5), nested_draft_source_id: "a" };
+    const creating = { ...member("temp:creating", 6), provisional: true };
+    const withDrafts = [...rows, draft, creating];
+    expect(ids(orderSessionFamilies(withDrafts, EVERY_SESSION_FAMILY_COLLAPSED))).toEqual([
+      "x",
+      "a",
+      "temp:creating",
+      "temp:draft",
+    ]);
+    expect(ids(heldFolderRows(withDrafts, "b", EVERY_SESSION_FAMILY_COLLAPSED))).toEqual([
+      "a",
+      "temp:creating",
+      "temp:draft",
+    ]);
   });
 });
