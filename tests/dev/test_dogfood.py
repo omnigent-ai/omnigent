@@ -7,7 +7,7 @@ import plistlib
 import shlex
 import signal
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 
 import pytest
@@ -236,7 +236,7 @@ class FakeSystem:
         self.returncodes: dict[str, int] = {}
         self.launchd_loaded = 0
         self.commands: list[list[str]] = []
-        self.envs: list[dict[str, str]] = []
+        self.envs: list[Mapping[str, str] | None] = []
         self.restart_fails: set[str] = set()
         self.running_sessions: list[dict[str, object]] = []
         self.on_enable: Callable[[], None] | None = None
@@ -291,7 +291,7 @@ class FakeSystem:
     def __call__(self, argv, cwd=None, env=None, **kwargs):
         argv = [str(part) for part in argv]
         self.commands.append(argv)
-        self.envs.append(dict(env or {}))
+        self.envs.append(env)
         code, out = 0, ""
         if argv[0] == "git":
             if "clone" in argv:
@@ -646,3 +646,34 @@ def test_prune_deletes_only_releases_dogfood_built(system, tmp_path) -> None:
         "photos",
     ]
     assert (releases / "photos" / "keep.txt").read_text() == "mine"
+
+
+def test_a_shadow_checkout_on_pythonpath_never_stands_in_for_the_release(
+    system, tmp_path, monkeypatch
+) -> None:
+    shadow = tmp_path / "checkout"
+    (shadow / "omnigent").mkdir(parents=True)
+    (shadow / "omnigent" / "__init__.py").write_text("raise SystemExit('imported the checkout')\n")
+    monkeypatch.setenv("PYTHONPATH", str(shadow))
+    caller = environ_for(tmp_path, PYTHONPATH=str(shadow), PYTHONHOME=str(shadow))
+
+    assert dogfood.do_setup(system.config, runner(), caller) == 0
+
+    for env in (
+        dogfood.host_enable_environment(system.config, caller),
+        dogfood.build_environment(system.config, caller),
+        dogfood.detach_environment(system.config, caller),
+    ):
+        assert not {"PYTHONPATH", "PYTHONHOME"} & set(env)
+    index = next(i for i, argv in enumerate(system.commands) if "import omnigent.cli" in str(argv))
+    smoke, env = system.commands[index], system.envs[index]
+    assert env is not None and "PYTHONPATH" not in env
+    # Run the real smoke import with this interpreter: it must not import the shadow checkout.
+    probe = [sys.executable, *smoke[1:-1], "import omnigent; print(omnigent.__file__)"]
+    # subprocess.run is the fake here, so start the probe with Popen.
+    with dogfood.subprocess.Popen(
+        probe, env=env, cwd=tmp_path, text=True, stdout=-1, stderr=-1
+    ) as process:
+        origin, errors = process.communicate()
+    assert process.returncode == 0, errors
+    assert not origin.startswith(str(shadow))

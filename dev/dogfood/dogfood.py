@@ -249,14 +249,20 @@ ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 RUNNER_PASSTHROUGH_ENV = "OMNIGENT_RUNNER_ENV_PASSTHROUGH"
 
 
+def python_override(name: str) -> bool:
+    """``PYTHONPATH``, ``PYTHONHOME`` and the like would let another checkout stand in."""
+    return name.startswith("PYTHON") and name != "PYTHON_KEYRING_BACKEND"
+
+
 def caller_environment(environ: Mapping[str, str]) -> dict[str, str]:
-    """The caller's environment minus the calling session's own identity."""
+    """The caller's environment minus the calling session's identity and Python overrides."""
     return {
         key: value
         for key, value in environ.items()
         if ENV_NAME.fullmatch(key)
         and key not in SESSION_ENV_NAMES
         and (key == RUNNER_PASSTHROUGH_ENV or not key.startswith(SESSION_ENV_PREFIXES))
+        and not python_override(key)
         and "\n" not in value
         and "\x00" not in value
     }
@@ -523,9 +529,8 @@ def build_release(config: Config, sha: str, runner: Runner, environ: Mapping[str
         # A mirror index rewrites the registry URLs in uv.lock; keep the tree clean.
         runner.run(["git", "-C", release, "checkout", "--", "uv.lock"], check=False)
         python = release_python(release)
-        runner.run(
-            [python, "-P", "-c", "import omnigent.cli, omnigent.host.service_entry"], cwd=release
-        )
+        smoke = "import omnigent.cli, omnigent.host.service_entry"
+        runner.run([python, "-I", "-c", smoke], cwd=release, env=env)
         if config.ui:
             runner.run(
                 ["pnpm", "install", "--frozen-lockfile", "--filter", "web"], cwd=release, env=env

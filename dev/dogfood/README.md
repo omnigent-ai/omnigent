@@ -58,7 +58,10 @@ setup fails or you stop it (Ctrl-C) after switching `current`, it puts `current`
 `previous` back.
 
 Setup passes `omnigent host enable` the environment you ran it in. `host enable`
-keeps the variables it allows in the host unit, as when you run it yourself.
+keeps the variables it allows in the host unit, as when you run it yourself. The
+script drops `PYTHON*` variables such as `PYTHONPATH` and `PYTHONHOME` (except
+`PYTHON_KEYRING_BACKEND`) from every command it runs, so another checkout can't
+stand in for the release.
 Updates and rollbacks don't rewrite the unit: its ExecStart goes through `current`,
 so they only restart it, and the environment setup installed stays. Run setup again
 to change it.
