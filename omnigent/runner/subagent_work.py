@@ -25,6 +25,7 @@ from omnigent._wrapper_labels import ANTIGRAVITY_NATIVE_SUBAGENT_WRAPPER_VALUE, 
 from omnigent.debug_logging import runner_primary_session_id
 from omnigent.inner.executor import NativeTurnAcceptance
 from omnigent.native.native_coding_agents import native_coding_agent_for_harness
+from omnigent.runner.bounded_queue import INBOX_CAP, bounded_put
 from omnigent.runner.launch_failure import RUNNER_PROCESS_CRASH
 from omnigent.runner.policy_proxy import _ASK_GATE_DELIVERY_TIMEOUT
 from omnigent.util.json_types import JsonObject as _JsonObject
@@ -1116,6 +1117,35 @@ def _deliver_corrected_completion(
     return _deliver_subagent_completion(entry)
 
 
+def release_evicted_subagent_completion(item: _JsonObject) -> None:
+    """
+    Unregister a sub-agent completion that a full inbox pushed out unread.
+
+    Mirrors what draining it does, so the dispatch's output is not retained
+    after its inbox item is gone. A provisional launch failure is kept so the
+    child's real terminal edge can still replace it.
+
+    :param item: The evicted inbox payload.
+    :returns: None.
+    """
+    if item.get("type") != "sub_agent":
+        return
+    child_session_id = item.get("conversation_id")
+    work_id = item.get("work_id")
+    if not isinstance(child_session_id, str) or not isinstance(work_id, str):
+        return
+    entry = _subagent_work_by_child.get(child_session_id)
+    if entry is None or entry.work_id != work_id or entry.launch_timed_out:
+        return
+    # A correction clears ``delivered`` and re-queues its replacement; releasing
+    # then would detach that replacement. Only the delivery that queued the item
+    # may release it.
+    if not entry.delivered or item.get("status") != entry.status:
+        return
+    # The parent never read this item, so record no drained tombstone; a later report delivers.
+    unregister_subagent_work(child_session_id, work_id=work_id, remember_drained_delivery=False)
+
+
 def _deliver_subagent_completion(entry: _SubagentWorkEntry) -> _SubagentDeliveryAck:
     """
     Push a terminal sub-agent payload into the parent session inbox.
@@ -1165,7 +1195,14 @@ def _deliver_subagent_completion(entry: _SubagentWorkEntry) -> _SubagentDelivery
     }
     if entry.corrected_status is not None:
         item["corrected_status"] = entry.corrected_status
-    inbox.put_nowait(item)
+    bounded_put(
+        inbox,
+        item,
+        cap=INBOX_CAP,
+        what="sub-agent inbox",
+        session_id=entry.parent_session_id,
+        on_evict=release_evicted_subagent_completion,
+    )
     entry.delivered = True
     return _SubagentDeliveryAck(
         entry=entry,
