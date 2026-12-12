@@ -1295,6 +1295,12 @@ describe("AppShell header", () => {
 
       const actions = screen.getByRole("button", { name: "Conversation actions" });
       expect(actions).toBeInTheDocument();
+      if (archived) {
+        expect(screen.getByTestId("header-archived-indicator")).toHaveTextContent("Archived");
+        expect(screen.getByTestId("header-unarchive-button")).toBeInTheDocument();
+      } else {
+        expect(screen.queryByTestId("header-archived-indicator")).toBeNull();
+      }
       fireEvent.pointerDown(actions, { button: 0, ctrlKey: false });
       expect(
         screen.getByRole("menuitem", { name: archived ? "Unarchive" : "Archive" }),

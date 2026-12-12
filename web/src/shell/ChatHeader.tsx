@@ -2,6 +2,8 @@ import { createPortal } from "react-dom";
 import type { ReactNode } from "react";
 import { isIndentedSibling } from "@/lib/sessionFamilies";
 import {
+  ArchiveIcon,
+  ArchiveRestoreIcon,
   ArrowLeftIcon,
   BotIcon,
   EllipsisVerticalIcon,
@@ -38,6 +40,7 @@ import {
   rightSidebarToggleAriaShortcut,
   rightSidebarToggleShortcutKeys,
 } from "@/components/KeyboardShortcut";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import {
@@ -56,7 +59,7 @@ import { HeaderTitle } from "./HeaderTitle";
 import { UNTITLED_CONVERSATION_LABEL } from "./sidebarNav";
 import { PresenceAvatars } from "@/components/PresenceAvatars";
 import type { Agent } from "@/hooks/useAgents";
-import type { Conversation } from "@/hooks/useConversations";
+import { type Conversation, useArchiveConversation } from "@/hooks/useConversations";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { useOmnigentAnalytics } from "@/lib/analytics";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
@@ -179,6 +182,8 @@ interface ChatHeaderProps {
   workingDirectory?: string | null;
   /** Effective access to the active session. */
   permissionLevel?: number | null;
+  /** Whether the active session (or a child's parent) is archived. */
+  archived?: boolean;
   /** Owner-managed top-level row backing the title-adjacent action menu. */
   actionConversation?: Conversation | null;
   /**
@@ -383,6 +388,7 @@ export function ChatHeader({
   workspaceConversationId = conversationId,
   workingDirectory,
   permissionLevel,
+  archived = false,
   actionConversation = null,
   conversationTitle,
   projectName,
@@ -423,6 +429,8 @@ export function ChatHeader({
   const canvas = useCanvasWorkspace();
   useCanvasHeaderPaletteCommands(canvas);
   const { trackClick } = useOmnigentAnalytics();
+  const archiveConversation = useArchiveConversation();
+  const isArchived = archived || actionConversation?.archived === true;
   const hasPageTitle = !conversationId && pageTitle !== undefined;
   // Workspace-rail entries (Files · Changes · Agents · Shells · Logs), each
   // opening the matching rail tab as a full-screen drawer. Mobile only: they
@@ -730,6 +738,37 @@ export function ChatHeader({
             className="pr-1"
           />
         )}
+        {!pending && conversationId && isArchived && (
+          <span
+            data-testid="header-archived-indicator"
+            className="inline-flex shrink-0 items-center gap-1.5 md:-ml-4"
+          >
+            <Badge
+              variant="outline"
+              className="gap-1 border-warning/40 bg-warning/10 text-xs font-medium text-warning"
+            >
+              <ArchiveIcon aria-hidden className="size-3" />
+              Archived
+            </Badge>
+            {actionConversation && !isMobile && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="xs"
+                data-testid="header-unarchive-button"
+                disabled={archiveConversation.isPending}
+                onClick={() => {
+                  trackClick("chat.header.unarchive", "button");
+                  archiveConversation.mutate({ id: actionConversation.id, archived: false });
+                }}
+                className="h-5 gap-1 px-1.5 text-xs text-muted-foreground hover:text-foreground"
+              >
+                <ArchiveRestoreIcon aria-hidden className="size-3" />
+                Unarchive
+              </Button>
+            )}
+          </span>
+        )}
         {hasPageTitle && pageTitle}
       </div>
 
@@ -850,6 +889,7 @@ export function ChatHeader({
                   <SessionMenuHeader
                     title={conversationTitle || UNTITLED_CONVERSATION_LABEL}
                     workingDirectory={workingDirectory}
+                    archived={isArchived}
                   />
                 )}
                 {/* Chat/Terminal switch (terminal-first sessions) — self-gates to

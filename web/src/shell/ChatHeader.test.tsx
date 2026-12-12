@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import type { ComponentProps } from "react";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { MemoryRouter } from "react-router-dom";
@@ -83,6 +83,7 @@ function renderHeader(props: {
   subAgentName?: string | null;
   conversationId?: string;
   workingDirectory?: string;
+  archived?: boolean;
   actionConversation?: Conversation | null;
   conversationTitle?: string | null;
   projectName?: string | null;
@@ -123,6 +124,7 @@ function renderHeader(props: {
             // stay unmounted, isolating the left-slot affordances under test.
             conversationId={props.conversationId}
             workingDirectory={props.workingDirectory}
+            archived={props.archived}
             actionConversation={props.actionConversation}
             conversationTitle={props.conversationTitle ?? null}
             projectName={props.projectName ?? null}
@@ -1385,5 +1387,134 @@ describe("ChatHeader — right panel toggle beside a sidebar that collapses itse
   it("keeps Collapse right panel when the sidebar has no corner button of its own", () => {
     renderHeader({ sidebarOpen: true, conversationId: "conv_floating", rightPanelOpen: true });
     expect(toggle("Collapse right panel")).not.toBeNull();
+  });
+});
+
+describe("ChatHeader — archived session indicator", () => {
+  const archivedConversation: Conversation = {
+    id: "conv_archived_1",
+    object: "conversation",
+    title: "Past incident review",
+    created_at: 1_700_000_000,
+    updated_at: 1_700_000_000,
+    archived: true,
+    permission_level: 4,
+    labels: {},
+  };
+
+  it("omits the indicator for active sessions and pending sessions", () => {
+    const { rerender } = renderHeader({
+      sidebarOpen: true,
+      conversationId: "conv_active",
+      conversationTitle: "Active work",
+      archived: false,
+    });
+    expect(screen.queryByTestId("header-archived-indicator")).toBeNull();
+
+    rerender(
+      <MemoryRouter initialEntries={["/"]}>
+        <QueryClientProvider
+          client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
+        >
+          <TooltipProvider delayDuration={0}>
+            <ChatHeader
+              sidebarOpen
+              onOpenSidebar={() => {}}
+              isChildSession={false}
+              conversationId="temp-conv"
+              conversationTitle="Starting"
+              projectName={null}
+              boundAgent={undefined}
+              wrapperLabel={null}
+              archived
+              pending
+              canShare={false}
+              canFork={false}
+              onShare={() => {}}
+              onFork={() => {}}
+              hasAgentInfo={false}
+              onAgentInfo={() => {}}
+              hasHeaderMenu={false}
+              showFilesPanel={false}
+              hasRailContent={false}
+              rightPanelOpen={false}
+              onToggleRightPanel={() => {}}
+              mobileMenu={mobileMenu}
+            />
+          </TooltipProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+    expect(screen.queryByTestId("header-archived-indicator")).toBeNull();
+  });
+
+  it("shows the Archived badge and one-click Unarchive action for an owned archived session", async () => {
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValue(Response.json({ ...archivedConversation, archived: false }));
+    onTestFinished(() => fetchSpy.mockRestore());
+
+    const analytics = vi.fn();
+    setOmnigentHostConfig({ analytics });
+
+    renderHeader({
+      sidebarOpen: true,
+      conversationId: archivedConversation.id,
+      conversationTitle: archivedConversation.title,
+      archived: true,
+      actionConversation: archivedConversation,
+    });
+
+    const indicator = screen.getByTestId("header-archived-indicator");
+    expect(indicator).toHaveTextContent("Archived");
+
+    const unarchiveBtn = screen.getByTestId("header-unarchive-button");
+    expect(unarchiveBtn).toHaveTextContent("Unarchive");
+    fireEvent.click(unarchiveBtn);
+
+    await waitFor(() => {
+      const patchCall = fetchSpy.mock.calls.find(
+        ([url, init]) =>
+          String(url).includes(`/v1/sessions/${archivedConversation.id}`) &&
+          init?.method === "PATCH",
+      );
+      expect(patchCall).toBeDefined();
+      expect(JSON.parse(String(patchCall?.[1]?.body))).toEqual({ archived: false });
+    });
+    expect(analytics).toHaveBeenCalledWith(
+      expect.objectContaining({ componentId: "chat.header.unarchive" }),
+    );
+  });
+
+  it("shows the Archived badge without Unarchive when the viewer does not own the session", () => {
+    renderHeader({
+      sidebarOpen: true,
+      conversationId: archivedConversation.id,
+      conversationTitle: archivedConversation.title,
+      archived: true,
+      actionConversation: null,
+    });
+
+    expect(screen.getByTestId("header-archived-indicator")).toHaveTextContent("Archived");
+    expect(screen.queryByTestId("header-unarchive-button")).toBeNull();
+  });
+
+  it("shows the Archived badge on mobile without the desktop Unarchive button, and marks the mobile menu header", () => {
+    isMobileMock.mockReturnValue(true);
+    renderHeader({
+      sidebarOpen: true,
+      conversationId: archivedConversation.id,
+      conversationTitle: archivedConversation.title,
+      archived: true,
+      actionConversation: archivedConversation,
+    });
+
+    expect(screen.getByTestId("header-archived-indicator")).toHaveTextContent("Archived");
+    expect(screen.queryByTestId("header-unarchive-button")).toBeNull();
+
+    fireEvent.pointerDown(screen.getByRole("button", { name: "Conversation actions" }), {
+      button: 0,
+    });
+    expect(screen.getByRole("menu")).toHaveTextContent("Archived");
   });
 });
