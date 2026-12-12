@@ -106,7 +106,15 @@ def main() -> None:
         )
         return
 
+    from omnigent.host.runner_zygote import (
+        discard_prestarted_runner_zygote,
+        prestart_runner_zygote,
+    )
+
     workspace_lock: DaemonLifecycleLock | None = None
+    # This daemon owns its target now; the zygote imports the runner graph
+    # while the probes and the host's own imports below run.
+    prestart_runner_zygote()
     try:
         from omnigent.host.identity import load_or_create_host_identity
 
@@ -156,6 +164,8 @@ def main() -> None:
             server_still_ours=server_still_ours,
         )
     finally:
+        # Stops the zygote if this daemon exits before a host adopted it.
+        discard_prestarted_runner_zygote()
         if workspace_lock is not None:
             workspace_lock.release()
         lifecycle_lock.release()

@@ -595,6 +595,9 @@ def _connection_refused(exc: BaseException) -> bool:
 # interpreter, so they start once it settles. The cap keeps a slow dial (a
 # credential helper, a distant server) from holding them back for long.
 _FIRST_DIAL_WARMUP_MAX_WAIT_S = 0.5
+# The first launch waits on the zygote, so warm-up and capability discovery also
+# hold for it instead of taking its CPU. The cap covers a zygote that never answers.
+_ZYGOTE_WARMUP_MAX_WAIT_S = 5.0
 _RECONNECT_BASE_S = 0.5
 _RECONNECT_CAP_S = 3.0
 _RECONNECT_JITTER = 0.5
@@ -4629,6 +4632,9 @@ class HostProcess:
             await asyncio.wait_for(
                 self._first_dial_settled.wait(), timeout=_FIRST_DIAL_WARMUP_MAX_WAIT_S
             )
+        if self._zygote_prestart_task is not None:
+            # Leaves the start running on a timeout; its failure is not this task's.
+            await asyncio.wait({self._zygote_prestart_task}, timeout=_ZYGOTE_WARMUP_MAX_WAIT_S)
         # Discovery runs whether or not the server is reachable, so the next
         # hello can carry its result.
         self._start_capability_discovery()

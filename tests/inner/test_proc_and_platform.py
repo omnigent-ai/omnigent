@@ -988,6 +988,44 @@ def test_cli_fallback_dirs_no_nvm_dir_is_safe(monkeypatch, tmp_path):
     assert tmp_path / ".local" / "bin" in dirs
 
 
+@pytest.mark.parametrize(
+    ("files", "expected"),
+    [
+        ({"cpu.max": "150000 100000\n"}, 1.5),
+        ({"cpu.max": "max 100000\n"}, None),
+        ({"cpu/cpu.cfs_quota_us": "200000\n", "cpu/cpu.cfs_period_us": "100000\n"}, 2.0),
+        ({"cpu/cpu.cfs_quota_us": "-1\n", "cpu/cpu.cfs_period_us": "100000\n"}, None),
+        ({}, None),
+    ],
+    ids=["v2-quota", "v2-unlimited", "v1-quota", "v1-unlimited", "no-cgroup"],
+)
+def test_cgroup_cpu_quota_reads_v2_then_v1(
+    tmp_path: Path, files: dict[str, str], expected: float | None
+) -> None:
+    """The quota is read from cgroup v2, else v1, and is ``None`` when there is no limit."""
+    for name, content in files.items():
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text(content)
+
+    assert _proc.cgroup_cpu_quota(tmp_path) == expected
+
+
+@pytest.mark.parametrize(
+    ("affinity", "quota", "expected"),
+    [(8, None, 8), (8, 2.0, 2), (8, 1.5, 1), (8, 0.5, 1), (1, 4.0, 1)],
+)
+def test_usable_cpu_count_is_the_affinity_capped_by_the_quota(
+    monkeypatch: pytest.MonkeyPatch, affinity: int, quota: float | None, expected: int
+) -> None:
+    """A container's CPU quota lowers the count below the affinity mask, never under 1."""
+    monkeypatch.setattr(
+        _proc.os, "sched_getaffinity", lambda _pid: set(range(affinity)), raising=False
+    )
+    monkeypatch.setattr(_proc, "cgroup_cpu_quota", lambda: quota)
+
+    assert _proc.usable_cpu_count() == expected
+
+
 def test_malloc_tuning_env_empty_off_linux(monkeypatch: pytest.MonkeyPatch) -> None:
     """Off Linux the tuning helper is a no-op so callers need no platform branch."""
     monkeypatch.setattr(_proc, "IS_LINUX", False)

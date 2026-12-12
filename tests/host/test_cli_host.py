@@ -236,6 +236,7 @@ def test_host_stops_an_early_zygote_no_host_adopted(
 
     monkeypatch.setattr(runner_zygote, "_prestarted_zygote", None)
     monkeypatch.setattr(runner_zygote, "runner_zygote_enabled", lambda: True)
+    monkeypatch.setattr("omnigent.inner._proc.usable_cpu_count", lambda: 2)
     monkeypatch.setattr(runner_zygote, "ZygoteManager", _Zygote)
 
     def _fail_before_adopting(_server_url: str, **_kwargs: object) -> None:

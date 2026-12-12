@@ -5419,6 +5419,40 @@ async def test_run_prewarms_zygote_during_capability_discovery(
         await _cancel(run_task)
 
 
+@pytest.mark.parametrize("zygote_answers", [True, False])
+async def test_warm_up_holds_for_the_zygote_up_to_its_cap(
+    monkeypatch: pytest.MonkeyPatch, zygote_answers: bool
+) -> None:
+    """Discovery and warm-up start once the zygote is ready, or at the cap when it never is."""
+    monkeypatch.setattr(
+        "omnigent.host.connect._ZYGOTE_WARMUP_MAX_WAIT_S", 60.0 if zygote_answers else 0.01
+    )
+    monkeypatch.setattr("omnigent.host.connect._import_model_probe_modules", lambda: None)
+    host = _make_host_process()
+    discovery_started = asyncio.Event()
+    monkeypatch.setattr(host, "_start_capability_discovery", discovery_started.set)
+    monkeypatch.setattr(host, "_ensure_model_options_prewarm", lambda: None)
+    host._first_dial_settled.set()
+    zygote_ready: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+    host._zygote_prestart_task = zygote_ready  # type: ignore[assignment]
+
+    warm_up = asyncio.create_task(host._warm_up_after_first_dial())
+    try:
+        if zygote_answers:
+            # Let the warm-up run as far as it can before the zygote is ready.
+            for _ in range(5):
+                await asyncio.sleep(0)
+            assert not discovery_started.is_set()
+            zygote_ready.set_result(None)
+        await asyncio.wait_for(warm_up, timeout=budget(10.0))
+    finally:
+        await _cancel(warm_up)
+
+    assert discovery_started.is_set()
+    # A zygote still starting at the cap is left to finish.
+    assert zygote_ready.cancelled() is False
+
+
 async def test_run_dials_before_discovery_and_warm_up(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -11407,6 +11441,13 @@ def test_startup_begins_the_zygote_before_the_host_exists(
     # The zygote is POSIX-only; pin the platform so the handoff runs everywhere.
     monkeypatch.setattr(runner_zygote, "IS_POSIX", True)
     monkeypatch.setenv(ZYGOTE_ENABLED_ENV_VAR, "1")
+    # One usable CPU: nothing starts early either, and the host is left to build its own.
+    monkeypatch.setattr("omnigent.inner._proc.usable_cpu_count", lambda: 1)
+    runner_zygote.prestart_runner_zygote()
+    assert runner_zygote.claim_prestarted_runner_zygote() is None
+    assert zygotes == []
+
+    monkeypatch.setattr("omnigent.inner._proc.usable_cpu_count", lambda: 2)
     runner_zygote.prestart_runner_zygote()
     _patch_connect(monkeypatch, _ConnectSpy([asyncio.CancelledError()]))
     run_host_process(
