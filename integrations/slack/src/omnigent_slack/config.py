@@ -155,6 +155,10 @@ class Settings(BaseSettings):
         validation_alias="OMNIGENT_SLACK_DEFAULT_HOST_TYPE",
     )
 
+    # Serve Slack code channels (Slack Code): needs the manifest's code-channel
+    # scopes and events. Off, the bot makes no code-channel calls at all.
+    code_channels: bool = Field(default=False, validation_alias="OMNIGENT_SLACK_CODE_CHANNELS")
+
     # Fernet key (urlsafe-base64, 32 bytes) that encrypts the delegated
     # Omnigent access/refresh tokens at rest in the local SQLite store.
     # Generate with ``python -c "from cryptography.fernet import Fernet;

@@ -16,6 +16,7 @@ from omnigent_slack.approvals import (
     route_elicitation_click,
 )
 from omnigent_slack.auth_manager import AuthManager, pack_user_key
+from omnigent_slack.code_channels import CodeChannelDetector
 from omnigent_slack.config import ConfigError, load_settings
 from omnigent_slack.databricks_oauth import DatabricksOAuthClient
 from omnigent_slack.omnigent import OmnigentClientPool
@@ -139,6 +140,7 @@ async def run() -> None:
         pool=pool,
         setup=setup,
         server_url=settings.server_url,
+        code_channels=CodeChannelDetector() if settings.code_channels else None,
     )
 
     app = AsyncApp(token=settings.slack_bot_token)
@@ -210,6 +212,13 @@ def register_handlers(app: AsyncApp, service: SlackOmnigentService) -> None:
         if not body.get("team_id") and not event.get("team"):
             return
         await service.handle_message(body=body, event=event, client=client, context=context)
+
+    # The Stop button of a Slack code channel's session.
+    @app.event("agent_session_stopped")
+    async def handle_agent_session_stopped(
+        body: dict[str, Any], event: dict[str, Any], client: Any
+    ) -> None:
+        await service.handle_agent_session_stopped(body=body, event=event, client=client)
 
     @app.action(ACTION_APPROVE)
     async def handle_approve(ack: Any, body: dict[str, Any], client: Any) -> None:

@@ -36,6 +36,7 @@ def _set_env(monkeypatch: pytest.MonkeyPatch, **overrides: str) -> None:
         "OMNIGENT_SLACK_DATABRICKS_APP_URL",
         "OMNIGENT_SLACK_DEFAULT_AGENT_ID",
         "OMNIGENT_SLACK_DEFAULT_HOST_TYPE",
+        "OMNIGENT_SLACK_CODE_CHANNELS",
         "DATABRICKS_HOST",
     ):
         monkeypatch.delenv(key, raising=False)
@@ -50,6 +51,13 @@ def _set_env(monkeypatch: pytest.MonkeyPatch, **overrides: str) -> None:
 def test_server_url_strips_trailing_slash(monkeypatch: pytest.MonkeyPatch) -> None:
     _set_env(monkeypatch, OMNIGENT_SERVER_URL="https://s.test/")
     assert _load().server_url == "https://s.test"
+
+
+def test_code_channels_are_off_unless_enabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    _set_env(monkeypatch)
+    assert _load().code_channels is False
+    _set_env(monkeypatch, OMNIGENT_SLACK_CODE_CHANNELS="true")
+    assert _load().code_channels is True
 
 
 def test_server_url_rejects_bad_scheme(monkeypatch: pytest.MonkeyPatch) -> None:
