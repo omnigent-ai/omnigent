@@ -28,6 +28,7 @@ from omnigent.entities import Conversation
 from omnigent.errors import SESSION_AGENT_MISSING_MESSAGE, ErrorCode, OmnigentError
 from omnigent.factory.role_launch import role_requires_approval
 from omnigent.host.identity import MANAGED_HOST_TOKEN_HEADER
+from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.mcp_selection import (
     FACTORY_MCP_SELECTION,
     MCP_SELECTION_HEADER,
@@ -147,6 +148,10 @@ def register_agent_routes(
     host_registry: HostRegistry | None = None,
 ) -> None:
     """Register the agent sub-resource routes on router."""
+    # ``AgentCache.replace`` swaps an agent's extracted directory and asks its
+    # callers to coordinate. It runs in a worker thread, so keep replacements
+    # one at a time, as they were on the event loop.
+    replace_lock = asyncio.Lock()
 
     @router.get("/sessions/{session_id}/agent")
     async def get_session_agent(
@@ -590,10 +595,18 @@ def register_agent_routes(
 
         if agent_cache is not None:
             # Only server agents may expand ${VAR} against the server env;
-            # user agents are tenant input.
-            agent_cache.replace(
-                agent.id, new_loc, bundle_bytes, expand_env=agent.operator_authored
-            )
+            # user agents are tenant input. The swap re-extracts the whole
+            # bundle and deletes the old one, so it runs off the loop; a
+            # cancelled request still waits for it, leaving the cache in step
+            # with the stored bundle.
+            async with replace_lock:
+                await to_thread_joined(
+                    agent_cache.replace,
+                    agent.id,
+                    new_loc,
+                    bundle_bytes,
+                    expand_env=agent.operator_authored,
+                )
 
         return await asyncio.to_thread(
             _to_agent_object,
