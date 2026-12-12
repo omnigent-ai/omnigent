@@ -65,6 +65,7 @@ time.sleep(600)
         "builtin-frontend",
         "private-instance",
         "stuck-helper",
+        "unremovable-state",
         "separate-uid",
         "net-mismatch",
     ],
@@ -201,6 +202,29 @@ def test_bootstrap_security(case: str, tmp_path: Path, monkeypatch: pytest.Monke
         assert launch._process is not None and launch._process.stderr.closed
         # SIGTERM is ignored, so a reaped return code of -SIGKILL proves the kill path ran.
         assert launch._process.returncode == -signal.SIGKILL
+    elif case == "unremovable-state":
+        # Subordinate-owned state the runner cannot traverse must not hide the startup error,
+        # and the other state directory must still be removed.
+        if os.geteuid() == 0:
+            pytest.skip("Root can traverse a directory with mode 000")
+        root, state = tmp_path / "builder", tmp_path / "rootless"
+        root.mkdir(mode=0o700)
+        state.mkdir(mode=0o700)
+        locked = root / "state"
+        locked.mkdir(mode=0o700)
+        (locked / "partial").write_text("partial")
+        parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        parent.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+        launch = PreparedBuilder(root, state, ("/bin/false",), parent, child)
+        locked.chmod(0)
+        try:
+            with pytest.raises(RuntimeError, match="startup failed") as failure:
+                launch.start()
+            assert any("cleanup also failed" in note for note in failure.value.__notes__)
+            assert not state.exists()
+            assert root.exists()
+        finally:
+            locked.chmod(0o700)
     elif case == "separate-uid":
         # Distinct physical IDs plus capability removal are required; UID 0 stays the agent.
         for count in [2, 65537]:

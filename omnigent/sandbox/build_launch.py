@@ -188,8 +188,9 @@ class PreparedBuilder:
                 finally:
                     self.child_control.close()
                 return self._ready()
-            except BaseException:
-                self.close()
+            except BaseException as startup_error:
+                for error in self._release():
+                    startup_error.add_note(f"Builder cleanup also failed: {error}")
                 raise
 
     def _packet(self) -> tuple[dict, int, int]:
@@ -251,11 +252,18 @@ class PreparedBuilder:
         return {**ready, "supervisor": pid, "connection_fd": self._connection_fd}
 
     def close(self) -> None:
+        errors = self._release()
+        if errors:
+            raise errors[0]
+
+    def _release(self) -> list[OSError]:
+        """Release every resource, attempting each state removal even after one fails."""
         self.control.close()
         self.child_control.close()
         if self._connection_fd is not None:
             os.close(self._connection_fd)
             self._connection_fd = None
+        errors: list[OSError] = []
         try:
             if self._process is not None:
                 _reap_helper(self._process)
@@ -263,8 +271,12 @@ class PreparedBuilder:
             if self._process is not None and self._process.stderr is not None:
                 self._process.stderr.close()
             for path in (self.root, self.rootless_state):
-                if path.exists():
-                    shutil.rmtree(path)
+                try:
+                    if path.exists():
+                        shutil.rmtree(path)
+                except OSError as error:
+                    errors.append(error)
+        return errors
 
 
 def _reap_helper(process: subprocess.Popen) -> None:
