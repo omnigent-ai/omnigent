@@ -1,31 +1,16 @@
-import { createRequire } from "node:module";
 import { runInNewContext } from "node:vm";
-import { build } from "vite";
 import { beforeAll, expect, it } from "vitest";
-import { forceMonacoBrowserPlatform } from "../../vite.embed.config";
+import { forceBrowserPlatform } from "../../vite.embed.config";
+import { bundleModuleAsIife } from "./browserPlatformTestUtils";
 
 let code: string;
 
 beforeAll(async () => {
-  const result = await build({
-    configFile: false,
-    logLevel: "silent",
-    plugins: [forceMonacoBrowserPlatform()],
-    build: {
-      write: false,
-      lib: {
-        entry: createRequire(import.meta.url).resolve(
-          "monaco-editor/esm/vs/base/common/platform.js",
-        ),
-        formats: ["iife"],
-        name: "monacoPlatform",
-      },
-    },
+  code = await bundleModuleAsIife({
+    entry: "monaco-editor/esm/vs/base/common/platform.js",
+    name: "monacoPlatform",
+    plugins: [forceBrowserPlatform()],
   });
-  if (!Array.isArray(result) || result[0].output[0].type !== "chunk") {
-    throw new Error("Expected a bundled Monaco platform module");
-  }
-  code = result[0].output[0].code;
 });
 
 it.each([
