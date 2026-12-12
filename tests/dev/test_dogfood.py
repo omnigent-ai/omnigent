@@ -5,7 +5,9 @@ import json
 import os
 import plistlib
 import shlex
+import signal
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -237,7 +239,7 @@ class FakeSystem:
         self.envs: list[dict[str, str]] = []
         self.restart_fails: set[str] = set()
         self.running_sessions: list[dict[str, object]] = []
-        self.enable_raises: BaseException | None = None
+        self.on_enable: Callable[[], None] | None = None
 
     def code(self, key: str) -> int:
         return self.returncodes.get(key, 0)
@@ -268,8 +270,8 @@ class FakeSystem:
         if args[:2] == ["host", "status"]:
             return 0, json.dumps({"daemons": self.daemons(args)})
         if args[:2] == ["host", "enable"]:
-            if self.enable_raises is not None:
-                raise self.enable_raises
+            if self.on_enable is not None:
+                self.on_enable()
             if self.code("enable"):
                 return self.code("enable"), ""
             kept = [f'Environment="{k}={v}"' for k, v in sorted(env.items()) if k != "PATH"]
@@ -562,7 +564,11 @@ def test_a_rollback_that_fails_too_is_reported_as_such(system, tmp_path) -> None
 def test_interrupting_a_setup_rerun_puts_both_links_back(system, tmp_path) -> None:
     install(system, tmp_path, "z")
     install(system, tmp_path, "a")
-    system.enable_raises = KeyboardInterrupt()
+
+    def interrupt() -> None:
+        raise KeyboardInterrupt
+
+    system.on_enable = interrupt
 
     with pytest.raises(KeyboardInterrupt):
         install(system, tmp_path, "b")
@@ -594,3 +600,28 @@ def test_setup_rerun_drains_for_a_bounded_time_then_replaces_the_host(system, tm
     assert "--force" in system.commands[enable]
     assert any("status" in argv for argv in system.commands[:enable])
     assert links(system.config) == ("b", "a")
+
+
+def test_a_stop_signal_mid_switch_puts_both_links_back(system, tmp_path, monkeypatch) -> None:
+    install(system, tmp_path, "z")
+    install(system, tmp_path, "a")
+    monkeypatch.delenv("OMNIGENT_REQUIRE_WRAPPER", raising=False)
+    for name, value in {
+        **environ_for(tmp_path),
+        "OMNIGENT_DOGFOOD_HOME": str(system.config.home),
+        "OMNIGENT_DOGFOOD_SERVER": system.config.server,
+        "OMNIGENT_DOGFOOD_UI": "0",
+        "OMNIGENT_DOGFOOD_HEALTH_TIMEOUT": "0.2",
+        "OMNIGENT_DOGFOOD_LOG": str(tmp_path / "setup.log"),
+    }.items():
+        monkeypatch.setenv(name, value)
+    system.latest = "b" * 40
+    system.on_enable = lambda: os.kill(os.getpid(), signal.SIGTERM)
+    handler = signal.getsignal(signal.SIGTERM)
+
+    with pytest.raises(SystemExit) as stopped:
+        dogfood.main(["setup"])
+
+    assert stopped.value.code == 128 + signal.SIGTERM
+    assert links(system.config) == ("a", "z")
+    assert signal.getsignal(signal.SIGTERM) is handler

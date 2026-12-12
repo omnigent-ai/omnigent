@@ -23,6 +23,7 @@ import re
 import secrets
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -1206,6 +1207,23 @@ class _Tee:
         return self.streams[0].fileno()
 
 
+@contextlib.contextmanager
+def exit_on_sigterm() -> Iterator[None]:
+    """Turn SIGTERM (``systemctl --user stop``, a logout) into SystemExit.
+
+    A switch then undoes itself instead of dying with the links flipped.
+    """
+
+    def stop(signum: int, _frame: object) -> None:
+        raise SystemExit(128 + signum)
+
+    previous = signal.signal(signal.SIGTERM, stop)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
 # They restart the host, so they run outside it: an agent on that host survives.
 DETACHED_COMMANDS = frozenset({"update", "rollback"})
 
@@ -1223,12 +1241,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             forced = ["--force"] if getattr(args, "force", False) else []
             return detach(config, environ, [args.command, *forced])
         runner = Runner(open_log(config, args.command, environ))
-        if args.command == "setup":
-            return do_setup(config, runner, environ)
-        if args.command == "update":
-            return do_update(config, runner, environ, force=args.force)
-        if args.command == "rollback":
-            return do_rollback(config, runner, environ)
+        with exit_on_sigterm():
+            if args.command == "setup":
+                return do_setup(config, runner, environ)
+            if args.command == "update":
+                return do_update(config, runner, environ, force=args.force)
+            if args.command == "rollback":
+                return do_rollback(config, runner, environ)
         if args.command == "status":
             return do_status(config)
         return do_logs(config, args)

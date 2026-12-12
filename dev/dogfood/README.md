@@ -83,6 +83,8 @@ passed with `--setenv=NAME`, never tokens. Add other names with
    appears, or any step after switching `current` fails (file and process errors
    included), it puts `current` and `previous` back and restarts the old release.
    If that restart fails too, `status` shows `rollback failed`: the host may be down.
+   Stopping the update's unit (`systemctl --user stop`, or logging out without
+   linger) mid-switch puts both links back too.
 6. Deletes releases beyond `OMNIGENT_DOGFOOD_KEEP`, never `current` or `previous`.
 
 ## Restarts and running sessions
