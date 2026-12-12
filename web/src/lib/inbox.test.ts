@@ -5,9 +5,12 @@ import type { Conversation } from "@/hooks/useConversations";
 import {
   collectCommentInboxItems,
   collectInboxItems,
+  collectInterruptedRunItems,
   collectUnreadInboxItems,
   groupInboxEntries,
   inboxTimeGroup,
+  interruptedRunKey,
+  RUN_INTERRUPTED_AT_LABEL_KEY,
   sumPendingApprovals,
 } from "./inbox";
 
@@ -324,6 +327,58 @@ describe("collectUnreadInboxItems", () => {
   it("defers to the predicate, so running sessions stay out", () => {
     const rows = [makeRow({ id: "running", status: "running", updated_at: 2_000 })];
     expect(collectUnreadInboxItems(rows, unseenAfter(1_000))).toEqual([]);
+  });
+
+  it("skips sessions listed elsewhere, such as interrupted runs", () => {
+    const rows = [
+      makeRow({ id: "interrupted", status: "idle", updated_at: 2_000 }),
+      makeRow({ id: "unread", status: "idle", updated_at: 2_000 }),
+    ];
+    const items = collectUnreadInboxItems(rows, unseenAfter(1_000), new Set(["interrupted"]));
+    expect(items.map((i) => i.row.id)).toEqual(["unread"]);
+  });
+});
+
+describe("collectInterruptedRunItems", () => {
+  const interrupted = (id: string, at: string, overrides: Partial<Conversation> = {}) =>
+    makeRow({ id, status: "idle", labels: { [RUN_INTERRUPTED_AT_LABEL_KEY]: at }, ...overrides });
+
+  it("lists top-level sessions whose run was interrupted, newest first", () => {
+    const items = collectInterruptedRunItems(
+      [interrupted("older", "2000"), interrupted("newer", "3000"), makeRow({ id: "plain" })],
+      new Set(),
+    );
+    expect(items.map((item) => [item.row.id, item.interruptedAt])).toEqual([
+      ["newer", 3_000],
+      ["older", 2_000],
+    ]);
+  });
+
+  it("skips cleared, malformed, running, archived, muted, sub-agent and awaiting sessions", () => {
+    const rows = [
+      interrupted("cleared", ""),
+      interrupted("malformed", "soon"),
+      interrupted("running", "2000", { status: "running" }),
+      interrupted("archived", "2000", { archived: true }),
+      interrupted("child", "2000", { parent_session_id: "parent" }),
+      interrupted("awaiting", "2000", { pending_elicitations_count: 1 }),
+      makeRow({
+        id: "muted",
+        labels: { [RUN_INTERRUPTED_AT_LABEL_KEY]: "2000", [MUTED_LABEL_KEY]: "1" },
+      }),
+    ];
+    expect(collectInterruptedRunItems(rows, new Set())).toEqual([]);
+  });
+
+  it("hides a dismissed interruption but not a later one of the same session", () => {
+    const first = interrupted("session", "2000");
+    const [item] = collectInterruptedRunItems([first], new Set());
+    const dismissed = new Set([interruptedRunKey(item!)]);
+    expect(collectInterruptedRunItems([first], dismissed)).toEqual([]);
+    const later = interrupted("session", "4000");
+    expect(collectInterruptedRunItems([later], dismissed).map((i) => i.interruptedAt)).toEqual([
+      4_000,
+    ]);
   });
 });
 

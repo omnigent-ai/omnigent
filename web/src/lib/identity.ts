@@ -802,6 +802,9 @@ async function waitToRetry(
   signal: AbortSignal | null | undefined,
 ): Promise<boolean> {
   if (write === null) return waitOutRateLimitWindow(since, retry, [signal]);
+  // Superseded while its last try was in flight: don't take the newer write's place as the
+  // one waiting, or a write after that would stop this one instead of the newer.
+  if (latestReplacements.get(write.key) !== write.seq) throw supersededWriteError();
   const waiting = new AbortController();
   waitingReplacements.set(write.key, waiting);
   let more: boolean;

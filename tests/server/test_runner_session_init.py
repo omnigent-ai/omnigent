@@ -671,7 +671,7 @@ class _Agents:
         self.ids = set(ids)
 
     def get(self, agent_id: str) -> object | None:
-        return object() if agent_id in self.ids else None
+        return SimpleNamespace(bundle_location="bundle/loc") if agent_id in self.ids else None
 
 
 @pytest.mark.asyncio
@@ -709,6 +709,36 @@ async def test_initializer_skips_a_session_whose_agent_was_removed(
 
 
 @pytest.mark.asyncio
+async def test_init_carries_the_revision_the_sessions_turns_are_stamped_with() -> None:
+    """The runner compares the first turn's revision with this one, so they must match;
+    without an agent store the field is left out, as an older server leaves it out."""
+    from omnigent.mcp_selection import MCP_SELECTION_PREFIX, mcp_selection_revision
+    from omnigent.runner.session_init_protocol import (
+        SESSION_INIT_PAYLOAD_KEY,
+        parse_runner_session_init_envelope,
+    )
+
+    client = _Client()
+    client.release.set()
+    conversation = replace(_conversation(), labels={MCP_SELECTION_PREFIX + "tracker": "1"})
+    stamped = RunnerSessionInitializer(  # type: ignore[arg-type]
+        _Registry(), server_version="test", agent_store=_Agents(conversation.agent_id)
+    )
+    await stamped.initialize(conversation, client, timeout=1)  # type: ignore[arg-type]
+    unstamped = RunnerSessionInitializer(_Registry(), server_version="test")  # type: ignore[arg-type]
+    await unstamped.initialize(conversation, client, timeout=1)  # type: ignore[arg-type]
+
+    with_revision, without_revision = client.calls
+    assert with_revision[SESSION_INIT_PAYLOAD_KEY]["agent_revision"] == mcp_selection_revision(
+        "bundle/loc", conversation.labels
+    )
+    assert "agent_revision" not in without_revision[SESSION_INIT_PAYLOAD_KEY]
+    # A runner that predates the field ignores it like any other unknown key.
+    with_revision[SESSION_INIT_PAYLOAD_KEY]["field_from_a_newer_server"] = "ignored"
+    assert parse_runner_session_init_envelope(with_revision) is not None
+
+
+@pytest.mark.asyncio
 async def test_callers_arriving_during_the_agent_check_share_one_init() -> None:
     """The agent lookup yields, so a caller arriving meanwhile joins the first
     caller's initialization instead of sending the runner another."""
@@ -728,13 +758,20 @@ async def test_callers_arriving_during_the_agent_check_share_one_init() -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("invalidate", ["runner", "session"])
 @pytest.mark.parametrize("cancel_caller", [False, True])
+@pytest.mark.parametrize("attempt", ["initialized", "recorded"])
 async def test_retired_initialization_preserves_each_callers_cancellation(
-    invalidate: str, cancel_caller: bool
+    invalidate: str, cancel_caller: bool, attempt: str
 ) -> None:
     registry, client = _Registry(), _Client()
     initializer = RunnerSessionInitializer(registry, server_version="test")  # type: ignore[arg-type]
     conv = _conversation()
-    first = asyncio.create_task(initializer.initialize(conv, client, timeout=10))  # type: ignore[arg-type]
+    if attempt == "initialized":
+        first_attempt = initializer.initialize(conv, client, timeout=10)  # type: ignore[arg-type]
+    else:
+        # A create's own notify, recorded as the tunnel's attempt.
+        send = client.post("/v1/sessions", json={"session_id": conv.id})
+        first_attempt = initializer.record(conv, client, send)  # type: ignore[arg-type]
+    first = asyncio.create_task(first_attempt)
     await client.entered.wait()
     second = asyncio.create_task(initializer.initialize(conv, client, timeout=10))  # type: ignore[arg-type]
     await asyncio.sleep(0)
