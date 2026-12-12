@@ -612,25 +612,39 @@ export function SideChatPane({
     return () => observer.disconnect();
   }, [showsList]);
 
-  const startSideChat = async (text: string) => {
-    if (!onStart) return;
-    // Keep the in-flight tab locked across tab switches and drawer remounts.
-    useChatStore.getState().updateSideChatComposer(composerKey, (current) => ({
-      ...current,
-      starting: true,
-    }));
-    try {
-      await onStart(text);
-      // The quoted selection now travels with the fork's first message.
-      useChatStore.getState().clearSideChatDraft(childId);
-    } catch {
-      // Re-enable the composer while preserving the draft for retry.
+  const startSideChat = useCallback(
+    async (text: string) => {
+      if (!onStart) return;
+      // Keep the in-flight tab locked across tab switches and drawer remounts.
       useChatStore.getState().updateSideChatComposer(composerKey, (current) => ({
         ...current,
-        starting: false,
+        starting: true,
       }));
-    }
-  };
+      try {
+        await onStart(text);
+        // The quoted selection now travels with the fork's first message.
+        useChatStore.getState().clearSideChatDraft(childId);
+      } catch {
+        // Re-enable the composer while preserving the draft for retry.
+        useChatStore.getState().updateSideChatComposer(composerKey, (current) => ({
+          ...current,
+          starting: false,
+        }));
+      }
+    },
+    [onStart, composerKey, childId],
+  );
+  const autoStart = useChatStore((s) => s.sideChatComposers[composerKey]?.autoStart === true);
+  useEffect(() => {
+    if (!autoStart || !pending || !onStart) return;
+    // Consume the live flag first, so a replayed mount effect (StrictMode) can't fork twice.
+    const current = useChatStore.getState().sideChatComposers[composerKey];
+    if (!current?.autoStart) return;
+    useChatStore
+      .getState()
+      .updateSideChatComposer(composerKey, (draft) => ({ ...draft, autoStart: false }));
+    void startSideChat(current.text);
+  }, [autoStart, pending, onStart, composerKey, startSideChat]);
 
   return (
     <SideChatScopes childId={childId}>

@@ -108,7 +108,7 @@ import {
   isPermissionLevelPending,
 } from "@/lib/permissionsApi";
 import { toast } from "sonner";
-import { ApiError, createSideChat, retrySession, sendUserMessage } from "@/lib/sessionsApi";
+import { ApiError, retrySession, sendUserMessage } from "@/lib/sessionsApi";
 import { getProject } from "@/lib/projectsApi";
 import { PROJECT_LABEL_KEY } from "@/lib/sessionListCache";
 import {
@@ -2655,7 +2655,7 @@ function ComposerImpl(
   const [submitWithModEnter] = useState(() => readSubmitWithModEnter());
   const [commandError, setCommandError] = useState<string | null>(null);
   useDismissOnEscape(commandError !== null, () => setCommandError(null));
-  const pendingSideChatSessionsRef = useRef(new Set<string>());
+  const typedSideChatsRef = useRef(new Map<string, string>());
   const [planModeBusy, setPlanModeBusy] = useState(false);
   const [goalDialogOpen, setGoalDialogOpen] = useState(false);
   const [inputFocused, setInputFocused] = useState(false);
@@ -4573,6 +4573,16 @@ function ComposerImpl(
     store.requestSideChatFocus(pendingId);
     store.openSideChatWithDraft(pendingId, "", sourceId);
   };
+  // A typed `/side` question holds its source until its tab's fork settles or the tab closes.
+  const typedSideChatStarting = (sourceId: string | null) => {
+    if (sourceId === null) return false;
+    const pendingId = typedSideChatsRef.current.get(sourceId);
+    if (pendingId === undefined) return false;
+    const composer = useChatStore.getState().sideChatComposers[pendingId];
+    if (composer?.autoStart || composer?.starting) return true;
+    typedSideChatsRef.current.delete(sourceId);
+    return false;
+  };
 
   const submit = ({
     resetNativeInputSession = false,
@@ -4618,10 +4628,7 @@ function ComposerImpl(
       !usesNativeSideChatFork(sessionHarness) &&
       !carriesMessageContext(draft, files, sendContext) &&
       (skill === null || skill.command === parts[0]);
-    if (
-      opensGenericSideChat &&
-      pendingSideChatSessionsRef.current.has(useChatStore.getState().conversationId ?? "")
-    )
+    if (opensGenericSideChat && typedSideChatStarting(useChatStore.getState().conversationId))
       return;
 
     // Bare "/model" opens the inline list; a draft already expanded to "/model " (any
@@ -4641,29 +4648,23 @@ function ComposerImpl(
     // guard so guarded no-ops don't emit, matching the disabled Send button.
     trackClick("chat.composer.send", "button");
 
-    // Generic `/side <question>` forks server-side on the source's host and seeds the child's
-    // composer (not sent) so it isn't fired at a still-launching runner; Codex forks natively.
+    // Generic `/side <question>` opens its tab at once and moves the question there; the tab
+    // sends it as its first message, which forks server-side. Codex forks natively.
     const openGenericSideChat = (question: string) => {
       const sourceId = useChatStore.getState().conversationId;
-      if (sourceId === null || pendingSideChatSessionsRef.current.has(sourceId)) return;
-      pendingSideChatSessionsRef.current.add(sourceId);
+      if (sourceId === null || typedSideChatStarting(sourceId)) return;
+      const store = useChatStore.getState();
+      const pendingId = newPendingSideChatId();
+      typedSideChatsRef.current.set(sourceId, pendingId);
+      store.updateSideChatComposer(pendingId, (current) => ({
+        ...current,
+        text: question,
+        autoStart: true,
+      }));
+      store.openSideChatWithDraft(pendingId, "", sourceId);
+      dirtyRef.current = true;
+      setValue("");
       setCommandError(null);
-      createSideChat(sourceId)
-        .then(
-          ({ childSessionId }) => {
-            // Clear the composer only once the side chat exists, so a failed
-            // create keeps the user's typed question instead of dropping it.
-            dirtyRef.current = true;
-            setValue("");
-            useChatStore.getState().openSideChatWithDraft(childSessionId, question, sourceId);
-          },
-          // Surface the failure as a toast, not an inline composer error; the
-          // composer text is left intact for a retry.
-          () => toast.error("Couldn't start a side chat for this session."),
-        )
-        .finally(() => {
-          pendingSideChatSessionsRef.current.delete(sourceId);
-        });
     };
 
     // Slash command path: text that reads as "/name ..." (not a file path) or

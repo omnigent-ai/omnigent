@@ -180,6 +180,56 @@ def test_rail_new_tab_menu_opens_a_focused_side_chat(
     expect(page.get_by_test_id("side-chat-input")).to_be_focused()
 
 
+def test_typed_side_opens_one_side_chat_before_its_fork_finishes(
+    request: pytest.FixtureRequest, seeded_session: tuple[str, str]
+) -> None:
+    """``/side <question>`` shows one side chat before its fork finishes, even when repeated."""
+    base_url, session_id = seeded_session
+    page: Page = request.getfixturevalue("page")
+    held: list[Route] = []
+    child_ids: list[str] = []
+
+    def hold_fork(route: Route) -> None:
+        held.append(route)
+
+    def release_forks() -> None:
+        while held:
+            route = held.pop(0)
+            response = route.fetch()
+            if response.ok:
+                child_ids.append(response.json()["id"])
+            route.fulfill(response=response)
+
+    page.route(f"**/v1/sessions/{session_id}/fork", hold_fork)
+    try:
+        page.goto(f"{base_url}/c/{session_id}")
+        composer = page.get_by_label("Message the agent")
+        expect(composer).to_be_visible()
+        open_right_rail(page)
+        rail = page.get_by_role("complementary", name="Workspace")
+        side_tabs = rail.get_by_role("tab", name=re.compile(r"^Side chat"))
+
+        composer.fill("/side what does this repo do?")
+        composer.press("Enter")
+        # The fork stays held, so anything shown here appeared before it finished.
+        expect(side_tabs).to_have_count(1, timeout=5_000)
+        expect(page.locator("[data-side-chat-pane]")).to_be_visible()
+
+        composer.fill("/side what does this repo do?")
+        composer.press("Enter")
+        page.wait_for_timeout(1_000)
+        release_forks()
+        expect(page.get_by_test_id("side-chat-input")).to_be_visible(timeout=30_000)
+        page.wait_for_timeout(2_000)
+        release_forks()
+        expect(side_tabs).to_have_count(1)
+        assert len(child_ids) == 1, f"repeating /side while it started forked {child_ids}"
+    finally:
+        release_forks()
+        for child_id in child_ids:
+            httpx.delete(f"{base_url}/v1/sessions/{child_id}", timeout=10.0)
+
+
 def test_typing_after_a_click_in_a_side_chat_goes_to_its_composer(
     page: Page,
     seeded_session: tuple[str, str],

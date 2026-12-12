@@ -506,6 +506,42 @@ describe("side-chat working indicator", () => {
     expect(useChatStore.getState().sideChatSelectionTarget?.childId).toBe("pending:side");
     expect(screen.getByRole("button", { name: "Send side question" })).toBeEnabled();
   });
+
+  it("starts a typed /side question once and keeps it after a failed fork", async () => {
+    let rejectStart: ((error: Error) => void) | undefined;
+    const onStart = vi.fn(
+      () =>
+        new Promise<void>((_resolve, reject) => {
+          rejectStart = reject;
+        }),
+    );
+    const question = "What does this repo do?";
+    useChatStore.getState().updateSideChatComposer("pending:side", (draft) => ({
+      ...draft,
+      text: question,
+      autoStart: true,
+    }));
+    renderPane(
+      <StrictMode>
+        <SideChatPane childId="pending:side" onStart={onStart} />
+      </StrictMode>,
+    );
+
+    expect(onStart).toHaveBeenCalledExactlyOnceWith(question);
+    expect(useChatStore.getState().sideChatComposers["pending:side"]).toMatchObject({
+      autoStart: false,
+      starting: true,
+    });
+    expect(screen.getByTestId("working-indicator")).toHaveTextContent("Working…");
+    expect(screen.getByTestId("side-chat-input")).toBeDisabled();
+    expect(screen.getByTestId("side-chat-input")).toHaveValue(question);
+
+    await act(async () => rejectStart?.(new Error("Fork creation failed")));
+    expect(onStart).toHaveBeenCalledOnce();
+    expect(screen.queryByTestId("working-indicator")).toBeNull();
+    expect(screen.getByTestId("side-chat-input")).toBeEnabled();
+    expect(screen.getByTestId("side-chat-input")).toHaveValue(question);
+  });
 });
 
 it.each(["confirmed", "rejected"])(

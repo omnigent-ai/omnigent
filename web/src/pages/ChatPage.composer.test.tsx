@@ -8759,23 +8759,12 @@ describe("Composer side-chat entry points", () => {
     vi.restoreAllMocks();
   });
 
-  it.each(["success", "failure"])(
-    "ignores repeated /side submissions until creation settles (%s)",
-    async (outcome) => {
+  it.each(["created", "failed"])(
+    "opens one pending tab for repeated /side submissions until its start settles (%s)",
+    (outcome) => {
       const analytics = vi.fn();
       setOmnigentHostConfig({ analytics });
-      let finishCreation!: () => void;
-      const creation = new Promise<{ childSessionId: string }>((resolve, reject) => {
-        finishCreation = () => {
-          if (outcome === "success") resolve({ childSessionId: "conv_side" });
-          else reject(new Error("offline"));
-        };
-      });
-      const createSideChat = vi
-        .spyOn(sessionsApi, "createSideChat")
-        .mockReturnValueOnce(creation)
-        .mockResolvedValue({ childSessionId: "conv_next" });
-      const error = vi.spyOn(toast, "error");
+      const createSideChat = vi.spyOn(sessionsApi, "createSideChat");
       renderWithTooltips(<Composer {...composerProps()} />);
       fireEvent.change(textarea(), { target: { value: "/side question" } });
 
@@ -8785,75 +8774,83 @@ describe("Composer side-chat entry points", () => {
         fireEvent.click(screen.getByRole("button", { name: "Send" }));
       });
 
-      expect(createSideChat).toHaveBeenCalledExactlyOnceWith("conv_test");
       expect(
         analytics.mock.calls.filter(([event]) => event.componentId === "chat.composer.send"),
       ).toHaveLength(1);
-      expect(textarea()).toHaveValue("/side question");
-      expect(useChatStore.getState().sideChatToOpen).toBeNull();
-      await act(async () => finishCreation());
-
-      if (outcome === "success") {
-        expect(textarea()).toHaveValue("");
-        expect(useChatStore.getState().sideChatToOpen).toEqual({
-          childId: "conv_side",
-          parentId: "conv_test",
-        });
-        fireEvent.change(textarea(), { target: { value: "/side another question" } });
-      } else {
-        expect(textarea()).toHaveValue("/side question");
-        expect(useChatStore.getState().sideChatToOpen).toBeNull();
-        expect(error).toHaveBeenCalledWith("Couldn't start a side chat for this session.");
-      }
-
-      fireEvent.keyDown(textarea(), { key: "Enter" });
-      await waitFor(() =>
-        expect(useChatStore.getState().sideChatToOpen).toEqual({
-          childId: "conv_next",
-          parentId: "conv_test",
-        }),
-      );
-      expect(createSideChat).toHaveBeenCalledTimes(2);
       expect(textarea()).toHaveValue("");
+      const { sideChatToOpen, sideChatComposers, sideChatDrafts } = useChatStore.getState();
+      expect(sideChatToOpen).toEqual({
+        childId: expect.stringMatching(/^pending:/),
+        parentId: "conv_test",
+      });
+      const pendingId = sideChatToOpen!.childId;
+      expect(Object.keys(sideChatComposers)).toEqual([pendingId]);
+      expect(sideChatComposers[pendingId]).toMatchObject({ text: "question", autoStart: true });
+      expect(sideChatDrafts).toEqual({});
+
+      const typeAnother = () => {
+        fireEvent.change(textarea(), { target: { value: "/side another question" } });
+        fireEvent.keyDown(textarea(), { key: "Enter" });
+      };
+      typeAnother();
+      act(() =>
+        useChatStore.getState().updateSideChatComposer(pendingId, (current) => ({
+          ...current,
+          autoStart: false,
+          starting: true,
+        })),
+      );
+      typeAnother();
+      expect(textarea()).toHaveValue("/side another question");
+      expect(Object.keys(useChatStore.getState().sideChatComposers)).toEqual([pendingId]);
+
+      act(() => {
+        if (outcome === "created") useChatStore.getState().clearSideChatComposer(pendingId);
+        else
+          useChatStore
+            .getState()
+            .updateSideChatComposer(pendingId, (current) => ({ ...current, starting: false }));
+      });
+      fireEvent.keyDown(textarea(), { key: "Enter" });
+
+      expect(textarea()).toHaveValue("");
+      const next = useChatStore.getState().sideChatToOpen!.childId;
+      expect(next).not.toBe(pendingId);
+      expect(useChatStore.getState().sideChatComposers[next]).toMatchObject({
+        text: "another question",
+        autoStart: true,
+      });
+      expect(createSideChat).not.toHaveBeenCalled();
     },
   );
 
-  it("keeps pending /side creations independent across conversation switches", async () => {
+  it("holds a typed /side per conversation until its tab closes", () => {
     clearSessionDrafts();
-    const finishCreation = new Map<string, () => void>();
-    const createSideChat = vi.spyOn(sessionsApi, "createSideChat").mockImplementation(
-      (sourceId) =>
-        new Promise((resolve) => {
-          finishCreation.set(sourceId, () => resolve({ childSessionId: `side_${sourceId}` }));
-        }),
-    );
     renderWithTooltips(<Composer {...composerProps()} />);
-    fireEvent.change(textarea(), { target: { value: "/side first question" } });
-    fireEvent.keyDown(textarea(), { key: "Enter" });
+    const typeSide = (text: string) => {
+      fireEvent.change(textarea(), { target: { value: text } });
+      fireEvent.keyDown(textarea(), { key: "Enter" });
+      return useChatStore.getState().sideChatToOpen;
+    };
+    const first = typeSide("/side first question");
 
     act(() => useChatStore.setState({ conversationId: "conv_other" }));
-    fireEvent.change(textarea(), { target: { value: "/side second question" } });
-    fireEvent.keyDown(textarea(), { key: "Enter" });
-    expect(createSideChat.mock.calls.map(([sourceId]) => sourceId)).toEqual([
-      "conv_test",
-      "conv_other",
-    ]);
+    expect(typeSide("/side second question")).toEqual({
+      childId: expect.stringMatching(/^pending:/),
+      parentId: "conv_other",
+    });
 
     act(() => useChatStore.setState({ conversationId: "conv_test" }));
-    expect(textarea()).toHaveValue("/side first question");
+    typeSide("/side repeated question");
+    expect(textarea()).toHaveValue("/side repeated question");
+    act(() => useChatStore.getState().clearSideChatComposer(first!.childId));
     fireEvent.keyDown(textarea(), { key: "Enter" });
-    expect(createSideChat).toHaveBeenCalledTimes(2);
-    await act(async () => finishCreation.get("conv_test")!());
-
-    act(() => useChatStore.setState({ conversationId: "conv_other" }));
-    expect(textarea()).toHaveValue("/side second question");
-    fireEvent.keyDown(textarea(), { key: "Enter" });
-    expect(createSideChat).toHaveBeenCalledTimes(2);
-    await act(async () => finishCreation.get("conv_other")!());
     expect(textarea()).toHaveValue("");
-    expect(useChatStore.getState().sideChatToOpen).toEqual({
-      childId: "side_conv_other",
-      parentId: "conv_other",
+    const reopened = useChatStore.getState().sideChatToOpen!;
+    expect(reopened.parentId).toBe("conv_test");
+    expect(useChatStore.getState().sideChatComposers[reopened.childId]).toMatchObject({
+      text: "repeated question",
+      autoStart: true,
     });
   });
 
