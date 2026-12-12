@@ -60,6 +60,7 @@ if TYPE_CHECKING:
     from prompt_toolkit.layout.controls import FormattedTextControl
     from prompt_toolkit.styles import Style
 
+    from omnigent.inner.datamodel import OSEnvSpec
     from omnigent.models.databricks_model_discovery import DatabricksClaudeCatalog
     from omnigent.onboarding.provider_config import ProviderEntry
     from omnigent.spec.types import AgentSpec
@@ -165,7 +166,10 @@ from omnigent.native.native_terminal import (
 from omnigent.native.native_terminal import (
     normalize_extra_args as _normalize_extra_args,
 )
-from omnigent.native.native_terminal import post_initial_prompt
+from omnigent.native.native_terminal import (
+    post_initial_prompt,
+    reject_unsupported_native_os_env,
+)
 from omnigent.native.native_terminal import (
     request_with_429_retry as _request_with_429_retry,
 )
@@ -1825,6 +1829,7 @@ def run_claude_native(
     use_claude_config: bool = False,
     auto_open_conversation: bool = False,
     startup_profiler: StartupProfiler | None = None,
+    os_env: OSEnvSpec | None = None,
 ) -> None:
     """
     Launch Claude Code in an Omnigent terminal and attach locally.
@@ -1856,9 +1861,12 @@ def run_claude_native(
     :param startup_profiler: Optional shared startup profiler from the
         Click command. ``None`` creates one from
         ``OMNIGENT_CLAUDE_STARTUP_PROFILE``.
+    :param os_env: Explicit OS-environment request. Non-None requests are
+        rejected until native launch isolation is supported.
     :returns: None after the attach session ends.
     :raises click.ClickException: If setup, launch, or attach fails.
     """
+    reject_unsupported_native_os_env(os_env)
     claude_args = _normalize_extra_args(
         extra_args=extra_args, legacy_args=claude_args, legacy_param="claude_args"
     )
@@ -1889,7 +1897,7 @@ def run_claude_native(
     )
 
     with TemporaryDirectory(prefix="omnigent-claude-native-") as tmpdir:
-        spec_path = _materialize_claude_agent_spec(Path(tmpdir))
+        spec_path = _materialize_claude_agent_spec(Path(tmpdir), os_env=os_env)
         startup_profiler.mark("agent spec materialized")
         if server is None:
             # Keep the one-shot local prompt ahead of variadic flag values.
@@ -4211,13 +4219,15 @@ def resolve_native_claude_config(
     return None
 
 
-def _materialize_claude_agent_spec(tmpdir: Path) -> Path:
+def _materialize_claude_agent_spec(tmpdir: Path, *, os_env: OSEnvSpec | None = None) -> Path:
     """
     Write the terminal-first session agent spec used by ``omnigent claude``.
 
     :param tmpdir: Temporary directory for the generated YAML file.
+    :param os_env: Explicit OS-environment request, currently unsupported.
     :returns: Path to a generated YAML spec.
     """
+    reject_unsupported_native_os_env(os_env)
     yaml_path = tmpdir / "claude-native-ui.yaml"
     raw = {
         "name": _AGENT_NAME,
