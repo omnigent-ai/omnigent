@@ -741,6 +741,17 @@ class ScheduledTaskStore(ABC):
         ...
 
     @abstractmethod
+    def list_failed_runs(
+        self, scheduled_task_id: str, *, limit: int
+    ) -> builtins.list[ScheduledTaskRun]:
+        """
+        Return up to *limit* of a task's ``failed`` runs, most recent first.
+
+        The limit bounds the read, so counting a task's failed attempts never loads its history.
+        """
+        ...
+
+    @abstractmethod
     def get_running_run_by_conversation(self, conversation_id: str) -> ScheduledTaskRun | None:
         """
         Return the ``running`` run for a conversation, or ``None``.

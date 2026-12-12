@@ -11,7 +11,7 @@ from typing import Any
 
 import pytest
 
-from omnigent.factory.beta import slack_link
+from omnigent.factory.beta import slack_link, slack_manager
 from omnigent.server.managed_hosts import ManagedLaunchTracker
 from omnigent.server.scheduled.fire import FireDeps, build_on_fire
 from omnigent.server.scheduled.schedule import continued_sandbox_host_id
@@ -26,13 +26,13 @@ from tests.server.test_factory_beta_slack_link import (  # noqa: F401 - the make
 )
 
 
-async def _poll_sandbox(app: Any, task: Any, *, fake: Any, startup: Any) -> None:
-    """Deliver one fire of *task* through the real scheduler callback, not waiting on launches."""
+def _deps_for_app(app: Any, *, fake: Any, startup: Any) -> FireDeps:
+    """The fire dependencies of a test server, with a fake sandbox provider."""
     from tests.server.test_managed_hosts import _injected_config
 
     state = app.state
     runtime = state.factory
-    deps = FireDeps(
+    return FireDeps(
         scheduled_task_store=state.scheduled_task_store,
         agent_store=state.agent_store,
         conversation_store=runtime.conversation_store,
@@ -49,7 +49,11 @@ async def _poll_sandbox(app: Any, task: Any, *, fake: Any, startup: Any) -> None
         managed_launches=ManagedLaunchTracker(),
         startup_inputs=startup,
     )
-    await build_on_fire(deps)(task.workspace_id, task.id)
+
+
+async def _poll_sandbox(app: Any, task: Any, *, fake: Any, startup: Any) -> None:
+    """Deliver one fire of *task* through the real scheduler callback, not waiting on launches."""
+    await build_on_fire(_deps_for_app(app, fake=fake, startup=startup))(task.workspace_id, task.id)
     await _drain()
 
 
@@ -565,7 +569,14 @@ async def test_a_replacement_attaches_without_a_prompt_and_swaps_in_once_usable(
     assert mid["manager_task_id"] == watcher.id
     assert app.state.scheduled_task_store.get(watcher.id).session_id == watcher.session_id
     release.set()
-    run = await firing
+    attach = await firing
+    assert startup.enqueued == []
+    assert attach.status == "succeeded", attach.error
+    # The attach alone does not swap: the old watcher keeps the link until the next poll.
+    stored = _binding_payload(app, project, binding["id"])
+    assert stored["manager_task_id"] == watcher.id
+    assert stored["manager_candidate_task_id"] == candidate.id
+    await _fire_on_sandbox(app, candidate, fake=fake, startup=startup)
     assert startup.enqueued == []
     stored = _binding_payload(app, project, binding["id"])
     assert stored["manager_task_id"] == candidate.id
@@ -573,7 +584,11 @@ async def test_a_replacement_attaches_without_a_prompt_and_swaps_in_once_usable(
     assert stored.get("manager_initializing") is None
     assert app.state.scheduled_task_store.get(watcher.id) is None
     assert fake.terminated == [watcher_sandbox]
-    assert run.status == "succeeded", run.error
+    # The attach succeeded; the swap poll's run was skipped, with no prompt sent.
+    statuses = sorted(
+        run.status for run in app.state.scheduled_task_store.list_runs(candidate.id)[0]
+    )
+    assert statuses == ["skipped", "succeeded"]
 
 
 @pytest.mark.asyncio
@@ -636,15 +651,14 @@ async def test_pause_during_a_replacement_start_removes_it_and_keeps_the_old_wat
     assert paused.status_code == 200, paused.text
     candidate_sandbox = _sandbox_id_under(app, candidate)
     release.set()
-    run = await firing
+    assert (await firing).status == "succeeded"
+    await _fire_on_sandbox(app, candidate, fake=fake, startup=FakeStartupInputs())
     stored = _binding_payload(app, project, binding["id"])
     assert stored["manager_task_id"] == watcher.id
     assert stored.get("manager_candidate_task_id") is None
     assert app.state.scheduled_task_store.get(candidate.id) is None
     assert app.state.scheduled_task_store.get(watcher.id).state == "paused"
     assert candidate_sandbox in fake.terminated
-    # The replacement's task, with its runs, is gone; the run it was in is not left succeeded.
-    assert run is None
 
 
 @pytest.mark.asyncio
@@ -670,6 +684,7 @@ async def test_at_most_one_sandbox_is_left_after_a_replacement_retry(
     )
     assert statuses == ["failed", "succeeded"]
     assert len(launches.provisioned) == 2
+    await _fire_on_sandbox(app, candidate, fake=fake, startup=FakeStartupInputs())
     alive = {watcher_sandbox, *launches.provisioned} - set(fake.terminated)
     assert alive == {launches.provisioned[1]}
 
@@ -766,7 +781,7 @@ async def test_polls_during_a_first_start_make_no_second_attempt(
 
 
 @pytest.mark.asyncio
-async def test_a_poll_after_the_replacement_binds_waits_for_its_swap(
+async def test_a_poll_during_the_attach_holds_and_the_next_poll_after_it_swaps(
     make: Any,  # noqa: F811
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -790,6 +805,9 @@ async def test_a_poll_after_the_replacement_binds_waits_for_its_swap(
     assert _binding_payload(app, project, binding["id"])["manager_task_id"] == watcher.id
     release.set()
     await _drain_managed_launches()
+    assert startup.enqueued == []
+    assert _binding_payload(app, project, binding["id"])["manager_task_id"] == watcher.id
+    await _poll_sandbox(app, candidate, fake=fake, startup=startup)
     assert startup.enqueued == []
     assert _binding_payload(app, project, binding["id"])["manager_task_id"] == candidate.id
 
@@ -817,6 +835,7 @@ async def test_flag_off_mid_start_removes_the_replacement_and_keeps_the_watcher(
     _features(app, "factory")
     release.set()
     await _drain_managed_launches()
+    await _fire_on_sandbox(app, candidate, fake=fake, startup=startup)
     stored = _binding_payload(app, project, binding["id"])
     assert stored["manager_task_id"] == watcher.id
     assert stored.get("manager_candidate_task_id") is None
@@ -842,6 +861,7 @@ async def test_a_pause_between_the_check_and_the_swap_discards_the_replacement(
     candidate = _candidate_of(app, project, binding["id"])
     launches = _Launches(app, fake)
     monkeypatch.setattr(sessions, "_run_managed_launch", launches)
+    await _fire_on_sandbox(app, candidate, fake=fake, startup=FakeStartupInputs())
 
     real_swap = slack_manager._swap_in_candidate
 
@@ -956,6 +976,7 @@ async def test_a_failed_teardown_keeps_the_replaced_watcher_until_a_later_unlink
     assert (await _repair(client, project, binding)).status_code == 200
     candidate = _candidate_of(app, project, binding["id"])
     monkeypatch.setattr(sessions, "_run_managed_launch", _Launches(app, fake))
+    await _fire_on_sandbox(app, candidate, fake=fake, startup=FakeStartupInputs())
     real_teardown = slack_manager.teardown_automation_sandbox
 
     def refuse_once(factory: Any, task: Any) -> None:
@@ -1028,6 +1049,7 @@ async def test_an_unusable_replacement_session_is_removed_at_the_swap(
     candidate = _candidate_of(app, project, binding["id"])
     launches = _Launches(app, fake)
     monkeypatch.setattr(sessions, "_run_managed_launch", launches)
+    await _fire_on_sandbox(app, candidate, fake=fake, startup=FakeStartupInputs())
     real_usable = slack_manager._usable_manager_session
 
     def unusable_for_candidate(factory: Any, task: Any) -> Any:
@@ -1090,3 +1112,177 @@ async def test_a_starting_run_older_than_the_stale_cutoff_no_longer_holds_the_ne
     await _poll_sandbox(app, task, fake=fake, startup=FakeStartupInputs())
     await _drain_managed_launches()
     assert len(retry.provisioned) == 1
+
+
+async def _fire_claimed(
+    app: Any, task: Any, *, fake: Any, startup: Any, registration_timeout_s: float
+) -> None:
+    """Fire *task* as the persistent scheduler does: claim its run, then start it."""
+    from omnigent.server.scheduled.dispatch_scheduler import StartupLease
+    from omnigent.server.scheduled.fire import ClaimedRunExecutor
+    from omnigent.server.scheduled.schedule import occurrence_host_id, scheduled_trigger_key
+
+    tasks = app.state.scheduled_task_store
+    task = tasks.get(task.id)
+    claimed = tasks.claim_scheduled_run(
+        task,
+        now=task.next_run_at,
+        next_run_at=task.next_run_at + 3600,
+        host_id=occurrence_host_id(task, scheduled_trigger_key(task.next_run_at)),
+        lease_seconds=120,
+    )
+    assert claimed is not None
+    lease = StartupLease(tasks, claimed, now=time.time, lease_seconds=120)
+    deps = _deps_for_app(app, fake=fake, startup=startup)
+    await ClaimedRunExecutor(deps, registration_timeout_s=registration_timeout_s).fire(task, lease)
+
+
+@pytest.mark.asyncio
+async def test_three_registration_timeouts_end_in_needs_repair_with_no_live_sandbox(
+    make: Any,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A sandbox that never binds is torn down each time; the third timeout ends the start."""
+    from omnigent.factory.beta.slack_manager import manager_state
+    from omnigent.server.routes import sessions
+
+    fake = _fake_launcher()
+    app, project, task, binding_id = await _sandbox_first_start_watcher(make)
+    _features(app, LAZY_FEATURES)
+    never = asyncio.Event()
+    launches = _Launches(app, fake, before_bind=(asyncio.Event(), never))
+    monkeypatch.setattr(sessions, "_run_managed_launch", launches)
+    for _ in range(3):
+        await _fire_claimed(
+            app, task, fake=fake, startup=FakeStartupInputs(), registration_timeout_s=0.2
+        )
+    assert len(launches.provisioned) == 3
+    assert set(launches.provisioned) <= set(fake.terminated)
+    assert app.state.scheduled_task_store.get(task.id).state == "paused"
+    binding = {"id": binding_id, "manager_task_id": task.id, "channel_id": "C0FIRSTSTART"}
+    state = manager_state(app.state.factory, app.state.factory.project(project), binding)
+    assert state == "needs_repair"
+    assert binding["manager_reason"].startswith("The Slack manager's sandbox didn't start: ")
+    assert "did not register within" in binding["manager_reason"]
+
+
+@pytest.mark.asyncio
+async def test_unlink_of_a_connected_host_watcher_makes_no_teardown_call(
+    make: Any,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With the flag off and a connected host, Unlink never tears anything down."""
+    app, client, project, binding, _original = await _manager(make)
+    calls: list[Any] = []
+    monkeypatch.setattr(app.state.factory, "slack_manager_teardown", calls.append)
+    removed = await client.delete(f"{_links(project)}/{binding['id']}")
+    assert removed.status_code == 200, removed.text
+    assert calls == []
+
+
+def _binding_of_unknown_version(app: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Reads of the link's binding report version 2; the stored row is unchanged."""
+    import dataclasses
+
+    beta = app.state.factory.beta
+
+    def reading(read: Any) -> Any:
+        def wrapped(project_id: str, kind: str, key: str, *args: Any, **kwargs: Any) -> Any:
+            doc = read(project_id, kind, key, *args, **kwargs)
+            if doc is None or kind != slack_link.BINDING_KIND:
+                return doc
+            return dataclasses.replace(doc, payload={**doc.payload, "v": 2})
+
+        return wrapped
+
+    monkeypatch.setattr(beta, "get_doc", reading(beta.get_doc))
+    monkeypatch.setattr(beta, "get_doc_after_gate", reading(beta.get_doc_after_gate))
+
+
+@pytest.mark.asyncio
+async def test_an_unknown_binding_version_leaves_the_replacement_untouched(
+    make: Any,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A binding whose version is unknown refuses the poll, swap and retirement alike."""
+    from omnigent.server.routes import sessions
+
+    fake = _fake_launcher()
+    app, client, project = await _sandbox_lead(make, fake)
+    binding, watcher = await _started_watcher(app, client, project, fake, monkeypatch)
+    assert (await _repair(client, project, binding)).status_code == 200
+    candidate = _candidate_of(app, project, binding["id"])
+    launches = _Launches(app, fake)
+    monkeypatch.setattr(sessions, "_run_managed_launch", launches)
+    _binding_of_unknown_version(app, monkeypatch)
+    before = _binding_payload(app, project, binding["id"])
+    run = await _fire_on_sandbox(app, candidate, fake=fake, startup=FakeStartupInputs())
+    assert (run.status, launches.provisioned) == ("skipped", [])
+    factory = app.state.factory
+    assert slack_manager.adopt_candidate(factory, project, binding["id"], candidate.id) is False
+    assert (
+        slack_manager.retire_candidate(factory, project, binding["id"], candidate.id) == "failed"
+    )
+    assert _binding_payload(app, project, binding["id"]) == before
+    assert app.state.scheduled_task_store.get(candidate.id) is not None
+    assert app.state.scheduled_task_store.get(watcher.id).state == "active"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["returns_false", "raises"])
+async def test_a_failed_session_discard_keeps_the_replacement_task_and_pointer(
+    make: Any,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+) -> None:
+    """A failed discard, returned False or raised, stops before the task is deleted."""
+    from omnigent.server.routes import sessions
+
+    fake = _fake_launcher()
+    app, client, project = await _sandbox_lead(make, fake)
+    binding, _watcher = await _started_watcher(app, client, project, fake, monkeypatch)
+    assert (await _repair(client, project, binding)).status_code == 200
+    candidate = _candidate_of(app, project, binding["id"])
+    monkeypatch.setattr(sessions, "_run_managed_launch", _Launches(app, fake))
+    await _fire_on_sandbox(app, candidate, fake=fake, startup=FakeStartupInputs())
+    assert app.state.scheduled_task_store.get(candidate.id).session_id is not None
+
+    def discard(session_id: str) -> bool | None:
+        if failure == "raises":
+            raise RuntimeError("the session store is unavailable")
+        return False
+
+    monkeypatch.setattr(app.state.factory, "slack_manager_discard_session", discard)
+    removed = await client.delete(f"{_links(project)}/{binding['id']}")
+    assert removed.status_code == 409, removed.text
+    assert app.state.scheduled_task_store.get(candidate.id) is not None
+    assert (
+        _binding_payload(app, project, binding["id"])["manager_candidate_task_id"] == candidate.id
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_swap_that_fails_for_a_reason_other_than_a_conflict_keeps_the_replacement(
+    make: Any,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only a lost compare-and-swap removes the replacement; other failures keep it."""
+    from omnigent.server.routes import sessions
+
+    fake = _fake_launcher()
+    app, client, project = await _sandbox_lead(make, fake)
+    binding, watcher = await _started_watcher(app, client, project, fake, monkeypatch)
+    assert (await _repair(client, project, binding)).status_code == 200
+    candidate = _candidate_of(app, project, binding["id"])
+    monkeypatch.setattr(sessions, "_run_managed_launch", _Launches(app, fake))
+    await _fire_on_sandbox(app, candidate, fake=fake, startup=FakeStartupInputs())
+
+    def broken_swap(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("the binding store is unavailable")
+
+    monkeypatch.setattr(slack_manager, "_swap_in_candidate", broken_swap)
+    await _fire_on_sandbox(app, candidate, fake=fake, startup=FakeStartupInputs())
+    assert app.state.scheduled_task_store.get(candidate.id) is not None
+    stored = _binding_payload(app, project, binding["id"])
+    assert stored["manager_candidate_task_id"] == candidate.id
+    assert stored["manager_task_id"] == watcher.id

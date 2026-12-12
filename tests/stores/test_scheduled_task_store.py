@@ -868,6 +868,33 @@ def test_create_run_and_list_runs(store: SqlAlchemyScheduledTaskStore) -> None:
     assert runs[1].finished_at == 102
 
 
+def test_list_failed_runs_returns_only_the_newest_failures_up_to_the_limit(
+    store: SqlAlchemyScheduledTaskStore,
+) -> None:
+    """Failed runs come most recent first, and the limit bounds how many are read."""
+    task_id = _uid("st_failed")
+    store.create(
+        scheduled_task_id=task_id,
+        name="n",
+        prompt="p",
+        rrule="FREQ=MINUTELY",
+        user_id="u",
+        agent_id=_uid("ag"),
+        timezone="UTC",
+    )
+    for index, status in enumerate(["failed", "skipped", "failed", "failed", "succeeded"]):
+        store.create_run(
+            run_id=_uid(f"sr_{index}"),
+            scheduled_task_id=task_id,
+            status=status,
+            scheduled_at=100 + index,
+            error=f"error {index}" if status == "failed" else None,
+        )
+    failed = store.list_failed_runs(task_id, limit=2)
+    assert [run.error for run in failed] == ["error 3", "error 2"]
+    assert len(store.list_failed_runs(task_id, limit=10)) == 3
+
+
 def test_list_runs_cursor_pagination(store: SqlAlchemyScheduledTaskStore) -> None:
     """Paging by (limit, after_id) returns every run exactly once, newest-first,
     with a null cursor on the last page — no gaps, no dupes."""

@@ -2027,6 +2027,24 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
 
         return run_write_transaction(self._session_immediate, "fail_stale_task_runs", write)
 
+    def list_failed_runs(
+        self, scheduled_task_id: str, *, limit: int
+    ) -> builtins.list[ScheduledTaskRun]:
+        """Up to *limit* of a task's ``failed`` runs, most recent first."""
+        failed_code = encode_scheduled_task_run_status("failed")
+        with self._session("list_failed_task_runs") as session:
+            stmt = (
+                select(SqlScheduledTaskRun)
+                .where(
+                    SqlScheduledTaskRun.workspace_id == current_workspace_id(),
+                    SqlScheduledTaskRun.scheduled_task_id == scheduled_task_id,
+                    SqlScheduledTaskRun.status == failed_code,
+                )
+                .order_by(desc(SqlScheduledTaskRun.scheduled_at), desc(SqlScheduledTaskRun.id))
+                .limit(limit)
+            )
+            return [_run_to_entity(row) for row in session.execute(stmt).scalars()]
+
     def get_in_flight_run_for_conversation(
         self, conversation_id: str, *, running_since: int
     ) -> ScheduledTaskRun | None:

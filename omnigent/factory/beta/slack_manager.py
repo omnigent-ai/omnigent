@@ -248,6 +248,7 @@ def manager_state(
     return "active"
 
 
+UNKNOWN_BINDING_HOLD = "The Slack link's saved state is not recognized; polling is held."
 STARTING_REASON = (
     "Starting the Slack manager… If a start fails, it retries in about 2 minutes, up to 3 times."
 )
@@ -342,7 +343,7 @@ def _first_start_refusal(factory: FactoryRuntime, task: ScheduledTask) -> str | 
     store = factory.slack_manager_tasks()
     if store is None:
         return None
-    failed = [run for run in store.list_runs(task.id)[0] if run.status == "failed"]
+    failed = store.list_failed_runs(task.id, limit=MAX_FIRST_START_ATTEMPTS + 1)
     if len(failed) < MAX_FIRST_START_ATTEMPTS:
         return None
     reason = failed[0].error or "the sandbox did not start"
@@ -400,6 +401,8 @@ def pause_unbound_manager(
         if loaded is not None and binding is not None:
             loaded["binding"] = binding.payload
         if binding is not None and binding.payload.get("manager_candidate_task_id") == task.id:
+            if binding.payload.get("v") != 1:
+                return UNKNOWN_BINDING_HOLD
             return _candidate_preflight(factory, tasks, task, target, binding.payload)
 
         if binding is not None and binding.payload.get("v") == 1:
@@ -482,7 +485,7 @@ def _candidate_preflight(
             if in_flight is None:
                 if adopt_candidate(factory, target[0], target[1], task.id):
                     return "The Slack manager's replacement took over; this run was skipped."
-                return "The Slack manager's replacement was not activated; it was removed."
+                return "The Slack manager's replacement was not activated; this run was skipped."
         return None
     try:
         with manager_operation(factory.beta, target[0], target[1], deleting=True):
@@ -1422,11 +1425,14 @@ def adopt_candidate(
     """
     tasks = factory.slack_manager_tasks()
     doc = factory.beta.get_doc(project_id, BINDING_KIND, binding_id)
-    payload = doc.payload if doc is not None and doc.payload.get("v") == 1 else {}
+    payload = doc.payload if doc is not None else {}
+    ids = {"binding_id": binding_id, "candidate_task_id": candidate_id}
+    if payload.get("v") != 1:
+        _logger.warning("Slack manager binding version is unknown; replacement kept: %s", ids)
+        return False
     previous_id: str | None = payload.get("manager_task_id")
     previous = tasks.get(previous_id) if tasks is not None and previous_id else None
     candidate = tasks.get(candidate_id) if tasks is not None else None
-    ids = {"binding_id": binding_id, "candidate_task_id": candidate_id}
     try:
         lazy_start = factory.slack_manager_lazy_start
         if (
@@ -1451,9 +1457,10 @@ def adopt_candidate(
             operation=None,
             validated=payload,
         )
-    except Exception:
+    except Exception as error:
         _logger.warning("Slack manager replacement was not swapped in: %s", ids, exc_info=True)
-        _discard_candidate(factory, project_id, binding_id, candidate_id, None)
+        if isinstance(error, OmnigentError) and error.code == ErrorCode.CONFLICT:
+            _discard_candidate(factory, project_id, binding_id, candidate_id, None)
         return False
     # The swap is committed; a failed retirement stays pending for the next Repair or Unlink.
     _best_effort(
@@ -1491,10 +1498,17 @@ def give_up_candidate(
     return True
 
 
+def _sandbox_watcher(task: ScheduledTask) -> bool:
+    """Whether *task* runs on a managed sandbox, the only kind with a sandbox to stop."""
+    return task.execution_target == "managed_sandbox"
+
+
 def teardown_link_sandbox(
     factory: FactoryRuntime, task: ScheduledTask, payload: dict[str, Any], target: tuple[str, str]
 ) -> None:
     """Stop a watcher's sandbox only if this link created the watcher for its own target."""
+    if not _sandbox_watcher(task):
+        return
     if payload.get("created_manager_task_id") != task.id or factory_target(task.prompt) != target:
         return
     teardown_automation_sandbox(factory, task)
@@ -1533,6 +1547,9 @@ def retire_candidate(
     ids = {"binding_id": binding_id, "candidate_task_id": candidate_id}
     candidate = tasks.get(candidate_id) if tasks is not None else None
     binding = factory.beta.get_doc(project_id, BINDING_KIND, binding_id)
+    if binding is not None and binding.payload.get("v") != 1:
+        _logger.warning("Slack manager binding version is unknown; replacement kept: %s", ids)
+        return "failed"
     referenced = binding is not None and candidate_id in (
         binding.payload.get("manager_task_id"),
         binding.payload.get("created_manager_task_id"),
@@ -1541,33 +1558,36 @@ def retire_candidate(
         _logger.warning("Slack manager candidate is no longer a replacement; kept: %s", ids)
         return "released"
     teardown = factory.slack_manager_teardown
-    if candidate is not None and teardown is not None:
+    if candidate is not None and _sandbox_watcher(candidate) and teardown is not None:
         if not _best_effort("tear down the sandbox", ids, lambda: teardown(candidate)):
             return "failed"
-    outcome = "removed"
+    # Each step must succeed before the next: a kept session needs its watcher still to retry.
     if prepared_session is not None:
         if not _best_effort("discard the session", ids, prepared_session.discard):
-            outcome = "failed"
+            return "failed"
     elif candidate is not None and candidate.session_id is not None:
         discard = factory.slack_manager_discard_session
         if discard is None:
             _logger.warning("Slack manager cleanup has no session discard hook: %s", ids)
-            outcome = "failed"
-        elif not _best_effort(
+            return "failed"
+        if not _best_effort(
             "discard the session", ids, lambda: discard(candidate.session_id or "")
         ):
-            outcome = "failed"
+            return "failed"
     if tasks is not None and candidate is not None:
         if not _best_effort("delete the watcher", ids, lambda: tasks.delete(candidate_id)):
-            outcome = "failed"
-    return outcome
+            return "failed"
+    return "removed"
 
 
 def _best_effort(action: str, ids: dict[str, str], step: Callable[[], object]) -> bool:
     try:
-        step()
+        result = step()
     except Exception:  # cleanup must not hide the outcome that triggered it
         _logger.warning("Slack manager cleanup could not %s: %s", action, ids, exc_info=True)
+        return False
+    if result is False:
+        _logger.warning("Slack manager cleanup could not %s: %s", action, ids)
         return False
     return True
 

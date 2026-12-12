@@ -89,7 +89,6 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.slack_manager_fire import (
     MAX_FIRST_START_ATTEMPTS,
     _lazy_start_factory,
-    adopt_replacement,
     clear_manager_checkpoint_after_send,
     clear_manager_initializing,
     initializing_first_start_retry,
@@ -1020,8 +1019,9 @@ async def _run_fire_for_task(
             error_code="automations_disabled",
         )
         return
+    loaded: dict[str, Any] = {}
     manager_problem = await manager_fire_problem(
-        deps.app_state, deps.scheduled_task_store, task, recorder.check
+        deps.app_state, deps.scheduled_task_store, task, recorder.check, loaded
     )
     if manager_problem is not None:
         await recorder.finish("skipped", error=manager_problem[0], error_code=manager_problem[1])
@@ -1055,7 +1055,7 @@ async def _run_fire_for_task(
         # session gone it fails instead of running in a new one without its context.
         await recorder.check()
         try:
-            task = await _release_replaceable_session(deps, task)
+            task = await _release_replaceable_session(deps, task, loaded)
         except _CannotLaunchScheduledFire as exc:
             # A poll that lands mid-start is not an attempt, so it does not count toward the cap.
             status = "skipped" if exc.error_code == "first_start_in_progress" else "failed"
@@ -1432,7 +1432,9 @@ async def _start_workflow_run(
         ) from exc
 
 
-async def _release_replaceable_session(deps: FireDeps, task: ScheduledTask) -> ScheduledTask:
+async def _release_replaceable_session(
+    deps: FireDeps, task: ScheduledTask, loaded: dict[str, Any] | None = None
+) -> ScheduledTask:
     """Drop a continued session that was deleted or never started, so this run starts a new one.
 
     Not called for one-time (``COUNT=1``) tasks, which fail instead. Only a
@@ -1451,7 +1453,7 @@ async def _release_replaceable_session(deps: FireDeps, task: ScheduledTask) -> S
         conv is not None
         and factory_target(task.prompt) is not None
         and _lazy_start_factory(deps.app_state) is not None
-        and (conv.host_id is None or await is_candidate_fire(deps.app_state, task))
+        and (conv.host_id is None or await is_candidate_fire(deps.app_state, task, loaded))
         and await asyncio.to_thread(_active_attach_run, deps, conv.id) is not None
     ):
         # A poll during a manager's start leaves its session for that start to bind.
@@ -3561,24 +3563,25 @@ def _make_managed_sandbox_start(deps: FireDeps) -> ManagedLaunchStart:
                     adopt_default_profile=True,
                 )
             except Exception as exc:
-                await _fail_running_run(
+                await _end_failed_first_start(
                     deps,
+                    task,
                     conv.id,
                     f"managed sandbox failed to launch: {exc}",
                     _launch_error_code(tracker, conv.id, begun, error_codes),
                 )
-                await _end_failed_first_start(deps, task, conv.id)
                 raise
             if begun is not None and begun.error is not None:
-                await _fail_running_run(
+                await _end_failed_first_start(
                     deps,
+                    task,
                     conv.id,
                     f"managed sandbox launch failed: {begun.error}",
                     _launch_error_code(tracker, conv.id, begun, error_codes),
                 )
-                await _end_failed_first_start(deps, task, conv.id)
             elif await is_candidate_fire(deps.app_state, task):
-                await _settle_candidate_start(deps, task, conv.id)
+                # Bound: the replacement waits for the next poll to swap it in.
+                await _succeed_running_run(deps, conv.id)
             else:
                 # Bound and running: the marked first start is usable, so it ends here.
                 await clear_manager_initializing(deps.app_state, task)
@@ -3595,44 +3598,37 @@ def _make_managed_sandbox_start(deps: FireDeps) -> ManagedLaunchStart:
     return _start
 
 
-async def _end_failed_first_start(deps: FireDeps, task: ScheduledTask, session_id: str) -> None:
-    """Tear down the sandbox of a marked first start whose launch failed, before any retry."""
+async def _end_failed_first_start(
+    deps: FireDeps, task: ScheduledTask, session_id: str, error: str, error_code: str
+) -> None:
+    """Fail a launch's run; a marked first start tears its sandbox down before that write."""
+    marked = await initializing_first_start_retry(deps.app_state, task)
+    if marked:
+        await _terminate_run_sandbox(
+            deps, continued_sandbox_host_id(task.id, task.workspace_id), session_id
+        )
+    await _fail_running_run(deps, session_id, error, error_code)
+    if marked:
+        await _give_up_first_start(deps, task)
+
+
+async def _give_up_first_start(deps: FireDeps, task: ScheduledTask) -> None:
+    """Once a marked first start is out of attempts, remove it or pause it, keeping why."""
     if not await initializing_first_start_retry(deps.app_state, task):
         return
-    host_id = continued_sandbox_host_id(task.id, task.workspace_id)
-    await _terminate_run_sandbox(deps, host_id, session_id)
-    runs = await asyncio.to_thread(deps.scheduled_task_store.list_runs, task.id)
-    failed = sum(1 for run in runs[0] if run.status == "failed")
-    if failed >= MAX_FIRST_START_ATTEMPTS:
-        latest = next((run for run in runs[0] if run.status == "failed"), None)
-        reason = (latest.error if latest else None) or "the sandbox did not start"
-        if await retire_failed_candidate(deps.app_state, task, reason):
-            return
-        # The last attempt has failed: the watcher waits for Repair instead of retrying.
-        await asyncio.to_thread(deps.scheduled_task_store.update, task.id, state="paused")
-        await record_first_start_failure(deps.app_state, task, reason)
-
-
-async def _settle_candidate_start(deps: FireDeps, task: ScheduledTask, session_id: str) -> None:
-    """Swap a bound replacement in and end its attach-only run, once that run is running.
-
-    Either hand-off path may call this first. A run still starting, or a replacement already
-    swapped in, is left for the other call, so the swap happens once.
-    """
-    if not await is_candidate_fire(deps.app_state, task):
+    failed = await asyncio.to_thread(
+        deps.scheduled_task_store.list_failed_runs,
+        task.id,
+        limit=MAX_FIRST_START_ATTEMPTS + 1,
+    )
+    if len(failed) < MAX_FIRST_START_ATTEMPTS:
         return
-    run = await asyncio.to_thread(_active_attach_run, deps, session_id)
-    if run is None or run.status != "running":
+    reason = failed[0].error or "the sandbox did not start"
+    if await retire_failed_candidate(deps.app_state, task, reason):
         return
-    if await adopt_replacement(deps.app_state, task):
-        await _succeed_running_run(deps, session_id)
-    else:
-        await _fail_running_run(
-            deps,
-            session_id,
-            "the Slack manager's replacement was not activated; it was removed",
-            "manager_replacement_refused",
-        )
+    # The last attempt has failed: the watcher waits for Repair instead of retrying.
+    await asyncio.to_thread(deps.scheduled_task_store.update, task.id, state="paused")
+    await record_first_start_failure(deps.app_state, task, reason)
 
 
 async def _succeed_running_run(deps: FireDeps, conversation_id: str) -> None:
@@ -3850,6 +3846,7 @@ class _ClaimedRunRecorder:
                 error = await _wait_for_managed_binding(self._deps, conv.id, launch_task, launch)
         except TimeoutError:
             await self._abandon_unregistered_sandbox(conv.id, launch_task, launch)
+            await _give_up_first_start(self._deps, task)
             return
         if error is not None:
             # Before a retry can be recorded, so that it never finds this prompt still
@@ -3861,9 +3858,11 @@ class _ClaimedRunRecorder:
                 error=error,
                 error_code=_launch_error_code(tracker, conv.id, launch, _STAGED_LAUNCH_ERRORS),
             )
+            await _give_up_first_start(self._deps, task)
             return
-        if await is_candidate_fire(self._deps.app_state, task):
-            # A replacement swaps in only after its runner launch finishes, not at the bind.
+        candidate = await is_candidate_fire(self._deps.app_state, task)
+        if candidate:
+            # A replacement's attach-only run ends after its runner launch finishes.
             await asyncio.wait({launch_task})
         await self.finish("running", conversation_id=conv.id)
         # The runner launch after binding can fail before this write commits,
@@ -3873,9 +3872,9 @@ class _ClaimedRunRecorder:
             await _fail_running_run(
                 self._deps, conv.id, error, _STAGED_LAUNCH_ERRORS.after_binding
             )
-        else:
-            # The launch can finish before this write; then its own settle saw a starting run.
-            await _settle_candidate_start(self._deps, task, conv.id)
+        elif candidate:
+            # The launch can finish before this write; then its own end saw a starting run.
+            await _succeed_running_run(self._deps, conv.id)
 
     async def _fail_saved_prompt(
         self, conversation_id: str, reason: str | Callable[[], Awaitable[str]]
