@@ -1137,6 +1137,11 @@ def release_evicted_subagent_completion(item: _JsonObject) -> None:
     entry = _subagent_work_by_child.get(child_session_id)
     if entry is None or entry.work_id != work_id or entry.launch_timed_out:
         return
+    # A correction clears ``delivered`` and re-queues its replacement; releasing
+    # then would detach that replacement. Only the delivery that queued the item
+    # may release it.
+    if not entry.delivered or item.get("status") != entry.status:
+        return
     unregister_subagent_work(child_session_id, work_id=work_id, remember_drained_delivery=True)
 
 

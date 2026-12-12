@@ -229,6 +229,25 @@ async def test_evicted_subagent_completions_release_their_work_entries(
             False,
             False,
         ]
+
+        # Correcting child 2's completion at capacity evicts its own queued result. The
+        # replacement must keep the dispatch registered, and a repeat report must not requeue.
+        corrected = subagent_work.mark_subagent_work_terminal(
+            child_session_ids[2], status="failed", output="late failure"
+        )
+        assert corrected.delivered_now
+        assert inbox.qsize() == 2
+        assert subagent_work.get_subagent_work(child_session_ids[2]) is not None
+        repeated = subagent_work.mark_subagent_work_terminal(
+            child_session_ids[2], status="failed", output="late failure"
+        )
+        assert not repeated.delivered_now
+        assert inbox.qsize() == 2
+        queued = [inbox.get_nowait() for _ in range(2)]
+        assert [(item["conversation_id"], item["status"]) for item in queued] == [
+            (child_session_ids[3], "completed"),
+            (child_session_ids[2], "failed"),
+        ]
     finally:
         subagent_work._session_inboxes_ref.pop(parent_session_id, None)
         for child_session_id in child_session_ids:
