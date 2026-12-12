@@ -1960,3 +1960,149 @@ async def test_scheduled_harness_check_reads_agent_only_when_allowlist_active(
     # ...and admits an allowed one.
     await _require_scheduled_harness_allowed(fire_deps, None, agent_id=codex.id)
     assert counting_store.get_calls == [cursor.id, codex.id]
+
+
+@pytest.mark.parametrize(
+    "event",
+    [
+        pytest.param(
+            {
+                "type": "message",
+                "data": {"role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+            },
+            id="message",
+        ),
+        pytest.param(
+            {"type": "slash_command", "data": {"name": "demo-skill", "arguments": ""}},
+            id="skill",
+        ),
+        pytest.param({"type": "compact", "data": {}}, id="compact"),
+        pytest.param({"type": "retry_session", "data": {}}, id="retry"),
+    ],
+)
+async def test_tightened_policy_refuses_events_before_any_runner_work(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, event: dict[str, Any]
+) -> None:
+    """Execution-bearing events are refused before the route reaches a runner.
+
+    The session is created while the policy is unrestricted, then the policy
+    tightens. No runner lookup, wake or initialization may happen before the
+    refusal, and nothing is written to the session.
+    """
+    from omnigent.runtime import get_conversation_store
+    from omnigent.server.routes.sessions import routes_events
+
+    state: dict[str, Any] = {"allowed": None}
+    app = _build_app(tmp_path, allowed_harnesses=lambda: state["allowed"])
+    runner_lookups: list[str] = []
+    initializations: list[str] = []
+    forwarded: list[bytes] = []
+    runner_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda req: (forwarded.append(req.content), httpx.Response(202, json={}))[1]
+        ),
+        base_url="http://runner",
+    )
+
+    async def _recording_get_runner_client(session_id: str, *_a: Any, **_kw: Any) -> Any:
+        runner_lookups.append(session_id)
+        return runner_client
+
+    real_init = routes_events._ensure_runner_session_initialized
+
+    async def _spy_init(*args: Any, **kwargs: Any) -> Any:
+        initializations.append("init")
+        return await real_init(*args, **kwargs)
+
+    monkeypatch.setattr(routes_events, "_get_runner_client", _recording_get_runner_client)
+    monkeypatch.setattr(routes_events, "_ensure_runner_session_initialized", _spy_init)
+    transport = httpx.ASGITransport(app=app)
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            agents = {a["name"]: a["id"] for a in (await client.get("/v1/agents")).json()["data"]}
+            created = await client.post(
+                "/v1/sessions", json={"agent_id": agents["polly"], "title": "tightened"}
+            )
+            assert created.status_code == 201, created.text
+            sid = created.json()["id"]
+            items_before = get_conversation_store().list_items(sid).data
+            conv_before = get_conversation_store().get_conversation(sid)
+            runner_lookups.clear()
+            initializations.clear()
+
+            state["allowed"] = ["codex"]
+            resp = await client.post(f"/v1/sessions/{sid}/events", json=event)
+
+            assert resp.status_code == 400, resp.text
+            assert "claude-sdk" in resp.text
+            assert runner_lookups == []
+            assert initializations == []
+            assert forwarded == []
+            assert get_conversation_store().list_items(sid).data == items_before
+            conv_after = get_conversation_store().get_conversation(sid)
+            assert conv_before is not None and conv_after is not None
+            assert conv_after == conv_before
+
+            # Stop and interrupt stay available under the tightened policy.
+            interrupted = await client.post(
+                f"/v1/sessions/{sid}/events", json={"type": "interrupt", "data": {}}
+            )
+            assert "harness allowlist" not in interrupted.text, interrupted.text
+            assert "not allowed on this server" not in interrupted.text, interrupted.text
+    finally:
+        await runner_client.aclose()
+
+
+async def test_tightened_policy_refuses_closed_side_chat_retry_before_resume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Retrying a Codex side chat checks it and its parent before the parent is resumed."""
+    from omnigent._wrapper_labels import WRAPPER_LABEL_KEY
+    from omnigent.runtime import get_conversation_store
+    from omnigent.server.routes._sessions.common import (
+        _CODEX_NATIVE_SUBAGENT_THREAD_ID_LABEL_KEY,
+        _CODEX_NATIVE_SUBAGENT_WRAPPER_LABEL_VALUE,
+    )
+    from omnigent.server.routes.sessions import routes_events
+
+    state: dict[str, Any] = {"allowed": None}
+    app = _build_app(tmp_path, allowed_harnesses=lambda: state["allowed"])
+    runner_lookups: list[str] = []
+
+    async def _recording_get_runner_client(session_id: str, *_a: Any, **_kw: Any) -> Any:
+        runner_lookups.append(session_id)
+        return None
+
+    monkeypatch.setattr(routes_events, "_get_runner_client", _recording_get_runner_client)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        agents = {a["name"]: a["id"] for a in (await client.get("/v1/agents")).json()["data"]}
+        parent = await client.post(
+            "/v1/sessions", json={"agent_id": agents["codex-native-ui"], "title": "parent"}
+        )
+        assert parent.status_code == 201, parent.text
+        parent_id = parent.json()["id"]
+        store = get_conversation_store()
+        child = store.create_conversation(
+            title="side chat",
+            kind="sub_agent",
+            parent_conversation_id=parent_id,
+            agent_id=agents["codex-native-ui"],
+            labels={
+                WRAPPER_LABEL_KEY: _CODEX_NATIVE_SUBAGENT_WRAPPER_LABEL_VALUE,
+                _CODEX_NATIVE_SUBAGENT_THREAD_ID_LABEL_KEY: "thread_side",
+                "omnigent.codex_native.agent_nickname": "Side chat",
+            },
+        )
+        runner_lookups.clear()
+
+        state["allowed"] = ["claude-native"]
+        resp = await client.post(
+            f"/v1/sessions/{child.id}/events", json={"type": "retry_session", "data": {}}
+        )
+
+        assert resp.status_code == 400, resp.text
+        assert "codex-native" in resp.text
+        assert runner_lookups == []
+        child_after = store.get_conversation(child.id)
+        assert child_after is not None and child_after.labels == child.labels
