@@ -94,7 +94,7 @@ from omnigent.process_logging import log_info_once
 from omnigent.runner.launch_failure import is_codex_provider_auth_failure
 from omnigent.runtime.tool_output import cap_tool_output
 from omnigent.session_event_batch import MAX_SESSION_EVENT_REQUEST_BYTES
-from omnigent.util.http_retry import RateLimitGate, retry_wait_seconds
+from omnigent.util.http_retry import RateLimitGate, retry_wait_seconds, wait_out_rate_limits
 from omnigent.util.json_types import JsonObject as _JsonObject
 
 _logger = logging.getLogger(__name__)
@@ -6556,15 +6556,18 @@ async def _post_codex_elicitation_request(
     server-side (keeping the approval card alive) and can collect a
     verdict that landed between attempts via the server's pre-resolved
     tombstone. Retries transport errors and 5xx responses within the
-    ``_CODEX_ELICITATION_REQUEST_TIMEOUT_SECONDS`` budget; 2xx and 4xx
+    ``_CODEX_ELICITATION_REQUEST_TIMEOUT_SECONDS`` budget. A 429 means a
+    rate limiter refused the request before the server took it, so it is
+    waited out inside the same budget (``Retry-After`` as a floor, then a
+    jittered backoff that grows) and sent again. Other 2xx and 4xx
     responses are final.
 
     :param client: HTTP client for Omnigent hook posts.
     :param session_id: Omnigent conversation id, e.g. ``"conv_abc123"``.
     :param event: Codex JSON-RPC request envelope.
     :returns: The final hook response, or ``None`` when the retry budget
-        ran out — the caller leaves the native request unanswered, as
-        before.
+        ran out, a rate limit included — the caller leaves the native
+        request unanswered rather than answer for the user.
     """
     url = f"/v1/sessions/{url_component(session_id)}/hooks/codex-elicitation-request"
     timeout = httpx.Timeout(
@@ -6578,7 +6581,10 @@ async def _post_codex_elicitation_request(
         response: httpx.Response | None = None
         attempt_started = loop.time()
         try:
-            response = await client.post(url, json=event, timeout=timeout)
+            response = await wait_out_rate_limits(
+                lambda: client.post(url, json=event, timeout=timeout),
+                budget_s=max(0.0, deadline - loop.time()),
+            )
         except httpx.HTTPError:
             _logger.warning(
                 "Codex elicitation hook POST failed; retrying: method=%s",
@@ -6586,6 +6592,16 @@ async def _post_codex_elicitation_request(
                 exc_info=True,
             )
         held_s = loop.time() - attempt_started
+        if response is not None and response.status_code == 429:
+            # Still limited when the budget ran out: the request never reached the user,
+            # so nobody may be answered for. A decline would reach Codex as "rejected
+            # by user".
+            _logger.warning(
+                "Codex elicitation hook still rate limited after waiting; the request did "
+                "not reach the user: method=%s",
+                event.get("method"),
+            )
+            return None
         if response is not None and response.status_code < 500:
             return response
         if response is not None:
