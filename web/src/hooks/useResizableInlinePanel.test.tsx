@@ -1,7 +1,14 @@
 import { useLayoutEffect } from "react";
 import { act, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { writePanelSizePreference } from "@/lib/panelSizePreferences";
 import { readSessionWorkspaceState, writeSessionWorkspaceState } from "@/lib/sessionWorkspaceState";
+import {
+  SHARED_WORKSPACE_PANEL_WIDTH_STORAGE_KEY,
+  readSharedWorkspacePanelWidth,
+  writeSharedWorkspacePanelWidth,
+  writeShareWorkspacePanelWidth,
+} from "@/lib/workspacePanelWidthPreferences";
 import { resetWidthStoreForTesting, useResizableInlinePanel } from "./useResizableInlinePanel";
 
 // useResizableInlinePanel keeps its width in a module-level store shared across
@@ -31,6 +38,7 @@ function nudgeWiderOnce(result: { current: ReturnType<typeof useResizableInlineP
 
 beforeEach(() => {
   setInnerWidth(2000);
+  writeShareWorkspacePanelWidth(false);
 });
 
 afterEach(() => {
@@ -291,6 +299,35 @@ describe("useResizableInlinePanel drag overlay", () => {
     unmount();
   });
 
+  it("stops a drag when the sharing setting changes, keeping both saved widths", async () => {
+    writeShareWorkspacePanelWidth(true);
+    writeSessionWorkspaceState(SESSION, { widthPx: 320 });
+    writeSharedWorkspacePanelWidth(700);
+    const { result, unmount } = renderHook(() => useResizableInlinePanel(SESSION));
+    expect(result.current.panelWidth).toBe(700);
+
+    act(() =>
+      result.current.handleProps.onMouseDown({ preventDefault: () => {} } as React.MouseEvent),
+    );
+    act(() => window.dispatchEvent(new MouseEvent("mousemove", { clientX: 1200 })));
+    await waitFor(() => expect(result.current.panelWidth).toBe(800));
+
+    act(() => {
+      writeShareWorkspacePanelWidth(false);
+    });
+    expect(result.current.isDragging).toBe(false);
+    expect(overlaySelector()).toBeNull();
+    expect(result.current.panelWidth).toBe(320);
+    act(() => {
+      window.dispatchEvent(new MouseEvent("mousemove", { clientX: 1000 }));
+      window.dispatchEvent(new MouseEvent("mouseup"));
+    });
+    expect(result.current.panelWidth).toBe(320);
+    expect(readSessionWorkspaceState(SESSION).widthPx).toBe(320);
+    expect(readSharedWorkspacePanelWidth()).toBe(700);
+    unmount();
+  });
+
   it("restores and does not persist a drag when its key becomes tentative", async () => {
     const sessionId = "conv_mid_drag";
     const { result, rerender, unmount } = renderHook(
@@ -412,5 +449,122 @@ describe("useResizableInlinePanel drag overlay", () => {
     });
     expect(overlaySelector()).toBeNull();
     expect(readSessionWorkspaceState(SESSION).widthPx).toBe(900);
+  });
+});
+
+// The other blocks keep a width per session; this one covers the default, one shared width.
+describe("useResizableInlinePanel shared width", () => {
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
+  it("gives every session the width chosen in one, leaving their own widths in place", () => {
+    writeSessionWorkspaceState("conv_other", { widthPx: 420 });
+    const { result, rerender } = renderHook(({ sessionId }) => useResizableInlinePanel(sessionId), {
+      initialProps: { sessionId: "conv_first" },
+    });
+
+    expect(nudgeWiderOnce(result)).toBe(620);
+    expect(readSharedWorkspacePanelWidth()).toBe(620);
+    expect(readSessionWorkspaceState("conv_first").widthPx).toBeUndefined();
+
+    rerender({ sessionId: "conv_other" });
+    expect(result.current.panelWidth).toBe(620);
+    rerender({ sessionId: "conv_new" });
+    expect(result.current.panelWidth).toBe(620);
+    expect(readSessionWorkspaceState("conv_other").widthPx).toBe(420);
+  });
+
+  it("keeps each session's own width until a shared width is chosen", () => {
+    // A rail width an older build may have left behind is not a shared choice.
+    writePanelSizePreference("inlinePanelWidthPx", 900);
+    writeSessionWorkspaceState("conv_narrow", { widthPx: 320 });
+    const { result, rerender } = renderHook(({ sessionId }) => useResizableInlinePanel(sessionId), {
+      initialProps: { sessionId: "conv_narrow" },
+    });
+    expect(result.current.panelWidth).toBe(320);
+    rerender({ sessionId: "conv_default" });
+    expect(result.current.panelWidth).toBe(600);
+  });
+
+  it("switches between the shared and the session's width when the setting changes", () => {
+    writeSessionWorkspaceState(SESSION, { widthPx: 320 });
+    writeSharedWorkspacePanelWidth(700);
+    const { result } = renderHook(() => useResizableInlinePanel(SESSION));
+    expect(result.current.panelWidth).toBe(700);
+
+    act(() => {
+      writeShareWorkspacePanelWidth(false);
+    });
+    expect(result.current.panelWidth).toBe(320);
+    expect(nudgeWiderOnce(result)).toBe(340);
+    expect(readSessionWorkspaceState(SESSION).widthPx).toBe(340);
+    expect(readSharedWorkspacePanelWidth()).toBe(700);
+
+    act(() => {
+      writeShareWorkspacePanelWidth(true);
+    });
+    expect(result.current.panelWidth).toBe(700);
+  });
+
+  it("does not save a shared width from a tentative key", () => {
+    const { result } = renderHook(() =>
+      useResizableInlinePanel("conv_tentative", undefined, 0, false),
+    );
+    act(() =>
+      result.current.handleProps.onKeyDown({
+        key: "ArrowLeft",
+        preventDefault: () => {},
+      } as React.KeyboardEvent),
+    );
+    act(() =>
+      result.current.handleProps.onMouseDown({ preventDefault: () => {} } as React.MouseEvent),
+    );
+    act(() => {
+      window.dispatchEvent(new MouseEvent("mousemove", { clientX: 1000 }));
+      window.dispatchEvent(new MouseEvent("mouseup"));
+    });
+    expect(result.current.panelWidth).toBe(600);
+    expect(readSharedWorkspacePanelWidth()).toBeNull();
+  });
+
+  it("follows a width chosen in another window", () => {
+    const { result } = renderHook(() => useResizableInlinePanel(SESSION));
+    expect(result.current.panelWidth).toBe(600);
+
+    // Another window's write reaches this one only as a storage event.
+    localStorage.setItem(SHARED_WORKSPACE_PANEL_WIDTH_STORAGE_KEY, "900");
+    act(() => {
+      window.dispatchEvent(
+        new StorageEvent("storage", {
+          key: SHARED_WORKSPACE_PANEL_WIDTH_STORAGE_KEY,
+          storageArea: localStorage,
+        }),
+      );
+    });
+    expect(result.current.panelWidth).toBe(900);
+  });
+
+  it("keeps the shared width when an older window rewrites the other panel widths", () => {
+    const { result } = renderHook(() => useResizableInlinePanel(SESSION));
+    expect(nudgeWiderOnce(result)).toBe(620);
+
+    // An older build rewrites the panel-size object with only the fields it knows.
+    localStorage.setItem(
+      "omnigent:panel-size-preferences",
+      JSON.stringify({ sidebarWidthPx: 300 }),
+    );
+    act(() => {
+      window.dispatchEvent(
+        new StorageEvent("storage", {
+          key: "omnigent:panel-size-preferences",
+          storageArea: localStorage,
+        }),
+      );
+    });
+    expect(result.current.panelWidth).toBe(620);
+    resetWidthStoreForTesting();
+    const reloaded = renderHook(() => useResizableInlinePanel(SESSION));
+    expect(reloaded.result.current.panelWidth).toBe(620);
   });
 });

@@ -16,6 +16,13 @@ import {
   useSyncExternalStore,
 } from "react";
 import { readSessionWorkspaceState, writeSessionWorkspaceState } from "@/lib/sessionWorkspaceState";
+import { isStorageEventFor } from "@/lib/storedChoicePreference";
+import {
+  SHARED_WORKSPACE_PANEL_WIDTH_STORAGE_KEY,
+  readSharedWorkspacePanelWidth,
+  useShareWorkspacePanelWidth,
+  writeSharedWorkspacePanelWidth,
+} from "@/lib/workspacePanelWidthPreferences";
 
 const MIN_WIDTH_PX = 240;
 const MAX_WIDTH_RATIO = 0.99;
@@ -84,15 +91,24 @@ function clamp(
 // Both start null: the active session's saved width is loaded once the hook
 // learns its storage key (see loadSession), since width is scoped by the caller.
 let currentSessionId: string | null = null;
+let currentShared = false; // Whether the loaded width is the one every session shares.
 let preferredWidth: number | null = null;
 let storedWidth: number | null = null;
 const listeners = new Set<() => void>();
 
+/** A session's saved width: the shared one if set and sharing, else the session's own. */
+function readSavedWidth(sessionId: string | null, shared: boolean): number | null {
+  if (sessionId === null) return null;
+  const own = readSessionWorkspaceState(sessionId).widthPx ?? null;
+  return shared ? (readSharedWorkspacePanelWidth() ?? own) : own;
+}
+
 function persistWidth(value: number | null) {
   preferredWidth = value;
-  if (currentSessionId !== null && value !== null) {
-    writeSessionWorkspaceState(currentSessionId, { widthPx: value });
-  }
+  if (currentSessionId === null || value === null) return;
+  // Sharing leaves each session's own width in place for when sharing is turned off.
+  if (currentShared) writeSharedWorkspacePanelWidth(value);
+  else writeSessionWorkspaceState(currentSessionId, { widthPx: value });
 }
 
 function setStoredWidthRaw(value: number | null, persist = false) {
@@ -116,19 +132,28 @@ function subscribe(cb: () => void): () => void {
   return () => listeners.delete(cb);
 }
 
+function isLoaded(sessionId: string | null, shared: boolean): boolean {
+  return sessionId === currentSessionId && shared === currentShared;
+}
+
 // Re-seed the module store from a storage key's saved width. A key with no
 // saved width falls back to the viewport-derived default.
-function loadSession(sessionId: string | null): void {
-  if (sessionId === currentSessionId) return;
+function loadSession(sessionId: string | null, shared: boolean): void {
+  if (isLoaded(sessionId, shared)) return;
   currentSessionId = sessionId;
-  preferredWidth =
-    sessionId !== null ? (readSessionWorkspaceState(sessionId).widthPx ?? null) : null;
+  currentShared = shared;
+  reloadSavedWidth();
+}
+
+function reloadSavedWidth(): void {
+  preferredWidth = readSavedWidth(currentSessionId, currentShared);
   setStoredWidthRaw(preferredWidth);
 }
 
 /** Reset all module-level state. Only for use in tests. */
 export function resetWidthStoreForTesting(): void {
   currentSessionId = null;
+  currentShared = false;
   preferredWidth = null;
   setStoredWidthRaw(null);
 }
@@ -154,10 +179,8 @@ function getServerSnapshot(): number | null {
  * handle element. Intended for desktop-only use — callers should not render
  * the handle on mobile.
  *
- * `sessionId` scopes the persisted width. AppShell passes the root session so
- * one agent tree shares a rail width. Pass `null` when there is no active
- * conversation (the panel then uses the default width and resizes are not
- * persisted).
+ * `sessionId` scopes the width when sessions don't share one; AppShell passes the
+ * root session. `null` (no conversation) uses the default and doesn't persist.
  *
  * `reservedPx` is layout width the panel may not claim — the open sidebar. It
  * tightens the ceiling without touching the persisted preference, so opening
@@ -175,17 +198,11 @@ export function useResizableInlinePanel(
   chatMinWidthPx = CHAT_MIN_WIDTH_PX,
 ) {
   const raw = useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot);
-  // On a session switch the module store still holds the previous session's
-  // width until the effect below re-seeds it after commit. Derive this render's
-  // width straight from the incoming session's saved value so the panel doesn't
-  // flash the old width for a frame. Once the effect runs `currentSessionId`
-  // catches up and we fall back to the live store value (which the drag and
-  // keyboard handlers mutate in place).
+  const shared = useShareWorkspacePanelWidth();
+  // Until the effect below re-seeds the store for a new session or sharing mode,
+  // read the saved width directly so the panel doesn't flash the old width.
   let effectiveRaw = raw;
-  if (sessionId !== currentSessionId) {
-    effectiveRaw =
-      sessionId !== null ? (readSessionWorkspaceState(sessionId).widthPx ?? null) : null;
-  }
+  if (!isLoaded(sessionId, shared)) effectiveRaw = readSavedWidth(sessionId, shared);
   // Clamped at render time only — the store keeps the user's preferred width, so
   // a temporary squeeze (sidebar opening) is undone when the space returns.
   const preferredPanelWidth = Math.max(minWidthPx, effectiveRaw ?? defaultWidthPx());
@@ -232,15 +249,29 @@ export function useResizableInlinePanel(
   // when it changes) so the live store and the drag handlers operate on the
   // right session.
   useEffect(() => {
-    loadSession(sessionId);
-  }, [sessionId]);
+    loadSession(sessionId, shared);
+  }, [sessionId, shared]);
 
-  // A drag cannot cross a session switch or a tentative width key.
+  // A width shared by every session follows a resize in another window.
+  const isDraggingRef = useRef(isDragging);
+  isDraggingRef.current = isDragging;
+  useEffect(() => {
+    if (!shared) return;
+    function onStorage(event: StorageEvent) {
+      if (!isStorageEventFor(event, SHARED_WORKSPACE_PANEL_WIDTH_STORAGE_KEY)) return;
+      if (isDraggingRef.current || !isLoaded(sessionId, true)) return;
+      reloadSavedWidth();
+    }
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
+  }, [sessionId, shared]);
+
+  // A drag cannot cross a session switch, a sharing change, or a tentative width key.
   useLayoutEffect(() => {
     if (!isDragging) return;
     setIsDragging(false);
-    if (sessionId === currentSessionId) setStoredWidthRaw(preferredWidth);
-  }, [sessionId, persistEnabled]); // eslint-disable-line react-hooks/exhaustive-deps
+    if (isLoaded(sessionId, shared)) setStoredWidthRaw(preferredWidth);
+  }, [sessionId, shared, persistEnabled]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Re-clamp the saved choice to the new viewport (without one, the default tracks it).
   // No `reservedPx` here: the sidebar's squeeze is applied at render time only.
@@ -266,13 +297,13 @@ export function useResizableInlinePanel(
     (e: React.MouseEvent) => {
       if (!persistEnabled) return;
       e.preventDefault();
-      loadSession(sessionId);
+      loadSession(sessionId, shared);
       setIsDragging(true);
       addDragOverlay();
       document.body.style.cursor = "col-resize";
       document.body.style.userSelect = "none";
     },
-    [addDragOverlay, persistEnabled, sessionId],
+    [addDragOverlay, persistEnabled, sessionId, shared],
   );
 
   const onKeyDown = useCallback(
@@ -281,7 +312,7 @@ export function useResizableInlinePanel(
       const step = 20;
       if (e.key === "ArrowLeft") {
         e.preventDefault();
-        loadSession(sessionId);
+        loadSession(sessionId, shared);
         setStoredWidth(
           (prev) =>
             clamp(
@@ -294,7 +325,7 @@ export function useResizableInlinePanel(
         );
       } else if (e.key === "ArrowRight") {
         e.preventDefault();
-        loadSession(sessionId);
+        loadSession(sessionId, shared);
         setStoredWidth(
           (prev) =>
             clamp(
@@ -307,7 +338,7 @@ export function useResizableInlinePanel(
         );
       }
     },
-    [persistEnabled, resolvedWidth, sessionId],
+    [persistEnabled, resolvedWidth, sessionId, shared],
   );
 
   // Drag listeners live only while a drag is active — no idle window-level
@@ -375,9 +406,9 @@ export function useResizableInlinePanel(
   // Read when the panel opens, so a window resized since the last render is measured.
   // The store holds the choice clamped to this viewport; a wider window can fit all of it.
   const widthInWiderWindow = useCallback(() => {
-    const chosen = sessionId === currentSessionId ? preferredWidth : effectiveRaw;
+    const chosen = isLoaded(sessionId, shared) ? preferredWidth : effectiveRaw;
     return Math.max(minWidthPx, chosen ?? defaultWidthInWiderWindowPx());
-  }, [sessionId, effectiveRaw, minWidthPx]);
+  }, [sessionId, shared, effectiveRaw, minWidthPx]);
 
   return {
     panelWidth: resolvedWidth,

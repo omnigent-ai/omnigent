@@ -30,6 +30,7 @@ import { useCommandContext } from "@/shell/commandContext";
 import { SubagentPanelOpenerContext } from "@/shell/subagentPanelOpener";
 import { writeWorkspacePanelDefault } from "@/lib/workspacePanelPreferences";
 import { readSessionWorkspaceState, writeSessionWorkspaceState } from "@/lib/sessionWorkspaceState";
+import { writeShareWorkspacePanelWidth } from "@/lib/workspacePanelWidthPreferences";
 import { Sidebar } from "@/shell/Sidebar";
 import { conversation } from "@/test/sidebarMockHelpers";
 import { sessionRowsPage } from "@/lib/sidebarData";
@@ -747,7 +748,33 @@ describe("ChatPage warm switch", () => {
     },
   );
 
+  it("carries a width chosen in one session into the next, on every frame of the switch", async () => {
+    vi.stubGlobal("innerWidth", 1800);
+    writeSessionWorkspaceState("conv_a", { open: true, widthPx: 320 });
+    writeSessionWorkspaceState("conv_b", { open: true, widthPx: 420 });
+    const frames: ReturnType<typeof headerSnapshot>[] = [];
+    renderHeaderPage(false, frames);
+    await screen.findByText("alpha transcript");
+    await waitFor(() => expect(headerSnapshot().railWidth).toBe("320px"));
+    fireEvent.keyDown(screen.getByRole("separator", { name: "Resize panel" }), {
+      key: "ArrowLeft",
+    });
+    expect(headerSnapshot().railWidth).toBe("340px");
+    frames.length = 0;
+
+    fireEvent.click(screen.getByRole("link", { name: "open beta" }));
+    fireEvent.click(screen.getByRole("link", { name: "finish beta navigation" }));
+    expect(headerSnapshot()).toMatchObject({ urlConvId: "conv_b", railWidth: "340px" });
+    const betaFrames = frames.filter((frame) => frame.transcript.includes("beta transcript"));
+    expect(betaFrames.length).toBeGreaterThan(0);
+    expect(betaFrames.map((frame) => frame.railWidth)).toEqual(betaFrames.map(() => "340px"));
+    expect(readSessionWorkspaceState("conv_a").widthPx).toBe(320);
+    expect(readSessionWorkspaceState("conv_b").widthPx).toBe(420);
+  });
+
   it("keeps the tentative parent width until an uncached root resolves", async () => {
+    // Root-session scoping applies only while each session keeps its own width.
+    writeShareWorkspacePanelWidth(false);
     vi.stubGlobal("innerWidth", 1800);
     writeSessionWorkspaceState("conv_a", { open: true, widthPx: 320 });
     writeSessionWorkspaceState("conv_b", { open: true });

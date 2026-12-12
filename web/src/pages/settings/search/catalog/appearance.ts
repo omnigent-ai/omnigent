@@ -247,6 +247,15 @@ export const DEFAULT_WORKSPACE_TAB_ENTRY = settingsEntry({
   revealedBy: "workspace-tabs",
 });
 
+export const SHARE_WORKSPACE_PANEL_WIDTH_ENTRY = settingsEntry({
+  id: "share-workspace-panel-width",
+  section: "appearance",
+  label: "Same Workspace panel width in every session",
+  description:
+    "Resizing the Workspace panel in one session resizes it in all of them. Turn this off to remember a width for each session.",
+  keywords: ["workspace", "panel", "right sidebar", "rail", "width", "resize", "sessions"],
+});
+
 export const SESSION_ROW_QUICK_ACTIONS_ENTRY = settingsEntry({
   id: "session-row-quick-actions",
   section: "appearance",
@@ -285,6 +294,7 @@ export const APPEARANCE_SETTINGS = [
   WORKSPACE_PANEL_DEFAULT_ENTRY,
   WORKSPACE_TABS_ENTRY,
   DEFAULT_WORKSPACE_TAB_ENTRY,
+  SHARE_WORKSPACE_PANEL_WIDTH_ENTRY,
   SESSION_ROW_QUICK_ACTIONS_ENTRY,
   PROJECT_FOLDER_PAGINATION_ENTRY,
 ] as const;
