@@ -1,0 +1,71 @@
+"""The time bound on one Space write, checked before each file it creates.
+
+A write runs under a fence: a monotonic deadline and, when the owner cache is on, a check that this
+process still owns the space. Before each file create the fence is checked, and a write past its
+deadline, or one whose ownership has moved, stops with :class:`WriteDeadlineExceeded` without
+creating more files. Files already created stay, as with any partial write.
+
+The owner's grace period must be longer than the deadline plus a margin, so a write accepted by a
+former owner has finished or stopped before a new owner trusts its cache.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import contextvars
+import time
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass
+from typing import Final
+
+from omnigent.stores.space_store import StoreError
+
+__all__ = [
+    "WRITE_DEADLINE_MARGIN_SECONDS",
+    "WriteDeadlineExceeded",
+    "check_write_fence",
+    "write_fence",
+]
+
+# The time a grace period must exceed the write deadline by, for scheduling slack.
+WRITE_DEADLINE_MARGIN_SECONDS: Final = 5.0
+
+
+class WriteDeadlineExceeded(StoreError):
+    """A write stopped before creating another file: its deadline passed, or ownership moved.
+
+    The write may be retried. Files it already created stay in place.
+    """
+
+
+@dataclass(frozen=True)
+class _Fence:
+    deadline: float
+    still_owned: Callable[[], bool] | None
+
+
+_fence: contextvars.ContextVar[_Fence | None] = contextvars.ContextVar(
+    "space_write_fence", default=None
+)
+
+
+@contextlib.contextmanager
+def write_fence(seconds: float, still_owned: Callable[[], bool] | None = None) -> Iterator[None]:
+    """Run the enclosed write under a deadline *seconds* from now, and the ownership check."""
+    token = _fence.set(_Fence(time.monotonic() + seconds, still_owned))
+    try:
+        yield
+    finally:
+        _fence.reset(token)
+
+
+def check_write_fence() -> None:
+    """Raise :class:`WriteDeadlineExceeded` if the enclosing write is past its deadline or no
+    longer owned. Does nothing outside a fence."""
+    fence = _fence.get()
+    if fence is None:
+        return
+    if time.monotonic() > fence.deadline:
+        raise WriteDeadlineExceeded("The write passed its time limit; retry it")
+    if fence.still_owned is not None and not fence.still_owned():
+        raise WriteDeadlineExceeded("This space moved to another replica; retry the write")

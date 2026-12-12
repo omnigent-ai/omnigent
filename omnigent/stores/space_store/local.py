@@ -59,6 +59,7 @@ from omnigent.stores.space_store import (
     SpaceStore,
     validate_relative_path,
 )
+from omnigent.stores.space_store.deadline import check_write_fence
 
 # Any store's ID form is read; this store creates 32 hex digits.
 _SPACE_ID = SPACE_ID_PATTERN
@@ -268,6 +269,7 @@ class LocalSpaceFiles(SpaceFiles):
         return value
 
     def create_json(self, path: str, value: dict) -> None:
+        check_write_fence()
         target = self._resolve(path)
         if not self._root.is_dir():
             raise self._missing_scope()
