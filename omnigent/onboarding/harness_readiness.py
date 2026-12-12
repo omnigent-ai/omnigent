@@ -994,6 +994,9 @@ def harness_cli_unavailable_reason(harness: str) -> HarnessUnavailableReason | N
         has another cause.
     """
     canonical = _canonical_harness(harness)
+    if IS_WINDOWS and canonical in NATIVE_HARNESSES:
+        # The gate refuses native harnesses on Windows whatever the CLI state.
+        return None
     install_key = _gate_cli_install_key(canonical)
     if install_key is None:
         # Unmapped (plugin) harnesses are gated on their install spec, looked up

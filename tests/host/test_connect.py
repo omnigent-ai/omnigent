@@ -122,6 +122,7 @@ from omnigent.host.session_env import session_env_handoff
 from omnigent.onboarding import harness_install
 from omnigent.onboarding.harness_install import READINESS_CLI_PROBE_TIMEOUT_S
 from omnigent.onboarding.harness_login import CodexDeviceLogin
+from omnigent.onboarding.harness_readiness import harness_cli_unavailable_reason
 from omnigent.runner.identity import (
     RUNNER_CONNECT_MARKER_ENV_VAR,
     RUNNER_DELEGATED_AUTH_ENV_VAR,
@@ -194,6 +195,14 @@ def _no_real_model_catalog_prewarm(monkeypatch: pytest.MonkeyPatch) -> None:
         return True
 
     monkeypatch.setattr(HostProcess, "_prewarm_model_options", _noop)
+
+
+@pytest.fixture(autouse=True)
+def _no_real_harness_cli_probe(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep refusal tests that stub the launch gate from probing installed harness CLIs."""
+    monkeypatch.setattr(
+        "omnigent.host.connect.harness_cli_unavailable_reason", lambda _harness: None
+    )
 
 
 @pytest.fixture(autouse=True)
@@ -2527,8 +2536,11 @@ async def test_handle_launch_refusal_names_a_missing_harness_cli(
     host = _make_host_process()
     workspace = tmp_path / "project"
     workspace.mkdir()
-    # The real launch gate runs; readiness and the install helper resolve the
-    # binary through their own names, so both are faked missing.
+    # The real launch gate and CLI-state lookup run; readiness and the install
+    # helper resolve the binary through their own names, so both are faked missing.
+    monkeypatch.setattr(
+        "omnigent.host.connect.harness_cli_unavailable_reason", harness_cli_unavailable_reason
+    )
     monkeypatch.setattr("omnigent.onboarding.harness_install.harness_cli_binary", lambda key: None)
     monkeypatch.setattr(
         "omnigent.onboarding.harness_readiness.harness_cli_binary", lambda key: None

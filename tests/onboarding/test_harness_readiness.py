@@ -1123,6 +1123,16 @@ def test_harness_cli_unavailable_reason_names_the_missing_cli_for_every_refused_
             assert reason == HARNESS_BINARY_MISSING, harness
 
 
+def test_harness_cli_unavailable_reason_names_no_cli_for_a_native_harness_on_windows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Windows refuses native harnesses outright, so the refusal names no CLI state."""
+    _no_clis_installed(monkeypatch)
+    monkeypatch.setattr("omnigent.onboarding.harness_readiness.IS_WINDOWS", True)
+    assert harness_is_configured("claude-native") is False
+    assert harness_cli_unavailable_reason("claude-native") is None
+
+
 def test_timed_out_version_probe_reports_cli_unresponsive_and_passes_launch_gates(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
