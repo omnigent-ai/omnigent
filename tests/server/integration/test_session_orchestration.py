@@ -1032,6 +1032,9 @@ async def test_private_sender_can_message_shared_receiver(
     source, target, captured = peers
     # The server snapshot is already built; leave the runner at its default.
     monkeypatch.delenv(FEATURES_ENV_VAR, raising=False)
+    from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
+
+    SqlAlchemyConversationStore(db_uri).set_labels(source["id"], {_TURN_ACTOR_LABEL: "alice"})
     permissions = SqlAlchemyPermissionStore(db_uri)
     permissions.ensure_user("bob")
     permissions.grant("bob", target["id"], LEVEL_READ)
@@ -1053,6 +1056,10 @@ async def test_private_sender_can_message_shared_receiver(
         return
     assert result.get("queued") is True, result
     assert "Please inspect the PR" in json.dumps(captured)
+    # The note names the verified source session. It does not name the person behind it.
+    forwarded = json.dumps(captured)
+    assert f"session {source['id']}; role none; acts for alice" in forwarded
+    assert 'Message sender: \\"alice\\"' not in forwarded
     items = await auth_client.get(f"/v1/sessions/{target['id']}/items")
     assert f"[Message from session {source['id']}]" in items.text
     assert '"created_by":"alice"' in items.text

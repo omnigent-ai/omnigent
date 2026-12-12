@@ -27,7 +27,7 @@ from omnigent.runtime.prompt import (
     sender_notice,
 )
 from omnigent.server.feature_flags import resolve_feature_flags
-from omnigent.server.message_sender import RUNNER_SENDER, runner_message_content
+from omnigent.server.message_sender import runner_message_content
 from omnigent.server.routes._sessions.orchestration import (
     _dispatch_session_event_to_runner_impl,
     _forward_event_to_runner,
@@ -40,6 +40,17 @@ from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStor
 from tests._helpers.statements import recorded_statements
 from tests.server.test_factory_access import _app, _set_opt_in
 from tests.server.test_project_access_provider import ALICE, BOB, _seed_session
+
+
+def _label_reads(statements: list[str], *, filtered: bool) -> list[str]:
+    """Label-table reads, split by whether they filter on label keys."""
+    return [
+        statement
+        for statement in statements
+        if re.match(r"\s*SELECT", statement, re.I)
+        and "conversation_labels" in statement
+        and (" IN (" in statement) == filtered
+    ]
 
 
 def _runner_read(store: Any, conversation_id: str) -> dict[str, str]:
@@ -1143,7 +1154,11 @@ async def test_each_sender_reaches_the_agent_input_in_one_shared_session(
             native_terminal_ready=True,
             sender_context=True,
         )
-        assert (await alice.post(posts, json=board, headers=as_runner)).is_success
+        # A runner's request has no user header, so the post carries no author.
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://server"
+        ) as runner_post:
+            assert (await runner_post.post(posts, json=board, headers=as_runner)).is_success
     typed = [
         [block["text"] for block in event["content"] if block.get("type") == "input_text"]
         for event in sent
@@ -1156,12 +1171,12 @@ async def test_each_sender_reaches_the_agent_input_in_one_shared_session(
     assert [framework_notices(event["content"]) for event in sent] == [
         [sender_notice(BOB)],
         [sender_notice(ALICE)],
-        [sender_notice("system")],
+        [],  # a runner post with no verified parent names no one
     ]
 
 
 # A parent session's message to its child names the parent's id, role and principal, read from
-# the parent's record. A claimed parent that is not the child's stored parent stays "system".
+# the parent's record. A claimed parent that is not the child's stored parent names no one.
 @pytest.mark.parametrize("claim", ["parent", "unrelated"])
 async def test_parent_message_to_child_names_the_parent_session(
     sender_session: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, claim: str
@@ -1203,24 +1218,35 @@ async def test_parent_message_to_child_names_the_parent_session(
         "from_session_id": claimed,
         "data": {"role": "user", "content": [{"type": "input_text", "text": "status?"}]},
     }
+    runner_headers = {RUNNER_TUNNEL_TOKEN_HEADER: "runner-token"}
     async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app),
-        base_url="http://server",
-        headers={"X-Forwarded-Email": ALICE},
-    ) as alice:
-        response = await alice.post(
-            f"/v1/sessions/{child.id}/events",
-            json=body,
-            headers={RUNNER_TUNNEL_TOKEN_HEADER: "runner-token"},
-        )
+        transport=httpx.ASGITransport(app=app), base_url="http://server"
+    ) as runner_post:
+        with recorded_statements(db_uri) as baseline:
+            await runner_post.post(
+                f"/v1/sessions/{child.id}/events",
+                json={k: v for k, v in body.items() if k != "from_session_id"},
+                headers=runner_headers,
+            )
+        with recorded_statements(db_uri) as claimed:
+            response = await runner_post.post(
+                f"/v1/sessions/{child.id}/events", json=body, headers=runner_headers
+            )
     assert response.is_success, response.text
 
     expected = (
-        sender_notice(f"session {parent.id}; role identity-7; acts for {BOB}")
+        [sender_notice(f"session {parent.id}; role identity-7; acts for {BOB}")]
         if claim == "parent"
-        else sender_notice(RUNNER_SENDER)
+        else []
     )
-    assert framework_notices(sent[-1]["content"]) == [expected]
+    assert framework_notices(sent[-1]["content"]) == expected
+    # Only a valid claim reads the parent, and it reads just the two labels its note uses.
+    assert len(_label_reads(claimed, filtered=False)) == len(
+        _label_reads(baseline, filtered=False)
+    )
+    assert len(_label_reads(claimed, filtered=True)) == len(
+        _label_reads(baseline, filtered=True)
+    ) + (1 if claim == "parent" else 0)
 
 
 # An ordinary page read loads no agent, with Factory on or off, while the bound runner's read
@@ -1274,3 +1300,63 @@ async def test_ui_items_read_loads_no_agent_and_the_runner_read_names_senders(
     assert framework_notices(runner_read.json()["data"][0]["agent_content"]) == [
         sender_notice(BOB)
     ]
+
+
+# A prompt the bound runner relays with no author, such as a Smart Routing replay of a blocked
+# person's prompt, names no one. Runtime text never buys a label either: it is still no note.
+@pytest.mark.parametrize("author", [None, ALICE], ids=["no-author", "with-author"])
+@pytest.mark.parametrize(
+    "text",
+    ["ship it", "[System: timer t1 fired]"],
+    ids=["relayed-prompt", "system-looking-text"],
+)
+async def test_runner_post_without_a_verified_parent_names_no_one(
+    sender_session: Any,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    text: str,
+    author: str | None,
+) -> None:
+    from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
+    from omnigent.server.routes import sessions as sessions_mod
+    from omnigent.server.routes.sessions import routes_events as events_mod
+    from tests.server.helpers import create_test_session
+
+    app, store, conv, runner, sent = sender_session
+    app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "-factory"})
+
+    async def runner_client(*_args: Any, **_kwargs: Any) -> httpx.AsyncClient:
+        return runner
+
+    async def relay_ready(*_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    monkeypatch.setattr(sessions_mod, "_get_runner_client", runner_client)
+    monkeypatch.setattr(events_mod, "_ensure_runner_relay_ready", relay_ready)
+    body: dict[str, Any] = {
+        "type": "message",
+        "data": {"role": "user", "content": [{"type": "input_text", "text": text}]},
+    }
+    if author is not None:
+        body["created_by"] = author
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://server",
+        headers={"X-Forwarded-Email": ALICE},
+    ) as alice:
+        session = (await create_test_session(alice))["id"]
+        store.set_conversation_project(session, conv.project_id)
+        store.update_conversation(session, harness_override="openai-agents")
+        assert store.set_runner_id(session, token_bound_runner_id("runner-token"))
+    # The runner's own request carries its tunnel token and no user header.
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://server"
+    ) as runner_post:
+        response = await runner_post.post(
+            f"/v1/sessions/{session}/events",
+            json=body,
+            headers={RUNNER_TUNNEL_TOKEN_HEADER: "runner-token"},
+        )
+    assert response.is_success, response.text
+
+    assert framework_notices(sent[-1]["content"]) == []
