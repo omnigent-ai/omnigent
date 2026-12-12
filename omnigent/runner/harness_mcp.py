@@ -7,6 +7,7 @@ check stays inconclusive. The scheduled README keeps the full lifecycle contract
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import time
@@ -73,6 +74,7 @@ class _ResolvedServer:
     config: MCPServerConfig
     cwd: Path
     transport: str
+    exact_env: bool = False
 
     @property
     def name(self) -> str:
@@ -103,6 +105,12 @@ def _resolve_source(
         )
     except ValueError as exc:
         return [], {"session": str(exc)}
+    if SESSION_MCP_HARNESSES.get(harness or "", "") == "claude" and (
+        _claude_mcp_restriction_present(cwd, claude_launch_env)
+    ):
+        # Allow/deny MCP settings change which servers the session actually loads;
+        # rather than model their precedence here, the whole listing declines.
+        return [], {"session": "the session has MCP allow/deny settings"}
     harness_key = SESSION_MCP_HARNESSES.get(harness or "", "")
     inheritance = resolve_mcp_inheritance(harness or "")
     excluded = active_disabled_entries(harness_key, runner_mcp_disabled_servers_active_harnesses())
@@ -132,6 +140,11 @@ def _resolve_source(
         if _needs_interactive_auth(server, claude_launch_env):
             skipped[name] = "needs an interactive sign-in"
             continue
+        if harness_key == "codex" and _depends_on_terminal_environment(server):
+            # The app-server's own environment is not reproducible here, so an entry
+            # whose credential or child environment it decides is unusable.
+            skipped[name] = "depends on the session's terminal environment"
+            continue
         try:
             config, server_cwd, transport = effective_mcp_config(
                 server, launch_env=claude_launch_env
@@ -147,12 +160,77 @@ def _resolve_source(
         launch_cwd = (
             server_cwd if harness_key == "codex" and server.config.get("cwd") is not None else cwd
         )
-        resolved.append(_ResolvedServer(server, config, launch_cwd or server_cwd, transport))
+        resolved.append(
+            _ResolvedServer(
+                server,
+                config,
+                launch_cwd or server_cwd,
+                transport,
+                # A resolved launch environment means the child's env is exactly the
+                # session's, never merged with the runner's own variables.
+                exact_env=claude_launch_env is not None,
+            )
+        )
     if ambiguous:
         # Every duplicate identity the source could be served by is unusable, so the
         # listing fails instead of answering from whichever layer happened to come first.
         return [], {sorted(ambiguous)[0]: "is configured in more than one layer"}
     return resolved, skipped
+
+
+def _claude_mcp_restriction_present(
+    cwd: Path | None, launch_env: Mapping[str, str] | None
+) -> bool:
+    """Whether any settings file the session's Claude launch reads restricts MCP servers.
+
+    ``allowedMcpServers`` and ``deniedMcpServers`` appear in user, project and managed
+    settings; the launch applies them, so their presence alone makes the raw
+    configuration an unreliable picture of the session.
+    """
+    if cwd is None or launch_env is None:
+        return False
+    from omnigent.onboarding.ambient import claude_code_platform_managed_settings_paths
+
+    home = Path(launch_env.get("HOME") or Path.home())
+    config_dir = launch_env.get("CLAUDE_CONFIG_DIR")
+    user_dir = Path(config_dir).expanduser() if config_dir else home / ".claude"
+    candidates = [
+        user_dir / "settings.json",
+        user_dir / "settings.local.json",
+        cwd / ".claude" / "settings.json",
+        cwd / ".claude" / "settings.local.json",
+        *claude_code_platform_managed_settings_paths(),
+    ]
+    for path in candidates:
+        data = _read_json_if_parseable(path)
+        if data is None:
+            continue
+        if isinstance(data.get("allowedMcpServers"), list) or isinstance(
+            data.get("deniedMcpServers"), list
+        ):
+            return True
+    return False
+
+
+def _read_json_if_parseable(path: Path) -> dict[str, Any] | None:
+    """One settings file, or ``None`` when absent or unreadable."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _depends_on_terminal_environment(server: ConfiguredMcpServer) -> bool:
+    """Whether a Codex entry's connection reads the launching process's environment.
+
+    A stdio child inherits it, and a token or header variable resolves from it; the
+    runner's own environment is not the session's, so such entries are refused.
+    """
+    raw = server.config
+    if server.summary["transport"] == "stdio":
+        return True
+    return bool(raw.get("env_http_headers") or raw.get("bearer_token_env_var"))
 
 
 def _needs_interactive_auth(
@@ -247,7 +325,11 @@ class HarnessMcpPool:
                 entry = self._entries.get(key)
                 if entry is None:
                     connection = McpServerConnection(
-                        resolved.config, cwd=resolved.cwd, http_transport=resolved.transport
+                        resolved.config,
+                        cwd=resolved.cwd,
+                        http_transport=resolved.transport,
+                        exact_env=resolved.exact_env,
+                        discovery_limit=MAX_TOOLS_PER_SERVER,
                     )
                     try:
                         async with asyncio.timeout(CALL_TIMEOUT_SECONDS):

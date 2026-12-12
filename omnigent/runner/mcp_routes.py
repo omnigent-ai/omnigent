@@ -60,32 +60,50 @@ _logger = logging.getLogger("omnigent.runner.app")
 _runner_llm_client: LLMClient | None = None
 
 
-async def _session_claude_launch_env(
+class ClaudeSessionLaunch:
+    """The Claude context a harness listing needs, or why it cannot be established."""
+
+    def __init__(
+        self, env: Mapping[str, str] | None, cwd: Path | None, *, declined: str | None = None
+    ) -> None:
+        self.env = env
+        self.cwd = cwd
+        self.declined = declined
+
+
+async def _session_claude_launch(
     terminal_registry: Any,
     resolve_session_spec: Callable[[str], Coroutine[Any, Any, AgentSpec | None]],
     harness: str | None,
     session_id: str,
-) -> Mapping[str, str] | None:
-    """The Claude session's effective launch environment, or ``None`` when unknown.
+    workspace: Path | None,
+) -> ClaudeSessionLaunch:
+    """The Claude session's effective launch environment and directory.
 
-    A native session's terminal decides its config selection: the registry holds the
-    terminal the session actually runs, and the same resolver the launch uses turns it
-    into the environment Claude reads (a custom ``CLAUDE_CONFIG_DIR``, the legacy or
-    custom-OAuth config). A session whose terminal is gone, or whose ``env`` wrapper
-    cannot be modeled, declines rather than fall back to the ambient environment.
-    An SDK session runs the CLI as the runner's own child, so the runner environment is
-    its launch environment — unless its spec suppresses settings sources entirely.
+    A native session's terminal decides both: the registry holds the terminal the
+    session actually runs, the same resolver the launch uses turns it into the
+    environment Claude reads, and its ``env -C``/``--chdir`` override decides the
+    directory project configuration is read from. A session whose terminal is gone,
+    whose ``env`` wrapper cannot be modeled, or whose terminal runs under a sandbox
+    declines rather than fall back to ambient values. An SDK session runs the CLI as
+    the runner's own child, so the runner environment is its launch environment —
+    unless its spec suppresses settings sources, or its workspace is unknown.
     """
     if harness not in ("claude-native", "claude-sdk"):
-        return None
+        return ClaudeSessionLaunch(None, None)
     if harness == "claude-native":
+        if workspace is None:
+            return ClaudeSessionLaunch(None, None, declined="unknown explicit workspace")
         if terminal_registry is None:
-            return None
+            return ClaudeSessionLaunch(None, None, declined="no terminal registry")
         instance = terminal_registry.get(session_id, "claude", "main")
         if instance is None:
-            return None
-        from omnigent.inner.datamodel import TerminalEnvSpec
-        from omnigent.runner.native.orchestration import _resolve_claude_terminal_launch_env
+            return ClaudeSessionLaunch(None, None, declined="no live claude terminal")
+        from omnigent.inner.datamodel import OSEnvSpec, TerminalEnvSpec
+        from omnigent.runner.native.orchestration import (
+            _claude_terminal_launch_cwd,
+            _resolve_claude_terminal_launch_env,
+        )
 
         spec = TerminalEnvSpec(
             command=instance.command,
@@ -94,17 +112,33 @@ async def _session_claude_launch_env(
             env_unset=list(instance.env_unset),
             inherit_env=instance.inherit_env,
         )
+        if getattr(instance, "sandbox_policy", None) is not None:
+            # The terminal launcher wraps the CLI's whole process tree, MCP children
+            # included, in its sandbox; the check has no such boundary, so it declines.
+            return ClaudeSessionLaunch(None, None, declined="sandboxed terminal")
         try:
             launch_env, resolved = _resolve_claude_terminal_launch_env(spec, require_resolved=True)
         except Exception:  # noqa: BLE001 — any unmodeled wrapper only declines the check
-            return None
-        return launch_env if resolved else None
+            return ClaudeSessionLaunch(None, None, declined="unresolved env wrapper")
+        if not resolved:
+            return ClaudeSessionLaunch(None, None, declined="unresolved env wrapper")
+        try:
+            # The launch resolves the pane's directory from the agent's os_env, whose
+            # cwd is the session's workspace, then applies any env -C override.
+            launch_cwd = _claude_terminal_launch_cwd(
+                spec, OSEnvSpec(type="caller_process", cwd=str(workspace))
+            )
+        except Exception:  # noqa: BLE001 — an unresolvable chdir target declines
+            return ClaudeSessionLaunch(None, None, declined="unresolved launch directory")
+        return ClaudeSessionLaunch(launch_env, launch_cwd)
     spec = await resolve_session_spec(session_id)
     if spec is None or not spec.loads_user_settings:
         # ``skills: none`` launches with ``setting_sources=[]``: only managed
         # (enterprise) servers load, which the inventory reads separately.
-        return None
-    return dict(os.environ)
+        return ClaudeSessionLaunch(None, None, declined="settings sources suppressed")
+    if workspace is None:
+        return ClaudeSessionLaunch(None, None, declined="unknown explicit workspace")
+    return ClaudeSessionLaunch(dict(os.environ), workspace)
 
 
 def _session_codex_home(harness: str | None, session_id: str) -> Path | None:
@@ -143,26 +177,80 @@ async def _harness_mcp_execute(
     params: _JsonObject,
     source: str,
     session_harness_name: Callable[[str], str | None],
-    session_runtime_cwd: Callable[[str], Coroutine[Any, Any, Path | None]],
+    session_explicit_workspace: Callable[
+        [str], Coroutine[Any, Any, Path | UnknownSessionWorkspace | None]
+    ],
     terminal_registry: Any,
     resolve_session_spec: Callable[[str], Coroutine[Any, Any, AgentSpec | None]],
 ) -> JSONResponse:
     """List or call the session's harness-configured MCP servers, for a check only.
 
-    The session's own harness and working directory select the configuration, so a check
-    never reaches servers another harness or another project's layers define. A listing
-    that could not reach every matching server reports ``failures``, which the check
-    reads as inconclusive and answers with its poll.
+    The session's own harness and explicit workspace select the configuration, so a
+    check never reaches servers another harness or another project's layers define —
+    and a session whose workspace cannot be read declines rather than guess the
+    runner's own directory. A listing that could not reach every matching server
+    reports ``failures``, which the check reads as inconclusive and answers with its
+    poll.
     """
     from omnigent.runner import harness_mcp
+    from omnigent.runner.tool_dispatch import UNKNOWN_SESSION_WORKSPACE
     from omnigent.tools.mcp import McpElicitationRequired
 
     harness = session_harness_name(session_id)
-    cwd = await session_runtime_cwd(session_id)
+    call_name = None
+    if method == "tools/call":
+        candidate_name = params.get("name")
+        if isinstance(candidate_name, str) and candidate_name:
+            call_name = candidate_name
+        if (
+            not isinstance(call_name, str)
+            or not call_name
+            or not call_name.startswith(harness_mcp.HARNESS_MCP_TOOL_PREFIX)
+        ):
+            return JSONResponse(
+                status_code=200,
+                content={"error": {"code": -32000, "message": f"Unknown tool: {call_name!r}"}},
+            )
+    raw_workspace = await session_explicit_workspace(session_id)
+    workspace: Path | None = None
+    if isinstance(raw_workspace, Path):
+        workspace = raw_workspace
+    elif raw_workspace == UNKNOWN_SESSION_WORKSPACE:
+        # The session's stored workspace is unreadable: the runner's own directory is
+        # another project, and its empty answer must never certify this one.
+        return JSONResponse(
+            status_code=200,
+            content={
+                "result": {
+                    "schemas": [],
+                    "tool_names": [],
+                    "failures": {"session": "the session's workspace is unknown"},
+                }
+            },
+        )
+    cwd = workspace
     codex_home = _session_codex_home(harness, session_id)
-    claude_launch_env = await _session_claude_launch_env(
-        terminal_registry, resolve_session_spec, harness, session_id
+    claude_launch = (
+        await _session_claude_launch(
+            terminal_registry, resolve_session_spec, harness, session_id, cwd
+        )
+        if harness in ("claude-native", "claude-sdk")
+        else ClaudeSessionLaunch(None, None)
     )
+    if claude_launch.declined is not None:
+        return JSONResponse(
+            status_code=200,
+            content={
+                "result": {
+                    "schemas": [],
+                    "tool_names": [],
+                    "failures": {"session": claude_launch.declined},
+                }
+            },
+        )
+    if claude_launch.cwd is not None:
+        cwd = claude_launch.cwd
+    claude_launch_env = claude_launch.env
     if method == "tools/list":
         try:
             schemas, failures = await harness_mcp.list_harness_tools(
@@ -195,22 +283,16 @@ async def _harness_mcp_execute(
     if method == "tools/call":
         name = params.get("name")
         arguments = params.get("arguments")
-        if not isinstance(name, str) or not name:
-            return JSONResponse(
-                status_code=200,
-                content={"error": {"code": -32000, "message": "Missing tool name"}},
-            )
-        if not name.startswith(harness_mcp.HARNESS_MCP_TOOL_PREFIX) or not isinstance(
-            arguments, Mapping
-        ):
+        if not isinstance(arguments, Mapping):
             return JSONResponse(
                 status_code=200,
                 content={"error": {"code": -32000, "message": f"Unknown tool: {name!r}"}},
             )
         try:
+            assert call_name is not None
             output = await harness_mcp.call_harness_tool(
                 source,
-                name,
+                call_name,
                 arguments,
                 harness=harness,
                 cwd=cwd,
@@ -319,7 +401,7 @@ def register_mcp_routes(
                 params,
                 harness_source,
                 _session_harness_name,
-                _session_runtime_cwd,
+                _session_explicit_workspace,
                 terminal_registry,
                 _resolve_session_agent_spec_or_none,
             )

@@ -5,9 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-import socket
 import sys
-import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -19,7 +17,9 @@ from tests._helpers.live_server import reserve_port
 from tests._helpers.polling import poll_until, poll_until_async
 from tests.runner.harness_mcp_stub import (
     HARNESS_TOOL_NAMES,
+    PAGINATING_SERVER_SOURCE,
     StubMcpServer,
+    spawn_http_stub,
     write_stub_script,
 )
 
@@ -91,11 +91,11 @@ async def test_a_session_sees_only_its_own_harness_servers_for_the_source(
     _write_claude_servers(home, {"github": github.stdio_entry(), "slack": slack.stdio_entry()})
     codex_home = home / ".codex"
     codex_home.mkdir()
+    entry = codex_github.stdio_entry()
+    env_lines = "\n".join(f'{key} = "{value}"' for key, value in entry["env"].items())
     (codex_home / "config.toml").write_text(
-        "[mcp_servers.codex-github]\n"
-        + _codex_stub_tables(codex_github).replace(
-            f', "STUB_PID_FILE" = "{codex_github.pid_file}"', ""
-        )
+        f'[mcp_servers.codex-github]\ncommand = "{entry["command"]}"\n'
+        f'args = ["-I", "{entry["args"][1]}"]\n[mcp_servers.codex-github.env]\n{env_lines}\n'
     )
     project = tmp_path / "project"
     project.mkdir()
@@ -171,11 +171,16 @@ async def test_a_session_token_differs_from_the_runner_environment(
     # (and the unset case has none). The server's env expansion and its subprocess
     # environment read the session's, never the runner's.
     monkeypatch.setenv("SOURCE_TOKEN", "runner-token")
+    monkeypatch.setenv("RUNNER_ONLY_MARKER", "runner-leak")
     github = stubs.make("github")
     observed = tmp_path / "observed-token"
+    marker = tmp_path / "observed-marker"
     project = tmp_path / "project"
     project.mkdir()
-    _write_claude_servers(home, {"github": github.token_entry(observed)})
+    entry = github.token_entry(observed)
+    environment = dict(entry["env"])
+    environment["STUB_MARKER_OBSERVE"] = str(marker)
+    _write_claude_servers(home, {"github": {**entry, "env": environment}})
 
     schemas, failures = await harness_mcp.list_harness_tools(
         "github",
@@ -185,9 +190,12 @@ async def test_a_session_token_differs_from_the_runner_environment(
         claude_launch_env={"HOME": str(home), "SOURCE_TOKEN": "session-token"},
     )
 
-    # The subprocess observed the session's token, not the runner's.
+    # The subprocess observed the session's token, not the runner's — and a
+    # variable the session unset stayed unset, instead of the runner's value
+    # leaking back in through the merged environment.
     assert failures == {}
     assert observed.read_text() == "session-token"
+    assert marker.read_text() == "<unset>"
 
     # With the variable absent from the session's environment, the entry cannot be
     # configured at all: the listing reports it and never starts a process.
@@ -195,6 +203,7 @@ async def test_a_session_token_differs_from_the_runner_environment(
     observed2 = tmp_path / "observed-token-2"
     github2 = stubs.make("github-2")
     _write_claude_servers(home, {"github": github2.token_entry(observed2)})
+
     schemas, failures = await harness_mcp.list_harness_tools(
         "github",
         harness="claude-native",
@@ -298,6 +307,12 @@ async def test_an_entry_that_cannot_be_configured_is_reported_not_started(
         ),
         pytest.param("claude-native", None, "working directory is unknown", id="no-cwd"),
         pytest.param(None, Path("/w"), "no harness MCP configuration", id="no-harness"),
+        pytest.param(
+            "claude-native",
+            Path("/w"),
+            "launch environment of the 'claude-native' session is unknown",
+            id="no-launch-env",
+        ),
     ],
 )
 async def test_a_session_whose_configuration_cannot_be_resolved_is_declined(
@@ -313,13 +328,22 @@ async def test_a_session_whose_configuration_cannot_be_resolved_is_declined(
     assert reason in failures["session"]
 
 
-def _codex_stub_tables(stub: StubMcpServer) -> str:
-    return (
-        f'command = "{sys.executable}"\n'
-        f'args = ["-I", "{stub.script}"]\n'
-        f'env = {{"STUB_CONTROL_FILE" = "{stub.control}", "STUB_CALL_LOG" = "{stub.log}", '
-        f'"STUB_PID_FILE" = "{stub.pid_file}"}}\n'
+async def test_an_empty_codex_home_declines(tmp_path) -> None:
+    # A native home that exists but holds no config yet: the state before the
+    # session's launch materializes its table, or after a runner restart.
+    codex_home = tmp_path / "codex-home"
+    codex_home.mkdir()
+
+    schemas, failures = await harness_mcp.list_harness_tools(
+        "github",
+        harness="codex-native",
+        cwd=tmp_path,
+        codex_home=codex_home,
+        claude_launch_env=None,
     )
+
+    assert schemas == []
+    assert "no readable config" in failures["session"]
 
 
 def _write_codex_home(home: Path, tables: str) -> Path:
@@ -332,46 +356,64 @@ def _write_codex_home(home: Path, tables: str) -> Path:
 async def test_a_codex_session_lists_its_private_home_servers(
     home, tmp_path, monkeypatch, stubs
 ) -> None:
-    # The private home's table holds what the session's launch materialized: the user
-    # jira server, an Atlassian OAuth entry the runner cannot sign in to, and one that
-    # is not for this source.
+    # The private home's table holds what the session's launch materialized: an http
+    # jira server, an Atlassian OAuth entry the runner cannot sign in to, a stdio
+    # entry whose child environment the runner cannot reproduce, and one that is not
+    # for this source.
+    from tests._helpers.live_server import reserve_port
+
     jira = stubs.make("jira")
-    codex_home = _write_codex_home(
-        home,
-        "[mcp_servers.jira]\n"
-        + _codex_stub_tables(jira)
-        + '[mcp_servers.atlassian]\nurl = "https://mcp.example.test/sse"\n'
-        'bearer_token_env_var = "STUB_OAUTH_TOKEN"\n[mcp_servers.atlassian.oauth]\n'
-        'flow = "device"\n[mcp_servers.reports]\ncommand = "/bin/sh"\n',
-    )
-    monkeypatch.delenv("STUB_OAUTH_TOKEN", raising=False)
-    monkeypatch.setenv(HARNESS_KEY_ENV, '["codex"]')
+    with reserve_port() as held:
+        port = held.getsockname()[1]
+    server = spawn_http_stub(jira, port)
+    try:
+        codex_home = _write_codex_home(
+            home,
+            f'[mcp_servers.jira]\nurl = "http://127.0.0.1:{port}/mcp"\n'
+            '[mcp_servers.atlassian]\nurl = "https://mcp.example.test/sse"\n'
+            'bearer_token_env_var = "STUB_OAUTH_TOKEN"\n[mcp_servers.atlassian.oauth]\n'
+            'flow = "device"\n[mcp_servers.jira-stdio]\ncommand = "/bin/sh"\n',
+        )
+        monkeypatch.delenv("STUB_OAUTH_TOKEN", raising=False)
+        monkeypatch.setenv(HARNESS_KEY_ENV, '["codex"]')
 
-    schemas, failures = await harness_mcp.list_harness_tools(
-        "jira", harness="codex-native", cwd=tmp_path, codex_home=codex_home, claude_launch_env=None
-    )
+        schemas, failures = await harness_mcp.list_harness_tools(
+            "jira",
+            harness="codex-native",
+            cwd=tmp_path,
+            codex_home=codex_home,
+            claude_launch_env=None,
+        )
 
-    assert [schema["name"] for schema in schemas] == [
-        "harness_mcp__jira__search_issues",
-        "harness_mcp__jira__list_items",
-    ]
-    assert failures == {"atlassian": "needs an interactive sign-in"}
-    # The connection serves a call from the session's own private configuration.
-    jira.set_mode("output", '{"total_count": 0, "items": []}')
-    output = await harness_mcp.call_harness_tool(
-        "jira",
-        "harness_mcp__jira__search_issues",
-        {"query": "project = ES"},
-        harness="codex-native",
-        cwd=tmp_path,
-        codex_home=codex_home,
-        claude_launch_env=None,
-    )
-    assert output == '{"total_count": 0, "items": []}'
-    assert jira.calls() == [
-        {"tool": "search_issues", "arguments": {"query": "project = ES", "perPage": 30}}
-    ]
-    await harness_mcp.shutdown_harness_mcp()
+        assert [schema["name"] for schema in schemas] == [
+            "harness_mcp__jira__search_issues",
+            "harness_mcp__jira__list_items",
+        ]
+        # A stdio entry depends on the app-server's environment, which the runner
+        # cannot reproduce, so it is refused rather than started with ambient values.
+        assert failures == {
+            "atlassian": "needs an interactive sign-in",
+            "jira-stdio": "depends on the session's terminal environment",
+        }
+        # The connection serves a call from the session's own private configuration.
+        jira.set_mode("output", '{"total_count": 0, "items": []}')
+        output = await harness_mcp.call_harness_tool(
+            "jira",
+            "harness_mcp__jira__search_issues",
+            {"query": "project = ES"},
+            harness="codex-native",
+            cwd=tmp_path,
+            codex_home=codex_home,
+            claude_launch_env=None,
+        )
+        assert output == '{"total_count": 0, "items": []}'
+        assert jira.calls() == [
+            {"tool": "search_issues", "arguments": {"query": "project = ES", "perPage": 30}}
+        ]
+        await harness_mcp.shutdown_harness_mcp()
+    finally:
+        server.terminate()
+        server.wait(timeout=10)
 
 
 async def test_a_codex_home_with_layers_beyond_its_table_declines(home, tmp_path) -> None:
@@ -619,7 +661,7 @@ async def test_a_connection_is_keyed_by_its_transport_too(home, tmp_path, stubs)
         stub_port = held.getsockname()[1]
     entry = {"url": f"http://127.0.0.1:{stub_port}/mcp", "type": "streamable-http"}
     _write_claude_servers(home, {"github": entry})
-    server = _spawn_http_stub(github, stub_port)
+    server = spawn_http_stub(github, stub_port)
     try:
         pool = harness_mcp.HarnessMcpPool()
         first, first_failures = await pool.list_tools(
@@ -652,36 +694,6 @@ async def test_a_connection_is_keyed_by_its_transport_too(home, tmp_path, stubs)
     finally:
         server.terminate()
         server.wait(timeout=10)
-
-
-def _spawn_http_stub(stub: StubMcpServer, port: int):
-    import subprocess
-
-    process = subprocess.Popen(
-        [sys.executable, "-I", str(stub.script), "http", str(port)],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        stdin=subprocess.DEVNULL,
-        env={**os.environ, "STUB_CONTROL_FILE": str(stub.control), "STUB_CALL_LOG": str(stub.log)},
-    )
-    # Wait for the server to accept connections before returning it.
-    deadline = time.monotonic() + 15
-    while time.monotonic() < deadline:
-        try:
-            with socket.create_connection(("127.0.0.1", port), timeout=0.5):
-                return process
-        except OSError:
-            time.sleep(0.1)
-    process.terminate()
-    raise AssertionError("the HTTP stub never started")
-
-
-def _pid_alive(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-    except OSError:
-        return False
-    return True
 
 
 async def test_an_idle_connection_retires_without_any_further_request(
@@ -795,9 +807,20 @@ async def test_a_call_refuses_names_the_session_does_not_serve(home, tmp_path, s
 async def test_a_hanging_call_is_bounded_by_the_call_timeout(
     home, tmp_path, monkeypatch, stubs
 ) -> None:
-    monkeypatch.setattr(harness_mcp, "CALL_TIMEOUT_SECONDS", 0.25)
+    # Prewarm first and prove the hanging invocation was received, so an
+    # initialization timeout cannot satisfy this assertion instead.
     github = stubs.make("github")
     _write_claude_servers(home, {"github": github.stdio_entry()})
+    warm, _ = await harness_mcp.list_harness_tools(
+        "github",
+        harness="claude-native",
+        cwd=tmp_path,
+        codex_home=None,
+        claude_launch_env=_launch_env(home),
+    )
+    assert [schema["name"] for schema in warm] == GITHUB_SCHEMA_NAMES
+    assert github.startups(), "initialization completed before the deadline was shortened"
+    monkeypatch.setattr(harness_mcp, "CALL_TIMEOUT_SECONDS", 0.25)
     github.set_mode("hang")
 
     with pytest.raises(TimeoutError):
@@ -810,6 +833,11 @@ async def test_a_hanging_call_is_bounded_by_the_call_timeout(
             codex_home=None,
             claude_launch_env=_launch_env(home),
         )
+
+    # The server logged the hanging call: the deadline fell on the call, not startup.
+    assert github.calls() == [
+        {"tool": "search_issues", "arguments": {"query": "is:issue", "perPage": 30}}
+    ]
     await harness_mcp.shutdown_harness_mcp()
 
 
@@ -889,3 +917,32 @@ async def test_concurrent_listings_start_one_server_process(home, tmp_path, stub
     assert pid is not None
     await pool.shutdown()
     await poll_until_async(lambda: not github.alive(), timeout_s=15)
+
+
+async def test_a_second_page_of_tools_is_discovered(home, tmp_path) -> None:
+    # The connection follows tools/list pagination when the pool sets a discovery
+    # limit, so a search tool that only appears on page two is still listed.
+    script = tmp_path / "paginating_server.py"
+    script.write_text(PAGINATING_SERVER_SOURCE)
+    entry = {
+        "command": sys.executable,
+        "args": ["-I", str(script)],
+        "env": {},
+    }
+    _write_claude_servers(home, {"github": entry})
+    project = tmp_path / "project"
+    project.mkdir()
+
+    schemas, failures = await harness_mcp.list_harness_tools(
+        "github",
+        harness="claude-native",
+        cwd=project,
+        codex_home=None,
+        claude_launch_env=_launch_env(home),
+    )
+
+    assert failures == {}
+    names = [schema["name"] for schema in schemas]
+    assert "harness_mcp__github__page_one_tool" in names
+    assert "harness_mcp__github__search_issues" in names
+    await harness_mcp.shutdown_harness_mcp()

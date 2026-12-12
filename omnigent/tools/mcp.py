@@ -513,6 +513,9 @@ class McpServerConnection:
     cwd: Path | None = None
     # Explicit harness transports must not be inferred from the URL path.
     http_transport: str = "auto"
+    # Start stdio servers with exactly ``config.env`` — no merge of the runner's
+    # variables — for callers that resolved the owning session's environment.
+    exact_env: bool = False
     # Limited discovery follows pagination without populating the shared full-tool cache.
     discovery_limit: int | None = None
     # Elicitation callback invoked when the MCP server sends
@@ -1379,9 +1382,18 @@ class McpServerConnection:
             # overlays author-declared vars (e.g. ``GITHUB_TOKEN``) on the
             # full parent env, so strip the runner tunnel binding token
             # first: an MCP server command is spec-author code.
-            env=(strip_runner_auth_secrets(os.environ) | self.config.env)
-            if self.config.env
-            else None,
+            env=(
+                # An exact environment is never merged with the runner's: the
+                # caller resolved the owning session's environment, and a
+                # variable that session unset must stay unset in the child.
+                dict(self.config.env)
+                if self.exact_env
+                else (
+                    (strip_runner_auth_secrets(os.environ) | self.config.env)
+                    if self.config.env
+                    else None
+                )
+            ),
         )
         read_stream, write_stream = await stack.enter_async_context(stdio_client(params))
         return read_stream, write_stream

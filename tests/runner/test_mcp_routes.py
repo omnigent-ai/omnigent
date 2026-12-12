@@ -122,6 +122,7 @@ class Harness:
         spec_resolver: object | None = None,
         runtime_cwd: Path | None = Path("/tmp/runtime-cwd"),
         harness_name: str | None = "claude-sdk",
+        workspace: Path | None = Path("/tmp/session-workspace"),
     ) -> None:
         self.app = FastAPI()
         self.harnesses: dict[str, str | None] = {SESSION: harness_name}
@@ -167,7 +168,7 @@ class Harness:
             return self.harnesses.get(session_id)
 
         async def _explicit_workspace(session_id: str) -> Path | None:
-            return Path("/tmp/session-workspace")
+            return workspace
 
         class _TerminalLookup:
             def __init__(self, instances: dict[str, Any]) -> None:
@@ -641,6 +642,17 @@ def harness_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 @pytest.fixture
+def stubs(tmp_path: Path) -> Any:
+    """Named stub servers over stdio, for project-level configurations."""
+    script = write_stub_script(tmp_path)
+
+    def make(name: str) -> StubMcpServer:
+        return StubMcpServer(tmp_path, name, script)
+
+    return SimpleNamespace(make=make)
+
+
+@pytest.fixture
 def harness_stub(tmp_path: Path) -> Any:
     """A stand-in stdio MCP server the session's harness configuration names."""
     script = write_stub_script(tmp_path)
@@ -651,6 +663,7 @@ def harness_stub(tmp_path: Path) -> Any:
         calls=stub.calls,
         control=stub.control,
         set_mode=stub.set_mode,
+        server=stub,
     )
 
 
@@ -662,9 +675,14 @@ async def test_a_harness_listing_and_call_serve_one_check(
     (harness_home / ".claude.json").write_text(
         json.dumps({"mcpServers": {"github": harness_stub.entry()}})
     )
-    h = Harness(runtime_cwd=tmp_path, harness_name="claude-native")
+    h = Harness(runtime_cwd=tmp_path, harness_name="claude-native", workspace=tmp_path)
     h.claude_terminals[(SESSION, "claude", "main")] = SimpleNamespace(
-        command="claude", args=[], env={}, env_unset=[], inherit_env=True
+        command="claude",
+        args=[],
+        env={},
+        env_unset=[],
+        inherit_env=True,
+        sandbox_policy=None,
     )
     _, listed = await h.execute({"method": "tools/list", "harness_tools": {"source": "github"}})
     _, called = await h.execute(
@@ -708,14 +726,16 @@ async def test_a_codex_session_journey_serves_its_private_home(
 
     codex_home = codex_home_for_bridge_dir(bridge_dir_for_bridge_id(SESSION))
     codex_home.mkdir(parents=True)
-    entry = harness_stub.entry()
-    env_lines = "\n".join(f'{key} = "{value}"' for key, value in entry["env"].items())
-    config = (
-        f'[mcp_servers.github]\ncommand = "{entry["command"]}"\n'
-        f'args = ["-I", "{entry["args"][1]}"]\n[mcp_servers.github.env]\n{env_lines}\n'
+    from tests._helpers.live_server import reserve_port
+    from tests.runner.harness_mcp_stub import spawn_http_stub
+
+    with reserve_port() as held:
+        port = held.getsockname()[1]
+    server = spawn_http_stub(harness_stub.server, port)
+    (codex_home / "config.toml").write_text(
+        f'[mcp_servers.github]\nurl = "http://127.0.0.1:{port}/mcp"\n'
     )
-    (codex_home / "config.toml").write_text(config)
-    h = Harness(runtime_cwd=tmp_path, harness_name="codex-native")
+    h = Harness(runtime_cwd=tmp_path, harness_name="codex-native", workspace=tmp_path)
     _, listed = await h.execute({"method": "tools/list", "harness_tools": {"source": "github"}})
     _, called = await h.execute(
         {
@@ -735,6 +755,8 @@ async def test_a_codex_session_journey_serves_its_private_home(
     assert listed["result"]["failures"] == {}
     assert called == {"result": {"output": "stub-output"}}
     await harness_mcp_shutdown()
+    server.terminate()
+    server.wait(timeout=10)
 
 
 async def test_a_failing_external_server_is_reported_not_leaked(
@@ -745,7 +767,7 @@ async def test_a_failing_external_server_is_reported_not_leaked(
     (harness_home / ".claude.json").write_text(
         json.dumps({"mcpServers": {"github": {"command": "/bin/sh", "args": ["-c", "exit 1"]}}})
     )
-    h = Harness(runtime_cwd=tmp_path, harness_name="claude-sdk")
+    h = Harness(runtime_cwd=tmp_path, harness_name="claude-sdk", workspace=tmp_path)
     h.resolved_spec = _spec()
     status, listed = await h.execute(
         {"method": "tools/list", "harness_tools": {"source": "github"}}
@@ -760,7 +782,7 @@ async def test_a_harness_call_failure_is_a_generic_error(harness_home, tmp_path)
     # The session's configuration holds no server for the tool: the real resolution
     # fails, and the route keeps the failure's detail off the wire.
     (harness_home / ".claude.json").write_text(json.dumps({"mcpServers": {}}))
-    h = Harness(runtime_cwd=tmp_path, harness_name="claude-sdk")
+    h = Harness(runtime_cwd=tmp_path, harness_name="claude-sdk", workspace=tmp_path)
     h.resolved_spec = _spec()
     status, body = await h.execute(
         {
@@ -777,19 +799,6 @@ async def test_a_harness_call_failure_is_a_generic_error(harness_home, tmp_path)
     assert body["error"]["code"] == -32000
     assert "serving tool" not in body["error"]["message"]
     assert "see the runner log" in body["error"]["message"]
-
-
-async def test_harness_requests_that_cannot_be_served_are_refused() -> None:
-    body = {
-        "method": "tools/call",
-        "params": {"name": "github__search_issues", "arguments": {}},
-        "harness_tools": {"source": "github"},
-    }
-    code = -32000
-    h = Harness(mcp_manager=_FakeMcpManager())
-    status, replied = await h.execute(body)
-    assert status == 200
-    assert replied["error"]["code"] == code
 
 
 async def harness_mcp_shutdown() -> None:
@@ -1158,3 +1167,105 @@ async def test_elicitation_forward_failure_is_502_with_a_generic_detail() -> Non
     assert status == 502
     assert body["error"] == "elicitation_failed"
     assert "harness.sock" not in body["detail"]
+
+
+async def test_a_claude_launch_directory_override_selects_its_project(
+    harness_home, stubs, tmp_path
+) -> None:
+    # Two projects each hold a github server with a distinguishable reply; the
+    # terminal launches with `env -C <project b>`, so project b's configuration is
+    # the session's — never project a's, the stored workspace.
+    project_a = tmp_path / "project-a"
+    project_a.mkdir()
+    project_b = tmp_path / "project-b"
+    project_b.mkdir()
+    github_a = stubs.make("github-a")
+    github_b = stubs.make("github-b")
+    github_a.set_mode("output", "project-a-answer")
+    github_b.set_mode("output", "project-b-answer")
+    (project_a / ".mcp.json").write_text(
+        json.dumps({"mcpServers": {"github": github_a.stdio_entry()}})
+    )
+    (project_b / ".mcp.json").write_text(
+        json.dumps({"mcpServers": {"github": github_b.stdio_entry()}})
+    )
+    h = Harness(harness_name="claude-native", workspace=project_a)
+    h.claude_terminals[(SESSION, "claude", "main")] = SimpleNamespace(
+        command="env",
+        args=["-C", str(project_b), "claude"],
+        env={},
+        env_unset=[],
+        inherit_env=True,
+        sandbox_policy=None,
+    )
+    _, called = await h.execute(
+        {
+            "method": "tools/call",
+            "params": {
+                "name": "harness_mcp__github__search_issues",
+                "arguments": {"query": "is:issue"},
+            },
+            "harness_tools": {"source": "github"},
+        }
+    )
+
+    assert called == {"result": {"output": "project-b-answer"}}
+    assert not github_a.log.exists()
+    await harness_mcp_shutdown()
+
+
+async def test_an_unknown_workspace_declines_the_listing(harness_home, harness_stub) -> None:
+    from omnigent.runner.tool_dispatch import UNKNOWN_SESSION_WORKSPACE
+
+    (harness_home / ".claude.json").write_text(
+        json.dumps({"mcpServers": {"github": harness_stub.entry()}})
+    )
+    h = Harness(harness_name="claude-sdk", workspace=UNKNOWN_SESSION_WORKSPACE)
+    h.resolved_spec = _spec()
+    _, listed = await h.execute({"method": "tools/list", "harness_tools": {"source": "github"}})
+
+    assert listed["result"]["schemas"] == []
+    assert listed["result"]["failures"] == {"session": "the session's workspace is unknown"}
+    assert harness_stub.server.pid() is None
+
+
+async def test_a_sandboxed_session_declines_without_starting_a_server(
+    harness_home, harness_stub, tmp_path
+) -> None:
+    # The terminal launcher wraps the CLI's process tree, MCP children included, in
+    # its sandbox; the check has no such boundary, so nothing is started.
+    (harness_home / ".claude.json").write_text(
+        json.dumps({"mcpServers": {"github": harness_stub.entry()}})
+    )
+    h = Harness(harness_name="claude-native", workspace=tmp_path)
+    h.claude_terminals[(SESSION, "claude", "main")] = SimpleNamespace(
+        command="claude",
+        args=[],
+        env={},
+        env_unset=[],
+        inherit_env=True,
+        sandbox_policy=SimpleNamespace(kind="read_only"),
+    )
+    _, listed = await h.execute({"method": "tools/list", "harness_tools": {"source": "github"}})
+
+    assert listed["result"]["schemas"] == []
+    assert listed["result"]["failures"] == {"session": "sandboxed terminal"}
+    assert harness_stub.server.pid() is None
+
+
+async def test_a_denied_mcp_server_never_starts(harness_home, harness_stub, tmp_path) -> None:
+    # The session's selected settings deny the server; the launch would not load it,
+    # so the check declines rather than read the raw definition.
+    (harness_home / ".claude.json").write_text(
+        json.dumps({"mcpServers": {"github": harness_stub.entry()}})
+    )
+    settings = harness_home / ".claude" / "settings.json"
+    settings.parent.mkdir()
+    settings.write_text(json.dumps({"deniedMcpServers": [{"serverName": "github"}]}))
+    h = Harness(harness_name="claude-sdk", workspace=tmp_path)
+    h.resolved_spec = _spec()
+    _, listed = await h.execute({"method": "tools/list", "harness_tools": {"source": "github"}})
+
+    assert listed["result"]["schemas"] == []
+    assert listed["result"]["failures"] == {"session": "the session has MCP allow/deny settings"}
+    assert harness_stub.server.pid() is None

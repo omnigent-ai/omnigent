@@ -52,6 +52,9 @@ if __name__ == "__main__":
     if os.environ.get("STUB_TOKEN_OBSERVE"):
         with open(os.environ["STUB_TOKEN_OBSERVE"], "w") as handle:
             handle.write(os.environ.get("TOKEN", "<unset>"))
+    if os.environ.get("STUB_MARKER_OBSERVE"):
+        with open(os.environ["STUB_MARKER_OBSERVE"], "w") as handle:
+            handle.write(os.environ.get("RUNNER_ONLY_MARKER", "<unset>"))
     if os.environ.get("STUB_PID_FILE"):
         with open(os.environ["STUB_PID_FILE"], "a") as handle:
             handle.write(str(os.getpid()) + chr(10))
@@ -104,6 +107,13 @@ class StubMcpServer:
         environment["TOKEN"] = "${SOURCE_TOKEN}"
         return {**entry, "env": environment}
 
+    def marker_entry(self, out: Path) -> dict[str, object]:
+        """A stdio entry that observes whether a runner-only marker leaked in."""
+        entry = self.stdio_entry()
+        environment = self._env()
+        environment["STUB_MARKER_OBSERVE"] = str(out)
+        return {**entry, "env": environment}
+
     def set_mode(self, mode: str, output: object = None, message: str = "") -> None:
         state: dict[str, object] = {"mode": mode}
         if output is not None:
@@ -146,3 +156,101 @@ def write_stub_script(root: Path) -> Path:
     script = root / "stub_mcp_server.py"
     script.write_text(STUB_SERVER_SOURCE)
     return script
+
+
+def spawn_http_stub(stub: StubMcpServer, port: int):
+    """Start the stub as a Streamable HTTP server on *port*; test teardown stops it."""
+    import subprocess
+
+    process = subprocess.Popen(
+        [sys.executable, "-I", str(stub.script), "http", str(port)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        stdin=subprocess.DEVNULL,
+        env={
+            **__import__("os").environ,
+            "STUB_CONTROL_FILE": str(stub.control),
+            "STUB_CALL_LOG": str(stub.log),
+        },
+    )
+    import socket
+    import time as _time
+
+    deadline = _time.monotonic() + 15
+    while _time.monotonic() < deadline:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.5):
+                return process
+        except OSError:
+            _time.sleep(0.1)
+    process.terminate()
+    raise AssertionError("the HTTP stub never started")
+
+
+PAGINATING_SERVER_SOURCE = '''
+"""A raw JSON-RPC stdio MCP server that pages its tools/list cursor in two pages."""
+
+import json
+import sys
+
+
+def _readline():
+    return sys.stdin.readline()
+
+
+def _send(payload):
+    sys.stdout.write(json.dumps(payload) + chr(10))
+    sys.stdout.flush()
+
+
+def main():
+    seen_cursors = []
+    while True:
+        line = _readline()
+        if not line:
+            return
+        message = json.loads(line)
+        if message.get("id") is None:
+            continue
+        method = message.get("method")
+        result = {"jsonrpc": "2.0", "id": message["id"]}
+        if method == "initialize":
+            result["result"] = {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "serverInfo": {"name": "paged", "version": "1.0"},
+            }
+        elif method == "notifications/initialized":
+            continue
+        elif method == "tools/list":
+            cursor = (message.get("params") or {}).get("cursor")
+            seen_cursors.append(cursor)
+            if cursor is None:
+                result["result"] = {
+                    "tools": [
+                        {
+                            "name": "page_one_tool",
+                            "description": "Page one",
+                            "inputSchema": {"type": "object", "properties": {}},
+                        }
+                    ],
+                    "nextCursor": "page-2",
+                }
+            else:
+                result["result"] = {
+                    "tools": [
+                        {
+                            "name": "search_issues",
+                            "description": "Page two",
+                            "inputSchema": {"type": "object", "properties": {}},
+                        }
+                    ]
+                }
+        else:
+            result["result"] = {"content": []}
+        _send(result)
+
+
+if __name__ == "__main__":
+    main()
+'''

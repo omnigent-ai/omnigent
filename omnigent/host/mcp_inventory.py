@@ -198,10 +198,21 @@ def _claude_servers(
         claude_config_dir=config_dir,
         is_native=True,
     )
+    if session_config and unreadable is not None:
+        # A session check refuses to certify a listing built over unreadable plugin
+        # layers; the host inventory UI keeps its best-effort behaviour.
+        _collect_unreadable_plugin_layers(ctx, unreadable)
     for key, install_path in _plugin_install_paths(ctx, _enabled_plugin_keys(ctx)).items():
         plugin = key.split("@", 1)[0]
         manifest = _read_json(install_path / ".claude-plugin" / "plugin.json")
         tables = [_servers_in(_read_json(install_path / ".mcp.json")), _servers_in(manifest)]
+        if session_config and unreadable is not None:
+            for layer in (
+                install_path / ".claude-plugin" / "plugin.json",
+                install_path / ".mcp.json",
+            ):
+                if layer.exists() and _read_json(layer) is None and layer not in unreadable:
+                    unreadable.append(layer)
         seen: set[str] = set()
         for table in tables:
             for name, config in table.items():
@@ -215,6 +226,25 @@ def _claude_servers(
                     summary["source_id"] = _plugin_asset_id(key, "mcp", summary["name"])
                     out.append(ConfiguredMcpServer(summary, config, install_path))
     return out
+
+
+def _collect_unreadable_plugin_layers(ctx: SkillSourceContext, unreadable: list[Path]) -> None:
+    """Report plugin settings and registry files that exist but cannot be read.
+
+    An applicable layer that cannot be read could hold any server, so a session
+    listing refuses rather than silently omit it.
+    """
+    from omnigent.spec.skill_sources import (
+        _claude_user_dir,
+        _enabled_plugin_settings_files,
+    )
+
+    for settings in _enabled_plugin_settings_files(ctx):
+        if settings.exists() and _read_json(settings) is None and settings not in unreadable:
+            unreadable.append(settings)
+    registry = _claude_user_dir(ctx) / "plugins" / "installed_plugins.json"
+    if registry.exists() and _read_json(registry) is None and registry not in unreadable:
+        unreadable.append(registry)
 
 
 def _claude_project_config_servers(
