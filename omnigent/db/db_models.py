@@ -1038,6 +1038,7 @@ PROJECT_TICKET_SESSION_INVOLVEMENT_MAX_STORED_BYTES = 2_048
 PROJECT_IDENTITY_NAME_MAX_STORED_BYTES = 1_024
 PROJECT_IDENTITY_INSTRUCTIONS_MAX_STORED_BYTES = 16_383
 PROJECT_IDENTITY_SESSION_OVERRIDES_MAX_STORED_BYTES = 16_383
+SCHEDULED_TASK_POLICIES_MAX_STORED_BYTES = 8_191
 
 
 class SqlProjectTicket(OmnigentBase):
@@ -2162,6 +2163,8 @@ class SqlScheduledTask(OmnigentBase):
         own schedule arithmetic and delivery.
     :param smart_routing: Whether the task's runs use Smart Routing instead of
         a fixed model: on (1) or off (2). ``None`` until the owner chooses.
+    :param policies: The policies every session a run starts is given, as a
+        compressed JSON list of policy specs. ``None`` means none.
     :param notifications: Whether the sessions the task's runs start notify its
         owner; ``False`` starts them muted. Defaults to ``True``.
     :param max_retries: How many times a run whose startup failed is started
@@ -2216,6 +2219,14 @@ class SqlScheduledTask(OmnigentBase):
     # Per-firing cost budget in USD. When set, the fire path attaches a
     # cost_budget policy to each spawned session. NULL = no per-firing cap.
     max_cost_usd: Mapped[float | None] = mapped_column(Float, nullable=True)
+    # Compressed JSON list of the policies every fired session is given. Never
+    # SQL-filtered. NULL = none.
+    policies: Mapped[str | None] = mapped_column(
+        CompressedText(
+            max_stored_bytes=SCHEDULED_TASK_POLICIES_MAX_STORED_BYTES, bounded_binary=True
+        ),
+        nullable=True,
+    )
     workspace: Mapped[str | None] = mapped_column(String(2048), nullable=True)
     # Git base ref a firing branches from when it creates a worktree at fire
     # time (mirrors session-create's git.base_branch input). None when unset.
@@ -2281,6 +2292,10 @@ class SqlScheduledTask(OmnigentBase):
         CheckConstraint(
             "typeof(max_retries) = 'integer'", name="ck_scheduled_tasks_max_retries_integer"
         ).ddl_if(callable_=_on_sqlite_family),
+        *sqlite_value_checks(
+            "scheduled_tasks",
+            binary_bytes={"policies": SCHEDULED_TASK_POLICIES_MAX_STORED_BYTES},
+        ),
         Index("ix_scheduled_tasks_due", "state", "next_run_at", "workspace_id", "id"),
         # Covers a user's task listing ordered by creation time.
         Index(
