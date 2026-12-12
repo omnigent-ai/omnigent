@@ -50,6 +50,7 @@ from omnigent.server.host_registry import HostRegistry
 from omnigent.server.routes._gzip_route import (
     GZIP_COMPRESSLEVEL,
     GZIP_MINIMUM_SIZE,
+    OFF_LOOP_MIN_BYTES,
     SKIP_GZIP_STATE_KEY,
     _StateAwareGZipResponder,
 )
@@ -11955,6 +11956,141 @@ async def test_text_whose_content_fakes_the_encoding_marker_is_gzipped(
     assert resp.status_code == 200
     assert resp.headers["content-encoding"] == "gzip"
     assert resp.json() == payload
+
+
+def _large_fs_text_read_payload() -> dict[str, object]:
+    """A text file read big enough to be compressed off the loop."""
+    payload = _fs_text_read_payload(lines=8000)
+    assert len(str(payload["content"])) >= OFF_LOOP_MIN_BYTES
+    return payload
+
+
+async def _raw_file_read(
+    client: httpx.AsyncClient, accept_encoding: str
+) -> tuple[int, list, bytes]:
+    """Read the large file, workspace-scoped, and return ``(status, headers, bytes as sent)``."""
+    async with client.stream(
+        "GET",
+        f"{_FS_BASE}/filesystem/src/main.ts?scope=workspace",
+        headers={"Accept-Encoding": accept_encoding},
+    ) as resp:
+        raw = b"".join([chunk async for chunk in resp.aiter_raw()])
+        return resp.status_code, list(resp.headers.multi_items()), raw
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("accept_encoding", ["gzip", "identity"])
+async def test_large_file_read_forwarded_sends_the_same_response(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, accept_encoding: str
+) -> None:
+    """A large read forwarded and compressed in a worker sends what parsing would.
+
+    The comparison runs the parse, render and on-loop gzip path, scope headers included.
+
+    :param client: Test HTTP client.
+    :param monkeypatch: Turns forwarding and the off-loop gzip off for the comparison.
+    :param accept_encoding: The client's ``Accept-Encoding``.
+    :returns: None.
+    """
+    set_runner_router(_FakeRunnerRouter(_FakeRunnerClient(payload=_large_fs_text_read_payload())))  # type: ignore[arg-type]
+    off_loop = await _raw_file_read(client, accept_encoding)
+    monkeypatch.setattr(
+        "omnigent.server.routes.sessions.routes_resources._forwardable_runner_json",
+        lambda resp: None,
+    )
+    monkeypatch.setattr("omnigent.server.routes._gzip_route.OFF_LOOP_MIN_BYTES", 1 << 62)
+    on_loop = await _raw_file_read(client, accept_encoding)
+
+    def comparable(raw: bytes) -> bytes:
+        # A gzip header carries the time it was written (bytes 4-7); nothing else may differ.
+        return raw[:4] + raw[8:] if accept_encoding == "gzip" else raw
+
+    assert off_loop[0] == on_loop[0] == 200
+    assert off_loop[1] == on_loop[1]
+    assert comparable(off_loop[2]) == comparable(on_loop[2])
+    assert (dict(off_loop[1]).get("content-encoding") == "gzip") == (accept_encoding == "gzip")
+    assert ("x-omnigent-file-scope", "workspace") in off_loop[1]
+
+
+def _large_fs_diff_payload() -> dict[str, object]:
+    """A per-file diff whose before and after are big enough to compress off the loop."""
+    before = str(_fs_text_read_payload(lines=5000)["content"])
+    after = before.replace("alpha", "gamma", 500)
+    return {
+        "object": "session.environment.filesystem.file_diff",
+        "path": "src/main.ts",
+        "before": before,
+        "after": after,
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("route", "payload_factory"),
+    [
+        ("filesystem/src/main.ts", _large_fs_text_read_payload),
+        ("diff/src/main.ts", _large_fs_diff_payload),
+    ],
+)
+async def test_large_file_responses_are_forwarded_and_compressed_off_the_loop(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    route: str,
+    payload_factory: Callable[[], dict[str, object]],
+) -> None:
+    """A large file read or diff is neither parsed nor rendered, and gzips in a worker.
+
+    Moving the JSON steps to a worker would not be enough: C ``json`` holds the
+    GIL for the whole call, starving the loop thread all the same.
+
+    :param client: Test HTTP client.
+    :param monkeypatch: Wraps the three steps to record their threads.
+    :param route: The route under the environment, e.g. ``"diff/src/main.ts"``.
+    :param payload_factory: Builds the runner's canned payload.
+    :returns: None.
+    """
+    from starlette.middleware.gzip import GZipResponder
+    from starlette.responses import JSONResponse as StarletteJSONResponse
+
+    loop_thread = threading.get_ident()
+    seen: dict[str, list[bool]] = {"parse": [], "render": [], "gzip": []}
+    parse, render, compress = (
+        httpx.Response.json,
+        StarletteJSONResponse.render,
+        GZipResponder.apply_compression,
+    )
+
+    def recorded_parse(self: httpx.Response, **kwargs: Any) -> Any:
+        if len(self.content) >= OFF_LOOP_MIN_BYTES:
+            seen["parse"].append(threading.get_ident() == loop_thread)
+        return parse(self, **kwargs)
+
+    def recorded_render(self: StarletteJSONResponse, content: Any) -> bytes:
+        body = render(self, content)
+        if len(body) >= OFF_LOOP_MIN_BYTES:
+            seen["render"].append(threading.get_ident() == loop_thread)
+        return body
+
+    def recorded_compress(self: GZipResponder, body: bytes, *, more_body: bool) -> bytes:
+        if len(body) >= OFF_LOOP_MIN_BYTES:
+            seen["gzip"].append(threading.get_ident() == loop_thread)
+        return compress(self, body, more_body=more_body)
+
+    monkeypatch.setattr(httpx.Response, "json", recorded_parse)
+    monkeypatch.setattr(StarletteJSONResponse, "render", recorded_render)
+    monkeypatch.setattr(GZipResponder, "apply_compression", recorded_compress)
+    payload = payload_factory()
+    set_runner_router(_FakeRunnerRouter(_FakeRunnerClient(payload=payload)))  # type: ignore[arg-type]
+
+    resp = await client.get(f"{_FS_BASE}/{route}", headers={"Accept-Encoding": "gzip"})
+    # Snapshot before this test parses the body itself, on the loop.
+    server_steps = {step: list(threads) for step, threads in seen.items()}
+
+    assert resp.status_code == 200
+    assert resp.headers["content-encoding"] == "gzip"
+    assert resp.json() == payload
+    # The runner's bytes went out as they came, compressed once, off the event loop.
+    assert server_steps == {"parse": [], "render": [], "gzip": [False]}
 
 
 @pytest.mark.asyncio

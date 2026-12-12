@@ -3178,7 +3178,11 @@ def register_resources_routes(
     # Included into ``router`` at the end of this function.
     file_read_router = APIRouter(route_class=GZipFileContentRoute)
 
-    def _skip_gzip_for_binary(request: Request, payload: dict[str, Any]) -> dict[str, Any]:
+    def _skip_gzip_for_binary(
+        request: Request,
+        response: Response,
+        payload: dict[str, Any] | _RunnerJSONResponse,
+    ) -> dict[str, Any] | _RunnerJSONResponse:
         """
         Opt a base64 (binary) file read out of gzip, and return the payload.
 
@@ -3189,11 +3193,19 @@ def register_resources_routes(
         layer cannot tell binary from text without re-parsing the body.
 
         :param request: The active request, carrying the flag to the route class.
+        :param response: The route's injected response. FastAPI adds its headers
+            to a returned dict but not to a returned response, so they are copied
+            onto the runner's forwarded one here.
         :param payload: The read result, either a file-content object or a
-            directory listing.
-        :returns: *payload*, unchanged, for direct return by the caller.
+            directory listing, parsed or as the runner's forwarded response.
+        :returns: *payload*, for direct return by the caller.
         """
-        if payload.get("encoding") == "base64":
+        if isinstance(payload, _RunnerJSONResponse):
+            payload.headers.raw.extend(response.headers.raw)
+            binary = _BASE64_ENCODING_MEMBER in payload.body
+        else:
+            binary = payload.get("encoding") == "base64"
+        if binary:
             skip_gzip(request)
         return payload
 
@@ -3262,7 +3274,8 @@ def register_resources_routes(
             response.headers.update(_WORKSPACE_FILE_SCOPE_HEADERS)
         return _skip_gzip_for_binary(
             request,
-            await _fs_get_with_host_fallback(
+            response,
+            await _fs_get_forwarding_json(
                 session_id,
                 conv,
                 op="list_or_read",
@@ -3671,7 +3684,7 @@ def register_resources_routes(
             f"/{_runner_environment_segment(environment_id)}/diff/{encoded}"
         )
         conv = await _authorize_browse_read(session_id, request, relative_path)
-        return await _fs_get_with_host_fallback(
+        return await _fs_get_forwarding_json(
             session_id,
             conv,
             op="diff",
@@ -3709,7 +3722,7 @@ def register_resources_routes(
             params["head_sha"] = head_sha
         if base_sha:
             params["base_sha"] = base_sha
-        return await _fs_get_with_host_fallback(
+        return await _fs_get_forwarding_json(
             session_id,
             conv,
             op="github_pr_diff",
@@ -3746,7 +3759,7 @@ def register_resources_routes(
         params = await _github_params(session_id, {"pr_url": pr_url} if pr_url else {})
         if commit_sha is not None:
             params["commit_sha"] = commit_sha
-        return await _fs_get_with_host_fallback(
+        return await _fs_get_forwarding_json(
             session_id,
             conv,
             op="github_commit_diff",
@@ -3785,7 +3798,7 @@ def register_resources_routes(
             params["head_sha"] = head_sha
         if from_sha is not None:
             params["from_sha"] = from_sha
-        return await _fs_get_with_host_fallback(
+        return await _fs_get_forwarding_json(
             session_id,
             conv,
             op="github_compare_diff",
@@ -3844,7 +3857,7 @@ def register_resources_routes(
         }
         encoded = _runner_path_segment(relative_path, absolute=relative_path.startswith("/"))
         params = await _github_params(session_id, params)
-        return await _fs_get_with_host_fallback(
+        return await _fs_get_forwarding_json(
             session_id,
             conv,
             op="github_diff",
@@ -3994,7 +4007,8 @@ def register_resources_routes(
         # stricter than main's plain LEVEL_READ for an absolute path.
         return _skip_gzip_for_binary(
             request,
-            await _fs_get_with_host_fallback(
+            response,
+            await _fs_get_forwarding_json(
                 session_id,
                 conv,
                 op="list_or_read",
