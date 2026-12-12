@@ -11371,8 +11371,8 @@ async def test_run_prestarts_zygote_before_first_launch(
 def test_startup_begins_the_zygote_before_the_host_exists(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """Startup begins the zygote ahead of its network waits; the host adopts and stops it."""
-    from omnigent.host import connect as host_connect
+    """The zygote begun early is the one the host adopts and stops; startup builds no second."""
+    from omnigent.host import runner_zygote
     from omnigent.runner._zygote import ZYGOTE_ENABLED_ENV_VAR
 
     started = threading.Event()
@@ -11394,17 +11394,20 @@ def test_startup_begins_the_zygote_before_the_host_exists(
         started_before_credentials.append(started.wait(timeout=10))
         return lambda: None
 
-    monkeypatch.setattr(host_connect, "ZygoteManager", _build_zygote)
+    monkeypatch.setattr(runner_zygote, "_prestarted_zygote", None)
+    monkeypatch.setattr(runner_zygote, "ZygoteManager", _build_zygote)
     monkeypatch.setattr(
         "omnigent.git_credential_github.begin_host_github_setup", _begin_github_setup
     )
     # Disabled: nothing is started and the host builds none of its own.
-    assert host_connect._prestart_runner_zygote() is None
+    runner_zygote.prestart_runner_zygote()
+    assert runner_zygote.claim_prestarted_runner_zygote() is None
     assert zygotes == []
 
     # The zygote is POSIX-only; pin the platform so the handoff runs everywhere.
-    monkeypatch.setattr(host_connect, "IS_POSIX", True)
+    monkeypatch.setattr(runner_zygote, "IS_POSIX", True)
     monkeypatch.setenv(ZYGOTE_ENABLED_ENV_VAR, "1")
+    runner_zygote.prestart_runner_zygote()
     _patch_connect(monkeypatch, _ConnectSpy([asyncio.CancelledError()]))
     run_host_process(
         server_url="https://omnigent.example.com",
@@ -11415,6 +11418,56 @@ def test_startup_begins_the_zygote_before_the_host_exists(
     assert len(zygotes) == 1
     assert zygotes[0].start_calls >= 1
     assert zygotes[0].stop_calls == 1
+    assert runner_zygote._prestarted_zygote is None
+
+
+@pytest.mark.parametrize("outcome", ["applied", "failed"])
+def test_launch_token_host_sets_up_credentials_off_the_startup_path(
+    monkeypatch: pytest.MonkeyPatch, outcome: str
+) -> None:
+    """A server-launched host gets an event to wait on; setup failing still sets it."""
+    from omnigent.host import connect as host_connect
+    from omnigent.host.identity import HOST_TOKEN_ENV_VAR
+
+    release = threading.Event()
+
+    def _set_up(_server_url: str, _host_id: str) -> None:
+        assert release.wait(timeout=10)
+        if outcome == "failed":
+            raise RuntimeError("broker unreachable")
+
+    monkeypatch.setattr(host_connect, "_set_up_owner_credentials", _set_up)
+    monkeypatch.setenv(HOST_TOKEN_ENV_VAR, "launch-token")
+
+    finished = host_connect._begin_owner_credential_setup(
+        "https://omnigent.example.com", "host_test_connect"
+    )
+
+    assert finished is not None
+    assert not finished.is_set()
+    release.set()
+    assert finished.wait(timeout=10)
+
+
+def test_host_without_launch_token_sets_up_credentials_inline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A host nobody launched has nothing to fetch, so nothing is left pending."""
+    from omnigent.host import connect as host_connect
+    from omnigent.host.identity import HOST_TOKEN_ENV_VAR
+
+    calls: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        host_connect, "_set_up_owner_credentials", lambda *args: calls.append(args)
+    )
+    monkeypatch.delenv(HOST_TOKEN_ENV_VAR, raising=False)
+
+    finished = host_connect._begin_owner_credential_setup(
+        "https://omnigent.example.com", "host_test_connect"
+    )
+
+    assert finished is None
+    assert calls == [("https://omnigent.example.com", "host_test_connect")]
 
 
 class _CollectingWs:
@@ -11449,6 +11502,59 @@ def _captured_host_debug_rows() -> Iterator[list[dict[str, object]]]:
         logger.removeHandler(sink)
         sink.close()
         logger.setLevel(previous_level)
+
+
+async def test_requests_wait_for_credential_setup(tmp_path: Path) -> None:
+    """A host that registered before its credentials landed answers requests only after."""
+    credential_setup = threading.Event()
+    host = HostProcess(
+        identity=HostIdentity(host_id="host_test_connect", name="test-laptop"),
+        server_url="http://localhost:8000",
+        credential_setup=credential_setup,
+    )
+    ws = _CollectingWs()
+
+    for request_id in ("req_first", "req_second"):
+        host._start_frame_task(
+            ws,  # type: ignore[arg-type] — duck-typed ws
+            encode_host_frame(HostStatFrame(request_id=request_id, path=str(tmp_path))),
+        )
+    await asyncio.sleep(0.05)
+    assert ws.sent == []
+
+    credential_setup.set()
+    await _drain_frame_tasks(host)
+    assert sorted(json.loads(frame)["request_id"] for frame in ws.sent) == [
+        "req_first",
+        "req_second",
+    ]
+
+
+async def test_capability_discovery_waits_for_credential_setup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Discovery keeps its result, so it must not probe before the owner's profile exists."""
+    credential_setup = threading.Event()
+    host = HostProcess(
+        identity=HostIdentity(host_id="host_test_connect", name="test-laptop"),
+        server_url="http://localhost:8000",
+        credential_setup=credential_setup,
+    )
+    probed: list[str] = []
+
+    async def _probe(*, startup: bool) -> None:
+        probed.append("probe")
+
+    monkeypatch.setattr(host, "_probe_configured_harnesses", _probe)
+    monkeypatch.setattr(host, "_probe_gateway_inference", _probe)
+
+    discovery = asyncio.create_task(host._initialize_capabilities())
+    await asyncio.sleep(0.05)
+    assert probed == []
+
+    credential_setup.set()
+    await discovery
+    assert probed == ["probe", "probe"]
 
 
 async def test_frame_handler_failure_serializes_decoded_attribution(

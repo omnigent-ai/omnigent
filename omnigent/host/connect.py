@@ -185,7 +185,13 @@ from omnigent.host.git_worktree import (
 )
 from omnigent.host.identity import HostIdentity, load_or_create_host_identity
 from omnigent.host.maintenance import HostMaintenanceJanitor
-from omnigent.host.runner_zygote import ZygoteManager, ZygoteRunnerProc, ZygoteUnavailable
+from omnigent.host.runner_zygote import (
+    ZygoteManager,
+    ZygoteRunnerProc,
+    ZygoteUnavailable,
+    claim_prestarted_runner_zygote,
+    runner_zygote_enabled,
+)
 from omnigent.host.session_env import consume_session_env_handoff
 from omnigent.inner import _proc
 from omnigent.onboarding.harness_accounts import (
@@ -221,14 +227,12 @@ from omnigent.process_logging import (
     child_logging_popen_kwargs,
     configure_process_logging,
     display_log_path,
-    env_truthy,
     nonblocking_terminal_stdio,
     open_process_log_file,
     process_log_dir,
     redact_log_text,
     should_log_to_stderr,
 )
-from omnigent.runner._zygote import ZYGOTE_ENABLED_ENV_VAR
 from omnigent.runner.chrome_browser_profile import (
     CHROME_BROWSER_PROFILE_SETUP_ENV,
     ChromeBrowserProfileSetup,
@@ -1449,6 +1453,7 @@ class HostProcess:
         chrome_browser_requested: bool = False,
         config_path: Path | None = None,
         zygote: ZygoteManager | None = None,
+        credential_setup: threading.Event | None = None,
     ) -> None:
         """Initialize the host process.
 
@@ -1468,8 +1473,13 @@ class HostProcess:
         :param config_path: The host's ``config.yaml``, where Settings turns
             host-owned Chrome on or off; the global config when ``None``.
         :param zygote: A runner zygote the caller already began starting (see
-            :func:`_prestart_runner_zygote`); the host builds its own when ``None``.
+            :func:`claim_prestarted_runner_zygote`); the host builds its own when ``None``.
+        :param credential_setup: Set once the owner's credentials are applied (see
+            :func:`_begin_owner_credential_setup`); ``None`` when nothing is pending.
         """
+        # Server requests wait for this; dialing and registering do not.
+        self._credential_setup = credential_setup
+        self._credential_setup_wait: asyncio.Future[bool] | None = None
         self._chrome_browser: ChromeBrowserHost | None = None
         self._chrome_profile_setup: ChromeProfileSetup | None = None
         self._chrome_sign_in_copier: SignInCopier | None = None
@@ -1643,7 +1653,7 @@ class HostProcess:
         # latches so future launches take the direct Popen path, while
         # ``_zygote`` is retained so a still-running zygote is reaped on daemon
         # shutdown. The zygote is an optimization, never required.
-        self._zygote_enabled = _runner_zygote_enabled()
+        self._zygote_enabled = runner_zygote_enabled()
         self._zygote: ZygoteManager | None = zygote if self._zygote_enabled else None
         if self._zygote is None and self._zygote_enabled:
             self._zygote = ZygoteManager()
@@ -2243,6 +2253,16 @@ class HostProcess:
             "URL and that the server is up to date, then retry."
         )
 
+    async def _wait_for_credential_setup(self) -> None:
+        """Wait until the owner's credentials are applied; immediate once they are."""
+        setup = self._credential_setup
+        if setup is None or setup.is_set():
+            return
+        if self._credential_setup_wait is None:
+            # One waiting thread however many requests arrive during setup.
+            self._credential_setup_wait = asyncio.ensure_future(asyncio.to_thread(setup.wait))
+        await asyncio.shield(self._credential_setup_wait)
+
     async def _handle_launch(self, frame: HostLaunchRunnerFrame) -> HostLaunchRunnerResultFrame:
         # Attribution must not move token validation ahead of the launch preflight.
         log_runner_id = (
@@ -2283,6 +2303,8 @@ class HostProcess:
             return self._launch_failed(
                 frame, self._credentials_rejected_error(), error_category=ErrorCategory.CONFIG
             )
+        # The harness check and the runner's environment both read the owner's credentials.
+        await self._wait_for_credential_setup()
         # Refuse to spawn for a harness this machine can't actually run —
         # otherwise the runner starts, the session looks alive, and the
         # first turn dies confusingly inside the executor. ``None`` (an
@@ -4610,6 +4632,8 @@ class HostProcess:
         # Discovery runs whether or not the server is reachable, so the next
         # hello can carry its result.
         self._start_capability_discovery()
+        # The model probes below read the owner's Databricks profile too.
+        await self._wait_for_credential_setup()
         # The probes' imports take a few hundred ms; load them off the loop so
         # a launch that follows registration is not stuck behind them.
         with contextlib.suppress(Exception):
@@ -5747,6 +5771,8 @@ class HostProcess:
         """Collect startup metadata before registration, with bounded fallback."""
         if self._capabilities_initialized:
             return
+        # The probes read the owner's Databricks profile, and their result is kept.
+        await self._wait_for_credential_setup()
         generation = self._capability_generation
         try:
             configured, gateway = await asyncio.wait_for(
@@ -7109,6 +7135,9 @@ class HostProcess:
             # Defensive for direct callers; production handles this inline in
             # _serve_frames so detached request tasks cannot swallow it.
             self._raise_connection_error(frame)
+        if not isinstance(frame, HostLaunchRunnerFrame | HostStopRunnerFrame):
+            # A launch waits inside its lifecycle lock; a stop needs no credentials.
+            await self._wait_for_credential_setup()
         if isinstance(frame, HostLaunchRunnerFrame):
             completion: asyncio.Future[None] = asyncio.get_running_loop().create_future()
             if frame.binding_token.strip():
@@ -7402,34 +7431,6 @@ def _generate_ucode_configs() -> None:
     )
 
 
-def _runner_zygote_enabled() -> bool:
-    """Whether runners fork from the zygote: POSIX, unless the opt-out env var is falsy."""
-    optout = os.environ.get(ZYGOTE_ENABLED_ENV_VAR)
-    return IS_POSIX and not (optout is not None and not env_truthy(optout))
-
-
-def _prestart_runner_zygote() -> ZygoteManager | None:
-    """Begin starting the runner zygote on a background thread.
-
-    Lets the zygote's import overlap startup work that waits on the network.
-    A failed start is left for :meth:`HostProcess._ensure_zygote_started` to
-    retry and, if it fails again, to latch the direct-spawn fallback.
-
-    :returns: The manager to hand to :class:`HostProcess`, or ``None`` when the
-        zygote is disabled.
-    """
-    if not _runner_zygote_enabled():
-        return None
-    zygote = ZygoteManager()
-
-    def start() -> None:
-        with contextlib.suppress(ZygoteUnavailable):
-            zygote.start()
-
-    threading.Thread(target=start, name="host-zygote-prestart", daemon=True).start()
-    return zygote
-
-
 def run_host_process(
     server_url: str,
     config_path: Path | None = None,
@@ -7612,28 +7613,99 @@ def _serve_host_until_exit(
     if _cli_log is not None and _cli_log != host_log_path:
         _print_host_status(f"CLI diagnostics: {display_log_path(_cli_log)}")
 
+    return _serve_identified_host(
+        server_url,
+        identity,
+        path,
+        daemon_target=daemon_target,
+        lifecycle_lock=lifecycle_lock,
+        interactive_shells=interactive_shells,
+        server_still_ours=server_still_ours,
+        chrome_browser=chrome_browser,
+    )
+
+
+def _set_up_owner_credentials(server_url: str, host_id: str) -> None:
+    """Apply the owner's GitHub and Databricks credentials to this host.
+
+    :param server_url: Server base URL, e.g. ``"https://omnigent.example.com"``.
+    :param host_id: This host's id, e.g. ``"host_a1b2c3d4"``.
+    """
     # Executor-agnostic owner credentials: the host runs in every executor and
     # holds the launch token, so no launcher injects anything provider-specific.
     # All of it is best-effort and a no-op outside a managed sandbox.
     from omnigent.git_credential_github import begin_host_github_setup, start_host_gh_refresh
     from omnigent.host.databricks_credential import configure_host_databricks
 
-    # Overlaps the zygote's runner-graph import with the broker round trips below.
-    zygote = _prestart_runner_zygote()
-    # The host cannot dial until both brokers answer, so the GitHub request is in
-    # flight while the Databricks one runs here.
-    finish_github_setup = begin_host_github_setup(server_url, identity.host_id)
+    # Both brokers must answer first, so the GitHub request is in flight while
+    # the Databricks one runs here.
+    finish_github_setup = begin_host_github_setup(server_url, host_id)
     # Databricks: write the owner's workspace as a ``~/.databrickscfg`` profile so
     # model serving and MCP route through their Databricks Unity Gateway.
-    configure_host_databricks(server_url, identity.host_id)
+    configure_host_databricks(server_url, host_id)
     # GitHub: make the broker git's credential helper, attribute commits to the
     # owner, and write their token into gh's hosts.yml (gh ignores git's helper).
     finish_github_setup()
     # gh reads a static hosts.yml, so a thread re-writes it before the token
     # expires (~8h). It runs even when the startup write failed.
-    start_host_gh_refresh(server_url, identity.host_id)
+    start_host_gh_refresh(server_url, host_id)
 
     _generate_ucode_configs()
+
+
+def _begin_owner_credential_setup(server_url: str, host_id: str) -> threading.Event | None:
+    """Apply the owner's credentials without holding up a launch-token host's dial.
+
+    Only a host the server launched has credentials to fetch, and it fetches
+    them from that server. It does so on a thread while the host dials and
+    registers; :class:`HostProcess` serves no request until the event is set.
+    Any other host has nothing to wait for, so setup runs here.
+
+    :param server_url: Server base URL, e.g. ``"https://omnigent.example.com"``.
+    :param host_id: This host's id, e.g. ``"host_a1b2c3d4"``.
+    :returns: An event set when setup has finished, or ``None`` when it already has.
+    """
+    from omnigent.host.identity import HOST_TOKEN_ENV_VAR
+
+    if not os.environ.get(HOST_TOKEN_ENV_VAR):
+        _set_up_owner_credentials(server_url, host_id)
+        return None
+    finished = threading.Event()
+
+    def run() -> None:
+        try:
+            _set_up_owner_credentials(server_url, host_id)
+        except Exception:  # best-effort: the host serves without them
+            _logger.exception("Owner credential setup failed")
+        finally:
+            finished.set()
+
+    threading.Thread(target=run, name="host-credential-setup", daemon=True).start()
+    return finished
+
+
+def _serve_identified_host(
+    server_url: str,
+    identity: HostIdentity,
+    path: Path,
+    *,
+    daemon_target: str | None,
+    lifecycle_lock: DaemonLifecycleLock | None,
+    interactive_shells: list[str] | None,
+    server_still_ours: Callable[[], bool] | None,
+    chrome_browser: bool,
+) -> bool:
+    """Connect the identified host and serve until it exits.
+
+    :param path: The host's config file, e.g. ``~/.omnigent/config.yaml``.
+    :returns: Whether the daemon exited because it lost its registry record.
+    """
+    from omnigent.host import crash_reporting
+    from omnigent.util.server_url import display_server_url
+
+    # Overlaps the zygote's runner-graph import with the rest of startup.
+    zygote = claim_prestarted_runner_zygote()
+    credential_setup = _begin_owner_credential_setup(server_url, identity.host_id)
 
     from omnigent.host.chrome_browser_host import (
         ChromeProfileInUseError,
@@ -7664,6 +7736,7 @@ def _serve_host_until_exit(
         chrome_browser_requested=chrome_browser,
         config_path=path,
         zygote=zygote,
+        credential_setup=credential_setup,
     )
     crash_reporting.set_hangup_callback(host.signal_runners_finish_work)
     try:
