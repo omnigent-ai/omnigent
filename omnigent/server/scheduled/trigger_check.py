@@ -57,6 +57,10 @@ TRIGGER_CHECK_MAX_SKIP_MAX_SECONDS = 86400
 TRIGGER_CHECK_TIMEOUT_SECONDS = 20.0
 # A runner reply larger than this is never parsed; the check takes it as no answer.
 TRIGGER_CHECK_RESPONSE_MAX_BYTES = 2 * 1024 * 1024
+# A reply with more records than this, or with keys beyond this many bytes, is refused
+# rather than read: certifying completeness over part of a larger page would hide the rest.
+TRIGGER_CHECK_MAX_RECORDS = 200
+TRIGGER_CHECK_MAX_RESULT_BYTES = 16 * 1024
 # A tool listing longer than this is no answer either, so one listing stays bounded.
 TRIGGER_CHECK_MAX_TOOLS = 500
 # Seconds past that deadline before the scheduler gives up a pending check on its own.
@@ -121,7 +125,18 @@ def combine_results(results: Sequence[CheckResult]) -> CheckResult:
 
 
 class TriggerCheckAdapter(Protocol):
-    """Plans and interprets a trigger check for one trigger source."""
+    """Plans and interprets a trigger check for one trigger source.
+
+    ``search_tool_names`` is optional: it names the bare tools the adapter may search
+    with for a configuration, so a caller can tell a session that lacks the source's
+    tool from one whose listing the adapter declined for another reason (ambiguity, an
+    unusable schema, an unsupported configuration). An adapter without it never
+    authorizes the harness fallback.
+    """
+
+    def search_tool_names(self, config: Mapping[str, Any], /) -> tuple[str, ...]:
+        """The bare tool names this adapter may search with, or empty for none."""
+        ...
 
     def plan(
         self,
@@ -193,6 +208,37 @@ def find_tool_name(tools: Sequence[Mapping[str, Any]], bare_name: str) -> str | 
 def is_ambiguous_tool_name(tools: Sequence[Mapping[str, Any]], bare_name: str) -> bool:
     """Whether more than one listed tool has the bare name ``bare_name``."""
     return len(_names_ending_with(tools, bare_name)) > 1
+
+
+def declared_search_tools(
+    adapter: TriggerCheckAdapter, config: Mapping[str, Any]
+) -> tuple[str, ...] | None:
+    """The bare tool names the adapter may search with, or ``None`` when it does not say.
+
+    An adapter without the optional hook, or one naming no tool for a configuration,
+    never authorizes the harness fallback, so a deployment adapter that declines keeps
+    polling as before.
+    """
+    declare = getattr(adapter, "search_tool_names", None)
+    if declare is None:
+        return None
+    names = declare(config)
+    if not isinstance(names, tuple) or not all(isinstance(name, str) for name in names):
+        return None
+    return names
+
+
+def oversized_result(records: int, key_bytes: int, call: PlannedCall) -> bool:
+    """Whether a reply holds more records than its call asked for or a check can read.
+
+    Pagination metadata is not trusted to say so: a page longer than the requested size
+    is refused even when the reply claims no more pages.
+    """
+    return (
+        records > TRIGGER_CHECK_MAX_RECORDS
+        or (call.page_size is not None and records > call.page_size)
+        or key_bytes > TRIGGER_CHECK_MAX_RESULT_BYTES
+    )
 
 
 @dataclass(frozen=True)

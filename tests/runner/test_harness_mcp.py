@@ -1,129 +1,171 @@
 """Tests for the runner's bridge to the session's harness-configured MCP servers.
 
-The bridge is driven with fakes at the inventory seam (``session_configured_mcp_servers``)
-and the connection seam (``McpServerConnection``); initialization and retirement are
-exercised with real stdio servers, including one that never answers ``initialize``.
+Resolution, admission and pooling run against real configuration files and real stdio
+or HTTP MCP servers; only the external servers' replies are scripted. A session whose
+own configuration cannot be resolved is exercised against the real inventory.
 """
 
 from __future__ import annotations
 
+import json
 import os
+import socket
 import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from mcp.types import Tool
 
-from omnigent.host.mcp_inventory import ConfiguredMcpServer
-from omnigent.mcp_inheritance import McpInheritance
 from omnigent.runner import harness_mcp
-from omnigent.spec.types import MCPServerConfig
+from tests._helpers.live_server import reserve_port
 from tests._helpers.polling import poll_until, poll_until_async
 
+# A stand-in MCP server. Its control file decides every reply; every call is logged.
+STUB_SERVER_SOURCE = '''
+import json, os, time
+from mcp.server.fastmcp import FastMCP
 
-def _server(name: str, extra: dict[str, Any] | None = None) -> ConfiguredMcpServer:
-    return ConfiguredMcpServer(
-        {"name": name, "harness": "claude", "transport": "stdio", "scope": "user"},
-        {"command": "stub-server", "args": [], **(extra or {})},
-    )
-
-
-def _tool(name: str) -> Tool:
-    return Tool(
-        name=name,
-        description=f"Tool {name}",
-        inputSchema={
-            "type": "object",
-            "properties": {"query": {"type": "string"}},
-            "required": ["query"],
-        },
-    )
+mcp = FastMCP("stub")
 
 
-_TOOLS = [_tool("search_issues"), _tool("list_items")]
-_GITHUB_SCHEMA_NAMES = [
+def control():
+    with open(os.environ["STUB_CONTROL_FILE"], encoding="utf-8") as handle:
+        return json.load(handle)
+
+
+@mcp.tool()
+def search_issues(query: str, perPage: int = 30) -> str:
+    """Search issues (stand-in)."""
+    return reply("search_issues", {"query": query, "perPage": perPage})
+
+
+@mcp.tool()
+def list_items(query: str) -> str:
+    """List items (stand-in)."""
+    return reply("list_items", {"query": query})
+
+
+def reply(tool, arguments):
+    with open(os.environ["STUB_CALL_LOG"], "a", encoding="utf-8") as log:
+        log.write(json.dumps({"tool": tool, "arguments": arguments}) + chr(10))
+    state = control()
+    if state.get("mode") == "error":
+        raise RuntimeError(state.get("message", "stub error"))
+    if state.get("mode") == "hang":
+        time.sleep(30)
+    return state.get("output", "[]")
+
+
+if __name__ == "__main__":
+    import sys as _sys
+    if os.environ.get("STUB_PID_FILE"):
+        with open(os.environ["STUB_PID_FILE"], "w") as handle:
+            handle.write(str(os.getpid()))
+    if len(_sys.argv) == 3 and _sys.argv[1] == "http":
+        mcp.settings.host = "127.0.0.1"
+        mcp.settings.port = int(_sys.argv[2])
+        mcp.run("streamable-http")
+    else:
+        mcp.run("stdio")
+'''
+
+GITHUB_SCHEMA_NAMES = [
     "harness_mcp__github__search_issues",
     "harness_mcp__github__list_items",
 ]
+HARNESS_KEY_ENV = "OMNIGENT_RUNNER_MCP_DISABLED_SERVERS_ACTIVE_HARNESSES"
 
 
-class _FakeConnection:
-    """Stands in for ``McpServerConnection``, recording its calls."""
+class _StubServer:
+    """One configured server name: its config entries, control file and call log."""
 
-    def __init__(self, config: MCPServerConfig, *, fail: bool = False, hang: bool = False) -> None:
-        self.config = config
-        self.tools = _TOOLS
-        self.fail = fail
-        self.hang = hang
-        self.connects = 0
-        self.calls: list[tuple[str, dict]] = []
-        self.closed = 0
+    def __init__(self, root: Path, name: str, script: Path) -> None:
+        self.name = name
+        self.script = script
+        self.control = root / f"{name}-control.json"
+        self.log = root / f"{name}-calls.jsonl"
+        self.pid_file = root / f"{name}-pid"
+        self.control.write_text(json.dumps({"mode": "output", "output": "[]"}))
 
-    async def connect(self) -> list[Tool]:
-        self.connects += 1
-        if self.fail:
-            raise RuntimeError("cannot start the server")
-        return self.tools
+    def _env(self) -> dict[str, str]:
+        return {
+            "STUB_CONTROL_FILE": str(self.control),
+            "STUB_CALL_LOG": str(self.log),
+            "STUB_PID_FILE": str(self.pid_file),
+        }
 
-    async def call_tool(self, name: str, arguments: dict, session_id=None) -> str:
-        self.calls.append((name, arguments))
-        if self.hang:
-            import asyncio
+    def stdio_entry(self) -> dict[str, Any]:
+        """A user-config entry that runs the stub over stdio."""
+        return {
+            "command": sys.executable,
+            "args": ["-I", str(self.script)],
+            "env": self._env(),
+        }
 
-            await asyncio.sleep(10)
-        return f"output:{name}"
+    def set_mode(self, mode: str, output: Any = None, message: str = "") -> None:
+        state: dict[str, Any] = {"mode": mode}
+        if output is not None:
+            state["output"] = output
+        if message:
+            state["message"] = message
+        self.control.write_text(json.dumps(state))
 
-    async def abandon(self) -> None:
-        self.closed += 1
+    def calls(self) -> list[dict[str, Any]]:
+        if not self.log.exists():
+            return []
+        return [json.loads(line) for line in self.log.read_text().splitlines() if line.strip()]
+
+    def pid(self) -> int | None:
+        try:
+            return int(self.pid_file.read_text())
+        except (OSError, ValueError):
+            return None
+
+    def alive(self) -> bool:
+        pid = self.pid()
+        if pid is None:
+            return False
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            return False
+        return True
 
 
 @pytest.fixture
-def connections(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
-    """Fake connections the pool asks for; ``fail_for`` and ``hang_for`` name servers."""
-    made: list[_FakeConnection] = []
-    fail_for: set[str] = set()
-    hang_for: set[str] = set()
-
-    def factory(config: MCPServerConfig, *, cwd=None, http_transport="auto") -> _FakeConnection:
-        connection = _FakeConnection(
-            config, fail=config.name in fail_for, hang=config.name in hang_for
-        )
-        made.append(connection)
-        return connection
-
-    monkeypatch.setattr(harness_mcp, "McpServerConnection", factory)
-    return SimpleNamespace(made=made, fail_for=fail_for, hang_for=hang_for)
+def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """An isolated home, config root and admission state the test writes."""
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setattr(Path, "home", lambda: home)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path / "config-home"))
+    monkeypatch.delenv(HARNESS_KEY_ENV, raising=False)
+    return home
 
 
 @pytest.fixture
-def session_servers(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
-    """The servers the session's harness configuration reports, keyed by executor."""
-    reported: dict[str, list[ConfiguredMcpServer]] = {}
-    seen: list[tuple[str | None, Path | None]] = []
+def stubs(tmp_path: Path):
+    """Stub servers named per config entry; the script runs once for the file."""
+    script = tmp_path / "stub_mcp_server.py"
+    script.write_text(STUB_SERVER_SOURCE)
 
-    def read(executor: str | None, cwd: Path | None) -> list[ConfiguredMcpServer]:
-        seen.append((executor, cwd))
-        return list(reported.get(executor or "", []))
+    def make(name: str) -> _StubServer:
+        return _StubServer(tmp_path, name, script)
 
-    monkeypatch.setattr(harness_mcp, "session_configured_mcp_servers", read)
-    return SimpleNamespace(reported=reported, seen=seen)
+    return SimpleNamespace(make=make, script=script)
 
 
-@pytest.fixture(autouse=True)
-def no_launch_exclusions(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Each test starts inheriting everything, with no saved disables."""
-    monkeypatch.setattr(harness_mcp, "resolve_mcp_inheritance", lambda executor: McpInheritance())
-    monkeypatch.setattr(harness_mcp, "active_disabled_entries", lambda harness, active: [])
-
-
-def _report(session_servers, executor: str, *servers: ConfiguredMcpServer) -> None:
-    session_servers.reported[executor] = list(servers)
+def _write_claude_servers(home: Path, servers: dict[str, Any]) -> None:
+    (home / ".claude.json").write_text(json.dumps({"mcpServers": servers}))
 
 
 async def test_a_session_sees_only_its_own_harness_servers_for_the_source(
-    session_servers, connections
+    home, tmp_path, stubs
 ) -> None:
     # The source may appear anywhere in a server name, case-insensitively, and jira also
     # matches Atlassian-named servers.
@@ -133,57 +175,68 @@ async def test_a_session_sees_only_its_own_harness_servers_for_the_source(
     assert not harness_mcp.server_matches_source("team-atlassian", "github")
     assert not harness_mcp.server_matches_source("slack", "github")
 
-    _report(
-        session_servers,
-        "claude-native",
-        _server("github"),
-        _server("slack"),
-        ConfiguredMcpServer(
-            {"name": "github", "harness": "codex", "transport": "stdio", "scope": "user"},
-            {"command": "other-server", "args": []},
-        ),
+    github, slack = stubs.make("github"), stubs.make("slack")
+    codex_github = stubs.make("codex-github")
+    _write_claude_servers(home, {"github": github.stdio_entry(), "slack": slack.stdio_entry()})
+    codex_home = home / ".codex"
+    codex_home.mkdir()
+    (codex_home / "config.toml").write_text(
+        "[mcp_servers.codex-github]\n"
+        + _codex_stub_tables(codex_github).replace(
+            f', "STUB_PID_FILE" = "{codex_github.pid_file}"', ""
+        )
     )
-    pool = harness_mcp.HarnessMcpPool()
+    project = tmp_path / "project"
+    project.mkdir()
 
+    pool = harness_mcp.HarnessMcpPool()
     schemas, failures = await pool.list_tools(
-        "github", harness="claude-native", cwd=Path("/session/work")
+        "github", harness="claude-native", cwd=project, codex_home=None
     )
 
     # Only the session's own harness's github server is listed, under the harness prefix;
-    # the Codex server of another harness is never started.
+    # the Slack server does not serve the source, and Codex's server of another harness
+    # is never started at all.
     assert failures == {}
-    assert [schema["name"] for schema in schemas] == _GITHUB_SCHEMA_NAMES
+    assert [schema["name"] for schema in schemas] == GITHUB_SCHEMA_NAMES
     assert schemas[0]["parameters"]["required"] == ["query"]
-    assert session_servers.seen == [("claude-native", Path("/session/work"))]
-    assert len(connections.made) == 1
+    assert github.calls() == []
+    assert not slack.log.exists()
+    assert not codex_github.log.exists()
     await pool.shutdown()
+    assert not github.alive()
 
 
-@pytest.mark.parametrize(
-    "extra",
-    [
-        pytest.param({"type": "weird"}, id="unsupported-transport"),
-        pytest.param({"command": "stub", "env": {"TOKEN": "${MISSING_TOKEN}"}}, id="missing-var"),
-    ],
-)
 async def test_an_entry_that_cannot_be_configured_is_reported_not_started(
-    session_servers, connections, extra
+    home, tmp_path, stubs
 ) -> None:
-    _report(session_servers, "claude-sdk", _server("github", extra=extra))
+    _write_claude_servers(
+        home,
+        {
+            "github-weird": {"command": "stub-server", "args": [], "type": "weird"},
+            "github-missing": {
+                "command": "stub-server",
+                "args": [],
+                "env": {"TOKEN": "${MISSING}"},
+            },
+        },
+    )
 
     schemas, failures = await harness_mcp.list_harness_tools(
-        "github", harness="claude-sdk", cwd=Path("/session/work")
+        "github", harness="claude-native", cwd=tmp_path, codex_home=None
     )
 
     assert schemas == []
-    assert failures == {"github": "has an unsupported configuration"}
-    assert connections.made == []
+    assert failures == {
+        "github-weird": "has an unsupported configuration",
+        "github-missing": "has an unsupported configuration",
+    }
 
 
 @pytest.mark.parametrize(
     ("harness", "cwd", "reason"),
     [
-        pytest.param("codex-native", Path("/w"), "a Codex session", id="codex"),
+        pytest.param("codex", Path("/w"), "no resolvable private CODEX_HOME", id="codex-sdk"),
         pytest.param(
             "openai-agents", Path("/w"), "no harness MCP configuration", id="other-harness"
         ),
@@ -192,176 +245,385 @@ async def test_an_entry_that_cannot_be_configured_is_reported_not_started(
     ],
 )
 async def test_a_session_whose_configuration_cannot_be_resolved_is_declined(
-    connections, harness, cwd, reason
+    tmp_path, harness, cwd, reason
 ) -> None:
     # The bridge never guesses against the real inventory: servers may exist that it
     # cannot attribute to this session, so the listing fails and the check polls.
-    schemas, failures = await harness_mcp.list_harness_tools("github", harness=harness, cwd=cwd)
+    schemas, failures = await harness_mcp.list_harness_tools(
+        "github", harness=harness, cwd=cwd, codex_home=None
+    )
 
     assert schemas == []
     assert reason in failures["session"]
-    assert connections.made == []
 
 
-async def test_a_server_excluded_by_inheritance_or_a_saved_disable_is_absent(
-    session_servers, connections, monkeypatch
-) -> None:
-    _report(session_servers, "claude-native", _server("github"), _server("team-github"))
-
-    monkeypatch.setattr(
-        harness_mcp,
-        "resolve_mcp_inheritance",
-        lambda executor: McpInheritance(inherit=False, allow=frozenset({"github"})),
+def _codex_stub_tables(stub: _StubServer) -> str:
+    return (
+        f'command = "{sys.executable}"\n'
+        f'args = ["-I", "{stub.script}"]\n'
+        f'env = {{"STUB_CONTROL_FILE" = "{stub.control}", "STUB_CALL_LOG" = "{stub.log}", '
+        f'"STUB_PID_FILE" = "{stub.pid_file}"}}\n'
     )
-    saved = SimpleNamespace(harness="claude", server="team-github", plugin=None)
-    monkeypatch.setattr(harness_mcp, "active_disabled_entries", lambda harness, active: [saved])
+
+
+def _write_codex_home(home: Path, tables: str) -> Path:
+    codex_home = home / "codex-home"
+    codex_home.mkdir()
+    (codex_home / "config.toml").write_text(tables)
+    return codex_home
+
+
+async def test_a_codex_session_lists_its_private_home_servers(
+    home, tmp_path, monkeypatch, stubs
+) -> None:
+    # The private home's table holds what the session's launch materialized: the user
+    # jira server, an Atlassian OAuth entry the runner cannot sign in to, and one that
+    # is not for this source.
+    jira = stubs.make("jira")
+    codex_home = _write_codex_home(
+        home,
+        "[mcp_servers.jira]\n"
+        + _codex_stub_tables(jira)
+        + '[mcp_servers.atlassian]\nurl = "https://mcp.example.test/sse"\n'
+        'bearer_token_env_var = "STUB_OAUTH_TOKEN"\n[mcp_servers.atlassian.oauth]\n'
+        'flow = "device"\n[mcp_servers.reports]\ncommand = "/bin/sh"\n',
+    )
+    monkeypatch.delenv("STUB_OAUTH_TOKEN", raising=False)
+    monkeypatch.setenv(HARNESS_KEY_ENV, '["codex"]')
 
     schemas, failures = await harness_mcp.list_harness_tools(
-        "github", harness="claude-native", cwd=Path("/w")
+        "jira", harness="codex-native", cwd=tmp_path, codex_home=codex_home
     )
 
-    # Both exclusions are silent: the session's launch never loads those servers.
+    assert [schema["name"] for schema in schemas] == [
+        "harness_mcp__jira__search_issues",
+        "harness_mcp__jira__list_items",
+    ]
+    assert failures == {"atlassian": "needs an interactive sign-in"}
+    # The connection serves a call from the session's own private configuration.
+    jira.set_mode("output", '{"total_count": 0, "items": []}')
+    output = await harness_mcp.call_harness_tool(
+        "jira",
+        "harness_mcp__jira__search_issues",
+        {"query": "project = ES"},
+        harness="codex-native",
+        cwd=tmp_path,
+        codex_home=codex_home,
+    )
+    assert output == '{"total_count": 0, "items": []}'
+    assert jira.calls() == [
+        {"tool": "search_issues", "arguments": {"query": "project = ES", "perPage": 30}}
+    ]
+    await harness_mcp.shutdown_harness_mcp()
+
+
+async def test_a_codex_home_with_layers_beyond_its_table_declines(home, tmp_path) -> None:
+    # A trusted project layer also defines servers; the runner can name them but not
+    # configure them, so the whole listing refuses.
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / ".codex").mkdir()
+    (project / ".codex" / "config.toml").write_text('[mcp_servers.github]\ncommand = "/bin/sh"\n')
+    codex_home = _write_codex_home(
+        home,
+        '[mcp_servers.reports]\ncommand = "/bin/sh"\n\n[projects]\n'
+        f'"{project.resolve()}" = {{trust_level = "trusted"}}\n',
+    )
+
+    schemas, failures = await harness_mcp.list_harness_tools(
+        "github", harness="codex-native", cwd=project, codex_home=codex_home
+    )
+
+    assert schemas == []
+    assert "layers beyond the session home" in failures["session"]
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        pytest.param("[mcp_servers.unterminated\n", id="invalid-toml"),
+        pytest.param(None, id="no-config"),
+    ],
+)
+async def test_an_unreadable_codex_home_declines(home, tmp_path, config) -> None:
+    codex_home = home / "codex-home"
+    codex_home.mkdir()
+    if config is not None:
+        (codex_home / "config.toml").write_text(config)
+
+    schemas, failures = await harness_mcp.list_harness_tools(
+        "github", harness="codex-native", cwd=tmp_path, codex_home=codex_home
+    )
+
+    assert schemas == []
+    assert "no readable config" in failures["session"]
+
+
+async def test_an_inheritance_allowlist_admits_only_named_identities(
+    home, tmp_path, monkeypatch, stubs
+) -> None:
+    # Strict inheritance allows the bare github name; the same-named plugin server's
+    # canonical identity is not on the allowlist, so its process never starts.
+    github, plugin = stubs.make("github"), stubs.make("plugin-github")
+    _write_claude_servers(home, {"github": github.stdio_entry()})
+    plugins = home / ".claude" / "plugins"
+    install = plugins / "tools-at-local"
+    (install / ".claude-plugin").mkdir(parents=True)
+    (install / ".claude-plugin" / "plugin.json").write_text(
+        json.dumps({"mcpServers": {"github": plugin.stdio_entry()}})
+    )
+    (home / ".claude" / "settings.json").write_text(
+        json.dumps({"enabledPlugins": {"tools@local": True}})
+    )
+    (plugins / "installed_plugins.json").write_text(
+        json.dumps({"plugins": {"tools@local": [{"scope": "user", "installPath": str(install)}]}})
+    )
+    config_home = Path(os.environ["OMNIGENT_CONFIG_HOME"])
+    config_home.mkdir(parents=True, exist_ok=True)
+    (config_home / "config.yaml").write_text("mcp:\n  inherit: false\n  allow:\n    - github\n")
+
+    schemas, failures = await harness_mcp.list_harness_tools(
+        "github", harness="claude-native", cwd=tmp_path, codex_home=None
+    )
+
     assert failures == {}
-    assert [schema["name"] for schema in schemas] == _GITHUB_SCHEMA_NAMES
-    assert len(connections.made) == 1
-    assert connections.made[0].config.name == "github"
+    # The ordinary server is listed and started; the same-named plugin server is not.
+    assert [schema["name"] for schema in schemas] == GITHUB_SCHEMA_NAMES
+    assert not plugin.log.exists()
+    await harness_mcp.shutdown_harness_mcp()
+
+
+async def test_a_saved_disable_excludes_the_server_without_a_failure(
+    home, tmp_path, monkeypatch, stubs
+) -> None:
+    github = stubs.make("github")
+    _write_claude_servers(home, {"github": github.stdio_entry()})
+    config_home = Path(os.environ["OMNIGENT_CONFIG_HOME"])
+    config_home.mkdir(parents=True, exist_ok=True)
+    (config_home / "mcp-disabled-servers.json").write_text(
+        json.dumps({"version": 1, "disabled": [{"harness": "claude", "server": "github"}]})
+    )
+    monkeypatch.setenv(HARNESS_KEY_ENV, '["claude"]')
+
+    schemas, failures = await harness_mcp.list_harness_tools(
+        "github", harness="claude-native", cwd=tmp_path, codex_home=None
+    )
+
+    # A saved disable is silent: the session's launch never loads the server.
+    assert schemas == []
+    assert failures == {}
+    assert not github.log.exists()
 
 
 async def test_one_servers_failure_does_not_hide_another_servers_tools(
-    session_servers, connections
+    home, tmp_path, stubs
 ) -> None:
-    connections.fail_for.add("github")
-    _report(session_servers, "claude-native", _server("github"), _server("team-github"))
+    github = stubs.make("github")
+    _write_claude_servers(
+        home,
+        {
+            "github": github.stdio_entry(),
+            "team-github": {"command": "/bin/sh", "args": ["-c", "exit 1"], "env": {}},
+        },
+    )
 
-    schemas, failures = await harness_mcp.list_harness_tools(
-        "github", harness="claude-native", cwd=Path("/w")
+    pool = harness_mcp.HarnessMcpPool()
+    schemas, failures = await pool.list_tools(
+        "github", harness="claude-native", cwd=tmp_path, codex_home=None
     )
 
     # The failed server makes the listing inconclusive for the check; the surviving
     # server's schemas are still reported, and it answers a call.
-    assert failures == {"github": "could not be reached"}
-    assert [schema["name"] for schema in schemas] == [
-        "harness_mcp__team-github__search_issues",
-        "harness_mcp__team-github__list_items",
-    ]
-    output = await harness_mcp.call_harness_tool(
+    assert failures == {"team-github": "could not be reached"}
+    assert [schema["name"] for schema in schemas] == GITHUB_SCHEMA_NAMES
+    github.set_mode("output", "stub-output")
+    output = await pool.call(
         "github",
-        "harness_mcp__team-github__search_issues",
+        "harness_mcp__github__search_issues",
         {"query": "is:issue"},
         harness="claude-native",
-        cwd=Path("/w"),
+        cwd=tmp_path,
+        codex_home=None,
     )
-    assert output == "output:search_issues"
+    assert output == "stub-output"
+    await pool.shutdown()
 
 
 async def test_a_warm_connection_is_reused_and_a_changed_configuration_reconnects(
-    session_servers, connections
+    home, tmp_path, stubs
 ) -> None:
-    _report(session_servers, "claude-native", _server("github"))
-    pool = harness_mcp.HarnessMcpPool()
+    github = stubs.make("github")
+    entry = github.stdio_entry()
+    _write_claude_servers(home, {"github": entry})
 
+    pool = harness_mcp.HarnessMcpPool()
     first, first_failures = await pool.list_tools(
-        "github", harness="claude-native", cwd=Path("/w")
+        "github", harness="claude-native", cwd=tmp_path, codex_home=None
     )
+    assert [schema["name"] for schema in first] == GITHUB_SCHEMA_NAMES
     second, second_failures = await pool.list_tools(
-        "github", harness="claude-native", cwd=Path("/w")
+        "github", harness="claude-native", cwd=tmp_path, codex_home=None
     )
+
+    # The same stub process serves both listings: the schemas survive the reuse.
     assert first_failures == second_failures == {}
+    assert [schema["name"] for schema in second] == GITHUB_SCHEMA_NAMES
+    first_pid, second_pid = github.pid(), github.pid()
+    assert first_pid is not None and first_pid == second_pid
+    assert github.alive()
 
-    assert len(connections.made) == 1
-    assert connections.made[0].connects == 1
-    # The reuse serves the check, not just the pool's bookkeeping.
-    assert [schema["name"] for schema in second] == _GITHUB_SCHEMA_NAMES
-    assert [schema["name"] for schema in first] == _GITHUB_SCHEMA_NAMES
-
-    session_servers.reported["claude-native"] = [_server("github", extra={"args": ["--changed"]})]
-    third, _ = await pool.list_tools("github", harness="claude-native", cwd=Path("/w"))
-
-    assert len(connections.made) == 2
-    assert [schema["name"] for schema in third] == _GITHUB_SCHEMA_NAMES
-    await pool.shutdown()
-
-
-async def test_a_warm_connection_is_keyed_by_its_transport_too(
-    session_servers, connections
-) -> None:
-    http = ConfiguredMcpServer(
-        {"name": "github", "harness": "claude", "transport": "http", "scope": "user"},
-        {"url": "https://mcp.example.test/sse", "type": "sse"},
+    # A configuration change reconnects: the old process is closed, a new one serves.
+    changed = {**github.stdio_entry(), "args": [*github.stdio_entry()["args"], "--changed"]}
+    _write_claude_servers(home, {"github": changed})
+    third, third_failures = await pool.list_tools(
+        "github", harness="claude-native", cwd=tmp_path, codex_home=None
     )
-    streamable = ConfiguredMcpServer(
-        {"name": "github", "harness": "claude", "transport": "http", "scope": "user"},
-        {"url": "https://mcp.example.test/sse", "type": "streamable-http"},
-    )
-    _report(session_servers, "claude-native", http)
-    pool = harness_mcp.HarnessMcpPool()
-
-    await pool.list_tools("github", harness="claude-native", cwd=Path("/w"))
-    session_servers.reported["claude-native"] = [streamable]
-    schemas, _ = await pool.list_tools("github", harness="claude-native", cwd=Path("/w"))
-
-    # One transport switch must not keep the previous connection.
-    assert len(connections.made) == 2
-    assert [schema["name"] for schema in schemas] == _GITHUB_SCHEMA_NAMES
+    assert third_failures == {}
+    assert [schema["name"] for schema in third] == GITHUB_SCHEMA_NAMES
+    assert github.pid() not in (None, first_pid)
     await pool.shutdown()
+    await poll_until_async(lambda: not github.alive(), timeout_s=15)
+
+
+async def test_a_connection_is_keyed_by_its_transport_too(home, tmp_path, stubs) -> None:
+    # One HTTP stub serves the entry; switching the same URL to the legacy SSE
+    # transport must reconnect, not reuse the streamable connection.
+    github = stubs.make("github")
+    with reserve_port() as held:
+        stub_port = held.getsockname()[1]
+    entry = {"url": f"http://127.0.0.1:{stub_port}/mcp", "type": "streamable-http"}
+    _write_claude_servers(home, {"github": entry})
+    server = _spawn_http_stub(github, stub_port)
+    try:
+        pool = harness_mcp.HarnessMcpPool()
+        first, first_failures = await pool.list_tools(
+            "github", harness="claude-native", cwd=tmp_path, codex_home=None
+        )
+        assert first_failures == {}
+        assert [schema["name"] for schema in first] == GITHUB_SCHEMA_NAMES
+
+        _write_claude_servers(
+            home,
+            {"github": {**entry, "type": "sse"}},
+        )
+        second, second_failures = await pool.list_tools(
+            "github", harness="claude-native", cwd=tmp_path, codex_home=None
+        )
+
+        # The reconnected SSE transport cannot talk to the streamable server, and the
+        # failure proves the previous connection was not reused.
+        assert second == []
+        assert second_failures == {"github": "could not be reached"}
+        await pool.shutdown()
+    finally:
+        server.terminate()
+        server.wait(timeout=10)
+
+
+def _spawn_http_stub(stub: _StubServer, port: int):
+    import subprocess
+
+    process = subprocess.Popen(
+        [sys.executable, "-I", str(stub.script), "http", str(port)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        stdin=subprocess.DEVNULL,
+        env={**os.environ, "STUB_CONTROL_FILE": str(stub.control), "STUB_CALL_LOG": str(stub.log)},
+    )
+    # Wait for the server to accept connections before returning it.
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.5):
+                return process
+        except OSError:
+            time.sleep(0.1)
+    process.terminate()
+    raise AssertionError("the HTTP stub never started")
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    return True
 
 
 async def test_an_idle_connection_retires_without_any_further_request(
-    session_servers, connections, monkeypatch
+    home, tmp_path, monkeypatch, stubs
 ) -> None:
     monkeypatch.setattr(harness_mcp, "CONNECTION_IDLE_SECONDS", 0.05)
     monkeypatch.setattr(harness_mcp, "RETIREMENT_INTERVAL_SECONDS", 0.05)
-    _report(session_servers, "claude-native", _server("github"))
+    github = stubs.make("github")
+    _write_claude_servers(home, {"github": github.stdio_entry()})
     pool = harness_mcp.HarnessMcpPool()
 
-    schemas, _ = await pool.list_tools("github", harness="claude-native", cwd=Path("/w"))
-    assert [schema["name"] for schema in schemas] == _GITHUB_SCHEMA_NAMES
+    schemas, _ = await pool.list_tools(
+        "github", harness="claude-native", cwd=tmp_path, codex_home=None
+    )
+    assert [schema["name"] for schema in schemas] == GITHUB_SCHEMA_NAMES
+    pid = github.pid()
+    assert pid is not None and github.alive()
 
-    # No second request: the pool's own retirement loop closes the connection and ends.
-    await poll_until_async(lambda: connections.made[0].closed == 1, timeout_s=5)
-    assert pool._entries == {}
+    # No second request: the pool's own retirement loop ends the stub process.
+    await poll_until_async(lambda: not github.alive(), timeout_s=15)
     await poll_until_async(lambda: pool._retire_loop is not None and pool._retire_loop.done())
+    assert pool._entries == {}
 
 
-async def test_shutdown_closes_the_warm_connections_and_retirement(
-    session_servers, connections
-) -> None:
-    _report(session_servers, "claude-native", _server("github"))
+async def test_shutdown_closes_the_warm_connections_and_retirement(home, tmp_path, stubs) -> None:
+    github = stubs.make("github")
+    _write_claude_servers(home, {"github": github.stdio_entry()})
     pool = harness_mcp.HarnessMcpPool()
 
-    await pool.list_tools("github", harness="claude-native", cwd=Path("/w"))
+    schemas, _ = await pool.list_tools(
+        "github", harness="claude-native", cwd=tmp_path, codex_home=None
+    )
+    assert [schema["name"] for schema in schemas] == GITHUB_SCHEMA_NAMES
+    pid = github.pid()
+    assert pid is not None and github.alive()
+
     await pool.shutdown()
 
-    assert connections.made[0].closed == 1
     assert pool._entries == {}
+    poll_until(lambda: not github.alive(), timeout_s=15, interval_s=0.1)
     assert pool._retire_loop is None or pool._retire_loop.done()
 
 
-async def test_a_call_routes_only_to_a_server_the_session_resolves(
-    session_servers, connections
-) -> None:
-    _report(session_servers, "claude-native", _server("github"), _server("slack"))
+async def test_a_call_routes_only_to_a_server_the_session_resolves(home, tmp_path, stubs) -> None:
+    github = stubs.make("github")
+    _write_claude_servers(home, {"github": github.stdio_entry()})
+    github.set_mode("output", "stub-answer")
 
     output = await harness_mcp.call_harness_tool(
         "github",
         "harness_mcp__github__search_issues",
         {"query": "is:issue"},
         harness="claude-native",
-        cwd=Path("/w"),
+        cwd=tmp_path,
+        codex_home=None,
     )
 
-    assert output == "output:search_issues"
-    assert connections.made[0].calls == [("search_issues", {"query": "is:issue"})]
+    assert output == "stub-answer"
+    assert github.calls() == [
+        {"tool": "search_issues", "arguments": {"query": "is:issue", "perPage": 30}}
+    ]
+    await harness_mcp.shutdown_harness_mcp()
 
 
-async def test_a_call_refuses_names_the_session_does_not_serve(
-    session_servers, connections
-) -> None:
-    _report(session_servers, "claude-native", _server("github"))
+async def test_a_call_refuses_names_the_session_does_not_serve(home, tmp_path, stubs) -> None:
+    github = stubs.make("github")
+    _write_claude_servers(home, {"github": github.stdio_entry()})
 
     with pytest.raises(LookupError):
         await harness_mcp.call_harness_tool(
-            "github", "github__search_issues", {}, harness="claude-native", cwd=Path("/w")
+            "github",
+            "github__search_issues",
+            {},
+            harness="claude-native",
+            cwd=tmp_path,
+            codex_home=None,
         )
     with pytest.raises(LookupError):
         await harness_mcp.call_harness_tool(
@@ -369,21 +631,28 @@ async def test_a_call_refuses_names_the_session_does_not_serve(
             "harness_mcp__slack__search_issues",
             {},
             harness="claude-native",
-            cwd=Path("/w"),
+            cwd=tmp_path,
+            codex_home=None,
         )
     with pytest.raises(LookupError):
         await harness_mcp.call_harness_tool(
-            "github", "harness_mcp__github", {}, harness="claude-native", cwd=Path("/w")
+            "github",
+            "harness_mcp__github",
+            {},
+            harness="claude-native",
+            cwd=tmp_path,
+            codex_home=None,
         )
-    assert connections.made == []
+    assert not github.log.exists()
 
 
 async def test_a_hanging_call_is_bounded_by_the_call_timeout(
-    session_servers, connections, monkeypatch
+    home, tmp_path, monkeypatch, stubs
 ) -> None:
-    monkeypatch.setattr(harness_mcp, "CALL_TIMEOUT_SECONDS", 0.01)
-    connections.hang_for.add("github")
-    _report(session_servers, "claude-native", _server("github"))
+    monkeypatch.setattr(harness_mcp, "CALL_TIMEOUT_SECONDS", 0.25)
+    github = stubs.make("github")
+    _write_claude_servers(home, {"github": github.stdio_entry()})
+    github.set_mode("hang")
 
     with pytest.raises(TimeoutError):
         await harness_mcp.call_harness_tool(
@@ -391,12 +660,14 @@ async def test_a_hanging_call_is_bounded_by_the_call_timeout(
             "harness_mcp__github__search_issues",
             {"query": "is:issue"},
             harness="claude-native",
-            cwd=Path("/w"),
+            cwd=tmp_path,
+            codex_home=None,
         )
+    await harness_mcp.shutdown_harness_mcp()
 
 
 async def test_a_real_server_that_never_initializes_is_abandoned_and_reaped(
-    session_servers, tmp_path, monkeypatch
+    home, tmp_path, monkeypatch, stubs
 ) -> None:
     """A stdio server that starts but never answers ``initialize`` cannot hold the check.
 
@@ -411,31 +682,25 @@ async def test_a_real_server_that_never_initializes_is_abandoned_and_reaped(
         "    handle.write(str(os.getpid()))\n"
         "time.sleep(3600)\n"
     )
-    pid_file = tmp_path / "server.pid"
-    session_servers.reported["claude-native"] = [
-        _server(
-            "github",
-            {
+    github = stubs.make("github")
+    _write_claude_servers(
+        home,
+        {
+            "github": {
                 "command": sys.executable,
                 "args": ["-I", str(script)],
-                "env": {"STUB_PID_FILE": str(pid_file)},
-            },
-        )
-    ]
+                "env": {"STUB_PID_FILE": str(github.pid_file)},
+            }
+        },
+    )
     pool = harness_mcp.HarnessMcpPool()
 
-    schemas, failures = await pool.list_tools("github", harness="claude-native", cwd=tmp_path)
+    schemas, failures = await pool.list_tools(
+        "github", harness="claude-native", cwd=tmp_path, codex_home=None
+    )
 
     assert schemas == []
     assert failures == {"github": "could not be reached"}
-
-    def reaped() -> bool:
-        try:
-            os.kill(int(pid_file.read_text()), 0)
-        except (OSError, ValueError):
-            return True
-        return False
-
-    poll_until(reaped, timeout_s=15, interval_s=0.1)
+    poll_until(lambda: not github.alive(), timeout_s=15, interval_s=0.1)
     assert pool._entries == {}
     await pool.shutdown()

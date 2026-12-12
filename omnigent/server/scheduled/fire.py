@@ -203,6 +203,7 @@ from omnigent.server.scheduled.trigger_check import (
     TriggerPollResolver,
     combine_results,
     decide_check,
+    declared_search_tools,
     format_seen,
     format_since,
     item_key_hash,
@@ -1104,9 +1105,22 @@ async def _run_trigger_check(
     # run off the loop; the reply itself was bounded before parsing.
     calls = plan_calls(await asyncio.to_thread(adapter.plan, config, tools, since, check_now))
     harness_source: str | None = None
-    if not calls and isinstance(source, str):
-        # The session's own tools cannot serve the check; ask for the harness's MCP servers,
-        # which a source's search tool is often configured on instead of on the agent.
+    if not calls:
+        # Only a session whose own listing genuinely lacks the source's tool falls back to
+        # the harness's MCP servers. An ambiguous or unusable listing, or an adapter that
+        # declares no tool names, stays inconclusive: the harness's answer could not say
+        # which of the session's sources the check asked about.
+        declared = declared_search_tools(adapter, config)
+        session_lacks_tool = (
+            declared is not None
+            and len(declared) > 0
+            and not any(
+                isinstance(tool.get("name"), str) and tool["name"].rpartition("__")[2] in declared
+                for tool in tools
+            )
+        )
+        if not session_lacks_tool or not isinstance(source, str):
+            return _inconclusive(task, "adapter_declined")
         if not _live_check_enabled(resolver, task, now):
             return _inconclusive(task, "disabled")
         harness_source = source

@@ -685,7 +685,7 @@ def _codex_layer_trusted(projects: Any, *candidates: Path | None) -> bool:
     return False
 
 
-def _codex_server_names(
+def codex_server_names(
     codex_home: Path,
     cwd: Path,
     config_overrides: Sequence[str],
@@ -815,7 +815,7 @@ def plan_codex_launch(
     unreadable: list[Path] = []
     managed_enabled: list[str] = []
     try:
-        servers = _codex_server_names(
+        servers = codex_server_names(
             codex_home.resolve(), cwd.absolute(), effective_overrides, unreadable, managed_enabled
         )
     except (OSError, ValueError, RuntimeError, RecursionError) as error:

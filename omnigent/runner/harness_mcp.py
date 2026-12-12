@@ -10,16 +10,19 @@ apply) and exposes the tools as ``harness_mcp__<server>__<tool>``. Nothing here 
 the agent's own tool list, and a server that needs an interactive sign-in is reported,
 never started.
 
-A session whose own configuration cannot be resolved — another harness, an unknown
-harness, Codex with its private per-session ``CODEX_HOME`` — is reported as a failure, so
-its check stays inconclusive and the poll is sent rather than skipped on partial
-knowledge.
+A Codex-native session resolves its servers from the private per-session ``CODEX_HOME``
+its launch materialized; the same launch-time inheritance and saved-disable decisions
+apply. A session whose own configuration cannot be resolved — another harness, an
+unknown harness, a plain Codex session whose home the runner cannot attribute, or a
+Codex home with layers beyond its own table — is reported as a failure, so its check
+stays inconclusive and the poll is sent rather than skipped on partial knowledge.
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import time
 from collections.abc import Mapping
 from contextlib import suppress
@@ -96,7 +99,7 @@ class _ResolvedServer:
 
 
 def _resolve_source(
-    source: str, harness: str | None, cwd: Path | None
+    source: str, harness: str | None, cwd: Path | None, codex_home: Path | None
 ) -> tuple[list[_ResolvedServer], dict[str, str]]:
     """The harness servers the session loads for ``source``, and the ones not usable.
 
@@ -105,7 +108,7 @@ def _resolve_source(
     disables) is simply absent: its launch never loads it, so it holds nothing new.
     """
     try:
-        configured = session_configured_mcp_servers(harness, cwd)
+        configured = session_configured_mcp_servers(harness, cwd, codex_home=codex_home)
     except ValueError as exc:
         return [], {"session": str(exc)}
     harness_key = SESSION_MCP_HARNESSES.get(harness or "", "")
@@ -121,9 +124,16 @@ def _resolve_source(
         if not server_matches_source(name, source):
             continue
         plugin = server.summary.get("plugin")
-        if not inheritance.allows(name):
+        # Inheritance applies to the same canonical identity the harness's own launch
+        # enforcement uses, so a strict allowlist's bare name never admits an enabled
+        # plugin that declares that name.
+        identity = f"plugin:{plugin}:{name}" if plugin else name
+        if not inheritance.allows(identity):
             continue
         if any(entry.server == name and entry.plugin == plugin for entry in excluded):
+            continue
+        if _needs_interactive_auth(server):
+            skipped[name] = "needs an interactive sign-in"
             continue
         try:
             config, server_cwd, transport = effective_mcp_config(server)
@@ -131,12 +141,27 @@ def _resolve_source(
             skipped[name] = "needs a credential that is not available"
             continue
         except (ValueError, TypeError):
-            # This covers an interactive sign-in too: an entry whose token variable or
-            # OAuth flow the runner cannot satisfy cannot be configured at all.
             skipped[name] = "has an unsupported configuration"
             continue
-        resolved.append(_ResolvedServer(server, config, server_cwd, transport))
+        # A session's harness launches its stdio servers in the session's own working
+        # directory; an entry that declares its own directory (Codex) keeps that one.
+        launch_cwd = (
+            server_cwd if harness_key == "codex" and server.config.get("cwd") is not None else cwd
+        )
+        resolved.append(_ResolvedServer(server, config, launch_cwd or server_cwd, transport))
     return resolved, skipped
+
+
+def _needs_interactive_auth(server: ConfiguredMcpServer) -> bool:
+    """Whether the entry can only authenticate through a sign-in the runner cannot run.
+
+    Codex keeps OAuth-managed entries with an ``oauth`` table; without a token variable
+    the sign-in needs a browser, which a trigger check must never open.
+    """
+    if server.summary["harness"] != "codex" or "oauth" not in server.config:
+        return False
+    token_var = server.config.get("bearer_token_env_var")
+    return not (isinstance(token_var, str) and os.environ.get(token_var))
 
 
 def _tool_schema(server_name: str, tool: McpToolDef) -> dict[str, Any]:
@@ -225,10 +250,12 @@ class HarnessMcpPool:
                     await _close_quietly(entry.connection)
 
     async def list_tools(
-        self, source: str, *, harness: str | None, cwd: Path | None
+        self, source: str, *, harness: str | None, cwd: Path | None, codex_home: Path | None
     ) -> tuple[list[dict[str, Any]], dict[str, str]]:
         """The harness tool schemas the session can serve ``source`` with, and failures."""
-        resolved, skipped = await asyncio.to_thread(_resolve_source, source, harness, cwd)
+        resolved, skipped = await asyncio.to_thread(
+            _resolve_source, source, harness, cwd, codex_home
+        )
         schemas: list[dict[str, Any]] = []
         for server in resolved:
             try:
@@ -251,6 +278,7 @@ class HarnessMcpPool:
         *,
         harness: str | None,
         cwd: Path | None,
+        codex_home: Path | None,
     ) -> str:
         """Call one harness tool, routed only to a server the session resolves."""
         if not tool_name.startswith(HARNESS_MCP_TOOL_PREFIX):
@@ -260,7 +288,7 @@ class HarnessMcpPool:
         )
         if not separator or not bare_name:
             raise LookupError(f"not a harness MCP tool name: {tool_name!r}")
-        resolved, _ = await asyncio.to_thread(_resolve_source, source, harness, cwd)
+        resolved, _ = await asyncio.to_thread(_resolve_source, source, harness, cwd, codex_home)
         server = next((candidate for candidate in resolved if candidate.name == server_name), None)
         if server is None:
             raise LookupError(f"no harness MCP server serving tool {tool_name!r}")
@@ -285,10 +313,10 @@ _pool = HarnessMcpPool()
 
 
 async def list_harness_tools(
-    source: str, *, harness: str | None, cwd: Path | None
+    source: str, *, harness: str | None, cwd: Path | None, codex_home: Path | None
 ) -> tuple[list[dict[str, Any]], dict[str, str]]:
     """The session's harness tool schemas for ``source``, and the servers not listed."""
-    return await _pool.list_tools(source, harness=harness, cwd=cwd)
+    return await _pool.list_tools(source, harness=harness, cwd=cwd, codex_home=codex_home)
 
 
 async def call_harness_tool(
@@ -298,9 +326,12 @@ async def call_harness_tool(
     *,
     harness: str | None,
     cwd: Path | None,
+    codex_home: Path | None,
 ) -> str:
     """Call one harness tool of ``source`` by its ``harness_mcp__`` name."""
-    return await _pool.call(source, tool_name, arguments, harness=harness, cwd=cwd)
+    return await _pool.call(
+        source, tool_name, arguments, harness=harness, cwd=cwd, codex_home=codex_home
+    )
 
 
 async def shutdown_harness_mcp() -> None:

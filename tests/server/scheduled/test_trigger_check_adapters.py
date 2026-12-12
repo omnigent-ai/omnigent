@@ -11,6 +11,7 @@ import pytest
 
 from omnigent.server.scheduled import trigger_check as trigger_check_module
 from omnigent.server.scheduled.trigger_check import (
+    TRIGGER_CHECK_MAX_RECORDS,
     TRIGGER_CHECK_PAGE_SIZE,
     CheckResult,
     PlannedCall,
@@ -347,6 +348,30 @@ ISSUE_SEARCH_RESULT = json.dumps(
 )
 def test_github_items_read_keys_and_completeness(output, page_size, expected) -> None:
     assert GithubSearchAdapter().items(output, SINCE, _call(page_size)) == expected
+
+
+def test_github_refuses_pages_longer_than_the_one_it_asked_for() -> None:
+    page = [_issue(number) for number in range(PAGE + 1)]
+    adapter = GithubSearchAdapter()
+
+    # A count claiming completeness cannot certify a truncated view of a larger page.
+    assert (
+        adapter.items(json.dumps({"total_count": len(page), "items": page}), SINCE, _call(PAGE))
+        is None
+    )
+    # Without pagination metadata the page length alone refuses the reply.
+    assert adapter.items(json.dumps({"items": page}), SINCE, _call(PAGE)) is None
+    # Without a requested page size, the absolute record bound still refuses a huge page.
+    huge_page = [_issue(number) for number in range(TRIGGER_CHECK_MAX_RECORDS + 1)]
+    assert (
+        adapter.items(
+            json.dumps({"total_count": len(huge_page), "items": huge_page}), SINCE, _call(None)
+        )
+        is None
+    )
+    # Keys beyond the byte bound are refused, not truncated.
+    huge = [{"html_url": "https://example.test/owner/repo/issues/" + "x" * 20_000}]
+    assert adapter.items(json.dumps({"total_count": 1, "items": huge}), SINCE, _call(PAGE)) is None
 
 
 def _github_pulls_tool(properties=("query", "perPage"), required=("query",)) -> dict:

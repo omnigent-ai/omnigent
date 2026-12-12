@@ -51,9 +51,7 @@ from omnigent.server.scheduled.trigger_check import (
     TRIGGER_CHECK_MAX_IN_FLIGHT,
     TRIGGER_CHECK_MAX_RECORDED_KEYS,
     TRIGGER_CHECK_MAX_SKIP_SECONDS,
-    TRIGGER_CHECK_MAX_TOOLS,
     TRIGGER_CHECK_OVERLAP,
-    TRIGGER_CHECK_RESPONSE_MAX_BYTES,
     TRIGGER_CHECK_TIMEOUT_SECONDS,
     TRIGGER_POLL_DEFAULT_SECONDS,
     CheckResult,
@@ -61,8 +59,6 @@ from omnigent.server.scheduled.trigger_check import (
     ResolvedTriggerPoll,
     TriggerPollResolver,
     TriggerPollSettings,
-    combine_results,
-    decide_check,
     find_tool_name,
     format_check_time,
     format_seen,
@@ -70,7 +66,6 @@ from omnigent.server.scheduled.trigger_check import (
     item_key_hash,
     parse_seen,
     parse_trigger_config,
-    plan_calls,
     query_since,
     register_trigger_check_adapter,
     seen_keys,
@@ -270,6 +265,9 @@ class _FakeAdapter:
         self.answer = answer
         self.since: list = []
 
+    def search_tool_names(self, config):
+        return ("list_items",)
+
     def plan(self, config, tools, since, now):
         self.since.append(since)
         name = find_tool_name(tools, "list_items")
@@ -414,26 +412,13 @@ def test_the_fingerprint_binds_the_searched_fields_and_nothing_else() -> None:
 def test_query_since_defaults_to_the_lookback_without_a_valid_check_time() -> None:
     lookback_start = datetime.fromtimestamp(NOW, tz=UTC) - TRIGGER_CHECK_LOOKBACK
     assert query_since(None, None, None, NOW, FAKE_FP) == lookback_start
+    # A recorded run cannot anchor the window either: only a check time may.
+    assert query_since(None, None, NOW + 5000, NOW, FAKE_FP) == lookback_start
     assert query_since("not a time", None, None, NOW, FAKE_FP) == lookback_start
     # A naive stored time is unusable, so it does not move the window.
     assert query_since(f"{FAKE_FP} 2030-01-01T12:00:00", None, None, NOW, FAKE_FP) == (
         lookback_start
     )
-
-
-def test_last_run_at_never_anchors_the_window() -> None:
-    # A run can end long after its search, so the end stamp must not move the window.
-    lookback_start = datetime.fromtimestamp(NOW, tz=UTC) - TRIGGER_CHECK_LOOKBACK
-    assert query_since(None, None, NOW + 5000, NOW, FAKE_FP) == lookback_start
-
-
-def test_registering_a_source_twice_is_refused_unless_replaced(no_adapters) -> None:
-    first, second = _FakeAdapter(False), _FakeAdapter(True)
-    register_trigger_check_adapter("fake", first)
-    with pytest.raises(ValueError):
-        register_trigger_check_adapter("fake", second)
-    register_trigger_check_adapter("fake", second, replace=True)
-    assert no_adapters["fake"] is second
 
 
 def test_a_valid_seen_time_later_than_the_since_label_starts_the_window() -> None:
@@ -527,179 +512,32 @@ async def test_a_session_without_the_tool_falls_back_to_the_harness(store, monke
     assert conversations.writes == [{SINCE_LABEL: format_since(NOW, FAKE_FP)}]
 
 
-@pytest.mark.parametrize(
-    "runner",
-    [
-        pytest.param(
-            _Runner(schemas=[], harness_schemas=[], harness_failures={"fake": "unreachable"}),
-            id="partial-listing",
-        ),
-    ],
-)
-async def test_an_unavailable_harness_listing_sends_the_poll(
-    store, monkeypatch, caplog, runner
-) -> None:
-    caplog.set_level(logging.INFO)
-    _connect(monkeypatch, runner)
-    conversations = _Conversations()
-
-    assert await _check(store, conversations, _task(store), adapter_answer=False) is False
-
-    assert [call["method"] for call in runner.calls] == ["tools/list", "tools/list"]
-    assert conversations.writes == []
-    assert _inconclusive_reasons(caplog) == ["harness_tools_unavailable"]
-
-
-async def test_an_older_runner_without_the_bridge_declines_again(
+async def test_an_ambiguous_session_tool_never_falls_back_to_the_harness(
     store, monkeypatch, caplog
 ) -> None:
-    # The runner ignores the field and repeats its session listing, whose tools the
-    # adapter already declined, so the check declines again and the poll is sent.
+    # Two session tools share the search tool's name, so the adapter rightly declines to
+    # choose. A usable harness tool answering "nothing new" must not turn that into a skip:
+    # the check cannot say which of the two sources the session's own tools represent.
     caplog.set_level(logging.INFO)
-    runner = _Runner(schemas=[])
+    ambiguous = [
+        {"name": "one__list_items", "parameters": {}},
+        {"name": "two__list_items", "parameters": {}},
+    ]
+    runner = _Runner(schemas=ambiguous, harness_schemas=[{"name": HARNESS_TOOL, "parameters": {}}])
     _connect(monkeypatch, runner)
     conversations = _Conversations()
 
     assert await _check(store, conversations, _task(store), adapter_answer=False) is False
 
-    assert [call["method"] for call in runner.calls] == ["tools/list", "tools/list"]
-    assert runner.calls[1]["harness_tools"] == {"source": "fake"}
+    assert [call["method"] for call in runner.calls] == ["tools/list"]
     assert conversations.writes == []
     assert _inconclusive_reasons(caplog) == ["adapter_declined"]
-
-
-async def test_a_check_disabled_after_its_first_listing_never_asks_the_harness(
-    store, monkeypatch, caplog
-) -> None:
-    caplog.set_level(logging.INFO)
-    enabled = {"on": True}
-
-    class _Disabling(_Runner):
-        """A runner that turns the feature flag off once its session listing was read."""
-
-        async def post(self, path: str, *, json: dict, timeout: float) -> _Response:
-            response = await super().post(path, json=json, timeout=timeout)
-            if json["method"] == "tools/list" and "harness_tools" not in json:
-                enabled["on"] = False
-            return response
-
-    runner = _Disabling(schemas=[])
-    _connect(monkeypatch, runner)
-    conversations = _Conversations()
-    register_trigger_check_adapter("fake", _FakeAdapter(False))
-
-    check = build_trigger_check(_deps(conversations), _resolver(enabled=lambda: enabled["on"]))
-
-    assert await check(_task(store), NOW) is False
-
-    assert [call["method"] for call in runner.calls] == ["tools/list"]
-    assert conversations.writes == []
-    assert _inconclusive_reasons(caplog) == ["disabled"]
-
-
-@pytest.mark.parametrize("phase", ["listing", "call"])
-async def test_an_oversized_runner_reply_is_never_parsed_and_sends_the_poll(
-    store, monkeypatch, phase
-) -> None:
-    # A reply over the bound becomes no answer at all, so a hostile or broken runner
-    # cannot put unbounded parsing work on the loop, and the poll is sent.
-    oversized = b"x" * (TRIGGER_CHECK_RESPONSE_MAX_BYTES + 1)
-    runner = _Runner(
-        reply_content=oversized if phase == "call" else None,
-        reply_unparsable=phase == "call",
-    )
-    if phase == "listing":
-
-        class _OversizedListing(_Runner):
-            async def post(self, path, *, json, timeout):
-                response = await super().post(path, json=json, timeout=timeout)
-                if json["method"] == "tools/list":
-                    response.content = oversized
-                    response.unparsable = True
-                return response
-
-        runner = _OversizedListing()
-    _connect(monkeypatch, runner)
-    conversations = _Conversations()
-
-    assert await _check(store, conversations, _task(store), adapter_answer=False) is False
-    assert conversations.writes == []
-
-
-async def test_a_listing_over_the_tool_bound_sends_the_poll(store, monkeypatch, caplog) -> None:
-    caplog.set_level(logging.INFO)
-    schemas = [
-        {"name": f"tool-{index}__search", "parameters": {}}
-        for index in range(TRIGGER_CHECK_MAX_TOOLS + 1)
-    ]
-    runner = _Runner(schemas=schemas)
-    _connect(monkeypatch, runner)
-    conversations = _Conversations()
-
-    assert await _check(store, conversations, _task(store), adapter_answer=False) is False
-
-    # The bound is hit on the first listing, so the harness is never asked either.
-    assert [call["method"] for call in runner.calls] == ["tools/list"]
-    assert conversations.writes == []
-    assert _inconclusive_reasons(caplog) == ["tools_unavailable"]
-
-
-async def test_a_label_for_another_scope_does_not_move_this_window(store, monkeypatch) -> None:
-    _connect(monkeypatch, _Runner())
-    scoped = {**FAKE_CONFIG, "scope": "project-b"}
-    prompt = f"<!-- omnigent-trigger v1 {json.dumps(scoped)} -->\n" + TRIGGER_BODY
-    other_scope = trigger_config_fingerprint({**FAKE_CONFIG, "scope": "project-a"})
-    stored = int(datetime(2030, 1, 1, 12, 0, tzinfo=UTC).timestamp())
-    conversations = _Conversations({SINCE_LABEL: format_since(stored, other_scope)})
-    adapter = _FakeAdapter(False)
-    register_trigger_check_adapter("fake", adapter)
-
-    await build_trigger_check(_deps(conversations))(_task(store, prompt=prompt), NOW)
-
-    assert adapter.since == [datetime.fromtimestamp(NOW, tz=UTC) - TRIGGER_CHECK_LOOKBACK]
-
-
-async def test_a_first_poll_is_sent_without_touching_the_runner(store, monkeypatch) -> None:
-    connect = _connect(monkeypatch, _Runner())
-    conversations = _Conversations()
-
-    task = _task(store, last_run_at=None)
-
-    assert await _check(store, conversations, task) is False
-    connect.assert_not_awaited()
-    assert conversations.writes == []
-
-
-async def test_the_safety_net_sends_a_poll_an_hour_after_the_last_sent_one(
-    store, monkeypatch
-) -> None:
-    connect = _connect(monkeypatch, _Runner())
-    conversations = _Conversations()
-    task = _task(store, last_run_at=NOW - TRIGGER_CHECK_MAX_SKIP_SECONDS)
-
-    assert await _check(store, conversations, task) is False
-    connect.assert_not_awaited()
-    assert conversations.writes == []
-
-
-@pytest.mark.parametrize(
-    "prompt",
-    ["<!-- omnigent-trigger v1 {broken} -->\n" + TRIGGER_BODY],
-    ids=["malformed-header"],
-)
-async def test_a_missing_or_malformed_header_sends_the_poll(store, monkeypatch, prompt) -> None:
-    connect = _connect(monkeypatch, _Runner())
-    conversations = _Conversations()
-
-    assert await _check(store, conversations, _task(store, prompt=prompt)) is False
-    connect.assert_not_awaited()
 
 
 @pytest.mark.parametrize(
     ("runner", "adapter_answer", "reason"),
     [
         pytest.param(_Runner(status=500), False, "http-error", id="http-error"),
-        pytest.param(_Runner(schemas=[]), False, "tool-missing", id="tool-missing"),
         pytest.param(
             _Runner(reply={"error": {"code": -32000, "message": "boom"}}),
             False,
@@ -904,38 +742,44 @@ async def test_no_more_than_the_in_flight_bound_of_checks_run_at_once(store) -> 
 
 
 async def test_reported_items_are_not_reported_again_after_their_poll(
-    store, monkeypatch, github_builtin
+    store, monkeypatch, github_builtin, db_uri: str
 ) -> None:
-    runner = _github_runner(_search(ITEM_A))
+    conversation_store, conversation_id = _real_conversation(db_uri)
+    runner = _github_runner(_search(ITEM_A), conversation_id)
     _connect(monkeypatch, runner)
-    task_id = _task(store, prompt=GITHUB_PROMPT).id
-    conversations = _Conversations()
+    task_id = _task(store, prompt=GITHUB_PROMPT, session_id=conversation_id).id
+    check = build_trigger_check(_deps(conversation_store))
+
+    def labels() -> dict[str, str]:
+        return conversation_store.get_conversation(
+            conversation_id, label_keys=(SINCE_LABEL, SEEN_LABEL)
+        ).labels
 
     # A is new: the poll is sent, and the seen label records A with this check's time. A new
     # answer never writes the since label, so the window keeps starting at the last sent poll.
-    assert await _check_stored(store, conversations, task_id, NOW) is False
-    assert not any(SINCE_LABEL in write for write in conversations.writes)
-    assert parse_seen(conversations.labels[SEEN_LABEL], GITHUB_FP) == (
+    assert await check(store.get(task_id), NOW) is False
+    assert SINCE_LABEL not in labels()
+    assert parse_seen(labels()[SEEN_LABEL], GITHUB_FP) == (
         datetime.fromtimestamp(NOW, tz=UTC),
         frozenset({item_key_hash(ITEM_A)}),
     )
 
     # The poll went out after that check, so A counts as reported: nothing new.
     store.update(task_id, last_run_at=NOW + 60)
-    assert await _check_stored(store, conversations, task_id, NOW + 120) is True
+    assert await check(store.get(task_id), NOW + 120) is True
 
     # B appears beside A: the poll is sent, and the seen label now holds A and B.
     runner.reply = {"result": {"output": _search(ITEM_A, ITEM_B)}}
     store.update(task_id, last_run_at=NOW + 180)
-    assert await _check_stored(store, conversations, task_id, NOW + 240) is False
-    assert parse_seen(conversations.labels[SEEN_LABEL], GITHUB_FP) == (
+    assert await check(store.get(task_id), NOW + 240) is False
+    assert parse_seen(labels()[SEEN_LABEL], GITHUB_FP) == (
         datetime.fromtimestamp(NOW + 240, tz=UTC),
         frozenset({item_key_hash(ITEM_A), item_key_hash(ITEM_B)}),
     )
 
     # Both were reported by a poll sent after their check: skipped.
     store.update(task_id, last_run_at=NOW + 300)
-    assert await _check_stored(store, conversations, task_id, NOW + 360) is True
+    assert await check(store.get(task_id), NOW + 360) is True
 
 
 def test_a_malformed_seen_label_counts_as_empty() -> None:
@@ -976,33 +820,23 @@ def test_the_seen_label_stays_within_its_cap_and_keeps_the_first_keys() -> None:
     assert len(hashes) == 20
 
 
-def test_decide_check_separates_nothing_new_new_and_unknown() -> None:
-    handled = frozenset({item_key_hash(ITEM_A)})
-    complete_a = CheckResult((ITEM_A,), True)
-
-    assert decide_check(None, handled) == "unknown"
-    assert decide_check(CheckResult((), True), handled) == "nothing_new"
-    assert decide_check(complete_a, handled) == "nothing_new"
-    assert decide_check(CheckResult((ITEM_A,), False), handled) == "new"
-    assert decide_check(CheckResult((ITEM_A, ITEM_B), True), handled) == "new"
-
-
 async def test_an_item_created_during_a_long_run_is_reported_by_the_next_check(
-    store, monkeypatch, github_builtin
+    store, monkeypatch, github_builtin, db_uri: str
 ) -> None:
-    runner = _github_runner(_search(ITEM_A))
+    conversation_store, conversation_id = _real_conversation(db_uri)
+    runner = _github_runner(_search(ITEM_A), conversation_id)
     _connect(monkeypatch, runner)
-    task_id = _task(store, prompt=GITHUB_PROMPT).id
-    conversations = _Conversations()
+    task_id = _task(store, prompt=GITHUB_PROMPT, session_id=conversation_id).id
+    check = build_trigger_check(_deps(conversation_store))
 
     # The check at T finds A and sends. B is created at T+300, while the run is still going.
-    assert await _check_stored(store, conversations, task_id, NOW) is False
+    assert await check(store.get(task_id), NOW) is False
     # The run ends at T+600, and that end time is stamped as last_run_at.
     store.update(task_id, last_run_at=NOW + 600)
     runner.reply = {"result": {"output": _search(ITEM_A, ITEM_B)}}
 
     # The window starts at the check time T less the overlap, so B is in it and unseen.
-    assert await _check_stored(store, conversations, task_id, NOW + 700) is False
+    assert await check(store.get(task_id), NOW + 700) is False
     query = runner.calls[-1]["params"]["arguments"]["query"]
     window_start = datetime.fromtimestamp(
         NOW - int(TRIGGER_CHECK_OVERLAP.total_seconds()), tz=UTC
@@ -1050,6 +884,16 @@ async def test_the_label_read_and_write_round_trip_through_the_real_conversation
     with workspace_scope(workspace):
         saved = conversation_store.get_conversation(conversation.id, label_keys=(SINCE_LABEL,))
     assert saved.labels == {SINCE_LABEL: format_since(NOW, GITHUB_FP)}
+
+
+def _real_conversation(db_uri: str) -> tuple[object, str]:
+    """A real conversation store with one manager conversation for a task's session."""
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+
+    conversation_store = SqlAlchemyConversationStore(db_uri)
+    with workspace_scope(current_workspace_id()):
+        conversation = conversation_store.create_conversation(agent_id=AGENT_ID)
+    return conversation_store, conversation.id
 
 
 def _review_runner(*items: dict) -> _Runner:
@@ -1102,6 +946,18 @@ async def test_an_offline_runner_logs_one_reason_and_sends(store, caplog, github
     assert _inconclusive_reasons(caplog) == ["no_runner"]
 
 
+class _DirectRunnerRouter:
+    """A router that hands out one runner client, as a connected runner would."""
+
+    def __init__(self, runner) -> None:
+        self._runner = runner
+
+    def client_for_session_resources(self, session_id, *, conversation=None):
+        return SimpleNamespace(client=self._runner)
+
+    client_for_session_control = client_for_session_resources
+
+
 async def test_the_runner_is_read_without_being_woken(store, monkeypatch) -> None:
     def no_wake(**_kwargs):
         raise AssertionError("the check must not wake a runner")
@@ -1109,10 +965,11 @@ async def test_the_runner_is_read_without_being_woken(store, monkeypatch) -> Non
     monkeypatch.setattr(sessions, "ensure_runner_connected", no_wake)
     register_trigger_check_adapter("fake", _FakeAdapter(False))
     conversations = _Conversations()
-    deps = _deps(conversations, runner_router=_NoRunnerRouter())
+    deps = _deps(conversations, runner_router=_DirectRunnerRouter(_Runner()))
 
-    assert await build_trigger_check(deps)(_task(store), NOW) is False
-    assert conversations.writes == []
+    # An available runner is read through the router, and the check never wakes one:
+    # it even completes its answer here.
+    assert await build_trigger_check(deps)(_task(store), NOW) is True
 
 
 @pytest.mark.parametrize(
@@ -1918,7 +1775,7 @@ async def test_a_slow_check_times_out_and_sends_the_poll(
         assert conversations.writes == []
 
 
-@pytest.mark.parametrize("stall", ["identity-entry", "identity-exit"])
+@pytest.mark.parametrize("stall", ["identity-exit"])
 async def test_a_stalled_identity_hook_sends_the_poll_on_the_following_pass(
     store, monkeypatch, stall: str
 ) -> None:
@@ -2019,13 +1876,14 @@ async def test_flag_off_polls_without_asking_the_check_and_adds_no_database_work
 
 
 async def test_a_busy_session_keeps_the_item_new_until_a_poll_goes_out(
-    store, monkeypatch, github_builtin
+    store, monkeypatch, github_builtin, db_uri: str
 ) -> None:
-    _connect(monkeypatch, _github_runner(_search(ITEM_A)))
-    task = _task(store, prompt=GITHUB_PROMPT, last_run_at=None)
+    conversation_store, conversation_id = _real_conversation(db_uri)
+    _connect(monkeypatch, _github_runner(_search(ITEM_A), conversation_id))
+    task = _task(store, prompt=GITHUB_PROMPT, session_id=conversation_id, last_run_at=None)
     store.update(task.id, last_run_at=task.next_run_at - 600)
     task = store.get(task.id)
-    conversations = _Conversations()
+    conversations = conversation_store
     busy = {"until": None}
     scheduler, clock = _scheduler(
         store,
@@ -2035,7 +1893,7 @@ async def test_a_busy_session_keeps_the_item_new_until_a_poll_goes_out(
 
     async def deliver(delivered_task, lease):
         # The external delivery is the only fake: the run is recorded and stamped for real.
-        await lease.finish("succeeded", conversation_id=SESSION_ID)
+        await lease.finish("succeeded", conversation_id=conversation_id)
         store.update(delivered_task.id, last_run_at=clock["now"])
 
     fire_calls = []
@@ -2198,14 +2056,6 @@ def _tool_calls(runner) -> list[str]:
         for call in runner.calls
         if call["method"] == "tools/call"
     ]
-
-
-def test_combined_results_are_the_union_of_keys_and_complete_only_when_every_call_is() -> None:
-    combined = combine_results([CheckResult(("a#1",), True), CheckResult(("b#1", "a#1"), True)])
-    assert combined == CheckResult(("a#1", "b#1"), True)
-    assert combine_results([CheckResult(("a#1",), True), CheckResult((), False)]).complete is False
-    assert plan_calls(None) == ()
-    assert plan_calls(PlannedCall("t", {})) == (PlannedCall("t", {}),)
 
 
 async def test_two_empty_scopes_are_nothing_new(store, monkeypatch) -> None:

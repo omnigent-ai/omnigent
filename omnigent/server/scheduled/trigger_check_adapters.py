@@ -26,6 +26,7 @@ from omnigent.server.scheduled.trigger_check import (
     CheckResult,
     PlannedCall,
     is_ambiguous_tool_name,
+    oversized_result,
     register_trigger_check_adapter,
     tool_shape,
     trigger_check_adapter,
@@ -215,6 +216,15 @@ def _jira_key(issue: Any, versioned: bool) -> str | None:
 class GithubSearchAdapter:
     """Checks GitHub search for issues or pull requests created or updated since the window."""
 
+    def search_tool_names(self, config: Mapping[str, Any]) -> tuple[str, ...]:
+        event = _event(config, _GITHUB_EVENTS)
+        if event is None:
+            return ()
+        kind, _ = event
+        if kind == "is:pr":
+            return (_GITHUB_PULLS_TOOL, _GITHUB_SEARCH_TOOL)
+        return (_GITHUB_SEARCH_TOOL,)
+
     def plan(
         self,
         config: Mapping[str, Any],
@@ -266,8 +276,12 @@ class GithubSearchAdapter:
             return None
         if not _records(raw):
             return None
+        if oversized_result(len(raw), 0, call):
+            return None
         keys = [_github_key(item, call.versioned) for item in raw]
         if any(key is None for key in keys):
+            return None
+        if oversized_result(len(raw), sum(len(key) for key in keys if key), call):
             return None
         if total is not None:
             # A count below the items returned contradicts itself, so nothing can be said.
@@ -283,6 +297,9 @@ class GithubSearchAdapter:
 
 class JiraSearchAdapter:
     """Checks Jira JQL search for tickets created or updated since the window."""
+
+    def search_tool_names(self, config: Mapping[str, Any]) -> tuple[str, ...]:
+        return () if _event(config, _JIRA_EVENTS) is None else (_JQL_SEARCH_TOOL,)
 
     def plan(
         self,
@@ -421,6 +438,9 @@ def _slack_result_keys(
 class SlackSearchAdapter:
     """Checks Slack search for messages posted in each scoped channel since the window's start."""
 
+    def search_tool_names(self, config: Mapping[str, Any]) -> tuple[str, ...]:
+        return () if config.get("event") != "posted" else (_SLACK_SEARCH_TOOL,)
+
     def plan(
         self,
         config: Mapping[str, Any],
@@ -487,6 +507,9 @@ def _iso_utc(value: datetime) -> str:
 
 class LinearIssueAdapter:
     """Checks Linear teams for issues created since the window's start."""
+
+    def search_tool_names(self, config: Mapping[str, Any]) -> tuple[str, ...]:
+        return () if config.get("event") != "created" else (_LINEAR_LIST_TOOL,)
 
     def plan(
         self,

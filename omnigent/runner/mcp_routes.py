@@ -59,6 +59,20 @@ _logger = logging.getLogger("omnigent.runner.app")
 _runner_llm_client: LLMClient | None = None
 
 
+def _session_codex_home(harness: str | None, session_id: str) -> Path | None:
+    """The session's private ``CODEX_HOME``, when its harness is native Codex.
+
+    The bridge reads the servers its launch materialized there; a session whose home
+    has not launched yet resolves to none, and the bridge declines.
+    """
+    if harness != "codex-native":
+        return None
+    from omnigent.harnesses.codex_native.bridge import codex_home_for_bridge_dir
+    from omnigent.runner.native.orchestration import codex_native_bridge_dir
+
+    return codex_home_for_bridge_dir(codex_native_bridge_dir(session_id))
+
+
 def _harness_request_source(body: _JsonObject) -> str | None:
     """The trigger source of a harness-tools request, or ``None`` for an ordinary one.
 
@@ -95,10 +109,11 @@ async def _harness_mcp_execute(
 
     harness = session_harness_name(session_id)
     cwd = await session_runtime_cwd(session_id)
+    codex_home = _session_codex_home(harness, session_id)
     if method == "tools/list":
         try:
             schemas, failures = await harness_mcp.list_harness_tools(
-                source, harness=harness, cwd=cwd
+                source, harness=harness, cwd=cwd, codex_home=codex_home
             )
         except Exception as exc:
             _logger.exception("Harness MCP listing for source %r failed", source)
@@ -137,7 +152,7 @@ async def _harness_mcp_execute(
             )
         try:
             output = await harness_mcp.call_harness_tool(
-                source, name, arguments, harness=harness, cwd=cwd
+                source, name, arguments, harness=harness, cwd=cwd, codex_home=codex_home
             )
         except McpElicitationRequired:
             # A check never prompts, so a tool that needs input ends its check here.

@@ -119,6 +119,8 @@ class Harness:
         mcp_manager: _FakeMcpManager | None = None,
         process_manager: _FakeProcessManager | None = None,
         spec_resolver: object | None = None,
+        harness_name: str | None = "claude-sdk",
+        runtime_cwd: Path | None = Path("/tmp/runtime-cwd"),
     ) -> None:
         self.app = FastAPI()
         self.mcp_manager = mcp_manager
@@ -154,7 +156,7 @@ class Harness:
             return self.resolved_entry
 
         async def _runtime_cwd(session_id: str) -> Path | None:
-            return Path("/tmp/runtime-cwd")
+            return runtime_cwd
 
         async def _explicit_workspace(session_id: str) -> Path | None:
             return Path("/tmp/session-workspace")
@@ -168,7 +170,7 @@ class Harness:
             _resolve_session_spec_entry=_resolve_entry,
             _session_agent_ids=self.agent_ids,
             _session_async_tasks=self.async_tasks,
-            _session_harness_name=lambda sid: "claude-sdk",
+            _session_harness_name=lambda sid: harness_name,
             _session_inboxes=self.inboxes,
             _session_runtime_cwd=_runtime_cwd,
             _session_explicit_workspace=_explicit_workspace,
@@ -610,103 +612,197 @@ async def test_retained_operation_with_changed_params_is_a_conflict() -> None:
 # ── /mcp/execute: the harness-tools branch, used by trigger checks only ────
 
 
+STUB_SERVER_SOURCE = '''
+import json, os, time
+from mcp.server.fastmcp import FastMCP
+
+mcp = FastMCP("stub")
+
+
+@mcp.tool()
+def search_issues(query: str, perPage: int = 30) -> str:
+    """Search issues (stand-in)."""
+    with open(os.environ["STUB_CALL_LOG"], "a", encoding="utf-8") as log:
+        log.write(json.dumps({"query": query, "perPage": perPage}) + chr(10))
+    state = json.load(open(os.environ["STUB_CONTROL_FILE"], encoding="utf-8"))
+    if state.get("mode") == "error":
+        raise RuntimeError(state.get("message", "stub error"))
+    return state.get("output", "[]")
+
+
+if __name__ == "__main__":
+    mcp.run("stdio")
+'''
+
+
 @pytest.fixture
-def harness_module(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
-    """The harness bridge with recording fakes in place of its real functions."""
-    from omnigent.runner import harness_mcp
-
-    calls: dict[str, list[Any]] = {"listed": [], "called": []}
-
-    async def fake_list(
-        source: str, *, harness: Any, cwd: Any
-    ) -> tuple[list[dict[str, Any]], dict[str, str]]:
-        calls["listed"].append((source, harness, cwd))
-        return [{"name": "harness_mcp__github__search_issues", "parameters": {}}], {}
-
-    async def fake_call(source: str, name: str, arguments: Any, *, harness: Any, cwd: Any) -> str:
-        calls["called"].append((source, name, dict(arguments), harness, cwd))
-        return "harness-output"
-
-    monkeypatch.setattr(harness_mcp, "list_harness_tools", fake_list)
-    monkeypatch.setattr(harness_mcp, "call_harness_tool", fake_call)
-    return SimpleNamespace(calls=calls)
+def harness_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """An isolated home whose Claude and Codex configuration the test writes."""
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setattr(Path, "home", lambda: home)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path / "config-home"))
+    return home
 
 
-async def test_a_harness_listing_and_call_serve_one_check(harness_module) -> None:
-    h = Harness(mcp_manager=_FakeMcpManager())
+@pytest.fixture
+def harness_stub(tmp_path: Path) -> Any:
+    """A stand-in stdio MCP server the session's harness configuration names."""
+    import sys
+
+    script = tmp_path / "harness_stub_server.py"
+    script.write_text(STUB_SERVER_SOURCE)
+    control = tmp_path / "stub-control.json"
+    log = tmp_path / "stub-calls.jsonl"
+    control.write_text(json.dumps({"mode": "output", "output": "stub-output"}))
+
+    def entry() -> dict[str, Any]:
+        return {
+            "command": sys.executable,
+            "args": ["-I", str(script)],
+            "env": {
+                "STUB_CONTROL_FILE": str(control),
+                "STUB_CALL_LOG": str(log),
+            },
+        }
+
+    def calls() -> list[dict[str, Any]]:
+        if not log.exists():
+            return []
+        return [json.loads(line) for line in log.read_text().splitlines() if line.strip()]
+
+    return SimpleNamespace(entry=entry, calls=calls, control=control)
+
+
+async def test_a_harness_listing_and_call_serve_one_check(
+    harness_home, harness_stub, tmp_path
+) -> None:
+    # The full path runs for real: route, session context, inventory, connection and the
+    # external server; only the server's reply is scripted.
+    (harness_home / ".claude.json").write_text(
+        json.dumps({"mcpServers": {"github": harness_stub.entry()}})
+    )
+    h = Harness(runtime_cwd=tmp_path)
     _, listed = await h.execute({"method": "tools/list", "harness_tools": {"source": "github"}})
     _, called = await h.execute(
         {
             "method": "tools/call",
-            "params": {"name": "harness_mcp__github__search_issues", "arguments": {"q": 1}},
+            "params": {
+                "name": "harness_mcp__github__search_issues",
+                "arguments": {"query": "is:issue"},
+            },
             "harness_tools": {"source": "github"},
         }
     )
 
-    assert listed == {
-        "result": {
-            "schemas": [{"name": "harness_mcp__github__search_issues", "parameters": {}}],
-            "tool_names": ["harness_mcp__github__search_issues"],
-            "failures": {},
+    (schema,) = listed["result"]["schemas"]
+    assert schema["type"] == "function"
+    assert schema["name"] == "harness_mcp__github__search_issues"
+    assert schema["description"] == "Search issues (stand-in)."
+    assert schema["parameters"]["required"] == ["query"]
+    assert set(schema["parameters"]["properties"]) >= {"query", "perPage"}
+    assert listed["result"]["failures"] == {}
+    assert called == {"result": {"output": "stub-output"}}
+    assert harness_stub.calls() == [{"query": "is:issue", "perPage": 30}]
+    await harness_mcp_shutdown()
+
+
+async def test_a_codex_session_journey_serves_its_private_home(
+    harness_home, harness_stub, tmp_path
+) -> None:
+    # A native Codex session resolves its servers from the private CODEX_HOME its launch
+    # materialized, which the runner derives from the session id under the isolated home.
+    from omnigent.harnesses.codex_native.bridge import (
+        bridge_dir_for_bridge_id,
+        codex_home_for_bridge_dir,
+    )
+
+    codex_home = codex_home_for_bridge_dir(bridge_dir_for_bridge_id(SESSION))
+    codex_home.mkdir(parents=True)
+    entry = harness_stub.entry()
+    env_lines = "\n".join(f'{key} = "{value}"' for key, value in entry["env"].items())
+    config = (
+        f'[mcp_servers.github]\ncommand = "{entry["command"]}"\n'
+        f'args = ["-I", "{entry["args"][1]}"]\n[mcp_servers.github.env]\n{env_lines}\n'
+    )
+    (codex_home / "config.toml").write_text(config)
+    h = Harness(harness_name="codex-native", runtime_cwd=tmp_path)
+    _, listed = await h.execute({"method": "tools/list", "harness_tools": {"source": "github"}})
+    _, called = await h.execute(
+        {
+            "method": "tools/call",
+            "params": {
+                "name": "harness_mcp__github__search_issues",
+                "arguments": {"query": "is:issue"},
+            },
+            "harness_tools": {"source": "github"},
         }
-    }
-    assert called == {"result": {"output": "harness-output"}}
-    # Both requests carry the session's own harness and working directory, so the
-    # bridge reaches only that session's configuration.
-    session = ("claude-sdk", Path("/tmp/runtime-cwd"))
-    assert harness_module.calls["listed"] == [("github", *session)]
-    assert harness_module.calls["called"] == [
-        ("github", "harness_mcp__github__search_issues", {"q": 1}, *session)
-    ]
+    )
+
+    assert listed["result"]["tool_names"] == ["harness_mcp__github__search_issues"]
+    assert listed["result"]["failures"] == {}
+    assert called == {"result": {"output": "stub-output"}}
+    await harness_mcp_shutdown()
 
 
-async def test_a_harness_listing_failure_is_a_generic_error(harness_module) -> None:
-    async def broken(
-        source: str, *, harness: Any, cwd: Any
-    ) -> tuple[list[dict[str, Any]], dict[str, str]]:
-        raise RuntimeError("secret detail of the failure")
+async def test_a_failing_external_server_is_reported_not_leaked(
+    harness_home, harness_stub, tmp_path
+) -> None:
+    # A server that dies at startup is a discovery failure the check reads as
+    # inconclusive; the reply names it without any detail of the failure.
+    (harness_home / ".claude.json").write_text(
+        json.dumps({"mcpServers": {"github": {"command": "/bin/sh", "args": ["-c", "exit 1"]}}})
+    )
+    h = Harness(runtime_cwd=tmp_path)
+    status, listed = await h.execute(
+        {"method": "tools/list", "harness_tools": {"source": "github"}}
+    )
 
-    from omnigent.runner import harness_mcp
-
-    original = harness_mcp.list_harness_tools
-    harness_module.calls["listed"].clear()
-    harness_mcp.list_harness_tools = broken  # type: ignore[method-assign]
-    try:
-        h = Harness(mcp_manager=_FakeMcpManager())
-        status, body = await h.execute(
-            {"method": "tools/list", "harness_tools": {"source": "github"}}
-        )
-    finally:
-        harness_mcp.list_harness_tools = original  # type: ignore[method-assign]
     assert status == 200
-    assert body["error"]["code"] == -32000
-    assert "secret detail" not in body["error"]["message"]
-    assert harness_module.calls["listed"] == []
+    assert listed["result"]["schemas"] == []
+    assert listed["result"]["failures"] == {"github": "could not be reached"}
 
 
-async def test_a_harness_call_failure_is_a_generic_error(harness_module) -> None:
-    from omnigent.runner import harness_mcp
+async def test_a_harness_call_failure_is_a_generic_error(harness_home, tmp_path) -> None:
+    # The session's configuration holds no server for the tool: the real resolution
+    # fails, and the route keeps the failure's detail off the wire.
+    (harness_home / ".claude.json").write_text(json.dumps({"mcpServers": {}}))
+    h = Harness(runtime_cwd=tmp_path)
+    status, body = await h.execute(
+        {
+            "method": "tools/call",
+            "params": {
+                "name": "harness_mcp__github__search_issues",
+                "arguments": {"query": "is:issue"},
+            },
+            "harness_tools": {"source": "github"},
+        }
+    )
 
-    async def broken(source: str, name: str, arguments: Any, *, harness: Any, cwd: Any) -> str:
-        raise LookupError(f"no harness MCP server serving tool {name!r}")
-
-    original = harness_mcp.call_harness_tool
-    harness_mcp.call_harness_tool = broken  # type: ignore[method-assign]
-    try:
-        h = Harness(mcp_manager=_FakeMcpManager())
-        status, body = await h.execute(
-            {
-                "method": "tools/call",
-                "params": {"name": "harness_mcp__github__search_issues", "arguments": {}},
-                "harness_tools": {"source": "github"},
-            }
-        )
-    finally:
-        harness_mcp.call_harness_tool = original  # type: ignore[method-assign]
     assert status == 200
     assert body["error"]["code"] == -32000
     assert "serving tool" not in body["error"]["message"]
     assert "see the runner log" in body["error"]["message"]
+
+
+async def test_a_harness_listing_error_is_contained(monkeypatch) -> None:
+    # Only an unexpected internal error reaches this branch; real external failures are
+    # reported as discovery failures above. The outcome stays redacted.
+    from omnigent.runner import harness_mcp
+
+    async def broken(source, **_kwargs):
+        raise RuntimeError("secret detail of the failure")
+
+    monkeypatch.setattr(harness_mcp, "list_harness_tools", broken)
+    h = Harness()
+    status, body = await h.execute({"method": "tools/list", "harness_tools": {"source": "github"}})
+
+    assert status == 200
+    assert body["error"]["code"] == -32000
+    assert "secret detail" not in body["error"]["message"]
 
 
 @pytest.mark.parametrize(
@@ -728,14 +824,17 @@ async def test_a_harness_call_failure_is_a_generic_error(harness_module) -> None
         ),
     ],
 )
-async def test_harness_requests_that_cannot_be_served_are_refused(
-    harness_module, body, code
-) -> None:
+async def test_harness_requests_that_cannot_be_served_are_refused(body, code) -> None:
     h = Harness(mcp_manager=_FakeMcpManager())
     status, replied = await h.execute(body)
     assert status == 200
     assert replied["error"]["code"] == code
-    assert harness_module.calls == {"listed": [], "called": []}
+
+
+async def harness_mcp_shutdown() -> None:
+    from omnigent.runner import harness_mcp
+
+    await harness_mcp.shutdown_harness_mcp()
 
 
 # ── /v1/summarize ──────────────────────────────────────────────────────────
