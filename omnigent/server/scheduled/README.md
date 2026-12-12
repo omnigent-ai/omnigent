@@ -476,20 +476,32 @@ pinned) and its working directory, reads that harness's user-level and project
 configuration, and applies the same MCP inheritance and saved-disable decisions its
 launches apply — against the same canonical `plugin:<plugin>:<server>` identities for
 plugin servers. A server excluded by those settings is never started; a server of another
-harness never is either. A native Codex session reads the servers its launch materialized
+harness never is either, and the session's project settings gate its plugins the same
+way its launches do. A native Codex session reads the servers its launch materialized
 into its private per-session `CODEX_HOME` (user and profile entries, minus the relay); a
 Codex session declines whenever that home cannot be resolved — no home yet, an unreadable
-config, a trusted project or managed layer also defining servers, or a non-native Codex
-executor whose home the runner cannot attribute — and so does any harness whose
-configuration the runner cannot resolve, so those polls are sent as before rather than
-skipped on partial knowledge.
+config, any other applicable Codex layer (system, trusted project, managed) defining MCP
+entries at all, even one the private table also names, or a non-native Codex executor
+whose home the runner cannot attribute. Cursor and Pi sessions always decline: their
+session configuration is merged or session-owned state this inventory cannot see, and so
+does any harness whose configuration the runner cannot resolve, so those polls are sent
+as before rather than skipped on partial knowledge.
 
 The harness listing is only asked for when the session's own listing genuinely lacks the
 source's tool: an adapter declares the bare tool names it may search with, and a session
 listing that holds one of them — even ambiguously, twice — or an adapter that declares
 none never triggers the harness fallback, so its poll is sent instead.
 
-A check makes its calls one after another, and the answer is the union of their keys: it is complete only if every call is, and a failed or unreadable call makes the whole check inconclusive with nothing recorded. A reply that holds more records than the page its call asked for, more records than `TRIGGER_CHECK_MAX_RECORDS`, or keys beyond `TRIGGER_CHECK_MAX_RESULT_BYTES` is refused whole — a count claiming completeness cannot certify a truncated view of a larger page. Calls beyond five, or a combined result with more keys than the label holds, send the poll without recording state.
+A check makes its calls one after another, and the answer is the union of its calls'
+keys: it is complete only if every call is, and a failed or unreadable call makes the
+whole check inconclusive with nothing recorded. Every adapter validates its reply with
+one shared bound — no more keys than the page its call asked for, than
+`TRIGGER_CHECK_MAX_RECORDS` records, or than `TRIGGER_CHECK_MAX_RESULT_BYTES` of UTF-8
+key bytes — so a count claiming completeness cannot certify a truncated view of a
+larger page, and the on-loop work that follows (combination, hashing, label
+arithmetic) stays bounded by `TRIGGER_CHECK_MAX_COMBINED_KEYS` whatever the replies
+claimed. Calls beyond five, or a combined result with more keys than the label holds,
+send the poll without recording state.
 
 Only a complete result whose every item was already reported skips the poll. Items are keyed by
 their URL or key. For update-based events (GitHub `review`, Jira `assigned`) the key also carries

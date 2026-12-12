@@ -61,6 +61,9 @@ TRIGGER_CHECK_RESPONSE_MAX_BYTES = 2 * 1024 * 1024
 # rather than read: certifying completeness over part of a larger page would hide the rest.
 TRIGGER_CHECK_MAX_RECORDS = 200
 TRIGGER_CHECK_MAX_RESULT_BYTES = 16 * 1024
+# The most keys one check's combined answer may hold, bounding the on-loop work that
+# follows (combination, hashing and label arithmetic) whatever one reply claimed.
+TRIGGER_CHECK_MAX_COMBINED_KEYS = TRIGGER_CHECK_MAX_CALLS * TRIGGER_CHECK_PAGE_SIZE
 # A tool listing longer than this is no answer either, so one listing stays bounded.
 TRIGGER_CHECK_MAX_TOOLS = 500
 # Seconds past that deadline before the scheduler gives up a pending check on its own.
@@ -228,17 +231,19 @@ def declared_search_tools(
     return names
 
 
-def oversized_result(records: int, key_bytes: int, call: PlannedCall) -> bool:
-    """Whether a reply holds more records than its call asked for or a check can read.
+def result_within_bounds(keys: Sequence[str], call: PlannedCall) -> bool:
+    """Whether one reply's keys fit the bounds a check may read.
 
+    Every adapter keys one item per record, so the key count is the record count.
     Pagination metadata is not trusted to say so: a page longer than the requested size
-    is refused even when the reply claims no more pages.
+    is refused even when the reply claims no more pages, and key sizes are counted in
+    UTF-8 bytes.
     """
-    return (
-        records > TRIGGER_CHECK_MAX_RECORDS
-        or (call.page_size is not None and records > call.page_size)
-        or key_bytes > TRIGGER_CHECK_MAX_RESULT_BYTES
-    )
+    if len(keys) > TRIGGER_CHECK_MAX_RECORDS:
+        return False
+    if call.page_size is not None and len(keys) > call.page_size:
+        return False
+    return sum(len(key.encode("utf-8")) for key in keys) <= TRIGGER_CHECK_MAX_RESULT_BYTES
 
 
 @dataclass(frozen=True)
@@ -341,19 +346,22 @@ def query_since(
 ) -> datetime:
     """The window start: the later of the since time and a valid seen check time, less overlap.
 
-    Labels written under another configuration are ignored. ``last_run_at`` is not an
-    anchor: a run stamps it when it ends, so it can be long after the search it follows. It
-    only validates the seen time. With no valid time, the window starts an hour back.
+    Labels written under another configuration are ignored, and so are anchors in the
+    future: malformed or edited state must not narrow a window to one that has not
+    happened yet. ``last_run_at`` is not an anchor: a run stamps it when it ends, so it
+    can be long after the search it follows. It only validates the seen time. With no
+    valid time, the window starts an hour back.
     """
+    limit = datetime.fromtimestamp(now, tz=UTC)
     starts: list[datetime] = []
     since = parse_since(since_label, fingerprint)
-    if since is not None:
+    if since is not None and since <= limit:
         starts.append(since)
     seen = valid_seen(seen_label, last_run_at, fingerprint)
-    if seen is not None:
+    if seen is not None and seen[0] <= limit:
         starts.append(seen[0])
     if not starts:
-        return datetime.fromtimestamp(now, tz=UTC) - TRIGGER_CHECK_LOOKBACK
+        return limit - TRIGGER_CHECK_LOOKBACK
     return max(starts) - TRIGGER_CHECK_OVERLAP
 
 

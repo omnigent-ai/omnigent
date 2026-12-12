@@ -26,8 +26,8 @@ from omnigent.server.scheduled.trigger_check import (
     CheckResult,
     PlannedCall,
     is_ambiguous_tool_name,
-    oversized_result,
     register_trigger_check_adapter,
+    result_within_bounds,
     tool_shape,
     trigger_check_adapter,
 )
@@ -276,12 +276,10 @@ class GithubSearchAdapter:
             return None
         if not _records(raw):
             return None
-        if oversized_result(len(raw), 0, call):
-            return None
         keys = [_github_key(item, call.versioned) for item in raw]
         if any(key is None for key in keys):
             return None
-        if oversized_result(len(raw), sum(len(key) for key in keys if key), call):
+        if not result_within_bounds([key for key in keys if key is not None], call):
             return None
         if total is not None:
             # A count below the items returned contradicts itself, so nothing can be said.
@@ -344,13 +342,15 @@ class JiraSearchAdapter:
         is_last = parsed.get("isLast")
         if not _records(issues):
             return None
+        keys = [_jira_key(issue, call.versioned) for issue in issues]
+        if any(key is None for key in keys):
+            return None
+        if not result_within_bounds([key for key in keys if key is not None], call):
+            return None
         # Counts and flags that contradict the returned page leave nothing to decide on.
         if total is not None and total < len(issues):
             return None
         if is_last is True and total is not None and total != len(issues):
-            return None
-        keys = [_jira_key(issue, call.versioned) for issue in issues]
-        if any(key is None for key in keys):
             return None
         if is_last is True:
             complete = True
@@ -497,6 +497,8 @@ class SlackSearchAdapter:
         keys = _slack_result_keys(results, scope, page_size)
         if complete is None or keys is None:
             return None
+        if not result_within_bounds(keys, call):
+            return None
         return CheckResult(keys, complete)
 
 
@@ -566,6 +568,8 @@ class LinearIssueAdapter:
             if not isinstance(identifier, str) or not identifier:
                 return None
             keys.append(f"{team}:{identifier}")
+        if not result_within_bounds(keys, call):
+            return None
         return CheckResult(tuple(keys), has_next is False)
 
 

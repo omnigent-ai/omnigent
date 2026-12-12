@@ -685,29 +685,21 @@ def _codex_layer_trusted(projects: Any, *candidates: Path | None) -> bool:
     return False
 
 
-def codex_server_names(
-    codex_home: Path,
-    cwd: Path,
-    config_overrides: Sequence[str],
-    unreadable: list[Path],
-    managed_enabled: list[str] | None = None,
-) -> set[str]:
-    """Read system and already-materialized profile MCPs, then trusted project, CLI and
-    managed layers. Paths of layers that exist but cannot be read go to *unreadable*,
-    and servers the managed layer sets ``enabled = true`` go to *managed_enabled*."""
-    config_path = codex_home / "config.toml"
-    config: dict[str, Any] = {}
-    if os.name == "posix":
-        _merge_tables(config, _read_codex_config(CODEX_SYSTEM_CONFIG_PATH, unreadable))
-    _merge_tables(config, _read_codex_config(config_path, unreadable))
-    cli = _codex_cli_overrides(config_overrides, config_path, unreadable)
-    discovery: dict[str, Any] = {}
-    _merge_tables(discovery, config)
-    _merge_tables(discovery, cli)
+def _codex_trusted_project_layers(
+    codex_home: Path, cwd: Path, discovery: Mapping[str, Any], unreadable: list[Path]
+) -> list[dict[str, Any]]:
+    """Read each trusted project layer applicable to ``cwd``, outermost first.
+
+    Trust and the project root are discovered exactly as ``codex_server_names`` does,
+    from the same merged *discovery* configuration. Paths of layers that exist but
+    cannot be read go to *unreadable*.
+    """
     markers = discovery.get("project_root_markers", [".git"])
     if not isinstance(markers, list) or any(not isinstance(marker, str) for marker in markers):
         _log_read_failure(
-            config_path, "InvalidProjectRootMarkers", event="mcp_disabled_codex_config_read_failed"
+            codex_home / "config.toml",
+            "InvalidProjectRootMarkers",
+            event="mcp_disabled_codex_config_read_failed",
         )
         markers = []
     directories = (cwd, *cwd.parents)
@@ -727,12 +719,65 @@ def codex_server_names(
     git_root = _canonical_git_root(cwd)
     projects = discovery.get("projects", {})
     layers = list(directories[: directories.index(root) + 1])
+    out: list[dict[str, Any]] = []
     for directory in reversed(layers):
         # Trust is checked per layer: a trusted cwd does not trust its parents.
         trusted = _codex_layer_trusted(projects, directory, root, git_root)
         project_home = directory / ".codex"
         if trusted and project_home.resolve() != codex_home.resolve():
-            _merge_tables(config, _read_codex_config(project_home / "config.toml", unreadable))
+            out.append(_read_codex_config(project_home / "config.toml", unreadable))
+    return out
+
+
+def _codex_server_names_in(config: Mapping[str, Any]) -> set[str]:
+    """The server names one parsed Codex config's ``[mcp_servers]`` table defines."""
+    servers = config.get("mcp_servers", {})
+    return (
+        {name for name, server in servers.items() if isinstance(server, dict)}
+        if isinstance(servers, dict)
+        else set()
+    )
+
+
+def codex_foreign_layer_servers(codex_home: Path, cwd: Path, unreadable: list[Path]) -> set[str]:
+    """MCP server names any applicable Codex layer besides the private home defines.
+
+    System, managed and trusted project layers can override or disable an entry the
+    private home also names, so their presence — not only a new name — leaves the
+    session's effective servers unresolvable from the private table.
+    """
+    names: set[str] = set()
+    if os.name == "posix":
+        for path in (CODEX_SYSTEM_CONFIG_PATH, CODEX_MANAGED_CONFIG_PATH):
+            names |= _codex_server_names_in(_read_codex_config(path, unreadable))
+    discovery: dict[str, Any] = {}
+    _merge_tables(discovery, _read_codex_config(codex_home / "config.toml", unreadable))
+    for layer in _codex_trusted_project_layers(codex_home, cwd, discovery, unreadable):
+        names |= _codex_server_names_in(layer)
+    return names
+
+
+def codex_server_names(
+    codex_home: Path,
+    cwd: Path,
+    config_overrides: Sequence[str],
+    unreadable: list[Path],
+    managed_enabled: list[str] | None = None,
+) -> set[str]:
+    """Read system and already-materialized profile MCPs, then trusted project, CLI and
+    managed layers. Paths of layers that exist but cannot be read go to *unreadable*,
+    and servers the managed layer sets ``enabled = true`` go to *managed_enabled*."""
+    config_path = codex_home / "config.toml"
+    config: dict[str, Any] = {}
+    if os.name == "posix":
+        _merge_tables(config, _read_codex_config(CODEX_SYSTEM_CONFIG_PATH, unreadable))
+    _merge_tables(config, _read_codex_config(config_path, unreadable))
+    cli = _codex_cli_overrides(config_overrides, config_path, unreadable)
+    discovery: dict[str, Any] = {}
+    _merge_tables(discovery, config)
+    _merge_tables(discovery, cli)
+    for layer in _codex_trusted_project_layers(codex_home, cwd, discovery, unreadable):
+        _merge_tables(config, layer)
     _merge_tables(config, cli)
     if os.name == "posix":
         managed = _read_codex_config(CODEX_MANAGED_CONFIG_PATH, unreadable)

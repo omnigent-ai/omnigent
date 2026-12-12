@@ -193,6 +193,7 @@ from omnigent.server.scheduled.telemetry import (
 )
 from omnigent.server.scheduled.trigger_check import (
     TRIGGER_CHECK_MAX_CALLS,
+    TRIGGER_CHECK_MAX_COMBINED_KEYS,
     TRIGGER_CHECK_MAX_HANDLED_PER_POLL,
     TRIGGER_CHECK_MAX_RECORDED_KEYS,
     TRIGGER_CHECK_MAX_TOOLS,
@@ -1048,6 +1049,10 @@ async def _run_trigger_check(
     # The owner registration is checked first, as a fire checks it before anything else.
     if await _owner_is_deleted(deps, task):
         return _inconclusive(task, "not_authorized")
+    # The owner's automations gate comes next, as in a fire: with it off, the check never
+    # reaches the conversation, the runner or the source, and the fire records its refusal.
+    if _automations_off_for_owner(deps, task):
+        return _inconclusive(task, "not_authorized")
     # Fire steps the check does not take: a proactive task has its own skip, and only the two
     # supported targets reach the continued-session path.
     if is_proactive_task(task) or task.execution_target not in (
@@ -1146,6 +1151,10 @@ async def _run_trigger_check(
             return _inconclusive(task, "result_unknown")
         parts.append(part)
     result = combine_results(parts)
+    if len(result.keys) > TRIGGER_CHECK_MAX_COMBINED_KEYS:
+        # The combined answer is larger than one check may read, so its later on-loop
+        # work stays bounded and this poll is sent without recording anything.
+        return _inconclusive(task, "result_unknown")
     handled = seen_keys(labels.get(seen_key), task.last_run_at, fingerprint)
     if decide_check(result, handled) == "nothing_new":
         if not _live_check_enabled(resolver, task, now):

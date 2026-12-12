@@ -740,23 +740,28 @@ def test_a_managed_config_keeps_exclusive_control_of_a_session_too(
     assert [server.summary["name"] for server in servers] == ["atlassian"]
 
 
-def test_a_cursor_session_includes_its_project_mcp_json(home, tmp_path) -> None:
-    _write_json(home / ".cursor" / "mcp.json", {"mcpServers": {}})
+def test_cursor_and_pi_sessions_decline(home, tmp_path) -> None:
+    # Their session configuration is merged or session-owned state this host inventory
+    # cannot see, so a check declines rather than read a partial set.
+    _write_json(home / ".cursor" / "mcp.json", {"mcpServers": {"github": _stdio()}})
     project = tmp_path / "project"
     _write_json(project / ".cursor" / "mcp.json", {"mcpServers": {"github": _stdio()}})
 
-    servers = mcp_inventory.session_configured_mcp_servers("cursor", project)
-
-    assert [server.summary["name"] for server in servers] == ["github"]
+    with pytest.raises(ValueError, match="no harness MCP configuration"):
+        mcp_inventory.session_configured_mcp_servers("cursor", project)
+    with pytest.raises(ValueError, match="no harness MCP configuration"):
+        mcp_inventory.session_configured_mcp_servers("pi-native", project)
 
 
 def test_sessions_of_other_harnesses_never_list_claude_servers(home, tmp_path) -> None:
     _write_json(home / ".claude.json", {"mcpServers": {"github": _stdio()}})
-    _write_json(home / ".cursor" / "mcp.json", {"mcpServers": {}})
+    _write_json(home / ".cursor" / "mcp.json", {"mcpServers": {"slack": _stdio()}})
 
-    servers = mcp_inventory.session_configured_mcp_servers("cursor", tmp_path)
+    servers = mcp_inventory.session_configured_mcp_servers("claude-native", tmp_path)
 
-    assert servers == []
+    # A Claude session reads only Claude's configuration; Cursor's server, which sits
+    # right beside it, never appears.
+    assert [server.summary["name"] for server in servers] == ["github"]
     with pytest.raises(ValueError):
         mcp_inventory.session_configured_mcp_servers("openai-agents", tmp_path)
 
@@ -768,3 +773,46 @@ def test_a_claude_session_refuses_an_unreadable_project_layer(home, tmp_path) ->
 
     with pytest.raises(ValueError, match="unreadable harness MCP layer"):
         mcp_inventory.session_configured_mcp_servers("claude-native", project)
+
+
+def _install_plugin(home: Path, key: str, servers: dict[str, object]) -> Path:
+    """Install one plugin whose manifest declares *servers*, under an isolated home."""
+    name = key.split("@", 1)[0]
+    install = home / ".claude" / "plugins" / name
+    (install / ".claude-plugin").mkdir(parents=True)
+    (install / ".claude-plugin" / "plugin.json").write_text(json.dumps({"mcpServers": servers}))
+    plugins = home / ".claude" / "plugins"
+    (plugins / "installed_plugins.json").write_text(
+        json.dumps({"plugins": {key: [{"scope": "user", "installPath": str(install)}]}})
+    )
+    return install
+
+
+def test_a_claude_session_applies_project_plugin_settings(home, tmp_path) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    _install_plugin(home, "tools@local", {"github": _stdio()})
+    (home / ".claude" / "settings.json").write_text(
+        json.dumps({"enabledPlugins": {"tools@local": True}})
+    )
+
+    listed = mcp_inventory.session_configured_mcp_servers("claude-native", project)
+    assert [server.summary["name"] for server in listed] == ["github"]
+
+    # The project tier overrides the user's enablement in both directions.
+    (project / ".claude").mkdir()
+    (project / ".claude" / "settings.local.json").write_text(
+        json.dumps({"enabledPlugins": {"tools@local": False}})
+    )
+    listed = mcp_inventory.session_configured_mcp_servers("claude-native", project)
+    assert [server.summary["name"] for server in listed] == []
+
+    (project / ".claude" / "settings.local.json").unlink()
+    (home / ".claude" / "settings.json").write_text(
+        json.dumps({"enabledPlugins": {"tools@local": False}})
+    )
+    (project / ".claude" / "settings.json").write_text(
+        json.dumps({"enabledPlugins": {"tools@local": True}})
+    )
+    listed = mcp_inventory.session_configured_mcp_servers("claude-native", project)
+    assert [server.summary["name"] for server in listed] == ["github"]

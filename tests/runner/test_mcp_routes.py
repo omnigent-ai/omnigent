@@ -119,10 +119,10 @@ class Harness:
         mcp_manager: _FakeMcpManager | None = None,
         process_manager: _FakeProcessManager | None = None,
         spec_resolver: object | None = None,
-        harness_name: str | None = "claude-sdk",
         runtime_cwd: Path | None = Path("/tmp/runtime-cwd"),
     ) -> None:
         self.app = FastAPI()
+        self.harness_overrides: dict[str, str | None] = {}
         self.mcp_manager = mcp_manager
         self.spec_cache: dict[str, Any] = {}
         self.resolved_spec: AgentSpec | None = None
@@ -158,6 +158,17 @@ class Harness:
         async def _runtime_cwd(session_id: str) -> Path | None:
             return runtime_cwd
 
+        def _harness_name(session_id: str) -> str | None:
+            # The production resolution path: a routed override wins, else the session
+            # spec's executor harness, read from the shared spec cache.
+            override = self.harness_overrides.get(session_id)
+            if override and override != "auto":
+                return override
+            entry = self.spec_cache.get(session_id)
+            if entry is None:
+                return None
+            return entry.executor.config.get("harness") or entry.executor.type
+
         async def _explicit_workspace(session_id: str) -> Path | None:
             return Path("/tmp/session-workspace")
 
@@ -170,7 +181,7 @@ class Harness:
             _resolve_session_spec_entry=_resolve_entry,
             _session_agent_ids=self.agent_ids,
             _session_async_tasks=self.async_tasks,
-            _session_harness_name=lambda sid: harness_name,
+            _session_harness_name=_harness_name,
             _session_inboxes=self.inboxes,
             _session_runtime_cwd=_runtime_cwd,
             _session_explicit_workspace=_explicit_workspace,
@@ -457,7 +468,7 @@ async def test_builtin_tool_dispatch_passes_session_context(
 
     monkeypatch.setattr("omnigent.runner.tool_dispatch.execute_tool", _execute_tool)
     h = Harness()
-    spec = _spec()
+    spec = _spec(config={"harness": "claude-sdk"})
     h.spec_cache[SESSION] = ResolvedSpec(spec=spec, workdir=Path("/tmp/bundle"))
     status, body = await h.execute(_call("sys_files_list", arguments={"path": "."}))
     assert status == 200
@@ -686,6 +697,7 @@ async def test_a_harness_listing_and_call_serve_one_check(
         json.dumps({"mcpServers": {"github": harness_stub.entry()}})
     )
     h = Harness(runtime_cwd=tmp_path)
+    h.spec_cache[SESSION] = _spec(config={"harness": "claude-native"})
     _, listed = await h.execute({"method": "tools/list", "harness_tools": {"source": "github"}})
     _, called = await h.execute(
         {
@@ -729,7 +741,8 @@ async def test_a_codex_session_journey_serves_its_private_home(
         f'args = ["-I", "{entry["args"][1]}"]\n[mcp_servers.github.env]\n{env_lines}\n'
     )
     (codex_home / "config.toml").write_text(config)
-    h = Harness(harness_name="codex-native", runtime_cwd=tmp_path)
+    h = Harness(runtime_cwd=tmp_path)
+    h.spec_cache[SESSION] = _spec(config={"harness": "codex-native"})
     _, listed = await h.execute({"method": "tools/list", "harness_tools": {"source": "github"}})
     _, called = await h.execute(
         {
@@ -757,6 +770,7 @@ async def test_a_failing_external_server_is_reported_not_leaked(
         json.dumps({"mcpServers": {"github": {"command": "/bin/sh", "args": ["-c", "exit 1"]}}})
     )
     h = Harness(runtime_cwd=tmp_path)
+    h.spec_cache[SESSION] = _spec(config={"harness": "claude-sdk"})
     status, listed = await h.execute(
         {"method": "tools/list", "harness_tools": {"source": "github"}}
     )

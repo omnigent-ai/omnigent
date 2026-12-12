@@ -179,7 +179,10 @@ def _claude_servers(
     if cwd is not None:
         out += _claude_project_config_servers(data, cwd, unreadable)
     ctx = SkillSourceContext(
-        roots=(),
+        # A session resolves its plugins with the project's settings tiers in scope:
+        # roots carry <workspace>/.claude/settings(.local).json, whose enabledPlugins
+        # overrides the user's, exactly as the launch's discovery does.
+        roots=(cwd,) if cwd is not None else (),
         home=home,
         skills_filter="all",
         bundle_dir=None,
@@ -283,67 +286,36 @@ def session_codex_servers(codex_home: Path, cwd: Path) -> list[ConfiguredMcpServ
     caller's to apply, as they are derived from the shared saved-disable decisions.
 
     :raises ValueError: When the home's configuration cannot be resolved: no private
-        home yet, an unreadable or unparsable config, or a layer beyond the private
-        table (trusted project or managed) also defining servers the caller cannot
-        configure.
+        home yet, an unreadable or unparsable config, or any other applicable layer
+        (system, trusted project, managed) also defining MCP entries — such a layer can
+        override or disable an entry the private table names, so the private reading
+        alone cannot stand in for the session's effective set.
     """
-    from omnigent.mcp_disabled_servers import codex_server_names
+    from omnigent.mcp_disabled_servers import codex_foreign_layer_servers
 
     config = _read_codex_home_config(codex_home / "config.toml", "codex session")
     if config is None:
         raise ValueError(f"the session's Codex home has no readable config: {codex_home}")
-    servers = _codex_servers_in(config)
-    configured = {server.summary["name"] for server in servers}
     unreadable: list[Path] = []
-    names = codex_server_names(codex_home, cwd, (), unreadable)
+    foreign = codex_foreign_layer_servers(codex_home, cwd, unreadable) - {OMNIGENT_RELAY_SERVER}
     if unreadable:
         raise ValueError(f"an unreadable Codex layer: {unreadable[0]}")
-    beyond = sorted(
-        name for name in names if name not in configured and name != OMNIGENT_RELAY_SERVER
-    )
-    if beyond:
-        raise ValueError(f"Codex layers beyond the session home also define servers: {beyond[0]}")
-    return servers
+    if foreign:
+        raise ValueError(
+            f"Codex layers beyond the session home also define servers: {sorted(foreign)[0]}"
+        )
+    return _codex_servers_in(config)
 
 
-def _cursor_servers(
-    home: Path, cwd: Path | None = None, unreadable: list[Path] | None = None
-) -> list[ConfiguredMcpServer]:
-    """Global ``~/.cursor/mcp.json``, shared by the Cursor app and ``cursor-agent``.
-
-    With ``cwd``, the project ``mcp.json`` of the launch directory and its Git root is
-    included, as ``cursor-agent`` reads it there. Existing-but-unreadable layers are
-    collected into ``unreadable`` when given, as in the Claude readers.
-    """
-
-    def in_config(data: Mapping[str, object] | None) -> list[ConfiguredMcpServer]:
-        return [
-            ConfiguredMcpServer(summary, config)
-            for name, config in _servers_in(data).items()
-            if isinstance(config, Mapping)
-            and (summary := _summary(name, config, "cursor")) is not None
-        ]
-
-    def read(path: Path, label: str) -> Mapping[str, object] | None:
-        data = _read_config(path, label)
-        if data is None and unreadable is not None and path.exists():
-            unreadable.append(path)
-        return data
-
-    out = in_config(read(home / ".cursor" / "mcp.json", "cursor"))
-    for directory in _cursor_project_directories(cwd):
-        out += in_config(read(directory / ".cursor" / "mcp.json", "cursor project"))
-    return out
-
-
-def _cursor_project_directories(cwd: Path | None) -> tuple[Path, ...]:
-    """The launch directory and its Git root, where Cursor reads a project ``mcp.json``."""
-    if cwd is None:
-        return ()
-    git_root = next(
-        (directory for directory in (cwd, *cwd.parents) if (directory / ".git").exists()), cwd
-    )
-    return tuple(dict.fromkeys((cwd, git_root)))
+def _cursor_servers(home: Path) -> list[ConfiguredMcpServer]:
+    """Global ``~/.cursor/mcp.json``, shared by the Cursor app and ``cursor-agent``."""
+    data = _read_config(home / ".cursor" / "mcp.json", "cursor")
+    return [
+        ConfiguredMcpServer(summary, config)
+        for name, config in _servers_in(data).items()
+        if isinstance(config, Mapping)
+        and (summary := _summary(name, config, "cursor")) is not None
+    ]
 
 
 def _pi_servers(env: Mapping[str, str]) -> list[ConfiguredMcpServer]:
@@ -384,19 +356,16 @@ def configured_mcp_servers() -> list[ConfiguredMcpServer]:
     return out
 
 
-#: Canonical executor ids whose sessions load harness-configured MCP servers, by the
-#: inventory key that holds them. Codex is here for completeness only: a session's
-#: effective Codex configuration is private to that session (see
-#: :func:`session_configured_mcp_servers`).
+#: Canonical executor ids whose sessions this inventory resolves, by the inventory key
+#: that holds them. Claude reads its user and project layers; a native Codex session
+#: reads its private per-session home. Other harnesses (Cursor, Pi) keep their session
+#: configuration in merged or session-owned state this host inventory cannot see, so
+#: their sessions decline rather than read a partial set.
 SESSION_MCP_HARNESSES: dict[str, str] = {
     "claude-native": "claude",
     "claude-sdk": "claude",
     "codex-native": "codex",
     "codex": "codex",
-    "cursor": "cursor",
-    "cursor-native": "cursor",
-    "pi": "pi",
-    "pi-native": "pi",
 }
 
 
@@ -405,14 +374,14 @@ def session_configured_mcp_servers(
 ) -> list[ConfiguredMcpServer]:
     """The harness-configured servers one session of ``executor`` working in ``cwd`` loads.
 
-    The user-level layers of :func:`configured_mcp_servers` plus the project layers the
-    harness itself reads at ``cwd`` (Claude's project ``.mcp.json`` and per-project user
-    entries; Cursor's project ``mcp.json``). A Codex-native session reads the servers its
-    private ``CODEX_HOME`` materialized instead; pass it as ``codex_home``. Managed
-    Claude config keeps exclusive control, and ``enabled: false`` entries stay out, as in
-    the user-level inventory. The same server named in two layers appears twice, so a
-    caller that needs one authoritative entry per name treats the duplication as unusable
-    rather than picking one.
+    The user-level layers of :func:`configured_mcp_servers` plus the project layers
+    Claude itself reads at ``cwd`` (project ``.mcp.json``, per-project user entries and
+    the project settings that gate plugins). A Codex-native session reads the servers
+    its private ``CODEX_HOME`` materialized instead; pass it as ``codex_home``. Managed
+    Claude config keeps exclusive control, and ``enabled: false`` entries stay out, as
+    in the user-level inventory. The same server named in two layers appears twice, so
+    a caller that needs one authoritative entry per name treats the duplication as
+    unusable rather than picking one.
 
     :raises ValueError: When the session's own configuration cannot be resolved: an
         executor whose harness this inventory does not read (it may still configure
@@ -434,12 +403,7 @@ def session_configured_mcp_servers(
         raise ValueError(f"the session's working directory is unknown for harness {key!r}")
     home = Path.home()
     unreadable: list[Path] = []
-    if key == "claude":
-        servers = _claude_servers(home, os.environ, cwd, unreadable=unreadable)
-    elif key == "cursor":
-        servers = _cursor_servers(home, cwd, unreadable=unreadable)
-    else:
-        servers = _pi_servers(os.environ)
+    servers = _claude_servers(home, os.environ, cwd, unreadable=unreadable)
     if unreadable:
         # A layer that exists but cannot be read could hold any server, so the listing
         # refuses rather than silently omitting it.

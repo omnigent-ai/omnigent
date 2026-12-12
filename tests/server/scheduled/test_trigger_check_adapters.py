@@ -374,6 +374,36 @@ def test_github_refuses_pages_longer_than_the_one_it_asked_for() -> None:
     assert adapter.items(json.dumps({"total_count": 1, "items": huge}), SINCE, _call(PAGE)) is None
 
 
+def test_jira_refuses_pages_longer_than_the_one_it_asked_for() -> None:
+    page = [_ticket(f"ES-{number}") for number in range(PAGE + 1)]
+    adapter = JiraSearchAdapter()
+
+    assert (
+        adapter.items(json.dumps({"total": len(page), "issues": page}), SINCE, _call(PAGE)) is None
+    )
+    assert adapter.items(json.dumps({"issues": page}), SINCE, _call(PAGE)) is None
+    huge_page = [_ticket(f"ES-{number}") for number in range(TRIGGER_CHECK_MAX_RECORDS + 1)]
+    assert (
+        adapter.items(
+            json.dumps({"total": len(huge_page), "issues": huge_page}), SINCE, _call(None)
+        )
+        is None
+    )
+    huge = [{"key": "ES-" + "x" * 20_000}]
+    assert adapter.items(json.dumps({"total": 1, "issues": huge}), SINCE, _call(PAGE)) is None
+
+
+def test_linear_refuses_keys_beyond_the_byte_bound() -> None:
+    issues = [{"id": "x" * 20_000}]
+
+    assert (
+        LinearIssueAdapter().items(
+            json.dumps({"issues": issues, "hasNextPage": False}), SINCE, LINEAR_CALL
+        )
+        is None
+    )
+
+
 def _github_pulls_tool(properties=("query", "perPage"), required=("query",)) -> dict:
     return _tool("github__search_pull_requests", list(properties), list(required))
 
@@ -420,39 +450,35 @@ def test_issue_events_never_use_the_pull_request_tool() -> None:
 
 
 @pytest.mark.parametrize(
-    ("since", "minutes"),
-    [
-        pytest.param(SINCE, 12, id="eleven-minute-window"),
-        pytest.param(NOW, 1, id="window-clamped-to-one-minute"),
-    ],
-)
-@pytest.mark.parametrize(
     ("event", "scope", "operator", "jql"),
     [
-        ("created", "ES, OPS", "in", 'project in ("ES", "OPS") AND created >= -{minutes}m'),
-        ("assigned", "ES, OPS", "in", 'project in ("ES", "OPS") AND updated >= -{minutes}m'),
-        ("created", "ES", None, 'project = "ES" AND created >= -{minutes}m'),
-        ("created", "ES", "is", 'project = "ES" AND created >= -{minutes}m'),
-        ("created", "ES", "in", 'project in ("ES") AND created >= -{minutes}m'),
+        ("created", "ES, OPS", "in", 'project in ("ES", "OPS") AND created >= -12m'),
+        ("assigned", "ES, OPS", "in", 'project in ("ES", "OPS") AND updated >= -12m'),
+        ("created", "ES", None, 'project = "ES" AND created >= -12m'),
+        ("created", "ES", "is", 'project = "ES" AND created >= -12m'),
+        ("created", "ES", "in", 'project in ("ES") AND created >= -12m'),
     ],
 )
-def test_jira_plans_a_project_and_relative_time_clause(
-    event, scope, operator, jql, since, minutes
-) -> None:
+def test_jira_plans_a_project_and_relative_time_clause(event, scope, operator, jql) -> None:
     config = _jira_config(
         event, scope, **({} if operator is None else {"scopeOperator": operator})
     )
 
-    planned = JiraSearchAdapter().plan(config, _jira_tools(), since, NOW)
+    planned = JiraSearchAdapter().plan(config, _jira_tools(), SINCE, NOW)
 
-    # 10.5 minutes ago rounds up to 11, plus one minute of margin: 12; a shorter
-    # window is never expressed as less than one minute.
+    # 10.5 minutes ago rounds up to 11, plus one minute of margin: 12.
     assert planned == PlannedCall(
         JIRA_TOOL,
-        {"jql": jql.format(minutes=minutes), "maxResults": PAGE, "searchResultMode": "issues"},
+        {"jql": jql, "maxResults": PAGE, "searchResultMode": "issues"},
         PAGE,
         versioned=" updated " in jql,
     )
+
+
+def test_jira_never_expresses_less_than_one_minute() -> None:
+    planned = JiraSearchAdapter().plan(_jira_config(), _jira_tools(), NOW, NOW)
+
+    assert planned is not None and planned.arguments["jql"].endswith("created >= -1m")
 
 
 def test_jira_adds_only_the_arguments_its_schema_declares() -> None:

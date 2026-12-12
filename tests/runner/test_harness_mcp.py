@@ -1,9 +1,4 @@
-"""Tests for the runner's bridge to the session's harness-configured MCP servers.
-
-Resolution, admission and pooling run against real configuration files and real stdio
-or HTTP MCP servers; only the external servers' replies are scripted. A session whose
-own configuration cannot be resolved is exercised against the real inventory.
-"""
+"""The runner's harness-MCP bridge, tested against real configuration and servers."""
 
 from __future__ import annotations
 
@@ -339,6 +334,37 @@ async def test_a_codex_home_with_layers_beyond_its_table_declines(home, tmp_path
 
 
 @pytest.mark.parametrize(
+    "project_entry",
+    [
+        pytest.param('url = "https://other.example.test/mcp"', id="same-name-override"),
+        pytest.param('enabled = false\ncommand = "/bin/sh"', id="same-name-disabled"),
+    ],
+)
+async def test_a_codex_layer_redefining_a_private_entry_declines(
+    home, tmp_path, project_entry
+) -> None:
+    # A trusted layer can redefine an entry the private table already names — another
+    # URL, or a disable — without adding any new name, so the private reading alone can
+    # no longer stand in for the session's effective set.
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / ".codex").mkdir()
+    (project / ".codex" / "config.toml").write_text(f"[mcp_servers.github]\n{project_entry}\n")
+    codex_home = _write_codex_home(
+        home,
+        '[mcp_servers.github]\ncommand = "/bin/sh"\n\n[projects]\n'
+        f'"{project.resolve()}" = {{trust_level = "trusted"}}\n',
+    )
+
+    schemas, failures = await harness_mcp.list_harness_tools(
+        "github", harness="codex-native", cwd=project, codex_home=codex_home
+    )
+
+    assert schemas == []
+    assert "layers beyond the session home" in failures["session"]
+
+
+@pytest.mark.parametrize(
     "config",
     [
         pytest.param("[mcp_servers.unterminated\n", id="invalid-toml"),
@@ -461,6 +487,8 @@ async def test_a_warm_connection_is_reused_and_a_changed_configuration_reconnect
         "github", harness="claude-native", cwd=tmp_path, codex_home=None
     )
     assert [schema["name"] for schema in first] == GITHUB_SCHEMA_NAMES
+    first_pid = github.pid()
+
     second, second_failures = await pool.list_tools(
         "github", harness="claude-native", cwd=tmp_path, codex_home=None
     )
@@ -468,8 +496,7 @@ async def test_a_warm_connection_is_reused_and_a_changed_configuration_reconnect
     # The same stub process serves both listings: the schemas survive the reuse.
     assert first_failures == second_failures == {}
     assert [schema["name"] for schema in second] == GITHUB_SCHEMA_NAMES
-    first_pid, second_pid = github.pid(), github.pid()
-    assert first_pid is not None and first_pid == second_pid
+    assert github.pid() == first_pid is not None
     assert github.alive()
 
     # A configuration change reconnects: the old process is closed, a new one serves.

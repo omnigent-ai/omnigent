@@ -26,7 +26,7 @@ import os
 import time
 from collections.abc import Mapping
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -192,6 +192,18 @@ class _PoolEntry:
     last_used: float
 
 
+@dataclass
+class _KeyGate:
+    """The per-key serialization point, with the waiters currently holding a path to it.
+
+    A gate with no waiters and no entry is dead: reclaiming it then cannot race a waiter,
+    because a waiter counts itself before it looks the gate up, with no await between.
+    """
+
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    waiters: int = 0
+
+
 class HarnessMcpPool:
     """Warm connections to harness MCP servers, keyed by effective configuration.
 
@@ -202,8 +214,17 @@ class HarnessMcpPool:
 
     def __init__(self) -> None:
         self._entries: dict[str, _PoolEntry] = {}
-        self._locks: dict[str, asyncio.Lock] = {}
+        self._gates: dict[str, _KeyGate] = {}
         self._retire_loop: asyncio.Task[None] | None = None
+
+    def _reclaim_gate(self, key: str, gate: _KeyGate) -> None:
+        """Drop a dead key's gate: no waiter, no entry, so nothing can still need it.
+
+        A waiter counts itself before it looks the gate up, with no ``await`` between,
+        so ``waiters == 0`` on this loop means no coroutine holds a path to it.
+        """
+        if gate.waiters == 0 and key not in self._entries and self._gates.get(key) is gate:
+            del self._gates[key]
 
     async def _connection(self, resolved: _ResolvedServer) -> _PoolEntry:
         """The warm entry for ``resolved``, connecting once under a per-server lock.
@@ -213,26 +234,31 @@ class HarnessMcpPool:
         is released rather than held by cleanup that never completes.
         """
         key = resolved.cache_key
-        lock = self._locks.setdefault(key, asyncio.Lock())
-        async with lock:
-            entry = self._entries.get(key)
-            if entry is None:
-                connection = McpServerConnection(
-                    resolved.config, cwd=resolved.cwd, http_transport=resolved.transport
-                )
-                try:
-                    async with asyncio.timeout(CALL_TIMEOUT_SECONDS):
-                        tools = await connection.connect()
-                except BaseException:
-                    # Abandoning, not closing: a transport stuck in initialize never
-                    # observes close's event, and waiting for it would hold this lock.
-                    await _close_quietly(connection)
-                    raise
-                entry = _PoolEntry(connection, tools, time.monotonic())
-                self._entries[key] = entry
-                self._ensure_retire_loop()
-            entry.last_used = time.monotonic()
-            return entry
+        gate = self._gates.setdefault(key, _KeyGate())
+        gate.waiters += 1
+        try:
+            async with gate.lock:
+                entry = self._entries.get(key)
+                if entry is None:
+                    connection = McpServerConnection(
+                        resolved.config, cwd=resolved.cwd, http_transport=resolved.transport
+                    )
+                    try:
+                        async with asyncio.timeout(CALL_TIMEOUT_SECONDS):
+                            tools = await connection.connect()
+                    except BaseException:
+                        # Abandoning, not closing: a transport stuck in initialize never
+                        # observes close's event, and waiting for it would hold this lock.
+                        await _close_quietly(connection)
+                        raise
+                    entry = _PoolEntry(connection, tools, time.monotonic())
+                    self._entries[key] = entry
+                    self._ensure_retire_loop()
+                entry.last_used = time.monotonic()
+                return entry
+        finally:
+            gate.waiters -= 1
+            self._reclaim_gate(key, gate)
 
     def _ensure_retire_loop(self) -> None:
         """Start the idle-retirement loop when the first connection becomes warm."""
@@ -248,6 +274,9 @@ class HarnessMcpPool:
                 if now - entry.last_used > CONNECTION_IDLE_SECONDS:
                     del self._entries[key]
                     await _close_quietly(entry.connection)
+                    gate = self._gates.get(key)
+                    if gate is not None:
+                        self._reclaim_gate(key, gate)
 
     async def list_tools(
         self, source: str, *, harness: str | None, cwd: Path | None, codex_home: Path | None
@@ -305,6 +334,7 @@ class HarnessMcpPool:
                 await loop
         entries = list(self._entries.values())
         self._entries.clear()
+        self._gates.clear()
         for entry in entries:
             await _close_quietly(entry.connection)
 
