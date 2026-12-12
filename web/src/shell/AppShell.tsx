@@ -44,7 +44,11 @@ import { ShellCommandContext, ShellCommandDraftContext } from "./ShellCommandCon
 import { useSplitOnScreen } from "./chatPaneToolbarHost";
 import { ChatPaneStrip } from "./ChatPaneStrip";
 import { usePanesView } from "./panesViewGate";
-import { useFloatingPanes, useFloatingPanesShown } from "./useFloatingPanes";
+import {
+  useFloatingLayoutShown,
+  useFloatingPanes,
+  useFloatingPanesShown,
+} from "./useFloatingPanes";
 import {
   Outlet,
   useLocation,
@@ -694,6 +698,7 @@ function AppShellImpl() {
   const pullRequestsV2 = usePullRequestsV2();
   const floatingPanes = useFloatingPanes();
   const floatingPanesShown = useFloatingPanesShown();
+  const floatingLayoutShown = useFloatingLayoutShown();
   const panesView = usePanesView();
   // The panes view shows the incoming session's panes from the store's switch, before the route
   // commits; its column switches with them, so they never paint in the outgoing session's card.
@@ -3893,9 +3898,9 @@ function AppShellImpl() {
                     hasRailContent={hasRailContent}
                     rightPanelOpen={rightPanelOpen}
                     onToggleRightPanel={toggleRightPanel}
-                    // The floating tabs sidebar collapses from its own corner button, where the toggle sits.
+                    // In the floating design the tabs sidebar collapses from its own corner button, where the toggle sits.
                     rightPanelCollapsesItself={rightPanelCollapsesItself({
-                      floatingPanesShown,
+                      floatingLayoutShown,
                       tabsSidebar,
                       tabsInDrawer,
                       rightPanelOpen,
