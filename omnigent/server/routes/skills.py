@@ -210,13 +210,16 @@ def create_skills_router(
             # Framework skills come last, as in resolve_session_skills; the menu lists
             # only those people invoke.
             listed = reserved | {skill.name for skill in skills}
+            # Reads and parses the bundled skill files, so off the event loop.
+            bundled = await asyncio.to_thread(
+                framework_skills,
+                framework_spec,
+                workflows_enabled=workflows_enabled,
+                session_triggers_enabled=session_triggers_enabled,
+            )
             skills += [
                 SkillSummary(name=skill.name, description=skill.description)
-                for skill in framework_skills(
-                    framework_spec,
-                    workflows_enabled=workflows_enabled,
-                    session_triggers_enabled=session_triggers_enabled,
-                )
+                for skill in bundled
                 if skill.user_invocable and skill.name not in listed
             ]
         return SkillsResponse(skills=skills, warnings=result.warnings)
