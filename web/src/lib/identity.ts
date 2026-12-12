@@ -862,7 +862,7 @@ async function waitWithinBudget(
 }
 
 /** Resolve after `ms`, or as soon as one of `signals` aborts. */
-function waitUnlessAborted(
+export function waitUnlessAborted(
   ms: number,
   signals: readonly (AbortSignal | null | undefined)[],
 ): Promise<void> {

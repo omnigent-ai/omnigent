@@ -4576,7 +4576,7 @@
         "type": "object"
       },
       "HostModelOptionsResponse": {
-        "description": "Pre-launch model choices resolved by a host harness.\n\n`error` carries the host's reason for an empty catalog \u2014 a probe that\nfailed on the host is not a transport failure, so the request still\nsucceeds and the picker can say WHY it is empty instead of a generic\n\"Models unavailable\".",
+        "description": "Pre-launch model choices resolved by a host harness.\n\nA host that answers without a catalog is not a gateway failure: `status`\nsays why there are no rows and `error` says it in words for the picker.",
         "properties": {
           "error": {
             "anyOf": [
@@ -4597,12 +4597,50 @@
             "title": "Models",
             "type": "array"
           },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Machine-readable cause when there are no rows, e.g. `\"probe_timeout\"`, `\"probe_failed\"`, `\"probe_pending\"` or `\"unsupported_harness\"`.",
+            "title": "Reason"
+          },
+          "retry_after_s": {
+            "anyOf": [
+              {
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "When asking again could get a different answer, e.g. `5.0` while the check runs or the host's failure backoff.",
+            "title": "Retry After S"
+          },
           "routable_models": {
             "items": {
               "type": "string"
             },
             "title": "Routable Models",
             "type": "array"
+          },
+          "status": {
+            "default": "ready",
+            "description": "`\"ready\"` with rows; `\"empty\"` when the harness lists none; `\"pending\"` while the host's model check still runs; `\"unavailable\"` when the check failed; `\"unsupported\"` when the harness has no catalog to list before launch.",
+            "enum": [
+              "ready",
+              "empty",
+              "pending",
+              "unavailable",
+              "unsupported"
+            ],
+            "title": "Status",
+            "type": "string"
           }
         },
         "required": [
@@ -20459,7 +20497,7 @@
     },
     "/v1/hosts/{host_id}/harnesses/{harness}/model-options": {
       "get": {
-        "description": "Return pre-launch model choices resolved by the selected host.\n\nA preview of the host's ambient default catalog, not a binding\nsnapshot: launch re-resolves with the session's agent spec, and the\nin-session picker reflects that launch snapshot once the runner is up.\n\n**Raises**\n\n- `HTTPException` \u2014 404 when the host is unknown, 403 when not the owner, 409 when offline or the host daemon is too old to list model options, 502 on host-side failure, 504 on timeout.",
+        "description": "Return pre-launch model choices resolved by the selected host.\n\nA preview of the host's ambient default catalog, not a binding\nsnapshot: launch re-resolves with the session's agent spec, and the\nin-session picker reflects that launch snapshot once the runner is up.\nA host that answers without a catalog gets a 200 whose `status` and\n`error` say why; `refresh` asks the host to run its check again now.\n\n**Raises**\n\n- `HTTPException` \u2014 404 when the host is unknown, 403 when not the owner, 409 when offline or the host daemon is too old to list model options, 502 when the host connection drops or its answer is not understood, 504 when the host does not answer in time.",
         "operationId": "get_host_model_options_v1_hosts__host_id__harnesses__harness__model_options_get",
         "parameters": [
           {
@@ -20478,6 +20516,16 @@
             "schema": {
               "title": "Harness",
               "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "refresh",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Refresh",
+              "type": "boolean"
             }
           }
         ],

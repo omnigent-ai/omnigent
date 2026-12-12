@@ -1491,10 +1491,19 @@ class HostFsResultFrame:
 
 @dataclass
 class HostModelOptionsFrame:
-    """Server → host: resolve pre-launch model choices for a harness."""
+    """Server → host: resolve pre-launch model choices for a harness.
+
+    :param refresh: Re-run the harness's model check now, even while a recent
+        failure is backing off. Older hosts ignore it.
+    :param accepts_pending: The server reads a ``failed`` answer's ``reason``,
+        so the host may answer "still checking" before its check finishes.
+        Older servers omit it and get the answer once the check is done.
+    """
 
     request_id: str
     harness: str
+    refresh: bool = False
+    accepts_pending: bool = False
 
 
 @dataclass
@@ -1507,6 +1516,11 @@ class HostModelOptionsResultFrame:
         including generations no picker row names — launchable exactly
         (``--model``) even without a row, so a router may pick one.
         Empty when the harness cannot enumerate its endpoint.
+    :param reason: Why a ``failed`` lookup has no catalog, e.g.
+        ``"probe_pending"``, ``"probe_timeout"``, ``"probe_failed"`` or
+        ``"unsupported_harness"``. ``None`` from older hosts.
+    :param retry_after_s: When a lookup is worth repeating, e.g. ``5.0`` while
+        the model check still runs. ``None`` when not stated.
     """
 
     request_id: str
@@ -1514,6 +1528,8 @@ class HostModelOptionsResultFrame:
     models: list[_JsonObject] = field(default_factory=list)
     error: str | None = None
     routable_models: list[str] = field(default_factory=list)
+    reason: str | None = None
+    retry_after_s: float | None = None
 
 
 @dataclass
@@ -2730,24 +2746,30 @@ def encode_host_frame(frame: HostFrame) -> str:
             }
         )
     if isinstance(frame, HostModelOptionsFrame):
-        return _encode_payload(
-            {
-                "kind": HostFrameKind.MODEL_OPTIONS.value,
-                "request_id": frame.request_id,
-                "harness": frame.harness,
-            }
-        )
+        options_request: _JsonObject = {
+            "kind": HostFrameKind.MODEL_OPTIONS.value,
+            "request_id": frame.request_id,
+            "harness": frame.harness,
+        }
+        if frame.refresh:
+            options_request["refresh"] = True
+        if frame.accepts_pending:
+            options_request["accepts_pending"] = True
+        return _encode_payload(options_request)
     if isinstance(frame, HostModelOptionsResultFrame):
-        return _encode_payload(
-            {
-                "kind": HostFrameKind.MODEL_OPTIONS_RESULT.value,
-                "request_id": frame.request_id,
-                "status": frame.status,
-                "models": frame.models,
-                "error": frame.error,
-                "routable_models": frame.routable_models,
-            }
-        )
+        options_result: _JsonObject = {
+            "kind": HostFrameKind.MODEL_OPTIONS_RESULT.value,
+            "request_id": frame.request_id,
+            "status": frame.status,
+            "models": frame.models,
+            "error": frame.error,
+            "routable_models": frame.routable_models,
+        }
+        if frame.reason is not None:
+            options_result["reason"] = frame.reason
+        if frame.retry_after_s is not None:
+            options_result["retry_after_s"] = frame.retry_after_s
+        return _encode_payload(options_result)
     if isinstance(frame, HostSkillsFrame):
         return _encode_payload(
             {
@@ -4353,6 +4375,8 @@ def _decode_model_options(msg: _JsonObject) -> HostModelOptionsFrame:
     return HostModelOptionsFrame(
         request_id=_required_str(msg, "request_id"),
         harness=_required_str(msg, "harness"),
+        refresh=_optional_bool(msg, "refresh"),
+        accepts_pending=_optional_bool(msg, "accepts_pending"),
     )
 
 
@@ -4372,6 +4396,8 @@ def _decode_model_options_result(msg: _JsonObject) -> HostModelOptionsResultFram
         models=models,
         error=_optional_nullable_str(msg, "error"),
         routable_models=routable,
+        reason=_optional_nullable_str(msg, "reason"),
+        retry_after_s=_optional_positive_float(msg, "retry_after_s"),
     )
 
 

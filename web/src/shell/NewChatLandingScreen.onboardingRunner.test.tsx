@@ -66,6 +66,8 @@ vi.mock("@/lib/identity", () => ({
 vi.mock("@/hooks/useHosts", () => ({
   useHostFileMentions: () => null,
   useHosts: vi.fn(),
+  HostModelCatalogUnavailable: class HostModelCatalogUnavailable extends Error {},
+  useRetryHostModelCheck: () => () => {},
   useHostModelOptions: vi.fn(() => ({ data: [] })),
   useInstallHarness: vi.fn(() => ({ mutate: vi.fn(), isPending: false })),
   useInstallingHarnesses: vi.fn(() => new Set<string>()),

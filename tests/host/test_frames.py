@@ -812,6 +812,43 @@ def test_model_options_frames_round_trip() -> None:
         "system.ai.claude-opus-5",
         "system.ai.claude-opus-4-8",
     ]
+    # A forced re-check and a failed lookup's reason cross the tunnel; older peers omit both.
+    forced = decode_host_frame(
+        encode_host_frame(
+            HostModelOptionsFrame(request_id="req_models", harness="claude-native", refresh=True)
+        )
+    )
+    assert forced == HostModelOptionsFrame(
+        request_id="req_models", harness="claude-native", refresh=True
+    )
+    plain_wire = encode_host_frame(
+        HostModelOptionsFrame(request_id="req_models", harness="claude-native")
+    )
+    assert {"refresh", "accepts_pending"}.isdisjoint(json.loads(plain_wire))
+    newer_server = decode_host_frame(
+        encode_host_frame(
+            HostModelOptionsFrame(
+                request_id="req_models", harness="claude-native", accepts_pending=True
+            )
+        )
+    )
+    assert isinstance(newer_server, HostModelOptionsFrame) and newer_server.accepts_pending
+
+    pending = HostModelOptionsResultFrame(
+        request_id="req_models",
+        status="failed",
+        error="Loading models…",
+        reason="probe_pending",
+        retry_after_s=5.0,
+    )
+    assert decode_host_frame(encode_host_frame(pending)) == pending
+    older_host = decode_host_frame(
+        encode_host_frame(
+            HostModelOptionsResultFrame(request_id="req_models", status="failed", error="x")
+        )
+    )
+    assert isinstance(older_host, HostModelOptionsResultFrame)
+    assert (older_host.reason, older_host.retry_after_s) == (None, None)
 
 
 def test_encode_injects_traceparent_under_active_span() -> None:

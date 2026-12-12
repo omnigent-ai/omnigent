@@ -137,6 +137,7 @@ import { authenticatedFetch, getCurrentUserId, resolveIdentity } from "@/lib/ide
 import { sandboxSessionCatalogKey, writeModelCatalogCache } from "@/lib/modelCatalogCache";
 import { BACKGROUND_SESSION_TITLES_STORAGE_KEY } from "@/lib/backgroundSessionTitlesPreferences";
 import {
+  HostModelCatalogUnavailable,
   useHostFileMentions,
   useHostModelOptions,
   fetchHosts,
@@ -309,6 +310,8 @@ vi.mock("@/hooks/useHosts", async (importOriginal) => {
   return {
     useHosts: vi.fn(),
     useHostFileMentions: vi.fn(),
+    HostModelCatalogUnavailable: actual.HostModelCatalogUnavailable,
+    useRetryHostModelCheck: () => () => {},
     useHostModelOptions: vi.fn(),
     fetchHosts: fetchHostsMock,
     // The on-demand refresh reads through the mocked fetch; filtering stays real.
@@ -5938,6 +5941,33 @@ describe("NewChatLandingScreen", () => {
       "Models unavailable",
     );
   });
+
+  it.each([
+    ["pending", "Loading models…", "Codex, Model Default"],
+    ["unavailable", "Couldn't load models.", "Codex, Model unavailable"],
+  ] as const)(
+    "labels a host's %s catalog answer as loading or unavailable",
+    (status, message, accessibleName) => {
+      mockModelQueries((harness) =>
+        harness === "codex-native"
+          ? {
+              ...SUCCESS_QUERY_STATE,
+              status: "error" as const,
+              isError: true,
+              isSuccess: false,
+              data: undefined,
+              error: new HostModelCatalogUnavailable(message, status, null, 5_000),
+            }
+          : CLAUDE_MODEL_OPTIONS_RESULT,
+      );
+      renderLanding();
+      selectAgent("a2");
+
+      expect(screen.getByTestId("new-chat-landing-agent-select")).toHaveAccessibleName(
+        accessibleName,
+      );
+    },
+  );
 
   it("keeps effort details in the aria-label when a model query fails", () => {
     localStorage.setItem(
