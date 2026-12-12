@@ -17,16 +17,17 @@ level it needs, so routes and tools share one set of rules.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Mapping, Sequence
 from typing import Any
 
 from sqlalchemy.orm import Session
 
 from omnigent.db.utils import now_epoch
-from omnigent.entities import Project
+from omnigent.entities import Agent, Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.access import LEVEL_NAMES, FactoryCaller, not_found
-from omnigent.factory.agent_rules import require_identity_agent
+from omnigent.factory.agent_rules import find_agent, require_identity_agent, resolved_agent_id
 from omnigent.factory.identity_store import (
     IDENTITY_PAGE_MAX,
     OWNER_ONLY_OVERRIDE_KEYS,
@@ -44,11 +45,78 @@ from omnigent.factory.identity_store import (
 from omnigent.factory.project_settings import factory_settings, validate_reviewers
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.ticket_store import parse_id
+from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
 from omnigent.server.auth import LEVEL_MANAGE
+from omnigent.spec import AgentSpec
+from omnigent.spec.tar_utils import ExtractionError
+
+_logger = logging.getLogger(__name__)
+
+# An agent's parsed spec, or None when the agent or its spec can't be read.
+_AgentAndSpec = tuple[Agent | None, AgentSpec | None]
 
 
 def _identity_not_found() -> OmnigentError:
     return OmnigentError("Identity not found", code=ErrorCode.NOT_FOUND)
+
+
+def _role_agent_id(
+    factory: FactoryRuntime, project: Project, identity_agent_id: str | None
+) -> str | None:
+    """The agent a role's sessions run: its own usable agent, else the project's."""
+    return resolved_agent_id(factory, project, identity_agent_id) or project.config.get("agent_id")
+
+
+def _role_agent_and_spec(
+    factory: FactoryRuntime,
+    project: Project,
+    identity_agent_id: str | None,
+    cache: dict[str, _AgentAndSpec],
+) -> _AgentAndSpec:
+    """A role's agent and parsed spec, read once per distinct agent id.
+
+    A spec that can't be loaded leaves the role's permission fields unknown; it doesn't
+    fail the request that reads or saves the role.
+    """
+    key = identity_agent_id or ""
+    if key not in cache:
+        agent_id = _role_agent_id(factory, project, identity_agent_id)
+        agent = find_agent(factory, agent_id) if agent_id is not None else None
+        spec = None
+        if agent is not None and factory.agent_cache is not None:
+            try:
+                spec = factory.agent_cache.load_spec(
+                    agent.id, agent.bundle_location, expand_env=agent.operator_authored
+                )
+            except (OmnigentError, ExtractionError, KeyError, ValueError, ImportError, OSError):
+                _logger.warning("agent %r spec failed to load", agent.id)
+        cache[key] = (agent, spec)
+    return cache[key]
+
+
+def _require_readable_agent(
+    factory: FactoryRuntime, project: Project, agent_id: str | None
+) -> None:
+    """Refuse a changed permission mode while the role's agent is missing or unreadable."""
+    agent, spec = _role_agent_and_spec(factory, project, agent_id, {})
+    if agent is None:
+        raise OmnigentError(
+            "Choose an agent for this role before setting its permission mode, "
+            "or leave it inherited.",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    if spec is None and factory.agent_cache is not None:
+        raise OmnigentError(
+            "This role's agent can't be read right now, so its permission mode can't be "
+            "checked. Leave it inherited or try again later.",
+            code=ErrorCode.INVALID_INPUT,
+        )
+
+
+def _permission_view(identity: ProjectIdentity) -> dict[str, Any]:
+    """The role's stored permission mode, which every reader sees."""
+    saved = identity.session_overrides.get("permission_mode")
+    return {"saved_permission_mode": saved if isinstance(saved, str) else None}
 
 
 def _require_level(
@@ -146,12 +214,15 @@ def _view(
     project: Project | None = None,
 ) -> dict[str, Any]:
     project = project or caller.project
-    return identity_view(
-        identity,
-        factory_settings(project.config),
-        router_identity(factory, project),
-        owner=caller.is_owner,
-    )
+    return {
+        **identity_view(
+            identity,
+            factory_settings(project.config),
+            router_identity(factory, project),
+            owner=caller.is_owner,
+        ),
+        **_permission_view(identity),
+    }
 
 
 def list_identities(
@@ -173,12 +244,15 @@ def list_identities(
     return {
         "object": "list",
         "data": [
-            identity_view(
-                item,
-                settings,
-                router_id,
-                owner=caller.is_owner,
-            )
+            {
+                **identity_view(
+                    item,
+                    settings,
+                    router_id,
+                    owner=caller.is_owner,
+                ),
+                **_permission_view(item),
+            }
             for item in page.items
         ],
         "next_cursor": page.next_cursor,
@@ -281,6 +355,24 @@ def update_identity(
         if current is None:
             raise _identity_not_found()
         require_identity_agent(factory, caller.project, agent_id, current.name)
+    if (
+        session_overrides is not None
+        and isinstance(session_overrides.get("permission_mode"), str)
+        and session_overrides["permission_mode"] not in APPROVAL_SKIPPING_PERMISSION_MODES
+        and _owner_in_person(caller)
+    ):
+        # Only a changed mode is checked; a stored one re-sent with other edits is left alone.
+        current = current or factory.identities.get_identity(caller.project.id, identity_id)
+        if current is None:
+            raise _identity_not_found()
+        stored_mode = current.session_overrides.get("permission_mode")
+        if session_overrides["permission_mode"] != stored_mode:
+            checked_agent_id = current.agent_id if agent_id is UNCHANGED_AGENT else agent_id
+            _require_readable_agent(
+                factory,
+                caller.project,
+                checked_agent_id if isinstance(checked_agent_id, str) else None,
+            )
     identity = factory.identities.update_identity(
         caller.project.id,
         identity_id,
