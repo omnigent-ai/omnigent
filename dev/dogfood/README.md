@@ -74,7 +74,7 @@ script drops `PYTHON*` variables such as `PYTHONPATH` and `PYTHONHOME` (except
 `PYTHON_KEYRING_BACKEND`) from every command it runs, so another checkout can't
 stand in for the release.
 Updates and rollbacks don't rewrite the unit: its ExecStart goes through `current`,
-so they only restart it, and the environment setup installed stays. Run setup again
+so they only stop and start it, and the environment setup installed stays. Run setup again
 to change it.
 
 `update` and `rollback` start themselves in a transient `systemd-run --user` unit,
@@ -92,13 +92,15 @@ command finishes. Each update:
    the host entry point. A failed build leaves
    the running release alone.
 3. Waits up to `OMNIGENT_DOGFOOD_DRAIN_TIMEOUT` for running turns to finish.
-4. Points `current` at the new release and `previous` at the old one, then
-   restarts the host.
+4. Stops the host, points `current` at the new release and `previous` at the old
+   one, then starts the host. The host runs through `current`, so it is stopped
+   before `current` moves and never sees another release's files. The downtime is
+   the same as a restart's.
 5. Waits for a new host process that the server reports online for
    `OMNIGENT_DOGFOOD_SERVER`; hosts for other servers don't count. If none
    appears, or any step after switching `current` fails (file and process errors
-   included), it puts `current` and `previous` back and restarts the old release.
-   If that restart fails too, `status` shows `rollback failed`: the host may be down.
+   included), it stops the host, puts `current` and `previous` back and starts the
+   old release. If that fails too, `status` shows `rollback failed`: the host may be down.
    Ctrl-C or stopping the update's unit (`systemctl --user stop`, or logging out
    without linger) mid-switch rolls back too, links and host. `status` shows
    `interrupted; rolling back` while it runs and `interrupted; rolled back` after.

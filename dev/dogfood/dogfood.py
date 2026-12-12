@@ -579,8 +579,8 @@ def enable_host(config: Config, runner: Runner, environ: Mapping[str, str]) -> N
     runner.run(omnigent_command(config, *args), env=host_enable_environment(config, environ))
 
 
-def restart_host(runner: Runner) -> None:
-    runner.run(["systemctl", "--user", "restart", HOST_SYSTEMD_UNIT])
+def host_service(runner: Runner, action: str) -> None:
+    runner.run(["systemctl", "--user", action, HOST_SYSTEMD_UNIT])
 
 
 def wait_for_health(
@@ -605,27 +605,31 @@ def switch_links(config: Config, current: Path, previous: Path | None) -> None:
         replace_symlink(config.previous, previous)
 
 
-def restart_services(
+def activate(
     config: Config,
     runner: Runner,
     environ: Mapping[str, str],
+    links: tuple[Path, Path | None],
     *,
     old_pid: object,
     regenerate: bool,
 ) -> bool:
-    """Restart the host on ``current`` and report whether a new host came online.
+    """Stop the host, point the links at *links*, start it and report whether it came online.
 
-    Only setup regenerates the host unit. Updates and rollbacks restart it as installed:
-    its ExecStart goes through ``current``, and its environment is the one setup saw.
+    The host runs through ``current``, so it stops before ``current`` moves: a live host
+    never sees another release's files. The downtime is the same as a restart's.
+    Only setup regenerates the host unit. Updates and rollbacks start it as installed,
+    with the environment setup saw.
     """
+    if host_service_path(environ).exists():
+        host_service(runner, "stop")
+    switch_links(config, *links)
     if regenerate:
+        # `host enable` starts the stopped unit (`enable --now`).
         enable_host(config, runner, environ)
         record_host_unit(config, environ)
-        # An unchanged unit isn't restarted by `host enable`; make sure the new code runs.
-        if old_pid is not None and host_pid(host_status(config, runner, environ)) == old_pid:
-            restart_host(runner)
     else:
-        restart_host(runner)
+        host_service(runner, "start")
     healthy = wait_for_health(config, runner, environ, old_pid)
     runner.say("host is online" if healthy else "host did not come online in time")
     return healthy
@@ -644,16 +648,9 @@ def try_switch(
     old_pid: object,
     regenerate: bool,
 ) -> bool:
-    """Point the links at *links* and restart; report any error instead of raising."""
+    """Switch to *links* with :func:`activate`; report any error instead of raising."""
     try:
-        switch_links(config, *links)
-        return restart_services(
-            config,
-            runner,
-            environ,
-            old_pid=old_pid,
-            regenerate=regenerate,
-        )
+        return activate(config, runner, environ, links, old_pid=old_pid, regenerate=regenerate)
     except Exception as exc:  # noqa: BLE001 - any failure after the flip rolls back
         runner.say(f"switching releases failed: {exc!r}")
         return False

@@ -199,6 +199,7 @@ class FakeSystem:
         self.unit = tmp_path / "xdg" / "systemd" / "user" / dogfood.HOST_SYSTEMD_UNIT
         self.latest = "b" * 40
         self.host_pid: int | None = None
+        self.last_pid = 100
         # The host service's main process; differs from host_pid for a manually started host.
         self.service_pid: int | None = None
         # The release the host process was started from, which can differ from `current`.
@@ -218,6 +219,13 @@ class FakeSystem:
         self.restart_fails: set[str] = set()
         self.running_sessions: list[dict[str, object]] = []
         self.on_enable: Callable[[], None] | None = None
+        # Host lifecycle steps in order, with the release `current` named at each.
+        self.events: list[tuple[str, str | None]] = []
+
+    def new_pid(self) -> int:
+        """Like the kernel, never hand a stopped host's pid to the next one."""
+        self.last_pid += 1
+        return self.last_pid
 
     def sleep(self, seconds: float) -> None:
         self.now += seconds
@@ -232,7 +240,8 @@ class FakeSystem:
     def daemons(self, argv: list[str]) -> list[dict[str, object]]:
         found = []
         if self.host_pid is not None:
-            healthy = self.running_release() not in self.broken
+            # The release the host process runs, not whatever `current` names now.
+            healthy = self.host_release not in self.broken
             found.append(
                 {
                     "process": "online",
@@ -270,8 +279,9 @@ class FakeSystem:
                     environment=host_service._clean_environment(environment),
                 )
             )
-            self.host_pid = self.service_pid = (self.host_pid or 100) + 1
+            self.host_pid = self.service_pid = self.new_pid()
             self.host_release = self.running_release()
+            self.events.append(("enable", self.host_release))
             return 0, ""
         if args[:2] == ["host", "disable"]:
             self.unit.unlink(missing_ok=True)
@@ -301,12 +311,20 @@ class FakeSystem:
             code = self.code("uv")
         elif "-m" in argv and "omnigent" in argv:
             code, out = self.omnigent(argv[argv.index("omnigent") + 1 :], dict(env or {}))
-        elif argv[0] == "systemctl" and "restart" in argv and dogfood.HOST_SYSTEMD_UNIT in argv:
+        elif argv[0] == "systemctl" and "stop" in argv and dogfood.HOST_SYSTEMD_UNIT in argv:
+            self.events.append(("stop", self.running_release()))
+            self.host_pid = self.service_pid = None
+        elif (
+            argv[0] == "systemctl"
+            and ("restart" in argv or "start" in argv)
+            and dogfood.HOST_SYSTEMD_UNIT in argv
+        ):
+            self.events.append((argv[2], self.running_release()))
             if self.running_release() in self.restart_raises:
                 raise OSError("systemctl: Exec format error")
             code = 1 if self.running_release() in self.restart_fails else 0
             if not code:
-                self.host_pid = self.service_pid = (self.host_pid or 100) + 1
+                self.host_pid = self.service_pid = self.new_pid()
                 self.host_release = self.running_release()
         elif argv[0] == "systemctl" and "--property=MainPID" in argv:
             out = f"{self.service_pid or 0}\n"
@@ -377,11 +395,14 @@ def test_update_moves_both_links_and_restarts_the_installed_unit(system, tmp_pat
     escaped = 'Environment="ANTHROPIC_CUSTOM_HEADERS=x-coding-agent-mode: true\\nx-coding-agent:'
     assert escaped.encode() in installed
     pid = system.host_pid
+    system.events.clear()
 
     assert update(system, tmp_path, "b") == 0
 
     assert links(system.config) == ("b", "a")
     assert system.host_pid != pid
+    # The old host is stopped before `current` moves, so it never sees the new release.
+    assert system.events == [("stop", "a" * 12), ("start", "b" * 12)]
     # A detached update sees only an allowlisted environment, so it must not rewrite the unit.
     assert system.unit.read_bytes() == installed
     assert b"OMNIGENT_DISABLE_KEYRING=1" in installed
@@ -420,6 +441,7 @@ def test_any_failure_after_the_switch_rolls_both_links_back(
         system.restart_raises.update({"a" * 12, "b" * 12})
 
     system.commands.clear()
+    system.events.clear()
 
     assert update(system, tmp_path, "b") == 1
 
@@ -427,6 +449,13 @@ def test_any_failure_after_the_switch_rolls_both_links_back(
     assert dogfood.read_state(system.config)["last_update"]["result"] == result
     if result == "rolled back":
         assert system.host_release == "a" * 12
+        # The rollback stops the failed host before moving `current` back, too.
+        assert system.events == [
+            ("stop", "a" * 12),
+            ("start", "b" * 12),
+            ("stop", "b" * 12),
+            ("start", "a" * 12),
+        ]
     if failure.endswith("no interpreter"):
         # The rollback's probe ran the old release's interpreter, not `current`'s.
         old_python = str(dogfood.release_python(system.config.releases / ("a" * 12)))
