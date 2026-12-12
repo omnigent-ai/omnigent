@@ -1187,3 +1187,52 @@ async def test_a_multi_process_owner_without_an_epoch_never_serves_a_cached_valu
         fetched = await a.post(base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE))
 
     assert fetched.json()["result"]["value"] == {"title": "v2"}
+
+
+def test_a_collection_asking_for_more_than_the_list_maximum_gets_a_per_collection_error(
+    stores: SimpleNamespace, tmp_path: Path
+) -> None:
+    with _client_for(stores, tmp_path, features="spaces,space_owner_cache") as client:
+        space = _published_sync(client)
+        with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as socket:
+            socket.send_json(_subscribe(space, limit=201))
+            snapshot = socket.receive_json()
+
+    assert snapshot["type"] == "snapshot"
+    assert snapshot["collections"] == {}
+    assert snapshot["errors"] == {"cards": "InvalidInput"}
+
+
+def test_a_snapshot_waits_out_the_flag_warm_up(
+    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.server import spaces as spaces_routes
+
+    monkeypatch.setattr(spaces_routes, "SPACE_OWNER_FLAG_WARMUP_SECONDS", 1.0)
+    with _client_for(stores, tmp_path, features="spaces,space_owner_cache") as client:
+        space = _published_sync(client)
+        started = time.monotonic()
+        with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as socket:
+            socket.send_json(_subscribe(space))
+            assert socket.receive_json()["type"] == "snapshot"
+        # The warm-up began with the flag's first request, just before this socket opened.
+        assert time.monotonic() - started >= 0.5
+
+
+def test_losing_ownership_mid_stream_closes_with_the_routing_key(
+    stores: SimpleNamespace, tmp_path: Path
+) -> None:
+    owner = _Ownership(True)
+    with _client_for(
+        stores, tmp_path, features="spaces,space_owner_cache", ownership=owner
+    ) as client:
+        space = _published_sync(client)
+        with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as socket:
+            socket.send_json(_subscribe(space))
+            assert socket.receive_json()["type"] == "snapshot"
+            owner.notify_lost(space["id"])
+            with pytest.raises(WebSocketDisconnect) as closed:
+                socket.receive_json()
+
+    assert closed.value.code == 4409
+    assert _ROUTING_KEY.fullmatch(closed.value.reason or "")

@@ -7,6 +7,7 @@ import threading
 
 import pytest
 
+from omnigent.runtime import space_data_stream as hub_module
 from omnigent.runtime.space_data_stream import CLOSE_MOVED, SpaceUpdateHub
 
 SPACE = "a" * 32
@@ -73,23 +74,92 @@ async def test_sequences_are_per_space_and_increase_at_each_commit() -> None:
     assert other.space.head == 0
 
 
-async def test_one_commit_schedules_one_loop_callback_however_many_sockets_watch() -> None:
+async def test_a_commit_wakes_a_popular_space_in_chunks_not_in_one_callback() -> None:
     hub = SpaceUpdateHub(max_per_viewer=1000)
-    for index in range(500):
+    cursors = []
+    for index in range(200):
         assert hub.subscribe(SPACE, f"user-{index}") is not None
-    scheduled: list[object] = []
-    original = hub._to_loop
+        cursors.append(hub.cursor(SPACE, f"user-{index}"))
+    waiters = [asyncio.get_running_loop().create_future() for _ in range(200)]
+    cursors[0].space.waiters.extend(waiters)
 
-    def spy(function, *arguments):  # type: ignore[no-untyped-def]
-        scheduled.append(function)
-        original(function, *arguments)
-
-    hub._to_loop = spy  # type: ignore[method-assign]
     hub.publish(SPACE, "shared", CHANGE, "user-0")
+    woken_per_turn = []
+    for _ in range(10):
+        before = sum(waiter.done() for waiter in waiters)
+        await asyncio.sleep(0)
+        woken_per_turn.append(sum(waiter.done() for waiter in waiters) - before)
+
+    # One pass per turn, and no turn wakes more than one chunk.
+    assert max(woken_per_turn) <= hub_module.WAKE_CHUNK
+    assert woken_per_turn[0] == 0 or woken_per_turn[0] <= hub_module.WAKE_CHUNK
+    assert sum(woken_per_turn) == 200
+    assert cursors[0].space.wake_pending is False
+
+
+async def test_a_burst_of_commits_schedules_one_pending_wake_pass() -> None:
+    hub = SpaceUpdateHub()
+    hub.subscribe(SPACE, "alice")
+    cursor = hub.cursor(SPACE, "alice")
+    waiters = [asyncio.get_running_loop().create_future() for _ in range(3)]
+    cursor.space.waiters.extend(waiters)
+    scheduled: list[object] = []
+    loop = asyncio.get_running_loop()
+    original = loop.call_soon
+
+    def counting(callback, *arguments, **keywords):  # type: ignore[no-untyped-def]
+        if callback == hub._wake_chunk:
+            scheduled.append(callback)
+        return original(callback, *arguments, **keywords)
+
+    loop.call_soon = counting  # type: ignore[method-assign]
+    try:
+        for _ in range(20):
+            hub.publish(SPACE, "shared", CHANGE, "alice")
+        await _settle()
+    finally:
+        loop.call_soon = original  # type: ignore[method-assign]
+
+    assert len(scheduled) == 1
+    assert all(waiter.done() for waiter in waiters)
+
+
+async def test_a_commit_to_an_unwatched_space_creates_no_log() -> None:
+    hub = SpaceUpdateHub()
+    hub.subscribe(OTHER_SPACE, "alice")  # so the loop is known
+    hub.publish(SPACE, "shared", CHANGE, "alice")
     await _settle()
 
-    # The commit touches the space's log once; no per-socket work runs on the committing thread.
-    assert len(scheduled) == 1
+    assert SPACE not in hub._logs
+    cursor = hub.cursor(SPACE, "alice")
+    assert cursor.seq == 0 and not cursor.space.entries
+
+
+async def test_a_watched_log_is_never_evicted_and_a_new_space_is_refused_at_capacity() -> None:
+    hub = SpaceUpdateHub(max_spaces=1)
+    watched = hub.subscribe(SPACE, "alice")
+    assert watched is not None
+    first = hub.cursor(SPACE, "alice")
+
+    with pytest.raises(hub_module.HubBusy):
+        hub.cursor(OTHER_SPACE, "alice")
+    await _settle()
+    assert not first.space.evicted
+    assert hub._logs[SPACE] is first.space
+
+
+async def test_an_unwatched_log_is_evicted_for_capacity_and_its_cursor_resyncs() -> None:
+    hub = SpaceUpdateHub(max_spaces=1)
+    first_socket = hub.subscribe(SPACE, "alice")
+    assert first_socket is not None
+    first = hub.cursor(SPACE, "alice")
+    hub.unsubscribe(first_socket)
+    other_socket = hub.subscribe(OTHER_SPACE, "alice")
+    assert other_socket is not None
+    hub.cursor(OTHER_SPACE, "alice")
+    await _settle()
+
+    assert first.space.evicted
 
 
 async def test_a_slow_cursor_is_behind_once_the_ring_passes_it() -> None:
@@ -125,17 +195,6 @@ async def test_a_closed_space_marks_the_cursor_evicted_and_a_new_log_has_a_new_i
     assert after.space is not before.space
     assert after.space.incarnation != before.space.incarnation
     assert not after.space.evicted
-
-
-async def test_a_log_dropped_for_the_space_cap_is_evicted_so_its_cursor_resyncs() -> None:
-    hub = SpaceUpdateHub(max_spaces=1)
-    hub.subscribe(SPACE, "alice")
-    hub.subscribe(OTHER_SPACE, "alice")
-    first = hub.cursor(SPACE, "alice")
-    hub.cursor(OTHER_SPACE, "alice")
-    await _settle()
-
-    assert first.space.evicted
 
 
 async def test_a_viewer_log_is_dropped_with_its_space() -> None:

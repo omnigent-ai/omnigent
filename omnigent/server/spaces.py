@@ -37,6 +37,7 @@ from omnigent.runtime.space_data_stream import (
     CLOSE_MOVED,
     CLOSE_TOO_MANY,
     Cursor,
+    HubBusy,
     SpaceLog,
     SpaceUpdateHub,
     Subscriber,
@@ -63,7 +64,7 @@ from omnigent.spaces.access import (
 from omnigent.spaces.actions import ACTION_STATES
 from omnigent.spaces.changes import ChangeLog
 from omnigent.spaces.constraints import ConstraintViolation
-from omnigent.spaces.documents import WriteOutcome
+from omnigent.spaces.documents import StoreLimits, WriteOutcome
 from omnigent.spaces.frame_errors import ReportRateLimiter, frame_error_fields
 from omnigent.spaces.ownership import SingleProcessOwnership, SpaceOwnership
 from omnigent.spaces.progress import SessionStateReader
@@ -272,6 +273,8 @@ SPACE_UPDATES_FLAG_CHECK_SECONDS = 1.0
 SPACE_UPDATES_MAX_MESSAGE_BYTES = 4096
 SPACE_UPDATES_MAX_COLLECTIONS = 64
 SPACE_UPDATES_MAX_LIMIT = 500
+# The store's list maximum: a collection asking for more gets a per-collection error.
+SPACE_UPDATES_MAX_LIST = StoreLimits().max_list_limit
 SPACE_UPDATES_MAX_SNAPSHOT_ITEMS = 2000
 # Changed ids one collection may carry in a frame before the frame asks for a re-read.
 SPACE_UPDATES_MAX_IDS_PER_COLLECTION = 256
@@ -280,11 +283,12 @@ SPACE_UPDATES_MAX_HELD_EVENTS = 1024
 
 
 class _Close(Exception):
-    """Ends a space update socket with a close code."""
+    """Ends a space update socket with a close code and an optional close reason."""
 
-    def __init__(self, code: int) -> None:
+    def __init__(self, code: int, reason: str | None = None) -> None:
         super().__init__(code)
         self.code = code
+        self.reason = reason
 
 
 def _parse_subscribe(message: dict[str, Any]) -> tuple[str, list[tuple[str, int]]]:
@@ -375,9 +379,12 @@ def _no_owner_gate(request: Request, space_id: str | None) -> _OwnerDecision:  #
     return _OwnerDecision()
 
 
-async def _wait_for(*events: asyncio.Event) -> None:
-    """Returns when any of *events* is set."""
-    waiters = [asyncio.ensure_future(event.wait()) for event in events]
+async def _wait_for(*events: asyncio.Event | asyncio.Future[None]) -> None:
+    """Returns when any of *events* is set or any future in *events* is done."""
+    waiters = [
+        event if isinstance(event, asyncio.Future) else asyncio.ensure_future(event.wait())
+        for event in events
+    ]
     try:
         await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
     finally:
@@ -1403,7 +1410,7 @@ def create_spaces_router(
                 if await asyncio.to_thread(decision.catch_up, app_id):
                     return decision.cache
                 continue
-            if not decision.warming or decision.flag_warming:
+            if not decision.warming:
                 return decision.cache
             await asyncio.sleep(0.25)
 
@@ -1424,7 +1431,11 @@ def create_spaces_router(
         """
 
         def load() -> tuple[dict[str, Any], Cursor]:
-            cursor = hub.cursor(app_id, viewer.user_id)
+            try:
+                cursor = hub.cursor(app_id, viewer.user_id)
+            except HubBusy:
+                # Every logged space is watched: this process cannot take another socket.
+                raise _Close(CLOSE_TOO_MANY) from None
             service = SpaceService(
                 space_store,
                 space_access,
@@ -1440,6 +1451,9 @@ def create_spaces_router(
             answers: dict[str, list[dict[str, Any]]] = {}
             errors: dict[str, str] = {}
             for name, limit in collections:
+                if limit > SPACE_UPDATES_MAX_LIST:
+                    errors[name] = InvalidInput.__name__
+                    continue
                 try:
                     items = service.rpc(
                         app_id, revision_id, "data.v1.list", {"collection": name, "limit": limit}
@@ -1604,7 +1618,10 @@ def create_spaces_router(
                     continue
                 if cursor.space.head <= cursor.seq:
                     wake.clear()
-                    await _wait_for(cursor.space.arrived, wake, subscriber.notice)
+                    # A future per wait: a commit wakes the log's waiters in chunks.
+                    waiter: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+                    cursor.space.waiters.append(waiter)
+                    await _wait_for(waiter, wake, subscriber.notice)
                     continue
                 await asyncio.sleep(SPACE_UPDATES_COALESCE_SECONDS)
                 if gap(cursor):
@@ -1649,7 +1666,11 @@ def create_spaces_router(
         for task in done:
             failure = task.exception()
             if isinstance(failure, _Close):
-                await websocket.close(code=failure.code)
+                # A move names the routing key, so the client reconnects to the owner.
+                reason = failure.reason or (
+                    _routing_key(app_id) if failure.code == CLOSE_MOVED else None
+                )
+                await websocket.close(code=failure.code, reason=reason)
             elif isinstance(failure, WebSocketDisconnect) or failure is None:
                 return
             else:
