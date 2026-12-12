@@ -250,6 +250,8 @@ def draining_client(monkeypatch: pytest.MonkeyPatch):
         connect_errors: list[BaseException | None] = []
         on_reconnect: Callable[[], None] | None = None
         on_refusal: Callable[[], None] | None = None
+        on_probe: Callable[[], None] | None = None
+        probe_errors: list[BaseException] = []
 
         async def connect(self) -> None:
             type(self).connections += 1
@@ -266,6 +268,13 @@ def draining_client(monkeypatch: pytest.MonkeyPatch):
             await super().close()
 
         async def request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+            if method == "turn/steer" and params.get("input") == []:
+                if type(self).on_probe is not None:
+                    type(self).on_probe()
+                if type(self).probe_errors:
+                    type(self).requests.append((method, params))
+                    raise type(self).probe_errors.pop(0)
+                return await super().request(method, params)
             if method in {"turn/start", "turn/steer"} and type(self).delivery_errors:
                 error = type(self).delivery_errors.pop(0)
                 if isinstance(error, _ReplyLost):
@@ -291,7 +300,15 @@ class _ReplyLost(ConnectionResetError):
     """Codex accepted the request, then the connection dropped before its reply."""
 
 
-def _compact_steer_refusal() -> CodexAppServerResponseError:
+def _compact_steer_refusal(*, legacy: bool = False) -> CodexAppServerResponseError:
+    if legacy:
+        return CodexAppServerResponseError(
+            {
+                "code": -32603,
+                "message": "failed to submit turn input: "
+                "ActiveTurnNotSteerable { turn_kind: Compact }",
+            }
+        )
     return CodexAppServerResponseError(
         {
             "code": -32600,
@@ -301,10 +318,16 @@ def _compact_steer_refusal() -> CodexAppServerResponseError:
     )
 
 
+@pytest.fixture(params=["structured", "legacy"])
+def compaction_refusal(request: pytest.FixtureRequest) -> CodexAppServerResponseError:
+    return _compact_steer_refusal(legacy=request.param == "legacy")
+
+
 @pytest.mark.parametrize("next_turn_id", [None, "turn_new"], ids=["completed", "superseded"])
 @pytest.mark.parametrize("live_injection", [False, True], ids=["run-turn", "live-steer"])
 async def test_compact_steer_waits_for_settlement_before_delivering_once(
     draining_client,
+    compaction_refusal: CodexAppServerResponseError,
     next_turn_id: str | None,
     live_injection: bool,
     tmp_path: Path,
@@ -314,7 +337,7 @@ async def test_compact_steer_waits_for_settlement_before_delivering_once(
     state = read_bridge_state(tmp_path)
     assert state is not None
     refused = asyncio.Event()
-    draining_client.delivery_errors = [_compact_steer_refusal()]
+    draining_client.delivery_errors = [compaction_refusal]
     draining_client.on_refusal = refused.set
     executor = CodexNativeExecutor(bridge_dir=tmp_path)
 
@@ -372,10 +395,13 @@ async def test_compact_steer_waits_for_settlement_before_delivering_once(
 
 
 def test_compact_steer_timeout_keeps_input_undelivered_and_bridge_turn(
-    draining_client, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    draining_client,
+    compaction_refusal: CodexAppServerResponseError,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     _seed_bridge(tmp_path, active_turn_id="turn_compact")
-    draining_client.delivery_errors = [_compact_steer_refusal()]
+    draining_client.delivery_errors = [compaction_refusal]
     monkeypatch.setattr(
         codex_native_executor, "_COMPACTION_WAIT_TIMEOUT_SECONDS", 0.01, raising=False
     )
@@ -581,12 +607,15 @@ async def test_delivery_does_not_submit_after_bridge_binding_changes(
 
 @pytest.mark.parametrize("changed_field", ["session_id", "thread_id", "socket_path", "missing"])
 def test_compact_steer_never_resends_after_bridge_owner_change(
-    draining_client, changed_field: str, tmp_path: Path
+    draining_client,
+    compaction_refusal: CodexAppServerResponseError,
+    changed_field: str,
+    tmp_path: Path,
 ) -> None:
     _seed_bridge(tmp_path, active_turn_id="turn_compact")
     state = read_bridge_state(tmp_path)
     assert state is not None
-    draining_client.delivery_errors = [_compact_steer_refusal()]
+    draining_client.delivery_errors = [compaction_refusal]
 
     def rotate_bridge() -> None:
         if changed_field == "missing":
@@ -608,11 +637,11 @@ def test_compact_steer_never_resends_after_bridge_owner_change(
 
 
 async def test_compact_steer_wait_cancellation_propagates_without_resubmission(
-    draining_client, tmp_path: Path
+    draining_client, compaction_refusal: CodexAppServerResponseError, tmp_path: Path
 ) -> None:
     _seed_bridge(tmp_path, active_turn_id="turn_compact")
     refused = asyncio.Event()
-    draining_client.delivery_errors = [_compact_steer_refusal()]
+    draining_client.delivery_errors = [compaction_refusal]
     draining_client.on_refusal = refused.set
     executor = CodexNativeExecutor(bridge_dir=tmp_path)
     delivery = asyncio.create_task(executor.enqueue_session_message("main", "queued input"))
@@ -633,13 +662,17 @@ async def test_compact_steer_wait_cancellation_propagates_without_resubmission(
 @pytest.mark.parametrize("reply_lost", [True, False], ids=["reply-lost", "refused-again"])
 @pytest.mark.parametrize("live_injection", [False, True], ids=["run-turn", "live-steer"])
 async def test_compact_steer_second_submission_failure_is_bounded(
-    draining_client, reply_lost: bool, live_injection: bool, tmp_path: Path
+    draining_client,
+    compaction_refusal: CodexAppServerResponseError,
+    reply_lost: bool,
+    live_injection: bool,
+    tmp_path: Path,
 ) -> None:
     _seed_bridge(tmp_path, active_turn_id="turn_compact")
     state = read_bridge_state(tmp_path)
     assert state is not None
-    second = _ReplyLost("reply lost") if reply_lost else _compact_steer_refusal()
-    draining_client.delivery_errors = [_compact_steer_refusal(), second]
+    second = _ReplyLost("reply lost") if reply_lost else compaction_refusal
+    draining_client.delivery_errors = [compaction_refusal, second]
     draining_client.on_refusal = lambda: write_bridge_state(
         tmp_path, replace(state, active_turn_id="turn_new")
     )
@@ -1218,8 +1251,20 @@ def test_draining_retry_preserves_stale_steer_recovery(
 
 @pytest.mark.parametrize(
     ("active_turn_id", "refusal_kind"),
-    [(None, "draining"), ("turn_existing", "draining"), ("turn_compact", "compacting")],
-    ids=["start-draining", "steer-draining", "steer-compacting"],
+    [
+        (None, "draining"),
+        ("turn_existing", "draining"),
+        ("turn_compact", "compacting"),
+        ("turn_compact", "compacting-legacy"),
+        (None, "compacting-start"),
+    ],
+    ids=[
+        "start-draining",
+        "steer-draining",
+        "steer-compacting",
+        "steer-compacting-legacy",
+        "start-compacting",
+    ],
 )
 async def test_native_refusal_recovers_with_real_client(
     active_turn_id: str | None, refusal_kind: str, tmp_path: Path
@@ -1228,6 +1273,7 @@ async def test_native_refusal_recovers_with_real_client(
     connections = 0
     requests: list[tuple[int, dict[str, Any]]] = []
     accepted_inputs: list[object] = []
+    compacting = refusal_kind.startswith("compacting")
 
     async def handle(websocket: ServerConnection) -> None:
         nonlocal connections
@@ -1238,19 +1284,26 @@ async def test_native_refusal_recovers_with_real_client(
             if "id" not in request:
                 continue
             response: dict[str, Any] = {"id": request["id"], "result": {}}
-            if request["method"] in {"turn/start", "turn/steer"}:
+            if request["method"] == "turn/steer" and request["params"].get("input") == []:
+                response = {
+                    "id": request["id"],
+                    "error": {"code": -32600, "message": "no active turn to steer"},
+                }
+            elif request["method"] in {"turn/start", "turn/steer"}:
                 requests.append((connection_number, request))
                 if len(requests) == 1:
                     response = {
                         "id": request["id"],
-                        "error": _compact_steer_refusal().error
-                        if refusal_kind == "compacting"
+                        "error": _compact_steer_refusal(
+                            legacy=refusal_kind in {"compacting-legacy", "compacting-start"}
+                        ).error
+                        if compacting
                         else {
                             "code": -32600,
                             "message": "Server is draining; retry after reconnecting",
                         },
                     }
-                    if refusal_kind == "compacting":
+                    if compacting:
                         current = read_bridge_state(tmp_path)
                         assert current is not None
                         write_bridge_state(tmp_path, replace(current, active_turn_id=None))
@@ -1279,13 +1332,17 @@ async def test_native_refusal_recovers_with_real_client(
             ]
 
     assert [type(event) for event in events] == [TurnComplete]
-    assert connections == (1 if refusal_kind == "compacting" else 2)
+    assert connections == (1 if compacting else 2)
     assert [number for number, _request in requests] == [
         1,
-        1 if refusal_kind == "compacting" else 2,
+        1 if compacting else 2,
     ]
-    if refusal_kind == "compacting":
-        assert [request["method"] for _number, request in requests] == ["turn/steer", "turn/start"]
+    if compacting:
+        initial_method = "turn/start" if refusal_kind == "compacting-start" else "turn/steer"
+        assert [request["method"] for _number, request in requests] == [
+            initial_method,
+            "turn/start",
+        ]
     else:
         assert requests[0][1]["params"] == requests[1][1]["params"]
     assert accepted_inputs == [[{"type": "text", "text": "synthetic input"}]]
@@ -5484,3 +5541,230 @@ def test_interrupt_reraises_unrelated_rejections(
     assert state is not None and state.active_turn_id == "turn_active", (
         f"an unexplained rejection must not clear the recorded turn; bridge={state!r}"
     )
+
+
+@pytest.mark.parametrize("stale_turn", [False, True])
+@pytest.mark.parametrize("refusals", [1, 2])
+async def test_compaction_start_retains_input_until_core_is_idle(
+    draining_client,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    stale_turn: bool,
+    refusals: int,
+) -> None:
+    _seed_bridge(tmp_path, active_turn_id="finished-turn" if stale_turn else None)
+    state = read_bridge_state(tmp_path)
+    assert state is not None
+    errors = [_compact_steer_refusal(legacy=True) for _ in range(refusals)]
+    if stale_turn:
+        errors.insert(
+            0, CodexAppServerResponseError({"code": -32600, "message": "no active turn to steer"})
+        )
+    draining_client.delivery_errors = errors
+    draining_client.native_active_turn_id = "unadvertised-compact-turn"
+    probed = asyncio.Event()
+    draining_client.on_probe = probed.set
+    monkeypatch.setattr(codex_native_executor, "_BRIDGE_STATE_SLOW_POLL_SECONDS", 0.001)
+    original_input = [
+        {"type": "text", "text": "keep this exact input"},
+        {"type": "localImage", "path": str(tmp_path / "attachment.png")},
+    ]
+    with input_delivery_scope({"delivery_attempt_id": "b" * 32}):
+        delivery = asyncio.create_task(
+            codex_native_executor._inject_codex_turn(
+                draining_client(),
+                bridge_dir=tmp_path,
+                state=state,
+                input_items=original_input,
+                settings_overrides={"model": "fixture-model"},
+            )
+        )
+    try:
+        await asyncio.wait_for(probed.wait(), 1)
+        assert not delivery.done()
+        assert draining_client.accepted_inputs == []
+        current = read_bridge_state(tmp_path)
+        assert current is not None and current.active_turn_id is None
+        draining_client.native_active_turn_id = None
+        assert await asyncio.wait_for(delivery, 1) is not None
+    finally:
+        delivery.cancel()
+        await asyncio.gather(delivery, return_exceptions=True)
+    assert draining_client.accepted_inputs == [original_input]
+    submissions = [
+        (method, params) for method, params in draining_client.requests if params.get("input")
+    ]
+    assert sum(method == "turn/start" for method, _ in submissions) == refusals + 1
+    assert all(params["input"] == original_input for _, params in submissions)
+    assert {params["clientUserMessageId"] for _, params in submissions} == {"b" * 32}
+    settings = [
+        params for method, params in draining_client.requests if method == "thread/settings/update"
+    ]
+    assert settings and all(
+        params == {"threadId": state.thread_id, "model": "fixture-model"} for params in settings
+    )
+    assert not any(method == "thread/read" for method, _ in draining_client.requests)
+
+
+@pytest.mark.parametrize(
+    "fault", ["cancelled", "session_id", "thread_id", "codex_home", "missing"]
+)
+async def test_compaction_start_wait_never_replays_after_cancellation_or_binding_change(
+    draining_client, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, fault: str
+) -> None:
+    _seed_bridge(tmp_path)
+    state = read_bridge_state(tmp_path)
+    assert state is not None
+    draining_client.delivery_errors = [_compact_steer_refusal(legacy=True)]
+    draining_client.native_active_turn_id = "unadvertised-compact-turn"
+    probed = asyncio.Event()
+    draining_client.on_probe = probed.set
+    monkeypatch.setattr(codex_native_executor, "_BRIDGE_STATE_SLOW_POLL_SECONDS", 0.001)
+    delivery = asyncio.create_task(
+        codex_native_executor._inject_codex_turn(
+            draining_client(),
+            bridge_dir=tmp_path,
+            state=state,
+            input_items=[{"type": "text", "text": "held input"}],
+            settings_overrides={},
+        )
+    )
+    try:
+        await asyncio.wait_for(probed.wait(), 1)
+        if fault == "cancelled":
+            delivery.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await delivery
+        else:
+            if fault == "missing":
+                (tmp_path / "state.json").unlink()
+            else:
+                write_bridge_state(tmp_path, replace(state, **{fault: "replacement"}))
+            with pytest.raises(codex_native_executor._CodexNativeInputUndelivered):
+                await asyncio.wait_for(delivery, 1)
+        assert draining_client.accepted_inputs == []
+        assert sum(method == "turn/start" for method, _ in draining_client.requests) == 1
+    finally:
+        delivery.cancel()
+        await asyncio.gather(delivery, return_exceptions=True)
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        CodexAppServerResponseError({"code": -32601, "message": "method unavailable"}),
+        CodexAppServerResponseError(
+            {"code": -32600, "message": "expected active turn id `other` but found `task`"}
+        ),
+        TimeoutError("probe unavailable"),
+    ],
+)
+async def test_compaction_start_requires_an_authoritative_idle_probe(
+    draining_client, tmp_path: Path, fault: BaseException
+) -> None:
+    _seed_bridge(tmp_path)
+    state = read_bridge_state(tmp_path)
+    assert state is not None
+    draining_client.delivery_errors = [_compact_steer_refusal(legacy=True)]
+    draining_client.probe_errors = [fault]
+    with pytest.raises(codex_native_executor._CodexNativeInputUndelivered) as failure:
+        await codex_native_executor._inject_codex_turn(
+            draining_client(),
+            bridge_dir=tmp_path,
+            state=state,
+            input_items=[{"type": "text", "text": "held input"}],
+            settings_overrides={},
+        )
+    assert failure.value.preserve_session
+    assert "could not verify" in failure.value.failure.message
+    assert draining_client.accepted_inputs == []
+    assert read_bridge_state(tmp_path) == state
+    assert sum(method == "turn/start" for method, _ in draining_client.requests) == 1
+
+
+@pytest.mark.parametrize("reply_lost", [False, True])
+async def test_compaction_start_recovery_preserves_the_deadline_and_ambiguous_delivery(
+    draining_client, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, reply_lost: bool
+) -> None:
+    _seed_bridge(tmp_path)
+    state = read_bridge_state(tmp_path)
+    assert state is not None
+    draining_client.native_active_turn_id = None
+    draining_client.delivery_errors = [_compact_steer_refusal(legacy=True)]
+    if reply_lost:
+        draining_client.delivery_errors.append(_ReplyLost("reply lost after acceptance"))
+    else:
+        draining_client.delivery_errors *= 100000
+    monkeypatch.setattr(codex_native_executor, "_COMPACTION_WAIT_TIMEOUT_SECONDS", 0.02)
+    expected = (
+        (InjectionDeliveryAmbiguous,)
+        if reply_lost
+        else (codex_native_executor._CodexNativeInputUndelivered, InjectionDeliveryAmbiguous)
+    )
+    with pytest.raises(expected):
+        await asyncio.wait_for(
+            codex_native_executor._inject_codex_turn(
+                draining_client(),
+                bridge_dir=tmp_path,
+                state=state,
+                input_items=[{"type": "text", "text": "held input"}],
+                settings_overrides={},
+            ),
+            2,
+        )
+    assert draining_client.accepted_inputs == (
+        [[{"type": "text", "text": "held input"}]] if reply_lost else []
+    )
+
+
+@pytest.mark.parametrize("reused_turn_id", [False, True])
+async def test_compaction_start_idle_probe_preserves_newer_turn_notifications(
+    draining_client, tmp_path: Path, reused_turn_id: bool
+) -> None:
+    _seed_bridge(tmp_path, active_turn_id="turn_steered" if reused_turn_id else None)
+    state = read_bridge_state(tmp_path)
+    assert state is not None
+    draining_client.delivery_errors = [_compact_steer_refusal(legacy=True)]
+    if reused_turn_id:
+        draining_client.delivery_errors.insert(
+            0, CodexAppServerResponseError({"code": -32600, "message": "no active turn to steer"})
+        )
+    replacement = replace(state, active_turn_id="turn_steered", active_turn_revision=7)
+    draining_client.native_active_turn_id = None
+    draining_client.on_probe = lambda: write_bridge_state(tmp_path, replacement)
+    original_input = [{"type": "text", "text": "keep this input"}]
+    assert (
+        await codex_native_executor._inject_codex_turn(
+            draining_client(),
+            bridge_dir=tmp_path,
+            state=state,
+            input_items=original_input,
+            settings_overrides={},
+        )
+        is not None
+    )
+    assert draining_client.accepted_inputs == [original_input]
+    assert draining_client.requests[-1][0] == "turn/steer"
+    assert draining_client.requests[-1][1]["expectedTurnId"] == "turn_steered"
+    assert read_bridge_state(tmp_path) == replacement
+
+
+def test_compaction_start_timeout_preserves_a_live_terminal_without_a_bridge_turn(
+    draining_client, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _seed_bridge(tmp_path)
+    original = read_bridge_state(tmp_path)
+    draining_client.delivery_errors = [_compact_steer_refusal(legacy=True)]
+    draining_client.native_active_turn_id = "unadvertised-compact-turn"
+    monkeypatch.setattr(codex_native_executor, "_COMPACTION_WAIT_TIMEOUT_SECONDS", 0.01)
+    monkeypatch.setattr(codex_native_executor, "_BRIDGE_STATE_SLOW_POLL_SECONDS", 0.001)
+
+    [failure] = _collect_turn_events(CodexNativeExecutor(bridge_dir=tmp_path), "held input")
+
+    assert isinstance(failure, ExecutorError)
+    assert failure.code == "codex_compacting"
+    assert failure.undelivered is True
+    assert failure.preserve_session is True
+    assert read_bridge_state(tmp_path) == original
+    assert draining_client.accepted_inputs == []
+    assert sum(method == "turn/start" for method, _ in draining_client.requests) == 1
