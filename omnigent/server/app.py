@@ -231,6 +231,11 @@ from omnigent.server.server_config import (
     PickerCuration,
 )
 from omnigent.server.session_instructions import register_session_instructions_provider
+from omnigent.server.traffic_shed import (
+    TrafficShedMiddleware,
+    TrafficShedSource,
+    traffic_shed_from_config,
+)
 from omnigent.server.ws_origin import WebSocketOriginMiddleware
 from omnigent.spaces.access import PermissionStoreSpaceAccess, SpaceAccess
 from omnigent.spaces.accounts import DeletedAccountSpaces
@@ -2440,6 +2445,7 @@ def create_app(
     session_events: "SessionEvents | None" = None,
     role_sessions: "RoleSessions | None" = None,
     chrome_browser_profile_setup: ChromeBrowserProfileSetup | None = None,
+    traffic_shed: TrafficShedSource | None = None,
 ) -> FastAPI:
     """
     Build and return the FastAPI application with all routes mounted.
@@ -2504,6 +2510,10 @@ def create_app(
         needs a managed sign-in, sent to capable hosts while the ``chrome_browser``
         feature is on. ``None`` reads ``OMNIGENT_CHROME_BROWSER_PROFILE_SETUP``
         (JSON); unset or invalid sends nothing, so hosts use their own variable.
+    :param traffic_shed: Which traffic classes to shed during an incident (see
+        :mod:`omnigent.server.traffic_shed`). A static policy or a zero-arg callable
+        read on every request; ``None`` reads ``traffic_shed`` from the server
+        config, and with no such block nothing is installed.
     :param automations: Whether this request's caller can use automations. A static
         bool or a zero-arg callable resolved per request; ``None`` enables them.
         When off, the ``/v1/scheduled-tasks`` routes return 404 and ``GET /v1/info``
@@ -7097,6 +7107,13 @@ def create_app(
     app.add_middleware(PublicSharingPolicyMiddleware, max_level=app.state.public_sharing_max_level)
     if app.state.factory is not None:
         app.add_middleware(ProjectSessionAccessMiddleware, access=app.state.factory)
+    # Inside only the base-path and internal-path layers, so a shed request skips
+    # authentication, request metrics and routing.
+    resolved_traffic_shed = (
+        traffic_shed_from_config(resolved_server_config) if traffic_shed is None else traffic_shed
+    )
+    if resolved_traffic_shed is not None:
+        app.add_middleware(TrafficShedMiddleware, source=resolved_traffic_shed)
     if resolved_base_path:
         # Added last → outermost ASGI layer, so the prefix is stripped before
         # routing and every other middleware sees canonical `/v1/...` paths.
