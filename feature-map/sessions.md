@@ -1257,7 +1257,10 @@ shows **Host offline** (or **Sandbox asleep**) instead of checks and Merge.
 Hover or focus that notice
 for the last sync time and reconnect guidance. Click a row for its stored summary,
 then **All pull requests** to return. The row menu can open, copy, or unlink the
-PR while offline; linking needs the host. Reconnect and verify live checks and
+PR while offline; linking needs the host. The list header's **Select PRs to
+unlink** button adds checkboxes; **Merged & closed** selects the finished PRs
+and **Unlink N** removes them in one go, acting only on rows the status filter
+shows. Reconnect and verify live checks and
 merge controls return. Unlink the last PR and verify it stays absent after refresh.
 A session not yet imported to the server says so. Older servers retain their
 host-dependent unlink behavior.
