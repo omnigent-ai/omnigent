@@ -5701,7 +5701,10 @@ async def _auto_create_codex_terminal(
         launch_config.model_override
         or (_codex_launch.model is None and _codex_launch.profile is None)
     ):
-        from omnigent.harnesses.codex_native.app_server import codex_launch_models
+        from omnigent.harnesses.codex_native.app_server import (
+            check_codex_launch_pick,
+            codex_launch_models,
+        )
         from omnigent.models.codex_model_vocabulary import (
             codex_reachable_model_slug,
             codex_spawn_model,
@@ -5728,25 +5731,17 @@ async def _auto_create_codex_terminal(
                 exc_info=True,
                 extra={"session_id": session_id},
             )
-        if launch_config.model_override and _launch_models is not None:
+        if (
+            launch_config.model_override
+            and _launch_models is not None
+            and _catalog_launch is not None
+        ):
             pick = launch_config.model_override
-            reachable = codex_reachable_model_slug(pick, _launch_models.rows)
-            if reachable is None and _launch_models.stale and _catalog_launch is not None:
-                _launch_models = await codex_launch_models(
-                    codex_path=_codex_cli_path, launch=_catalog_launch, reload=True
-                )
-                if _launch_models is not None:
-                    reachable = codex_reachable_model_slug(pick, _launch_models.rows)
-            if _launch_models is None or (reachable is None and _launch_models.cached_fallback):
-                # Only a live list can retire the pick; Codex or the gateway reports a real miss.
-                _logger.warning(
-                    "codex-native: no live model list confirms the pick %r for session %s; "
-                    "launching on the pick",
-                    pick,
-                    session_id,
-                    extra={"session_id": session_id},
-                )
-            elif reachable is None:
+            checked = await check_codex_launch_pick(
+                pick, _launch_models, codex_path=_codex_cli_path, launch=_catalog_launch
+            )
+            _launch_models = checked.models
+            if checked.unavailable and _launch_models is not None:
                 # Re-resolve so provider overrides cannot retain the old model.
                 listed = _launch_models.rows
                 fallback_model = unpinned_model
@@ -5776,6 +5771,15 @@ async def _auto_create_codex_terminal(
                     pick,
                     session_id,
                     offered,
+                    extra={"session_id": session_id},
+                )
+            elif checked.reachable is None:
+                # Only a live list can retire the pick; Codex or the gateway reports a real miss.
+                _logger.warning(
+                    "codex-native: no live model list confirms the pick %r for session %s; "
+                    "launching on the pick",
+                    pick,
+                    session_id,
                     extra={"session_id": session_id},
                 )
         _codex_catalog: list[_JsonObject] | None = None

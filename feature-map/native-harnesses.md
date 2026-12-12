@@ -984,6 +984,14 @@ Cross-harness journeys:
   connected-host picker catalog and bound (`inference_models`) targets are
   unchanged. Databricks codex launch discovery skips models whose
   `supported_api_types` list omits `codex/v1/responses`.
+- **`model-and-effort`, Codex child model check (runner route):**
+  `POST /v1/sessions/{id}/codex-model-availability` checks a model against the
+  live list of the launch the session's spec and native CLI arguments select. It
+  answers `available` true or false, or null when a provider binding owns the
+  choice or no live list decides; session orchestration uses it to refuse a
+  child's unlisted model (see [session orchestration](./session-orchestration.md)).
+  `tests/runner/test_codex_model_pick_fallback.py::test_session_model_availability_checks_the_launch_list`
+  (component test with a scripted model list).
 - **`model-and-effort`, Codex runtime settings:**
   A model/effort update before message delivery has a 30-second RPC budget.
   If its reply is rejected or lost, the message remains unsent even if the

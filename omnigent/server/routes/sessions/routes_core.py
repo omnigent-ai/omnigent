@@ -2861,6 +2861,7 @@ def register_core_routes(
         )
         from omnigent.models.model_catalog import spec_harness
         from omnigent.server.routes._session_harness_readiness import (
+            require_codex_child_model_available,
             require_codex_plan_launch_support,
             validate_create_harness_readiness,
         )
@@ -3001,6 +3002,20 @@ def register_core_routes(
                     agent_id=result.agent_id,
                     harness=spec_harness(spec),
                 )
+                if (
+                    parsed_metadata.parent_session_id is not None
+                    and parsed_metadata.model_override is not None
+                ):
+                    child = await asyncio.to_thread(
+                        conversation_store.get_conversation, result.session_id
+                    )
+                    if child is not None:
+                        await require_codex_child_model_available(
+                            child,
+                            requested_model=parsed_metadata.model_override,
+                            harness=spec_harness(spec),
+                            runner_router=runner_router,
+                        )
                 # Top-level creates (no inherited runner) skip the notify —
                 # their runner registers itself later.
                 if inherited_runner_id is not None:

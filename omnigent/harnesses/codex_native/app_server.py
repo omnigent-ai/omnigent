@@ -120,7 +120,10 @@ from omnigent.inner.databricks_executor import (
     _databricks_gateway_host,
     _read_databrickscfg_host,
 )
-from omnigent.models.codex_model_vocabulary import codex_spawn_model
+from omnigent.models.codex_model_vocabulary import (
+    codex_reachable_model_slug,
+    codex_spawn_model,
+)
 from omnigent.native import native_bridge_common, policy_allow_cache
 from omnigent.process_logging import (
     DATA_DIR_ENV_VAR,
@@ -2415,6 +2418,50 @@ async def codex_launch_models(
     stale = await codex_launch_catalog_is_stale(codex_path=codex_path, launch=launch)
     stored = await codex_launch_catalog(codex_path=codex_path, launch=launch)
     return CodexLaunchModels(rows=stored, stale=stale) if stored else None
+
+
+@dataclass(frozen=True)
+class CodexLaunchPick:
+    """
+    A model pick checked against one launch shape's model list.
+
+    :param models: The list that decided the pick, ``None`` when it is unknown.
+    :param reachable: The listed id the pick runs as, ``None`` when no row names it.
+    """
+
+    models: CodexLaunchModels | None
+    reachable: str | None
+
+    @property
+    def unavailable(self) -> bool:
+        """Whether a live list rules the pick out; an unknown or cached list cannot."""
+        return (
+            self.models is not None and self.reachable is None and not self.models.cached_fallback
+        )
+
+
+async def check_codex_launch_pick(
+    pick: str,
+    models: CodexLaunchModels | None,
+    *,
+    codex_path: str | None = None,
+    launch: NativeCodexLaunch,
+) -> CodexLaunchPick:
+    """
+    Check *pick* against *launch*'s models, reloading a stale list that lacks it.
+
+    :param pick: Requested model, e.g. ``"gpt-5.6-luna"``.
+    :param models: *launch*'s list from :func:`codex_launch_models`.
+    :param codex_path: Optional Codex executable override.
+    :param launch: The ``model=None`` launch shape *models* belongs to.
+    :returns: The pick's listed id and the list that decided it.
+    """
+    reachable = codex_reachable_model_slug(pick, models.rows) if models is not None else None
+    if reachable is None and models is not None and models.stale:
+        models = await codex_launch_models(codex_path=codex_path, launch=launch, reload=True)
+        if models is not None:
+            reachable = codex_reachable_model_slug(pick, models.rows)
+    return CodexLaunchPick(models=models, reachable=reachable)
 
 
 def _backfill_lease_is_running(db_path: Path) -> bool:

@@ -63,7 +63,7 @@ from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStor
 from omnigent.tools.builtins.load_skill import format_skill_meta_text
 from tests._helpers.statements import recorded_statements
 from tests.debug_log_helpers import capture_debug_rows
-from tests.server.helpers import create_test_agent, register_test_runner
+from tests.server.helpers import build_agent_bundle, create_test_agent, register_test_runner
 
 pytestmark = pytest.mark.asyncio
 
@@ -14992,6 +14992,128 @@ async def test_create_session_notifies_runner_with_init_envelope(
         "runner seeds it into the first spawn; got "
         f"{envelope.snapshot.model_override!r}"
     )
+
+
+_UNLISTED_MODEL = httpx.Response(
+    200, json={"available": False, "models": ["gpt-5.6-sol", "gpt-5.6-terra"]}
+)
+_LISTED_MODEL = httpx.Response(200, json={"available": True, "models": ["gpt-5.4-retired"]})
+
+
+@pytest.mark.parametrize(
+    ("requested", "upload", "availability", "created"),
+    [
+        pytest.param("gpt-5.4-retired", False, _UNLISTED_MODEL, False, id="unlisted"),
+        pytest.param(" gpt-5.4-retired ", False, _UNLISTED_MODEL, False, id="padded-unlisted"),
+        pytest.param("gpt-5.4-retired", True, _UNLISTED_MODEL, False, id="uploaded-unlisted"),
+        pytest.param("gpt-5.4-retired", False, _LISTED_MODEL, True, id="listed"),
+        pytest.param("gpt-5.4-retired", True, _LISTED_MODEL, True, id="uploaded-listed"),
+        pytest.param(
+            "gpt-5.4-retired",
+            False,
+            httpx.Response(200, json={"available": None, "models": []}),
+            True,
+            id="undecided",
+        ),
+        pytest.param(
+            "gpt-5.4-retired",
+            False,
+            httpx.Response(404, json={"detail": "Not Found"}),
+            True,
+            id="older-runner",
+        ),
+        pytest.param(
+            "gpt-5.4-retired", False, httpx.Response(500, text="boom"), True, id="runner-error"
+        ),
+        pytest.param(
+            "gpt-5.4-retired", False, httpx.Response(200, text="not json"), True, id="malformed"
+        ),
+        pytest.param("gpt-5.4-retired", False, httpx.ReadTimeout("no answer"), True, id="timeout"),
+    ],
+)
+async def test_codex_child_create_rejects_a_model_its_runner_launch_does_not_list(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    db_uri: str,
+    requested: str,
+    upload: bool,
+    availability: httpx.Response | httpx.TimeoutException,
+    created: bool,
+) -> None:
+    """A child whose requested model the runner's live Codex list lacks is not created."""
+    executor = {"config": {"harness": "codex-native"}}
+    agent = await create_test_agent(client, executor=executor)
+    parent_id = agent["_session_id"]
+    store = SqlAlchemyConversationStore(db_uri)
+    assert store.set_runner_id(parent_id, "runner_test")
+    checks: list[dict[str, Any]] = []
+    inits: list[str] = []
+
+    def runner(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/codex-model-availability"):
+            checks.append({"path": request.url.path, **json.loads(request.content)})
+            if isinstance(availability, httpx.TimeoutException):
+                raise availability
+            return availability
+        if request.method == "POST" and request.url.path == "/v1/sessions":
+            inits.append(json.loads(request.content)["session_id"])
+        return httpx.Response(201, json={"status": "initialized"})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(runner), base_url="http://runner"
+    ) as fake_runner:
+        _route_to_runner(monkeypatch, fake_runner)
+        if upload:
+            resp = await client.post(
+                "/v1/sessions",
+                data={
+                    "metadata": json.dumps(
+                        {"parent_session_id": parent_id, "model_override": requested}
+                    )
+                },
+                files={
+                    "bundle": (
+                        "agent.tar.gz",
+                        build_agent_bundle("codex-child", executor=executor),
+                        "application/gzip",
+                    )
+                },
+            )
+        else:
+            resp = await client.post(
+                "/v1/sessions",
+                json={
+                    "agent_id": agent["id"],
+                    "parent_session_id": parent_id,
+                    "model_override": requested,
+                },
+            )
+
+    children = (await client.get(f"/v1/sessions/{parent_id}/child_sessions")).json()["data"]
+    if created:
+        assert resp.status_code == 201, resp.text
+        child_id = resp.json()["id"] if not upload else resp.json()["session_id"]
+        assert [child["id"] for child in children] == [child_id]
+        child = store.get_conversation(child_id)
+        assert child is not None
+        assert child.model_override == "gpt-5.4-retired"
+        assert inits == [child_id]
+    else:
+        assert resp.status_code == 400, resp.text
+        assert resp.json()["error"]["code"] == "invalid_input"
+        assert resp.json()["error"]["message"] == (
+            "Model 'gpt-5.4-retired' is not available for this agent's Codex launch. "
+            "Available models: gpt-5.6-sol, gpt-5.6-terra."
+        )
+        assert children == []
+        assert inits == []
+    assert len(checks) == 1
+    assert checks[0]["model"] == "gpt-5.4-retired"
+    assert checks[0]["terminal_launch_args"] == (
+        ["--dangerously-bypass-approvals-and-sandbox"] if upload else []
+    )
+    if created:
+        assert checks[0]["path"] == f"/v1/sessions/{child_id}/codex-model-availability"
 
 
 async def test_external_info_error_item_publishes_and_persists_level(
