@@ -3108,6 +3108,16 @@ def create_app(
                 register_builtin_trigger_check_adapters,
             )
 
+            # The same resolver the trigger checks read, so the fire path's
+            # flag-gated refusal recording matches them; built before the deps
+            # that capture it.
+            trigger_poll = TriggerPollResolver(
+                feature_enabled=lambda: resolved_feature_flags.enabled(Feature.TRIGGER_MCP_CHECK),
+                defaults=trigger_poll_defaults,
+                hook=(
+                    scheduled_task_dispatch or ScheduledTaskDispatchHooks()
+                ).trigger_poll_settings,
+            )
             fire_deps = FireDeps(
                 scheduled_task_store=scheduled_task_store,
                 agent_store=agent_store,
@@ -3131,6 +3141,7 @@ def create_app(
                 project_store=project_store,
                 single_user_owner=RESERVED_USER_LOCAL if auth_provider is not None else None,
                 host_reconnect_grace_s=dispatch_config.host_reconnect_grace_seconds,
+                trigger_poll_resolver=trigger_poll,
             )
             if not automations_v2_enabled:
                 # Legacy Run now uses this fire path, including for paused tasks.
@@ -3149,14 +3160,6 @@ def create_app(
                 )
 
                 register_builtin_trigger_check_adapters()
-
-                trigger_poll = TriggerPollResolver(
-                    feature_enabled=lambda: resolved_feature_flags.enabled(
-                        Feature.TRIGGER_MCP_CHECK
-                    ),
-                    defaults=trigger_poll_defaults,
-                    hook=dispatch_hooks.trigger_poll_settings,
-                )
 
                 scheduled_task_scheduler = PersistentTaskScheduler(
                     store=scheduled_task_store,

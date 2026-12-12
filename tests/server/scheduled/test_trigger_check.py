@@ -429,9 +429,11 @@ def test_a_valid_seen_time_later_than_the_since_label_starts_the_window() -> Non
     seen_label = format_seen(int(seen_at.timestamp()), [ITEM_A], FAKE_FP)
     last_run_at = int(seen_at.timestamp()) + 600  # a poll was recorded after the seen check
 
+    # The accepted poll that validated the seen keys is itself the latest anchor:
+    # its run handled everything before it started, so the window follows it.
     assert query_since(
         format_since(int(since.timestamp()), FAKE_FP), seen_label, last_run_at, NOW, FAKE_FP
-    ) == (seen_at - TRIGGER_CHECK_OVERLAP)
+    ) == (datetime.fromtimestamp(last_run_at, tz=UTC) - TRIGGER_CHECK_OVERLAP)
 
 
 def test_an_invalid_seen_label_leaves_the_window_at_the_since_label() -> None:
@@ -440,9 +442,11 @@ def test_an_invalid_seen_label_leaves_the_window_at_the_since_label() -> None:
     seen_label = format_seen(int(seen_at.timestamp()), [ITEM_A], FAKE_FP)
     last_run_at = int(seen_at.timestamp()) - 60  # the poll was deferred: not valid
 
+    # The seen keys do not count, and the latest accepted poll — older than the
+    # check whose keys never went out — anchors the window at its own start.
     assert query_since(
         format_since(int(since.timestamp()), FAKE_FP), seen_label, last_run_at, NOW, FAKE_FP
-    ) == (since - TRIGGER_CHECK_OVERLAP)
+    ) == (datetime.fromtimestamp(last_run_at, tz=UTC) - TRIGGER_CHECK_OVERLAP)
 
 
 def test_a_later_since_label_wins_over_an_older_valid_seen_time() -> None:
@@ -948,18 +952,20 @@ async def test_an_item_created_during_a_long_run_is_reported_by_the_next_check(
     _record_poll(store, task_id, NOW + 600)
     runner.reply = {"result": {"output": _search(ITEM_A, ITEM_B)}}
 
-    # The window starts at the check time T less the overlap, so B is in it and unseen.
+    # The window starts at the accepted poll's start less the overlap: the run
+    # that began there handled everything before it, and B, created before that
+    # start, sits inside the window's edge and is still unseen.
     assert await check(store.get(task_id), NOW + 700) is False
     query = runner.calls[-1]["params"]["arguments"]["query"]
     window_start = datetime.fromtimestamp(
-        NOW - int(TRIGGER_CHECK_OVERLAP.total_seconds()), tz=UTC
+        NOW + 600 - int(TRIGGER_CHECK_OVERLAP.total_seconds()), tz=UTC
     ).strftime("%Y-%m-%dT%H:%M:%SZ")
     assert query.endswith(f"created:>={window_start}")
-    # An item indexed minutes after its creation is still inside that window.
+    # An item indexed a minute after B's creation is still inside that window.
     start = datetime.strptime(query.rsplit("created:>=", 1)[1], "%Y-%m-%dT%H:%M:%SZ").replace(
         tzinfo=UTC
     )
-    assert start <= datetime.fromtimestamp(NOW - 180, tz=UTC)
+    assert start <= datetime.fromtimestamp(NOW + 360, tz=UTC)
 
 
 @pytest.mark.parametrize("workspace", [0, 7], ids=["default-workspace", "other-workspace"])
@@ -1102,7 +1108,9 @@ async def test_a_runner_refusing_the_prompt_does_not_make_seen_keys_count(
     )
     assert run is not None
     lease = StartupLease(store, run, now=lambda: task.next_run_at, lease_seconds=600)
-    executor = fire_mod.ClaimedRunExecutor(_deps(conversation_store, task_store=store))
+    fire_deps = _deps(conversation_store, task_store=store)
+    fire_deps.trigger_poll_resolver = _resolver(enabled=True)
+    executor = fire_mod.ClaimedRunExecutor(fire_deps)
     # The executor's fire builds its own recorder; only the dispatch path is
     # replaced above, so the refused prompt lands as a failed run row.
     await executor.fire(task, lease)
@@ -1944,10 +1952,15 @@ async def test_an_incomplete_page_moves_no_state_and_repeats_its_query(
 
     assert conversations.labels == state
     queries = [call["params"]["arguments"]["query"] for call in runner.calls[1::2]]
-    # The first query had no stored boundary; after the state is set, every query shares it.
-    assert len(queries) == 3 and len(set(queries[1:])) == 1
+    # The first query had no stored boundary. No label moves on an incomplete
+    # page, but each accepted poll re-anchors the window at its own start, so
+    # each later query follows the poll that preceded it, minus the overlap.
+    assert len(queries) == 3
     assert queries[1].endswith(
-        datetime.fromtimestamp(NOW - 300, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        datetime.fromtimestamp(NOW + 60 - 300, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    )
+    assert queries[2].endswith(
+        datetime.fromtimestamp(NOW + 180 - 300, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     )
 
 
@@ -2692,3 +2705,92 @@ async def test_an_older_run_finishing_later_does_not_validate_seen_keys(
     _, still = parse_seen(saved[SEEN_LABEL], GITHUB_FP)
     assert still == {item_key_hash(ITEM_A)}
     assert all("harness_tools" not in call for call in runner.calls)
+
+
+async def test_a_burst_past_one_polls_keys_reanchors_at_the_accepted_poll(
+    store, monkeypatch, github_builtin, db_uri: str
+) -> None:
+    # A burst of more items than one poll may record (25 > 10) writes no label: the
+    # poll is sent, but the check's anchors freeze. The accepted poll's start then
+    # re-anchors the window, so a follow-up check with nothing new answers
+    # "nothing new" instead of re-sending the same burst forever.
+    conversation_store, conversation_id = _real_conversation(db_uri)
+    burst = _search(*[f"https://example.test/{n}" for n in range(25)])
+    runner = _github_runner(burst, conversation_id)
+    _connect(monkeypatch, runner)
+    task_id = _task(store, prompt=GITHUB_PROMPT, session_id=conversation_id).id
+    check = build_trigger_check(_deps(conversation_store, task_store=store))
+
+    # The burst answers "new": the poll is sent, and no label is written.
+    assert await check(store.get(task_id), NOW) is False
+    saved = conversation_store.get_conversation(
+        conversation_id, label_keys=(SINCE_LABEL, SEEN_LABEL)
+    ).labels
+    assert SINCE_LABEL not in saved
+    assert SEEN_LABEL not in saved
+
+    # The poll went out and was accepted: a succeeded run started after the check.
+    _record_poll(store, task_id, at=NOW + 60)
+
+    # Nothing new arrives; the next check re-anchors at that poll's start and
+    # answers "nothing new", skipping its poll.
+    runner.reply = {"result": {"output": _search()}}
+    assert await check(store.get(task_id), NOW + 180) is True
+    calls = [call for call in runner.calls if call["method"] == "tools/call"]
+    window_start = datetime.fromtimestamp(NOW + 60, tz=UTC) - TRIGGER_CHECK_OVERLAP
+    expected = window_start.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    assert calls[-1]["params"]["arguments"]["query"].endswith(f"created:>={expected}")
+    saved = conversation_store.get_conversation(
+        conversation_id, label_keys=(SINCE_LABEL, SEEN_LABEL)
+    ).labels
+    assert SINCE_LABEL in saved
+
+
+async def test_a_refused_prompt_keeps_the_origin_run_status_with_checks_off(
+    store, monkeypatch, github_builtin, db_uri: str
+) -> None:
+    # With trigger_mcp_check off, a continued session's refused prompt changes
+    # nothing from before the feature: the run records as succeeded, exactly as
+    # the origin path did, and no prompt_not_accepted run appears.
+    from omnigent.server.routes import sessions as route_sessions
+
+    conversation_store, conversation_id = _real_conversation(db_uri)
+    runner = _github_runner(_search(ITEM_A), conversation_id)
+    _connect(monkeypatch, runner)
+    task_id = _task(store, prompt=GITHUB_PROMPT, session_id=conversation_id).id
+
+    refused = route_sessions._SessionEventDispatchResult(
+        item_id=None, pending_id=None, accepted=False
+    )
+    monkeypatch.setattr(
+        route_sessions, "_dispatch_session_event_to_runner", AsyncMock(return_value=refused)
+    )
+    monkeypatch.setattr(route_sessions, "_ensure_runner_session_initialized", AsyncMock())
+    monkeypatch.setattr(fire_mod, "_agent_revision", AsyncMock(return_value=None))
+    monkeypatch.setattr(fire_mod, "_check_timer_wake", AsyncMock())
+    monkeypatch.setattr(
+        route_sessions,
+        "ensure_runner_connected",
+        AsyncMock(side_effect=lambda **kwargs: (object(), kwargs["conv"])),
+    )
+    from omnigent.server.scheduled.dispatch_scheduler import StartupLease
+
+    task = store.get(task_id)
+    run = store.claim_scheduled_run(
+        task,
+        now=task.next_run_at,
+        next_run_at=task.next_run_at + 600,
+        host_id=uuid.uuid4().hex,
+        lease_seconds=600,
+    )
+    assert run is not None
+    lease = StartupLease(store, run, now=lambda: task.next_run_at, lease_seconds=600)
+    fire_deps = _deps(conversation_store, task_store=store)
+    fire_deps.trigger_poll_resolver = _resolver(enabled=False)
+    executor = fire_mod.ClaimedRunExecutor(fire_deps)
+    await executor.fire(task, lease)
+
+    runs, _ = store.list_runs(scheduled_task_id=task_id, limit=10)
+    [fire_run] = runs
+    assert fire_run.status == "succeeded"
+    assert fire_run.error_code is None

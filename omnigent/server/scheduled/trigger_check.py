@@ -389,12 +389,17 @@ def query_since(
     now: int,
     fingerprint: str,
 ) -> datetime:
-    """The window start: the later of the since time and a valid seen check time, less overlap.
+    """The window start: the latest of the anchors, less the overlap.
 
-    Labels written under another configuration are ignored, and so are anchors in the
-    future: malformed or edited state must not narrow a window to one that has not
-    happened yet. ``delivered_at`` is not an anchor: it is the time of a run whose
-    prompt the runner accepted, and it only validates the seen time. With no valid
+    Labels written under another configuration are ignored, and so are anchors in
+    the future: malformed or edited state must not narrow a window to one that has
+    not happened yet. ``delivered_at`` — the start of a run whose prompt the runner
+    accepted after the check — is both the seen time's validation and, itself, an
+    anchor: a burst of more items than one poll may record freezes the ``since`` and
+    ``seen`` labels (their writes are conditional), and without the delivered
+    anchor the window would never move past it and every later poll would send.
+    Anchoring at the accepted poll's start keeps the burst from repeating, and it
+    never moves the start later than a poll that actually ran. With no valid
     time, the window starts an hour back.
     """
     limit = datetime.fromtimestamp(now, tz=UTC)
@@ -405,6 +410,10 @@ def query_since(
     seen = valid_seen(seen_label, delivered_at, fingerprint)
     if seen is not None and seen[0] <= limit:
         starts.append(seen[0])
+    if delivered_at is not None:
+        delivered = datetime.fromtimestamp(delivered_at, tz=UTC)
+        if delivered <= limit:
+            starts.append(delivered)
     if not starts:
         return limit - TRIGGER_CHECK_LOOKBACK
     return max(starts) - TRIGGER_CHECK_OVERLAP

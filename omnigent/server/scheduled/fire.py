@@ -396,6 +396,10 @@ class FireDeps:
     single_user_owner: str | None = RESERVED_USER_LOCAL
     # Embedders may retain immediate failure; the app supplies the configured grace.
     host_reconnect_grace_s: float = 0.0
+    # The resolver the trigger check reads, so the fire path's one flag-dependent
+    # behavior (recording a refused prompt as a failed run) matches the checks it
+    # guards. ``None`` (tests, embedders, the legacy scheduler) keeps origin behavior.
+    trigger_poll_resolver: TriggerPollResolver | None = None
 
 
 @dataclass
@@ -1037,17 +1041,18 @@ _DELIVERED_RUN_SCAN = 20
 async def _delivered_prompt_at(
     deps: FireDeps, task: ScheduledTask, checked_at: int | None
 ) -> int | None:
-    """The time of the run that delivered the poll a check precedes, or ``None``.
+    """The start of the run that delivered the poll a check precedes, or ``None``.
 
     A failed run still stamps ``last_run_at``, so that stamp cannot prove delivery;
     only a run recorded as delivered into the session or still running its accepted
-    prompt does. The run must also have started at or after ``checked_at`` — the
-    check's own time — so an older run that merely finishes later never validates
-    keys its prompt predates. ``None`` leaves every seen key unhandled, so the poll
-    is sent.
+    prompt does. When ``checked_at`` — the check's own time — is given, the run must
+    also have started at or after it, so an older run that merely finishes later
+    never validates keys its prompt predates. Without a check time the latest
+    delivered run still anchors the window (a burst past one poll's keys writes no
+    seen label to check against). The return is the run's start, not its finish:
+    the window re-anchors where the poll began, so items the poll already carried
+    stay behind it. ``None`` leaves every seen key unhandled, so the poll is sent.
     """
-    if checked_at is None:
-        return None
     list_runs = getattr(deps.scheduled_task_store, "list_runs", None)
     if list_runs is None:
         return None
@@ -1055,18 +1060,28 @@ async def _delivered_prompt_at(
         list_runs, scheduled_task_id=task.id, limit=_DELIVERED_RUN_SCAN
     )
     for run in runs:
-        if (
-            run.status in _DELIVERED_RUN_STATUSES
-            and run.fired_at is not None
-            and run.fired_at >= checked_at
-        ):
-            return run.finished_at or run.fired_at
+        if run.status in _DELIVERED_RUN_STATUSES and run.fired_at is not None:
+            if checked_at is None or run.fired_at >= checked_at:
+                return run.fired_at
     return None
 
 
 def _live_check_enabled(resolver: TriggerPollResolver, task: ScheduledTask, now: int) -> bool:
     """Whether checks are still enabled for ``task``, read at each use."""
     return resolver.resolve(task, now).check_enabled
+
+
+def _refusal_needs_recording(deps: FireDeps, task: ScheduledTask) -> bool:
+    """Whether a refused prompt fails its run: only while this task's checks run.
+
+    Read live through the same resolver the check uses, so a flag flip between
+    runs is honored without a restart. Without a resolver the origin behavior
+    stands: the refusal logs and the run records as it did before the feature.
+    """
+    resolver = deps.trigger_poll_resolver
+    if resolver is None:
+        return False
+    return resolver.resolve(task, int(time.time())).check_enabled
 
 
 async def _run_trigger_check(
@@ -1410,6 +1425,18 @@ async def _run_fire(
                     recorder,
                     authorized_session_id=authorized_session_id,
                 )
+        except PromptNotAcceptedError:
+            # The run is recorded as failed with its code; a traceback would add
+            # noise to an expected, actionable outcome (the session refused input).
+            _logger.warning(
+                "scheduled fire: task %s: the session did not accept its prompt",
+                task.id,
+                extra=debug_event(
+                    "scheduled_run_prompt_refused",
+                    session_id=None,
+                    task_id=task.id,
+                ),
+            )
         except Exception:
             _logger.exception("scheduled fire: task %s failed", task.id)
         finally:
@@ -3858,10 +3885,12 @@ def _make_reuse_dispatch(deps: FireDeps) -> LaunchDispatch:
                 await _raise_if_runner_alive(deps, host_conn, conv.runner_id)
                 raise RuntimeError(f"no runner can be reached or woken for session {conv.id}")
         accepted = await _send_prompt(deps, conv, runner_client, task)
-        if not accepted:
+        if not accepted and _refusal_needs_recording(deps, task):
             # The continued run must say its prompt never went in: a `succeeded`
             # run is the accepted-delivery evidence a later trigger check relies
-            # on, and this refusal is not a delivery.
+            # on, and this refusal is not a delivery. Only a task whose checks
+            # run needs that evidence; with the feature off, the run records as
+            # before and nothing changes for existing automations.
             raise PromptNotAcceptedError(
                 f"session {conv.id} did not accept the prompt for task {task.id}"
             )
@@ -3920,6 +3949,9 @@ async def _send_prompt(
             failure_stage="prompt_send",
             outcome="not_sent",
         )
+        if task.kind == "timer":
+            # The timer's run must say its wake never went in; nothing resends it.
+            raise RuntimeError(f"session {conv.id} did not accept the timer's wake")
         return False
 
 
