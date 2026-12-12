@@ -20,7 +20,7 @@ export interface StartSideChatOptions {
    * arrives later with no id to pair on, so it fills the oldest waiting draft.
    */
   awaitingDrafts: { current: string[] };
-  /** The child exists: point the draft's tab at it. */
+  /** The child exists: point the draft's tab at it, or clear its composer if that tab closed. */
   onCreated: (childId: string) => void;
 }
 
@@ -68,6 +68,11 @@ export function startSideChat({
       // launches can't cross-assign. Seeding the draft fires sideChatToOpen,
       // which then just re-selects and reveals.
       onCreated(childSessionId);
+      // A draft tab closed during the create has no composer: stop the child rather than reopen it.
+      if (useChatStore.getState().sideChatComposers[draftKey] === undefined) {
+        void stopSession(childSessionId).catch(() => undefined);
+        return;
+      }
       // The text moved to the real child; a failed create keeps the draft for a retry.
       useChatStore.getState().clearSideChatComposer(draftKey);
       useChatStore.getState().openSideChatWithDraft(childSessionId, text, conversationId);

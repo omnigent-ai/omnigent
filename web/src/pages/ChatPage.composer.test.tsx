@@ -8785,7 +8785,11 @@ describe("Composer side-chat entry points", () => {
       });
       const pendingId = sideChatToOpen!.childId;
       expect(Object.keys(sideChatComposers)).toEqual([pendingId]);
-      expect(sideChatComposers[pendingId]).toMatchObject({ text: "question", autoStart: true });
+      expect(sideChatComposers[pendingId]).toMatchObject({
+        text: "question",
+        autoStart: true,
+        sourceId: "conv_test",
+      });
       expect(sideChatDrafts).toEqual({});
 
       const typeAnother = () => {
@@ -8824,23 +8828,30 @@ describe("Composer side-chat entry points", () => {
     },
   );
 
-  it("holds a typed /side per conversation until its tab closes", () => {
+  it("holds a typed /side per conversation, across composer remounts, until its tab closes", () => {
     clearSessionDrafts();
-    renderWithTooltips(<Composer {...composerProps()} />);
+    // ChatPage mounts a new composer for each conversation it shows.
+    const showComposer = (conversationId: string) => {
+      act(() => useChatStore.setState({ conversationId }));
+      return renderWithTooltips(<Composer {...composerProps()} />);
+    };
     const typeSide = (text: string) => {
       fireEvent.change(textarea(), { target: { value: text } });
       fireEvent.keyDown(textarea(), { key: "Enter" });
       return useChatStore.getState().sideChatToOpen;
     };
+    showComposer("conv_test");
     const first = typeSide("/side first question");
+    cleanup();
 
-    act(() => useChatStore.setState({ conversationId: "conv_other" }));
+    showComposer("conv_other");
     expect(typeSide("/side second question")).toEqual({
       childId: expect.stringMatching(/^pending:/),
       parentId: "conv_other",
     });
+    cleanup();
 
-    act(() => useChatStore.setState({ conversationId: "conv_test" }));
+    showComposer("conv_test");
     typeSide("/side repeated question");
     expect(textarea()).toHaveValue("/side repeated question");
     act(() => useChatStore.getState().clearSideChatComposer(first!.childId));

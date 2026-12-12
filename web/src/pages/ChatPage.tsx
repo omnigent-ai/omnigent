@@ -2554,6 +2554,14 @@ const useLoopCommandFeedback = create<ReadonlyMap<string, LoopCommandFeedback>>(
 /** Empty model rows, for sessions that don't offer /model. */
 const NO_MODEL_ROWS: readonly ModelArgumentRow[] = [];
 
+/** Whether a typed `/side` question from `sourceId` is still starting in its side chat tab. */
+function typedSideChatStarting(sourceId: string | null): boolean {
+  if (sourceId === null) return false;
+  return Object.values(useChatStore.getState().sideChatComposers).some(
+    (draft) => draft.sourceId === sourceId && (draft.autoStart || draft.starting),
+  );
+}
+
 function setLoopCommandFeedback(sessionId: string, feedback?: LoopCommandFeedback): void {
   useLoopCommandFeedback.setState((previous) => {
     const next = new Map(previous);
@@ -2655,7 +2663,6 @@ function ComposerImpl(
   const [submitWithModEnter] = useState(() => readSubmitWithModEnter());
   const [commandError, setCommandError] = useState<string | null>(null);
   useDismissOnEscape(commandError !== null, () => setCommandError(null));
-  const typedSideChatsRef = useRef(new Map<string, string>());
   const [planModeBusy, setPlanModeBusy] = useState(false);
   const [goalDialogOpen, setGoalDialogOpen] = useState(false);
   const [inputFocused, setInputFocused] = useState(false);
@@ -4573,16 +4580,6 @@ function ComposerImpl(
     store.requestSideChatFocus(pendingId);
     store.openSideChatWithDraft(pendingId, "", sourceId);
   };
-  // A typed `/side` question holds its source until its tab's fork settles or the tab closes.
-  const typedSideChatStarting = (sourceId: string | null) => {
-    if (sourceId === null) return false;
-    const pendingId = typedSideChatsRef.current.get(sourceId);
-    if (pendingId === undefined) return false;
-    const composer = useChatStore.getState().sideChatComposers[pendingId];
-    if (composer?.autoStart || composer?.starting) return true;
-    typedSideChatsRef.current.delete(sourceId);
-    return false;
-  };
 
   const submit = ({
     resetNativeInputSession = false,
@@ -4655,11 +4652,11 @@ function ComposerImpl(
       if (sourceId === null || typedSideChatStarting(sourceId)) return;
       const store = useChatStore.getState();
       const pendingId = newPendingSideChatId();
-      typedSideChatsRef.current.set(sourceId, pendingId);
       store.updateSideChatComposer(pendingId, (current) => ({
         ...current,
         text: question,
         autoStart: true,
+        sourceId,
       }));
       store.openSideChatWithDraft(pendingId, "", sourceId);
       dirtyRef.current = true;

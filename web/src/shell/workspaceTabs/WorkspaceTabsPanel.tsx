@@ -1663,7 +1663,9 @@ function WorkspaceTabsPanelImpl({
                 text,
                 awaitingDrafts,
                 onCreated: (createdId) => {
-                  store.completeDraftChat(tab.id, createdId);
+                  if (!store.completeDraftChat(tab.id, createdId)) {
+                    useChatStore.getState().clearSideChatComposer(binding.draftKey);
+                  }
                 },
               })
             }

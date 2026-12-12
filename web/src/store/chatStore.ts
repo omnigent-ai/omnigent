@@ -1331,6 +1331,9 @@ export interface SideChatComposerDraft {
   /** Send `text` as a pending tab's first message once its pane mounts; set by a typed
    *  `/side <question>`, consumed by the pane. */
   autoStart?: boolean;
+  /** The conversation a typed `/side <question>` came from; it opens no other such tab until
+   *  this one's start settles. */
+  sourceId?: string;
   quotes?: ReplyQuote[];
   text: string;
   files: File[];

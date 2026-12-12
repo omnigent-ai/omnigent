@@ -58,6 +58,35 @@ describe("startSideChat on a server-side fork", () => {
     expect(state.sideChatToOpen).toEqual({ childId: "conv_child", parentId: "conv_parent" });
   });
 
+  it.each([
+    ["is closed during the create", false],
+    ["is gone when the child arrives", true],
+  ])("stops the child instead of opening it when its draft tab %s", async (_case, closedLate) => {
+    useChatStore.setState({
+      sideChatComposers: { "pending:one": { text: "What changed?", files: [], starting: true } },
+    });
+    let finishCreate!: (created: CreatedSideChat) => void;
+    vi.spyOn(sessionsApi, "createSideChat").mockReturnValueOnce(
+      new Promise((resolve) => {
+        finishCreate = resolve;
+      }),
+    );
+    const stop = vi.spyOn(sessionsApi, "stopSession").mockResolvedValueOnce({ queued: false });
+    const onCreated = vi.fn(() => {
+      if (closedLate) useChatStore.getState().clearSideChatComposer("pending:one");
+    });
+
+    const started = startSideChat(options({ onCreated }));
+    if (!closedLate) await stopSideChat("pending:one", vi.fn());
+    finishCreate({ childSessionId: "conv_child" } as CreatedSideChat);
+    await started;
+
+    expect(stop).toHaveBeenCalledExactlyOnceWith("conv_child");
+    const state = useChatStore.getState();
+    expect(state.sideChatToOpen).toBeNull();
+    expect(state.sideChatDrafts.conv_child).toBeUndefined();
+  });
+
   it("keeps the draft and rejects with a toast when the create fails", async () => {
     const draft = { text: "What changed?", files: [] };
     useChatStore.setState({ sideChatComposers: { "pending:one": draft } });
