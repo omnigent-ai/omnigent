@@ -42,7 +42,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, BinaryIO, Protocol, cast
 
 from omnigent.stores.conversation_store import CREATED_BY_SESSION_LABEL_KEY, MAX_PENDING_INPUTS
-from omnigent.util.http_retry import jittered_retry_delay
+from omnigent.util.http_retry import jittered_retry_delay, wait_out_rate_limits
 from omnigent.util.json_serialization import json_dumps_transport_safe
 from omnigent.util.json_types import JsonObject as _JsonObject
 
@@ -5207,6 +5207,11 @@ def _set_runner_timer(
     )
 
 
+# Nobody waits on a timer wake, so it can wait out a rate limit for longer than an
+# interactive request would.
+_TIMER_WAKE_RATE_LIMIT_BUDGET_S = 120.0
+
+
 async def _timer_loop(
     *,
     timer_id: str,
@@ -5234,22 +5239,39 @@ async def _timer_loop(
             text = f"[System: timer {timer_id} fired]"
             if note:
                 text += f"\nnote: {note!r}"
+            wake = {
+                "type": "message",
+                "data": {
+                    "role": "user",
+                    "is_meta": True,
+                    "content": [{"type": "input_text", "text": text}],
+                },
+            }
             try:
-                resp = await server_client.post(
-                    f"{_session_url(conversation_id)}/events",
-                    json={
-                        "type": "message",
-                        "data": {
-                            "role": "user",
-                            "is_meta": True,
-                            "content": [{"type": "input_text", "text": text}],
-                        },
-                    },
-                    timeout=30.0,
+                # A rate limiter refuses before the server takes the wake, so it is
+                # safe to wait the limit out and send it again.
+                resp = await wait_out_rate_limits(
+                    lambda wake=wake: server_client.post(
+                        f"{_session_url(conversation_id)}/events", json=wake, timeout=30.0
+                    ),
+                    budget_s=_TIMER_WAKE_RATE_LIMIT_BUDGET_S,
                 )
-                # httpx does not raise on 4xx/5xx by default; treat those
-                # as delivery failures so they share the warning path below.
-                resp.raise_for_status()
+                if resp.status_code == 429:
+                    _logger.error(
+                        "Timer %s fired, but %s stayed rate limited past the retry budget; "
+                        "the wake was not delivered",
+                        timer_id,
+                        conversation_id,
+                        extra={
+                            "session_id": conversation_id,
+                            "timer_id": timer_id,
+                            "fallback_reason": "rate_limited",
+                        },
+                    )
+                else:
+                    # httpx does not raise on 4xx/5xx by default; treat those
+                    # as delivery failures so they share the warning path below.
+                    resp.raise_for_status()
             except (TimeoutError, httpx.HTTPError, ValueError):
                 _logger.warning(
                     "Timer %s firing persist failed for %s",
