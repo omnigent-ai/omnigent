@@ -148,8 +148,10 @@ from omnigent.server._elicitation_registry import (
     _harness_elicitation_registry,
     _harness_parked_elicitations,
     _harness_pre_resolved_elicitations,
+    _harness_severed_elicitations,
     _ParkedHarnessElicitation,
     _PreResolvedHarnessElicitation,
+    _SeveredHarnessElicitation,
 )
 from omnigent.server.agent_session_scope import require_session_scope
 from omnigent.server.auth import (
@@ -725,7 +727,10 @@ async def _publish_and_wait_for_harness_elicitation(
                 native_delivery_attempt=delivery["attempt"] if delivery is not None else None,
             )
         elif published_request:
-            _publish_elicitation_resolved(session_id, elicitation_id, action=settled_action)
+            reason = "unanswered" if parked.expired else None
+            _publish_elicitation_resolved(
+                session_id, elicitation_id, action=settled_action, reason=reason
+            )
             if conversation_store is not None:
                 await asyncio.to_thread(
                     _publish_elicitation_resolved_to_ancestors,
@@ -733,6 +738,7 @@ async def _publish_and_wait_for_harness_elicitation(
                     session_id,
                     elicitation_id,
                     settled_action,
+                    reason,
                 )
 
 
@@ -765,6 +771,8 @@ def _schedule_deferred_elicitation_clear(
         a newer attempt or a card already confirmed by the recorder.
     """
 
+    severed: _SeveredHarnessElicitation | None = None
+
     async def _clear_after_grace() -> None:
         """
         Sleep out the grace, then publish the clear unless re-parked.
@@ -775,27 +783,17 @@ def _schedule_deferred_elicitation_clear(
         # constant is honored here.
         from omnigent.server.routes import sessions as _facade
 
-        await asyncio.sleep(_facade._HARNESS_ELICITATION_REPARK_GRACE_S)
-        if elicitation_id in _harness_elicitation_registry:
-            # Re-parked — the new wait owns the eventual clear.
-            return
-        if native_delivery_attempt is not None:
-            entry = pending_elicitations.lookup(elicitation_id, conversation_id=session_id)
-            if (
-                entry is None
-                or entry[1].get("params", {}).get("native_delivery", {}).get("attempt")
-                != native_delivery_attempt
-            ):
-                return  # A receipt or a newer delivery attempt superseded this wait.
-        _publish_elicitation_resolved(session_id, elicitation_id, reason="unanswered")
-        if conversation_store is not None:
-            await asyncio.to_thread(
-                _publish_elicitation_resolved_to_ancestors,
-                conversation_store,
-                session_id,
-                elicitation_id,
-                reason="unanswered",
-            )
+        try:
+            await asyncio.sleep(_facade._HARNESS_ELICITATION_REPARK_GRACE_S)
+        finally:
+            if _harness_severed_elicitations.get(elicitation_id) is severed:
+                _harness_severed_elicitations.pop(elicitation_id, None)
+        await _clear_unanswered_elicitation(
+            session_id,
+            elicitation_id,
+            conversation_store,
+            native_delivery_attempt=native_delivery_attempt,
+        )
 
     clear_coroutine = _clear_after_grace()
     try:
@@ -805,6 +803,111 @@ def _schedule_deferred_elicitation_clear(
         raise
     _deferred_elicitation_clear_tasks.add(task)
     task.add_done_callback(_deferred_elicitation_clear_tasks.discard)
+    severed = _SeveredHarnessElicitation(session_id, task, native_delivery_attempt)
+    _harness_severed_elicitations[elicitation_id] = severed
+
+
+async def _clear_unanswered_elicitation(
+    session_id: str,
+    elicitation_id: str,
+    conversation_store: ConversationStore | None,
+    *,
+    native_delivery_attempt: str | None = None,
+) -> None:
+    """
+    Publish an unanswered clear for a severed wait's card unless it was re-parked.
+
+    :param session_id: Session that owns the elicitation, e.g.
+        ``"conv_abc123"``.
+    :param elicitation_id: Correlation id whose card to clear, e.g.
+        ``"elicit_claude_0f3a..."``.
+    :param conversation_store: Store used to mirror the clear into
+        ancestor streams, or ``None`` to keep it session-local.
+    :param native_delivery_attempt: Only expire this delivery attempt, never
+        a newer attempt or a card already confirmed by the recorder.
+    """
+    if elicitation_id in _harness_elicitation_registry:
+        # Re-parked — the new wait owns the eventual clear.
+        return
+    if native_delivery_attempt is not None:
+        entry = pending_elicitations.lookup(elicitation_id, conversation_id=session_id)
+        if (
+            entry is None
+            or entry[1].get("params", {}).get("native_delivery", {}).get("attempt")
+            != native_delivery_attempt
+        ):
+            return  # A receipt or a newer delivery attempt superseded this wait.
+    _publish_elicitation_resolved(session_id, elicitation_id, reason="unanswered")
+    if conversation_store is not None:
+        await asyncio.to_thread(
+            _publish_elicitation_resolved_to_ancestors,
+            conversation_store,
+            session_id,
+            elicitation_id,
+            reason="unanswered",
+        )
+
+
+_HookPrompt = tuple[str, _ParkedHarnessElicitation | _SeveredHarnessElicitation]
+
+
+def _hook_prompts_by_session(session_ids: set[str]) -> dict[str, list[_HookPrompt]]:
+    """
+    Snapshot the parked and severed hook prompts of ``session_ids``.
+
+    :param session_ids: Sessions to collect, e.g. ``{"conv_abc123"}``.
+    :returns: Each session's ``(elicitation_id, entry)`` pairs; sessions
+        without hook prompts are omitted.
+    """
+    prompts: dict[str, list[_HookPrompt]] = {}
+    for registry in (_harness_parked_elicitations, _harness_severed_elicitations):
+        for elicitation_id, entry in registry.items():
+            if entry.session_id in session_ids:
+                prompts.setdefault(entry.session_id, []).append((elicitation_id, entry))
+    return prompts
+
+
+async def _expire_stopped_runner_elicitations(
+    session_id: str,
+    prompts: Sequence[_HookPrompt],
+    conversation_store: ConversationStore,
+) -> None:
+    """
+    Expire the hook prompts a session had when its runner's stop was acknowledged.
+
+    No hook is left to answer or re-park them, so their cards clear now
+    instead of after the re-park grace or the hook timeout.
+
+    :param session_id: Session whose runner stopped, e.g. ``"conv_abc123"``.
+    :param prompts: The session's prompts from :func:`_hook_prompts_by_session`.
+    :param conversation_store: Store used to mirror the clears into
+        ancestor streams.
+    """
+    for elicitation_id, prompt in prompts:
+        if isinstance(prompt, _ParkedHarnessElicitation):
+            prompt.expired = True
+            prompt.resolved_elsewhere.set()
+            continue
+        if _harness_severed_elicitations.get(elicitation_id) is not prompt:
+            continue
+        try:
+            await _clear_unanswered_elicitation(
+                session_id,
+                elicitation_id,
+                conversation_store,
+                native_delivery_attempt=prompt.native_delivery_attempt,
+            )
+        except Exception:  # noqa: BLE001
+            _logger.warning(
+                "Cannot clear prompt %s of a stopped runner; keeping its re-park grace clear",
+                elicitation_id,
+                exc_info=True,
+                extra={"session_id": session_id},
+            )
+            continue
+        if _harness_severed_elicitations.get(elicitation_id) is prompt:
+            _harness_severed_elicitations.pop(elicitation_id, None)
+        prompt.clear_task.cancel()
 
 
 async def _best_effort_stop(
@@ -1013,16 +1116,41 @@ async def _stop_host_runner_intentionally(
                         else:
                             _intentional_stop_sessions.pop(related_id, None)
         if acknowledged:
-            # Native forwarders can publish activity after the relay closes.
-            # The host acknowledgement confirms those publishers have exited.
+            # Native forwarders and hooks can outlive the relay. The host
+            # acknowledgement confirms they have exited.
+            # Snapshot before awaiting: a prompt raised later is a replacement runner's.
+            stopped_prompts = _hook_prompts_by_session(stop_targets)
+            bindings: dict[str, str | None] | None = None
+            try:
+                bindings = await asyncio.to_thread(
+                    conversation_store.get_runner_ids, sorted(stop_targets)
+                )
+            except Exception:  # noqa: BLE001
+                # The re-park grace and hook timeout still clear the prompts.
+                _logger.warning(
+                    "Cannot confirm session bindings for stopped runner %s; keeping hook prompts",
+                    runner_id,
+                    exc_info=True,
+                    extra={"session_id": session_id},
+                )
             for related_id in stop_targets:
+                handle = _runner_relay_tasks.get(related_id)
+                if handle is not None and handle.runner_id != runner_id:
+                    continue
+                # A replacement runner's hooks may own the rebound session's prompts.
+                prompts = stopped_prompts.get(related_id)
+                if (
+                    prompts
+                    and bindings is not None
+                    and bindings.get(related_id) in (None, runner_id)
+                ):
+                    await _expire_stopped_runner_elicitations(
+                        related_id, prompts, conversation_store
+                    )
                 if (
                     _session_status_cache.get(related_id, statuses[related_id])
                     not in _MID_TURN_STATUSES
                 ):
-                    continue
-                handle = _runner_relay_tasks.get(related_id)
-                if handle is not None and handle.runner_id != runner_id:
                     continue
                 settled = await asyncio.wrap_future(
                     session_live_state.submit(

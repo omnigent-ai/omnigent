@@ -61,6 +61,9 @@ class _ParkedHarnessElicitation:
         re-park only adopts the verdict for the SAME logical question
         (harness ids can be reused across distinct requests). ``None``
         when the caller supplied no params to fingerprint.
+    :param expired: Set with ``resolved_elsewhere`` when the session's
+        runner was stopped, so the card reads as unanswered rather than
+        answered in the terminal.
     """
 
     session_id: str
@@ -68,6 +71,24 @@ class _ParkedHarnessElicitation:
     tool_input: dict[str, Any] | None
     resolved_elsewhere: asyncio.Event
     request_fingerprint: str | None = None
+    expired: bool = False
+
+
+@dataclass(frozen=True)
+class _SeveredHarnessElicitation:
+    """
+    A severed hook wait whose card is waiting out the re-park grace.
+
+    :param session_id: Omnigent session id that owns the card, e.g.
+        ``"conv_abc123"``.
+    :param clear_task: Task that clears the card when the grace ends.
+    :param native_delivery_attempt: Native delivery attempt the clear may
+        expire, or ``None`` when the card has no native delivery.
+    """
+
+    session_id: str
+    clear_task: asyncio.Task[None]
+    native_delivery_attempt: str | None = None
 
 
 @dataclass(frozen=True)
@@ -122,12 +143,18 @@ _harness_pre_resolved_elicitations: WorkspaceScopedCache[str, _PreResolvedHarnes
     WorkspaceScopedCache()
 )
 
+# Maps the ``elicitation_id`` of a severed hook wait to its pending card clear,
+# so a stopped runner's prompts can expire without waiting out the grace.
+_harness_severed_elicitations: WorkspaceScopedCache[str, _SeveredHarnessElicitation] = (
+    WorkspaceScopedCache()
+)
+
 
 def reset_for_tests() -> None:
     """
     Clear every elicitation registry. For test isolation only.
 
-    The four registries are module-global and keyed by
+    The registries are module-global and keyed by
     ``elicitation_id``, so entries left behind by one test (a severed
     long-poll, an unresolved prompt, a pre-resolved tombstone) are
     visible to every later test in the same worker process. Mirrors
@@ -138,13 +165,16 @@ def reset_for_tests() -> None:
     _harness_elicitation_owners.clear()
     _harness_parked_elicitations.clear()
     _harness_pre_resolved_elicitations.clear()
+    _harness_severed_elicitations.clear()
 
 
 __all__ = [
     "_ParkedHarnessElicitation",
     "_PreResolvedHarnessElicitation",
+    "_SeveredHarnessElicitation",
     "_harness_elicitation_owners",
     "_harness_elicitation_registry",
     "_harness_parked_elicitations",
     "_harness_pre_resolved_elicitations",
+    "_harness_severed_elicitations",
 ]
