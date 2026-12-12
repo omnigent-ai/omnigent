@@ -4,7 +4,7 @@
 
 import { z } from "zod";
 
-import { parseCodeHostPullRequestUrl } from "@/lib/codeHosts";
+import { pullRequestLinkParts } from "@/lib/codeHosts";
 import { createDeviceRecentList } from "@/lib/deviceRecentList";
 import type { Person } from "@/lib/peopleSearch";
 
@@ -23,11 +23,10 @@ const list = createDeviceRecentList<RequestedReviewer>({
     left.kind === right.kind && left.login.toLowerCase() === right.login.toLowerCase(),
 });
 
-/** A pull request's organization on its host, or null for a link that names none. */
+/** A pull request's organization on its host, any host, or null for a link that names none. */
 function scopeOf(prUrl: string): string[] | null {
-  const target = parseCodeHostPullRequestUrl(prUrl);
-  const organization = target?.repository.split("/")[0];
-  return target && organization ? [target.host, organization] : null;
+  const target = pullRequestLinkParts(prUrl);
+  return target ? [target.host, target.repository.split("/")[0]] : null;
 }
 
 /** Who requested reviewers are kept for now; take it when a change is made. */
