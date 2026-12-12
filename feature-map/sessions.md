@@ -572,10 +572,12 @@ the header menu), and each place is a separate entry point.
   previous model shows the provider's error and why on a gray error card, with
   **Fork session…**. A spent-budget card is gray for every harness, since it
   isn't an Omnigent failure. Rate-limit and transient failures keep **Retry**
-  instead and point to Fork in the session menu. A fork onto another model
-  rebuilds the conversation from its history instead of cloning Codex's rollout,
-  and fails rather than starting empty if that rebuild fails; the original is
-  unchanged.
+  instead. The next message (or Retry) restarts Codex from the session's history,
+  which doesn't carry the previous model, so that turn runs on the selected model;
+  side chats running on the old Codex process are interrupted. A fork onto
+  another model rebuilds the conversation from its history instead of cloning
+  Codex's rollout, and fails rather than starting empty if that rebuild fails;
+  the original is unchanged.
 - `message-recovery`: a message racing initial runner binding or replacement
   reaches the available runner without a false failed turn. Native sessions
   initialize before delivery, including when an idle reconnect already restored
@@ -1364,12 +1366,13 @@ or side chat; it continues that conversation, including when another parent
 conversation is open alongside it.
 
 **Codex compaction on the previous model:** in a Codex session whose turn failed
-while compacting on the model its last turn used, choose **Fork session…** on
-the error card. The fork dialog opens for that session; pick the model to
-continue on. A rate-limit or transient failure shows **Retry** instead; fork
-from the session header menu. The action also appears on such a card inside a
-Canvas conversation or side chat, and forks that displayed conversation rather
-than the main session.
+while compacting on the model its last turn used, send another message: the Codex
+terminal restarts and the turn runs on the selected model. Or choose
+**Fork session…** on the error card; the fork dialog opens for that session, so
+pick the model to continue on. A rate-limit or transient failure shows **Retry**
+instead, which restarts Codex the same way. **Fork session…** also appears on such a
+card inside a Canvas conversation or side chat, and forks that displayed
+conversation rather than the main session.
 
 **Mobile:** the header menu and the sidebar drawer offer the same actions; touch
 devices fold some row controls into the menu.
@@ -1786,7 +1789,10 @@ feature overrides cannot enable unavailable ticket routes.
   native CLI received history or started in that directory.
 - **`compaction-model-recovery`:**
   `tests/harnesses/codex_native/forwarder/test_turn_errors.py::test_error_during_compaction_reports_the_previous_model_it_ran_on`
-  covers detection;
+  covers detection and the relaunch record;
+  `tests/runner/test_app_sessions_native_terminals_runtime.py::test_codex_terminal_reuse_requires_a_live_backend_after_a_startup_failure`
+  and `tests/runner/test_codex_model_pick_fallback.py::test_compaction_failure_relaunches_from_history_on_the_selected_model`
+  cover replacing the live backend on the next ensure, including after a `/clear` rotation;
   `tests/server/integration/test_sessions_endpoints.py::test_native_failures_are_coded_live_and_after_reload`
   (plain `uv run pytest`) covers the card live and after reload, including
   retryable and expired-login failures that keep their own codes;
@@ -1795,7 +1801,8 @@ feature overrides cannot enable unavailable ticket routes.
   `tests/runner/test_codex_model_pick_fallback.py::test_fork_onto_another_model_fails_when_its_history_cannot_be_rebuilt`
   its failed rebuild. The card's hint and **Fork session…** action have
   component coverage in `web/src/components/blocks/StatusBlocks.test.tsx`.
-  No browser test drives the card into the fork dialog.
+  No browser test drives the card into the fork dialog, and no automated test
+  runs a real Codex through the relaunch.
 - **`fork`, whole session and resources:**
   `tests/e2e_ui/fork_session/test_fork_preserves_image_attachment.py::test_fork_carries_image_reference_and_its_resource`.
   This uses the header menu and checks that the fork's image URL loads.

@@ -346,7 +346,7 @@ export function ErrorBanner({
     [relatedErrors],
   );
   const parsed = useMemo(() => parseErrorMessage(message), [message]);
-  // Codex keeps compacting on its previous model, so only a rebuilt fork continues.
+  // The next message relaunches Codex on the selected model; Fork continues in a copy instead.
   const compactionModelError = [{ code, cause, message: parsed.message }, ...relatedErrors].find(
     (error) => error.code === COMPACTION_MODEL_FAILED_CODE,
   );

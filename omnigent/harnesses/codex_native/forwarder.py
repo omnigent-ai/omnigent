@@ -60,6 +60,7 @@ from omnigent.harnesses.codex_native.bridge import (
     read_codex_config_model,
     read_mcp_startup,
     record_child_usage_baseline,
+    record_compaction_model_failure,
     settle_pending_mcp_startup,
     update_active_turn_id,
     update_mcp_server_startup,
@@ -5450,6 +5451,10 @@ async def _maybe_handle_turn_event(
                     )
                 except Exception:  # the failure still posts, undiagnosed.
                     _logger.warning("Could not read the Codex rollout's last model", exc_info=True)
+            if bridge_dir is not None and compaction_model is not None:
+                await asyncio.to_thread(
+                    record_compaction_model_failure, bridge_dir, compaction_model
+                )
             edge = _CodexTurnStatusEdge(
                 status="failed",
                 turn_id=turn_id,

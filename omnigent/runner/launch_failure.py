@@ -688,7 +688,8 @@ def diagnose_codex_compaction_model_failure(
 
     After a model switch, Codex compacts the conversation on the previous model
     before the first turn on the new one, and retries that on every later turn.
-    A fork rebuilds the conversation from Omnigent's history without it.
+    The next message relaunches Codex from Omnigent's history, which does not
+    carry the previous model, so that turn runs on the selected one.
 
     :param code: Classified failure code, e.g. ``"budget_exhausted"``.
     :param compaction_model: Model Codex compacted on, e.g.
@@ -709,35 +710,31 @@ def diagnose_codex_compaction_model_failure(
                 f"Codex compacts this conversation on the previous model, {previous}, "
                 f"before switching to {selected}, and that model is temporarily unavailable."
             ),
-            # These keep their Retry action, so Fork is only in the session menu.
             remediation=(
-                f"Retry later, or choose Fork in the session menu to continue on {selected}."
+                f"Retry to continue on {selected}. Omnigent restarts Codex from this "
+                "session's history, without the previous model."
             ),
             category=ErrorCategory.UPSTREAM,
         )
-    repeated = (
-        f"Codex retries it every turn before switching to {selected}, "
-        "so switching models doesn't help."
+    relaunch = (
+        f"Your next message restarts Codex from this session's history and runs on {selected}."
     )
-    fork = (
-        f"Fork this session to continue on {selected}. The fork rebuilds the "
-        f"conversation from its history, so it doesn't need {previous}."
-    )
+    send = f"Send another message to continue on {selected}"
     if code == "budget_exhausted":
         # Lead with the gateway's refusal: the budget, not Codex, is the root cause.
         return FailureDiagnosis(
             title=f"{previous} is over its AI gateway budget",
             cause=(
                 f"The AI gateway refused a compaction request on {previous}: its budget is "
-                f"exhausted. {repeated}"
+                f"exhausted. {relaunch}"
             ),
-            remediation=f"{fork} Or ask an admin to raise that budget.",
+            remediation=f"{send}, or ask an admin to raise that budget.",
             category=ErrorCategory.USER,
         )
     return FailureDiagnosis(
         title=f"Codex can't compact on {previous}",
-        cause=f"{previous} rejected a compaction request. {repeated}",
-        remediation=fork,
+        cause=f"{previous} rejected a compaction request. {relaunch}",
+        remediation=f"{send}.",
         category=ErrorCategory.UPSTREAM,
     )
 

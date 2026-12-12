@@ -68,6 +68,7 @@ _STATE_LOCK_FILE = "state.lock"
 _STARTUP_ERROR_FILE = "startup_error.json"
 _STARTUP_TIMEOUT_FILE = "startup_timeout.json"
 _EGRESS_CERTIFICATE_FILE = "egress_certificate_failure.json"
+_COMPACTION_MODEL_FAILURE_FILE = "compaction_model_failure.json"
 # Applied model/effort that config.toml failed to record, for every reader of it.
 _UNMIRRORED_SETTINGS_FILE = "unmirrored_settings.json"
 _UNMIRRORED_SETTINGS_LOCK_FILE = "unmirrored_settings.lock"
@@ -1212,6 +1213,7 @@ def clear_bridge_state(bridge_dir: Path) -> None:
             _STARTUP_TIMEOUT_FILE,
             _MCP_STARTUP_FILE,
             _EGRESS_CERTIFICATE_FILE,
+            _COMPACTION_MODEL_FAILURE_FILE,
         ):
             try:
                 (bridge_dir / name).unlink()
@@ -1432,6 +1434,31 @@ def record_app_server_stopped(bridge_dir: Path) -> None:
         title=failure.title,
         remediation=failure.remediation,
     )
+
+
+def record_compaction_model_failure(bridge_dir: Path, model: str) -> None:
+    """
+    Record that a turn failed while Codex compacted on its previous model.
+
+    The app-server keeps that model in memory and compacts on it before every
+    later turn, so the next terminal ensure replaces the backend and resumes
+    from Omnigent's history, which does not carry the previous model.
+
+    :param bridge_dir: Native Codex bridge directory.
+    :param model: Model the compaction ran on, e.g. ``"system.ai.gpt-6-astra"``.
+    :returns: None.
+    """
+    _write_bridge_record(bridge_dir, _COMPACTION_MODEL_FAILURE_FILE, {"model": model})
+
+
+def compaction_model_failure_recorded(bridge_dir: Path) -> bool:
+    """
+    Return whether the bridge's backend failed compacting on its previous model.
+
+    :param bridge_dir: Native Codex bridge directory.
+    :returns: ``True`` until a new launch clears the bridge state.
+    """
+    return (bridge_dir / _COMPACTION_MODEL_FAILURE_FILE).is_file()
 
 
 def end_startup_pending(bridge_dir: Path) -> None:

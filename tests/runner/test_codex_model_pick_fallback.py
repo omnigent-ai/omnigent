@@ -904,6 +904,71 @@ async def test_fork_onto_another_model_fails_when_its_history_cannot_be_rebuilt(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("rotated", [False, True], ids=["own-launch", "rotated-launch"])
+async def test_compaction_failure_relaunches_from_history_on_the_selected_model(
+    rotated: bool,
+    codex_launch_harness: _LaunchHarness,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A live backend that failed compacting on its previous model is replaced, not reused.
+
+    The launch stops its forwarder, clears the record, rebuilds the thread from Omnigent's
+    history, and starts a new app-server on the selected model. A rotated session's
+    backend stays registered under the session that launched it.
+    """
+    harness = codex_launch_harness
+    thread_id = "019e96aa-0be2-7343-8d3b-6f914d60936c"
+    selected = "system.ai.gpt-6-1-sol"
+    launch_session_id = "5a4b3c2d1e0f49a8b7c6d5e4f3a2b1c0" if rotated else _SESSION_ID
+    harness.snapshot.update(model_override=selected, external_session_id=thread_id)
+    if rotated:
+        harness.snapshot["labels"] = {
+            codex_native_bridge.CODEX_NATIVE_BRIDGE_ID_LABEL_KEY: launch_session_id
+        }
+    harness.seed_catalog([{"id": "gpt-6.1-sol", "isDefault": True}])
+    bridge_dir = codex_native_bridge.prepare_bridge_dir(launch_session_id)
+    old_server = SimpleNamespace(
+        **{
+            **vars(harness.app_server),
+            "codex_home": tmp_path / "old-codex-home",
+            "listen_url": "ws://127.0.0.1:9876",
+            "proc": SimpleNamespace(returncode=None),
+        }
+    )
+    codex_native_bridge.write_bridge_state(
+        bridge_dir,
+        codex_native_bridge.CodexNativeBridgeState(
+            session_id=_SESSION_ID,
+            socket_path=old_server.listen_url,
+            thread_id=thread_id,
+            codex_home=str(old_server.codex_home),
+        ),
+    )
+    codex_native_bridge.record_compaction_model_failure(bridge_dir, "system.ai.gpt-6-astra")
+    old_forwarder = asyncio.create_task(asyncio.Event().wait())
+    monkeypatch.setitem(runner_native._AUTO_CODEX_APP_SERVERS, launch_session_id, old_server)
+    monkeypatch.setitem(runner_native._AUTO_FORWARDER_TASKS, launch_session_id, old_forwarder)
+    rebuild = AsyncMock()
+    monkeypatch.setattr(
+        "omnigent.harnesses.codex_native.main._ensure_local_codex_resume_rollout", rebuild
+    )
+    monkeypatch.setattr(codex_app, "preload_codex_thread_for_resume", AsyncMock())
+    monkeypatch.setattr(runner_native, "_codex_forward_known_thread", AsyncMock())
+
+    await harness.launch()
+
+    assert old_forwarder.cancelled()
+    assert not codex_native_bridge.compaction_model_failure_recorded(bridge_dir)
+    rebuild.assert_awaited_once()
+    assert rebuild.await_args is not None
+    assert rebuild.await_args.kwargs["external_session_id"] == thread_id
+    assert [build["model"] for build in harness.builds] == [selected]
+    assert runner_native._AUTO_CODEX_APP_SERVERS[_SESSION_ID] is harness.app_server
+    harness.registry.launch_auxiliary_terminal.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_first_message_does_not_reintroduce_retired_prelaunch_override(
     codex_launch_harness: _LaunchHarness,
 ) -> None:

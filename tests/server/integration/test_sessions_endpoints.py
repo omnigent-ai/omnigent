@@ -7079,13 +7079,10 @@ _CODEX_COMPACTION_BUDGET_CARD = {
     "title": "gpt-6-astra is over its AI gateway budget",
     "cause": (
         "The AI gateway refused a compaction request on gpt-6-astra: its budget is exhausted. "
-        "Codex retries it every turn before switching to gpt-6-1-sol, so switching models "
-        "doesn't help."
+        "Your next message restarts Codex from this session's history and runs on gpt-6-1-sol."
     ),
     "remediation": (
-        "Fork this session to continue on gpt-6-1-sol. The fork rebuilds the conversation "
-        "from its history, so it doesn't need gpt-6-astra. Or ask an admin to raise that "
-        "budget."
+        "Send another message to continue on gpt-6-1-sol, or ask an admin to raise that budget."
     ),
 }
 _CODEX_COMPACTION_RETRY_CARD = {
@@ -7094,7 +7091,10 @@ _CODEX_COMPACTION_RETRY_CARD = {
         "Codex compacts this conversation on the previous model, gpt-6-astra, before "
         "switching to gpt-6-1-sol, and that model is temporarily unavailable."
     ),
-    "remediation": "Retry later, or choose Fork in the session menu to continue on gpt-6-1-sol.",
+    "remediation": (
+        "Retry to continue on gpt-6-1-sol. Omnigent restarts Codex from this session's "
+        "history, without the previous model."
+    ),
 }
 _CODEX_LOGIN_EXPIRED_DETAIL = (
     "unexpected status 401 Unauthorized: Provided authentication token is expired."
