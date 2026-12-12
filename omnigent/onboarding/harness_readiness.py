@@ -960,23 +960,27 @@ def _binary_availability_reason(install_key: str) -> HarnessAvailability:
 
 
 def harness_cli_unavailable_reason(harness: str) -> HarnessUnavailableReason | None:
-    """Return why *harness*'s CLI can't be used, as the readiness gate classifies it.
+    """Return the CLI state that makes *harness*'s launch gate refuse, if any.
 
-    Runs the binary and version probe that :func:`harness_is_configured` runs, so
-    a launch refusal names the state readiness just saw. A successful version
-    probe is cached, so the extra probe only runs when readiness's probe failed,
-    and it is bounded by :data:`READINESS_CLI_PROBE_TIMEOUT_S`.
+    Runs the binary and version probe that :func:`harness_is_configured` runs.
+    Only ``"binary-missing"`` and ``"version-too-low"`` fail the gate because of
+    the CLI. A version probe that times out passes the gate as inconclusive, so a
+    refusal then has another cause and this returns ``None``. A successful
+    version probe is cached, so the extra probe only runs when readiness's probe
+    failed, and it is bounded by :data:`READINESS_CLI_PROBE_TIMEOUT_S`.
 
     :param harness: A harness id, e.g. ``"claude-native"``.
-    :returns: ``"binary-missing"``, ``"version-too-low"`` or
-        ``"cli-unresponsive"``; ``None`` when the harness needs no CLI or its CLI
-        is usable, so the refusal has another cause.
+    :returns: ``"binary-missing"`` or ``"version-too-low"``; ``None`` when the
+        harness needs no CLI, its CLI is usable or unanswered, or the refusal
+        has another cause.
     """
     install_key = _all_harness_name_to_key().get(harness)
     if install_key is None or required_cli_for_harness(harness) is None:
         return None
     state = _binary_availability_reason(install_key)
-    return state if isinstance(state, str) else None
+    if state in (HARNESS_BINARY_MISSING, HARNESS_VERSION_TOO_LOW):
+        return state
+    return None
 
 
 def _cli_family_availability(canonical: str, install_key: str) -> HarnessAvailability:

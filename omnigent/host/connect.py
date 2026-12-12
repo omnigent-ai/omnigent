@@ -2337,8 +2337,8 @@ class HostProcess:
                     )
         if not harness_ready:
             setup_hint = await asyncio.to_thread(harness_setup_hint, frame.harness)
-            # Name the CLI state (e.g. binary-missing) when that is the cause; None
-            # means the CLI is usable and the refusal has another cause.
+            # Name the CLI state (e.g. binary-missing) only when the CLI is what fails
+            # readiness; None means the refusal has another cause.
             cli_reason = (
                 await asyncio.to_thread(harness_cli_unavailable_reason, frame.harness)
                 if frame.harness is not None

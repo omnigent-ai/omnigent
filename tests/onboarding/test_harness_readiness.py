@@ -1047,16 +1047,17 @@ def test_configured_harness_map_reports_version_too_low_for_outdated_clis(
     [
         ("missing", HARNESS_BINARY_MISSING),
         ("outdated", HARNESS_VERSION_TOO_LOW),
-        ("unresponsive", HARNESS_CLI_UNRESPONSIVE),
+        # An unanswered probe passes the readiness gate, so the CLI is not the cause.
+        ("unresponsive", None),
         ("usable", None),
     ],
 )
-def test_harness_cli_unavailable_reason_names_the_readiness_state(
+def test_harness_cli_unavailable_reason_names_only_the_states_that_fail_the_gate(
     monkeypatch: pytest.MonkeyPatch,
     cli: str,
     expected_reason: str | None,
 ) -> None:
-    """A launch refusal names the CLI state readiness classifies, and nothing for a usable CLI.
+    """A launch refusal names the CLI only for the states that fail the readiness gate.
 
     The one version probe is bounded by the readiness timeout, and a missing
     binary is never probed.
