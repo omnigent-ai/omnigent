@@ -347,8 +347,9 @@ def encode_config(
     """
     if not config:
         return None
+    plain_length = plain_config_length(config) if enforce_limit else 0
     if enforce_limit:
-        _check_config_size(plain_config_length(config))
+        _check_config_size(plain_length)
     factory = config.get(FACTORY_CONFIG_KEY)
     if seal and isinstance(factory, dict):
         stored = stored_factory_settings(factory)
@@ -356,7 +357,7 @@ def encode_config(
             config = {**config, FACTORY_CONFIG_KEY: stored}
     blob = json.dumps(config, separators=(",", ":"))
     if enforce_limit:
-        _check_config_size(len(blob))
+        _check_sealed_config_size(len(blob), plain_length)
     return blob
 
 
@@ -366,6 +367,29 @@ def _check_config_size(length: int) -> None:
             f"project config too large ({length} bytes; max {_CONFIG_MAX_SERIALIZED_LEN})",
             code=ErrorCode.INVALID_INPUT,
         )
+
+
+class SealedConfigTooLargeError(OmnigentError):
+    """A config whose plain text fits, but whose sealed form is over the limit.
+
+    The plain size and the limit ride on the error, so callers can word their own
+    refusal without parsing the message.
+    """
+
+    def __init__(self, plain_length: int, limit: int) -> None:
+        self.plain_length = plain_length
+        self.limit = limit
+        super().__init__(
+            f"project config too large: {plain_length:,} bytes of settings as plain text, "
+            f"which is over the {limit:,}-byte limit once encrypted",
+            code=ErrorCode.INVALID_INPUT,
+        )
+
+
+def _check_sealed_config_size(stored_length: int, plain_length: int) -> None:
+    """Refuse a config whose plain text fits but whose stored, sealed form does not."""
+    if stored_length > _CONFIG_MAX_SERIALIZED_LEN:
+        raise SealedConfigTooLargeError(plain_length, _CONFIG_MAX_SERIALIZED_LEN)
 
 
 def decode_config(raw: str | None) -> dict[str, Any]:

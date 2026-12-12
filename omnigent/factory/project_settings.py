@@ -103,6 +103,7 @@ from omnigent.stores.project_store.factory_seal import (
     open_factory_settings,
 )
 from omnigent.stores.project_store.sqlalchemy_store import (
+    SealedConfigTooLargeError,
     decode_config,
     encode_config,
     project_entity,
@@ -418,10 +419,23 @@ def _encode_within_room(config: dict[str, Any], saving: str, shorten: str) -> st
     try:
         return encode_config(config)
     except OmnigentError as exc:
+        lead = f"Not enough room to save {saving}"
         raise _invalid(
-            f"Not enough room to save {saving}: shorten {shorten}, "
-            "or delete an old retired identity"
+            _room_refusal(
+                exc, lead, shorten, f"{lead}: shorten {shorten}, or delete an old retired identity"
+            )
         ) from exc
+
+
+def _room_refusal(cause: OmnigentError, lead: str, shorten: str, plain: str) -> str:
+    """*plain*, unless *cause* is a sealed-size refusal, which states its plain bytes."""
+    if not isinstance(cause, SealedConfigTooLargeError):
+        return plain
+    return (
+        f"{lead}: the settings are {cause.plain_length:,} bytes as plain text, over the "
+        f"{cause.limit:,}-byte limit once encrypted. Shorten {shorten}, "
+        "or delete an old retired identity."
+    )
 
 
 class SqlAlchemyFactorySettingsStore:
@@ -737,10 +751,9 @@ class SqlAlchemyFactorySettingsStore:
                 try:
                     encoded = encode_config(config)
                 except OmnigentError as exc:
-                    raise _invalid(
-                        "Not enough room to record this retirement: shorten the reason or "
-                        "delete an old retired identity"
-                    ) from exc
+                    lead = "Not enough room to record this retirement"
+                    plain = f"{lead}: shorten the reason or delete an old retired identity"
+                    raise _invalid(_room_refusal(exc, lead, "the reason", plain)) from exc
                 if encoded != row.config:
                     row.config = encoded
                     row.updated_at = now_epoch()
