@@ -358,6 +358,7 @@ from omnigent.stores.artifact_store import ArtifactStore
 from omnigent.stores.conversation_store import (
     RUN_INTERRUPTED_AT_LABEL_KEY,
     RUNNER_LIVENESS_TTL_S,
+    RUNNER_STOP_PENDING_LABEL_KEY,
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
     SCHEDULED_TASK_PENDING_RUN_LABEL_PREFIX,
     SCHEDULED_TASK_RUN_LABEL_KEY,
@@ -2793,19 +2794,28 @@ def register_events_routes(
                         if stop_host_registry is not None
                         else None
                     )
-                    runner_status = (
-                        await _query_host_runner_status(
-                            host_conn, stop_host_registry, stop_conv.runner_id
+                    if host_conn is None and stop_host_registry is not None:
+                        # The host is asleep or offline, so no retry can reach it. Record
+                        # the stop; the runner is stopped when it reconnects.
+                        await asyncio.to_thread(
+                            conversation_store.set_labels,
+                            session_id,
+                            {RUNNER_STOP_PENDING_LABEL_KEY: stop_conv.runner_id},
                         )
-                        if host_conn is not None and stop_host_registry is not None
-                        else None
-                    )
-                    if runner_status not in {"dead", "unknown"}:
-                        raise OmnigentError(
-                            "Couldn't confirm the session's runner stopped. Please try again.",
-                            code=ErrorCode.RUNNER_UNAVAILABLE,
+                    else:
+                        runner_status = (
+                            await _query_host_runner_status(
+                                host_conn, stop_host_registry, stop_conv.runner_id
+                            )
+                            if host_conn is not None and stop_host_registry is not None
+                            else None
                         )
-                    stop_confirmed = stop_delivered or runner_status == "dead"
+                        if runner_status not in {"dead", "unknown"}:
+                            raise OmnigentError(
+                                "Couldn't confirm the session's runner stopped. Please try again.",
+                                code=ErrorCode.RUNNER_UNAVAILABLE,
+                            )
+                        stop_confirmed = stop_delivered or runner_status == "dead"
             if require_confirmed_stop and conv.runner_id is not None and not stop_confirmed:
                 raise OmnigentError(
                     "Couldn't confirm the session's runner stopped; no replacement was created.",

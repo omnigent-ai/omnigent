@@ -68,6 +68,7 @@ from omnigent.server.routes._host_launch import (
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.comment_store.sqlalchemy_store import SqlAlchemyCommentStore
+from omnigent.stores.conversation_store import RUNNER_STOP_PENDING_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
@@ -1847,7 +1848,11 @@ async def test_stop_session_requires_confirmed_host_runner_exit(
     monkeypatch: pytest.MonkeyPatch,
     runner_status: str | None,
 ) -> None:
-    """An unacknowledged stop succeeds only when the host confirms the runner is gone."""
+    """An unacknowledged stop succeeds when the host confirms the runner is gone, or is offline.
+
+    An offline host can't be reached by any retry, so the stop is recorded for the runner's
+    reconnect instead of answering 503.
+    """
     from omnigent.server.routes import sessions
     from omnigent.server.routes.sessions import routes_events
 
@@ -1862,7 +1867,7 @@ async def test_stop_session_requires_confirmed_host_runner_exit(
     status_query = AsyncMock(return_value=runner_status)
     monkeypatch.setattr(routes_events, "_stop_host_runner_intentionally", host_stop)
     monkeypatch.setattr(routes_events, "_query_host_runner_status", status_query)
-    stopped = runner_status in {"dead", "unknown"}
+    stopped = runner_status in {"dead", "unknown", "offline"}
     try:
         for _ in range(2 if stopped else 1):
             response = await client.post(
@@ -1876,6 +1881,9 @@ async def test_stop_session_requires_confirmed_host_runner_exit(
         if not stopped:
             assert session_id in routes_events._interrupt_fenced_sessions
         assert host_stop.await_count == (2 if stopped else 1)
+        labels = (await client.get(f"/v1/sessions/{session_id}")).json()["labels"]
+        pending = labels.get(RUNNER_STOP_PENDING_LABEL_KEY)
+        assert pending == (session["runner_id"] if runner_status == "offline" else None), labels
     finally:
         routes_events._interrupt_fenced_sessions.discard(session_id)
 

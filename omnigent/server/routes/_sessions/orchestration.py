@@ -487,6 +487,7 @@ from omnigent.stores.conversation_store import (
     PROJECT_IDENTITY_PENDING_LABEL_KEY,
     ROLE_APPROVAL_REQUIRED_LABEL_KEY,
     RUNNER_LIVENESS_TTL_S,
+    RUNNER_STOP_PENDING_LABEL_KEY,
     SCHEDULED_TASK_LAUNCH_LABEL_KEY,
     SIDE_CHAT_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
@@ -1037,6 +1038,119 @@ async def _stop_host_runner_intentionally(
                     session_live_state.forget_live_status(related_id)
                     _publish_status(related_id, "idle", persist_live_status=False)
         return acknowledged
+
+
+# A runner can reconnect before its host's tunnel does; wait this long for the host.
+_PENDING_RUNNER_STOP_HOST_WAIT_S = 60.0
+_PENDING_RUNNER_STOP_POLL_S = 1.0
+# One pending stop at a time per session, so a reconnecting runner can't start a second.
+# custom-lint: disable-next=workspace-scoped-cache -- in-flight task per session
+_pending_runner_stops: dict[str, asyncio.Task[None]] = {}
+
+
+async def _finish_pending_runner_stop(
+    session_id: str,
+    host_id: str,
+    runner_id: str,
+    runner_router: Any,
+    host_registry: Any,
+    conversation_store: ConversationStore,
+    *,
+    host_session_recoverer: HostSessionRecoverer | None = None,
+) -> bool:
+    """Finish a Stop that found the session's host offline, now that its runner reconnected.
+
+    The harness is stopped through the runner first, then the runner through its host,
+    as an online Stop does. The pending label stays until the host confirms, so a later
+    reconnect retries.
+    """
+    from omnigent.server.routes import sessions as _facade
+
+    try:
+        await _facade._stop_session_via_runner(session_id, runner_router)
+    except Exception:  # noqa: BLE001 - the host stop below still ends the runner
+        _logger.warning(
+            "Pending stop couldn't reach runner %s for session %s; stopping it through its host",
+            runner_id,
+            session_id,
+            exc_info=True,
+            extra={"session_id": session_id},
+        )
+    deadline = time.monotonic() + _PENDING_RUNNER_STOP_HOST_WAIT_S
+    while True:
+        if host_registry is not None and host_registry.get(host_id) is not None:
+            if await _stop_host_runner_intentionally(
+                session_id,
+                host_id,
+                runner_id,
+                host_registry,
+                conversation_store,
+                host_session_recoverer=host_session_recoverer,
+            ):
+                await asyncio.to_thread(
+                    conversation_store.delete_label, session_id, RUNNER_STOP_PENDING_LABEL_KEY
+                )
+                return True
+        if time.monotonic() >= deadline:
+            return False
+        await asyncio.sleep(_PENDING_RUNNER_STOP_POLL_S)
+
+
+def _spawn_pending_runner_stop(
+    session_id: str,
+    host_id: str,
+    runner_id: str,
+    runner_router: Any,
+    host_registry: Any,
+    conversation_store: ConversationStore,
+    *,
+    host_session_recoverer: HostSessionRecoverer | None = None,
+) -> None:
+    """Run :func:`_finish_pending_runner_stop` as a retained background task."""
+    running = _pending_runner_stops.get(session_id)
+    if running is not None and not running.done():
+        return
+
+    async def _finish_and_log() -> None:
+        try:
+            finished = await _finish_pending_runner_stop(
+                session_id,
+                host_id,
+                runner_id,
+                runner_router,
+                host_registry,
+                conversation_store,
+                host_session_recoverer=host_session_recoverer,
+            )
+        except Exception:  # noqa: BLE001 - must never die unobserved
+            _logger.warning(
+                "Pending stop of runner %s for session %s failed; its next reconnect retries",
+                runner_id,
+                session_id,
+                exc_info=True,
+                extra={"session_id": session_id},
+            )
+            return
+        if not finished:
+            _logger.warning(
+                "Host %s didn't confirm the pending stop of runner %s for session %s; "
+                "its next reconnect retries",
+                host_id,
+                runner_id,
+                session_id,
+                extra={"session_id": session_id},
+            )
+
+    task = asyncio.create_task(_finish_and_log())
+    _pending_runner_stops[session_id] = task
+    _detached_stop_tasks.add(task)
+
+    def _done(finished_task: asyncio.Task[None]) -> None:
+        _detached_stop_tasks.discard(finished_task)
+        if _pending_runner_stops.get(session_id) is finished_task:
+            del _pending_runner_stops[session_id]
+
+    task.add_done_callback(_done)
 
 
 async def _archive_stop(
@@ -16833,6 +16947,7 @@ __all__ = [
     "_spawn_gateway_backed",
     "_spawn_native_approval_popup_forward",
     "_spawn_native_blocked_notice_forward",
+    "_spawn_pending_runner_stop",
     "_stop_host_runner_intentionally",
     "_wait_for_host_bound_runner_client",
     "_wait_for_host_reconnect",
