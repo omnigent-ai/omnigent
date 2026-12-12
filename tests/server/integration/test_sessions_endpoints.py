@@ -7351,37 +7351,24 @@ async def test_codex_provider_token_failure_keeps_its_recovery_after_reload(
     assert {key: snapshot_resp.json()["last_task_error"][key] for key in card} == card
 
 
-async def test_post_external_session_status_propagates_runner_delivery_failure(
+async def _post_terminal_status_to_runner_without_parent_inbox(
     client: httpx.AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """
-    Runner delivery failure for a non-Codex sub-agent is preserved by AP.
-
-    Native child terminal status is only successful when the runner confirms
-    delivery to the parent's inbox. If Omnigent returned ``{"queued": false}`` after
-    a runner 503, the child forwarder would believe the result was ACKed while
-    the parent never receives it.
-    """
+    *,
+    parent_runner_id: str | None,
+    db_uri: str,
+    reason: str = "missing_parent_inbox",
+) -> tuple[dict[str, Any], httpx.Response]:
+    """Post a child's terminal status while its runner can't confirm delivery for *reason*."""
 
     def _handler(request: httpx.Request) -> httpx.Response:
-        """
-        Reject the forwarded terminal status like a runner missing parent state.
-
-        :param request: Request sent to the fake runner.
-        :returns: Session-create acceptance or 503 delivery-not-confirmed
-            response.
-        """
         if request.method == "POST" and request.url.path == "/v1/sessions":
             body = json.loads(request.content)
             return httpx.Response(201, json={"id": body["session_id"]})
         assert request.url.path.endswith("/events")
         return httpx.Response(
             503,
-            json={
-                "error": "subagent_delivery_not_confirmed",
-                "reason": "missing_parent_inbox",
-            },
+            json={"error": "subagent_delivery_not_confirmed", "reason": reason},
         )
 
     async with httpx.AsyncClient(
@@ -7391,6 +7378,10 @@ async def test_post_external_session_status_propagates_runner_delivery_failure(
         _route_to_runner(monkeypatch, fake_runner)
         agent = await create_test_agent(client, sub_agents=[{"name": "worker"}])
         parent = await _create_session(client, agent["id"])
+        if parent_runner_id is not None:
+            assert SqlAlchemyConversationStore(db_uri).set_runner_id(
+                parent["id"], parent_runner_id
+            )
         child_resp = await client.post(
             "/v1/sessions",
             json={
@@ -7402,11 +7393,65 @@ async def test_post_external_session_status_propagates_runner_delivery_failure(
         )
         assert child_resp.status_code == 201, child_resp.text
         child = child_resp.json()
-
         status_resp = await client.post(
             f"/v1/sessions/{child['id']}/events",
             json={"type": "external_session_status", "data": {"status": "idle"}},
         )
+    return child, status_resp
+
+
+async def test_post_external_session_status_accepts_a_parent_without_a_runner(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    db_uri: str,
+) -> None:
+    """A parent with no runner binding has no inbox to wake: the stored status is accepted."""
+    child, status_resp = await _post_terminal_status_to_runner_without_parent_inbox(
+        client, monkeypatch, parent_runner_id=None, db_uri=db_uri
+    )
+
+    assert status_resp.status_code == 202, status_resp.text
+    assert status_resp.json() == {
+        "queued": False,
+        "parent_notified": False,
+        "reason": "parent_has_no_runner",
+    }
+    snapshot = await client.get(f"/v1/sessions/{child['id']}")
+    assert snapshot.status_code == 200, snapshot.text
+    assert snapshot.json()["status"] == "idle"
+
+
+async def test_post_external_session_status_keeps_other_delivery_failures_without_a_runner(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    db_uri: str,
+) -> None:
+    """Only a missing parent inbox is excused; a runner missing the child's work still fails."""
+    _child, status_resp = await _post_terminal_status_to_runner_without_parent_inbox(
+        client, monkeypatch, parent_runner_id=None, db_uri=db_uri, reason="missing_work_entry"
+    )
+
+    assert status_resp.status_code == 503, status_resp.text
+    assert "missing_work_entry" in status_resp.json()["error"]["message"]
+
+
+async def test_post_external_session_status_propagates_runner_delivery_failure(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    db_uri: str,
+) -> None:
+    """
+    Runner delivery failure for a sub-agent of a runner-bound parent is preserved.
+
+    Native child terminal status is only successful when the runner confirms
+    delivery to the parent's inbox. A parent bound to a runner may still get
+    that inbox, so if Omnigent returned ``{"queued": false}`` after a runner
+    503, the child forwarder would stop resending a result the parent may
+    never receive.
+    """
+    child, status_resp = await _post_terminal_status_to_runner_without_parent_inbox(
+        client, monkeypatch, parent_runner_id="runner-parent", db_uri=db_uri
+    )
 
     assert status_resp.status_code == 503, status_resp.text
     error = status_resp.json()["error"]
