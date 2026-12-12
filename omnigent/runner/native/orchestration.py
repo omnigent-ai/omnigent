@@ -2681,7 +2681,9 @@ async def _rehydrate_opencode_session_from_transcript(
         "it as history; do not re-run prior actions.]\n\n" + transcript
     )
     try:
-        await opencode_client.seed_context(opencode_session_id, text)
+        await opencode_client.seed_context(
+            opencode_session_id, text, description="Earlier conversation restored as context"
+        )
     except Exception:
         _logger.warning(
             "opencode resume: rehydration seed failed for %s", omnigent_session_id, exc_info=True

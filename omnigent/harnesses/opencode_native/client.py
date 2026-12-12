@@ -525,28 +525,27 @@ class OpenCodeClient:
         )
         return data if isinstance(data, dict) else {}
 
-    async def seed_context(self, session_id: str, text: str) -> None:
+    async def seed_context(self, session_id: str, text: str, *, description: str) -> None:
         """
         Record context in a session without running a turn.
 
         Used to rehydrate a fresh session with a prior transcript. Sends
-        ``prompt {resume: false}``; when the server rejects that with a 4xx,
-        falls back to ``POST .../synthetic {resume: false}``.
+        ``POST .../synthetic {resume: false}``: the context reaches the model
+        ahead of the next prompt and the TUI shows *description* as a notice. A
+        ``prompt {resume: false}`` would instead sit as a pending user message
+        and be sent as part of the user's next turn.
 
         :param session_id: OpenCode session id.
         :param text: Context to record, e.g. the rendered prior transcript.
-        :raises OpenCodeClientError: When the prompt fails with a 5xx, or both
-            calls fail.
+        :param description: Notice the TUI shows in place of *text*, e.g.
+            ``"Earlier conversation restored as context"``.
+        :raises OpenCodeClientError: On a non-2xx status.
         """
-        body = {"text": text, "resume": False}
-        try:
-            await self._request_json("POST", f"/api/session/{session_id}/prompt", json_body=body)
-        except OpenCodeClientError as exc:
-            if exc.status_code is None or exc.status_code >= 500:
-                raise
-            await self._request_json(
-                "POST", f"/api/session/{session_id}/synthetic", json_body=body
-            )
+        await self._request_json(
+            "POST",
+            f"/api/session/{session_id}/synthetic",
+            json_body={"text": text, "description": description, "resume": False},
+        )
 
     async def set_model(
         self,
