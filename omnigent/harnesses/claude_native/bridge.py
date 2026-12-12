@@ -2487,6 +2487,9 @@ def _serve_mcp_entry(
             bridge_dir,
         ],
         "env": env,
+        # Claude Code otherwise ends the call at MCP_TOOL_TIMEOUT, which a deployment may
+        # set below an approval's wait; the parked approval is then dropped unanswered.
+        "timeout": native_bridge_common.OMNIGENT_MCP_TOOL_TIMEOUT_S * 1000,
     }
 
 

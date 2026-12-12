@@ -78,7 +78,8 @@ _OVERLAP_MODE_PROPERTY: dict[str, Any] = {
         "session busy or waiting on an approval): 'allow' (default) starts it anyway, "
         "'skip' records it as skipped, 'queue' starts it once the previous run finishes, "
         "keeping at most one queued (later runs are skipped meanwhile). Run now always "
-        "starts."
+        "starts. A server may accept only some of these modes, often only 'allow', and "
+        "refuses another with the modes it accepts."
     ),
 }
 _RRULE_DESC = (

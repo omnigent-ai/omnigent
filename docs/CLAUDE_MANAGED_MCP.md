@@ -32,7 +32,8 @@ Merge this into the file's `mcpServers` and keep the organization's other server
         "PYTHONUNBUFFERED": "1",
         "TMPDIR": "${OMNIGENT_MCP_RELAY_TMPDIR}",
         "OMNIGENT_HARNESS_TMP_PARENT": "${OMNIGENT_MCP_RELAY_SOCKET_DIR:-}"
-      }
+      },
+      "timeout": 87000000
     }
   }
 }
@@ -99,8 +100,12 @@ Cancellation requested; completion is unknown." The work may have finished in
 part, so check its effects before retrying. A `sys_os_shell` command given a
 longer `timeout` of its own gets that timeout plus 15 seconds instead, up to 7215
 seconds, and the error names that budget. Other tools keep the 300-second budget.
-Claude Code's own MCP tool timeout (`MCP_TOOL_TIMEOUT`, or a per-server timeout)
-also applies, so whichever is shorter ends the call.
+Claude Code's own limit on an MCP tool call also applies. The entry's `timeout`
+sets it to a day and 10 minutes, a little over how long an approval waits for an
+answer, in place of `MCP_TOOL_TIMEOUT` for Omnigent's tools. Keep it: with a shorter
+limit, Claude Code ends a call that is still waiting for an approval, such as a
+`sys_scheduled_task_update`, as "timed out", and Omnigent cancels it, so its change
+isn't made.
 
 Native sessions use the same relay budget. There, an MCP server's own `timeout`
 in the agent spec also raises it for that server's tools, up to the same limit.
