@@ -4781,6 +4781,8 @@ def register_core_routes(
         # The session's own runner names the input that started a queued turn. The
         # label takes that stored input's sender; any other value is dropped.
         turn_actor_writer = False
+        # The named input's id, applied only after the whole request has been accepted.
+        pending_turn_actor_input: str | None = None
         if body.labels and _TURN_ACTOR_LABEL in body.labels:
             from omnigent.server.mcp_identity import runner_authorized
 
@@ -4791,14 +4793,7 @@ def register_core_routes(
                 request, _conv_for_turn_actor
             )
             if turn_actor_writer:
-                # Record the named input's sender, or clear the label, in the same write
-                # the fast path uses. The label is never left to the previous sender.
-                await asyncio.to_thread(
-                    conversation_store.set_label_from_input,
-                    session_id,
-                    _TURN_ACTOR_LABEL,
-                    body.labels.pop(_TURN_ACTOR_LABEL),
-                )
+                pending_turn_actor_input = body.labels.pop(_TURN_ACTOR_LABEL)
                 if not body.labels:
                     body.labels = None
         if body.labels:
@@ -5922,6 +5917,14 @@ def register_core_routes(
                     str(exc),
                     code=ErrorCode.INVALID_INPUT,
                 ) from exc
+        if pending_turn_actor_input is not None:
+            # Last write-path refusal is above, so a refused request leaves the actor as it was.
+            await asyncio.to_thread(
+                conversation_store.set_label_from_input,
+                session_id,
+                _TURN_ACTOR_LABEL,
+                pending_turn_actor_input,
+            )
         access = await _require_access_and_level(
             user_id, session_id, LEVEL_READ, permission_store, conversation_store
         )

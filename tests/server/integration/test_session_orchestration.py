@@ -555,6 +555,28 @@ async def test_only_the_bound_runner_can_record_the_turn_actor(
     )
     assert other_session.status_code == 200, other_session.text
     assert _TURN_ACTOR_LABEL not in store.get_conversation(lead_id).labels
+    # A request refused for another label leaves the actor unchanged, valid id or malformed.
+    for named in (captured["body"]["persisted_item_id"], "mallory@example.com"):
+        store.set_labels(lead_id, {_TURN_ACTOR_LABEL: "alice@example.com"})
+        refused_mixed = await client.patch(
+            f"/v1/sessions/{lead_id}",
+            headers=runner_headers,
+            json={"labels": {_TURN_ACTOR_LABEL: named, "omnigent.stuck": "1"}},
+        )
+        assert refused_mixed.status_code == 400, refused_mixed.text
+        assert store.get_conversation(lead_id).labels[_TURN_ACTOR_LABEL] == "alice@example.com"
+    # An external-session conflict is refused after the other writes, so the actor stays put.
+    store.set_external_session_id(lead_id, "ext-original")
+    conflicting = await client.patch(
+        f"/v1/sessions/{lead_id}",
+        headers=runner_headers,
+        json={
+            "external_session_id": "ext-other",
+            "labels": {_TURN_ACTOR_LABEL: captured["body"]["persisted_item_id"]},
+        },
+    )
+    assert conflicting.status_code == 400, conflicting.text
+    assert store.get_conversation(lead_id).labels[_TURN_ACTOR_LABEL] == "alice@example.com"
 
 
 async def test_the_runner_pin_is_one_label_write(
