@@ -193,7 +193,7 @@ class SessionTriggerConfig(BaseModel):
         this text, ignoring case.
     :param muted_session_ids: Suppress routine session events for these sessions.
         Safety events (:data:`UNMUTABLE_EVENTS`: ``input.requested``,
-        ``turn.failed``) are never muted.
+        ``turn.failed``, ``ticket.ask``) are never muted.
     :param include_own_sessions: Also fire for sessions this task created or
         continues, and their sub-agents. Off by default, so a task's own turns
         cannot trigger it again.
