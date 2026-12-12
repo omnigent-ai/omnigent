@@ -60,7 +60,6 @@ from omnigent.server.scheduled.trigger_check import (
     TriggerPollResolver,
     TriggerPollSettings,
     find_tool_name,
-    format_check_time,
     format_seen,
     format_since,
     item_key_hash,
@@ -463,6 +462,37 @@ def test_a_later_since_label_wins_over_an_older_valid_seen_time() -> None:
 # Check outcome (fire side)
 
 
+async def test_a_deployment_adapter_returning_an_oversized_part_declines(
+    store, monkeypatch, db_uri: str
+) -> None:
+    # The built-in adapters bound their own parts; a deployment adapter that
+    # returns an oversized one is bounded centrally before the on-loop combining.
+    conversation_store, conversation_id = _real_conversation(db_uri)
+    _connect(monkeypatch, _Runner(session_id=conversation_id))
+    task_id = _task(store, session_id=conversation_id).id
+    check = build_trigger_check(_deps(conversation_store, task_store=store))
+
+    class _Unbounded:
+        def search_tool_names(self, config):
+            return ("list_items",)
+
+        def plan(self, config, tools, since, now):
+            name = find_tool_name(tools, "list_items")
+            return None if name is None else PlannedCall(name, {"since": "x"})
+
+        def items(self, output, since, call):
+            return CheckResult((f"https://example.test/{n}" for n in range(400)), True)
+
+    register_trigger_check_adapter("fake", _Unbounded())
+
+    assert await check(store.get(task_id), NOW) is False
+
+    saved = conversation_store.get_conversation(
+        conversation_id, label_keys=(SINCE_LABEL, SEEN_LABEL)
+    ).labels
+    assert not any(key.startswith("omnigent.trigger") for key in saved)
+
+
 async def test_nothing_new_skips_and_advances_the_cursor(store, monkeypatch, db_uri: str) -> None:
     conversation_store, conversation_id = _real_conversation(db_uri)
     runner = _Runner(session_id=conversation_id)
@@ -529,6 +559,21 @@ async def test_a_session_without_the_tool_falls_back_to_the_harness(store, monke
     assert runner.calls[2]["harness_tools"] == {"source": "fake"}
     assert runner.calls[2]["params"]["name"] == HARNESS_TOOL
     assert conversations.writes == [{SINCE_LABEL: format_since(NOW, FAKE_FP)}]
+
+
+async def test_an_oversized_trigger_header_sends_the_poll(store, monkeypatch) -> None:
+    # A header larger than the bound is not parsed or fingerprinted: the check
+    # never starts and the normal poll is sent.
+    huge_scope = ",".join(f"owner-{n}/repo-{n}" for n in range(5000))
+    header = json.dumps({"source": "fake", "event": "new", "scope": huge_scope})
+    prompt = f"<!-- omnigent-trigger v1 {header} -->\n" + TRIGGER_BODY
+    task = _task(store, prompt=prompt)
+    conversations = _Conversations()
+
+    register_trigger_check_adapter("fake", _FakeAdapter(False))
+    assert parse_trigger_config(prompt) is None
+    assert await build_trigger_check(_deps(conversations))(task, NOW) is False
+    assert conversations.writes == []
 
 
 async def test_an_ambiguous_session_tool_never_falls_back_to_the_harness(
@@ -618,27 +663,31 @@ async def test_a_partial_tool_discovery_sends_the_poll_without_a_search(
     connect.assert_awaited()
 
 
-async def test_two_triggers_on_one_manager_keep_separate_check_state(store, monkeypatch) -> None:
-    # Both triggers share the manager session and scope. A's checks must not move B's window.
-    _connect(monkeypatch, _Runner())
-    conversations = _Conversations()
+async def test_two_triggers_on_one_manager_keep_separate_check_state(
+    store, monkeypatch, db_uri: str
+) -> None:
+    # Both triggers share the manager session and scope. A's checks must not move B's
+    # window; each keeps its own cursor in the shared conversation's labels.
+    conversation_store, conversation_id = _real_conversation(db_uri)
+    _connect(monkeypatch, _Runner(session_id=conversation_id))
     adapter = _FakeAdapter(False)
     register_trigger_check_adapter("fake", adapter)
-    check = build_trigger_check(_deps(conversations))
-    task_a = _task(store, seed="trigger-a")
-    task_b = _task(store, seed="trigger-b")
+    check = build_trigger_check(_deps(conversation_store, task_store=store))
+    task_a = _task(store, seed="trigger-a", session_id=conversation_id)
+    task_b = _task(store, seed="trigger-b", session_id=conversation_id)
+    since_a, seen_a = trigger_check_label_keys(task_a.id)
+    since_b, seen_b = trigger_check_label_keys(task_b.id)
 
     assert await check(task_a, NOW) is True
-    assert await check(task_b, NOW + 60) is True
+    assert await check(task_b, NOW) is True
 
-    # B has no state of its own, so its window is the lookback from its check, not A's start.
-    assert adapter.since[-1] == datetime.fromtimestamp(NOW + 60, tz=UTC) - TRIGGER_CHECK_LOOKBACK
-    a_since, a_seen = trigger_check_label_keys(task_a.id)
-    b_since, b_seen = trigger_check_label_keys(task_b.id)
-    assert a_since != b_since and a_seen != b_seen
-    # Each stored value is "<fingerprint> <ISO start time>"; A keeps its own start after B's check.
-    assert conversations.labels[a_since].split(" ", 1)[1] == format_check_time(NOW)
-    assert conversations.labels[b_since].split(" ", 1)[1] == format_check_time(NOW + 60)
+    saved = conversation_store.get_conversation(
+        conversation_id, label_keys=(since_a, seen_a, since_b, seen_b)
+    ).labels
+    assert saved == {
+        since_a: format_since(NOW, FAKE_FP),
+        since_b: format_since(NOW, FAKE_FP),
+    }
 
 
 # Scheduler side
@@ -993,6 +1042,72 @@ async def test_a_failed_dispatch_does_not_make_seen_keys_count(
     assert await check(store.get(task_id), NOW + 120) is False
 
     # The check re-answered "new", keeping A recorded as seen and the window unmoved.
+    saved = conversation_store.get_conversation(
+        conversation_id, label_keys=(SINCE_LABEL, SEEN_LABEL)
+    )
+    _, hashes = parse_seen(saved.labels[SEEN_LABEL], GITHUB_FP)
+    assert hashes == {item_key_hash(ITEM_A)}
+    assert SINCE_LABEL not in saved.labels
+
+
+async def test_a_runner_refusing_the_prompt_does_not_make_seen_keys_count(
+    store, monkeypatch, github_builtin, db_uri: str
+) -> None:
+    # The check finds A and records it; the fire's dispatch returns with the
+    # runner having refused the prompt (accepted=False), which records a failed
+    # run. The next check, with the same complete result, answers "new" and the
+    # poll is sent — a run that delivered nothing never validates keys.
+    from omnigent.server.routes import sessions as route_sessions
+
+    conversation_store, conversation_id = _real_conversation(db_uri)
+    runner = _github_runner(_search(ITEM_A), conversation_id)
+    _connect(monkeypatch, runner)
+    task_id = _task(store, prompt=GITHUB_PROMPT, session_id=conversation_id).id
+    check = build_trigger_check(_deps(conversation_store, task_store=store))
+    task = store.get(task_id)
+
+    assert await check(task, NOW) is False
+
+    # The real fire path, with the runner handing the prompt back untaken.
+    refused = route_sessions._SessionEventDispatchResult(
+        item_id=None, pending_id=None, accepted=False
+    )
+    monkeypatch.setattr(
+        route_sessions, "_dispatch_session_event_to_runner", AsyncMock(return_value=refused)
+    )
+    monkeypatch.setattr(route_sessions, "_ensure_runner_session_initialized", AsyncMock())
+    monkeypatch.setattr(fire_mod, "_agent_revision", AsyncMock(return_value=None))
+    monkeypatch.setattr(fire_mod, "_check_timer_wake", AsyncMock())
+    monkeypatch.setattr(
+        route_sessions,
+        "ensure_runner_connected",
+        AsyncMock(side_effect=lambda **kwargs: (object(), kwargs["conv"])),
+    )
+    from omnigent.server.scheduled.dispatch_scheduler import StartupLease
+
+    task = store.get(task_id)
+    run = store.claim_scheduled_run(
+        task,
+        now=task.next_run_at,
+        next_run_at=task.next_run_at + 600,
+        host_id=uuid.uuid4().hex,
+        lease_seconds=600,
+    )
+    assert run is not None
+    lease = StartupLease(store, run, now=lambda: task.next_run_at, lease_seconds=600)
+    executor = fire_mod.ClaimedRunExecutor(_deps(conversation_store, task_store=store))
+    # The executor's fire builds its own recorder; only the dispatch path is
+    # replaced above, so the refused prompt lands as a failed run row.
+    await executor.fire(task, lease)
+
+    runs, _ = store.list_runs(scheduled_task_id=task_id, limit=10)
+    [refused_run] = runs
+    assert refused_run.status == "failed"
+    assert refused_run.error_code == "prompt_not_accepted"
+
+    # The same complete result still answers "new": the poll is sent.
+    assert await check(store.get(task_id), NOW + 120) is False
+
     saved = conversation_store.get_conversation(
         conversation_id, label_keys=(SINCE_LABEL, SEEN_LABEL)
     )

@@ -1324,3 +1324,110 @@ async def test_an_unevaluable_restriction_declines(harness_home, harness_stub, t
         "session": f"an unevaluable deniedMcpServers entry in {settings}"
     }
     assert harness_stub.server.pid() is None
+
+
+async def test_a_launch_selecting_its_own_mcp_servers_declines(
+    harness_home, harness_stub, tmp_path
+) -> None:
+    # The terminal runs Claude with --strict-mcp-config and its own --mcp-config, so
+    # the ambient layers this listing reads do not describe its fleet: the session
+    # declines and the excluded server never starts.
+    (harness_home / ".claude.json").write_text(
+        json.dumps({"mcpServers": {"github": harness_stub.entry()}})
+    )
+    for args in (
+        ["--strict-mcp-config", "claude"],
+        ["--mcp-config", "/tmp/fleet.json", "claude"],
+        ["--settings", "/tmp/other.json", "claude"],
+    ):
+        h = Harness(harness_name="claude-native", workspace=tmp_path)
+        h.claude_terminals[(SESSION, "claude", "main")] = SimpleNamespace(
+            command="claude",
+            args=args,
+            env={},
+            env_unset=[],
+            inherit_env=True,
+            sandbox_policy=None,
+        )
+        _, listed = await h.execute(
+            {"method": "tools/list", "harness_tools": {"source": "github"}}
+        )
+
+        assert listed["result"]["schemas"] == []
+        assert listed["result"]["failures"] == {"session": "launch selects its own MCP servers"}
+    assert harness_stub.server.pid() is None
+
+
+async def test_a_managed_drop_in_denial_excludes_the_server(
+    harness_home, harness_stub, tmp_path, monkeypatch
+) -> None:
+    # A managed-settings.d drop-in denies the source server: the launch restriction
+    # includes it, so the harness listing never starts that server.
+    from omnigent.onboarding import ambient
+
+    (harness_home / ".claude.json").write_text(
+        json.dumps({"mcpServers": {"github": harness_stub.entry()}})
+    )
+    drop_dir = tmp_path / "managed-settings.d"
+    drop_dir.mkdir()
+    drop_in = drop_dir / "10-deny.json"
+    drop_in.write_text(json.dumps({"deniedMcpServers": [{"serverName": "github"}]}))
+    managed = tmp_path / "managed-settings.json"
+    managed.write_text(json.dumps({}))
+    monkeypatch.setattr(
+        ambient,
+        "claude_code_platform_managed_settings_paths",
+        lambda: (managed,),
+    )
+    h = Harness(harness_name="claude-sdk", workspace=tmp_path)
+    h.resolved_spec = _spec()
+    _, listed = await h.execute({"method": "tools/list", "harness_tools": {"source": "github"}})
+
+    assert listed["result"]["schemas"] == []
+    assert listed["result"]["failures"] == {}
+    assert harness_stub.server.pid() is None
+
+
+async def test_a_plugin_restriction_matches_the_canonical_identity(
+    harness_home, harness_stub, tmp_path, monkeypatch
+) -> None:
+    # A plugin server's canonical identity is plugin:<plugin>:<server>: a denial
+    # for the plugin form excludes it, while the bare form never does.
+    from tests.host.test_mcp_inventory import _install_plugin
+
+    _install_plugin(harness_home, "tools@local", {"github": harness_stub.entry()})
+    settings = harness_home / ".claude" / "settings.json"
+    settings.write_text(
+        json.dumps(
+            {
+                "enabledPlugins": {"tools@local": True},
+                "deniedMcpServers": [{"serverName": "plugin:tools:github"}],
+            }
+        )
+    )
+    h = Harness(harness_name="claude-sdk", workspace=tmp_path)
+    h.resolved_spec = _spec()
+    _, listed = await h.execute({"method": "tools/list", "harness_tools": {"source": "github"}})
+
+    assert listed["result"]["schemas"] == []
+    assert listed["result"]["failures"] == {}
+    assert harness_stub.server.pid() is None
+
+    # The bare form does not match the plugin server: it is admitted.
+    settings.write_text(
+        json.dumps(
+            {
+                "enabledPlugins": {"tools@local": True},
+                "deniedMcpServers": [{"serverName": "github"}],
+            }
+        )
+    )
+    h = Harness(harness_name="claude-sdk", workspace=tmp_path)
+    h.resolved_spec = _spec()
+    _, listed = await h.execute({"method": "tools/list", "harness_tools": {"source": "github"}})
+
+    assert [schema["name"] for schema in listed["result"]["schemas"]] == [
+        "harness_mcp__github__search_issues",
+        "harness_mcp__github__list_items",
+    ]
+    await harness_mcp_shutdown()

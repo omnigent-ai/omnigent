@@ -205,18 +205,12 @@ def _claude_mcp_admission(
     """
     if cwd is None or launch_env is None:
         return [], []
-    from omnigent.onboarding.ambient import claude_code_platform_managed_settings_paths
+    from omnigent.mcp_disabled_servers import _claude_inherited_settings_paths
 
-    home = Path(launch_env.get("HOME") or Path.home())
-    config_dir = launch_env.get("CLAUDE_CONFIG_DIR")
-    user_dir = Path(config_dir).expanduser() if config_dir else home / ".claude"
-    candidates = [
-        user_dir / "settings.json",
-        user_dir / "settings.local.json",
-        cwd / ".claude" / "settings.json",
-        cwd / ".claude" / "settings.local.json",
-        *claude_code_platform_managed_settings_paths(),
-    ]
+    # The launch's own traversal: user, project, local and managed settings, including
+    # every managed ``managed-settings.d`` drop-in, with its unreadable-directory
+    # behaviour surfaced as an exception.
+    candidates = _claude_inherited_settings_paths(cwd, "claude-native", launch_env, None)
     allow: list[dict[str, Any]] = []
     deny: list[dict[str, Any]] = []
     for path in candidates:
@@ -263,7 +257,13 @@ def _restriction_matches(entry: Mapping[str, Any], server: ConfiguredMcpServer) 
     from fnmatch import fnmatchcase
 
     if "serverName" in entry:
-        return entry["serverName"] == server.summary["name"]
+        # The launch matches the canonical identity, so a plugin server is
+        # ``plugin:<plugin>:<server>`; only a bare server matches its bare name.
+        plugin = server.summary.get("plugin")
+        identity = (
+            f"plugin:{plugin}:{server.summary['name']}" if plugin else server.summary["name"]
+        )
+        return entry["serverName"] == identity
     if "serverUrl" in entry:
         url = server.config.get("url")
         return (
@@ -444,7 +444,9 @@ class HarnessMcpPool:
                 _logger.exception("Harness MCP server %r could not be listed", server.name)
                 skipped[server.name] = "could not be reached"
                 continue
-            if len(entry.tools) > MAX_TOOLS_PER_SERVER:
+            if len(entry.tools) > MAX_TOOLS_PER_SERVER or entry.connection._discovery_overflowed:
+                # More tools exist than the listing read, so the source's search tool
+                # may be beyond it: the server is refused rather than certified absent.
                 skipped[server.name] = "lists more tools than a check can read"
                 continue
             schemas.extend(_tool_schema(server.name, tool) for tool in entry.tools)

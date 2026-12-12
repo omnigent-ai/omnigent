@@ -577,6 +577,9 @@ class McpServerConnection:
         default=None, init=False, repr=False
     )
     _discovered_tools: list[McpToolDef] = field(default_factory=list, init=False, repr=False)
+    # Whether the last discovery stopped at its limit with more tools known to exist,
+    # so a caller can refuse to reason about a truncated listing.
+    _discovery_overflowed: bool = field(default=False, init=False, repr=False)
     _breaker: _CircuitBreaker = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -943,6 +946,7 @@ class McpServerConnection:
             raise RuntimeError("MCP session not initialized — call connect() first")
         tools_result = await self._session.list_tools()
         tools = list(tools_result.tools)
+        overflowed = False
         if self.discovery_limit is not None:
             seen_cursors: set[str] = set()
             while tools_result.nextCursor and len(tools) < self.discovery_limit:
@@ -952,10 +956,12 @@ class McpServerConnection:
                 seen_cursors.add(cursor)
                 tools_result = await self._session.list_tools(cursor=cursor)
                 tools.extend(tools_result.tools)
+            overflowed = tools_result.nextCursor is not None or len(tools) > self.discovery_limit
             tools = tools[: self.discovery_limit]
         else:
             self._update_cache(tools)
         self._discovered_tools = tools
+        self._discovery_overflowed = bool(overflowed)
         _logger.info(
             "MCP server %r: discovered %d tool(s)",
             self.config.name,

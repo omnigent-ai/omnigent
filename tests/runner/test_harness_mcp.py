@@ -158,8 +158,10 @@ async def test_a_session_launch_env_selects_its_own_config(home, tmp_path, stubs
         claude_launch_env={"HOME": str(home), "CLAUDE_CONFIG_DIR": str(session_dir)},
     )
     assert output == "session-answer"
-    # The session's server answered; the ambient one never started.
+    # The session's server answered; the ambient one never started (no startup
+    # pid, not merely no calls).
     assert [call["arguments"]["query"] for call in session.calls()] == ["is:issue"]
+    assert ambient.pid() is None
     assert not ambient.log.exists()
     await harness_mcp.shutdown_harness_mcp()
 
@@ -328,24 +330,6 @@ async def test_a_session_whose_configuration_cannot_be_resolved_is_declined(
     assert reason in failures["session"]
 
 
-async def test_an_empty_codex_home_declines(tmp_path) -> None:
-    # A native home that exists but holds no config yet: the state before the
-    # session's launch materializes its table, or after a runner restart.
-    codex_home = tmp_path / "codex-home"
-    codex_home.mkdir()
-
-    schemas, failures = await harness_mcp.list_harness_tools(
-        "github",
-        harness="codex-native",
-        cwd=tmp_path,
-        codex_home=codex_home,
-        claude_launch_env=None,
-    )
-
-    assert schemas == []
-    assert "no readable config" in failures["session"]
-
-
 def _write_codex_home(home: Path, tables: str) -> Path:
     codex_home = home / "codex-home"
     codex_home.mkdir()
@@ -466,13 +450,16 @@ async def test_a_codex_layer_redefining_a_private_entry_declines(
 
 
 @pytest.mark.parametrize(
-    "config",
+    ("config", "reason"),
     [
-        pytest.param("[mcp_servers.unterminated\n", id="invalid-toml"),
-        pytest.param(None, id="no-config"),
+        pytest.param("[mcp_servers.unterminated\n", "no readable config", id="invalid-toml"),
+        pytest.param(None, "no readable config", id="no-config"),
+        pytest.param("", None, id="empty-config"),
     ],
 )
-async def test_an_unreadable_codex_home_declines(home, tmp_path, config) -> None:
+async def test_an_unreadable_codex_home_declines(home, tmp_path, config, reason) -> None:
+    # A home with no config yet, or an unparsable one, cannot certify the
+    # session's servers; an empty table resolves and simply holds none.
     codex_home = home / "codex-home"
     codex_home.mkdir()
     if config is not None:
@@ -487,7 +474,10 @@ async def test_an_unreadable_codex_home_declines(home, tmp_path, config) -> None
     )
 
     assert schemas == []
-    assert "no readable config" in failures["session"]
+    if reason is None:
+        assert failures == {}
+    else:
+        assert reason in failures["session"]
 
 
 async def test_an_inheritance_allowlist_admits_only_named_identities(
@@ -869,6 +859,8 @@ async def test_a_real_server_that_never_initializes_is_abandoned_and_reaped(
 
     assert schemas == []
     assert failures == {"github": "could not be reached"}
+    # The server process started (its pid file exists) before it was reaped.
+    assert github.pid() is not None
     poll_until(lambda: not github.alive(), timeout_s=15, interval_s=0.1)
     assert pool._entries == {}
     await pool.shutdown()
@@ -934,4 +926,33 @@ async def test_a_second_page_of_tools_is_discovered(home, tmp_path) -> None:
     names = [schema["name"] for schema in schemas]
     assert "harness_mcp__github__page_one_tool" in names
     assert "harness_mcp__github__search_issues" in names
+    await harness_mcp.shutdown_harness_mcp()
+
+
+async def test_a_tool_beyond_the_discovery_limit_refuses_the_server(
+    home, tmp_path, monkeypatch
+) -> None:
+    # A raw server pages its tools; with the discovery limit set low, the search
+    # tool sits beyond the truncated listing, so the server is refused rather
+    # than certified absent.
+    monkeypatch.setattr(harness_mcp, "MAX_TOOLS_PER_SERVER", 1)
+    script = tmp_path / "paged_server.py"
+    script.write_text(PAGINATING_SERVER_SOURCE)
+    _write_claude_servers(
+        home,
+        {"github": {"command": sys.executable, "args": ["-I", str(script)], "env": {}}},
+    )
+    project = tmp_path / "project"
+    project.mkdir()
+
+    schemas, failures = await harness_mcp.list_harness_tools(
+        "github",
+        harness="claude-native",
+        cwd=project,
+        codex_home=None,
+        claude_launch_env=_launch_env(home),
+    )
+
+    assert schemas == []
+    assert failures == {"github": "lists more tools than a check can read"}
     await harness_mcp.shutdown_harness_mcp()

@@ -6,7 +6,7 @@ import asyncio
 import json
 import logging
 import os
-from collections.abc import Callable, Coroutine, Mapping
+from collections.abc import Callable, Coroutine, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
@@ -58,6 +58,33 @@ _logger = logging.getLogger("omnigent.runner.app")
 # /v1/summarize endpoint is optional). The concrete type is imported only
 # during type checking to keep the runtime import graph lazy.
 _runner_llm_client: LLMClient | None = None
+
+
+# Launch arguments that change which MCP servers the session's Claude loads. The
+# harness listing resolves the same ambient layers the plain launch reads, so a
+# launch that overrides the selection makes that picture wrong; no helper here
+# resolves the selected set, so such sessions decline.
+_MCP_SELECTION_ARGS = frozenset(
+    {
+        "--strict-mcp-config",
+        "--mcp-config",
+        "--settings",
+        "--setting-sources",
+        "--enable-all-project-mcp-servers",
+        "--disable-all-project-mcp-servers",
+        "--plugin-dir",
+        "--plugin",
+    }
+)
+
+
+def _changes_mcp_selection(command: str, args: Sequence[str]) -> bool:
+    """Whether a Claude launch command overrides which MCP servers it loads."""
+    for token in [command, *args]:
+        head, _separator, _value = token.partition("=")
+        if head in _MCP_SELECTION_ARGS:
+            return True
+    return False
 
 
 class ClaudeSessionLaunch:
@@ -116,6 +143,10 @@ async def _session_claude_launch(
             # The terminal launcher wraps the CLI's whole process tree, MCP children
             # included, in its sandbox; the check has no such boundary, so it declines.
             return ClaudeSessionLaunch(None, None, declined="sandboxed terminal")
+        if _changes_mcp_selection(instance.command or "", list(instance.args)):
+            # The launch selects its own MCP fleet, which the ambient layers the
+            # harness listing reads do not reflect.
+            return ClaudeSessionLaunch(None, None, declined="launch selects its own MCP servers")
         try:
             launch_env, resolved = _resolve_claude_terminal_launch_env(spec, require_resolved=True)
         except Exception:  # noqa: BLE001 — any unmodeled wrapper only declines the check

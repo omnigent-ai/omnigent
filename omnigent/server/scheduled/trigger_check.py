@@ -289,8 +289,22 @@ def tool_shape(tools: Sequence[Mapping[str, Any]], bare_name: str) -> ToolShape 
     return ToolShape(name, frozenset(properties), frozenset(required))
 
 
+# A trigger header larger than this is not parsed or fingerprinted: the scheduler
+# reads it on its event loop, so the bound keeps both off unbounded input.
+TRIGGER_HEADER_MAX_BYTES = 8 * 1024
+# The fingerprint's inputs are bounded by the same byte bound, applied to their
+# serialized form.
+TRIGGER_FINGERPRINT_MAX_BYTES = 2 * 1024
+
+
 def parse_trigger_config(prompt: str) -> dict[str, Any] | None:
-    """The trigger header's JSON object in ``prompt``, or ``None`` if missing or malformed."""
+    """The trigger header's JSON object in ``prompt``, or ``None`` if missing or malformed.
+
+    A header larger than ``TRIGGER_HEADER_MAX_BYTES`` reads as malformed: the check
+    is skipped and the normal poll is sent, without parsing or copying the bytes.
+    """
+    if len(prompt) > TRIGGER_HEADER_MAX_BYTES:
+        return None
     match = _TRIGGER_HEADER.match(prompt)
     if match is None:
         return None
@@ -304,9 +318,22 @@ def parse_trigger_config(prompt: str) -> dict[str, Any] | None:
 def trigger_config_fingerprint(config: Mapping[str, Any]) -> str:
     """A short digest of the header fields that define what a check searches.
 
-    Stored state is bound to it: state written for one configuration is ignored under another.
+    Stored state is bound to it: state written for one configuration is ignored under
+    another. Fields whose serialized form exceeds ``TRIGGER_FINGERPRINT_MAX_BYTES``
+    digest as that fact, so an unbounded scope cannot grow the fingerprint's work.
     """
-    fields = {name: config.get(name) for name in TRIGGER_CONFIG_FINGERPRINT_FIELDS}
+    fields: dict[str, Any] = {}
+    for name in TRIGGER_CONFIG_FINGERPRINT_FIELDS:
+        value = config.get(name)
+        if value is None:
+            fields[name] = None
+            continue
+        serialized = json.dumps(value, sort_keys=True, separators=(",", ":"))
+        fields[name] = (
+            f"<oversized {len(serialized)}>"
+            if len(serialized) > TRIGGER_FINGERPRINT_MAX_BYTES
+            else value
+        )
     canonical = json.dumps(fields, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:TRIGGER_CHECK_FINGERPRINT_CHARS]
 

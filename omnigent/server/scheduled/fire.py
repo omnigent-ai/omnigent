@@ -341,6 +341,10 @@ class _FireResult(Enum):
     IN_FLIGHT = "in_flight"
 
 
+class PromptNotAcceptedError(RuntimeError):
+    """The runner returned the prompt without taking it: nothing was sent."""
+
+
 class _CannotLaunchScheduledFire(RuntimeError):
     """A fire cannot start because its target or launch settings are not usable."""
 
@@ -3673,6 +3677,8 @@ def _launch_failure(exc: Exception) -> dict[str, str]:
     """The error and code a failed launch or dispatch records; a rate-limited start is deferred."""
     if isinstance(exc, RunnerConnectRateLimited):
         return {"error": _RATE_LIMITED_START_ERROR, "error_code": RATE_LIMITED_STARTUP_ERROR_CODE}
+    if isinstance(exc, PromptNotAcceptedError):
+        return {"error": str(exc), "error_code": "prompt_not_accepted"}
     return {"error": "runner launch/dispatch failed", "error_code": "launch_failed"}
 
 
@@ -3835,15 +3841,26 @@ def _make_reuse_dispatch(deps: FireDeps) -> LaunchDispatch:
                 )
                 await _raise_if_runner_alive(deps, host_conn, conv.runner_id)
                 raise RuntimeError(f"no runner can be reached or woken for session {conv.id}")
-        await _send_prompt(deps, conv, runner_client, task)
+        accepted = await _send_prompt(deps, conv, runner_client, task)
+        if not accepted:
+            # The continued run must say its prompt never went in: a `succeeded`
+            # run is the accepted-delivery evidence a later trigger check relies
+            # on, and this refusal is not a delivery.
+            raise PromptNotAcceptedError(
+                f"session {conv.id} did not accept the prompt for task {task.id}"
+            )
 
     return _dispatch
 
 
 async def _send_prompt(
     deps: FireDeps, conv: Conversation, runner_client: Any, task: ScheduledTask
-) -> None:
-    """Initialize the runner's session if needed and dispatch the task's prompt."""
+) -> bool:
+    """Initialize the runner's session if needed and dispatch the task's prompt.
+
+    :returns: Whether the runner took the prompt. A refusal is not an exception
+        here: the caller decides whether the unaccepted prompt fails its run.
+    """
     from omnigent.server.routes.sessions import (
         _dispatch_session_event_to_runner,
         _ensure_runner_session_initialized,
@@ -3879,17 +3896,15 @@ async def _send_prompt(
         )
         if result.accepted:
             log_prompt_sent(conv.id, dispatch_id=dispatch_id)
-        else:
-            log_delivery(
-                "scheduled_run_prompt_not_accepted",
-                session_id=conv.id,
-                dispatch_id=dispatch_id,
-                failure_stage="prompt_send",
-                outcome="not_sent",
-            )
-            if task.kind == "timer":
-                # The timer's run must say its wake never went in; nothing resends it.
-                raise RuntimeError(f"session {conv.id} did not accept the timer's wake")
+            return True
+        log_delivery(
+            "scheduled_run_prompt_not_accepted",
+            session_id=conv.id,
+            dispatch_id=dispatch_id,
+            failure_stage="prompt_send",
+            outcome="not_sent",
+        )
+        return False
 
 
 def _make_managed_sandbox_dispatch(deps: FireDeps) -> LaunchDispatch:
