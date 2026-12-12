@@ -15,6 +15,8 @@ const assert = require("node:assert/strict");
 const { createBrowserViewRegistry, agentPartition } = require("../src/browserViewRegistry");
 const { DESKTOP_OPEN_PORTS } = require("../src/desktopOpenServer");
 const { createBrowserViewBoundsController } = require("../src/browserViewBounds");
+const { performBrowserInput } = require("../src/browserInput");
+const { makeEntry: makeScriptedPage, at } = require("./browserInputFakes");
 
 /** Build a registry with spy-backed injected deps. Returns the registry plus
  *  the recorded renderer sends / attach / detach calls for assertions. */
@@ -592,17 +594,19 @@ function makeEventCapturingRegistry(extra = {}) {
     externalOpens,
     menus,
     copyCalls: () => copyCalls,
-    fire: (event, targetUrl) => {
+    fire: (event, targetUrl, details = {}) => {
       const ev = {
         url: targetUrl,
         prevented: false,
         preventDefault() {
           this.prevented = true;
         },
+        ...details,
       };
       handlers[event](ev, targetUrl);
       return ev;
     },
+    emit: (event, ...args) => handlers[event](...args),
     fireContextMenu: (params) => handlers["context-menu"]({}, params),
     windowOpen: (url, disposition) => windowOpenHandler({ url, disposition }),
   };
@@ -746,6 +750,245 @@ describe("browserViewRegistry — redirect/nav guard (SSRF: allowlist on every h
     });
     const ev = fire("will-redirect", "http://192.168.1.10/");
     assert.equal(ev.prevented, false, "the later direct registry navigation cleared enforcement");
+  });
+});
+
+describe("browserViewRegistry — app links a page opens", () => {
+  const OKTA_VERIFY = "com-okta-authenticator:/deviceChallenge?challengeRequest=abc";
+  const settle = () => new Promise(setImmediate);
+
+  function makeAppLinkRegistry() {
+    const requests = [];
+    // Like a native dialog, a prompt stays open until answered or aborted.
+    const ctx = makeEventCapturingRegistry({
+      confirmExternalProtocol: (request) => {
+        requests.push(request);
+        return new Promise((resolve) => {
+          request.signal.addEventListener("abort", resolve);
+        });
+      },
+    });
+    ctx.registry.openOrNavigate("conv", "https://login.example/", undefined, { agent: true });
+    return { ...ctx, requests };
+  }
+
+  it("asks the user to open a frame's or page's app link without loading it", async () => {
+    const { registry, fire, emit, requests } = makeAppLinkRegistry();
+    const frameLaunch = fire("will-frame-navigate", OKTA_VERIFY, {
+      isMainFrame: false,
+      initiator: { origin: "https://login.example" },
+    });
+    assert.equal(frameLaunch.prevented, true);
+    await settle();
+    assert.equal(requests.length, 1);
+    const [request] = requests;
+    assert.equal(request.webContents, registry.get("conv").view.webContents);
+    assert.equal(request.url, OKTA_VERIFY);
+    assert.equal(request.scheme, "com-okta-authenticator:");
+    assert.equal(request.origin, "https://login.example");
+    assert.equal(request.signal.aborted, false);
+
+    registry.get("conv").view.webContents.getURL = () => "https://login.example/verify";
+    fire("will-navigate", "zoommtg://example.com/join");
+    await settle();
+    assert.equal(requests.length, 1, "a page asks once until the user acts");
+
+    emit("input-event", {}, { type: "mouseDown" });
+    const opaqueLaunch = fire("will-redirect", "zoommtg://example.com/join", {
+      initiator: { origin: "null" },
+    });
+    assert.equal(opaqueLaunch.prevented, true);
+    await settle();
+    assert.equal(requests.length, 2);
+    assert.equal(requests[1].origin, null, "an opaque origin does not name the tab's page");
+  });
+
+  it("names the tab's page when no frame started the navigation", async () => {
+    const { registry, fire, requests } = makeAppLinkRegistry();
+    registry.get("conv").view.webContents.getURL = () => "https://login.example/verify";
+    fire("will-navigate", OKTA_VERIFY);
+    await settle();
+    assert.equal(requests[0].origin, "https://login.example");
+  });
+
+  it("never offers web, browser-internal or blocked addresses", async () => {
+    const { fire, requests } = makeAppLinkRegistry();
+    for (const url of [
+      "file:///etc/passwd",
+      "javascript:alert(1)",
+      "data:text/html,hi",
+      "chrome://settings",
+      "omnigent://localhost:8000/c/conv_abc",
+      "http://10.0.0.1/",
+    ]) {
+      assert.equal(fire("will-navigate", url).prevented, true, url);
+    }
+    assert.equal(fire("will-navigate", "https://example.com/").prevented, false);
+    await settle();
+    assert.deepEqual(requests, []);
+  });
+
+  it("asks again only after the user's click or key press, closing the unanswered prompt", async () => {
+    const { registry, fire, emit, requests } = makeAppLinkRegistry();
+    const launch = async () => {
+      fire("will-frame-navigate", OKTA_VERIFY, { isMainFrame: false });
+      await settle();
+    };
+    await launch();
+    emit("input-event", {}, { type: "mouseMove" });
+    await launch();
+    assert.equal(requests.length, 1, "pointer movement is not a user action");
+
+    for (const type of ["mouseDown", "keyDown", "rawKeyDown"]) {
+      emit("input-event", {}, { type });
+      // oxlint-disable-next-line no-await-in-loop -- each action allows one prompt.
+      await launch();
+    }
+    assert.equal(requests.length, 4);
+    assert.deepEqual(
+      requests.map((request) => request.signal.aborted),
+      [true, true, true, false],
+    );
+
+    emit("did-start-navigation", {}, "https://login.example/verify#push", true, true);
+    emit("did-start-navigation", {}, "https://frame.example/", false, false);
+    emit("did-start-navigation", {}, OKTA_VERIFY, false, true);
+    assert.equal(requests[3].signal.aborted, false, "only a new page closes the prompt");
+    emit("did-start-navigation", {}, "https://login.example/next", false, true);
+    assert.equal(requests[3].signal.aborted, true, "a starting page closes the old prompt");
+    await launch();
+    assert.equal(requests.length, 4, "a new page alone does not allow another prompt");
+    emit("input-event", {}, { type: "mouseDown" });
+    await launch();
+    assert.equal(requests.length, 5);
+    registry.close("conv");
+    assert.equal(requests[4].signal.aborted, true, "closing the view closes its prompt");
+  });
+
+  it("opens a new prompt only after the one it replaces has closed", async () => {
+    const prompts = [];
+    const { registry, fire, emit } = makeEventCapturingRegistry({
+      confirmExternalProtocol: (request) =>
+        new Promise((resolve) => {
+          prompts.push({ request, close: resolve });
+        }),
+    });
+    registry.openOrNavigate("conv", "https://login.example/", undefined, { agent: true });
+    const clickAndLaunch = async () => {
+      emit("input-event", {}, { type: "mouseDown" });
+      fire("will-frame-navigate", OKTA_VERIFY, { isMainFrame: false });
+      await settle();
+    };
+    await clickAndLaunch();
+    await clickAndLaunch();
+    assert.equal(prompts.length, 1, "the replaced dialog is still closing");
+    assert.equal(prompts[0].request.signal.aborted, true);
+    prompts[0].close();
+    await settle();
+    assert.equal(prompts.length, 2);
+
+    await clickAndLaunch();
+    emit("did-start-navigation", {}, "https://login.example/next", false, true);
+    prompts[1].close();
+    await settle();
+    assert.equal(prompts.length, 2, "a page that moved on before its turn never asks");
+  });
+
+  it("keeps one app-link dialog open at a time across the window's tabs", async () => {
+    const prompts = [];
+    const { registry, fire } = makeEventCapturingRegistry({
+      confirmExternalProtocol: (request) =>
+        new Promise((resolve) => {
+          prompts.push({ request, close: resolve });
+        }),
+    });
+    for (const conversationId of ["a", "b"]) {
+      registry.openOrNavigate(conversationId, "https://login.example/", undefined, { agent: true });
+      fire("will-frame-navigate", OKTA_VERIFY, { isMainFrame: false });
+      // oxlint-disable-next-line no-await-in-loop -- each tab asks in turn.
+      await settle();
+    }
+    assert.equal(prompts.length, 1, "the second tab waits for the first tab's dialog");
+    registry.close("a");
+    assert.equal(prompts[0].request.signal.aborted, true);
+    await settle();
+    assert.equal(prompts.length, 1, "the closed tab's dialog is still closing");
+    prompts[0].close();
+    await settle();
+    assert.equal(prompts.length, 2);
+    assert.equal(prompts[1].request.webContents, registry.get("b").view.webContents);
+  });
+
+  it("closes a tab's prompt when the tab leaves the screen", async () => {
+    const { registry, fire, requests } = makeAppLinkRegistry();
+    registry.setActive("conv");
+    fire("will-frame-navigate", OKTA_VERIFY, { isMainFrame: false });
+    await settle();
+    registry.openOrNavigate("other", "https://login.example/", undefined, { agent: true });
+    assert.equal(requests[0].signal.aborted, false, "a background tab leaves the prompt open");
+    registry.setActive("other");
+    assert.equal(requests[0].signal.aborted, true, "switching tabs closes the hidden tab's prompt");
+
+    fire("will-frame-navigate", OKTA_VERIFY, { isMainFrame: false });
+    await settle();
+    assert.equal(requests.length, 2);
+    registry.setActive(null);
+    assert.equal(requests[1].signal.aborted, true, "unmounting the pane closes its prompt");
+  });
+
+  it("does not take an agent's click as the user's request to ask again", async () => {
+    const requests = [];
+    const page = makeScriptedPage({
+      points: { "#open-verify": at(5, 5) },
+      onCommand: (_dbg, method, params) => {
+        if (method === "Input.dispatchMouseEvent" && params.type === "mousePressed") {
+          page.webContents.emit("input-event", {}, { type: "mouseDown" });
+        }
+      },
+    });
+    Object.assign(page.webContents, { loadURL() {}, close() {}, setWindowOpenHandler() {} });
+    const registry = createBrowserViewRegistry({
+      WebContentsViewCtor: () => ({ setBounds() {}, webContents: page.webContents }),
+      createBoundsController: createBrowserViewBoundsController,
+      attachToHost() {},
+      detachFromHost() {},
+      sendToRenderer() {},
+      confirmExternalProtocol: (request) => requests.push(request),
+    });
+    registry.openOrNavigate("conv", "https://login.example/", undefined, { agent: true });
+    const launch = async () => {
+      page.webContents.emit("will-frame-navigate", {
+        url: OKTA_VERIFY,
+        isMainFrame: false,
+        preventDefault() {},
+      });
+      await settle();
+    };
+    await launch();
+    assert.deepEqual(await performBrowserInput(page.entry, "click", { selector: "#open-verify" }), {
+      ok: true,
+    });
+    assert.ok(
+      page.commands.some(([, params]) => params?.type === "mousePressed"),
+      "the agent clicked",
+    );
+    await launch();
+    assert.equal(requests.length, 1);
+  });
+
+  it("leaves an answered prompt alone when the page asks again", async () => {
+    const requests = [];
+    const { registry, fire, emit } = makeEventCapturingRegistry({
+      confirmExternalProtocol: async (request) => requests.push(request),
+    });
+    registry.openOrNavigate("conv", "https://login.example/", undefined, { agent: true });
+    fire("will-navigate", OKTA_VERIFY);
+    await settle();
+    emit("input-event", {}, { type: "mouseDown" });
+    fire("will-navigate", OKTA_VERIFY);
+    await settle();
+    assert.equal(requests.length, 2);
+    assert.equal(requests[0].signal.aborted, false);
   });
 });
 
