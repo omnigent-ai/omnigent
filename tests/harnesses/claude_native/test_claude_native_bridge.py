@@ -4521,6 +4521,24 @@ def test_augment_claude_args_injects_mcp_and_hooks(tmp_path: Path) -> None:
     assert "--disallowedTools" not in args
 
 
+@pytest.mark.parametrize("managed", [False, True], ids=["mcp-config", "managed-mcp"])
+def test_claude_gives_omnigent_tools_longer_than_the_runner_waits_for_a_person(
+    tmp_path: Path, managed: bool
+) -> None:
+    """A tool waiting on an approval outlives a shorter ``MCP_TOOL_TIMEOUT`` in Claude's env."""
+    from omnigent.runner import pending_approvals
+
+    if managed:
+        server = claude_native_bridge.managed_mcp_relay_entry()
+    else:
+        args = augment_claude_args((), bridge_dir=tmp_path, python_executable="/venv/bin/python")
+        server = json.loads(args[args.index("--mcp-config") + 1])["mcpServers"]["omnigent"]
+
+    # Claude Code reads the per-server timeout in milliseconds, in place of MCP_TOOL_TIMEOUT,
+    # and caps it at a Node timer's 2**31 - 1 ms.
+    assert pending_approvals._DEFAULT_WAIT_SECONDS * 1000 < server["timeout"] < 2**31
+
+
 def test_generated_claude_subprocesses_pin_runner_tmpdir(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
