@@ -21,7 +21,7 @@ from omnigent.inner import terminal as terminal_module
 from omnigent.inner.terminal import TerminalInstance
 from tests._helpers.polling import poll_until_async
 from tests.harnesses.claude_native._settings_validation_helpers import (
-    CAPTURED_DOCTOR as _CAPTURED_DOCTOR,
+    CAPTURED_DOCTORS as _CAPTURED_DOCTORS,
 )
 from tests.harnesses.claude_native._settings_validation_helpers import (
     DOCTOR_COMPLETION as _COMPLETION,
@@ -82,6 +82,7 @@ def test_caller_settings_error_refuses_arbitrary_messages() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("doctor_version", sorted(_CAPTURED_DOCTORS))
 @pytest.mark.parametrize(
     "fault",
     [
@@ -98,8 +99,13 @@ def test_caller_settings_error_refuses_arbitrary_messages() -> None:
     ],
 )
 async def test_validator_requires_complete_controls_and_keeps_the_full_document(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, fault: str
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    fault: str,
+    doctor_version: str,
 ) -> None:
+    captured_doctor = _CAPTURED_DOCTORS[doctor_version]
     instance = _instance(tmp_path)
     selected_command = None
     if fault == "renamed":
@@ -123,7 +129,11 @@ async def test_validator_requires_complete_controls_and_keeps_the_full_document(
         assert cwd == instance.os_env.cwd
         assert Path(env["CLAUDE_CONFIG_DIR"]).is_relative_to(tmp_path)
         if "--help" in args:
-            return ("unsupported" if fault == "unsupported-help" else _HELP), ""
+            return (
+                "unsupported"
+                if fault == "unsupported-help"
+                else captured_doctor["runs"]["help"]["stdout"]
+            ), ""
         candidate = Path(args[args.index("--settings") + 1])
         document = json.loads(candidate.read_text())
         documents.append(document)
@@ -132,8 +142,8 @@ async def test_validator_requires_complete_controls_and_keeps_the_full_document(
             transcript_name = "empty"
         elif len(documents) == 3 and fault == "rejected":
             transcript_name = "invalid"
-        transcript = _CAPTURED_DOCTOR["runs"][transcript_name]
-        placeholder = _CAPTURED_DOCTOR["settings_placeholder"]
+        transcript = captured_doctor["runs"][transcript_name]
+        placeholder = captured_doctor["settings_placeholder"]
         body = transcript["stdout"].replace(placeholder, str(candidate))
         stderr = transcript["stderr"].replace(placeholder, str(candidate))
         if len(documents) == 2 and fault == "wrong-path":
@@ -145,7 +155,7 @@ async def test_validator_requires_complete_controls_and_keeps_the_full_document(
                 body = body.rsplit("\n", 2)[0]
             elif fault == "changed-build":
                 body = body.replace(
-                    _CAPTURED_DOCTOR["provenance"]["cli_commit"], "replacement-build"
+                    captured_doctor["provenance"]["cli_commit"], "replacement-build"
                 )
             elif fault == "unexpected-reference":
                 body = f"settings={candidate}\n" + body
