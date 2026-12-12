@@ -435,8 +435,15 @@ export function useHostModelOptions(
     // One schedule per host and harness: every observer's timer restarts on
     // each query update, so open surfaces share one request per re-ask.
     refetchInterval: (catalogQuery) => {
+      const { error } = catalogQuery.state;
+      // Every enabled lookup follows "still checking" to its outcome, polling or not.
+      const stillChecking =
+        error instanceof HostModelCatalogUnavailable && error.status === "pending";
+      if (enabled && hostId !== null && stillChecking) {
+        return hostModelCheckRecheckMs(error) as number;
+      }
       if (!canRefresh) return false;
-      return hostModelCheckRecheckMs(catalogQuery.state.error) ?? 15_000;
+      return hostModelCheckRecheckMs(error) ?? 15_000;
     },
     ...(poll
       ? { refetchOnWindowFocus: stillListable, refetchOnReconnect: stillListable }

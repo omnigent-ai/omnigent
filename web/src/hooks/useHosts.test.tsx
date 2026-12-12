@@ -1334,6 +1334,22 @@ describe("host model check answers", () => {
     await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
   });
 
+  it("finishes a still-checking lookup for a picker that doesn't poll, then stops", async () => {
+    vi.spyOn(Math, "random").mockReturnValue(0.5);
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    fetchMock.mockResolvedValueOnce(checking(5)).mockResolvedValue(ready());
+    const { result } = renderHook(
+      () => useHostModelOptions("host_1", "claude-native", true, { poll: false }),
+      { wrapper },
+    );
+    await waitFor(() => expect(result.current.error).toBeInstanceOf(HostModelCatalogUnavailable));
+    await act(async () => vi.advanceTimersByTimeAsync(6_000));
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    await act(async () => vi.advanceTimersByTimeAsync(10 * 60_000));
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
   it("stops asking once the host says the harness lists no models before launch", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     fetchMock.mockResolvedValue(
