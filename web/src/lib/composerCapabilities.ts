@@ -1,8 +1,12 @@
 import type { NativeModelOption } from "./types";
 import { nativeCodingAgentForHarness } from "./nativeCodingAgents";
-import { codexEffortLevelsForModel } from "./codexNativeModels";
+import { codexEffortLevelsForModel, findNativeModelOption } from "./codexNativeModels";
 import { findModelLabelOption } from "./composerModelLabel";
-import { effortLevelsForFamily, supportsEffortControl } from "./sessionCapabilities";
+import {
+  ACP_EFFORT_FAMILY,
+  effortLevelsForFamily,
+  supportsEffortControl,
+} from "./sessionCapabilities";
 
 const EFFORT_LEVELS = ["low", "medium", "high"] as const;
 
@@ -19,6 +23,19 @@ const PI_NATIVE_EFFORT_LEVELS = [
   "xhigh",
   "max",
 ] as const;
+
+/**
+ * The levels an ACP agent offers for *currentModel*. The agent advertises one
+ * ladder for the model it is on, so an unreported or unknown model falls back to
+ * the default row rather than hiding the control.
+ */
+function acpEffortLevelsForModel(
+  options: readonly NativeModelOption[],
+  currentModel: string | null,
+): readonly string[] {
+  const row = findNativeModelOption(options, currentModel) ?? options.find((o) => o.isDefault);
+  return codexEffortLevelsForModel(row ? [row] : [], row?.id);
+}
 
 export type NativeModelPickerKind =
   "claude" | "codex" | "cursor" | "kiro" | "opencode" | "pi" | "devin" | "acp" | "configured";
@@ -97,6 +114,9 @@ export function effortLevelsForConv(
     default:
       // A non-native harness offers its declared family's ladder (claude-sdk →
       // anthropic, codex → openai); with no family the shared default holds.
+      if (effortFamily === ACP_EFFORT_FAMILY) {
+        return acpEffortLevelsForModel(codexModelOptions, currentModel);
+      }
       return effortFamily ? effortLevelsForFamily(effortFamily) : EFFORT_LEVELS;
   }
 }

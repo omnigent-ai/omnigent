@@ -36,6 +36,12 @@ const DEVIN_NATIVE_WRAPPER = "devin-native-ui";
 // ``capabilities.effort``). Mirrors ``omnigent/util/reasoning_effort.py``;
 // ``codex-native`` is per-model and ``none`` has no ladder, so neither is here.
 // ``ultra`` is omitted from ``pi`` as it aliases to ``max``.
+/**
+ * Effort family of generic ACP harnesses: the agent reports its own levels with
+ * its model list, so there is no fixed ladder here.
+ */
+export const ACP_EFFORT_FAMILY = "acp";
+
 const EFFORT_FAMILY_LEVELS: Readonly<Record<string, readonly string[]>> = {
   anthropic: ["low", "medium", "high", "xhigh", "max"],
   openai: ["none", "minimal", "low", "medium", "high", "xhigh"],
@@ -102,7 +108,7 @@ export function supportsEffortControl(
     session != null &&
     wrapper == null &&
     session.parentSessionId == null &&
-    effortLevelsForFamily(effortFamily).length > 0
+    (effortFamily === ACP_EFFORT_FAMILY || effortLevelsForFamily(effortFamily).length > 0)
   );
 }
 
