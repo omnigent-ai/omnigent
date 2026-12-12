@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
 import os
 import ssl
 import threading
@@ -3931,6 +3932,80 @@ async def test_serve_tunnel_escalates_backoff_without_connection(
 
     # 0.5 → 1.0 → 2.0 → 4.0 → 8.0 → 10.0 (capped), then CancelledError
     assert sleeps == [0.5, 1.0, 2.0, 4.0, 8.0, 10.0]
+
+
+@pytest.mark.asyncio
+async def test_serve_tunnel_grows_open_timeout_while_upgrade_times_out(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Handshake timeouts grow the open timeout; an accepted upgrade resets it.
+
+    Refused connections keep the base timeout, consecutive handshake timeouts
+    double it up to the cap, and the next attempt after an accepted upgrade
+    starts from the base again.
+
+    :param monkeypatch: Pytest monkeypatch fixture.
+    :param caplog: Pytest log capture fixture.
+    :returns: None.
+    """
+    caplog.set_level(logging.INFO, logger="omnigent.runner.transports.ws_tunnel.serve")
+    outcomes = iter(
+        ["refused", "timeout", "timeout", "timeout", "timeout", "connect_drop", "stop"]
+    )
+    open_timeouts: list[float] = []
+
+    async def _serve_once(app: Any, **_kwargs: Any) -> None:
+        """Refuse once, time out repeatedly, then accept one upgrade and drop.
+
+        :param app: Runner ASGI app.
+        :raises ConnectionError: For the refused attempt and post-upgrade drop.
+        :raises TimeoutError: While the upgrade never completes.
+        :raises asyncio.CancelledError: On the final attempt to end the test.
+        """
+        del app
+        open_timeouts.append(_kwargs["open_timeout"])
+        outcome = next(outcomes)
+        if outcome == "refused":
+            raise ConnectionError("connection refused")
+        if outcome == "timeout":
+            raise TimeoutError("timed out during opening handshake")
+        if outcome == "connect_drop":
+            _kwargs["on_connected"]()
+            raise ConnectionError("dropped right after the upgrade")
+        raise asyncio.CancelledError
+
+    async def _sleep(_delay: float) -> None:
+        """Skip the reconnect wait.
+
+        :param _delay: Delay passed to ``asyncio.sleep``.
+        """
+
+    monkeypatch.setattr(serve_module, "_serve_tunnel_once", _serve_once)
+    monkeypatch.setattr(serve_module.asyncio, "sleep", _sleep)
+    monkeypatch.setattr(serve_module.random, "uniform", lambda *_a, **_k: 0.0)
+
+    with pytest.raises(asyncio.CancelledError):
+        await serve_tunnel(
+            _noop_app,
+            server_url="http://127.0.0.1:8000",
+            runner_id="runner_open_timeout_growth",
+            runner_version="0.1.0",
+        )
+
+    base = serve_module._RUNNER_TUNNEL_OPEN_TIMEOUT_S
+    cap = serve_module._RUNNER_TUNNEL_OPEN_TIMEOUT_CAP_S
+    # The refused attempt keeps the base; each handshake timeout doubles the
+    # next attempt's timeout up to the cap; the accepted upgrade resets it.
+    assert open_timeouts == [base, base, base * 2, cap, cap, cap, base]
+    # The disconnect rows report the timeout their attempt used; the connected
+    # attempt's row reflects the reset that fired on the accepted upgrade.
+    rows = [
+        r.attributes
+        for r in caplog.records
+        if getattr(r, "event_name", None) == "runner_tunnel_disconnected"
+    ]
+    assert [r["open_timeout_s"] for r in rows] == [base, base, base * 2, cap, cap, base]
 
 
 @pytest.mark.asyncio
