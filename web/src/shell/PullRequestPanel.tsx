@@ -143,6 +143,7 @@ import {
   PullRequestDescription,
   PullRequestTitle,
 } from "./PullRequestDetails";
+import { PullRequestAuthorAvatar, pullRequestAuthorHues } from "./PullRequestAvatar";
 import { PullRequestLabels } from "./PullRequestLabels";
 import { mergeButtonState, PullRequestMerge } from "./PullRequestMerge";
 import { PullRequestReviewers } from "./PullRequestReviewers";
@@ -482,56 +483,19 @@ function CheckPill({
 // ── Summary and Comments tabs ────────────────────────────────────────────
 // Reviewer assignments, CI checks, the PR description, and conversation comments.
 
-/**
- * Space colors evenly and group shared suffixes without provider-specific rules.
- * The same author set keeps its colors; adding or removing authors can shift them.
- */
-function pullRequestAuthorHues(comments: PullRequestComment[]): Map<string, number> {
-  const identities = comments.flatMap(({ author }) => (author ? [author.toLowerCase()] : []));
-  const authors = [...new Set(identities)].sort((a, b) => {
-    const reversedA = [...a].reverse().join("");
-    const reversedB = [...b].reverse().join("");
-    return reversedA < reversedB ? -1 : reversedA > reversedB ? 1 : 0;
-  });
-  return new Map(authors.map((author, index) => [author, (index * 360) / authors.length]));
-}
-
-function PullRequestAuthorAvatar({
-  author,
-  hue,
-}: {
-  author: string | null | undefined;
-  hue: number | undefined;
-}) {
-  return (
-    <span
-      aria-hidden
-      className={cn(
-        "inline-flex size-4 shrink-0 items-center justify-center rounded-full text-[9px] font-semibold",
-        hue === undefined && "bg-muted text-muted-foreground",
-      )}
-      style={
-        // Uniform perceptual lightness keeps white initials legible across the hue wheel.
-        hue === undefined
-          ? undefined
-          : { backgroundColor: `oklch(0.48 0.13 ${hue})`, color: "#fff" }
-      }
-    >
-      {author?.[0]?.toUpperCase() ?? "?"}
-    </span>
-  );
-}
-
 // The PR's description and its conversation comments (from `gh pr view`) are both
 // rendered as GitHub-flavored markdown via the shared MessageResponse.
 /** One comment card: an author + relative-time header over the markdown body. */
 function PullRequestCommentCard({
   comment,
   providerLabel,
+  host,
   authorHue,
 }: {
   comment: PullRequestComment;
   providerLabel: string;
+  /** The pull request's host, which picks the commenter's avatar source. */
+  host: string | undefined;
   authorHue: number | undefined;
 }) {
   const ts = comment.created_at ? Date.parse(comment.created_at) : NaN;
@@ -539,7 +503,7 @@ function PullRequestCommentCard({
   return (
     <li className="pull-request-comment-surface rounded-lg border border-border p-3">
       <div className="mb-1.5 flex items-center gap-2 text-xs">
-        <PullRequestAuthorAvatar author={comment.author} hue={authorHue} />
+        <PullRequestAuthorAvatar author={comment.author} hue={authorHue} host={host} />
         <span className="min-w-0 truncate font-medium text-foreground">
           {comment.author ?? "unknown"}
         </span>
@@ -775,8 +739,12 @@ function PullRequestCommentsTab({
   providerLabel: string;
 }) {
   const commentKeys = listKeys(comments, (c) => [c.url, c.created_at, c.author_id ?? c.author]);
-  const authorHues = useMemo(() => pullRequestAuthorHues(comments), [comments]);
-  const prHref = parseHttpUrl(prUrl)?.href;
+  const authorHues = useMemo(
+    () => pullRequestAuthorHues(comments.map((comment) => comment.author)),
+    [comments],
+  );
+  const prLink = parseHttpUrl(prUrl);
+  const prHref = prLink?.href;
   const entries = [
     ...comments.map((comment, index) => ({
       created_at: comment.created_at,
@@ -785,6 +753,7 @@ function PullRequestCommentsTab({
           key={commentKeys[index]}
           comment={comment}
           providerLabel={providerLabel}
+          host={prLink?.host}
           authorHue={authorHues.get(comment.author?.toLowerCase() ?? "")}
         />
       ),

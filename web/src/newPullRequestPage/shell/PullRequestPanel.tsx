@@ -1184,12 +1184,15 @@ function PullRequestCommentCard({
   comment,
   context,
   pullRequestUrl,
+  host,
   authorHue,
   byPullRequestAuthor,
 }: {
   comment: PullRequestComment;
   context: ReviewThreadContext;
   pullRequestUrl: string;
+  /** The pull request's host, which picks the commenter's avatar source. */
+  host: string | undefined;
   authorHue: number | undefined;
   /** The comment's author opened the pull request. */
   byPullRequestAuthor: boolean;
@@ -1207,7 +1210,7 @@ function PullRequestCommentCard({
       onFocus={actions.claim}
     >
       <div className="mb-1.5 flex items-center gap-2 text-xs">
-        <PullRequestAuthorAvatar author={comment.author} hue={authorHue} />
+        <PullRequestAuthorAvatar author={comment.author} hue={authorHue} host={host} />
         <span className="min-w-0 truncate font-semibold text-foreground">
           {comment.author ?? "unknown"}
         </span>
@@ -1387,7 +1390,8 @@ function PullRequestCommentsTab({
   );
   const author = pullRequestAuthor?.toLowerCase();
   // Only an http(s) link leaves the app; anything else shows no link.
-  const pullRequestHref = parseHttpUrl(pullRequestUrl)?.href;
+  const pullRequestLink = parseHttpUrl(pullRequestUrl);
+  const pullRequestHref = pullRequestLink?.href;
   const entries = [
     ...comments.map((c, i) => ({
       created_at: c.created_at,
@@ -1397,6 +1401,7 @@ function PullRequestCommentsTab({
           comment={c}
           context={commentContext}
           pullRequestUrl={pullRequestUrl}
+          host={pullRequestLink?.host}
           authorHue={authorHues.get(c.author?.toLowerCase() ?? "")}
           byPullRequestAuthor={!!author && c.author?.toLowerCase() === author}
         />
