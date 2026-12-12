@@ -2,7 +2,7 @@
 // New session otherwise, and back to setup once Main is archived.
 import type { ReactNode } from "react";
 import { act, renderHook, waitFor } from "@testing-library/react";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { QueryClient, QueryClientProvider, useQueryClient } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { useArchiveConversation } from "@/hooks/useConversations";
@@ -52,15 +52,24 @@ describe("useMainSessionLink", () => {
     expect(authenticatedFetch).not.toHaveBeenCalled();
   });
 
-  it("leaves the logo on New session when the answering server doesn't know Main", async () => {
-    serve({ mainSession: () => Response.json({}, { status: 404 }) });
-    const { result } = renderHook(() => useMainSessionLink(), {
-      wrapper: wrapper({ main_session: true }),
+  it("returns the logo to New session when the answering server doesn't know Main", async () => {
+    let supported = true;
+    serve({
+      mainSession: () =>
+        supported ? Response.json({ session_id: "conv_main" }) : Response.json({}, { status: 404 }),
     });
+    const { result } = renderHook(
+      () => ({ link: useMainSessionLink(), client: useQueryClient() }),
+      { wrapper: wrapper({ main_session: true }) },
+    );
+    await waitFor(() => expect(result.current.link).toEqual({ to: "/c/conv_main" }));
 
-    await waitFor(() => expect(authenticatedFetch).toHaveBeenCalled());
-    await act(async () => {});
-    expect(result.current).toBeNull();
+    // The next read reaches an older server.
+    supported = false;
+    await act(async () => {
+      await result.current.client.refetchQueries({ queryKey: ["main-session"] });
+    });
+    await waitFor(() => expect(result.current.link).toBeNull());
   });
 
   it("opens the setup page, then the Main session, and setup again once it's archived", async () => {

@@ -19,6 +19,7 @@ from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from tests._helpers.statements import recorded_statements
 
 ALICE = "alice@example.com"
 BOB = "bob@example.com"
@@ -89,9 +90,16 @@ async def test_the_routes_are_hidden_where_the_release_flag_is_off(
 ) -> None:
     async with _client(db_uri, tmp_path, features="") as (client, server):
         session_id = server.session(ALICE)
-        assert (await client.get(ROUTE, headers=_as(ALICE))).status_code == 404
-        put = await client.put(ROUTE, headers=_as(ALICE), json={"session_id": session_id})
-        assert put.status_code == 404
+        with recorded_statements(db_uri) as statements:
+            assert (await client.get(ROUTE, headers=_as(ALICE))).status_code == 404
+            put = await client.put(ROUTE, headers=_as(ALICE), json={"session_id": session_id})
+            assert put.status_code == 404
+        # Off, the routes read neither the stored Main session nor the session it names.
+        assert not [
+            statement
+            for statement in statements
+            if "preferences" in statement or "conversations" in statement
+        ], statements
         assert await _info_flag(client) is False
 
 

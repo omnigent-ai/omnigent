@@ -55,7 +55,14 @@ function useModelsPending(start: SessionStart): boolean {
   return fromHost && hostModels.isPending;
 }
 
-function MainSessionSetup() {
+function MainSessionSetup({
+  created,
+  setCreated,
+}: {
+  /** A session made by a Start whose naming failed: trying again names it, not a new one. */
+  created: string | null;
+  setCreated: (sessionId: string | null) => void;
+}) {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const start = useSessionStart(MAIN_SESSION_SCOPE, MAIN_SESSION_DEFAULTS);
@@ -63,8 +70,6 @@ function MainSessionSetup() {
   const choose = useChooseMainSession();
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  // A session made by a Start whose naming failed: trying again names it rather than make another.
-  const [created, setCreated] = useState<string | null>(null);
 
   const startMain = async () => {
     setStarting(true);
@@ -151,14 +156,24 @@ function MainSessionSetup() {
 
 export function MainSessionPage() {
   const navigate = useNavigate();
-  // A cached Main session may since have been archived; open it only once it's read afresh.
+  // A cached Main session may since have been archived; open it only once a read on this visit
+  // succeeds, not on cached data a failed read left behind.
   const { available, state, query } = useMainSession({ fresh: true });
-  const settled = query.isFetchedAfterMount;
+  const settled = query.isFetchedAfterMount && query.isSuccess;
   const sessionId = settled ? (state?.session_id ?? null) : null;
+  // Kept here, not in the setup, which an error screen can replace while a read is failing.
+  const [created, setCreated] = useState<string | null>(null);
 
   useEffect(() => {
-    if (sessionId !== null) navigate(`/c/${encodeURIComponent(sessionId)}`, { replace: true });
-  }, [navigate, sessionId]);
+    if (sessionId === null) return;
+    // Another session became Main meanwhile: the one this page started isn't needed.
+    if (created !== null && created !== sessionId) {
+      void archiveConversation(created, true).catch(() =>
+        toast.error("Archive the extra “Main” session in your session list."),
+      );
+    }
+    navigate(`/c/${encodeURIComponent(sessionId)}`, { replace: true });
+  }, [created, navigate, sessionId]);
 
   let content;
   if (!available) {
@@ -176,7 +191,7 @@ export function MainSessionPage() {
   } else if (!settled || sessionId !== null) {
     content = <Loader2Icon className="size-5 animate-spin text-muted-foreground" aria-hidden />;
   } else {
-    content = <MainSessionSetup />;
+    content = <MainSessionSetup created={created} setCreated={setCreated} />;
   }
   return (
     <PageScroll>

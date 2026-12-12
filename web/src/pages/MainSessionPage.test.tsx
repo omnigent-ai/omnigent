@@ -1,6 +1,6 @@
 // Guards the Main setup page: it opens an existing Main session, starts a new one on Main's
 // defaults once the model list is known, and recovers when naming it is refused or fails.
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -55,6 +55,8 @@ const CODEX = testAgent("ag_codex_native", "codex-native-ui", {
 /** The server's side of `/v1/main-session` and session archiving. */
 interface Server {
   mainSessionId: string | null;
+  /** Answers each `GET /v1/main-session`, in order; then it reads `mainSessionId`. */
+  getAnswers: Response[];
   /** Answers each `PUT /v1/main-session`, in order; then it accepts. */
   putAnswers: Response[];
   puts: string[];
@@ -65,7 +67,9 @@ function serve(server: Server) {
   vi.mocked(authenticatedFetch).mockImplementation(async (input, init) => {
     const url = String(input);
     if (url.endsWith("/v1/main-session")) {
-      if (init?.method !== "PUT") return Response.json({ session_id: server.mainSessionId });
+      if (init?.method !== "PUT") {
+        return server.getAnswers.shift() ?? Response.json({ session_id: server.mainSessionId });
+      }
       const sessionId = JSON.parse(String(init.body)).session_id as string;
       server.puts.push(sessionId);
       const answer = server.putAnswers.shift();
@@ -82,7 +86,14 @@ function serve(server: Server) {
 }
 
 function newServer(overrides: Partial<Server> = {}): Server {
-  const server = { mainSessionId: null, putAnswers: [], puts: [], archived: [], ...overrides };
+  const server = {
+    mainSessionId: null,
+    getAnswers: [],
+    putAnswers: [],
+    puts: [],
+    archived: [],
+    ...overrides,
+  };
   serve(server);
   return server;
 }
@@ -100,8 +111,9 @@ function setHostModels(ids: string[] | "loading") {
   );
 }
 
-function renderPage() {
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+function renderPage(
+  client = new QueryClient({ defaultOptions: { queries: { retry: false, retryDelay: 1 } } }),
+) {
   const ui = () => (
     <QueryClientProvider client={client}>
       <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, features: { main_session: true } }}>
@@ -114,7 +126,7 @@ function renderPage() {
     </QueryClientProvider>
   );
   const view = render(ui());
-  return { rerender: () => view.rerender(ui()) };
+  return { client, rerender: () => view.rerender(ui()) };
 }
 
 const startButton = () => screen.getByTestId("main-session-start");
@@ -150,14 +162,22 @@ describe("MainSessionPage", () => {
     vi.mocked(authenticatedFetch).mockReset();
   });
 
-  it("opens the Main session the viewer already has", async () => {
-    newServer({ mainSessionId: "conv_existing" });
-    renderPage();
-
+  it("opens the Main session the viewer has, but not a cached one it can't read again", async () => {
+    const server = newServer({ mainSessionId: "conv_existing" });
+    const { client } = renderPage();
     await waitFor(() =>
       expect(navigate).toHaveBeenCalledWith("/c/conv_existing", { replace: true }),
     );
     expect(screen.queryByTestId("main-session-setup")).toBeNull();
+
+    // Back on the page later, the server can't be read: the cached session may be archived.
+    cleanup();
+    navigate.mockClear();
+    server.getAnswers.push(...Array.from({ length: 4 }, () => Response.json({}, { status: 500 })));
+    renderPage(client);
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("Couldn’t load your Main session");
+    expect(navigate).not.toHaveBeenCalled();
   });
 
   it("starts Claude Code on Opus once the host's models load, whatever was used last", async () => {
@@ -231,6 +251,26 @@ describe("MainSessionPage", () => {
     expect(createSession).toHaveBeenCalledOnce();
     expect(server.puts).toEqual(["conv_new", "conv_new"]);
     expect(server.archived).toEqual([]);
+  });
+
+  it("still names the started session after a refresh that also failed", async () => {
+    const server = newServer({ putAnswers: [Response.json({}, { status: 404 })] });
+    // The refresh after the failed naming reaches the older server too.
+    const { client } = renderPage();
+    fireEvent.click(await screen.findByTestId("main-session-start"));
+    server.getAnswers.push(Response.json({}, { status: 404 }));
+    expect(await screen.findByTestId("main-session-unavailable")).toBeInTheDocument();
+
+    // A later read reaches a server that offers Main again.
+    await act(async () => {
+      await client.refetchQueries({ queryKey: ["main-session"] });
+    });
+    await waitFor(() => expect(startButton()).toHaveTextContent("Try again"));
+    fireEvent.click(startButton());
+
+    await waitFor(() => expect(navigate).toHaveBeenCalledWith("/c/conv_new"));
+    expect(createSession).toHaveBeenCalledOnce();
+    expect(server.puts).toEqual(["conv_new", "conv_new"]);
   });
 
   it("shows why a start failed and keeps the setup open", async () => {
