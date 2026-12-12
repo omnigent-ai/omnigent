@@ -285,6 +285,8 @@ async def test_idempotent_conversation_item_retries_ambiguous_failure_until_deli
         [
             httpx.ReadTimeout("response lost", request=request),
             httpx.Response(503, request=request),
+            httpx.ConnectError("connection refused", request=request),
+            *[httpx.ReadTimeout("response lost", request=request) for _ in range(4)],
             httpx.Response(202, request=request),
         ]
     )
@@ -307,8 +309,52 @@ async def test_idempotent_conversation_item_retries_ambiguous_failure_until_deli
     assert result.response.status_code == 202
     assert [call[1] for call in client.calls] == [
         {"type": "external_conversation_item", "data": data},
-    ] * 3
-    assert [call[2] for call in client.calls] == [5.0, 5.0, 5.0]
+    ] * 8
+    assert [call[2] for call in client.calls] == [5.0, 10.0, 10.0, 10.0, 20.0, 40.0, 60.0, 60.0]
+
+
+class _SlowServerPostClient:
+    """Answer only POST attempts whose deadline outlasts the server's latency."""
+
+    def __init__(self, latency_seconds: float) -> None:
+        self._latency_seconds = latency_seconds
+        self.timeouts: list[float | None] = []
+
+    async def post(
+        self,
+        url: str,
+        *,
+        json: object,
+        timeout: float | None = None,
+    ) -> httpx.Response:
+        self.timeouts.append(timeout)
+        request = httpx.Request("POST", f"http://test{url}")
+        if timeout is not None and timeout < self._latency_seconds:
+            if len(self.timeouts) >= 20:
+                pytest.fail(f"item never acknowledged; attempt deadlines: {self.timeouts}")
+            raise httpx.ReadTimeout("response not received", request=request)
+        return httpx.Response(202, request=request)
+
+
+@pytest.mark.asyncio
+async def test_idempotent_conversation_item_is_acknowledged_by_a_slow_server(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Each timed-out attempt extends the next deadline so a slow server can answer."""
+    monkeypatch.setattr(fwd, "_sleep", AsyncMock())
+    client = _SlowServerPostClient(latency_seconds=55.0)
+
+    posted = await fwd._post_external_item(
+        client,  # type: ignore[arg-type]
+        "conv_x",
+        item_type="function_call_output",
+        item_data={"call_id": "call_1", "output": "commit abc123"},
+        response_id="codex_turn_1",
+        source_id="thread_1:turn_1:item_1",
+    )
+
+    assert posted is True
+    assert client.timeouts == [5.0, 10.0, 20.0, 40.0, 60.0]
 
 
 @pytest.mark.asyncio
