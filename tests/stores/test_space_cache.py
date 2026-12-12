@@ -477,3 +477,19 @@ def test_deleting_one_file_drops_its_cached_contents(scope: LocalSpaceFiles) -> 
     with pytest.raises(NotFound):
         files.read_json("data/claims/one.json")
     assert files.read_json("data/claims/two.json") == {"claim": 2}
+
+
+def test_a_committed_create_replaces_a_cached_absence_even_when_its_fill_is_rejected(
+    scope: LocalSpaceFiles, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    files = _cache().files(CountingFiles(scope), SPACE, SHARED)
+    scope.mkdirs("data/cards")
+    with pytest.raises(NotFound):
+        files.read_json("data/cards/late.json")  # the absence is now cached
+
+    # The fill after the write is rejected, as it is when another write lands in between.
+    monkeypatch.setattr(SpaceCache, "put", lambda self, key, value, epoch: None)
+    files.create_json("data/cards/late.json", {"title": "Late"})
+    monkeypatch.undo()
+
+    assert files.read_json("data/cards/late.json") == {"title": "Late"}
