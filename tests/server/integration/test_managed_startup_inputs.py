@@ -1643,6 +1643,59 @@ async def test_client_supplied_sender_fields_cannot_change_the_person_named(
     assert notice.startswith('Message sender: "alice"')
 
 
+# A person's queued message, with Factory off, costs the same agent and artifact reads as a
+# queued input with no sender note: the note adds no harness, agent or spec load.
+async def test_factory_off_person_note_adds_no_agent_or_artifact_reads(
+    auth_app: FastAPI,
+    auth_client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.stores.artifact_store.local import LocalArtifactStore
+
+    auth_client.headers["X-Forwarded-Email"] = "alice"
+    agent_get = type(auth_app.state.agent_store).get
+    artifact_get = LocalArtifactStore.get
+    reads: list[str] = []
+
+    def count_agent(self: Any, *args: Any, **kwargs: Any) -> Any:
+        reads.append("agent")
+        return agent_get(self, *args, **kwargs)
+
+    def count_artifact(self: Any, *args: Any, **kwargs: Any) -> Any:
+        reads.append("artifact")
+        return artifact_get(self, *args, **kwargs)
+
+    monkeypatch.setattr(type(auth_app.state.agent_store), "get", count_agent)
+    monkeypatch.setattr(LocalArtifactStore, "get", count_artifact)
+
+    async def person_delivery() -> tuple[list[str], list[dict[str, Any]]]:
+        session_id = await _pending_session(auth_app, auth_client)
+        response = await auth_client.post(f"/v1/sessions/{session_id}/events", json=_INPUT)
+        assert response.status_code == 202, response.text
+        reads.clear()
+        turn = await _first_turn(auth_app, monkeypatch, session_id)
+        return list(reads), framework_notices(turn["content"])
+
+    async def unmarked_delivery() -> tuple[list[str], list[dict[str, Any]]]:
+        session_id = await _pending_session(auth_app, auth_client)
+        await auth_app.state.startup_inputs.enqueue(
+            session_id,
+            SessionEventInput.model_validate(_INPUT),
+            user_id="alice",
+            headers=Headers({}),
+            first=False,
+        )
+        reads.clear()
+        turn = await _first_turn(auth_app, monkeypatch, session_id)
+        return list(reads), framework_notices(turn["content"])
+
+    await person_delivery()  # warms the agent cache, so both measured runs read it alike
+    person_reads, person_notice = await person_delivery()
+    unmarked_reads, unmarked_notice = await unmarked_delivery()
+    assert person_notice and unmarked_notice == []
+    assert person_reads == unmarked_reads
+
+
 # A queued input saved with no sender marker, as before this change, still gets no note.
 async def test_queued_input_with_no_sender_marker_gets_no_note(
     auth_app: FastAPI, auth_client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch

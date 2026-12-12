@@ -112,6 +112,15 @@ def _can_hold_refusal(
     return True
 
 
+def _refused_before_submit(exc: BaseException) -> bool:
+    """Whether a refusal proves the prompt was never submitted, so its entry can go."""
+    if isinstance(exc, ClaudeMessageNotAccepted):
+        return True
+    return isinstance(
+        exc, (ClaudeUserPromptPending, ClaudeTerminalDialog, ClaudeComposerNotCleared)
+    ) and _can_hold_refusal(exc)
+
+
 async def _run_blocking_to_completion(func: Callable[..., None], *args: Any) -> None:
     """Run a blocking queue write, and on cancellation wait for it before re-raising.
 
@@ -408,17 +417,17 @@ class ClaudeNativeExecutor(Executor):
             raise
         try:
             await self._inject(partial(inject_user_message, self._bridge_dir, content=text))
-        except ClaudeMessageNotAccepted:
-            # The draft stayed in Claude's input box, so the prompt was never taken.
-            await _run_blocking_to_completion(
-                remove_pending_framework_context, self._bridge_dir, entry_id
-            )
-            raise
-        except BaseException:
-            # Enter may already have gone out, so the entry stays for its hook, with no note.
-            await _run_blocking_to_completion(
-                withdraw_pending_framework_note, self._bridge_dir, entry_id
-            )
+        except BaseException as exc:
+            if _refused_before_submit(exc):
+                # Claude never took this prompt, so its entry goes and a retry queues its own.
+                await _run_blocking_to_completion(
+                    remove_pending_framework_context, self._bridge_dir, entry_id
+                )
+            else:
+                # Enter may already have gone out, so the entry stays for its hook, with no note.
+                await _run_blocking_to_completion(
+                    withdraw_pending_framework_note, self._bridge_dir, entry_id
+                )
             raise
 
     def _require_active_session(self) -> None:

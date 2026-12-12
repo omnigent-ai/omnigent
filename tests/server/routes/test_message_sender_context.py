@@ -1162,6 +1162,61 @@ async def test_runner_post_without_a_verified_parent_names_no_one(
     assert framework_notices(sent[-1]["content"]) == []
 
 
+# A child message that claims a parent which doesn't verify names no one, even when the poster is
+# not bound to the child. Drives the runner's real child-message post, which sends the owner as
+# created_by and can retry without it. The owner must never be named for agent text.
+@pytest.mark.parametrize("child_bound_to_poster", [True, False], ids=["bound", "unbound"])
+async def test_unverified_parent_claim_never_names_the_owner(
+    sender_session: Any,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    child_bound_to_poster: bool,
+) -> None:
+    from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
+    from omnigent.runner.tool_dispatch import _post_child_message_event
+    from omnigent.server.auth import LEVEL_OWNER
+    from omnigent.server.routes import sessions as sessions_mod
+    from omnigent.server.routes.sessions import routes_events as events_mod
+    from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+
+    app, store, _conv, runner, sent = sender_session
+    app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "-factory"})
+
+    async def runner_client(*_args: Any, **_kwargs: Any) -> httpx.AsyncClient:
+        return runner
+
+    async def relay_ready(*_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    monkeypatch.setattr(sessions_mod, "_get_runner_client", runner_client)
+    monkeypatch.setattr(events_mod, "_ensure_runner_relay_ready", relay_ready)
+    parent = store.create_conversation(title="Parent")
+    child = store.create_conversation(title="Child", parent_conversation_id=parent.id)
+    store.update_conversation(child.id, harness_override="openai-agents")
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    for session in (parent, child):
+        permissions.grant(ALICE, session.id, LEVEL_OWNER)
+    # The parent is bound to another runner, so the claim does not verify.
+    assert store.set_runner_id(parent.id, token_bound_runner_id("other-runner-token"))
+    child_token = "runner-token" if child_bound_to_poster else "other-runner-token"
+    assert store.set_runner_id(child.id, token_bound_runner_id(child_token))
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://server",
+        # The runner forwards the owner's identity, so a retry without created_by stores the owner.
+        headers={RUNNER_TUNNEL_TOKEN_HEADER: "runner-token", "X-Forwarded-Email": ALICE},
+    ) as poster:
+        response = await _post_child_message_event(
+            poster,
+            child.id,
+            content=[{"type": "input_text", "text": "status?"}],
+            created_by=BOB,
+            from_session_id=parent.id,
+        )
+    assert response.is_success, response.text
+    assert framework_notices(sent[-1]["content"]) == []
+
+
 # The source session of a saved input is set by the server only. A client-sent value is dropped
 # on write, so a message can't make its note name a session it never came from.
 async def test_client_startup_option_cannot_name_another_session(

@@ -200,7 +200,7 @@ def clear_pending_framework_context(bridge_dir: Path) -> None:
 def add_pending_framework_context(
     bridge_dir: Path, prompt: str, notice: str, entry_id: str
 ) -> None:
-    """Queue *notice* behind earlier prompts; returns the entry id for a later removal.
+    """Queue *notice* behind earlier prompts under *entry_id*, for a later removal or withdrawal.
 
     Each submission keeps its own entry, so the same text sent twice keeps two senders.
     Entries are never evicted: an evicted copy could still be pending, and the next

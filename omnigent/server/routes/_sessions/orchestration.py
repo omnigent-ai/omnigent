@@ -9435,7 +9435,8 @@ async def _forward_event_to_runner(
         runner_body["content"] = runner_message_content(
             runner_body["content"],
             created_by if notice_sender is None else notice_sender,
-            _effective_harness or notice_harness or _resolve_harness(conv),
+            # A harness already known here; none means no note, and no agent load.
+            _effective_harness or notice_harness,
         )
     try:
         _forward_resp = await runner_client.post(

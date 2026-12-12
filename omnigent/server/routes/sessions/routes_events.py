@@ -1235,11 +1235,14 @@ def register_events_routes(
     async def _startup_input_sender(
         sender_session_id: str,
         conversation_store: ConversationStore,
+        loaded: Any = None,
     ) -> str:
         """Name the verified session that sent a saved input, or no one if it is gone.
 
         The source was verified when the input was saved. Only the note reads this id.
         """
+        if loaded is not None and loaded.id == sender_session_id:
+            return parent_session_sender(loaded)
         source = await asyncio.to_thread(
             conversation_store.get_conversation,
             sender_session_id,
@@ -1260,7 +1263,8 @@ def register_events_routes(
         else gets no note: the runner's credentials don't say who wrote the text, and
         a relayed person's prompt must not be labelled as a system message.
         """
-        if not _has_runner_created_by_authority(request, conv):
+        # A person's own post, with no parent claim, is named as its owner.
+        if not body.from_session_id and not _has_runner_created_by_authority(request, conv):
             return None
         parent = await _verified_parent(request, conv, body, conversation_store)
         return NO_SENDER_NOTE if parent is None else parent_session_sender(parent)
@@ -1274,6 +1278,8 @@ def register_events_routes(
         """The stored parent that a runner post claims and its runner is bound to, or None."""
         claimed = body.from_session_id
         if not claimed or claimed != conv.parent_conversation_id:
+            return None
+        if not _has_runner_created_by_authority(request, conv):
             return None
         parent = await asyncio.to_thread(
             conversation_store.get_conversation,
@@ -1297,8 +1303,6 @@ def register_events_routes(
         """
         if peer_source is not None:
             return peer_source.id
-        if not _has_runner_created_by_authority(request, conv):
-            return None
         parent = await _verified_parent(request, conv, body, conversation_store)
         return parent.id if parent is not None else None
 
@@ -1363,6 +1367,7 @@ def register_events_routes(
                 )
                 if source is None or source.project_id != project.id:
                     raise _session_not_found()
+                request.authorized_source = source
                 caller = await asyncio.to_thread(
                     agent_caller,
                     factory,
@@ -4822,7 +4827,9 @@ def register_events_routes(
         notice_sender = (
             parent_session_sender(peer_source)
             if peer_source is not None
-            else await _startup_input_sender(request.sender_session_id, conversation_store)
+            else await _startup_input_sender(
+                request.sender_session_id, conversation_store, request.authorized_source
+            )
             if isinstance(request, StartupInputContext) and request.sender_session_id
             else request.user_id
             if isinstance(request, StartupInputContext) and request.sender_is_person

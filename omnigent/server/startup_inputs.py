@@ -217,6 +217,8 @@ class StartupInputContext:
     sender_session_id: str | None = None
     #: Whether the authenticated person who posted this input is its sender.
     sender_is_person: bool = False
+    #: The source session this replay already authorized, reused for its sender note.
+    authorized_source: Any = None
     #: Set when a native continuation had closed the session's queue at the claim.
     deferred: bool = False
 
