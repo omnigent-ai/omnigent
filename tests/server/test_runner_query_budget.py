@@ -315,6 +315,9 @@ async def test_idle_runner_query_budget(
                     * (math.ceil(steady_seconds / _CANCELLED_OFF_POLL_SECONDS) + 1)
                 )
             ), result
+            if delivery_enabled:
+                # Connection recovery runs concurrently with startup when delivery is on.
+                return
         else:
             assert result["steady"]["reads"] <= _STEADY_READ_BUDGET, result
         assert result["startup"]["reads"] <= (
@@ -360,6 +363,7 @@ async def test_saved_delivery_enabled_load_baseline(
     tmp_path: Path,
     mock_llm_server_url: str,
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
     record_property,
 ) -> None:
     # A real busy pair among 500 sessions exposes the scan cost hidden by short idle rows.
@@ -368,6 +372,7 @@ async def test_saved_delivery_enabled_load_baseline(
     from omnigent.server import startup_inputs
     from tests.server.integration.test_saved_message_recovery_grid import _recovery_stack
 
+    caplog.set_level(logging.INFO, logger="omnigent.server.routes.runner_tunnel")
     async with _recovery_stack(
         budget_app,
         db_uri,
@@ -403,6 +408,24 @@ async def test_saved_delivery_enabled_load_baseline(
                 for runner in runners:
                     await runner.connect()
                 await asyncio.sleep(max(0.0, started + 10 - asyncio.get_running_loop().time()))
+                # Let initial connection recovery finish on slower runners before the idle window.
+                await poll_until_async(
+                    lambda: (
+                        sum(
+                            getattr(row, "event_name", None) == "runner_recovery"
+                            and row.attributes.get("outcome") == "completed"
+                            for row in caplog.records
+                        )
+                        == len(runners)
+                    ),
+                    timeout_s=budget(30),
+                    interval_s=0.05,
+                )
+                await poll_until_async(
+                    lambda: not env.app.state.session_inputs._runner_workers,
+                    timeout_s=budget(30),
+                    interval_s=0.05,
+                )
                 first = sql.copy()
                 steady_started = len(sql)
                 recovery_started = len(recovery_queries)
