@@ -669,7 +669,10 @@ async def serve_tunnel_call(
     """
     pull_request_call = (
         PullRequestCall(
-            session_id=frame.session_id, vouch=frame.vouch, account_rights=frame.account_rights
+            session_id=frame.session_id,
+            vouch=frame.vouch,
+            account_rights=frame.account_rights,
+            github_read_budget=frame.github_read_budget,
         )
         if frame.session_id
         else None

@@ -166,6 +166,7 @@ function Rail({
         <section aria-label="content">
           {state.selected
             ? state.render(state.selected, {
+                shown: true,
                 fullScreen: maximized,
                 toolbar: maximized ? toolbar : null,
               })

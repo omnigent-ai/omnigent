@@ -157,7 +157,7 @@ import {
   useSortable,
 } from "@dnd-kit/sortable";
 import { useProjectOrder, useSaveProjectOrder } from "@/hooks/useProjectOrder";
-import { useIsMutating, useQueries, useQueryClient } from "@tanstack/react-query";
+import { useIsMutating, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { PIN_WRITE_MUTATION_KEY } from "@/lib/sessionListCache";
 import {
   canFlagUnread,
@@ -465,6 +465,10 @@ import {
   projectHomePath,
   projectNameFromHomePath,
 } from "@/projectHome/projectHomeNavigation";
+import {
+  resolvedSharedProjectId,
+  sharedProjectLookupOptions,
+} from "@/projectHome/useFactoryProject";
 import { getEmbedRoot } from "../lib/host";
 import { canCreateProject, projectsMatching } from "./projectChoices";
 import {
@@ -1097,6 +1101,7 @@ function SidebarImpl({
         (id, updatedAt, status) =>
           isConversationUnseen(id, updatedAt, status) &&
           (id !== activeConversationId || isExplicitlyUnread(id)),
+        sidebarData.interruptedRuns.sessionIds,
       ).length,
   );
   const inboxCount = sidebarData.inboxCount + unreadInboxCount;
@@ -3494,6 +3499,24 @@ function ConversationList({
   const navigate = useNavigate();
   const location = useLocation();
   const projectHomeId = new URLSearchParams(location.search).get(PROJECT_ID_PARAM);
+  // The open board's row: its name matches, and so does the URL's project id when present.
+  const projectHomeRowActive = (project: { name: string; id?: string | null }) =>
+    projectHomeName === project.name && (projectHomeId === null || projectHomeId === project.id);
+  // By name alone the board opens the viewer's own namesake first, else the one shared
+  // project it finds. This observer never fetches; it shares the board's options so a
+  // refetch it happens to drive runs the real lookup, without retries.
+  const sharedProjectLookup = useQuery({
+    ...sharedProjectLookupOptions(projectHomeName ?? ""),
+    enabled: false,
+  });
+  // An id in the URL names the shared project even under a stale name.
+  const sharedProjectHomeActive = (project: { name: string; id: string }) =>
+    projectHomeName !== null &&
+    (projectHomeId !== null
+      ? projectHomeId === project.id
+      : projectHomeName === project.name &&
+        !projects.some((owned) => owned.name === project.name) &&
+        resolvedSharedProjectId(sharedProjectLookup) === project.id);
   const handleProjectRenamed = useStableCallback(
     (oldName: string, newName: string, projectId?: string | null) => {
       renameExpandedProject(oldName, newName);
@@ -4578,10 +4601,7 @@ function ConversationList({
                               activeConversationId={displayedActiveId}
                               expanded={expandedProjects.includes(group.name)}
                               active={newSessionProjectName === group.name}
-                              homeActive={
-                                projectHomeName === group.name &&
-                                (projectHomeId === null || projectHomeId === group.id)
-                              }
+                              homeActive={projectHomeRowActive(group)}
                               onToggleCollapsed={() => toggleProjectExpanded(group.name)}
                               onActivate={
                                 onOpenProjectHome && !group.placeholder
@@ -4615,11 +4635,12 @@ function ConversationList({
                               to={projectHomePath(project.name, project.id)}
                               componentId="sidebar.shared_project"
                               title={`Shared project: ${project.name}`}
-                              aria-current={projectHomeId === project.id ? "page" : undefined}
+                              aria-current={sharedProjectHomeActive(project) ? "page" : undefined}
                               className={cn(
                                 SIDEBAR_ROW,
                                 SIDEBAR_HOVER_HIGHLIGHT,
                                 "flex items-center text-foreground",
+                                sharedProjectHomeActive(project) && SIDEBAR_ACTIVE_HIGHLIGHT,
                               )}
                               onClick={(event) => {
                                 if (!isPlainPrimaryClick(event)) return;

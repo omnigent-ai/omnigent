@@ -677,6 +677,14 @@ def test_codex_provider_surfaces_home_codex_skills(tmp_path: Path) -> None:
     assert "using-superpowers" in [s.name for s in out]
 
 
+def test_codex_provider_surfaces_nested_home_codex_skills(tmp_path: Path) -> None:
+    """A skill grouped under a host directory is listed in the Codex skill menu."""
+    home = tmp_path / "home"
+    _write_skill(home / ".codex" / "skills" / "shared", "example-skill")
+    out = resolve_harness_skills(_ctx(tmp_path / "ws", home), "codex-native")
+    assert "example-skill" in [s.name for s in out]
+
+
 def test_codex_provider_respects_none_filter(tmp_path: Path) -> None:
     home = tmp_path / "home"
     _write_skill(home / ".codex" / "skills", "using-superpowers")

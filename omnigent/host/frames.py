@@ -1417,6 +1417,8 @@ class HostWorkspaceCallFrame:
         server stores none of the session's PRs yet, so the host's own record decides.
     :param account_rights: Whether a review read may include what the host's account may do
         and did. The server asks only for the session's owner; an older one never asks.
+    :param github_read_budget: The server's ``github_read_budget`` flag on a pull request
+        call, or ``None`` from an older server, which counts as on.
     """
 
     request_id: str
@@ -1426,6 +1428,7 @@ class HostWorkspaceCallFrame:
     session_id: str | None = None
     vouch: PullRequestVouch | None = None
     account_rights: bool = False
+    github_read_budget: bool | None = None
 
 
 @dataclass
@@ -2689,6 +2692,11 @@ def encode_host_frame(frame: HostFrame) -> str:
                     else {}
                 ),
                 **({"account_rights": True} if frame.account_rights else {}),
+                **(
+                    {"github_read_budget": frame.github_read_budget}
+                    if frame.github_read_budget is not None
+                    else {}
+                ),
             }
         )
     if isinstance(frame, HostWorkspaceCancelFrame):
@@ -3474,6 +3482,11 @@ def _decode_known_host_frame(
                 session_id=_optional_nullable_str(msg, "session_id"),
                 vouch=_optional_pull_request_vouch(msg, "vouch"),
                 account_rights=_optional_bool(msg, "account_rights"),
+                github_read_budget=(
+                    _optional_bool(msg, "github_read_budget")
+                    if msg.get("github_read_budget") is not None
+                    else None
+                ),
             )
         case HostFrameKind.WORKSPACE_CANCEL:
             return HostWorkspaceCancelFrame(request_id=_required_str(msg, "request_id"))

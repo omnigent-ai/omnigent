@@ -1,4 +1,4 @@
-// Marks on the project page's entry points to something only the viewer can sort out.
+// Marks on the project page's entry points to something waiting on the viewer: a dot or a count.
 
 import { cn } from "@/lib/utils";
 
@@ -23,5 +23,33 @@ export function AttentionDot({
         className,
       )}
     />
+  );
+}
+
+/** The app's waiting count, in the Inbox counter's shape; *label* is how it reads aloud. */
+export function AttentionCount({
+  count,
+  label,
+  className,
+}: {
+  count: number;
+  label: string;
+  className?: string;
+}) {
+  if (count === 0) return null;
+  return (
+    <>
+      <span
+        aria-hidden
+        data-testid="attention-count"
+        className={cn(
+          "inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-primary px-1 text-[0.75em] font-medium text-primary-foreground tabular-nums",
+          className,
+        )}
+      >
+        {count}
+      </span>
+      <span className="sr-only">{label}</span>
+    </>
   );
 }
