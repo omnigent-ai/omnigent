@@ -8715,6 +8715,13 @@ def _wait_for_claude_prompt_ready(
             + _format_terminal_failure_tail(last_nonempty),
             exit_status=exited_status,
         )
+    delivery_diagnostics.record_readiness(
+        pane=last_nonempty,
+        prompt_glyph=_CLAUDE_PROMPT_GLYPH,
+        box_reader=_composer_box,
+        prompt_readiness_last_capture_empty=not pane.strip(),
+        prompt_readiness_snapshot_source="last_nonempty",
+    )
     raise ClaudePromptTimeout(
         f"Claude Code terminal did not become ready within {waited_s:.1f}s "
         f"(input prompt never rendered in {polls} polls, "
