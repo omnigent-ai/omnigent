@@ -2310,6 +2310,7 @@ async def _auto_create_opencode_terminal(
                     server.auth_secret,
                     xdg_data_home=server.xdg_data_home,
                     xdg_config_home=server.xdg_config_home,
+                    hostname=server.hostname,
                 ),
                 scrollback=100_000,
                 tmux_allow_passthrough=True,

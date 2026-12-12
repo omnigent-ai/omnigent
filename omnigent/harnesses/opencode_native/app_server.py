@@ -41,6 +41,7 @@ from pathlib import Path
 from typing import IO
 
 import httpx
+from omnigent_client._http import is_loopback_url
 from packaging.version import InvalidVersion, Version
 
 from omnigent.git_providers.github import gh_config_dir
@@ -98,6 +99,9 @@ _ENV_PASSTHROUGH_KEYS = (
     "https_proxy",
 )
 _RUNNER_ENV_PASSTHROUGH_ENV_VAR = "OMNIGENT_RUNNER_ENV_PASSTHROUGH"
+# opencode is a Bun binary: its fetch honors HTTP(S)_PROXY for every request,
+# including loopback targets, unless NO_PROXY exempts the host.
+_LOOPBACK_NO_PROXY_HOSTS = ("127.0.0.1", "localhost")
 # OpenCode env the parent must never leak into the isolated per-session server
 # (global config, a foreign SQLite store, another server's password). Dropped
 # despite matching the ``OPENCODE_`` passthrough prefix; the launcher sets its own below.
@@ -287,11 +291,43 @@ def build_tui_command(
     ]
 
 
+def loopback_no_proxy_env(
+    hostname: str, base_env: Mapping[str, str] | None = None
+) -> dict[str, str]:
+    """
+    Build ``NO_PROXY`` / ``no_proxy`` values that exempt the loopback server.
+
+    Unions the exceptions already present under either spelling in *base_env*,
+    appends *hostname* and the loopback names, and returns that one list under
+    both spellings, so an inherited proxy still carries remote traffic while
+    ``opencode`` reaches loopback endpoints directly.
+
+    :param hostname: Bind host of ``opencode serve``, e.g. ``"127.0.0.1"``.
+    :param base_env: Environment whose exceptions are preserved; ``None``
+        reads ``os.environ``.
+    :returns: Both spellings set to the merged list, e.g.
+        ``"corp.example,127.0.0.1,localhost"``.
+    """
+    source = os.environ if base_env is None else base_env
+    entries: list[str] = []
+    for key in ("NO_PROXY", "no_proxy"):
+        for raw in source.get(key, "").split(","):
+            entry = raw.strip()
+            if entry and entry not in entries:
+                entries.append(entry)
+    for host in (hostname, *_LOOPBACK_NO_PROXY_HOSTS):
+        if host not in entries:
+            entries.append(host)
+    merged = ",".join(entries)
+    return {"NO_PROXY": merged, "no_proxy": merged}
+
+
 def filtered_server_env(
     *,
     bridge_dir: Path,
     auth_secret: str,
     extra_env: Mapping[str, str] | None = None,
+    hostname: str = "127.0.0.1",
 ) -> dict[str, str]:
     """
     Build the launch environment for ``opencode serve``.
@@ -302,11 +338,13 @@ def filtered_server_env(
     ``OPENCODE_PASSWORD`` (plus the legacy ``OPENCODE_SERVER_PASSWORD``) secures
     the loopback server. Only provider/proxy env, operator-declared runner
     passthrough vars, and variables the launching CLI forwarded for this
-    session are passed through.
+    session are passed through, with loopback exempted from that proxy so the
+    bundled plugin reaches the runner's relay directly.
 
     :param bridge_dir: Native OpenCode bridge directory.
     :param auth_secret: Server password for basic auth.
     :param extra_env: Additional provider env (e.g. from Omnigent setup).
+    :param hostname: Loopback bind host added to ``NO_PROXY``.
     :returns: The environment mapping for the server subprocess.
     """
     extra_names = {
@@ -331,6 +369,7 @@ def filtered_server_env(
     with contextlib.suppress(RuntimeError):
         env["GH_CONFIG_DIR"] = gh_config_dir()
     env.update(extra_env or {})
+    env.update(loopback_no_proxy_env(hostname, env))
     env["XDG_DATA_HOME"] = str(xdg_data_home_for_bridge_dir(bridge_dir))
     env["XDG_CONFIG_HOME"] = str(xdg_config_home_for_bridge_dir(bridge_dir))
     env[OPENCODE_DB_ENV_VAR] = str(opencode_db_path_for_bridge_dir(bridge_dir))
@@ -344,21 +383,27 @@ def opencode_terminal_env(
     *,
     xdg_data_home: Path | None = None,
     xdg_config_home: Path | None = None,
+    hostname: str = "127.0.0.1",
 ) -> dict[str, str]:
     """
     Build the environment for the OpenCode TUI terminal process.
+
+    The pane inherits the runner's proxy env, so the server host is exempted
+    via ``NO_PROXY`` or the TUI would never reach loopback.
 
     :param secret: The per-session server password.
     :param xdg_data_home: Per-session ``XDG_DATA_HOME`` so TUI-local state stays
         out of the user's global OpenCode data dir; ``None`` leaves it unset.
     :param xdg_config_home: Per-session ``XDG_CONFIG_HOME``; ``None`` leaves it
         unset.
+    :param hostname: Bind host of ``opencode serve`` added to ``NO_PROXY``.
     :returns: Env carrying the password as ``OPENCODE_PASSWORD`` and the legacy
-        ``OPENCODE_SERVER_PASSWORD``.
+        ``OPENCODE_SERVER_PASSWORD``, plus the loopback ``NO_PROXY`` exemption.
     """
     env = {
         OPENCODE_PASSWORD_ENV_VAR: secret,
         OPENCODE_SERVER_PASSWORD_ENV_VAR: secret,
+        **loopback_no_proxy_env(hostname),
     }
     if xdg_data_home is not None:
         env["XDG_DATA_HOME"] = str(xdg_data_home)
@@ -438,6 +483,7 @@ class OpenCodeNativeServer:
             bridge_dir=self.bridge_dir,
             auth_secret=self.auth_secret,
             extra_env=self._extra_env,
+            hostname=self.hostname,
         )
 
     def build_argv(self) -> list[str]:
@@ -617,6 +663,7 @@ class OpenCodeNativeServer:
             base_url=self.base_url,
             headers=self.auth_headers,
             timeout=httpx.Timeout(5.0, connect=2.0),
+            trust_env=not is_loopback_url(self.base_url),
         ) as client:
             for _ in range(attempts):
                 if self.process is not None and self.process.poll() is not None:
