@@ -1804,6 +1804,25 @@ describe("omnigent SDK runtime", () => {
         .catch(() => undefined);
       expect(snapshots.at(-1)?.items).toEqual([]);
     });
+    it("keeps a caller-supplied ID in pending, and gives only a server-assigned create a pending- ID", async () => {
+      await pushEvent({ event: "space.push", live: true });
+      client.data.collection("cards").watch((snapshot) => snapshots.push(snapshot));
+      answerEveryList([]);
+      await vi.advanceTimersByTimeAsync(0);
+
+      void client.data
+        .collection("cards")
+        .create({ title: "named" }, { id: "card-mine" })
+        .catch(() => undefined);
+      void client.data
+        .collection("cards")
+        .create({ title: "server" })
+        .catch(() => undefined);
+      await vi.advanceTimersByTimeAsync(0);
+      const ids = snapshots.at(-1)?.pending?.map((entry) => entry.id) ?? [];
+      expect(ids[0]).toBe("card-mine");
+      expect(ids[1]?.startsWith("pending-")).toBe(true);
+    });
   });
 
   describe("watch", () => {

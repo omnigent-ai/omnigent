@@ -75,7 +75,7 @@ export type OmnigentWatchStatus = "loading" | "live" | "reconnecting" | "stale";
 
 /** A create from this page the server has not answered yet. It has no version or metadata. */
 export interface OmnigentPendingRecord<T extends JsonValue = JsonValue> {
-  /** A temporary ID that starts with `pending-`, until the server answers the create. */
+  /** The caller's `id` if one was given; otherwise a temporary `pending-` ID, until the server answers. */
   id: string;
   value: T;
 }

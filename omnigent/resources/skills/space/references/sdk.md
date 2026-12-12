@@ -402,7 +402,7 @@ export type SpaceWireErrorCode = SpaceErrorCode | (string & Record<never, never>
   changes for your code.
 - **Optimistic writes.** A `create`, `replace` or `delete` from this page shows in each watch of its collection
   before the server answers. A new record is not in `items` until the server answers: it is in the snapshot's
-  `pending` list, with a temporary `id` that starts with `pending-` and its `value`. `items` holds settled records
+  `pending` list, with its `value` and an `id`: the caller's `id` when the create passed one, otherwise a temporary `id` that starts with `pending-`. `items` holds settled records
   only, so every entry in it has a `version` and metadata. A `replace` or `delete` of a pending record waits for
   the create and goes out with the server's `id` and version; any `ifVersion` you pass is ignored, and writes to
   it run one after another, updating its `pending` entry until the create answers. If the create fails, its
