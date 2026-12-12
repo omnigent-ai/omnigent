@@ -179,6 +179,17 @@ CodexToolExecutor: TypeAlias = Callable[
     Awaitable[CodexToolResult] | CodexToolResult,
 ]
 
+# Adapter bridge: shows a question form; returns the input plus ``answers`` or a deny reason.
+CodexQuestionHandler: TypeAlias = Callable[
+    [dict[str, Any]],
+    Awaitable[dict[str, Any] | str],
+]
+
+# Server-initiated request answered outside the turn loop.
+_REQUEST_USER_INPUT_METHOD = "item/tool/requestUserInput"
+_TOOL_CALL_METHOD = "item/tool/call"
+_JSONRPC_METHOD_NOT_FOUND = -32601
+
 # Warn when model/tool progress stops, even if unrelated notifications arrive.
 # Keep waiting: a tool or model call can legitimately exceed any fixed deadline.
 _TURN_EVENT_WARN_SECONDS = 600.0
@@ -3219,6 +3230,7 @@ class _CodexAppServerSession:
         cwd: str | None,
         env: dict[str, str],
         tool_executor: CodexToolExecutor | None,
+        ask_question_handler: CodexQuestionHandler | None = None,
         codex_config_overrides: list[str] | None = None,
         active_harnesses: Collection[str] | None = None,
         retry_policy: RetryPolicy | None = None,
@@ -3235,6 +3247,8 @@ class _CodexAppServerSession:
         self._cwd = cwd
         self._env = env
         self._tool_executor = tool_executor
+        self._ask_question_handler = ask_question_handler
+        self._server_request_tasks: set[asyncio.Task[None]] = set()
         self._base_codex_config_overrides = tuple(codex_config_overrides or ())
         self._codex_config_overrides = list(self._base_codex_config_overrides)
         self._mcp_active_harnesses = active_harnesses
@@ -3682,7 +3696,12 @@ class _CodexAppServerSession:
                 raise RuntimeError("Codex early-exit worker could not be reaped")
         tasks = [
             task
-            for task in (self._reader_task, self._stderr_task, self._worker_census_task)
+            for task in (
+                self._reader_task,
+                self._stderr_task,
+                self._worker_census_task,
+                *self._server_request_tasks,
+            )
             if task is not None
         ]
         for task in tasks:
@@ -3812,6 +3831,7 @@ class _CodexAppServerSession:
                     self._reader_task,
                     self._stderr_task,
                     self._worker_census_task,
+                    *self._server_request_tasks,
                 )
                 if task is not None and task is not asyncio.current_task()
             ]
@@ -4216,16 +4236,16 @@ class _CodexAppServerSession:
                 params["developerInstructions"] = system_prompt
             if tools:
                 params["dynamicTools"] = _dynamic_tool_specs(tools)
+            # Default-mode threads only expose request_user_input with this feature.
+            tool_config: CodexParams = {"features.default_mode_request_user_input": True}
             if tools or self._disable_native_tools:
-                tool_config: CodexParams = {
-                    "features.unified_exec": False,
-                }
+                tool_config["features.unified_exec"] = False
                 if self._supports_direct_tool_namespaces:
                     # Code Mode flattens dynamic image results into strings.
                     tool_config["features.code_mode.direct_only_tool_namespaces"] = ["functions"]
                 if self._disable_native_tools:
                     tool_config["features.shell_tool"] = False
-                params["config"] = tool_config
+            params["config"] = tool_config
             response = await self._request("thread/start", params)
             thread = response.get("result", {}).get("thread", {})
             raw_thread_id = thread.get("id")
@@ -4965,6 +4985,54 @@ class _CodexAppServerSession:
         if buffer:
             yield bytes(buffer)
 
+    def _start_server_request_reply(self, message: CodexMessage) -> None:
+        """Reply to an app-server request that nothing else answers, off the reader loop."""
+        method = message.get("method")
+        if not isinstance(method, str) or method == _TOOL_CALL_METHOD:
+            return
+        if not isinstance(message.get("id"), int | str):
+            return
+        task = asyncio.create_task(self._reply_to_server_request(message))
+        self._server_request_tasks.add(task)
+        task.add_done_callback(self._server_request_tasks.discard)
+
+    async def _reply_to_server_request(self, message: CodexMessage) -> None:
+        """Answer a server request so Codex never waits on it."""
+        method = message["method"]
+        reply: CodexMessage = {"id": message["id"]}
+        if method == _REQUEST_USER_INPUT_METHOD:
+            reply["result"] = await self._user_input_result(message)
+        else:
+            reply["error"] = {
+                "code": _JSONRPC_METHOD_NOT_FOUND,
+                "message": f"Unsupported request: {method}",
+            }
+        try:
+            await self._send_message(reply)
+        except Exception as exc:  # noqa: BLE001 - the transport may already be gone
+            logger.debug("Codex reply to server request %s failed: %s", message["id"], exc)
+
+    async def _user_input_result(self, message: CodexMessage) -> CodexParams:
+        """Ask the user a Codex ``requestUserInput`` question; empty answers on any failure."""
+        from omnigent.server.routes._codex_elicitation import parse_codex_elicitation_request
+        from omnigent.server.schemas import ElicitationResult
+
+        try:
+            request = parse_codex_elicitation_request(message)
+            handler = self._ask_question_handler
+            if handler is None:
+                return {"answers": {}}
+            outcome = await handler(request.params.ask_user_question)  # type: ignore[attr-defined]
+            if not isinstance(outcome, dict) or not isinstance(outcome.get("answers"), dict):
+                return {"answers": {}}
+            result = ElicitationResult(action="accept", content=outcome["answers"])
+            return request.build_response(result)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Codex requestUserInput failed; answering with no answers")
+            return {"answers": {}}
+
     def _note_native_activity(self, message: CodexMessage) -> None:
         """Retain replay hazards even when an RPC reply has not arrived yet."""
         method = message.get("method")
@@ -5032,6 +5100,7 @@ class _CodexAppServerSession:
                         future.set_result(message)
                     continue
                 self._note_native_activity(message)
+                self._start_server_request_reply(message)
                 await self._events.put(message)
             self._note_transport_closed("Codex app-server closed stdout", clean_eof=True)
         except asyncio.CancelledError:
@@ -5115,6 +5184,7 @@ class _AppSessionFactory(Protocol):
         cwd: str | None,
         env: dict[str, str],
         tool_executor: CodexToolExecutor | None,
+        ask_question_handler: CodexQuestionHandler | None,
         codex_config_overrides: list[str] | None,
         retry_policy: RetryPolicy,
         disable_native_tools: bool,
@@ -5137,6 +5207,7 @@ def _default_app_session_factory(
     bundle_dir: Path | None,
     skills_filter: str | list[str],
     skills_dir: Path | None = None,
+    ask_question_handler: CodexQuestionHandler | None = None,
     os_env: OSEnvSpec | None,
     signer_launch_config: SignerLaunchConfig | None = None,
     active_harnesses: Collection[str] | None = None,
@@ -5152,6 +5223,7 @@ def _default_app_session_factory(
         cwd=cwd,
         env=env,
         tool_executor=tool_executor,
+        ask_question_handler=ask_question_handler,
         codex_config_overrides=codex_config_overrides,
         retry_policy=retry_policy,
         disable_native_tools=disable_native_tools,
@@ -5466,6 +5538,7 @@ class CodexExecutor(Executor):
             # key accepts "live", "cached", or "disabled".
             self._codex_config_overrides.append('web_search="disabled"')
         self._tool_executor: CodexToolExecutor | None = None
+        self._ask_question_handler: CodexQuestionHandler | None = None
         self._session_states: dict[str, _CodexSessionState] = {}
         self._app_session_factory: _AppSessionFactory
         if app_session_factory is not None:
@@ -5611,6 +5684,7 @@ class CodexExecutor(Executor):
             cwd=effective_cwd,
             env=self._env,
             tool_executor=self._tool_executor,
+            ask_question_handler=self._ask_question_handler,
             codex_config_overrides=self._codex_config_overrides,
             retry_policy=self._retry_policy,
             disable_native_tools=self._disable_native_tools,
