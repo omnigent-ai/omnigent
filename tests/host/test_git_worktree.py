@@ -831,6 +831,82 @@ def test_create_worktree_slow_checkout_beyond_budget_times_out(git_repo: Path) -
         create_worktree(repo_path=str(git_repo), branch_name="feature/slow", timeout_s=1.0)
 
 
+@pytest.mark.parametrize("subdirectory", [False, True], ids=["repo-root", "subdirectory"])
+def test_create_worktree_leaves_submodules_unpopulated_with_recursion_enabled(
+    git_repo: Path, tmp_path: Path, subdirectory: bool
+) -> None:
+    """``submodule.recurse`` cannot fail the checkout, which skips submodules as Git does."""
+    module = tmp_path / "module"
+    module.mkdir()
+    _git(module, "init", "-q", "-b", "main")
+    (module / "file.txt").write_text("module")
+    _git(module, "add", ".")
+    _git(module, "commit", "-q", "-m", "module")
+    _git(
+        git_repo,
+        "-c",
+        "protocol.file.allow=always",
+        "submodule",
+        "add",
+        "-q",
+        str(module),
+        "vendor",
+    )
+    (git_repo / "web").mkdir()
+    (git_repo / "web" / "index.txt").write_text("tracked")
+    _git(git_repo, "add", ".")
+    _git(git_repo, "commit", "-q", "-m", "add submodule")
+    _git(git_repo, "config", "submodule.recurse", "true")
+    source = git_repo / "web" if subdirectory else git_repo
+
+    created = create_worktree(repo_path=str(source), branch_name="with-submodule")
+
+    assert _current_branch(Path(created.worktree_path)) == "with-submodule"
+    assert (Path(created.worktree_path) / "web" / "index.txt").read_text() == "tracked"
+    assert list((Path(created.worktree_path) / "vendor").iterdir()) == []
+
+
+def test_failed_worktree_checkout_leaves_branch_free_for_retry(git_repo: Path) -> None:
+    """A checkout failing inside ``git worktree add`` must not block retrying the same branch."""
+    (git_repo / ".gitattributes").write_text("blocked.bin filter=blocked\n")
+    (git_repo / "blocked.bin").write_text("payload\n")
+    _git(git_repo, "add", ".")
+    _git(git_repo, "commit", "-q", "-m", "blocked file")
+    _git(git_repo, "config", "filter.blocked.smudge", "false")
+    _git(git_repo, "config", "filter.blocked.clean", "cat")
+    _git(git_repo, "config", "filter.blocked.required", "true")
+
+    with pytest.raises(WorktreeError, match="git worktree add failed"):
+        create_worktree(repo_path=str(git_repo), branch_name="worktree-retry")
+    assert _worktree_count(git_repo) == 1
+    assert not _branch_exists(git_repo, "worktree-retry")
+
+    _git(git_repo, "config", "filter.blocked.smudge", "cat")
+    created = create_worktree(repo_path=str(git_repo), branch_name="worktree-retry")
+    assert _current_branch(Path(created.worktree_path)) == "worktree-retry"
+
+
+def test_failed_post_checkout_hook_leaves_branch_free_for_retry(
+    git_repo: Path, tmp_path: Path
+) -> None:
+    """A failing ``post-checkout`` hook rolls back the new worktree and its branch."""
+    hooks = tmp_path / "hooks"
+    hooks.mkdir()
+    hook = hooks / "post-checkout"
+    hook.write_text("#!/bin/sh\nexit 1\n")
+    hook.chmod(0o755)
+    _git(git_repo, "config", "core.hooksPath", str(hooks))
+
+    with pytest.raises(WorktreeError, match="git worktree add failed"):
+        create_worktree(repo_path=str(git_repo), branch_name="worktree-hook")
+    assert _worktree_count(git_repo) == 1
+    assert not _branch_exists(git_repo, "worktree-hook")
+
+    hook.unlink()
+    created = create_worktree(repo_path=str(git_repo), branch_name="worktree-hook")
+    assert _current_branch(Path(created.worktree_path)) == "worktree-hook"
+
+
 @dataclass
 class _TimedGit:
     """Real git under a fake clock that advances by a set time per command.
@@ -951,19 +1027,36 @@ def test_create_worktree_stops_once_budget_is_spent(
 
 
 @pytest.mark.parametrize(
-    ("timeout_s", "checkout_elapsed_s", "checkout_times_out", "expected_remove_bound", "error"),
+    (
+        "subdirectory",
+        "timeout_s",
+        "checkout_elapsed_s",
+        "checkout_times_out",
+        "expected_remove_bound",
+        "error",
+    ),
     [
-        (1000.0, 100.0, False, 900.0, "could not check out validated"),
-        (1000.0, 880.0, False, 120.0, "could not check out validated"),
+        (True, 1000.0, 100.0, False, 900.0, "could not check out validated"),
+        (True, 1000.0, 880.0, False, 120.0, "could not check out validated"),
         # An older server omits timeout_s and waits 150 s for the reply.
-        (140.0, 0.0, True, 35.0, "worktree creation timed out after 140s"),
-        (140.0, 100.0, False, 40.0, "could not check out validated"),
+        (True, 140.0, 0.0, True, 35.0, "worktree creation timed out after 140s"),
+        (True, 140.0, 100.0, False, 40.0, "could not check out validated"),
+        (False, 1000.0, 100.0, False, 900.0, "git worktree add failed"),
+        (False, 140.0, 0.0, True, 35.0, "worktree creation timed out after 140s"),
     ],
-    ids=["budget-left", "reserve-only", "legacy-checkout-timeout", "legacy-late-failure"],
+    ids=[
+        "budget-left",
+        "reserve-only",
+        "legacy-checkout-timeout",
+        "legacy-late-failure",
+        "repo-root-failure",
+        "repo-root-legacy-checkout-timeout",
+    ],
 )
 def test_create_worktree_rollback_gets_remaining_budget_or_metadata_bound(
     git_repo: Path,
     timed_git: _TimedGit,
+    subdirectory: bool,
     timeout_s: float,
     checkout_elapsed_s: float,
     checkout_times_out: bool,
@@ -972,7 +1065,7 @@ def test_create_worktree_rollback_gets_remaining_budget_or_metadata_bound(
 ) -> None:
     """A failed checkout's rollback uses the rest of the budget, and a reserve kept back
     from fetch, add and checkout lets the whole failure path finish within ``timeout_s``."""
-    source = _subdirectory_repo_with_unfetched_base(git_repo)
+    source = _subdirectory_repo_with_unfetched_base(git_repo) if subdirectory else git_repo
     timed_git.elapsed_s["checkout"] = checkout_elapsed_s
     if checkout_times_out:
         timed_git.time_out.add("checkout")
@@ -985,5 +1078,6 @@ def test_create_worktree_rollback_gets_remaining_budget_or_metadata_bound(
 
     assert ("worktree remove", expected_remove_bound) in timed_git.bounds
     assert not _branch_exists(git_repo, "feature/rollback")
+    assert _worktree_count(git_repo) == 1
     # Every git call, rollback included, is killed by the deadline at the latest.
     assert max(end for _, _, end in timed_git.windows) <= deadline
