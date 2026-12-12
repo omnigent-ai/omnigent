@@ -3,13 +3,23 @@
 // sent to the composer) asks here; the session's panel takes the request once it shows.
 import { create } from "zustand";
 
+import {
+  type SessionSpaceFullScreen,
+  emptySpaceFullScreenModes,
+  MAX_REMEMBERED_SESSION_SPACES,
+  MAX_REMEMBERED_SPACES,
+  readSpaceFullScreenModes,
+  rememberMostRecent,
+  sessionSpaceKey,
+  writeSpaceFullScreenModes,
+} from "./spaceFullScreenPreferences";
+
 export interface SpaceRailRequest {
   conversationId: string;
   /** The side panel tab, for example `space:<id>`. */
   key: string;
   /** `true` enters full screen, `false` explicitly docks, `undefined` preserves current mode. */
   maximize?: boolean;
-  keepSidebar: boolean;
 }
 
 interface SpaceRailState {
@@ -20,8 +30,12 @@ interface SpaceRailState {
   newSessionMaximized: boolean;
   /** The space filling the screen now, in a session's side panel or beside New session. */
   fullScreenSpaceId: string | null;
-  /** Last desktop full-screen state per space; absent defaults to full screen on in-app opens. */
-  fullScreenBySpace: Record<string, boolean>;
+  /** The viewer's last desktop full-screen choice per space, remembered in this browser. */
+  fullScreenBySpace: Map<string, boolean>;
+  /** Each session's own desktop full-screen choice per space; absent means docked. */
+  fullScreenBySessionSpace: Map<string, SessionSpaceFullScreen>;
+  /** The space the page's own side panel shows as its selected tab, on a desktop. */
+  shownSpaceId: string | null;
   /** Opens the Create session menu once it mounts, before a session exists. */
   createSessionMenuRequested: boolean;
   /** Opens a session's Open session menu once it mounts, for a control shown only there. */
@@ -84,12 +98,16 @@ export interface SpacePromptReview {
   fromSelection?: boolean;
 }
 
+const rememberedModes = readSpaceFullScreenModes();
+
 export const useSpaceRailRequest = create<SpaceRailState>(() => ({
   requested: null,
   exitFullScreen: null,
   newSessionMaximized: false,
   fullScreenSpaceId: null,
-  fullScreenBySpace: {},
+  fullScreenBySpace: rememberedModes.spaces,
+  fullScreenBySessionSpace: rememberedModes.sessionSpaces,
+  shownSpaceId: null,
   createSessionMenuRequested: false,
   sessionMenuRequested: null,
   createSessionReview: null,
@@ -127,32 +145,85 @@ export function setFullScreenSpace(spaceId: string | null): void {
     useSpaceRailRequest.setState({ fullScreenSpaceId: spaceId });
 }
 
-/** Remembers whether `spaceId` was last viewed full screen or docked on desktop. */
-export function rememberSpaceFullScreen(spaceId: string, fullScreen: boolean): void {
-  const current = useSpaceRailRequest.getState().fullScreenBySpace;
-  if (Object.hasOwn(current, spaceId) && current[spaceId] === fullScreen) return;
-  useSpaceRailRequest.setState({
-    fullScreenBySpace: { ...current, [spaceId]: fullScreen },
+/** Writes the remembered modes to this browser. */
+function persistFullScreenModes(): void {
+  const state = useSpaceRailRequest.getState();
+  writeSpaceFullScreenModes({
+    spaces: state.fullScreenBySpace,
+    sessionSpaces: state.fullScreenBySessionSpace,
   });
 }
 
-/** Whether opening `spaceId` from inside Omnigent enters full screen (defaults to true). */
+/** Remembers the viewer's desktop full-screen choice for `spaceId`, in every session. */
+export function rememberSpaceFullScreen(spaceId: string, fullScreen: boolean): void {
+  const current = useSpaceRailRequest.getState().fullScreenBySpace;
+  if (current.get(spaceId) === fullScreen) return;
+  useSpaceRailRequest.setState({
+    fullScreenBySpace: rememberMostRecent(current, spaceId, fullScreen, MAX_REMEMBERED_SPACES),
+  });
+  persistFullScreenModes();
+}
+
+/** Remembers the desktop full-screen choice for `spaceId` in one session's side panel. */
+export function rememberSessionSpaceFullScreen(
+  sessionId: string,
+  spaceId: string,
+  fullScreen: boolean,
+): void {
+  const current = useSpaceRailRequest.getState().fullScreenBySessionSpace;
+  const key = sessionSpaceKey(sessionId, spaceId);
+  if (current.get(key)?.fullScreen === fullScreen) return;
+  useSpaceRailRequest.setState({
+    fullScreenBySessionSpace: rememberMostRecent(
+      current,
+      key,
+      { sessionId, spaceId, fullScreen },
+      MAX_REMEMBERED_SESSION_SPACES,
+    ),
+  });
+  persistFullScreenModes();
+}
+
+/** Remembers a viewer's full-screen choice for a space, both on its own and in `sessionId`. */
+export function rememberSpaceFullScreenInSession(
+  sessionId: string,
+  spaceId: string,
+  fullScreen: boolean,
+): void {
+  rememberSpaceFullScreen(spaceId, fullScreen);
+  rememberSessionSpaceFullScreen(sessionId, spaceId, fullScreen);
+}
+
+/** Whether opening `spaceId` from the Spaces menu or a space link fills the screen (default true). */
 export function spaceOpensFullScreen(spaceId: string): boolean {
-  const modes = useSpaceRailRequest.getState().fullScreenBySpace;
-  return Object.hasOwn(modes, spaceId) ? modes[spaceId] : true;
+  return useSpaceRailRequest.getState().fullScreenBySpace.get(spaceId) ?? true;
+}
+
+/** Whether `spaceId` fills the screen in `sessionId`'s panel when it opens (default docked). */
+export function sessionSpaceOpensFullScreen(sessionId: string, spaceId: string): boolean {
+  const mode = useSpaceRailRequest
+    .getState()
+    .fullScreenBySessionSpace.get(sessionSpaceKey(sessionId, spaceId));
+  return mode?.fullScreen ?? false;
+}
+
+/** Records the space the page's own side panel shows, or null when none is shown. */
+export function setShownSpaceId(spaceId: string | null): void {
+  if (useSpaceRailRequest.getState().shownSpaceId !== spaceId)
+    useSpaceRailRequest.setState({ shownSpaceId: spaceId });
 }
 
 /**
  * Shows the tab `key` in the side panel of `conversationId`, opening the panel. `maximize: true`
  * enters full screen, `maximize: false` explicitly docks, and omitting `maximize` preserves the
- * panel's current state; `keepSidebar` leaves the sidebar unchanged when entering full screen.
+ * panel's current state. Full screen never changes the left sidebar.
  */
 export function requestSpaceRailTab(
   conversationId: string,
   key: string,
-  { maximize, keepSidebar = false }: { maximize?: boolean; keepSidebar?: boolean } = {},
+  { maximize }: { maximize?: boolean } = {},
 ): void {
-  useSpaceRailRequest.setState({ requested: { conversationId, key, maximize, keepSidebar } });
+  useSpaceRailRequest.setState({ requested: { conversationId, key, maximize } });
 }
 
 /**
@@ -339,7 +410,9 @@ export function resetSpaceRailRequests(): void {
     exitFullScreen: null,
     newSessionMaximized: false,
     fullScreenSpaceId: null,
-    fullScreenBySpace: {},
+    fullScreenBySpace: emptySpaceFullScreenModes().spaces,
+    fullScreenBySessionSpace: emptySpaceFullScreenModes().sessionSpaces,
+    shownSpaceId: null,
     createSessionMenuRequested: false,
     sessionMenuRequested: null,
     createSessionReview: null,
@@ -351,4 +424,5 @@ export function resetSpaceRailRequests(): void {
     handoffCover: null,
     opening: null,
   });
+  persistFullScreenModes();
 }

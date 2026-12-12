@@ -1,5 +1,6 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { SPACE_FULL_SCREEN_STORAGE_KEY, sessionSpaceKey } from "./spaceFullScreenPreferences";
 import {
   beginSpaceOpening,
   clearSpaceRailRequest,
@@ -10,24 +11,114 @@ import {
   noteSpaceFrameTimedOut,
   noteSpaceFullScreenUnavailable,
   noteSpaceStartFailed,
+  rememberSessionSpaceFullScreen,
+  rememberSpaceFullScreen,
+  rememberSpaceFullScreenInSession,
   requestSpaceRailTab,
   resetSpaceRailRequests,
+  sessionSpaceOpensFullScreen,
+  setShownSpaceId,
   setSpaceNewSessionTabMaximized,
+  spaceOpensFullScreen,
   useSpaceRailRequest,
   withSpaceFullScreen,
 } from "./spaceRailTabs";
 
-afterEach(resetSpaceRailRequests);
+beforeEach(() => localStorage.clear());
+afterEach(() => {
+  resetSpaceRailRequests();
+  localStorage.clear();
+});
+
+/** Loads the store again, as a page reload does, and returns its remembered modes. */
+async function reloadRememberedModes() {
+  vi.resetModules();
+  const reloaded = await import("./spaceRailTabs");
+  return reloaded.useSpaceRailRequest.getState();
+}
+
+describe("remembered full-screen modes", () => {
+  it("opens a space full screen when nothing is remembered", () => {
+    expect(spaceOpensFullScreen("space-a")).toBe(true);
+  });
+
+  it("opens a space docked in a session when nothing is remembered there", () => {
+    expect(sessionSpaceOpensFullScreen("conv_1", "space-a")).toBe(false);
+  });
+
+  it("remembers a space's mode for every session, and survives a reload", async () => {
+    rememberSpaceFullScreen("space-a", false);
+
+    expect(spaceOpensFullScreen("space-a")).toBe(false);
+    const reloaded = await reloadRememberedModes();
+    expect(reloaded.fullScreenBySpace.get("space-a")).toBe(false);
+  });
+
+  it("remembers a session's mode for one space only, and survives a reload", async () => {
+    rememberSessionSpaceFullScreen("conv_1", "space-a", true);
+
+    expect(sessionSpaceOpensFullScreen("conv_1", "space-a")).toBe(true);
+    expect(sessionSpaceOpensFullScreen("conv_2", "space-a")).toBe(false);
+    expect(sessionSpaceOpensFullScreen("conv_1", "space-b")).toBe(false);
+    const reloaded = await reloadRememberedModes();
+    expect(reloaded.fullScreenBySessionSpace.get(sessionSpaceKey("conv_1", "space-a"))).toEqual({
+      sessionId: "conv_1",
+      spaceId: "space-a",
+      fullScreen: true,
+    });
+  });
+
+  it("remembers a viewer's choice for the space and for that session together", () => {
+    rememberSpaceFullScreenInSession("conv_1", "space-a", false);
+
+    expect(spaceOpensFullScreen("space-a")).toBe(false);
+    expect(sessionSpaceOpensFullScreen("conv_1", "space-a")).toBe(false);
+    expect(useSpaceRailRequest.getState().fullScreenBySessionSpace.size).toBe(1);
+  });
+
+  it("writes storage only when a remembered mode changes", () => {
+    rememberSpaceFullScreen("space-a", true);
+    const stored = localStorage.getItem(SPACE_FULL_SCREEN_STORAGE_KEY);
+    rememberSpaceFullScreen("space-a", true);
+    expect(localStorage.getItem(SPACE_FULL_SCREEN_STORAGE_KEY)).toBe(stored);
+  });
+
+  it("forgets the remembered modes, in memory and in storage, with the other requests", () => {
+    rememberSpaceFullScreenInSession("conv_1", "space-a", false);
+    resetSpaceRailRequests();
+
+    expect(spaceOpensFullScreen("space-a")).toBe(true);
+    expect(localStorage.getItem(SPACE_FULL_SCREEN_STORAGE_KEY)).toBeNull();
+  });
+
+  it("doesn't let the remembered modes change the left sidebar", () => {
+    // Full screen is a panel mode: the store holds no sidebar state, only the panel's requests.
+    rememberSpaceFullScreenInSession("conv_1", "space-a", true);
+    requestSpaceRailTab("conv_1", "space:space-a", { maximize: true });
+    expect(useSpaceRailRequest.getState()).not.toHaveProperty("sidebarOpen");
+    expect(useSpaceRailRequest.getState().requested).toEqual({
+      conversationId: "conv_1",
+      key: "space:space-a",
+      maximize: true,
+    });
+  });
+
+  it("tracks the space the page's own side panel shows, and clears it", () => {
+    setShownSpaceId("space-a");
+    expect(useSpaceRailRequest.getState().shownSpaceId).toBe("space-a");
+    setShownSpaceId(null);
+    expect(useSpaceRailRequest.getState().shownSpaceId).toBeNull();
+  });
+});
 
 describe("space rail requests", () => {
   it("keeps the latest request for a session's tab until it is cleared", () => {
     requestSpaceRailTab("conv_1", "space:a");
-    requestSpaceRailTab("conv_2", "space:b", { maximize: true, keepSidebar: true });
+    requestSpaceRailTab("conv_2", "space:b", { maximize: true });
     expect(useSpaceRailRequest.getState().requested).toEqual({
       conversationId: "conv_2",
       key: "space:b",
       maximize: true,
-      keepSidebar: true,
     });
     clearSpaceRailRequest();
     expect(useSpaceRailRequest.getState().requested).toBeNull();

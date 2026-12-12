@@ -4,6 +4,7 @@ import { createPortal } from "react-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { SERVER_INFO_OFFLINE_FALLBACK } from "@/lib/bootCapabilities";
+import { sessionSpaceKey } from "@/lib/spaceFullScreenPreferences";
 import { type OmnigentAnalyticsEvent, setOmnigentHostConfig } from "@/lib/host";
 import {
   exitSpaceRailFullScreen,
@@ -113,6 +114,7 @@ function Rail({
   onReveal,
   mobile = false,
   panelOpen = true,
+  initiallyShowing = false,
 }: {
   conversationId: string;
   readOnly?: boolean;
@@ -121,10 +123,11 @@ function Rail({
   onReveal?: () => void;
   mobile?: boolean;
   panelOpen?: boolean;
+  /** Whether the session's restored tab is a space tab, as when the session is opened. */
+  initiallyShowing?: boolean;
 }) {
-  const [showing, setShowing] = useState(false);
+  const [showing, setShowing] = useState(initiallyShowing);
   const [maximized, setMaximized] = useState(false);
-  const [keptSidebar, setKeptSidebar] = useState(false);
   const [toolbar, setToolbar] = useState<HTMLElement | null>(null);
   const state = useSpaceRailTabState(conversationId, {
     readOnly,
@@ -134,18 +137,13 @@ function Rail({
     },
     onReveal,
     maximized,
-    onMaximizedChange: (next, options) => {
-      setMaximized(next);
-      setKeptSidebar(Boolean(options?.keepSidebar));
-    },
+    onMaximizedChange: (next) => setMaximized(next),
     mobile,
     panelOpen,
   });
   return (
     <div>
-      <p aria-label="full screen">
-        {maximized ? (keptSidebar ? "yes, with the sidebar" : "yes") : "no"}
-      </p>
+      <p aria-label="full screen">{maximized ? "yes" : "no"}</p>
       <button type="button" onClick={() => setMaximized((current) => !current)}>
         Toggle panel full screen
       </button>
@@ -541,12 +539,12 @@ describe("space tabs in a session's side panel", () => {
     }
   });
 
-  it("opens a requested tab in full screen, keeping the sidebar when asked, and leaves it on request", async () => {
+  it("opens a requested tab in full screen and leaves it on request", async () => {
     renderWithSpaces(<Rail conversationId="conv_1" />);
     await screen.findByRole("tab", { name: "Board" });
 
-    act(() => requestSpaceRailTab("conv_1", "space:1", { maximize: true, keepSidebar: true }));
-    expect(screen.getByLabelText("full screen")).toHaveTextContent("yes, with the sidebar");
+    act(() => requestSpaceRailTab("conv_1", "space:1", { maximize: true }));
+    expect(screen.getByLabelText("full screen")).toHaveTextContent("yes");
     // In full screen the space's controls move into the panel's bar.
     expect(within(screen.getByLabelText("bar")).getByTestId("space-controls")).toBeInTheDocument();
 
@@ -599,7 +597,7 @@ describe("space tabs in a session's side panel", () => {
     await waitFor(() =>
       expect(screen.getByLabelText("location")).toHaveTextContent(/^\/c\/conv_1$/),
     );
-    expect(useSpaceRailRequest.getState().fullScreenBySpace["2"]).toBe(false);
+    expect(useSpaceRailRequest.getState().fullScreenBySpace.get("2")).toBe(false);
   });
 
   it("remembers desktop full-screen toggles per space without clearing on unmount or session switch", async () => {
@@ -607,26 +605,73 @@ describe("space tabs in a session's side panel", () => {
       path: "/c/conv_1?space=2",
     });
     await waitFor(() => expect(screen.getByLabelText("full screen")).toHaveTextContent("yes"));
-    expect(useSpaceRailRequest.getState().fullScreenBySpace["2"]).toBe(true);
+    expect(useSpaceRailRequest.getState().fullScreenBySpace.get("2")).toBe(true);
 
     // Leaving full screen remembers docked mode for space 2 alone.
     fireEvent.click(screen.getByRole("button", { name: "Toggle panel full screen" }));
     await waitFor(() => expect(screen.getByLabelText("full screen")).toHaveTextContent("no"));
-    expect(useSpaceRailRequest.getState().fullScreenBySpace["2"]).toBe(false);
-    expect(useSpaceRailRequest.getState().fullScreenBySpace["1"]).toBeUndefined();
+    expect(useSpaceRailRequest.getState().fullScreenBySpace.get("2")).toBe(false);
+    expect(useSpaceRailRequest.getState().fullScreenBySpace.get("1")).toBeUndefined();
 
     // Toggling space 1 to full screen does not overwrite space 2's remembered docked mode.
     fireEvent.click(screen.getByRole("tab", { name: "Board" }));
     fireEvent.click(screen.getByRole("button", { name: "Toggle panel full screen" }));
     await waitFor(() => expect(screen.getByLabelText("full screen")).toHaveTextContent("yes"));
-    expect(useSpaceRailRequest.getState().fullScreenBySpace["1"]).toBe(true);
-    expect(useSpaceRailRequest.getState().fullScreenBySpace["2"]).toBe(false);
+    expect(useSpaceRailRequest.getState().fullScreenBySpace.get("1")).toBe(true);
+    expect(useSpaceRailRequest.getState().fullScreenBySpace.get("2")).toBe(false);
 
     // Switching sessions or unmounting leaves both true and false remembered modes intact.
     rerender(<Rail conversationId="conv_2" />);
     unmount();
-    expect(useSpaceRailRequest.getState().fullScreenBySpace["1"]).toBe(true);
-    expect(useSpaceRailRequest.getState().fullScreenBySpace["2"]).toBe(false);
+    expect(useSpaceRailRequest.getState().fullScreenBySpace.get("1")).toBe(true);
+    expect(useSpaceRailRequest.getState().fullScreenBySpace.get("2")).toBe(false);
+  });
+
+  it("opens a session with its space in full screen only when that session remembers it", async () => {
+    // The same space, last viewed full screen in conv_1 and docked in conv_2.
+    const first = renderWithSpaces(<Rail conversationId="conv_1" />, { path: "/c/conv_1" });
+    await screen.findByRole("tab", { name: "Board" });
+    fireEvent.click(screen.getByRole("tab", { name: "Board" }));
+    fireEvent.click(screen.getByRole("button", { name: "Toggle panel full screen" }));
+    await waitFor(() => expect(screen.getByLabelText("full screen")).toHaveTextContent("yes"));
+    first.unmount();
+
+    const second = renderWithSpaces(<Rail conversationId="conv_2" />, { path: "/c/conv_2" });
+    await screen.findByRole("tab", { name: "Board" });
+    fireEvent.click(screen.getByRole("tab", { name: "Board" }));
+    second.unmount();
+
+    // Opening conv_2 again: its own remembered mode, docked, is used, not the full screen one.
+    const docked = renderWithSpaces(<Rail conversationId="conv_2" initiallyShowing />, {
+      path: "/c/conv_2",
+    });
+    await waitFor(() =>
+      expect(screen.getByRole("tab", { name: "Board" })).toHaveAttribute("aria-selected", "true"),
+    );
+    await waitFor(() => expect(screen.getByLabelText("full screen")).toHaveTextContent("no"));
+    // Opening the session did not rewrite the space's own remembered mode.
+    expect(useSpaceRailRequest.getState().fullScreenBySpace.get("1")).toBe(true);
+    docked.unmount();
+
+    renderWithSpaces(<Rail conversationId="conv_1" initiallyShowing />, { path: "/c/conv_1" });
+    await waitFor(() => expect(screen.getByLabelText("full screen")).toHaveTextContent("yes"));
+  });
+
+  it("remembers a toggle for the space and for the session it was toggled in", async () => {
+    renderWithSpaces(<Rail conversationId="conv_1" />, { path: "/c/conv_1" });
+    await screen.findByRole("tab", { name: "Board" });
+    fireEvent.click(screen.getByRole("tab", { name: "Board" }));
+    fireEvent.click(screen.getByRole("button", { name: "Toggle panel full screen" }));
+    await waitFor(() => expect(screen.getByLabelText("full screen")).toHaveTextContent("yes"));
+
+    const sessionSpaces = useSpaceRailRequest.getState().fullScreenBySessionSpace;
+    expect(sessionSpaces.get(sessionSpaceKey("conv_1", "1"))).toMatchObject({
+      sessionId: "conv_1",
+      spaceId: "1",
+      fullScreen: true,
+    });
+    expect(sessionSpaces.get(sessionSpaceKey("conv_2", "1"))).toBeUndefined();
+    expect(useSpaceRailRequest.getState().fullScreenBySpace.get("1")).toBe(true);
   });
 
   it("exits maximized mode when a docked space open is requested while another tab is maximized", async () => {
@@ -635,7 +680,7 @@ describe("space tabs in a session's side panel", () => {
     fireEvent.click(screen.getByRole("button", { name: "Toggle panel full screen" }));
     await waitFor(() => expect(screen.getByLabelText("full screen")).toHaveTextContent("yes"));
 
-    act(() => requestSpaceRailTab("conv_1", "space:2", { maximize: false, keepSidebar: true }));
+    act(() => requestSpaceRailTab("conv_1", "space:2", { maximize: false }));
     await waitFor(() => expect(screen.getByLabelText("full screen")).toHaveTextContent("no"));
     expect(screen.getByRole("region", { name: "content" })).toHaveTextContent("shows Report");
   });
@@ -833,18 +878,16 @@ describe("space tabs in a session's side panel", () => {
       path: "/c/conv_1",
     });
     await screen.findByRole("tab", { name: "Board" });
-    act(() => requestSpaceRailTab("conv_1", "space:1", { maximize: true, keepSidebar: true }));
+    act(() => requestSpaceRailTab("conv_1", "space:1", { maximize: true }));
     const drawer = await screen.findByTestId("space-panel-drawer");
     await waitFor(() => expect(drawer).toHaveAttribute("data-state", "open"));
 
     rerender(<Rail conversationId="conv_1" />);
-    await waitFor(() =>
-      expect(screen.getByLabelText("full screen")).toHaveTextContent("yes, with the sidebar"),
-    );
+    await waitFor(() => expect(screen.getByLabelText("full screen")).toHaveTextContent("yes"));
     expect(screen.getByLabelText("location")).toHaveTextContent("/c/conv_1?space=1");
   });
 
-  it("keeps the sidebar when a phone's sheet opened by a plain request carries to the desktop", async () => {
+  it("carries a phone's sheet, opened by a plain request, over to the desktop", async () => {
     const { rerender } = renderWithSpaces(<Rail conversationId="conv_1" />, { path: "/c/conv_1" });
     await screen.findByRole("tab", { name: "Board" });
     fireEvent.click(screen.getByRole("tab", { name: "Board" }));
@@ -855,9 +898,7 @@ describe("space tabs in a session's side panel", () => {
     await waitFor(() => expect(drawer).toHaveAttribute("data-state", "open"));
 
     rerender(<Rail conversationId="conv_1" />);
-    await waitFor(() =>
-      expect(screen.getByLabelText("full screen")).toHaveTextContent("yes, with the sidebar"),
-    );
+    await waitFor(() => expect(screen.getByLabelText("full screen")).toHaveTextContent("yes"));
   });
 
   it("carries a full screen the panel's own control started across a layout change", async () => {
@@ -1558,18 +1599,12 @@ describe("the space beside New session", () => {
       return null;
     }
 
-    async function renderFullScreen(onSidebarOpenChange = vi.fn()) {
+    async function renderFullScreen() {
       vi.mocked(getSpace).mockResolvedValue(BOARD);
       // AppShell's New session panel: shown while no session is open.
       function Shell() {
         const location = useLocation();
-        return (
-          <SpaceNewSessionPanel
-            active={!location.pathname.startsWith("/c/")}
-            sidebarOpen
-            onSidebarOpenChange={onSidebarOpenChange}
-          />
-        );
+        return <SpaceNewSessionPanel active={!location.pathname.startsWith("/c/")} sidebarOpen />;
       }
       renderWithSpaces(
         <>
@@ -1583,11 +1618,11 @@ describe("the space beside New session", () => {
       const space = within(panel).getByText("shows Board");
       // Create session: New session moves to the session at its temporary ID, then its real one.
       act(() => navigate!("/c/temp:abc?space_start=1"));
-      return { panel, space, onSidebarOpenChange };
+      return { panel, space };
     }
 
     it("keeps the same space full screen over the session until the session shows it", async () => {
-      const { panel, space, onSidebarOpenChange } = await renderFullScreen();
+      const { panel, space } = await renderFullScreen();
 
       // Not the session view: the same panel, and the same space in it, still fill the screen.
       expect(screen.getByRole("complementary", { name: "Board" })).toBe(panel);
@@ -1615,18 +1650,15 @@ describe("the space beside New session", () => {
       act(() => noteSpaceFrameConnected("1"));
       await waitFor(() => expect(screen.queryByTestId("space-new-session-panel")).toBeNull());
       expect(useSpaceRailRequest.getState().handoffCover).toBeNull();
-      // The session's full screen keeps the sidebar as it is.
-      expect(onSidebarOpenChange).not.toHaveBeenCalledWith(true);
     });
 
     it("shows the session when it couldn't take the space", async () => {
-      const { onSidebarOpenChange } = await renderFullScreen();
+      await renderFullScreen();
       act(() => navigate!("/c/conv_9", true));
 
       act(() => noteSpaceStartFailed("1"));
 
       await waitFor(() => expect(screen.queryByTestId("space-new-session-panel")).toBeNull());
-      expect(onSidebarOpenChange).not.toHaveBeenCalled();
     });
 
     it("stops covering when the viewer goes elsewhere", async () => {
@@ -1641,25 +1673,16 @@ describe("the space beside New session", () => {
 
     it("leaves the sidebar as it was through creating the session from an in-app open", async () => {
       vi.mocked(getSpace).mockResolvedValue(BOARD);
-      const onSidebarOpenChange = vi.fn();
       function Shell() {
         const location = useLocation();
-        return (
-          <SpaceNewSessionPanel
-            active={!location.pathname.startsWith("/c/")}
-            sidebarOpen
-            onSidebarOpenChange={onSidebarOpenChange}
-          />
-        );
+        return <SpaceNewSessionPanel active={!location.pathname.startsWith("/c/")} sidebarOpen />;
       }
       renderWithSpaces(
         <>
           <Shell />
           <CaptureNavigate />
         </>,
-        {
-          path: { pathname: "/", search: "?space_start=1&space=1", state: { keepSidebar: true } },
-        },
+        { path: "/?space_start=1&space=1" },
       );
       const panel = await screen.findByRole("complementary", { name: "Board" });
       await waitFor(() => expect(panel).toHaveAttribute("data-maximized", "true"));
@@ -1669,7 +1692,6 @@ describe("the space beside New session", () => {
       act(() => navigate!("/c/conv_9", true));
 
       expect(screen.getByTestId("space-new-session-panel")).toBeInTheDocument();
-      expect(onSidebarOpenChange).not.toHaveBeenCalled();
     });
 
     it("doesn't cover a session opened another way", async () => {
@@ -1716,39 +1738,27 @@ describe("the space beside New session", () => {
     expect(review).toHaveTextContent("Rewrite every card");
   });
 
-  it("leaves the sidebar as it is when entering full screen from the right sidebar", async () => {
+  it("enters and leaves full screen from the right sidebar, remembering the space's mode", async () => {
     vi.mocked(getSpace).mockResolvedValue(BOARD);
-    const onSidebarOpenChange = vi.fn();
-    renderWithSpaces(
-      <SpaceNewSessionPanel active sidebarOpen onSidebarOpenChange={onSidebarOpenChange} />,
-      { path: "/?space_start=1" },
-    );
+    renderWithSpaces(<SpaceNewSessionPanel active sidebarOpen />, { path: "/?space_start=1" });
     const panel = await screen.findByRole("complementary", { name: "Board" });
     fireEvent.click(within(panel).getByRole("button", { name: "Full screen" }));
     expect(panel).toHaveAttribute("data-maximized", "true");
-    expect(onSidebarOpenChange).not.toHaveBeenCalled();
-    expect(useSpaceRailRequest.getState().fullScreenBySpace["1"]).toBe(true);
+    expect(useSpaceRailRequest.getState().fullScreenBySpace.get("1")).toBe(true);
     fireEvent.click(within(panel).getByRole("button", { name: "Open session" }));
     expect(panel).not.toHaveAttribute("data-maximized");
-    expect(onSidebarOpenChange).not.toHaveBeenCalled();
-    expect(useSpaceRailRequest.getState().fullScreenBySpace["1"]).toBe(false);
+    expect(useSpaceRailRequest.getState().fullScreenBySpace.get("1")).toBe(false);
   });
 
-  it("collapses the sidebar on a fresh-tab space URL and keeps it collapsed on exit", async () => {
+  it("fills the screen for a fresh-tab space URL without changing the sidebar", async () => {
     vi.mocked(getSpace).mockResolvedValue(BOARD);
-    const onSidebarOpenChange = vi.fn();
-    renderWithSpaces(
-      <SpaceNewSessionPanel active sidebarOpen onSidebarOpenChange={onSidebarOpenChange} />,
-      { path: "/?space_start=1&space=1" },
-    );
+    renderWithSpaces(<SpaceNewSessionPanel active sidebarOpen />, {
+      path: "/?space_start=1&space=1",
+    });
     const panel = await screen.findByRole("complementary", { name: "Board" });
     await waitFor(() => expect(panel).toHaveAttribute("data-maximized", "true"));
-    expect(onSidebarOpenChange).toHaveBeenCalledTimes(1);
-    expect(onSidebarOpenChange).toHaveBeenCalledWith(false);
 
     fireEvent.click(within(panel).getByRole("button", { name: "Open session" }));
     expect(panel).not.toHaveAttribute("data-maximized");
-    // Exiting full screen does not reopen the sidebar.
-    expect(onSidebarOpenChange).toHaveBeenCalledTimes(1);
   });
 });

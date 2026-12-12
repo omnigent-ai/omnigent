@@ -22,8 +22,11 @@ import {
   spaceCount,
   noteSpaceFullScreenUnavailable,
   rememberSpaceFullScreen,
+  rememberSpaceFullScreenInSession,
   requestSpaceRailTab,
+  sessionSpaceOpensFullScreen,
   setFullScreenSpace,
+  setShownSpaceId,
   setSpaceNewSessionTabMaximized,
   useSpaceRailRequest,
   noteSpaceHandoffCover,
@@ -57,7 +60,7 @@ import {
   useHasSpaceDraft,
   spaceBuildRun,
 } from "./spaceDrafts";
-import { spaceOpenKeepsSidebar, useSpaceNavigate } from "./spaceNavigation";
+import { useSpaceNavigate } from "./spaceNavigation";
 import {
   invalidateSpaces,
   isSpaceUnavailable,
@@ -376,6 +379,22 @@ export interface SpaceRailSelection {
   onRequestSelect: (key: string) => boolean;
 }
 
+/** Whether a pending request for `key` in `conversationId` asks for `fullScreen` to be that. */
+function requestedFullScreen(conversationId: string, key: string, fullScreen = true): boolean {
+  const requested = useSpaceRailRequest.getState().requested;
+  return (
+    requested !== null &&
+    requested.conversationId === conversationId &&
+    requested.key === key &&
+    requested.maximize === fullScreen
+  );
+}
+
+/** Whether a request for any tab of `conversationId` is still pending. */
+function hasRequestFor(conversationId: string): boolean {
+  return useSpaceRailRequest.getState().requested?.conversationId === conversationId;
+}
+
 interface Chosen {
   conversationId: string;
   key: string | null;
@@ -415,8 +434,8 @@ export function useSpaceRailTabState(
     onReveal?: () => void;
     /** Whether the panel fills the screen. */
     maximized?: boolean;
-    /** Puts the panel in or out of full screen, leaving the sidebar open with `keepSidebar`. */
-    onMaximizedChange?: (maximized: boolean, options?: { keepSidebar?: boolean }) => void;
+    /** Puts the panel in or out of full screen. */
+    onMaximizedChange?: (maximized: boolean) => void;
     /** A phone, which has no side panel: a space covers the session instead. */
     mobile?: boolean;
     /** Whether this is the page's own panel, which names its full screen space in the URL. */
@@ -517,8 +536,6 @@ export function useSpaceRailTabState(
   const onMaximizedChangeRef = useRef(onMaximizedChange);
   onMaximizedChangeRef.current = onMaximizedChange;
   const fullScreenRef = useRef(fullScreen);
-  // Whether the full screen a request asked for keeps the sidebar, so a layout change keeps it too.
-  const fullScreenKeepsSidebarRef = useRef(false);
   fullScreenRef.current = fullScreen;
   // Whether the panel fills the screen for its space tabs, even once the selected one is gone.
   const panelFullScreenRef = useRef(false);
@@ -538,7 +555,6 @@ export function useSpaceRailTabState(
       closeMobile();
     } else if (!leftFullScreenRef.current) {
       leftFullScreenRef.current = true;
-      fullScreenKeepsSidebarRef.current = false;
       setChosen((current) => ({ ...current, fullScreen: false }));
       onMaximizedChangeRef.current?.(false);
     }
@@ -554,8 +570,7 @@ export function useSpaceRailTabState(
       if (fullScreenRef.current) {
         // A no-op for the tabs sidebar, which isn't used on phone layouts.
         if (!showing) onShowRef.current();
-        if (!maximized)
-          onMaximizedChangeRef.current?.(true, { keepSidebar: fullScreenKeepsSidebarRef.current });
+        if (!maximized) onMaximizedChangeRef.current?.(true);
       } else if (maximized && showing) {
         onMaximizedChangeRef.current?.(false);
       }
@@ -563,7 +578,6 @@ export function useSpaceRailTabState(
     }
     // The viewer toggled the panel's full screen, or showed another tab.
     const desktopFullScreen = maximized && showing;
-    if (!desktopFullScreen) fullScreenKeepsSidebarRef.current = false;
     setChosen((current) =>
       current.fullScreen === desktopFullScreen
         ? current
@@ -627,20 +641,16 @@ export function useSpaceRailTabState(
     }
     attemptsRef.current.count += 1;
     if (mobile) {
-      // A sheet a request opened without full screen keeps the sidebar where it is.
-      fullScreenKeepsSidebarRef.current = requested.maximize ? requested.keepSidebar : true;
       choose(requested.key, true);
       return undefined;
     }
     const entersFullScreen = requested.maximize === true && !attemptsRef.current.maximized;
     const exitsFullScreen =
       requested.maximize === false && maximized && !attemptsRef.current.maximized;
-    if (entersFullScreen) fullScreenKeepsSidebarRef.current = requested.keepSidebar;
     choose(requested.key, entersFullScreen ? true : exitsFullScreen ? false : undefined);
     onShowRef.current();
     onRevealRef.current?.();
-    if (entersFullScreen)
-      onMaximizedChangeRef.current?.(true, { keepSidebar: requested.keepSidebar });
+    if (entersFullScreen) onMaximizedChangeRef.current?.(true);
     else if (exitsFullScreen) onMaximizedChangeRef.current?.(false);
     return undefined;
   }, [requested, conversationId, tabs, showing, chosen, chosenKey, maximized, mobile, choose]);
@@ -670,7 +680,6 @@ export function useSpaceRailTabState(
     : null;
   const fullScreenSpaceId = fullScreen && selected !== null ? spaceIdFromRailKey(selected) : null;
   const handledUrlRef = useRef<string | null>(null);
-  const keepSidebar = spaceOpenKeepsSidebar(location);
   // A URL naming a space this panel can't show leaves the session showing; the page then
   // marks its messages read again.
   const urlSpaceUnavailable =
@@ -740,8 +749,10 @@ export function useSpaceRailTabState(
       // session they belong to. A space the viewer can't read is refused, and the session shows.
       // Showing keeps the space's action session where it is. A later navigation or tab
       // choice supersedes this request.
-      if (!mobile) rememberSpaceFullScreen(urlSpace, true);
-      requestSpaceRailTab(conversationId, key, { maximize: true, keepSidebar });
+      if (!mobile && !requestedFullScreen(conversationId, key)) {
+        rememberSpaceFullScreenInSession(conversationId, urlSpace, true);
+      }
+      requestSpaceRailTab(conversationId, key, { maximize: true });
       const request = useSpaceRailRequest.getState().requested;
       urlRequestRef.current = request;
       showInSession
@@ -760,8 +771,10 @@ export function useSpaceRailTabState(
       return;
     }
     if (fullScreenSpaceId === urlSpace) return;
-    if (!mobile) rememberSpaceFullScreen(urlSpace, true);
-    requestSpaceRailTab(conversationId, key, { maximize: true, keepSidebar });
+    if (!mobile && !requestedFullScreen(conversationId, key)) {
+      rememberSpaceFullScreenInSession(conversationId, urlSpace, true);
+    }
+    requestSpaceRailTab(conversationId, key, { maximize: true });
   }, [
     urlSpace,
     location.key,
@@ -770,7 +783,6 @@ export function useSpaceRailTabState(
     conversationId,
     fullScreenSpaceId,
     replaceSearchParams,
-    keepSidebar,
     mobile,
     loading,
     enabled,
@@ -817,7 +829,8 @@ export function useSpaceRailTabState(
   // the tab shows in the drawer, which is open only while the space is full screen.
   const railSpaceId = selected === null ? null : spaceIdFromRailKey(selected);
   // Remember desktop full-screen toggles while viewing the same space in the same session, so
-  // switching to another menu and returning restores its mode without losing it on unmount.
+  // switching to another menu and returning restores its mode without losing it on unmount. A
+  // change a request asked for is not a toggle, so it isn't remembered.
   const observedDesktopModeRef = useRef<{
     conversationId: string;
     spaceId: string;
@@ -833,12 +846,37 @@ export function useSpaceRailTabState(
       prev !== null &&
       prev.conversationId === conversationId &&
       prev.spaceId === railSpaceId &&
-      prev.maximized !== maximized
+      prev.maximized !== maximized &&
+      !requestedFullScreen(conversationId, spaceRailKey(railSpaceId), maximized)
     ) {
-      rememberSpaceFullScreen(railSpaceId, maximized);
+      rememberSpaceFullScreenInSession(conversationId, railSpaceId, maximized);
     }
     observedDesktopModeRef.current = { conversationId, spaceId: railSpaceId, maximized };
   }, [routed, mobile, showing, conversationId, railSpaceId, maximized]);
+  // The space the page's own panel shows, so a full screen toggle leaves the left sidebar alone.
+  const shownSpaceId = routed && !mobile && showing ? railSpaceId : null;
+  useEffect(() => {
+    setShownSpaceId(shownSpaceId);
+  }, [shownSpaceId]);
+  useEffect(() => () => setShownSpaceId(null), []);
+  // Opening a session whose panel shows a space takes that session's own full screen mode for the
+  // space, docked when it has none. The opening applies once the session's spaces have loaded.
+  const openingRef = useRef<{ conversationId: string; applied: boolean } | null>(null);
+  useEffect(() => {
+    if (openingRef.current?.conversationId !== conversationId) {
+      openingRef.current = { conversationId, applied: false };
+    }
+    if (openingRef.current.applied || loading) return;
+    openingRef.current.applied = true;
+    if (!routed || mobile || !showing || !panelOpen || selected === null || urlSpace !== null) {
+      return;
+    }
+    const spaceId = spaceIdFromRailKey(selected);
+    if (spaceId === null || hasRequestFor(conversationId)) return;
+    if (sessionSpaceOpensFullScreen(conversationId, spaceId)) {
+      requestSpaceRailTab(conversationId, selected, { maximize: true });
+    }
+  }, [conversationId, loading, routed, mobile, showing, panelOpen, selected, urlSpace]);
   const spaceTabShown = (mobile ? mobileOpen : showing && panelOpen) && railSpaceId !== null;
   useEffect(() => {
     if (spaceTabShown) emitOmnigentAnalytics({ type: "page_view", pageId: "spaces.panel" });
@@ -1210,14 +1248,11 @@ export const SpaceNewSessionPanel = memo(function SpaceNewSessionPanel({
   active,
   sidebarOpen,
   onOpenSidebar,
-  onSidebarOpenChange,
 }: {
   /** Whether New session shows (no session is open). */
   active: boolean;
   sidebarOpen?: boolean;
   onOpenSidebar?: (peek?: boolean) => void;
-  /** Closes the sidebar for full screen and opens it again after, as the side panel does. */
-  onSidebarOpenChange?: (open: boolean) => void;
 }) {
   const spaceId = useSpaceStartId();
   const maximized = useSpaceRailRequest((state) => state.newSessionMaximized);
@@ -1324,10 +1359,6 @@ export const SpaceNewSessionPanel = memo(function SpaceNewSessionPanel({
     if (shown && linksPrompt && urlSpace === null) setSpaceNewSessionTabMaximized(false);
   }, [shown, linksPrompt, urlSpace, location.key]);
   const setFullScreen = (next: boolean) => {
-    if (next && spaceId !== null) {
-      // Entering full screen from the right-sidebar button leaves the left sidebar as it is.
-      keepSidebarLatchRef.current = { spaceId, keep: true };
-    }
     if (spaceId !== null && !mobile) rememberSpaceFullScreen(spaceId, next);
     setSpaceNewSessionTabMaximized(next);
     if (spaceId === null || next === (urlSpace === spaceId)) return;
@@ -1351,31 +1382,6 @@ export const SpaceNewSessionPanel = memo(function SpaceNewSessionPanel({
     replaceSearchParams(nextParams);
     // Only leaving full screen writes the URL here.
   }, [fullScreenId]); // eslint-disable-line react-hooks/exhaustive-deps
-
-  // Only a space link opened fresh in a browser tab collapses the left sidebar; opening from
-  // inside Omnigent or clicking Full screen leaves it as it is, and exiting never reopens it.
-  const keepSidebarNow = spaceOpenKeepsSidebar(location);
-  // The choice the cover opened with lasts while it does: creating the session moves to pages
-  // that carry no navigation state.
-  const keepSidebarLatchRef = useRef<{ spaceId: string; keep: boolean } | null>(null);
-  const collapsedSidebarForRef = useRef<string | null>(null);
-  const onSidebarOpenChangeRef = useRef(onSidebarOpenChange);
-  onSidebarOpenChangeRef.current = onSidebarOpenChange;
-  const coverId = fullScreenId ?? handoffSpaceId;
-  useEffect(() => {
-    if (coverId !== null) {
-      if (keepSidebarLatchRef.current?.spaceId !== coverId) {
-        keepSidebarLatchRef.current = { spaceId: coverId, keep: keepSidebarNow };
-      }
-      if (collapsedSidebarForRef.current === coverId || keepSidebarLatchRef.current.keep || mobile)
-        return;
-      collapsedSidebarForRef.current = coverId;
-      onSidebarOpenChangeRef.current?.(false);
-    } else {
-      keepSidebarLatchRef.current = null;
-      collapsedSidebarForRef.current = null;
-    }
-  }, [coverId, keepSidebarNow, mobile]);
 
   if (coverSpaceId === null) return null;
   const panelMaximized = covering || maximized;

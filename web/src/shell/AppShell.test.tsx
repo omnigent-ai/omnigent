@@ -3141,7 +3141,7 @@ describe("Workspace rail maximize", () => {
   });
 });
 
-/** Pins intended behavior: in-app space opens preserve sidebar state; fresh links collapse it. */
+/** Pins intended behavior: opening a space or going full screen never changes the sidebar. */
 describe("space full screen contract", () => {
   const BOARD = spaceFixture({ id: "board", name: "Board" });
   const SPACES_ON = serverInfo({ features: { spaces: true } });
@@ -3232,6 +3232,20 @@ describe("space full screen contract", () => {
     expect(sidebar()).toHaveAttribute("data-open", "true");
   });
 
+  it("leaves the sidebar as it was when the viewer enters and leaves full screen from the rail", async () => {
+    renderSession("/c/conv_abc", <OpenSpace state={IN_APP_SPACE_OPEN} />);
+    fireEvent.click(screen.getByRole("button", { name: /open sidebar/i }));
+    fireEvent.click(screen.getByRole("button", { name: "open space" }));
+    await expectSpaceFullScreen();
+
+    fireEvent.click(within(rail()).getByRole("button", { name: "Open session" }));
+    await waitFor(() => expect(rail()).not.toHaveClass("md:absolute"));
+    fireEvent.click(within(rail()).getByRole("button", { name: "Full screen" }));
+    await expectSpaceFullScreen();
+
+    expect(sidebar()).toHaveAttribute("data-open", "true");
+  });
+
   /** What the session page asks: whether a space covers conv_abc, so it leaves it unread. */
   function CoverProbe() {
     const { search } = useLocation();
@@ -3278,6 +3292,65 @@ describe("space full screen contract", () => {
     expect(useSpaceRailRequest.getState().requested).toBeNull();
   });
 
+  it("opens a session whose panel shows the space in that session's own remembered mode", async () => {
+    mockConversations([
+      { id: "conv_abc", permission_level: null },
+      { id: "conv_xyz", permission_level: null },
+    ]);
+    // conv_xyz's panel was left on the space, docked; conv_abc's space was left full screen.
+    writeSessionWorkspaceState("conv_xyz", {
+      rightRailTab: "space",
+      selectedSpaceKey: "space:board",
+    });
+    writeSessionWorkspaceState("conv_abc", {
+      rightRailTab: "space",
+      selectedSpaceKey: "space:board",
+    });
+    function Switch({ to }: { to: string }) {
+      const navigate = useNavigate();
+      return (
+        <button type="button" onClick={() => navigate(to)}>
+          switch to {to}
+        </button>
+      );
+    }
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <CapabilitiesProvider info={SPACES_ON}>
+        {shellTree(
+          qc,
+          "/c/conv_abc",
+          <Route
+            path="c/:conversationId"
+            element={
+              <>
+                <Switch to="/c/conv_xyz" />
+                <Switch to="/c/conv_abc" />
+              </>
+            }
+          />,
+        )}
+      </CapabilitiesProvider>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: /open sidebar/i }));
+    // conv_abc's space opens docked; the viewer makes it full screen, then docked, then full again.
+    expect(rail()).not.toHaveClass("md:absolute");
+    fireEvent.click(within(rail()).getByRole("button", { name: "Full screen" }));
+    await expectSpaceFullScreen();
+    fireEvent.click(within(rail()).getByRole("button", { name: "Open session" }));
+    await waitFor(() => expect(rail()).not.toHaveClass("md:absolute"));
+    fireEvent.click(within(rail()).getByRole("button", { name: "Full screen" }));
+    await expectSpaceFullScreen();
+
+    fireEvent.click(screen.getByRole("button", { name: "switch to /c/conv_xyz" }));
+    await waitFor(() => expect(rail()).not.toHaveClass("md:absolute"));
+    expect(sidebar()).toHaveAttribute("data-open", "true");
+
+    fireEvent.click(screen.getByRole("button", { name: "switch to /c/conv_abc" }));
+    await expectSpaceFullScreen();
+    expect(sidebar()).toHaveAttribute("data-open", "true");
+  });
+
   describe("opened from a fresh link", () => {
     beforeEach(() => {
       // A desktop window, where the sidebar starts open.
@@ -3289,26 +3362,26 @@ describe("space full screen contract", () => {
       onTestFinished(() => matchMedia.mockRestore());
     });
 
-    it("fills the screen with the sidebar collapsed for a page load of the space's URL", async () => {
+    it("fills the screen for a page load of the space's URL and leaves the sidebar open", async () => {
       renderSession("/c/conv_abc?space=board");
 
       await expectSpaceFullScreen();
-      expect(sidebar()).toHaveAttribute("data-open", "false");
+      expect(sidebar()).toHaveAttribute("data-open", "true");
 
-      // Exiting full screen leaves the sidebar collapsed instead of reopening it.
+      // Exiting full screen leaves the sidebar as it is.
       fireEvent.click(within(rail()).getByRole("button", { name: "Open session" }));
       await waitFor(() => expect(rail()).not.toHaveClass("md:absolute"));
-      expect(sidebar()).toHaveAttribute("data-open", "false");
+      expect(sidebar()).toHaveAttribute("data-open", "true");
     });
 
-    it("fills the screen with the sidebar collapsed when the space link page hands a fresh load on", async () => {
-      renderSession("/c/conv_abc", <OpenSpace state={{ keepSidebar: false }} />);
+    it("fills the screen for a fresh link page that hands the space on, leaving the sidebar open", async () => {
+      renderSession("/c/conv_abc", <OpenSpace state={{ inApp: false }} />);
       expect(sidebar()).toHaveAttribute("data-open", "true");
 
       fireEvent.click(screen.getByRole("button", { name: "open space" }));
 
       await expectSpaceFullScreen();
-      expect(sidebar()).toHaveAttribute("data-open", "false");
+      expect(sidebar()).toHaveAttribute("data-open", "true");
     });
   });
 });
