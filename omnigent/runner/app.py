@@ -408,6 +408,7 @@ for _builder_name in (
     "_auto_create_antigravity_terminal",
     "_auto_create_claude_terminal",
     "_auto_create_codex_terminal",
+    "_auto_create_copilot_terminal",
     "_auto_create_cursor_terminal",
     "_auto_create_devin_terminal",
     "_auto_create_goose_terminal",
@@ -1752,6 +1753,8 @@ def create_runner_app(
     _claude_terminal_ensure_locks: dict[str, asyncio.Lock] = {}
     _antigravity_terminal_ensure_locks: dict[str, asyncio.Lock] = {}
     _devin_terminal_ensure_locks: dict[str, asyncio.Lock] = {}
+    _copilot_terminal_ensure_locks: dict[str, asyncio.Lock] = {}
+    _genie_terminal_ensure_locks: dict[str, asyncio.Lock] = {}
     app.state.antigravity_terminal_ensure_locks = _antigravity_terminal_ensure_locks
     # Keyed by native agent key, which is also the pane's terminal name. Launch
     # and ensure paths take a session's lock here; so does the idle pane reaper.
@@ -1769,6 +1772,8 @@ def create_runner_app(
             "qwen": _qwen_terminal_ensure_locks,
             "kimi": _kimi_terminal_ensure_locks,
             "devin": _devin_terminal_ensure_locks,
+            "copilot": _copilot_terminal_ensure_locks,
+            "genie": _genie_terminal_ensure_locks,
         }
     )
     app.state.native_terminal_ensure_locks = _native_terminal_ensure_locks
@@ -9642,11 +9647,13 @@ def create_runner_app(
         _antigravity_terminal_ensure_locks=_antigravity_terminal_ensure_locks,
         _claude_terminal_ensure_locks=_claude_terminal_ensure_locks,
         _codex_terminal_ensure_locks=_codex_terminal_ensure_locks,
+        _copilot_terminal_ensure_locks=_copilot_terminal_ensure_locks,
         _cursor_terminal_ensure_locks=_cursor_terminal_ensure_locks,
         _devin_terminal_ensure_locks=_devin_terminal_ensure_locks,
         _discard_comment_relay=_discard_comment_relay,
         _ensure_comment_relay_started=_ensure_comment_relay_started,
         _ensure_session_registered=_ensure_session_registered,
+        _genie_terminal_ensure_locks=_genie_terminal_ensure_locks,
         _goose_terminal_ensure_locks=_goose_terminal_ensure_locks,
         _hermes_terminal_ensure_locks=_hermes_terminal_ensure_locks,
         _kimi_terminal_ensure_locks=_kimi_terminal_ensure_locks,

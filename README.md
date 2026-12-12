@@ -4,7 +4,7 @@
 
 ### The open-source meta-harness for all your AI agents.
 
-Omnigent is an open-source **meta-harness** that gives you a common orchestration layer over Claude Code, Codex, Cursor, OpenCode, Goose, Antigravity, GitHub Copilot, Devin, Kiro, Qwen Code, Kimi Code, Grok Build, Jcode, Hermes, Pi, OpenAI Agents / Open Responses, and the agents you write yourself: swap or combine harnesses without rewriting, enforce policies and sandboxing, and collaborate in real time from any device — terminal, browser, phone, or the native desktop app.
+Omnigent is an open-source **meta-harness** that gives you a common orchestration layer over Claude Code, Codex, Cursor, OpenCode, Goose, Antigravity, GitHub Copilot, Devin, Kiro, Qwen Code, Kimi Code, Grok Build, Jcode, Qoder, Hermes, Pi, OpenAI Agents / Open Responses, and the agents you write yourself: swap or combine harnesses without rewriting, enforce policies and sandboxing, and collaborate in real time from any device — terminal, browser, phone, or the native desktop app.
 
 [![PyPI version](https://img.shields.io/pypi/v/omnigent.svg)](https://pypi.org/project/omnigent/)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://github.com/omnigent-ai/omnigent/blob/main/LICENSE)
@@ -31,7 +31,7 @@ Omnigent lets you:
 
 - **🤖 Supervise multiple agents.** Mix Claude Code, Codex, Cursor, OpenCode,
   Goose, Antigravity, GitHub Copilot, Devin, Kiro, Qwen Code, Kimi Code, Grok
-  Build, Jcode, Hermes, Pi, OpenAI Agents / Open Responses, and custom agents
+  Build, Jcode, Qoder, Hermes, Pi, OpenAI Agents / Open Responses, and custom agents
   (defined in YAML) together in the same session. Ask one agent to review another's work, or split a task across
   agents that are each good at different things.
 
@@ -58,6 +58,18 @@ Omnigent lets you:
   [policies](#6-govern-your-agents-with-policies) to pause for your approval
   before risky actions, cap spend, or limit which tools an agent reaches.
   They apply to the whole server, one agent, or a single chat.
+
+---
+
+## Extensions in this branch
+
+This branch extends Omnigent’s harness support in two directions:
+
+- **Qoder CLI harness (ACP).** Adds `qoder` (alias `qodercli`) as a built-in ACP harness (`qoder --acp`), with install/login metadata, `QODER_PERSONAL_ACCESS_TOKEN` env passthrough, and docs/spec updates (`omnigent/acp_cli_harnesses.py`, `docs/AGENT_YAML_SPEC.md`).
+- **Community native harness plugin support.** Hardens the harness plugin/provider seam so community packages can register native terminal harnesses via entry points (`native_harnesses`/`native_agents`/`native_providers`), with load-time validation (one-to-one agent↔provider, required native hooks, community-namespace import paths, and declared harness ids) (`omnigent/harness_plugins.py`, `designs/harness-plugin-interface.md`).
+- **GitHub Copilot native TUI harness.** Adds `copilot-native` (aliases `native-copilot`, `github-copilot-native`), embedding the interactive `copilot` CLI in a runner-owned tmux terminal: turns injected via tmux paste, transcript mirrored from `session-state/<id>/events.jsonl`, deterministic `--session-id` resume, Omnigent tools via `--additional-mcp-config` (`omnigent/harnesses/copilot_native/`, `docs/COPILOT_NATIVE_DESIGN.md`).
+- **Databricks Genie Code native TUI harness.** Adds `genie-native` (aliases `native-genie`, `genie-code`), embedding the interactive `genie` CLI in a runner-owned tmux terminal: turns injected via tmux paste, transcript mirrored from the codex-format `sessions/*/rollout-*.jsonl`, vendor session id discovered post-launch and reused via `genie resume`, profile-picker auto-answer (`omnigent/harnesses/genie_native/`, `docs/GENIE_NATIVE_DESIGN.md`).
+- **Docker harness install image support (local).** Extends the optional extra-harness installer to include `qoder` and `copilot` (`deploy/docker/install-harness-cli.sh`, `deploy/docker/README.md`), and adds `HOST_OMNIGENT_EXTRAS` so host images can bake in SDK-harness extras such as `omnigent[copilot]`.
 
 ---
 
@@ -384,9 +396,9 @@ Using OpenClaw? See the [OpenClaw integration guide](docs/openclaw.md) to import
 its coding agents or drive a live OpenClaw Gateway session over ACP.
 
 <details>
-<summary>Grok Build and Jcode</summary>
+<summary>Grok Build, Jcode, and Qoder</summary>
 
-Two more coding agents are built in but have no `omnigent <name>` launcher of
+These coding agents are built in but have no `omnigent <name>` launcher of
 their own, because each ships a CLI that owns its own login or provider
 config. Install the vendor CLI, set it up, then name the harness:
 
@@ -400,10 +412,15 @@ omnigent run --harness grok           # 'grok-build' also works
 curl -fsSL https://jcode.sh/install | bash
 # configure a provider in ~/.jcode/config.toml
 omnigent run --harness jcode
+
+# Qoder (Alibaba)
+curl -fsSL https://qoder.com/install | bash
+qoder login                           # or forward QODER_PERSONAL_ACCESS_TOKEN
+omnigent run --harness qoder          # 'qodercli' also works
 ```
 
-Both speak the [Agent Client Protocol](https://agentclientprotocol.com) over
-stdio, and Omnigent stores no credential for either — each CLI reads back the
+They speak the [Agent Client Protocol](https://agentclientprotocol.com) over
+stdio, and Omnigent stores no credential for them — each CLI reads back the
 login or config it wrote to disk. That also means `--model` is refused rather
 than silently dropped: each runs its own default model. To pin one, configure
 an `acp:` agent whose command passes the vendor's own model flag. The exception
@@ -412,11 +429,13 @@ inference config: Omnigent then writes a session-private Jcode config and
 forwards the agent's `model`. Jcode's ACP server ignores session-scoped MCP
 servers, so Omnigent's MCP tools are not offered to it.
 
-Use the vendor login or explicitly forward an API key. The builtin Grok row
-declares `XAI_API_KEY` for runner-to-Grok forwarding. Host-to-runner forwarding
-still requires `OMNIGENT_RUNNER_ENV_PASSTHROUGH=XAI_API_KEY`; exporting the key
-in your host shell alone does not reach a host-managed runner. Custom `acp:`
-agents can declare their own passthrough variables.
+Use the vendor login or explicitly forward an API key. The builtin rows declare
+provider-specific keys (for example `XAI_API_KEY` for Grok,
+`QODER_PERSONAL_ACCESS_TOKEN` for Qoder) for runner-to-CLI forwarding.
+Host-to-runner forwarding still requires
+`OMNIGENT_RUNNER_ENV_PASSTHROUGH=<NAME>`; exporting the key in your host shell
+alone does not reach a host-managed runner. Custom `acp:` agents can declare
+their own passthrough variables.
 
 </details>
 
@@ -797,8 +816,10 @@ executor:
                                # goose-native, kiro-native, antigravity,
                                # antigravity-native, copilot, devin-native,
                                # qwen, qwen-native, kimi, kimi-native, hermes,
-                               # hermes-native, pi, pi-native, grok, jcode,
-                               # openai-agents, open-responses, acp:<slug>
+                               # hermes-native, genie-native, pi, pi-native,
+                               # grok, jcode,
+                               # qoder, openai-agents, open-responses,
+                               # acp:<slug>
 
 tools:
   # A local Python function (schema auto-generated from the signature)

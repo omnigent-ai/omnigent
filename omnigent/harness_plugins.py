@@ -18,8 +18,10 @@ from omnigent._wrapper_labels import (
     ANTIGRAVITY_NATIVE_WRAPPER_VALUE,
     CLAUDE_NATIVE_WRAPPER_VALUE,
     CODEX_NATIVE_WRAPPER_VALUE,
+    COPILOT_NATIVE_WRAPPER_VALUE,
     CURSOR_NATIVE_WRAPPER_VALUE,
     DEVIN_NATIVE_WRAPPER_VALUE,
+    GENIE_NATIVE_WRAPPER_VALUE,
     GOOSE_NATIVE_WRAPPER_VALUE,
     HERMES_NATIVE_WRAPPER_VALUE,
     KIMI_NATIVE_WRAPPER_VALUE,
@@ -248,6 +250,24 @@ QWEN_NATIVE_CODING_AGENT = NativeCodingAgent(
     terminal_name="qwen",
 )
 
+COPILOT_NATIVE_CODING_AGENT = NativeCodingAgent(
+    key="copilot",
+    display_name="GitHub Copilot",
+    agent_name="copilot-native-ui",
+    harness="copilot-native",
+    wrapper_label=COPILOT_NATIVE_WRAPPER_VALUE,
+    terminal_name="copilot",
+)
+
+GENIE_NATIVE_CODING_AGENT = NativeCodingAgent(
+    key="genie",
+    display_name="Genie Code",
+    agent_name="genie-native-ui",
+    harness="genie-native",
+    wrapper_label=GENIE_NATIVE_WRAPPER_VALUE,
+    terminal_name="genie",
+)
+
 KIMI_NATIVE_CODING_AGENT = NativeCodingAgent(
     key="kimi",
     display_name="Kimi",
@@ -321,6 +341,8 @@ _BUILTIN_NATIVE_PROVIDERS: tuple[NativeHarnessProvider, ...] = tuple(
         GOOSE_NATIVE_CODING_AGENT,
         ANTIGRAVITY_NATIVE_CODING_AGENT,
         QWEN_NATIVE_CODING_AGENT,
+        COPILOT_NATIVE_CODING_AGENT,
+        GENIE_NATIVE_CODING_AGENT,
         KIMI_NATIVE_CODING_AGENT,
         HERMES_NATIVE_CODING_AGENT,
         DEVIN_NATIVE_CODING_AGENT,
@@ -493,6 +515,37 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
         shell_tool_prompt=_SHELL_PROMPT,
         instruction_delivery=_ID.NOT_DELIVERED,
         workspace_file_mentions=True,
+    ),
+    "copilot-native": _C(
+        _IM.NATIVE_TUI,
+        _EL.NONE,
+        _RS.WARM_REATTACH,
+        _EF.NONE,
+        _MF.MULTI,
+        _AU.OWN_AUTH,
+        subagents=False,
+        interrupt=True,
+        streaming=False,
+        fork_history=_FH.NONE,
+        shell_tool_name="bash",
+        shell_tool_prompt=_SHELL_PROMPT,
+        instruction_delivery=_ID.NOT_DELIVERED,
+        workspace_file_mentions=True,
+    ),
+    "genie-native": _C(
+        _IM.NATIVE_TUI,
+        _EL.NONE,
+        _RS.WARM_REATTACH,
+        _EF.NONE,
+        _MF.MULTI,
+        _AU.OWN_AUTH,
+        subagents=False,
+        interrupt=True,
+        streaming=False,
+        fork_history=_FH.NONE,
+        shell_tool_name="shell",
+        shell_tool_prompt=_SHELL_PROMPT,
+        instruction_delivery=_ID.NOT_DELIVERED,
     ),
     "kimi-native": _C(
         _IM.NATIVE_TUI,
@@ -787,6 +840,8 @@ _BUILTIN_CONTRIBUTION = HarnessContribution(
             "codex",
             "codex-native",
             "copilot",
+            "copilot-native",
+            "genie-native",
             "cursor",
             "cursor-native",
             "devin-native",
@@ -821,6 +876,8 @@ _BUILTIN_CONTRIBUTION = HarnessContribution(
         "codex": "omnigent.inner.codex_harness",
         "codex-native": "omnigent.inner.codex_native_harness",
         "copilot": "omnigent.inner.copilot_harness",
+        "copilot-native": "omnigent.inner.copilot_native_harness",
+        "genie-native": "omnigent.inner.genie_native_harness",
         "cursor": "omnigent.inner.cursor_harness",
         "cursor-native": "omnigent.inner.cursor_native_harness",
         "goose": "omnigent.inner.goose_harness",
@@ -852,12 +909,16 @@ _BUILTIN_CONTRIBUTION = HarnessContribution(
         # ``acp`` and reads the user's own config.
         "devin": "devin-native",
         "devin-acp": "devin-native",
+        "genie-code": "genie-native",
         "github-copilot": "copilot",
+        "github-copilot-native": "copilot-native",
+        "native-copilot": "copilot-native",
         "google-antigravity": "antigravity",
         "kimi-code": "kimi",
         "native-agy": "antigravity-native",
         "native-antigravity": "antigravity-native",
         "native-devin": "devin-native",
+        "native-genie": "genie-native",
         "native-goose": "goose-native",
         "native-hermes": "hermes-native",
         "native-kimi": "kimi-native",
@@ -875,7 +936,9 @@ _BUILTIN_CONTRIBUTION = HarnessContribution(
             "antigravity-native",
             "claude-native",
             "codex-native",
+            "copilot-native",
             "cursor-native",
+            "genie-native",
             "devin-native",
             "goose-native",
             "hermes-native",
@@ -885,8 +948,10 @@ _BUILTIN_CONTRIBUTION = HarnessContribution(
             "native-antigravity",
             "native-claude",
             "native-codex",
+            "native-copilot",
             "native-cursor",
             "native-devin",
+            "native-genie",
             "native-goose",
             "native-hermes",
             "native-kimi",
@@ -909,6 +974,8 @@ _BUILTIN_CONTRIBUTION = HarnessContribution(
         GOOSE_NATIVE_CODING_AGENT,
         ANTIGRAVITY_NATIVE_CODING_AGENT,
         QWEN_NATIVE_CODING_AGENT,
+        COPILOT_NATIVE_CODING_AGENT,
+        GENIE_NATIVE_CODING_AGENT,
         KIMI_NATIVE_CODING_AGENT,
         HERMES_NATIVE_CODING_AGENT,
         DEVIN_NATIVE_CODING_AGENT,
@@ -928,6 +995,8 @@ _BUILTIN_CONTRIBUTION = HarnessContribution(
         "claude-sdk": "HARNESS_CLAUDE_SDK_MODEL",
         "codex": "HARNESS_CODEX_MODEL",
         "copilot": "HARNESS_COPILOT_MODEL",
+        "copilot-native": "HARNESS_COPILOT_NATIVE_MODEL",
+        "genie-native": "HARNESS_GENIE_NATIVE_MODEL",
         "cursor": "HARNESS_CURSOR_MODEL",
         "goose": "HARNESS_GOOSE_MODEL",
         "hermes": "HARNESS_HERMES_MODEL",
@@ -986,11 +1055,31 @@ def _module_part(import_path: str) -> str:
     return import_path.split(":", 1)[0]
 
 
+_NATIVE_PROVIDER_REQUIRED_HOOKS = (
+    "run_native",
+    "auto_create_terminal",
+    "input_ready_probe",
+)
+_NATIVE_PROVIDER_IMPORT_HOOKS = (
+    *_NATIVE_PROVIDER_REQUIRED_HOOKS,
+    "spawn_env_builder",
+    "interrupt_handler",
+    "stop_handler",
+    "materialize_agent_spec",
+    "bridge_dir",
+)
+
+
 def _community_paths(contribution: HarnessContribution) -> list[str]:
     paths: list[str] = []
     paths.extend(contribution.harness_modules.values())
     paths.extend(contribution.spawn_env_builders.values())
     paths.extend(spec.generator for spec in contribution.background_title_generators.values())
+    for provider in contribution.native_providers:
+        for hook in _NATIVE_PROVIDER_IMPORT_HOOKS:
+            import_path = getattr(provider, hook)
+            if import_path is not None:
+                paths.append(import_path)
     return paths
 
 
@@ -1008,6 +1097,16 @@ def _harness_spellings(contribution: HarnessContribution) -> set[str]:
         | set(contribution.harness_labels)
         | set(contribution.capabilities)
     )
+
+
+def _duplicate_values(values: Iterable[str]) -> list[str]:
+    seen: set[str] = set()
+    duplicates: set[str] = set()
+    for value in values:
+        if value in seen:
+            duplicates.add(value)
+        seen.add(value)
+    return sorted(duplicates)
 
 
 def _native_agent_identity_values(contribution: HarnessContribution) -> set[str]:
@@ -1036,18 +1135,79 @@ def _validate_community_contribution(
     if not contribution.name:
         return "plugin contribution must set name"
 
+    agent_keys = [agent.key for agent in contribution.native_agents]
+    provider_key_list = [provider.key for provider in contribution.native_providers]
+    duplicate_agent_keys = _duplicate_values(agent_keys)
+    if duplicate_agent_keys:
+        return (
+            f"community harness plugin {entry_point_name!r} has duplicate native-agent "
+            f"keys: {duplicate_agent_keys}"
+        )
+    duplicate_provider_keys = _duplicate_values(provider_key_list)
+    if duplicate_provider_keys:
+        return (
+            f"community harness plugin {entry_point_name!r} has duplicate native-provider "
+            f"keys: {duplicate_provider_keys}"
+        )
+
+    identity_owner: dict[str, str] = {}
+    duplicate_identity_values: set[str] = set()
+    for agent in contribution.native_agents:
+        values = {agent.key, agent.agent_name, agent.wrapper_label, agent.terminal_name}
+        if agent.subagent_wrapper_label:
+            values.add(agent.subagent_wrapper_label)
+        for value in values:
+            owner = identity_owner.get(value)
+            if owner is not None and owner != agent.key:
+                duplicate_identity_values.add(value)
+            else:
+                identity_owner[value] = agent.key
+    if duplicate_identity_values:
+        return (
+            f"community harness plugin {entry_point_name!r} has duplicate native-agent "
+            f"identity values: {sorted(duplicate_identity_values)}"
+        )
+
+    provider_keys = set(provider_key_list)
+    agent_key_set = set(agent_keys)
+    missing_providers = sorted(agent_key_set - provider_keys)
+    missing_agents = sorted(provider_keys - agent_key_set)
+    if missing_providers or missing_agents:
+        mismatches: list[str] = []
+        if missing_providers:
+            mismatches.append(f"native agents lack matching providers: {missing_providers}")
+        if missing_agents:
+            mismatches.append(f"native providers lack matching agents: {missing_agents}")
+        return f"community harness plugin {entry_point_name!r} " + "; ".join(mismatches)
+
+    for agent in contribution.native_agents:
+        undeclared = [
+            field_name
+            for field_name in ("valid_harnesses", "native_harnesses")
+            if agent.harness not in getattr(contribution, field_name)
+        ]
+        if undeclared:
+            return (
+                f"community harness plugin {entry_point_name!r} native agent {agent.key!r} "
+                f"harness {agent.harness!r} is missing from: {undeclared}"
+            )
+
+    for provider in contribution.native_providers:
+        missing_hooks = [
+            hook for hook in _NATIVE_PROVIDER_REQUIRED_HOOKS if not getattr(provider, hook)
+        ]
+        if missing_hooks:
+            return (
+                f"community harness plugin {entry_point_name!r} native provider "
+                f"{provider.key!r} missing required hooks: {missing_hooks}"
+            )
+
     for path in _community_paths(contribution):
         if not _module_part(path).startswith(COMMUNITY_MODULE_PREFIX):
             return (
                 f"community harness plugin {entry_point_name!r} uses import path "
                 f"{path!r}; expected {COMMUNITY_MODULE_PREFIX}*"
             )
-
-    if contribution.native_harnesses or contribution.native_agents:
-        return (
-            f"community harness plugin {entry_point_name!r} registers native terminal "
-            "metadata, but community native terminal harnesses are not supported yet"
-        )
 
     existing_harness_spellings: set[str] = set()
     existing_install_keys: set[str] = set()

@@ -166,11 +166,17 @@ For a non-native harness:
 
 ## Native TUI Harnesses
 
-Community native terminal harnesses are not supported by this interface yet.
-Core native harnesses still use internal registry metadata, but the runner,
-chat-resume, CLI-command, interrupt/stop, and built-in agent seeding paths are
-not pluggable. Community plugins that set `native_harnesses` or `native_agents`
-are rejected at load time until those lifecycle hooks are wired end to end.
+Community native terminal harnesses can register `native_harnesses`,
+`native_agents`, and `native_providers` through the same entry point. Every
+native-agent key must have exactly one matching provider key; each agent's
+`harness` must appear in both `valid_harnesses` and `native_harnesses`; provider
+hooks use community-namespace import paths; and `run_native`,
+`auto_create_terminal`, and `input_ready_probe` must be non-empty.
+
+End-to-end community native support is still incomplete: `/v1/harnesses` does
+not yet emit native-agent rows for the web, there is no generated CLI
+subcommand, and the documented example plugin is still pending. Treat the
+native contract as internal until those pieces land.
 
 ## Import Rules
 
