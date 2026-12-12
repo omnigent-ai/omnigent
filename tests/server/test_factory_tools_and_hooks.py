@@ -26,6 +26,7 @@ from omnigent.factory.beta import tools as beta_tools
 from omnigent.factory.notifications import FactoryNotifications, TurnActor
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.share_provider import SqlProjectShareProvider
+from omnigent.factory.tools import FactoryTools
 from omnigent.mcp_selection import FACTORY_MCP_SELECTION, FACTORY_MCP_SERVICE, MCP_SELECTION_HEADER
 from omnigent.planes.api import TurnDeliveryRequest
 from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
@@ -48,7 +49,13 @@ from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from omnigent.stores.project_store.factory_seal import clear_opened_settings_cache
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from tests._helpers.factory_key import (
+    CountingKeyService,
+    register_key_service,
+    unregister_key_service,
+)
 from tests._helpers.statements import recorded_statements
 from tests.budgets import budget
 from tests.server.helpers import create_test_agent, create_test_session
@@ -213,6 +220,39 @@ async def test_the_gateway_serves_factory_tools_and_asks_the_gate_on_every_call(
         params = {"name": "sys_ticket_list", "arguments": {}}
         assert (await _rpc(client, session_id, method, params)).status_code == 403
     assert len(tools.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_project_get_reads_a_cold_sealed_mandate_off_the_event_loop(
+    make: Any, db_uri: str
+) -> None:
+    """The project_get tool opens a cold sealed mandate in a worker thread, not on the event
+    loop that serves the tool call."""
+    app, client, session_id = await make("factory", opted_in=True)
+    # The app registers its Factory tools in its lifespan, which this transport does not run.
+    app.state.factory.register_tool_provider(FactoryTools(app.state.factory))
+    conversations = SqlAlchemyConversationStore(db_uri)
+    project = conversations.get_conversation(session_id)
+    assert project is not None and project.project_id is not None
+    key_service = CountingKeyService()
+    register_key_service(key_service)
+    try:
+        SqlAlchemyFactorySettingsStore(db_uri).update(
+            project.project_id,
+            actor_user_id=None,
+            changes={"mandate": "Sealed mandate for the tool."},
+        )
+        clear_opened_settings_cache()
+        key_service.reset()
+        called = await _rpc(
+            client, session_id, "tools/call", {"name": "project_get", "arguments": {}}
+        )
+        assert called.status_code == 200, called.text
+        assert "Sealed mandate for the tool." in called.text
+        assert key_service.decrypts == 1
+        assert key_service.loop_decrypts == 0
+    finally:
+        unregister_key_service()
 
 
 def test_no_catalog_entry_or_session_selection_can_claim_the_factory_service() -> None:
