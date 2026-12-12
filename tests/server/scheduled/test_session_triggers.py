@@ -555,7 +555,7 @@ def test_render_event_prompt_enriches_owner_authorized_metadata(stores: _Stores)
             "Watch.",
             f"event:omnigent:{session_id}:{event_type}:resp_1",
             owner_user_id=ALICE,
-            status_lookup=lambda sid: "failed" if sid == owned.id else "idle",
+            status_lookup=lambda sid, _stored: "failed" if sid == owned.id else "idle",
         )
 
     rendered = render(owned.id, "turn.failed")
@@ -770,6 +770,110 @@ def test_a_sub_agent_matches_its_roots_project(stores: _Stores) -> None:
     assert stores.events(task) == [{"type": "turn.completed", "session_id": child.id}]
     rendered = render_event_prompt("Watch.", run.trigger_key, owner_user_id=ALICE)
     assert f'"project_id": "{project}"' in rendered
+
+
+def test_the_prompt_lists_a_pending_question_and_the_stored_status(stores: _Stores) -> None:
+    from omnigent.runtime import pending_elicitations
+    from omnigent.server.routes._sessions.helpers import _session_status_from_cache
+
+    conv = stores.session(title="Deploy")
+    # Running on another replica: only the stored status says so.
+    stores.conversations.set_session_live_status(conv.id, "running")
+    pending_elicitations.record_publish(
+        conv.id,
+        {
+            "type": "response.elicitation_request",
+            "elicitation_id": "el_1",
+            "params": {"message": "Approve the deploy?"},
+        },
+    )
+    try:
+        rendered = render_event_prompt(
+            "Watch.",
+            f"event:omnigent:{conv.id}:input.requested:el_1",
+            owner_user_id=ALICE,
+            status_lookup=_session_status_from_cache,
+        )
+    finally:
+        pending_elicitations.reset_for_tests()
+    assert '"prompt_summary": "Approve the deploy?"' in rendered
+    assert '"status": "running"' in rendered
+
+
+def test_a_trigger_continuing_a_filed_session_hears_only_its_project(stores: _Stores) -> None:
+    from sqlalchemy import update
+
+    from omnigent.db.db_models import SqlScheduledTask
+
+    project, other = uuid.uuid4().hex, uuid.uuid4().hex
+    continued = stores.session(project_id=project)
+    task = stores.task(session_mode="continue", session_id=continued.id)
+    # A trigger with no project filter, as an older server could have stored it.
+    with stores.tasks._session_immediate("plant_trigger") as session:
+        session.execute(
+            update(SqlScheduledTask)
+            .where(SqlScheduledTask.id == task.id)
+            .values(
+                prompt='<!-- omnigent-event-trigger v1 {"events":["turn.completed"],'
+                '"provider":"omnigent"} -->\nReview.'
+            )
+        )
+        session.commit()
+    session_triggers.invalidate_tasks()
+    in_project = stores.session(project_id=project)
+    elsewhere = stores.session(project_id=other)
+    for conv in (in_project, elsewhere):
+        _notify("turn.completed", conv.id, occurrence="r")
+    assert [e["session_id"] for e in stores.events(task)] == [in_project.id]
+
+
+def test_a_turn_end_overtaken_by_a_newer_status_is_still_reported(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.server.routes._sessions import helpers
+
+    seen: list[tuple[str, str, dict[str, Any]]] = []
+    monkeypatch.setattr(
+        helpers.session_triggers,
+        "notify",
+        lambda event_type, session_id, **kwargs: seen.append((event_type, session_id, kwargs)),
+    )
+    monkeypatch.setattr(helpers.session_live_state, "persist_live_status", lambda *_: None)
+    monkeypatch.setattr(
+        helpers.session_live_state, "persist_scheduled_run_completion", lambda *_, **__: None
+    )
+    monkeypatch.setattr(helpers.session_pull_requests, "notify_turn_end", lambda _: None)
+    session = "c0ffee00c0ffee00c0ffee00c0ffee02"
+    monkeypatch.delitem(helpers._session_status_cache, session, raising=False)
+    # The next turn's running edge is applied first; the ended turn's idle arrives late.
+    ended_intake = helpers._next_status_intake()
+    helpers._publish_status(session, "running", response_id="resp_2")
+    helpers._publish_status(
+        session,
+        "idle",
+        response_id="resp_1",
+        turn_completed=True,
+        reports_turn_end=True,
+        status_intake=ended_intake,
+    )
+    assert helpers._session_status_cache[session] == "running"
+    assert seen == [("turn.completed", session, {"occurrence": "resp_1"})]
+
+
+def test_a_task_rebound_to_another_projects_session_hears_only_that_project(
+    stores: _Stores,
+) -> None:
+    p_project, q_project = uuid.uuid4().hex, uuid.uuid4().hex
+    in_p = stores.session(project_id=p_project)
+    in_q = stores.session(project_id=q_project)
+    task = stores.task(session_mode="continue", session_id=in_p.id)
+    # This replica caches the task while it continues P's session; another rebinds it to Q's.
+    session_triggers._session_triggered_tasks(session_triggers._wiring)  # type: ignore[arg-type]
+    stores.tasks.update(task.id, session_id=in_q.id)
+    p_event = stores.session(project_id=p_project)
+    _notify("turn.completed", p_event.id, occurrence="r1")
+    # The retry against the stored task checks Q's project, so P's event isn't delivered.
+    assert stores.events(task) == []
 
 
 def test_apply_trigger_subscription_update_mutes_filters_and_rejects_disallowed_fields() -> None:
