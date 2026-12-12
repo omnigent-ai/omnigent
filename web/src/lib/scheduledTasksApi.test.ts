@@ -364,14 +364,15 @@ describe("createScheduledTask", () => {
     expect([off.max_retries, on.max_retries]).toEqual([0, 2]);
   });
 
-  it("sends an overlap mode only when it isn't the default", async () => {
+  it("sends an overlap mode whenever it is given, leaving the default to the server", async () => {
     const base = { name: "n", prompt: "p", rrule: "FREQ=DAILY", agentId: "ag_1" };
     fetchMock.mockResolvedValue(mockResponse(TASK_WIRE));
+    await createScheduledTask(base);
     await createScheduledTask({ ...base, overlapMode: "allow" });
     await createScheduledTask({ ...base, overlapMode: "skip" });
-    const [allow, skip] = fetchMock.mock.calls.map((call) => JSON.parse(call[1].body));
-    expect(allow).not.toHaveProperty("overlap_mode");
-    expect(skip.overlap_mode).toBe("skip");
+    const [unsaid, allow, skip] = fetchMock.mock.calls.map((call) => JSON.parse(call[1].body));
+    expect(unsaid).not.toHaveProperty("overlap_mode");
+    expect([allow.overlap_mode, skip.overlap_mode]).toEqual(["allow", "skip"]);
   });
 
   it("POSTs required fields and omits unset optionals", async () => {

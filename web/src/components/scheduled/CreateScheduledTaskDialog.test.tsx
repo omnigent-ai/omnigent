@@ -8890,6 +8890,29 @@ describe("CreateScheduledTaskDialog overlap mode", () => {
     expect(updateMutateAsync.mock.calls[0][0].input).toMatchObject({ overlapMode: mode });
   });
 
+  it.each([
+    ["skips beside a run still going", null, "skip"],
+    ["starts anyway once picked", "allow", "allow"],
+  ] as const)("creates an automation that %s", async (_, picked, sent) => {
+    render(<CreateScheduledTaskDialog open onOpenChange={vi.fn()} />, {
+      info: { scheduled_task_overlap_modes: ["allow", "skip"] },
+    });
+    closeTopLevelPopovers();
+    const trigger = screen.getByTestId("task-overlap-trigger");
+    expect(trigger).toHaveTextContent("Skip it");
+    if (picked !== null) {
+      fireEvent.keyDown(trigger, { key: "Enter" });
+      fireEvent.click(screen.getByTestId(`task-overlap-${picked}`));
+    }
+    fireEvent.change(screen.getByLabelText("Automation title"), { target: { value: "Review" } });
+    fireEvent.change(screen.getByRole("textbox", { name: "Instructions" }), {
+      target: { value: "Review new issues" },
+    });
+    fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+    await waitFor(() => expect(mutateAsync).toHaveBeenCalledTimes(1));
+    expect(mutateAsync.mock.calls[0][0].overlapMode).toBe(sent);
+  });
+
   it("offers queuing only on a server that accepts it", () => {
     render(
       <CreateScheduledTaskDialog open onOpenChange={vi.fn()} editingTask={scheduledTask()} />,

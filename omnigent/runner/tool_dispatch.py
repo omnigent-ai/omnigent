@@ -5727,6 +5727,21 @@ _SCHEDULED_TASK_GATED_FIELDS = (
 _SCHEDULED_TASK_GATED_VALUES = (("overlap_mode", "scheduled_task_overlap_modes"),)
 
 
+def _skips_beside_a_running_run(payload: _JsonObject, advertised: dict[str, object]) -> bool:
+    """Whether a new automation that leaves out ``overlap_mode`` should ask for ``skip``.
+
+    Only a server that offers it gets it; a trigger has its own check for a busy session.
+    """
+    from omnigent.server.scheduled.schedule import is_trigger_prompt
+
+    modes = advertised.get("scheduled_task_overlap_modes")
+    prompt = payload.get("prompt")
+    polls = payload.get("session_mode") == "continue" and is_trigger_prompt(
+        prompt if isinstance(prompt, str) else ""
+    )
+    return isinstance(modes, list) and "skip" in modes and not polls
+
+
 async def _scheduled_task_session_fields_refusal(
     get_info: Callable[[], Awaitable[httpx.Response]],
     tool_name: str,
@@ -6119,20 +6134,23 @@ async def _execute_scheduled_task_tool(
             )
             if refusal is not None:
                 return refusal
-            if payload.get("timezone") is None:
+            advertised: object = {}
+            if payload.get("timezone") is None or "overlap_mode" not in payload:
                 try:
-                    timezone_info = await get_server_info()
-                    advertised = timezone_info.json() if timezone_info.status_code < 400 else {}
+                    create_info = await get_server_info()
+                    advertised = create_info.json() if create_info.status_code < 400 else {}
                 except (httpx.HTTPError, ValueError):
-                    advertised = {}
-                if (
-                    isinstance(advertised, dict)
-                    and advertised.get("scheduled_task_default_timezone") is True
-                ):
+                    pass
+            if not isinstance(advertised, dict):
+                advertised = {}
+            if payload.get("timezone") is None:
+                if advertised.get("scheduled_task_default_timezone") is True:
                     payload["timezone"] = None
                 else:
                     # Older servers reject null; retain their omitted-field UTC default.
                     payload.pop("timezone", None)
+            if "overlap_mode" not in payload and _skips_beside_a_running_run(payload, advertised):
+                payload["overlap_mode"] = "skip"
             if project_name is not None:
                 payload["project_id"] = await _project_id_for_name(
                     server_client, project_name, headers=mutation_headers

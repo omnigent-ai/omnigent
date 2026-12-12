@@ -79,7 +79,10 @@ from omnigent.server.scheduled.run_reconciler import (
     STALE_RUN_MAX_AGE_SECONDS,
 )
 from omnigent.server.scheduled.schedule import (
+    CONSECUTIVE_FAILURES_ERROR_CODE,
     DEFERRED_START_DEADLINE_S,
+    HOST_UNAVAILABLE_ERROR_CODES,
+    MAX_CONSECUTIVE_FAILED_RUNS,
     RATE_LIMITED_STARTUP_ERROR_CODE,
     continued_sandbox_host_id,
     deferred_start_delay_s,
@@ -123,7 +126,9 @@ _UNFINISHED_CLAIM_STATUSES = {
 _FINISHED_RUN_STATUSES = {
     encode_scheduled_task_run_status(status) for status in ("succeeded", "failed", "skipped")
 }
-_TIMER_KIND = encode_scheduled_task_kind("timer")
+_AUTOMATION_KIND, _TIMER_KIND = (
+    encode_scheduled_task_kind(kind) for kind in ("automation", "timer")
+)
 # Runs a timer's claim reads and cleans up; one firing at a time leaves at most one.
 _TIMER_HISTORY_READ_LIMIT = 2
 # Run now requests awaiting a claim; ordered like the expired-claims index.
@@ -166,6 +171,11 @@ _NOT_DISPATCHED, _DISPATCHED = (
 _SKIP_MODE, _QUEUE_MODE = (encode_scheduled_task_overlap_mode(mode) for mode in ("skip", "queue"))
 # How many of a task's ``running`` runs the overlap check reads for one that is not stale.
 _RUNNING_RUN_READ_LIMIT = 20
+# How many of a task's newest runs a claim reads for failures in a row.
+_FAILURE_STREAK_READ_LIMIT = 20
+_SUCCEEDED, _FAILED = (
+    encode_scheduled_task_run_status(status) for status in ("succeeded", "failed")
+)
 
 
 def _trigger_kind_code(trigger_key: str) -> int | None:
@@ -439,6 +449,50 @@ def _has_queued_run(session: Session, workspace_id: int, task_id: str) -> bool:
     return queued is not None
 
 
+def _failure_streak_reached(session: Session, task: SqlScheduledTask) -> bool:
+    """Whether the task's newest runs have :data:`MAX_CONSECUTIVE_FAILED_RUNS` failures in a row.
+
+    A success, a retry's included, or an earlier pause for failures ends the streak. Failed
+    retries, unfinished and skipped runs, and failures for want of a host neither count nor
+    end it. The read is bounded, so runs past it are not counted.
+    """
+    runs = session.execute(
+        select(
+            SqlScheduledTaskRun.status,
+            SqlScheduledTaskRun.trigger_kind,
+            SqlScheduledTaskRun.error_code,
+        )
+        .where(
+            SqlScheduledTaskRun.workspace_id == task.workspace_id,
+            SqlScheduledTaskRun.scheduled_task_id == task.id,
+        )
+        .order_by(SqlScheduledTaskRun.scheduled_at.desc(), SqlScheduledTaskRun.id.desc())
+        .limit(_FAILURE_STREAK_READ_LIMIT)
+    ).all()
+    failed = 0
+    for run in runs:
+        # Only the pause's occurrence; Run now requests it skipped share just its code.
+        paused = (
+            run.trigger_kind == _SCHEDULE_KIND
+            and run.error_code == CONSECUTIVE_FAILURES_ERROR_CODE
+        )
+        if run.status == _SUCCEEDED or paused:
+            return False
+        if (
+            run.status == _FAILED
+            and run.trigger_kind != _RETRY_KIND
+            and run.error_code not in HOST_UNAVAILABLE_ERROR_CODES
+        ):
+            failed += 1
+            if failed == MAX_CONSECUTIVE_FAILED_RUNS:
+                return True
+    return False
+
+
+class _FailureStreak(Exception):
+    """A claim found that the automation's recent runs keep failing."""
+
+
 def _supersede_waiting_retry(session: Session, task: SqlScheduledTask, now: int) -> None:
     """Skip the task's retry that has not started: its next occurrence runs instead."""
     retry = _waiting_retry(session, task)
@@ -503,7 +557,13 @@ def _waiting_requests(
     )
 
 
-def _skip_waiting_requests(session: Session, task: SqlScheduledTask, now: int, limit: int) -> bool:
+def _skip_waiting_requests(
+    session: Session,
+    task: SqlScheduledTask,
+    now: int,
+    limit: int,
+    error_code: str = "task_paused",
+) -> bool:
     """Skip up to *limit* of a task's waiting Run now requests per kind; True if none is left.
 
     The caller holds the task lock, which a new request also takes.
@@ -521,7 +581,7 @@ def _skip_waiting_requests(session: Session, task: SqlScheduledTask, now: int, l
         )
         drained = drained and len(waiting) <= limit
         for run in waiting[:limit]:
-            _skip_run(run, now, "task_paused")
+            _skip_run(run, now, error_code)
     return drained
 
 
@@ -822,7 +882,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         max_cost_usd: float | None = None,
         notifications: bool = True,
         max_retries: int = 0,
-        overlap_mode: str = "allow",
+        overlap_mode: str = "skip",
         session_mode: str = "new",
         session_id: str | None = None,
         source_session_id: str | None = None,
@@ -1288,6 +1348,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         operation: str,
         *,
         check_owner: bool,
+        skip_code: str = "task_paused",
     ) -> _T:
         """Run the pausing *write*, first skipping waiting Run now requests if it must.
 
@@ -1314,7 +1375,9 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             )
             if row is None or not still_pausing(row):
                 return True
-            return _skip_waiting_requests(session, row, now_epoch(), self._cleanup_batch_size)
+            return _skip_waiting_requests(
+                session, row, now_epoch(), self._cleanup_batch_size, skip_code
+            )
 
         page_writes = 0
         for attempt in range(_PAUSE_ATTEMPTS):
@@ -1681,9 +1744,12 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                 ):
                     continue
                 run = _latest_run(session, current_workspace_id(), task.id)
-                if run is not None and (
-                    run.status == encode_scheduled_task_run_status("failed")
+                if (
+                    run is not None
                     and run.conversation_id is None
+                    and (
+                        run.status == _FAILED or run.error_code == CONSECUTIVE_FAILURES_ERROR_CODE
+                    )
                 ):
                     failures.append(
                         AutomationFailure(
@@ -2349,10 +2415,13 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         host_id: str | None,
         lease_seconds: int,
         running_since: int | None = None,
+        pause_after_failures: bool = False,
     ) -> ScheduledTaskRun | None:
         """Record the due occurrence as ``starting`` under a lease; see the protocol.
 
-        A timer's claim waits for its previous run to finish, then deletes it.
+        A timer's claim waits for its previous run to finish, then deletes it. With
+        *pause_after_failures*, an automation whose runs keep failing is paused instead
+        of starting another.
         """
         if lease_seconds <= 0:
             raise ValueError(
@@ -2372,6 +2441,14 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                     # A run started after the scheduler looked, such as a retry another
                     # replica claimed, or the check can't tell yet.
                     return None
+            # The last occurrence still runs, since pausing would leave the task nothing to resume.
+            if (
+                pause_after_failures
+                and next_run_at is not None
+                and row.kind == _AUTOMATION_KIND
+                and _failure_streak_reached(session, row)
+            ):
+                raise _FailureStreak
             return {
                 "status": _STARTING,
                 "fired_at": now,
@@ -2379,13 +2456,80 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                 "prompt_dispatch": _NOT_DISPATCHED,
             }
 
-        return self._record_due_occurrence(
-            task,
-            now=now,
-            next_run_at=next_run_at,
-            host_id=host_id,
-            operation="claim_occurrence",
-            run_values=starting,
+        try:
+            return self._record_due_occurrence(
+                task,
+                now=now,
+                next_run_at=next_run_at,
+                host_id=host_id,
+                operation="claim_occurrence",
+                run_values=starting,
+            )
+        except _FailureStreak:
+            return self._pause_failing_automation(
+                task, now=now, next_run_at=next_run_at, host_id=host_id
+            )
+
+    def _pause_failing_automation(
+        self, task: ScheduledTask, *, now: int, next_run_at: int | None, host_id: str | None
+    ) -> ScheduledTaskRun | None:
+        """Pause an unchanged automation whose runs keep failing, as a pause by its owner does.
+
+        Its due occurrence is recorded as ``skipped`` (``consecutive_failures``), which
+        also ends the streak, so resuming starts the next occurrence. An occurrence that
+        already has a run only advances, as its claim would.
+        """
+        assert task.next_run_at is not None
+        scheduled_at = task.next_run_at
+        trigger_key = scheduled_trigger_key(scheduled_at)
+
+        def still_pausing(row: SqlScheduledTask) -> bool:
+            return _to_entity(row) == task
+
+        def write(session: Session) -> ScheduledTaskRun | None:
+            row = session.get(SqlScheduledTask, (task.workspace_id, task.id), with_for_update=True)
+            if row is None or not still_pausing(row) or not _failure_streak_reached(session, row):
+                # A later poll decides on this occurrence again.
+                return None
+            if session.scalar(
+                select(SqlScheduledTaskRun.id).where(
+                    SqlScheduledTaskRun.workspace_id == task.workspace_id,
+                    SqlScheduledTaskRun.scheduled_task_id == task.id,
+                    SqlScheduledTaskRun.trigger_key == trigger_key,
+                )
+            ):
+                row.next_run_at = next_run_at
+                return None
+            row.state = encode_scheduled_task_state("paused")
+            row.next_run_at = None
+            row.updated_at = now
+            _drop_ruled_out_retry(session, row, now)
+            _drop_queued_run(session, row, now, "task_paused")
+            # Skipped requests carry the pause's code, so the newest run still explains it.
+            if not _skip_waiting_requests(
+                session, row, now, self._cleanup_batch_size, CONSECUTIVE_FAILURES_ERROR_CODE
+            ):
+                raise _RequestsStillWaiting
+            run = SqlScheduledTaskRun(
+                workspace_id=task.workspace_id,
+                id=uuid.uuid4().hex,
+                scheduled_task_id=task.id,
+                scheduled_at=scheduled_at,
+                trigger_key=trigger_key,
+                trigger_kind=_SCHEDULE_KIND,
+                host_id=host_id,
+                **_skipped_run_values(now, CONSECUTIVE_FAILURES_ERROR_CODE),
+            )
+            session.add(run)
+            return _run_to_entity(run)
+
+        return self._pause(
+            task.id,
+            still_pausing,
+            write,
+            "pause_failing_automation",
+            check_owner=False,
+            skip_code=CONSECUTIVE_FAILURES_ERROR_CODE,
         )
 
     def skip_scheduled_occurrence(

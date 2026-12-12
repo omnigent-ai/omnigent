@@ -4,6 +4,7 @@ import {
   ArchiveIcon,
   ArchiveRestoreIcon,
   ChevronLeftIcon,
+  ClockIcon,
   ClockPlusIcon,
   DownloadIcon,
   EllipsisIcon,
@@ -65,10 +66,13 @@ import {
   useAutomationsEnabled,
 } from "@/hooks/useConversations";
 import { CreateAutomationFromSessionDialog } from "@/components/scheduled/CreateAutomationFromSessionDialog";
+import { useScheduledTask } from "@/hooks/useScheduledTasks";
 import { AutomationSourceDeleteNotice } from "@/components/scheduled/AutomationSourceDeleteNotice";
 import {
   canCreateAutomationFromSession,
   automationDeletedWith,
+  automationOriginTaskId,
+  automationPagePath,
   useDeleteSourceAutomations,
 } from "@/lib/automationFromSession";
 import { type OpenSessionCommandId, useOpenSessionPaletteCommands } from "./openSessionCommands";
@@ -83,7 +87,7 @@ import { useRevealSpaceInSession, useSessionSpaceChoices } from "@/spaces/ui/spa
 import { isOwnSessionWindow } from "@/lib/sessionWindow";
 import { useDesktopCommand } from "@/lib/desktopCommands";
 import { supportsDesktopCommands } from "@/lib/nativeBridge";
-import { useNavigate } from "@/lib/routing";
+import { Link, useNavigate } from "@/lib/routing";
 import { showArchiveUndoToast } from "./archiveUndoToast";
 import { leaveSessionView } from "./sessionCommands/archiveNavigation";
 import { unpinWithUndo } from "./unpinUndoToast";
@@ -168,6 +172,7 @@ export function HeaderConversationMenu({
     conversation,
     isOwner: true,
   });
+  const originAutomationId = automationsEnabled ? automationOriginTaskId(conversation) : null;
   const automationSourceOf = automationDeletedWith(info, conversation);
   const deleteSourceAutomations = useDeleteSourceAutomations();
   const previousConversationId = useRef(conversation.id);
@@ -477,6 +482,9 @@ export function HeaderConversationMenu({
           Mark as unread
         </DropdownMenuItem>
       )}
+      {originAutomationId !== null && (
+        <OpenAutomationItem taskId={originAutomationId} className={itemClass} />
+      )}
       {canCreateAutomation && (
         <DropdownMenuItem
           data-testid="header-create-automation"
@@ -704,5 +712,20 @@ export function HeaderConversationMenu({
         </DialogContent>
       </Dialog>
     </>
+  );
+}
+
+/** Links to the automation whose run started this session, once its owner can open it. */
+function OpenAutomationItem({ taskId, className }: { taskId: string; className: string }) {
+  const info = useServerInfo();
+  const { data: task } = useScheduledTask(taskId);
+  if (task === undefined) return null;
+  return (
+    <DropdownMenuItem asChild className={className}>
+      <Link to={automationPagePath(info, task)} data-testid="header-open-automation">
+        <ClockIcon className="size-3.5" />
+        Open automation
+      </Link>
+    </DropdownMenuItem>
   );
 }

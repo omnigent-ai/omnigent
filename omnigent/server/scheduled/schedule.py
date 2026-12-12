@@ -188,6 +188,20 @@ RATE_LIMITED_STARTUP_ERROR_CODE = "rate_limited"
 DEFERRED_START_STEPS_S = (30, 60, 120, 240, 300)
 DEFERRED_START_DEADLINE_S = 30 * 60
 
+# An automation pauses itself once this many of its runs in a row have failed, recording
+# the occurrence it would have started as skipped with this code.
+MAX_CONSECUTIVE_FAILED_RUNS = 3
+CONSECUTIVE_FAILURES_ERROR_CODE = "consecutive_failures"
+# Failures because no host could take the run; they say nothing about the automation itself.
+HOST_UNAVAILABLE_ERROR_CODES = frozenset(
+    {
+        "host_offline",
+        "no_online_host",
+        "host_registry_unavailable",
+        RATE_LIMITED_STARTUP_ERROR_CODE,
+    }
+)
+
 
 def deferred_start_delay_s(attempt: int, *, jitter: Callable[[], float] = random.random) -> float:
     """Seconds before deferred start *attempt* (1-based): half to all of its step."""

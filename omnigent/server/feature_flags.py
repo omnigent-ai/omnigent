@@ -53,6 +53,7 @@ class Feature(StrEnum):
     AUTOMATION_DEFERRED_STARTS = "automation_deferred_starts"
     AUTOMATION_OVERLAP_MODE = "automation_overlap_mode"
     AUTOMATION_OVERLAP_QUEUE = "automation_overlap_queue"
+    AUTOMATION_FAILURE_PAUSE = "automation_failure_pause"
     AUTOMATION_RUN_HISTORY_CHART = "automation_run_history_chart"
     SESSION_TIMERS = "session_timers"
     SESSION_LOOPS = "session_loops"
@@ -270,10 +271,10 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         feature=Feature.AUTOMATION_OVERLAP_MODE,
         description=(
             "Save an overlap_mode other than allow on automations, so a scheduled run is "
-            "skipped while the previous one is still going. Enable it only once every "
-            "database scheduler sharing the database runs a release with overlap modes; "
-            "an older one starts every occurrence. Turning it off stops new settings, not "
-            "saved ones"
+            "skipped while the previous one is still going; the dialog and agent tool give "
+            "a new automation skip. Enable it only once every database scheduler sharing the "
+            "database runs a release with overlap modes; an older one starts every "
+            "occurrence. Turning it off stops new settings, not saved ones"
         ),
         owner="server",
         review_by_release="0.27.0",
@@ -290,6 +291,19 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         ),
         owner="server",
         review_by_release="0.27.0",
+        frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.AUTOMATION_FAILURE_PAUSE,
+        description=(
+            "Pause an automation whose last 3 runs failed instead of starting its next "
+            "scheduled occurrence, which is recorded as skipped with consecutive_failures. "
+            "Each claim of a due occurrence reads the automation's 20 newest runs. Safe "
+            "beside older database schedulers, which don't pause. Turning it off stops new "
+            "pauses; a paused automation stays paused until it is resumed"
+        ),
+        owner="server",
+        review_by_release="0.28.0",
         frontend_visible=False,
     ),
     FeatureDefinition(

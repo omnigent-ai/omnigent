@@ -3238,6 +3238,7 @@ def create_scheduled_tasks_router(
                     host_id=conv.host_id,
                     first_run_at=fire_at,
                     kind="timer",
+                    overlap_mode="allow",
                     # Firings fall at the anchor plus whole intervals, the first at fire_at.
                     schedule_anchor=fire_at - interval,
                     # A candidate must not fire before the session names it.

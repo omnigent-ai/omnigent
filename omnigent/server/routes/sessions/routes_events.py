@@ -3406,7 +3406,7 @@ def register_events_routes(
                 else:
                     error_code = "native_turn_error"
                 classified_code = classify_native_turn_error(error_code, output)
-                # Claude Code's refusal text identifies the cause, so the card can name the fix.
+                # Refusal text from the CLI identifies the cause, so the card can name the fix.
                 diagnosis = None
                 if classified_code == "client_update_required":
                     diagnosis = diagnose_client_update_required(output)

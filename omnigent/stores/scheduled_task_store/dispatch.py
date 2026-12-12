@@ -74,6 +74,7 @@ class ScheduledTaskDispatchStore(Protocol):
         host_id: str | None,
         lease_seconds: int,
         running_since: int | None = None,
+        pause_after_failures: bool = False,
     ) -> ScheduledTaskRun | None:
         """Advance an unchanged task and insert its unique starting run atomically.
 
@@ -93,6 +94,13 @@ class ScheduledTaskDispatchStore(Protocol):
         A timer runs one firing at a time: while its previous run is unfinished, this
         returns None and changes nothing. Otherwise it first deletes the timer's
         finished runs, so a timer keeps only its newest one.
+
+        With *pause_after_failures*, an automation whose newest runs include
+        ``MAX_CONSECUTIVE_FAILED_RUNS`` failures in a row, not counting retries or failures
+        for want of a host, is paused instead, as a pause by its owner does, unless this
+        is its last occurrence. The
+        occurrence is recorded and returned as ``skipped`` (``consecutive_failures``),
+        which ends the streak; a success ends it too.
         """
         ...
 

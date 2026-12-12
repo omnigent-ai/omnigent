@@ -3105,6 +3105,9 @@ def create_app(
                     on_expired=dispatch_hooks.on_expired or executor.recover,
                     owned_hosts=dispatch_hooks.owned_hosts,
                     dispatch_enabled=dispatch_hooks.dispatch_enabled,
+                    pause_failing_automations=lambda: app_inst.state.feature_flags.enabled(
+                        Feature.AUTOMATION_FAILURE_PAUSE
+                    ),
                     poll_interval=dispatch_hooks.poll_interval,
                     fire_stagger=dispatch_hooks.fire_stagger,
                     # Skipping assumes the built-in executor's continued-session delivery.

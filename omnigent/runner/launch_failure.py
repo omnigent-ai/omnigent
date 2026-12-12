@@ -383,13 +383,15 @@ _CLIENT_UPDATE_REQUIRED = re.compile(
     r"\s+version\s+(?P<required>\S+)\s+or newer is required",
     re.IGNORECASE,
 )
-# Claude Code's reply when the model's safeguards refuse a request (``stop_reason: refusal``),
-# in its current and older wordings. The request succeeded, so the text has no HTTP status.
+# A turn the model's safeguards refused: Claude Code's ``stop_reason: refusal`` reply in its
+# current and older wordings, or the OpenAI safety block Codex reports. The request succeeded,
+# so the text has no HTTP status.
 _CONTENT_POLICY_REFUSAL = re.compile(
     r"\A\s*(?:API Error:\s+[^\r\n]+?(?:['’]s safeguards flagged this message\b"
     r"| can['’]t help with this\. Start a new session to continue\b)"
     r"|(?:API Error:\s+)?Claude Code is unable to respond to this request, "
-    r"which appears to violate our Usage Policy\b)",
+    r"which appears to violate our Usage Policy\b"
+    r"|This content was flagged for possible cybersecurity risk\b)",
     re.IGNORECASE,
 )
 # Codex's report that a model provider's ``auth.command`` gave it no token, e.g.

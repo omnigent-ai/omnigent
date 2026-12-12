@@ -906,6 +906,7 @@ def ensure_manager(
                 "UTC",
                 session_mode="continue",
                 kind="automation",
+                overlap_mode="allow",
                 state="paused",
                 host_id=placement.host_id,
                 execution_target=placement.execution_target,
