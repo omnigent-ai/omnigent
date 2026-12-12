@@ -2820,6 +2820,10 @@ class _SpawnedDaemonProcess:
     process: subprocess.Popen[bytes] | None = None
 
 
+# Pids of host daemons this CLI process spawned that then claimed their record.
+_host_daemon_pids_spawned_here: set[int] = set()
+
+
 def _selected_org_id(server_url: str | None) -> str | None:
     """Return the workspace selected for a workspace-hosted *server_url*, else ``None``.
 
@@ -3057,6 +3061,34 @@ def _delete_daemon_record(record: _HostDaemonRecord) -> None:
     if legacy is not None and legacy[1] == record.target:
         with contextlib.suppress(OSError):
             _HOST_PID_PATH.unlink()
+
+
+def _delete_unclaimed_daemon_record(record: _HostDaemonRecord) -> None:
+    """
+    Delete an exited daemon's registry record unless another daemon has claimed its target.
+
+    A daemon claims a target by taking the record's flock before rewriting it, so
+    holding that flock keeps a new claim from landing between the check and the delete.
+
+    :param record: Record of a daemon that is no longer running.
+    """
+    from omnigent.host.daemon_lifecycle import DaemonLifecycleLock
+
+    path = _daemon_record_path(record.target)
+    lock = DaemonLifecycleLock(target=record.target, record_path=path, pid=record.pid)
+    deadline = time.monotonic() + 2.0
+    while lock.try_acquire() is False:
+        # An exited daemon's last threads can hold its lock briefly after its pid reads dead.
+        current = _read_daemon_record(path)
+        if current is None or current.pid != record.pid or time.monotonic() >= deadline:
+            return
+        time.sleep(0.05)
+    try:
+        current = _read_daemon_record(path)
+        if current is None or current.pid == record.pid:
+            _delete_daemon_record(record)
+    finally:
+        lock.release()
 
 
 def _legacy_daemon_record() -> _HostDaemonRecord | None:
@@ -4015,10 +4047,9 @@ def _ensure_host_daemon(server_url: str | None) -> bool:
         )
     if claimed.pid != spawned.pid:
         action = "started_concurrently_during_launch"
-    elif process_was_running:
-        action = "restarted_during_launch"
     else:
-        action = "started_during_launch"
+        _host_daemon_pids_spawned_here.add(spawned.pid)
+        action = "restarted_during_launch" if process_was_running else "started_during_launch"
     _record_host_state(action)
     return decision.config_changed
 
@@ -4226,7 +4257,7 @@ def _persist_databricks_org_id(server: str, org_id: str) -> None:
         raise exc from error
 
 
-def _ensure_databricks_server_auth(server: str, *, non_interactive: bool = False) -> None:
+def _ensure_databricks_server_auth(server: str, *, non_interactive: bool = False) -> bool:
     """Sign in (or fail with the login hint) for Databricks-fronted servers.
 
     Probes ``/v1/me`` with whatever credentials the auth chain can mint
@@ -4249,6 +4280,8 @@ def _ensure_databricks_server_auth(server: str, *, non_interactive: bool = False
         emit the same fail-loud hint a headless invocation gets, even on a
         TTY. Lets callers (e.g. ``omnigent host --non-interactive``) keep
         their scripted, no-prompt behavior.
+    :returns: ``True`` when the server refused the current credential (or
+        none resolved) and this call replaced it, ``False`` otherwise.
     :raises click.ClickException: When the server is Databricks-fronted,
         no credentials resolve, and the login flow is suppressed (stdin is
         not a TTY or ``non_interactive`` is set) — or the login flow itself
@@ -4283,7 +4316,7 @@ def _ensure_databricks_server_auth(server: str, *, non_interactive: bool = False
             ) from error
         # Unreachable / transient: let the connect path raise its own,
         # already-actionable error rather than failing the pre-flight.
-        return
+        return False
     if probe.status_code == 200:
         org_id = _verified_databricks_org_id(probe, org_id)
         if is_workspace_hosted_url(server):
@@ -4292,7 +4325,7 @@ def _ensure_databricks_server_auth(server: str, *, non_interactive: bool = False
             # Bind the verified response, not a later read of the shared login file.
             pin_databricks_org_id(server, org_id)
         _remember_accepted_credential(server, headers.get("Authorization"))
-        return
+        return False
     # Neither later clients nor the recovery below may reuse what was refused.
     _forget_refused_credential(server)
     workspace_host = _databricks_workspace_login_target(server, probe)
@@ -4312,11 +4345,11 @@ def _ensure_databricks_server_auth(server: str, *, non_interactive: bool = False
                         "Could not verify the workspace before starting its host. "
                         "Check your connection and retry."
                     ) from error
-                return
+                return False
             workspace_host = _databricks_workspace_login_target(server, unauthed_probe)
         credential_rejected = workspace_host is not None and "Authorization" in headers
     if workspace_host is None:
-        return
+        return False
     _forget_remembered_profile(workspace_host)
     auth_info = _databricks_workspace_auth_info(workspace_host, org_id)
     if auth_info is not None:
@@ -4331,7 +4364,7 @@ def _ensure_databricks_server_auth(server: str, *, non_interactive: bool = False
             if is_workspace_hosted_url(server):
                 pin_databricks_org_id(server, org_id)
             _keep_verified_workspace_auth(server, workspace_host, auth_info)
-            return
+            return True
     # User-facing: show the display form (the workspace /omnigent URL, with
     # ?o= when known), not the internal API mount; it round-trips through
     # `omnigent login` back to the same API base.
@@ -4355,6 +4388,53 @@ def _ensure_databricks_server_auth(server: str, *, non_interactive: bool = False
         workspace_host,
         org_id=pinned_databricks_org_id(server) or _org_id_from_url(server),
     )
+    return True
+
+
+def _daemon_host_stays_offline(record: _HostDaemonRecord) -> bool:
+    """
+    Return whether the server reports a daemon's host offline throughout the reconnect grace.
+
+    :param record: Daemon record to probe.
+    :returns: ``False`` as soon as a probe reports the host online or gives no
+        definitive answer, such as a transport failure or an auth rejection.
+    """
+    deadline = time.monotonic() + _DAEMON_RECONNECT_GRACE_S
+    while _host_status_reports_offline(_daemon_host_status_probe(record)):
+        if time.monotonic() >= deadline:
+            return True
+        time.sleep(0.5)
+    return False
+
+
+def _restart_daemon_started_before_sign_in(server: str) -> None:
+    """Replace this launch's host daemon if it cannot connect after sign-in renewed the credential.
+
+    The daemon starts while the sign-in pre-flight runs. A fresh daemon stops
+    after a few refused dials, so one that dialed with the refused credential
+    may already have exited, or exit before its next dial picks up the new one.
+    Daemons this process did not spawn are reused as-is.
+
+    :param server: Remote server base URL, e.g. ``"https://app.example.com"``.
+    :raises click.ClickException: If the offline daemon does not stop.
+    """
+    record = _find_daemon_record(_normalize_daemon_target(server))
+    if (
+        record is not None
+        and record.pid in _host_daemon_pids_spawned_here
+        and _pid_is_recorded_daemon(record)
+        and _daemon_host_stays_offline(record)
+        # Once it exits, another invocation's daemon can claim the record.
+        and _pid_is_recorded_daemon(record)
+    ):
+        _terminate_host_unit(record, reason="it started before sign-in renewed the credential")
+        if _pid_is_recorded_daemon(record):
+            raise click.ClickException(
+                f"The host daemon for {_host_display_url(record.target)!r} could not connect "
+                f"after sign-in and did not stop. Stop it with "
+                f"`{_host_stop_command(record.server_url)} --force` and retry."
+            )
+    _ensure_host_daemon(server)
 
 
 def _ensure_backend(server: str | None) -> str:
@@ -4408,8 +4488,10 @@ def _ensure_backend(server: str | None) -> str:
                         auth_context.run, _ensure_databricks_server_auth, server
                     )
                     daemon_future = pool.submit(daemon_context.run, _ensure_host_daemon, server)
-                    auth_future.result()
+                    credential_renewed = auth_future.result()
                     daemon_future.result()
+                if credential_renewed:
+                    _restart_daemon_started_before_sign_in(server)
         return server
     # Local mode: the daemon spawns (or reuses) a persistent local Omnigent server.
     # On a cold start this is the longest silent gap between the user pressing
@@ -12207,33 +12289,33 @@ def _terminate_daemon(record: _HostDaemonRecord, *, force: bool) -> str:
                 f"{_describe_pid(record.pid)} is not this daemon (pid recycled).",
                 err=True,
             )
-        _delete_daemon_record(record)
+        _delete_unclaimed_daemon_record(record)
         return _STOP_DROPPED_STALE
     outcome = _signal_daemon_pid(record, signal.SIGTERM)
     if outcome == _SIGNAL_FOREIGN:
-        _delete_daemon_record(record)
+        _delete_unclaimed_daemon_record(record)
         return _STOP_DROPPED_FOREIGN
     if outcome == _SIGNAL_GONE:
-        _delete_daemon_record(record)
+        _delete_unclaimed_daemon_record(record)
         return _STOP_TERMINATED
     deadline = time.monotonic() + _HOST_DAEMON_STOP_GRACE_S
     while time.monotonic() < deadline:
         if not _pid_alive(record.pid):
-            _delete_daemon_record(record)
+            _delete_unclaimed_daemon_record(record)
             return _STOP_TERMINATED
         time.sleep(0.1)
     if force:
         outcome = _signal_daemon_pid(record, getattr(signal, "SIGKILL", signal.SIGTERM))
         if outcome == _SIGNAL_FOREIGN:
-            _delete_daemon_record(record)
+            _delete_unclaimed_daemon_record(record)
             return _STOP_DROPPED_FOREIGN
         if outcome == _SIGNAL_GONE:
-            _delete_daemon_record(record)
+            _delete_unclaimed_daemon_record(record)
             return _STOP_TERMINATED
         deadline = time.monotonic() + 2.0
         while time.monotonic() < deadline:
             if not _pid_alive(record.pid):
-                _delete_daemon_record(record)
+                _delete_unclaimed_daemon_record(record)
                 return _STOP_TERMINATED
             time.sleep(0.1)
     raise click.ClickException(

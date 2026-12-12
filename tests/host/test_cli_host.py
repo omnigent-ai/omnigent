@@ -1363,6 +1363,77 @@ def test_terminate_daemon_recycled_pid_discards_record_without_signalling(
     assert "is not this daemon" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize(
+    ("holder", "kept"),
+    [
+        pytest.param("successor-rewrote-record", "successor", id="rewritten"),
+        pytest.param("successor-mid-claim", "exited", id="mid-claim"),
+        pytest.param("exiting-daemon", None, id="exiting"),
+    ],
+)
+def test_terminate_daemon_keeps_record_claimed_by_successor(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    holder: str,
+    kept: str | None,
+) -> None:
+    """Dropping an exited daemon's record keeps a successor's claim on its target.
+
+    A successor takes the record's flock before rewriting it, so the file can
+    still name the exited daemon while the claim is in progress. An exiting
+    daemon's own threads can also hold the lock briefly after its pid reads dead.
+    """
+    from omnigent.cli import (
+        _STOP_DROPPED_STALE,
+        _daemon_record_path,
+        _HostDaemonRecord,
+        _read_daemon_record,
+        _terminate_daemon,
+        _write_daemon_record,
+        server_config_signature,
+    )
+    from omnigent.host.daemon_lifecycle import DaemonLifecycleLock
+
+    exited = _HostDaemonRecord(
+        pid=724,
+        target="https://omnigent.example.com",
+        mode="server",
+        server_url="https://omnigent.example.com",
+        log_path=str(tmp_path / "log"),
+        started_at=1_787_152_783,
+        host_id=None,
+        config_sig=server_config_signature(),
+    )
+    monkeypatch.setattr("omnigent.cli._HOST_PID_PATH", tmp_path / "host.pid")
+    _write_daemon_record(exited)
+    successor = replace(exited, pid=725, started_at=exited.started_at + 1)
+    lock = DaemonLifecycleLock.for_target(exited.target, base_dir=tmp_path, pid=725)
+    assert lock.try_acquire() is True
+    if holder == "successor-rewrote-record":
+        _write_daemon_record(successor)
+    clock = [0.0]
+
+    def _sleep(seconds: float) -> None:
+        clock[0] += seconds
+        if holder == "exiting-daemon":
+            lock.release()
+
+    monkeypatch.setattr(
+        "omnigent.cli.time", SimpleNamespace(monotonic=lambda: clock[0], sleep=_sleep)
+    )
+    monkeypatch.setattr("omnigent.cli._pid_alive", lambda pid: False)
+    monkeypatch.setattr("omnigent.cli._pid_is_recorded_daemon", lambda rec: False)
+
+    try:
+        assert _terminate_daemon(exited, force=True) == _STOP_DROPPED_STALE
+        current = _read_daemon_record(_daemon_record_path(exited.target))
+    finally:
+        lock.release()
+
+    assert current == {"successor": successor, "exited": exited, None: None}[kept]
+    assert clock[0] < 2.1
+
+
 def test_terminate_daemon_permission_error_discards_record(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
