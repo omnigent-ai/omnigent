@@ -1377,16 +1377,20 @@ def _signal_harness_elicitation_resolved_by_id(
     parked.resolved_elsewhere.set()
 
 
-def _format_sse(event_type: str, data: dict[str, Any]) -> str:
+def _format_sse(event_type: str, data: dict[str, Any], event_id: str | None = None) -> str:
     """
     Format an SSE event string for the wire.
 
     :param event_type: SSE event name, e.g.
         ``"response.output_text.delta"``.
     :param data: The event payload dict.
+    :param event_id: The SSE ``id:`` field, e.g. a session stream position
+        ``"9f86d081884c7d65-42"``; ``None`` sends no ``id:`` line.
     :returns: A formatted SSE message string ending in two newlines.
     """
-    return f"event: {event_type}\ndata: {json.dumps(data)}\n\n"
+    if event_id is None:
+        return f"event: {event_type}\ndata: {json.dumps(data)}\n\n"
+    return f"event: {event_type}\nid: {event_id}\ndata: {json.dumps(data)}\n\n"
 
 
 def _permission_level_from_grants(
@@ -11279,6 +11283,15 @@ async def _stream_live_events(
     that publishes an unmodelled ``type`` fails loud rather than
     serializing an unknown event verbatim.
 
+    Each frame with a stream position (see
+    :mod:`omnigent.runtime.session_stream`) carries it as its SSE ``id:``:
+    published events their own, the ready heartbeat and the in-flight
+    replay the position this stream joined at. Snapshot-on-connect frames,
+    interval heartbeats and viewer-scoped events carry none. A client that
+    replaces a stream can compare the replacement's ready ``id:`` with the
+    last ``id:`` the old stream delivered to tell whether anything fell
+    between them.
+
     The subscribe call passes a ``ready_event`` heartbeat plus
     ``heartbeat_interval_s``. The ready heartbeat is yielded
     immediately after the live-tail subscriber slot is registered,
@@ -11337,6 +11350,8 @@ async def _stream_live_events(
         presence_token = presence.connect(
             presence_root_id, session_id, viewer_user_id, viewer_idle
         )
+    # Each event's stream position, sent as its SSE ``id:``.
+    position = session_stream.StreamPosition()
     try:
         # ``aclosing`` propagates outer ``aclose`` into ``subscribe``;
         # a bare ``async for`` would leave the subscriber slot until GC.
@@ -11352,6 +11367,7 @@ async def _stream_live_events(
                 # awaits and is not dedup-sensitive.
                 pre_ready_snapshot=lambda: inflight_text.snapshot_for(session_id),
                 on_subscribed=on_subscribed,
+                position=position,
             )
         ) as live_events:
             async for event in live_events:
@@ -11361,14 +11377,17 @@ async def _stream_live_events(
                         f"session stream event missing string ``type`` field: {event!r}",
                     )
                 validated = _SERVER_STREAM_EVENT_ADAPTER.validate_python(event)
-                if event_type == "session.child_session.updated":
+                # Viewer-scoped events take no stream position, so withholding
+                # one leaves no hole in this viewer's sequence. The only such
+                # type is a child-session summary, checked against the child.
+                if event_type in session_stream.VIEWER_SCOPED_EVENT_TYPES:
                     try:
                         await require_session_scope(request, event["child_session_id"], "read")
                     except OmnigentError as error:
                         if error.code == ErrorCode.NOT_FOUND:
                             continue
                         raise
-                yield _format_sse(event_type, validated.model_dump())
+                yield _format_sse(event_type, validated.model_dump(), position.wire())
     except session_stream.SubscriberOverflowError:
         _logger.warning(
             "session stream subscriber overflowed for %s; closing for snapshot reconnect",

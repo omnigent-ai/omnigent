@@ -116,7 +116,13 @@ import { createPresenceIdleTracker } from "@/lib/presenceIdle";
 import { randomUUID } from "@/lib/randomUUID";
 import { provesNotDelivered } from "@/lib/sendRefusal";
 import { awaitReconnectDelay } from "@/lib/reconnectBackoff";
-import { rateLimitWaitMs } from "@/lib/throttleWindow";
+import { RATE_LIMIT_BASE_MS, rateLimitWaitMs } from "@/lib/throttleWindow";
+import {
+  SpliceableSseBody,
+  SseFrameReader,
+  parseStreamPosition,
+  type StreamPosition,
+} from "@/lib/streamHandoff";
 import { describeSendFailure } from "@/lib/sendFailure";
 import {
   RATE_LIMITED_WAIT_MAX_MS,
@@ -1788,6 +1794,8 @@ function pendingStopTurnUnknown(
  */
 function dropUnconfirmedStop(conversationId: string, set: Setter, stream?: AbortController): void {
   const pending = pendingInterrupts.get(conversationId);
+  // `stream` is the binding's controller, which a planned stream handoff keeps, so a stop stays
+  // confirmable across one. If a replacement ever gets its own controller, move this guard.
   if (pending === undefined || (stream !== undefined && pending.stream !== stream)) return;
   cancelPendingInterrupt(conversationId);
   set({ stopRequested: false });
@@ -7959,6 +7967,36 @@ async function reconcileOnReconnect(
   return "applied";
 }
 
+/**
+ * Re-read the session state no stream event signals, after a planned handoff
+ * proved the stream missed nothing.
+ *
+ * A gap catch-up (`reconcileOnReconnect`) re-reads items and settles the turn;
+ * neither is owed when every event arrived. Some state still changes without an
+ * event (a title, labels, model or effort set through `PATCH`, failed and pending
+ * inputs, background agents, cost rolled up from another server process), and
+ * the reconnect reads were its refresh, so those two reads stay: the session
+ * snapshot, into the shared `["session", id]` cache and the status fields, and
+ * its usage. The turn lifecycle is left to the live events.
+ */
+async function refreshUnsignalledState(id: string, set: Setter, get: Getter): Promise<void> {
+  if (queryClient === null) return;
+  const client = queryClient;
+  const stateBeforeFetch = get();
+  const launchBeforeFetch = mcpStartupBeforeSnapshot(id, stateBeforeFetch);
+  const generation = stateBeforeFetch.historyGeneration;
+  let session: Session;
+  try {
+    session = await withReadTimeout((signal) => getSessionSlim(id, { signal }));
+  } catch {
+    return;
+  }
+  if (isConversationDisposed(id) || get().historyGeneration !== generation) return;
+  client.setQueryData(["session", id], session);
+  set((s) => reconnectStatusPatch(session, s, launchBeforeFetch, stateBeforeFetch, false));
+  if (session.usageIncluded === false) void hydrateSessionUsage(id);
+}
+
 // ── Presence idle reporting ─────────────────────────────────────────
 // The stream GET's `idle` query param is the entire client→server
 // presence uplink (no dedicated endpoint), so an idle flip is delivered
@@ -7966,16 +8004,81 @@ async function reconcileOnReconnect(
 // ingress already forces every ~5 minutes. The tracker aborts only the
 // per-attempt controller; the outer controller (teardown) stays live.
 // One entry per live stream: an idle flip must recycle EVERY open stream,
-// since each carries its own `idle` uplink. A single controller would leave
+// since each carries its own `idle` uplink. A single entry would leave
 // all but one stream reporting a stale flag once streams outlive a switch.
-const presenceAttemptControllers = new Set<AbortController>();
+// Each entry is that stream's planned recycle (see `startStreamPump`).
+const presenceRecycles = new Set<() => void>();
 const presenceIdle = createPresenceIdleTracker({
   onFlip: () => {
-    // Copy first: aborting settles each attempt's `finally`, which mutates
+    // Copy first: a recycle can settle its attempt's `finally`, which mutates
     // this set while we iterate it.
-    for (const controller of [...presenceAttemptControllers]) controller.abort();
+    for (const recycle of [...presenceRecycles]) recycle();
   },
 });
+
+// ── Planned stream handoff ──────────────────────────────────────────
+// A planned recycle (the age cap below, or a presence flip) opens the
+// replacement stream before closing the old one, and moves the pump onto it
+// once the server's stream positions prove nothing fell between them (see
+// `streamHandoff`). A replacement the old stream never caught up with becomes the
+// reconnect's stream, with the full catch-up; one that never answers, or whose
+// position can't be compared, is reopened.
+
+/** How long a replacement stream gets to send its first frame. */
+export const HANDOFF_READY_TIMEOUT_MS = 10_000;
+/** How long the old stream gets to deliver through the replacement's joining position. */
+export const HANDOFF_CATCHUP_TIMEOUT_MS = 5_000;
+/** How long a handoff waits for its turn before it reopens instead, staying under the ingress cap. */
+export const HANDOFF_QUEUE_DEADLINE_MS = 10_000;
+
+// Handoffs run one at a time page-wide, each holding one extra origin-wide
+// stream slot for its overlap: an HTTP/1.1 page keeps only a few connections
+// free beside its live streams.
+let handoffQueue: Promise<unknown> = Promise.resolve();
+
+function inHandoffQueue(run: () => Promise<void>): Promise<void> {
+  const turn = handoffQueue.then(run, run);
+  handoffQueue = turn.catch(() => undefined);
+  return turn;
+}
+
+/** An open replacement stream a handoff passes to the reconnect loop. */
+interface CarriedStream {
+  response: Response;
+  attempt: AbortController;
+  idle: boolean;
+  host: string | null;
+}
+
+/** Holds the handoff queue until `done` settles. Tests only. */
+export function occupyHandoffQueueForTest(done: Promise<void>): void {
+  void inHandoffQueue(() => done);
+}
+
+/**
+ * The position a stream joined at, from its first frame (the ready heartbeat).
+ *
+ * @returns The position, or `null` when the first frame carries none, or the
+ *   stream ends or `signal` aborts first.
+ */
+async function readJoinedPosition(
+  frames: SseFrameReader,
+  signal: AbortSignal,
+): Promise<{ position: StreamPosition | null } | null> {
+  let onAbort: () => void = () => {};
+  const aborted = new Promise<null>((resolve) => {
+    onAbort = () => resolve(null);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+  try {
+    const frame = signal.aborted
+      ? null
+      : await Promise.race([frames.next().catch(() => null), aborted]);
+    return frame === null || signal.aborted ? null : { position: parseStreamPosition(frame.id) };
+  } finally {
+    signal.removeEventListener("abort", onAbort);
+  }
+}
 
 // ── Stream liveness ─────────────────────────────────────────────────
 // When bytes last arrived on each live stream attempt (heartbeats
@@ -7992,7 +8095,8 @@ export const SSE_STALE_RECYCLE_MS = 35_000;
 
 // Reopen each stream before the Databricks ingress's ~5-minute cap, which can
 // drop it without a close the client sees; the stall guard would then take
-// up to `SSE_STALL_TIMEOUT_MS` to notice, leaving the transcript stale.
+// up to `SSE_STALL_TIMEOUT_MS` to notice, leaving the transcript stale. This
+// planned recycle hands off to a replacement stream (see `startStreamPump`).
 export const SSE_MAX_STREAM_AGE_MS = 270_000;
 
 /**
@@ -8046,6 +8150,16 @@ if (typeof window !== "undefined") {
  * reconciles the committed snapshot concurrently with the live pump, so
  * the server's replay rebuilds the streaming turn without duplication and
  * a gap-completed turn isn't lost.
+ *
+ * A planned recycle (the `SSE_MAX_STREAM_AGE_MS` age cap, or a presence idle
+ * flip) opens the replacement before closing the current stream, and moves
+ * the pump onto it only when the server's stream positions prove nothing fell
+ * between them (`SpliceableSseBody`). That handoff owes no items backfill or
+ * status follow-ups; it re-reads only what no event signals
+ * (`refreshUnsignalledState`). A replacement refused by a rate limit leaves the
+ * current stream open and retries after the window. Anything else unproven,
+ * including no free stream slot for the overlap, aborts the current stream
+ * for the reconnect above.
  */
 export async function startStreamPump(
   id: string,
@@ -8150,6 +8264,14 @@ export async function startStreamPump(
         }
       })
     : undefined;
+  // An open replacement the old stream never caught up with. It becomes the next
+  // connection in place of a new open, so the server sets up one stream, not two.
+  let carried: CarriedStream | null = null;
+  const takeCarried = (): CarriedStream | null => {
+    const next = carried;
+    carried = null;
+    return next;
+  };
   // A reconnect loop is inherently sequential — open → pump → reconnect —
   // so its awaits cannot be parallelized; no-await-in-loop doesn't apply.
   /* eslint-disable no-await-in-loop */
@@ -8157,14 +8279,21 @@ export async function startStreamPump(
     while (!controller.signal.aborted && !isConversationDisposed(id)) {
       // Once the stream drops, a stop still waiting can't tell if its turn ended meanwhile.
       if (hasConnected) dropUnconfirmedStop(id, set, controller);
+      let reuse = takeCarried();
+      // Presence changed while the handoff ran: open a stream that reports the current flag.
+      if (reuse !== null && reuse.idle !== presenceIdle.idleNow()) {
+        reuse.attempt.abort();
+        void reuse.response.body?.cancel().catch(() => {});
+        reuse = null;
+      }
       // Back off only between consecutive failed opens. A drop after a
       // healthy connection (the benign ~5-min ingress recycle) leaves
       // failedOpens at 0, so it reconnects instantly with no delay, unless
       // the page is being rate limited: then it waits that out first, once.
-      if (failedOpens > 0) {
+      if (reuse === null && failedOpens > 0) {
         await awaitReconnectDelay(failedOpens, controller.signal);
         if (controller.signal.aborted || isConversationDisposed(id)) break;
-      } else if (hasConnected) {
+      } else if (reuse === null && hasConnected) {
         // Stagger a BACKGROUND conversation's reconnect. The ingress caps every
         // stream at ~5 minutes, and streams opened together recycle together, so
         // without this a tab holding N conversations fires N reconnects — each
@@ -8182,23 +8311,221 @@ export async function startStreamPump(
 
       // Presence and host-routing changes recycle only this connection.
       // Outer aborts still cancel the live fetch and the whole binding.
-      const attempt = new AbortController();
+      // A planned handoff replaces it with its successor's controller.
+      let attempt = reuse?.attempt ?? new AbortController();
       const onOuterAbort = () => attempt.abort();
       controller.signal.addEventListener("abort", onOuterAbort);
-      presenceAttemptControllers.add(attempt);
       // Stamped from attempt start so the wake fast-path can also recycle
       // an open that has hung past the stale window, not just a dead body.
       streamAttemptActivity.set(attempt, Date.now());
-      openedHost = getSessionHost(id);
+      openedHost = reuse?.host ?? getSessionHost(id);
       liveAttempt = attempt;
       let maxAgeTimer: ReturnType<typeof setTimeout> | null = null;
       // Whether this attempt opened, so its close is signaled exactly once.
       let streamOpened = false;
+      // The bytes the pump parses, once the stream is open.
+      let splice: SpliceableSseBody | null = null;
+      let handoff: Promise<void> | null = null;
+      // A recycle deferred by a rate-limited replacement.
+      let recycleRetry: ReturnType<typeof setTimeout> | null = null;
+
+      // Open the replacement and move the pump onto it when the server's positions
+      // prove nothing fell between the two connections; otherwise the loop reconnects
+      // (on the replacement, if the old stream never caught up with it) and catches up.
+      // Resolves whether the replacement took over reporting a presence flag that has
+      // since changed.
+      const handOff = async (): Promise<boolean> => {
+        const old = attempt;
+        const live = splice;
+        if (live === null) return false;
+        // Stagger background streams as their reconnects are, and wait out an
+        // open rate-limit window before asking for another stream.
+        const waitMs = Math.max(
+          rateLimitWaitMs(),
+          conversationRegistry.getActive()?.id !== id ? backgroundReconnectJitter() : 0,
+        );
+        if (waitMs > 0) await abortableDelay(waitMs, old.signal);
+        let rateLimited = false;
+        let stalePresence = false;
+        const fallBack = (): void => {
+          if (!old.signal.aborted) old.abort();
+        };
+        // Streams that reach the age cap together queue up; one still waiting at the
+        // deadline reopens rather than outlive the ingress cap.
+        const queueDeadline = setTimeout(fallBack, HANDOFF_QUEUE_DEADLINE_MS);
+        await inHandoffQueue(async () => {
+          clearTimeout(queueDeadline);
+          if (old.signal.aborted) return;
+          // A window opened while this handoff waited its turn: keep the old stream.
+          if (rateLimitWaitMs() > 0) {
+            rateLimited = true;
+            return;
+          }
+          // The overlap holds an extra origin-wide slot. Never evict one for it.
+          const slot = await getStreamSlotManager().tryAcquire();
+          if (slot === null) return fallBack();
+          const next = new AbortController();
+          // Tied to the old attempt, and through it to the binding, until adopted.
+          const abortNext = (): void => next.abort();
+          old.signal.addEventListener("abort", abortNext, { once: true });
+          const readyDeadline = setTimeout(abortNext, HANDOFF_READY_TIMEOUT_MS);
+          let frames: SseFrameReader | null = null;
+          // The replacement's bytes, untouched, for the reconnect if continuity is unproven.
+          let untouched: ReadableStream<Uint8Array> | null = null;
+          let adopted = false;
+          let carriedOn = false;
+          try {
+            if (old.signal.aborted) return;
+            const idle = presenceIdle.idleNow();
+            const host = getSessionHost(id);
+            let res: Response;
+            try {
+              res = await openSessionStream(id, next.signal, { idle });
+            } catch {
+              return fallBack();
+            }
+            if (old.signal.aborted) {
+              void res.body?.cancel().catch(() => {});
+              return;
+            }
+            if (res.status === 429) {
+              // Keep the old stream. The 429 opened the page's rate-limit window,
+              // which the retry waits out.
+              void res.body?.cancel().catch(() => {});
+              rateLimited = true;
+              return;
+            }
+            const contentType = res.headers.get("content-type") ?? "";
+            if (!res.ok || !res.body || !contentType.toLowerCase().includes("text/event-stream")) {
+              void res.body?.cancel().catch(() => {});
+              return fallBack();
+            }
+            const [probe, rest] = res.body.tee();
+            untouched = rest;
+            frames = new SseFrameReader(
+              withStallGuard(probe, {
+                onActivity: () => {
+                  if (attempt === next) streamAttemptActivity.set(next, Date.now());
+                },
+                onStall: () =>
+                  console.warn(
+                    `Session ${id}: no stream bytes in ${SSE_STALL_TIMEOUT_MS} ms; reconnecting`,
+                  ),
+              }),
+            );
+            const first = await readJoinedPosition(frames, next.signal);
+            clearTimeout(readyDeadline);
+            // No first frame: the replacement is dead, so reopen.
+            if (first === null) return fallBack();
+            const joined = first.position;
+            // Switch where the old stream stands once it has delivered the replacement's
+            // joining position in full (see `streamHandoff`).
+            const outcome =
+              joined === null
+                ? "unusable"
+                : await live.switchAt(joined, frames, HANDOFF_CATCHUP_TIMEOUT_MS, next.signal);
+            if (old.signal.aborted) return;
+            // No position, or another topic's: both connections may carry events the pump
+            // can't tell apart, so reopen.
+            if (outcome === "unusable") return fallBack();
+            if (outcome === "behind") {
+              // The old stream never got there, so the replacement holds nothing it delivered:
+              // it becomes the reconnect's stream, read from its first byte, so the full
+              // catch-up runs on it and nothing reopens.
+              carried = {
+                response: new Response(untouched, {
+                  status: res.status,
+                  statusText: res.statusText,
+                  headers: res.headers,
+                }),
+                attempt: next,
+                idle,
+                host,
+              };
+              carriedOn = true;
+              old.signal.removeEventListener("abort", abortNext);
+              frames.cancel();
+              old.abort();
+              return;
+            }
+            // Switched: the old stream delivered everything before the replacement joined.
+            void untouched.cancel().catch(() => {});
+            untouched = null;
+            old.signal.removeEventListener("abort", abortNext);
+            adopted = true;
+            attempt = next;
+            liveAttempt = next;
+            streamAttemptActivity.delete(old);
+            streamAttemptActivity.set(next, Date.now());
+            openedHost = host;
+            previousStreamEpoch = res.headers.get("x-omnigent-stream-epoch");
+            if (maxAgeTimer !== null) clearTimeout(maxAgeTimer);
+            maxAgeTimer = setTimeout(recycle, SSE_MAX_STREAM_AGE_MS);
+            presenceIdle.noteReported(idle);
+            // The stream stays open throughout; an open Tasks tab still re-syncs its journal.
+            noteSessionStreamOpen(id, true);
+            noteSessionStreamClosed(id);
+            old.abort();
+            // Nothing was missed, so no items or turn catch-up; re-read only what
+            // no stream event signals.
+            void refreshUnsignalledState(id, set, get).catch((err: unknown) =>
+              console.warn(`Session ${id}: refresh after a stream handoff failed`, err),
+            );
+            // Past the joining position the replacement's snapshot was dropped. Its prompt to
+            // refetch the changed files is the one part a live stream may not repeat.
+            if (outcome === "past") scheduleWorkspaceFilesystemInvalidation(id);
+            stalePresence = presenceIdle.idleNow() !== idle;
+          } finally {
+            clearTimeout(readyDeadline);
+            old.signal.removeEventListener("abort", abortNext);
+            if (!carriedOn) {
+              void untouched?.cancel().catch(() => {});
+              if (!adopted) {
+                frames?.cancel();
+                next.abort();
+              }
+            }
+            void slot.release();
+          }
+        });
+        if (rateLimited && !old.signal.aborted) {
+          // Floored, so a refusal that opened no window can't spin.
+          recycleRetry = setTimeout(recycle, Math.max(rateLimitWaitMs(), RATE_LIMIT_BASE_MS));
+        }
+        return stalePresence;
+      };
+
+      // A planned recycle: the age cap, or a presence flip.
+      const recycle = (): void => {
+        if (recycleRetry !== null) {
+          clearTimeout(recycleRetry);
+          recycleRetry = null;
+        }
+        // An ended stream is the reconnect loop's; one handoff at a time.
+        if (attempt.signal.aborted || handoff !== null) return;
+        // Not open yet, or a server without stream positions: abort and reopen.
+        if (splice?.position == null) {
+          attempt.abort();
+          return;
+        }
+        const old = attempt;
+        handoff = handOff()
+          .catch(() => {
+            // An unexpected failure before the replacement took over: reopen instead.
+            if (attempt === old && !old.signal.aborted) old.abort();
+            return false;
+          })
+          .then((stalePresence) => {
+            handoff = null;
+            if (stalePresence) recycle();
+          });
+      };
+      presenceRecycles.add(recycle);
       try {
-        const idle = presenceIdle.idleNow();
+        const idle = reuse?.idle ?? presenceIdle.idleNow();
         let streamRes: Response;
         try {
-          streamRes = await openSessionStream(id, attempt.signal, { idle });
+          streamRes = reuse?.response ?? (await openSessionStream(id, attempt.signal, { idle }));
         } catch (err) {
           if (err instanceof Error && err.name === "AbortError") {
             if (controller.signal.aborted || isConversationDisposed(id)) break;
@@ -8297,7 +8624,7 @@ export async function startStreamPump(
         nonSseAnswersSince = null;
         presenceIdle.noteReported(idle);
         streamAttemptActivity.set(attempt, Date.now());
-        maxAgeTimer = setTimeout(() => attempt.abort(), SSE_MAX_STREAM_AGE_MS);
+        maxAgeTimer = setTimeout(recycle, SSE_MAX_STREAM_AGE_MS);
         if (reconnecting) {
           if (previousStreamEpoch === null || streamEpoch === null) {
             nativePreviewBaselines.clear();
@@ -8331,20 +8658,23 @@ export async function startStreamPump(
         // reconcile resupplies whatever committed during the dead window —
         // without it the pump blocks in read() forever and the transcript
         // silently freezes until a page reload.
+        const opened = attempt;
         const guardedBody = withStallGuard(streamRes.body, {
           onActivity: () => {
-            streamAttemptActivity.set(attempt, Date.now());
+            if (attempt === opened) streamAttemptActivity.set(opened, Date.now());
           },
           onStall: () =>
             console.warn(
               `Session ${id}: no stream bytes in ${SSE_STALL_TIMEOUT_MS} ms; reconnecting`,
             ),
         });
+        // Whole frames, so a planned handoff can splice in a replacement connection.
+        splice = new SpliceableSseBody(new SseFrameReader(guardedBody));
         // Start the pump, then reconcile the snapshot concurrently (race-safe
         // via itemId dedup) — mirrors bindStream's stream-then-snapshot order.
         const pumpPromise = pumpStreamEvents(
           id,
-          guardedBody,
+          splice.body,
           controller,
           set,
           get,
@@ -8381,13 +8711,22 @@ export async function startStreamPump(
       } finally {
         if (streamOpened) noteSessionStreamClosed(id);
         if (maxAgeTimer !== null) clearTimeout(maxAgeTimer);
+        if (recycleRetry !== null) clearTimeout(recycleRetry);
         liveAttempt = null;
         controller.signal.removeEventListener("abort", onOuterAbort);
-        presenceAttemptControllers.delete(attempt);
+        presenceRecycles.delete(recycle);
         streamAttemptActivity.delete(attempt);
+        // Ends a handoff still in flight: its replacement is tied to this attempt.
+        attempt.abort();
       }
     }
   } finally {
+    // A replacement carried past the loop's end (teardown) closes with it.
+    const leftover = takeCarried();
+    if (leftover !== null) {
+      leftover.attempt.abort();
+      void leftover.response.body?.cancel().catch(() => {});
+    }
     unsubscribeHost?.();
     stopStatusReconcile();
     clearCatchupTimers();
