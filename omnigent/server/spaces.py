@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import itertools
 import json
 import time
 from collections.abc import Callable, Sequence
@@ -253,7 +254,7 @@ class _OwnerDecision:
     # The space was just acquired and is inside its grace period: served uncached.
     warming: bool = False
     # The grace period is over: the space's cache is reset and caught up before this request.
-    catch_up: Callable[[str], None] | None = None
+    catch_up: Callable[[str], bool] | None = None
 
 
 # How long a socket waits after a change before it sends the frame, so a burst is one frame.
@@ -386,8 +387,11 @@ class _SpaceRoute(APIRoute):
                 if decision.unknown and request.method not in {"GET", "HEAD"}:
                     if not (request.url.path.endswith("/rpc")):
                         raise _ownership_unknown()
+                cache_for_request = decision.cache
                 if decision.catch_up is not None and space_id is not None:
-                    await asyncio.to_thread(decision.catch_up, space_id)
+                    if not await asyncio.to_thread(decision.catch_up, space_id):
+                        # Ownership changed during the catch-up: read the store this time.
+                        cache_for_request = None
                 if decision.drop is not None and space_id is not None:
                     # Off the loop: the drop waits for the cache lock, which workers hold.
                     await asyncio.to_thread(decision.drop, space_id)
@@ -398,11 +402,16 @@ class _SpaceRoute(APIRoute):
                         400,
                         details={"routing_key": decision.routing_key},
                     )
-                request.state.space_owner_cache = decision.cache
+                request.state.space_owner_cache = cache_for_request
                 request.state.space_owner_unknown = decision.unknown
                 try:
                     response = await original(request)
                 finally:
+                    # The request's worker may still be writing if this task was cancelled.
+                    # Wait for it, shielded from the cancellation, before the cache is cleaned.
+                    work = getattr(request.state, "space_work", None)
+                    if work is not None and not work.done():
+                        await asyncio.wait({work})
                     # An uncached request may have changed the space under a cached read that
                     # started meanwhile; drop what that read may fill once the write is done.
                     watched = decision.watched
@@ -532,9 +541,11 @@ def create_spaces_router(
     inflight_snapshots: dict[tuple[Any, ...], asyncio.Task[Any]] = {}
     ownership.on_lost(lambda space_id: hub.close_space(space_id, CLOSE_MOVED))
     # Spaces acquired recently, with when; and those whose grace ended and are catching up.
-    acquired_at: dict[str, float] = {}
+    # A generation per acquisition: a catch-up clears only the acquisition it was started for.
+    acquired_at: dict[str, tuple[int, float]] = {}
+    generations = itertools.count(1)
     clock = time.monotonic
-    catching_up: set[str] = set()
+    catching_up: dict[str, int] = {}
 
     def _forget_acquisition(space_id: str) -> None:
         acquired_at.pop(space_id, None)
@@ -563,17 +574,23 @@ def create_spaces_router(
         acquired = acquired_at.get(space_id)
         if acquired is None:
             return _OwnerDecision(cache=owner_cache)
-        if clock() - acquired < owner_grace_seconds or space_id in catching_up:
+        generation, since = acquired
+        if clock() - since < owner_grace_seconds or space_id in catching_up:
             return _OwnerDecision(drop=dropping, watched=owner_cache, warming=True)
-        catching_up.add(space_id)
+        catching_up[space_id] = generation
         # The catch-up runs before the handler, which then reads through the loaded cache.
-        return _OwnerDecision(cache=owner_cache, catch_up=_catch_up)
+        return _OwnerDecision(
+            cache=owner_cache, catch_up=lambda sid, gen=generation: _catch_up(sid, gen)
+        )
 
     def _owner_gate(request: Request, space_id: str | None) -> _OwnerDecision:
         return _decide(space_owner_cache_enabled(request.app.state), space_id)
 
-    def _catch_up(space_id: str) -> None:
-        """Reset a newly owned space's cache and read its change log once to catch late writes."""
+    def _catch_up(space_id: str, generation: int) -> bool:
+        """Reset a newly owned space's cache and read its change log once to catch late writes.
+
+        :returns: Whether this acquisition is still the current one. Only then is the cache used.
+        """
         try:
             owner_cache.drop_space(space_id)
             with contextlib.suppress(StoreError):
@@ -581,11 +598,16 @@ def create_spaces_router(
                     ChangeLog.current_bucket()
                 )
         finally:
-            acquired_at.pop(space_id, None)
-            catching_up.discard(space_id)
+            if catching_up.get(space_id) == generation:
+                del catching_up[space_id]
+        current = acquired_at.get(space_id)
+        if current is None or current[0] != generation:
+            return False
+        del acquired_at[space_id]
+        return True
 
     def _on_acquired(space_id: str) -> None:
-        acquired_at[space_id] = clock()
+        acquired_at[space_id] = (next(generations), clock())
         owner_cache.drop_space(space_id)
 
     ownership.on_acquired(_on_acquired)
@@ -689,7 +711,10 @@ def create_spaces_router(
             )
             return operation(service)
 
-        return await asyncio.to_thread(call)
+        work = asyncio.ensure_future(asyncio.to_thread(call))
+        request.state.space_work = work
+        # Shielded: a cancelled request leaves its write to finish, and the guard waits for it.
+        return await asyncio.shield(work)
 
     def _json(value: Any, status_code: int = 200) -> JSONResponse:
         return JSONResponse(value, status_code=status_code, headers=_NO_STORE)

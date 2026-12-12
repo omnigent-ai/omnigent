@@ -404,3 +404,41 @@ def test_writes_that_arrive_during_a_flush_share_the_next_one_and_run_together()
         thread.join(timeout=10)
 
     assert sorted(results) == ["a", "b"]
+
+
+def test_an_insert_after_evicting_a_spaces_last_entry_stays_reachable(
+    scope: LocalSpaceFiles,
+) -> None:
+    for name in ("a", "b"):
+        _write(scope, f"data/cards/{name}.json", {"name": name, "pad": "x" * 100})
+    unit = _one_entry_bytes(scope, "data/cards/a.json")
+    # One entry per space fits, so the second read evicts the space's only other entry.
+    cache = _cache(max_bytes=10 * unit, per_space_bytes=unit + 1)
+    files = cache.files(CountingFiles(scope), SPACE, SHARED)
+    files.read_json("data/cards/a.json")
+    files.read_json("data/cards/b.json")
+
+    counting = CountingFiles(scope)
+    again = cache.files(counting, SPACE, SHARED)
+    assert again.read_json("data/cards/b.json")["name"] == "b"
+    assert counting.reads == 0
+    cache.drop_space(SPACE)
+    assert cache.cached_bytes() == 0
+
+
+def test_a_global_eviction_of_a_spaces_last_entry_keeps_later_entries_reachable(
+    scope: LocalSpaceFiles,
+) -> None:
+    other = "b" * 32
+    for name in ("a", "b"):
+        _write(scope, f"data/cards/{name}.json", {"name": name, "pad": "x" * 100})
+    unit = _one_entry_bytes(scope, "data/cards/a.json")
+    cache = _cache(max_bytes=unit + 1, per_space_bytes=10 * unit)
+    cache.files(CountingFiles(scope), SPACE, SHARED).read_json("data/cards/a.json")
+    cache.files(CountingFiles(scope), other, SHARED).read_json("data/cards/a.json")
+
+    counting = CountingFiles(scope)
+    assert cache.files(counting, other, SHARED).read_json("data/cards/a.json")["name"] == "a"
+    assert counting.reads == 0
+    cache.drop_space(other)
+    assert cache.cached_bytes() == 0

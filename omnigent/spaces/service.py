@@ -891,6 +891,11 @@ class SpaceService:
         that covers its publication, revisions and bookkeeping as well as its data."""
         return self._cached(space, self.store.space_files(space.id), "shared")
 
+    def _forget_deleted(self, space_id: str) -> None:
+        """Drop the owner cache's state for a space this request deleted."""
+        if self._cache is not None:
+            self._cache.drop_space(space_id)
+
     def _cached(self, space: Space, files: SpaceFiles, scope: str) -> SpaceFiles:
         if self._cache is None:
             return files
@@ -1452,6 +1457,7 @@ class SpaceService:
                 return {"id": app_id, "deleted": False}
             self.access.forget(space.id)
             self.store.delete(space.id)
+            self._forget_deleted(space.id)
         self._forget_own(space.id)
         return {"id": app_id, "deleted": True}
 
@@ -1463,8 +1469,7 @@ class SpaceService:
         # than grant rows for a space that's already gone.
         self.access.forget(space.id)
         self.store.delete(space.id)
-        if self._cache is not None:
-            self._cache.drop_space(space.id)
+        self._forget_deleted(space.id)
         # The deleter's own folder for it now; everyone else's the next time they ask for it.
         self._forget_own(space.id)
         return {"id": app_id, "deleted": True}
