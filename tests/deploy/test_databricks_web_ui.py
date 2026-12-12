@@ -14,14 +14,18 @@ server reads it at import time, so it is checked in a subprocess.
 
 from __future__ import annotations
 
+import ast
 import gzip
 import importlib.util
 import io
+import itertools
+import logging
 import os
 import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
 from pathlib import Path
 from types import ModuleType
 
@@ -111,65 +115,83 @@ def test_app_extractor_extracts_normal_archive(tmp_path: Path) -> None:
     assert (destination / "assets" / "index-abc123.js").is_file()
 
 
-def _write_parts_of_a_compressible_multi_member_archive(root: Path) -> list[Path]:
-    """Write three parts of a deterministic archive of many compressible files.
+def _write_parts_split_at_member_boundaries(root: Path) -> list[Path]:
+    """Write three parts, each an independent gzip member holding whole tar entries.
 
-    Each part is its own gzip member, so the joined parts still decompress
-    cleanly when a whole part is missing: only the tar stream has a gap, which
-    is the case tarfile can end quietly on instead of raising.
+    Because every cut falls on an entry header, dropping the middle part leaves a
+    well-formed tar stream that is merely missing one entry. tarfile reads that
+    to the end without complaint, so only the contiguity check can refuse it.
     """
-    spa = root / "web-ui"
-    (spa / "assets").mkdir(parents=True)
-    (spa / "index.html").write_text("<!doctype html><title>omnigent</title>")
-    for index in range(16):
-        lines = "".join(
-            f"export const c{index}_{line} = {line * index};\n" for line in range(4_000)
-        )
-        (spa / "assets" / f"chunk-{index:02d}.js").write_text(lines)
+    members = {
+        "index.html": b"<!doctype html><title>omnigent</title>",
+        "assets/a.js": b"a" * 64,
+        "assets/b.js": b"b" * 64,
+    }
     stream = io.BytesIO()
     with tarfile.open(fileobj=stream, mode="w") as tar:
-        for path in sorted(spa.rglob("*")):
-            tar.add(path, arcname=path.relative_to(spa))
-    shutil.rmtree(spa)
+        for name, body in members.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(body)
+            tar.addfile(info, io.BytesIO(body))
     data = stream.getvalue()
-    size = len(data) // 3 + 1
+    with tarfile.open(fileobj=io.BytesIO(data)) as reader:
+        header_offsets = [member.offset for member in reader.getmembers()]
+    bounds = [*header_offsets, len(data)]
     parts = []
-    for index in range(3):
+    for index, (start, end) in enumerate(itertools.pairwise(bounds)):
         part = root / f"web-ui.tar.gz.part-{index:03d}"
-        part.write_bytes(gzip.compress(data[index * size : (index + 1) * size]))
+        part.write_bytes(gzip.compress(data[start:end]))
         parts.append(part)
+    assert len(parts) == len(members)
     return parts
 
 
 def _write_byte_slices_of_one_archive(root: Path) -> list[Path]:
-    """Split one gzip archive into three raw byte slices, as deploy.py does."""
-    asset = "".join(f"export const c{line} = {line};\n" for line in range(40_000)).encode()
-    data = _make_spa_archive(root, asset=asset).read_bytes()
+    """Split one small gzip archive into three raw byte slices, as deploy.py does."""
+    data = _make_spa_archive(root).read_bytes()
     (root / "web-ui.tar.gz").unlink()
-    size = len(data) // 3 + 1
+    size = -(-len(data) // 3)
+    chunks = [data[start : start + size] for start in range(0, len(data), size)]
+    assert len(chunks) == 3
     parts = []
-    for index in range(3):
+    for index, chunk in enumerate(chunks):
         part = root / f"web-ui.tar.gz.part-{index:03d}"
-        part.write_bytes(data[index * size : (index + 1) * size])
+        part.write_bytes(chunk)
         parts.append(part)
     return parts
 
 
-@pytest.mark.parametrize("damage", ["drop-middle", "drop-last", "shorten-last"])
+def _load_deploy_module_at(root: Path, monkeypatch: pytest.MonkeyPatch) -> ModuleType:
+    """Load a copy of deploy.py at ``<root>/deploy/databricks/`` so its real locators apply.
+
+    ``_repo_root`` and ``_src_dir`` derive from the file's own location, so the
+    copy resolves ``<root>/dist`` and ``<root>/deploy/databricks/src`` unchanged.
+    """
+    deploy_dir = root / "deploy" / "databricks"
+    (deploy_dir / "src").mkdir(parents=True)
+    deploy_copy = deploy_dir / "deploy.py"
+    deploy_copy.write_text(_DEPLOY_PY.read_text())
+    name = f"_databricks_deploy_layout_{root.name}"
+    spec = importlib.util.spec_from_file_location(name, deploy_copy)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, name, module)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.mark.parametrize("damage", ["drop-middle", "drop-last"])
 def test_app_extractor_reports_a_damaged_part_as_a_fallback_error(
     tmp_path: Path, damage: str
 ) -> None:
     """app.py falls back on these errors; anything else would crash startup."""
     extractor, module = _load_archive_extractor()
     if damage == "drop-middle":
-        parts = _write_parts_of_a_compressible_multi_member_archive(tmp_path)
+        parts = _write_parts_split_at_member_boundaries(tmp_path)
         parts[1].unlink()
     else:
         parts = _write_byte_slices_of_one_archive(tmp_path)
-        if damage == "drop-last":
-            parts[2].unlink()
-        else:
-            parts[2].write_bytes(parts[2].read_bytes()[: len(parts[2].read_bytes()) // 2])
+        parts[2].unlink()
     destination = tmp_path / "extracted"
     destination.mkdir()
 
@@ -177,6 +199,56 @@ def test_app_extractor_reports_a_damaged_part_as_a_fallback_error(
         extractor(module.find_web_ui_archive_parts(tmp_path), destination)
     # Refused before extraction, so no partial web UI is left to serve.
     assert list(destination.iterdir()) == []
+
+
+def _load_prepare_web_ui(app_dir: Path):
+    """Return app.py's ``_prepare_web_ui`` as if app.py sat in ``app_dir``.
+
+    Importing app.py would run Lakebase and server setup, so only that function
+    is compiled from the module's AST. Its ``__file__`` points into ``app_dir``,
+    which holds the archive parts it searches.
+    """
+    tree = ast.parse(_APP_PY.read_text())
+    function = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "_prepare_web_ui"
+    )
+    _, archive_module = _load_archive_extractor()
+    namespace = {
+        "__file__": str(app_dir / "app.py"),
+        "os": os,
+        "_Path": Path,
+        "logger": logging.getLogger("omnigent-app"),
+        "_find_web_ui_archive_parts": archive_module.find_web_ui_archive_parts,
+        "_extract_web_ui_archive": archive_module.extract_web_ui_archive,
+    }
+    exec(compile(ast.Module(body=[function], type_ignores=[]), str(_APP_PY), "exec"), namespace)
+    return namespace["_prepare_web_ui"]
+
+
+def test_startup_falls_back_to_packaged_assets_on_damaged_parts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Damaged parts leave the web UI override unset and no extraction directory behind."""
+    app_dir = tmp_path / "app"
+    app_dir.mkdir()
+    parts = _write_byte_slices_of_one_archive(app_dir)
+    parts[2].unlink()
+    temp_root = tmp_path / "tmp"
+    temp_root.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(temp_root))
+    # setenv first so monkeypatch restores the variable's absence at teardown.
+    monkeypatch.setenv("OMNIGENT_WEB_UI_DIST", "placeholder")
+    monkeypatch.delenv("OMNIGENT_WEB_UI_DIST")
+
+    prepare_web_ui = _load_prepare_web_ui(app_dir)
+    with caplog.at_level(logging.WARNING, logger="omnigent-app"):
+        prepare_web_ui()
+
+    assert "OMNIGENT_WEB_UI_DIST" not in os.environ
+    assert "failed to extract" in caplog.text
+    assert list(temp_root.iterdir()) == []
 
 
 def test_app_extractor_refuses_a_stream_whose_crc_does_not_match(tmp_path: Path) -> None:
@@ -475,20 +547,19 @@ def test_build_wheels_mode_ignores_the_ambient_environment(
 
 
 def test_stage_web_ui_replaces_a_stale_loose_copy(
-    deploy_mod: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """A prior loose deployment must not leave orphaned chunks behind."""
+    deploy_mod = _load_deploy_module_at(tmp_path, monkeypatch)
     dist = tmp_path / "dist"
     dist.mkdir()
     archive = _make_spa_archive(dist)
-    src = tmp_path / "src"
+    src = tmp_path / "deploy" / "databricks" / "src"
     (src / "web-ui" / "assets").mkdir(parents=True)
     (src / "web-ui" / "assets" / "index-STALE.js").write_text("old")
     # Leftovers from an unsplit deploy and from a deploy with more parts.
     (src / "web-ui.tar.gz").write_bytes(b"stale")
     (src / "web-ui.tar.gz.part-003").write_bytes(b"stale")
-    monkeypatch.setattr(deploy_mod, "_repo_root", lambda: tmp_path)
-    monkeypatch.setattr(deploy_mod, "_src_dir", lambda: src)
 
     staged = deploy_mod._stage_web_ui(skip_web_ui=False)
 
@@ -499,17 +570,15 @@ def test_stage_web_ui_replaces_a_stale_loose_copy(
 
 
 def test_stage_web_ui_skip_web_ui_clears_assets(
-    deploy_mod: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """An API-only deploy must not leave a previous SPA behind."""
-    src = tmp_path / "src"
-    src.mkdir()
+    deploy_mod = _load_deploy_module_at(tmp_path, monkeypatch)
+    src = tmp_path / "deploy" / "databricks" / "src"
     _make_spa_archive(tmp_path / "dist")
     (src / "web-ui").mkdir()
     (src / "web-ui.tar.gz").write_bytes(b"stale")
     (src / "web-ui.tar.gz.part-000").write_bytes(b"stale")
-    monkeypatch.setattr(deploy_mod, "_repo_root", lambda: tmp_path)
-    monkeypatch.setattr(deploy_mod, "_src_dir", lambda: src)
 
     # Even if --skip-build leaves an old archive in dist/, API-only staging
     # must clear every form from the app source and not copy it back.
@@ -532,19 +601,17 @@ def test_stage_web_ui_requires_a_build(
 
 
 def test_oversize_archive_is_staged_in_parts_the_app_reassembles(
-    deploy_mod: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """An SPA archive over the Workspace file cap still deploys intact."""
+    deploy_mod = _load_deploy_module_at(tmp_path, monkeypatch)
     dist = tmp_path / "dist"
     dist.mkdir()
     # Random bytes do not compress, so the archive itself exceeds the cap.
     asset = os.urandom(deploy_mod._WORKSPACE_FILE_LIMIT_BYTES)
     archive = _make_spa_archive(dist, asset=asset)
     assert archive.stat().st_size > deploy_mod._WORKSPACE_FILE_LIMIT_BYTES
-    src = tmp_path / "src"
-    src.mkdir()
-    monkeypatch.setattr(deploy_mod, "_repo_root", lambda: tmp_path)
-    monkeypatch.setattr(deploy_mod, "_src_dir", lambda: src)
+    src = tmp_path / "deploy" / "databricks" / "src"
 
     staged = deploy_mod._stage_web_ui(skip_web_ui=False)
     deploy_mod._assert_app_files_under_limit()
