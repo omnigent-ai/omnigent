@@ -4295,11 +4295,15 @@ function NewChatLandingContent({
   const modelCatalogLookupEnabled = sandboxSelected
     ? sandboxPreviewEnabled && sandboxInferenceConfigured
     : selectedNativeHarness !== null && canLoadHostModels(selectedNativeHarness);
+  // The host answered "still checking": the catalog is loading, not unavailable.
+  const hostStillCheckingModels =
+    pickerModelsError instanceof HostModelCatalogUnavailable &&
+    pickerModelsError.status === "pending";
   const modelCatalogAvailability: ModelCatalogAvailability | undefined =
     harnessTriggerDetails.some((row) => row.label === "Model") && !routingOn
       ? pickerModelOptions.length > 0
         ? "available"
-        : !modelCatalogLookupEnabled || pickerModelsLoading
+        : !modelCatalogLookupEnabled || pickerModelsLoading || hostStillCheckingModels
           ? "unknown"
           : "unavailable"
       : undefined;
