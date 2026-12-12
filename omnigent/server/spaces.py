@@ -358,6 +358,7 @@ def create_spaces_router(
     """
     ownership = space_ownership or SingleProcessOwnership()
     owner_cache = SpaceCache()
+    ownership.on_lost(owner_cache.drop_space)
 
     def _owner_gate(request: Request, space_id: str | None) -> SpaceCache | None:
         """The owner cache for a space request, or ``None``.

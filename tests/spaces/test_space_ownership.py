@@ -28,3 +28,19 @@ def test_the_same_space_in_two_workspaces_routes_apart() -> None:
 
 def test_a_single_process_owns_every_space() -> None:
     assert SingleProcessOwnership().owns("a" * 32) is True
+
+
+def test_losing_a_space_notifies_every_listener_and_a_failing_one_does_not_stop_the_rest() -> None:
+    provider = SingleProcessOwnership()
+    seen: list[str] = []
+
+    def broken(space_id: str) -> None:
+        raise RuntimeError("listener failure")
+
+    provider.on_lost(broken)
+    unsubscribe = provider.on_lost(seen.append)
+    provider.notify_lost("a" * 32)
+    unsubscribe()
+    provider.notify_lost("b" * 32)
+
+    assert seen == ["a" * 32]

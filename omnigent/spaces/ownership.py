@@ -14,7 +14,11 @@ override :meth:`SpaceOwnership.routing_key` to match its own router.
 from __future__ import annotations
 
 import hashlib
+import logging
 from abc import ABC, abstractmethod
+from collections.abc import Callable
+
+_logger = logging.getLogger(__name__)
 
 __all__ = [
     "ROUTING_KEY_LENGTH",
@@ -37,7 +41,37 @@ def routing_key(workspace_id: int | str | None, space_id: str) -> str:
 
 
 class SpaceOwnership(ABC):
-    """Answers whether this server process owns a space."""
+    """Answers whether this server process owns a space.
+
+    A provider that learns a space has moved away from this process calls :meth:`notify_lost`.
+    Listeners (the owner cache, the push hub) then drop the space's state.
+    """
+
+    def _listeners(self) -> list[Callable[[str], None]]:
+        # Lazy, so a subclass that does not call super().__init__() still works.
+        listeners: list[Callable[[str], None]] | None = self.__dict__.get("_lost_listeners")
+        if listeners is None:
+            listeners = self.__dict__["_lost_listeners"] = []
+        return listeners
+
+    def on_lost(self, listener: Callable[[str], None]) -> Callable[[], None]:
+        """Call *listener* with a space ID when this process loses it; returns an unsubscribe."""
+        listeners = self._listeners()
+        listeners.append(listener)
+
+        def unsubscribe() -> None:
+            if listener in listeners:
+                listeners.remove(listener)
+
+        return unsubscribe
+
+    def notify_lost(self, space_id: str) -> None:
+        """Tell the listeners that this process no longer owns *space_id*."""
+        for listener in list(self._listeners()):
+            try:
+                listener(space_id)
+            except Exception:
+                _logger.exception("space ownership listener failed")
 
     @abstractmethod
     def owns(self, space_id: str) -> bool | None:
