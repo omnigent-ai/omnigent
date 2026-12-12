@@ -2352,12 +2352,9 @@ function AppShellImpl() {
         peekDismissTimer.current = null;
       }
     };
-    // Anything the peek card legitimately spawns outside its own subtree (Radix
-    // menus, tooltips, dialogs) must not count as "outside", or opening a row's
-    // context menu would dismiss the card under it. Both peek triggers count as
-    // inside too: while the card's entry animation keeps it click-through, the
-    // pointer still rests on the chat-header toggle beneath it, and a wobble
-    // there must not arm the dismiss timer.
+    // Portaled Radix content (menus, tooltips, dialogs) and both peek triggers
+    // count as inside, so opening a row's menu or a wobble on the toggle that
+    // armed the card doesn't dismiss it.
     const insidePeekSurface = (target: EventTarget | null) => {
       if (!(target instanceof Element)) return false;
       return !!target.closest(
