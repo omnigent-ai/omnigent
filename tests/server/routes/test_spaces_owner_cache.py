@@ -33,6 +33,14 @@ from tests.spaces.grant_store import SpaceGrantStore
 pytestmark = pytest.mark.asyncio
 
 
+@pytest.fixture(autouse=True)
+def _no_flag_warmup(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Most cases exercise the cache right after the flag is on; the warm-up has its own test.
+    from omnigent.server import spaces as spaces_routes
+
+    monkeypatch.setattr(spaces_routes, "SPACE_OWNER_FLAG_WARMUP_SECONDS", 0.0)
+
+
 @pytest.fixture()
 def stores(db_uri: str, tmp_path: Path) -> SimpleNamespace:
     permissions = SpaceGrantStore(db_uri)
@@ -563,3 +571,37 @@ async def test_an_old_catch_up_does_not_end_a_newer_acquisitions_grace_period(
         )
 
     assert cached == []  # the new acquisition is still inside its own grace period
+
+
+async def test_the_cache_is_not_served_until_the_flag_has_been_on_for_the_warm_up(
+    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.stores.space_store import cache as cache_module
+
+    real_monotonic = time.monotonic
+    offset = [0.0]
+    monkeypatch.setattr(time, "monotonic", lambda: real_monotonic() + offset[0])
+    monkeypatch.setattr("omnigent.server.spaces.SPACE_OWNER_FLAG_WARMUP_SECONDS", 300.0)
+    owner = _Ownership(True)
+    app = _app(stores, tmp_path, features="spaces,space_owner_cache", ownership=owner)
+    cached: list[str] = []
+    original_files = cache_module.SpaceCache.files
+
+    def spy(self, inner, space_id, scope):  # type: ignore[no-untyped-def]
+        cached.append(space_id)
+        return original_files(self, inner, space_id, scope)
+
+    monkeypatch.setattr(cache_module.SpaceCache, "files", spy)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        space = await _published(client)
+        cached.clear()
+        await client.post(
+            f"/v1/spaces/{space['id']}/rpc", json=_rpc(space, "list"), headers=_as(ALICE)
+        )
+        assert cached == []  # just turned on: not yet warm
+        offset[0] += 301
+        await client.post(
+            f"/v1/spaces/{space['id']}/rpc", json=_rpc(space, "list"), headers=_as(ALICE)
+        )
+        assert cached and set(cached) == {space["id"]}
