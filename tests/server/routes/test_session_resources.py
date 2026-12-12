@@ -1068,21 +1068,18 @@ async def test_native_subagent_terminal_boot_failure_wakes_parent(
 
 
 @pytest.mark.asyncio
-async def test_native_subagent_terminal_boot_failure_surfaces_unreachable_runner(
+async def test_native_subagent_terminal_boot_failure_answers_rejected_when_the_wake_cannot_land(
     client: httpx.AsyncClient,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """
-    The parent-wake forward must fail loud if the runner is unreachable.
+    A boot failure answers with its rejected turn even when the parent-wake forward can't land.
 
-    The forward reuses ``_require_external_status_forward``: dropping
-    the failed edge silently would strand the parent waiting forever,
-    so a forward that does not land surfaces a 503 to the caller
-    instead of a misleading 202. Here the terminal-ensure POST fails
-    definitively (so the failure branch runs), and the subsequent
-    status-forward POST raises a transport error (no runner reachable).
-
-    This fails if the forward is best-effort (swallowed) rather than
-    required: the route would return 202 with the parent never woken.
+    The message is already stored as a failed turn when the forward runs, so a 503 would only
+    invite the sender to resend it, and each resend would store it again. Here the
+    terminal-ensure POST fails definitively (so the failure branch runs), and the
+    status-forward POST raises a transport error (no runner reachable). The forward is still
+    attempted, and its failure is logged.
     """
     fake_runner = _FakeRunnerClient(
         responses={
@@ -1134,9 +1131,10 @@ async def test_native_subagent_terminal_boot_failure_surfaces_unreachable_runner
         },
     )
 
-    # 503 RUNNER_UNAVAILABLE: the required parent-wake forward could not
-    # be delivered, so the route must not pretend the message landed.
-    assert resp.status_code == 503, resp.text
+    # The message was consumed into a failed turn, and the answer says so.
+    assert resp.status_code == 202, resp.text
+    assert resp.json()["rejected"] is True
+    assert "wasn't told" in caplog.text
     # The forward was attempted on the child's events endpoint.
     assert (
         fake_runner.post_json_calls[-1][0]

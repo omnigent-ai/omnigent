@@ -14635,8 +14635,8 @@ async def test_native_message_to_gone_runner_still_persisted_when_recoverable(
 
     resp = await _post_native_message(client, sid)
     assert "No host can restart" not in resp.text
-    # A sub-agent's send also tries to wake its runner-less parent, which answers 503.
-    assert resp.status_code == (503 if case == "sub_agent" else 202), resp.text
+    # A sub-agent's parent can't be woken either; its recorded turn is still acknowledged.
+    assert resp.status_code == 202, resp.text
     items = (await client.get(f"/v1/sessions/{sid}/items")).json()["data"]
     errors = [i for i in items if i["type"] == "error"]
     assert len(errors) == 1, items
