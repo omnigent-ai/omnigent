@@ -7,12 +7,8 @@ from dataclasses import dataclass
 
 from omnigent.errors import ErrorCategory, ErrorImpact, ErrorPhase, OmnigentError
 
-# Provider ``exc.code`` / ``exc.body.error.code`` values that signal
-# a context-window overflow.  Currently OpenAI-origin codes; add
-# Anthropic / Gemini / other codes here as their SDKs start stamping
-# structured codes on exceptions (today they embed the signal in the
-# error *message*, which ``llm_retry.classify_llm_error`` handles
-# separately via regex).
+# Structured provider codes (``exc.code`` / ``exc.body.error.code``) for context
+# overflow; message-only providers use detectors like detect_gemini_token_overflow.
 CONTEXT_EXCEEDED_CODES: frozenset[str] = frozenset(
     {
         # OpenAI / Databricks gateway
@@ -32,9 +28,14 @@ def is_context_length_exceeded(exc: BaseException) -> bool:
     through.  New providers only need to add their error codes to
     :data:`CONTEXT_EXCEEDED_CODES`.
 
+    Gemini reports overflow only in its message (its ``code`` is the HTTP
+    status), so each exception's text is also checked with
+    :func:`detect_gemini_token_overflow`.
+
     :param exc: The exception to inspect.
     :returns: ``True`` if any exception in the chain carries an error
-        code from :data:`CONTEXT_EXCEEDED_CODES`.
+        code from :data:`CONTEXT_EXCEEDED_CODES` or a Gemini token-limit
+        rejection message.
     """
     seen: set[int] = set()
     current: BaseException | None = exc
@@ -42,6 +43,8 @@ def is_context_length_exceeded(exc: BaseException) -> bool:
         seen.add(id(current))
         code = getattr(current, "code", None)
         if isinstance(code, str) and code in CONTEXT_EXCEEDED_CODES:
+            return True
+        if detect_gemini_token_overflow(str(current)) is not None:
             return True
         body = getattr(current, "body", None)
         if isinstance(body, dict):
@@ -127,6 +130,63 @@ def detect_request_size_overflow(message: str) -> RequestSizeOverflow | None:
     except ValueError:
         # Python caps int(str) at 4300 digits; a malformed oversized field must
         # not crash classification, so treat it as an unrecognized message.
+        return None
+
+
+# Gemini's token-limit rejection, limit first: "The input token count exceeds the
+# maximum number of tokens allowed (1048576); input token count: 1051200."
+_GEMINI_LIMIT_FIRST = re.compile(
+    r"input token count exceeds the maximum number of tokens allowed \((\d+)\)", re.IGNORECASE
+)
+_GEMINI_COUNT_AFTER_LIMIT = re.compile(r"input token count:\s*(\d+)", re.IGNORECASE)
+# Older Gemini wording, count first: "input token count (N) exceeds ... allowed (LIMIT)".
+_GEMINI_COUNT_FIRST = re.compile(
+    r"input token count \((\d+)\) exceeds the maximum number of tokens allowed \((\d+)\)",
+    re.IGNORECASE,
+)
+
+
+@dataclass(frozen=True)
+class TokenLimitOverflow:
+    """
+    A request rejected for exceeding the model's input token limit.
+
+    :param limit_tokens: The model's input token limit, e.g. ``1048576``.
+    :param request_tokens: The rejected request's token count, e.g. ``1051200``.
+    """
+
+    limit_tokens: int
+    request_tokens: int
+
+
+def detect_gemini_token_overflow(message: str) -> TokenLimitOverflow | None:
+    """Parse a Gemini input-token-limit rejection from an error *message*.
+
+    Recognizes the current limit-first wording and the older count-first one.
+
+    :param message: Error text that may embed the rejection, e.g. a raw
+        response body or ``str()`` of an SDK ``BadRequestError``.
+    :returns: The parsed token counts, or ``None`` when *message* does not match.
+    """
+    try:
+        count_first = _GEMINI_COUNT_FIRST.search(message)
+        if count_first is not None:
+            return TokenLimitOverflow(
+                limit_tokens=int(count_first.group(2)),
+                request_tokens=int(count_first.group(1)),
+            )
+        limit_first = _GEMINI_LIMIT_FIRST.search(message)
+        if limit_first is None:
+            return None
+        count = _GEMINI_COUNT_AFTER_LIMIT.search(message, limit_first.end())
+        if count is None:
+            return None
+        return TokenLimitOverflow(
+            limit_tokens=int(limit_first.group(1)),
+            request_tokens=int(count.group(1)),
+        )
+    except ValueError:
+        # int() raises ValueError past Python's 4300-digit limit; treat as no match.
         return None
 
 

@@ -86,6 +86,10 @@ Env vars read at startup:
 - ``HARNESS_OPENAI_AGENTS_REASONING_ITEM_ID_POLICY``: optional Responses
   replay policy, either ``"preserve"`` or ``"omit"``. Unset uses the
   OpenAI Agents SDK default.
+- ``HARNESS_OPENAI_AGENTS_THINKING_LEVEL``: optional Gemini thinking level
+  (``"minimal"``, ``"low"``, ``"medium"`` or ``"high"``), sent as
+  ``extra_body.google.thinking_config`` instead of a reasoning effort. Unset
+  keeps the model's default thinking.
 """
 
 from __future__ import annotations
@@ -119,6 +123,7 @@ _ENV_USE_RESPONSES = "HARNESS_OPENAI_AGENTS_USE_RESPONSES"
 _ENV_GATEWAY_BASE_URL = "HARNESS_OPENAI_AGENTS_GATEWAY_BASE_URL"
 _ENV_GATEWAY_AUTH_COMMAND = "HARNESS_OPENAI_AGENTS_GATEWAY_AUTH_COMMAND"
 _ENV_REASONING_ITEM_ID_POLICY = "HARNESS_OPENAI_AGENTS_REASONING_ITEM_ID_POLICY"
+_ENV_THINKING_LEVEL = "HARNESS_OPENAI_AGENTS_THINKING_LEVEL"
 # Direct OpenAI-compatible API key set when the agent spec declares
 # executor.auth: {type: api_key, api_key: …}. Takes precedence over
 # ambient OPENAI_API_KEY in the caller's environment.
@@ -278,6 +283,7 @@ def _build_openai_agents_sdk_executor() -> Executor:
         gateway_host=os.environ.get(_ENV_GATEWAY_HOST) or None,
         gateway_auth_command=os.environ.get(_ENV_GATEWAY_AUTH_COMMAND) or None,
         reasoning_item_id_policy=reasoning_item_id_policy,
+        thinking_level=os.environ.get(_ENV_THINKING_LEVEL) or None,
     )
 
 

@@ -13804,7 +13804,7 @@
                 "type": "null"
               }
             ],
-            "description": "The model's context window size in tokens as looked up server-side from litellm's registry (or from the `AP_CONTEXT_WINDOW_OVERRIDE` env var), e.g. `200_000`. `None` when the model is not in litellm's registry and no override is set.",
+            "description": "The model's context window size in tokens, e.g. `200_000`: the window the harness last reported, else the spec's declared window, else `omnigent.llms.context_window.get_model_context_window` (catalog, litellm, then static windows, with a 128K fallback). `None` when no model or spec is available to size it.",
             "title": "Context Window"
           },
           "cost_control_mode_override": {

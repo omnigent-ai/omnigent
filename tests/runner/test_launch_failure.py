@@ -414,6 +414,15 @@ def test_classifies_request_size_limit_wording_as_context_overflow(code: str) ->
     )
 
 
+@pytest.mark.parametrize("code", ["native_turn_error", "codex_turn_error"])
+def test_classifies_gemini_token_limit_wording_as_context_overflow(code: str) -> None:
+    message = (
+        "API Error: 400 The input token count exceeds the maximum number of tokens "
+        "allowed (1048576); input token count: 1051200."
+    )
+    assert classify_native_turn_error(code, message) == "context_length_exceeded"
+
+
 def test_request_size_rejection_displays_the_remedy_not_the_raw_body() -> None:
     assert (
         turn_error_display_message("context_length_exceeded", _REQUEST_SIZE_LIMIT_REJECTION)

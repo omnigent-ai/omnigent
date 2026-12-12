@@ -633,7 +633,8 @@ class ExecutorSpec:  # type: ignore[explicit-any]  # config: dict[str, Any] fiel
     # Populated from executor.connection or (backward compat) llm.connection.
     # None means rely on environment variable / profile defaults.
     connection: dict[str, str] | None = None
-    # Explicit context window override (input + output tokens). None = auto-detect via litellm.
+    # Explicit context window override (input + output tokens). None = auto-detect
+    # via omnigent.llms.context_window (catalog, litellm, static windows).
     context_window: int | None = None
     # Explicit executor auth. Populated from executor.auth in the YAML.
     # Takes precedence over ambient env vars and profile auto-detection.

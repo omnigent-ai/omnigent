@@ -121,6 +121,20 @@ def test_reasoning_effort_valid_value_ok() -> None:
     assert result.valid
 
 
+@pytest.mark.parametrize(("level", "valid"), [("medium", True), ("xhigh", False)])
+def test_thinking_level_is_validated_at_load(level: str, valid: bool) -> None:
+    """A bad ``thinking_level`` fails when the spec loads, not when the harness launches."""
+    spec = _minimal_spec(
+        executor=ExecutorSpec(
+            config={"harness": "openai-agents", "thinking_level": level},
+            model="openai/gpt-5.4",
+        ),
+    )
+    result = validate(spec)
+    assert result.valid is valid
+    assert any("executor.thinking_level" in e.path for e in result.errors) is not valid
+
+
 def test_valid_input_modalities() -> None:
     spec = _minimal_spec(
         interaction=InteractionConfig(

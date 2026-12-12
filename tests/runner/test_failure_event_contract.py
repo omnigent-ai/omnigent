@@ -228,6 +228,16 @@ def test_byte_cap_rejection_classifies_as_overflow_without_inversion() -> None:
     assert detail == message
 
 
+def test_gemini_token_limit_rejection_classifies_as_overflow() -> None:
+    """Gemini's limit-first wording names no "context window", but is an overflow."""
+    message = (
+        "Error code: 400 - [{'error': {'code': 400, 'message': 'The input token count "
+        "exceeds the maximum number of tokens allowed (1048576); input token count: "
+        "1051200.', 'status': 'INVALID_ARGUMENT'}}]"
+    )
+    assert _is_context_overflow_error(_overflow_event(message)) == (1048576, 1051200, None)
+
+
 def test_content_length_phrase_without_sizes_is_not_overflow() -> None:
     """A size-less content-length phrase stays generic, like the native path."""
     assert (

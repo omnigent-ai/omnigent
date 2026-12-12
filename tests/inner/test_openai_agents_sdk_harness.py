@@ -83,6 +83,7 @@ def test_executor_factory_reads_databricks_profile_env(
     )
     monkeypatch.setenv("HARNESS_OPENAI_AGENTS_GATEWAY_AUTH_COMMAND", "printf token")
     monkeypatch.delenv("HARNESS_OPENAI_AGENTS_REASONING_ITEM_ID_POLICY", raising=False)
+    monkeypatch.delenv("HARNESS_OPENAI_AGENTS_THINKING_LEVEL", raising=False)
 
     captured: dict[str, Any] = {}
 
@@ -99,6 +100,7 @@ def test_executor_factory_reads_databricks_profile_env(
         gateway_host: str | None = None,
         gateway_auth_command: str | None = None,
         reasoning_item_id_policy: str | None = None,
+        thinking_level: str | None = None,
     ) -> None:
         captured["client"] = client
         captured["profile"] = profile
@@ -109,6 +111,7 @@ def test_executor_factory_reads_databricks_profile_env(
         captured["gateway_host"] = gateway_host
         captured["gateway_auth_command"] = gateway_auth_command
         captured["reasoning_item_id_policy"] = reasoning_item_id_policy
+        captured["thinking_level"] = thinking_level
 
     with patch(
         "omnigent.inner.openai_agents_sdk_harness.OpenAIAgentsSDKExecutor.__init__",
@@ -122,6 +125,7 @@ def test_executor_factory_reads_databricks_profile_env(
     assert captured["base_url_override"] == "https://example.databricks.com/ai-gateway/codex/v1"
     assert captured["gateway_auth_command"] == "printf token"
     assert captured["reasoning_item_id_policy"] is None
+    assert captured["thinking_level"] is None
     # ``use_responses`` defaults True when env var absent.
     assert captured["use_responses"] is True
 
@@ -326,6 +330,23 @@ def test_executor_factory_threads_reasoning_item_id_policy(
         openai_agents_sdk_harness._build_openai_agents_sdk_executor()
 
     assert captured["reasoning_item_id_policy"] == policy
+
+
+def test_executor_factory_threads_thinking_level(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The spawn env's thinking level reaches the executor unchanged."""
+    monkeypatch.setenv("HARNESS_OPENAI_AGENTS_THINKING_LEVEL", "medium")
+    captured: dict[str, Any] = {}
+
+    def _fake_init(self: Any, **kwargs: Any) -> None:
+        captured.update(kwargs)
+
+    with patch(
+        "omnigent.inner.openai_agents_sdk_harness.OpenAIAgentsSDKExecutor.__init__",
+        _fake_init,
+    ):
+        openai_agents_sdk_harness._build_openai_agents_sdk_executor()
+
+    assert captured["thinking_level"] == "medium"
 
 
 def test_executor_factory_no_env_returns_blank_config(

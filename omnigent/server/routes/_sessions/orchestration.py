@@ -1789,9 +1789,11 @@ def _build_session_response(
     :param llm_model: The LLM model identifier from the bound
         agent's spec, e.g. ``"anthropic/claude-sonnet-4-6"``.
         ``None`` when not available.
-    :param context_window: Context window size in tokens looked up
-        from litellm server-side, e.g. ``200_000``. ``None`` when
-        the model is not in litellm's registry.
+    :param context_window: Context window size in tokens, e.g.
+        ``200_000``, resolved server-side through
+        :func:`omnigent.llms.context_window.get_model_context_window`
+        unless the harness reported or the spec declared one. ``None``
+        when no model or spec is available to size it.
     :param last_total_tokens: Total token count (input + output) from
         the most recently completed task's usage, e.g. ``45231``.
         ``None`` when no task has completed yet. Lets clients seed

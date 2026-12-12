@@ -137,9 +137,10 @@ source. Exact catalog metadata wins; family-prefix matches are accepted only
 when every candidate agrees on the requested field.
 
 The stale exact-id Qwen window table and duplicate catalog downloader are gone.
-An explicit Anthropic `[1m]` marker remains self-describing metadata, and an
+An explicit Anthropic `[1m]` marker remains self-describing metadata. An
 uncatalogued/offline model keeps the conservative 128K fallback rather than a
-release-specific guess.
+release-specific guess, unless its family has an owned static window in
+`omnigent/models/model_fallbacks.py`.
 
 ## Pi Wire Routing
 

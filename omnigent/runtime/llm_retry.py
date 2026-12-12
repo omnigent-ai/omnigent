@@ -23,6 +23,7 @@ from omnigent.llms.errors import (
     LLMErrorDetail,
     PermanentLLMError,
     RetryableLLMError,
+    detect_gemini_token_overflow,
     detect_request_size_overflow,
 )
 from omnigent.spec.types import RetryPolicy
@@ -61,8 +62,10 @@ def _detect_context_overflow(body: str) -> _OverflowTokens | None:
     - **OpenAI**: ``error.code == "context_length_exceeded"``
     - **Anthropic**: ``"{input} + {max_tokens} > {limit}"`` or
       ``"prompt is too long: {actual} tokens > {limit} maximum"``
-    - **Gemini**: ``"input token count ({actual}) exceeds the
-      maximum number of tokens allowed ({limit})"``
+    - **Gemini**: ``"The input token count exceeds the maximum number
+      of tokens allowed ({limit}); input token count: {actual}."``, or
+      the older ``"input token count ({actual}) exceeds the maximum
+      number of tokens allowed ({limit})"``
     - **Databricks front door**: ``"exceeds maximum allowed content
       length. RequestSize(bytes): {actual}, Limit(bytes): {limit}"``
       (byte sizes, reported as approximate token counts)
@@ -108,16 +111,11 @@ def _detect_context_overflow(body: str) -> _OverflowTokens | None:
             actual_tokens=int(anthropic_long.group(1)),
         )
 
-    # Gemini: "input token count ({actual}) exceeds ... ({limit})"
-    gemini_match = re.search(
-        r"input token count \((\d+)\) exceeds the maximum number"
-        r" of tokens allowed \((\d+)\)",
-        body,
-    )
-    if gemini_match:
+    gemini_overflow = detect_gemini_token_overflow(body)
+    if gemini_overflow is not None:
         return _OverflowTokens(
-            max_context_tokens=int(gemini_match.group(2)),
-            actual_tokens=int(gemini_match.group(1)),
+            max_context_tokens=gemini_overflow.limit_tokens,
+            actual_tokens=gemini_overflow.request_tokens,
         )
 
     # Deployment byte cap (e.g. the Databricks Apps front door) rejected the

@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import logging
 import sys
 import types
 import unittest
@@ -11,6 +12,7 @@ from typing import Any
 from unittest.mock import patch
 
 import httpx
+import openai
 import pytest
 from agents.usage import InputTokensDetails, Usage
 
@@ -41,6 +43,8 @@ from omnigent.inner.openai_agents_sdk_executor import (
     _wrap_client_for_reasoning_models,
 )
 from omnigent.llms.errors import is_context_length_exceeded as _is_context_length_exceeded
+from omnigent.runtime.compaction import _TOOL_RESULT_CLEARED
+from omnigent.runtime.harnesses._executor_adapter import classify_inner_exception
 
 
 def _run(coro):
@@ -109,6 +113,7 @@ class _FakeRunItemEvent:
 class _FakeModelSettings:
     parallel_tool_calls: bool | None = None
     max_tokens: int | None = None
+    extra_body: dict[str, Any] | None = None
 
 
 @dataclass
@@ -196,7 +201,7 @@ class _FakeRunner:
     next_results: list = []
 
     @classmethod
-    def run_streamed(cls, agent, input, session, max_turns, run_config):
+    def run_streamed(cls, agent, input, session, max_turns, run_config, hooks=None):
         cls.last_calls.append(
             {
                 "agent": agent,
@@ -204,6 +209,7 @@ class _FakeRunner:
                 "session": session,
                 "max_turns": max_turns,
                 "run_config": run_config,
+                "hooks": hooks,
             }
         )
         if cls.next_results:
@@ -3608,7 +3614,7 @@ def test_empty_turn_retry_rewinds_sdk_session() -> None:
 
         captured: dict[str, object] = {}
 
-        def _runner(agent, input, session, max_turns, run_config):
+        def _runner(agent, input, session, max_turns, run_config, hooks=None):
             _FakeRunner.last_calls.append({"session": session})
             captured["session"] = session
             if len(_FakeRunner.last_calls) == 1:
@@ -4261,3 +4267,250 @@ def test_gateway_stream_replaces_name_ids_that_precede_the_name() -> None:
         assert len(set(done)) == 3
         assert not previous_ids.intersection(done[:2])
         previous_ids.update(done[:2])
+
+
+# ── Gemini 4 Carbon long-session behavior ────────────────────────────────────
+
+_GEMINI_OVERFLOW_BODY = [
+    {
+        "error": {
+            "code": 400,
+            "message": (
+                "The input token count exceeds the maximum number of tokens allowed "
+                "(1048576); input token count: 1051200."
+            ),
+            "status": "INVALID_ARGUMENT",
+        }
+    }
+]
+_REQUEST = httpx.Request("POST", "https://gateway.example.com/v1/responses")
+
+
+def _run_failing_turn(monkeypatch: pytest.MonkeyPatch, exception: BaseException) -> list[object]:
+    """Run one turn whose SDK stream raises *exception*; return the emitted events."""
+    monkeypatch.setattr(_FakeRunner, "last_calls", [])
+    monkeypatch.setattr(_FakeRunner, "next_results", [])
+    monkeypatch.setattr(_FakeRunner, "next_result", _FakeResult(events=[], exception=exception))
+    executor = OpenAIAgentsSDKExecutor(client=object())
+    with patch(
+        "omnigent.inner.openai_agents_sdk_executor._ensure_agents_sdk",
+        return_value=_fake_agents_sdk(),
+    ):
+        return _run(
+            _collect(executor.run_turn([{"role": "user", "content": "hi"}], [], "Be helpful."))
+        )
+
+
+def test_gemini_token_limit_400_is_reraised_as_context_overflow(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Gemini's overflow 400 has no overflow code, only a message.
+
+    The executor must re-raise it so the adapter classifies it as context_length_exceeded.
+    """
+    overflow = openai.BadRequestError(
+        f"Error code: 400 - {_GEMINI_OVERFLOW_BODY}",
+        response=httpx.Response(400, request=_REQUEST),
+        body=_GEMINI_OVERFLOW_BODY,
+    )
+
+    with pytest.raises(openai.BadRequestError) as raised:
+        _run_failing_turn(monkeypatch, overflow)
+
+    assert classify_inner_exception(raised.value) == "context_length_exceeded"
+
+
+@pytest.mark.parametrize(
+    ("exception", "code", "logs_abandoned_generation"),
+    [
+        pytest.param(openai.APITimeoutError(request=_REQUEST), "timeout", True, id="timeout"),
+        pytest.param(
+            openai.RateLimitError(
+                "Error code: 429 - slow down",
+                response=httpx.Response(429, request=_REQUEST),
+                body=None,
+            ),
+            "rate_limit_exceeded",
+            False,
+            id="rate-limit",
+        ),
+        # connection_error would read as the runner's own link dropping and force a rebind.
+        pytest.param(
+            openai.APIConnectionError(request=_REQUEST),
+            "transient_upstream_error",
+            False,
+            id="provider-connection",
+        ),
+    ],
+)
+def test_sdk_error_ends_the_turn_with_its_semantic_code(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    exception: BaseException,
+    code: str,
+    logs_abandoned_generation: bool,
+) -> None:
+    """The error keeps its class as a code; only a timeout warns about abandoned generations."""
+    with caplog.at_level(logging.WARNING, logger="omnigent.inner.openai_agents_sdk_executor"):
+        events = _run_failing_turn(monkeypatch, exception)
+
+    errors = [event for event in events if isinstance(event, ExecutorError)]
+    assert [error.code for error in errors] == [code]
+    assert str(exception) in errors[0].message
+    logged = any("abandons a generation" in record.getMessage() for record in caplog.records)
+    assert logged is logs_abandoned_generation
+
+
+def _tool_history(exchanges: int) -> list[dict[str, Any]]:
+    """Build Responses input items: a user prompt and *exchanges* tool round-trips."""
+    items: list[dict[str, Any]] = [{"type": "message", "role": "user", "content": "hunt"}]
+    for index in range(exchanges):
+        call_id = f"call_{index}"
+        items.append(
+            {"type": "function_call", "call_id": call_id, "name": "read", "arguments": "{}"}
+        )
+        items.append({"type": "function_call_output", "call_id": call_id, "output": "x" * 50})
+    return items
+
+
+def _run_turn_with_billed_prompt_sizes(
+    model: str, prompt_tokens: list[int]
+) -> list[list[dict[str, Any]]]:
+    """Run one turn whose fake SDK makes one model call per *prompt_tokens* entry.
+
+    Like the real SDK, each call runs the input filter on an 8-exchange history,
+    then reports that call's billed prompt size to the run hooks.
+
+    :returns: The filtered model input of every call, in order.
+    """
+    filtered_inputs: list[list[dict[str, Any]]] = []
+
+    class _BilledPromptResult(_FakeResult):
+        def __init__(self, run_config: Any, hooks: Any) -> None:
+            super().__init__(events=[], final_output="done", raw_responses=[])
+            self._run_config = run_config
+            self._hooks = hooks
+
+        async def stream_events(self):
+            input_filter = self._run_config.kwargs["call_model_input_filter"]
+            for tokens in prompt_tokens:
+                call_data = types.SimpleNamespace(
+                    model_data=types.SimpleNamespace(input=_tool_history(8))
+                )
+                filtered_inputs.append(input_filter(call_data).input)
+                response = types.SimpleNamespace(usage=_FakeUsage(input_tokens=tokens))
+                await self._hooks.on_llm_end(None, None, response)
+            # An async generator that streams no events.
+            for event in ():
+                yield event
+
+    def _runner(agent, input, session, max_turns, run_config, hooks=None):
+        return _BilledPromptResult(run_config, hooks)
+
+    fake_sdk = _fake_agents_sdk()
+    fake_sdk.Runner = types.SimpleNamespace(run_streamed=_runner)
+    executor = OpenAIAgentsSDKExecutor(client=object(), model=model)
+    with patch(
+        "omnigent.inner.openai_agents_sdk_executor._ensure_agents_sdk",
+        return_value=fake_sdk,
+    ):
+        _run(_collect(executor.run_turn([{"role": "user", "content": "hunt"}], [], "")))
+    return filtered_inputs
+
+
+def _offline_model_metadata(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Leave only owned windows: no catalog, and litellm maps no model."""
+
+    def _unmapped(model: str) -> dict[str, object]:
+        raise ValueError(f"model {model} is not mapped")
+
+    monkeypatch.setenv("OMNIGENT_DISABLE_CATALOG_LOOKUP", "1")
+    monkeypatch.delenv("AP_CONTEXT_WINDOW_OVERRIDE", raising=False)
+    monkeypatch.setitem(sys.modules, "litellm", types.SimpleNamespace(get_model_info=_unmapped))
+
+
+def _cleared_outputs(items: list[dict[str, Any]]) -> list[str]:
+    return [
+        item["call_id"]
+        for item in items
+        if item.get("type") == "function_call_output" and item["output"] == _TOOL_RESULT_CLEARED
+    ]
+
+
+def test_prompt_near_resolved_window_clears_stale_tool_results(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Once a call bills ~80% of the 1,048,576-token window, later calls drop old tool output.
+
+    Catalog and litellm miss, so the window comes from the owned static table.
+    """
+    _offline_model_metadata(monkeypatch)
+
+    # 80% of the window is 838,860.8 tokens: 838K stays under it, 845K crosses it.
+    # The last call bills less, and clearing must still apply.
+    inputs = _run_turn_with_billed_prompt_sizes(
+        "gemini-4-carbon", [400_000, 838_000, 845_000, 600_000, 600_000]
+    )
+
+    # A call's filter runs before its own bill, so the call after the 845K one is
+    # the first cleared. Of 8 exchanges, the newest 5 stay intact.
+    stale = ["call_0", "call_1", "call_2"]
+    assert [_cleared_outputs(items) for items in inputs] == [[], [], [], stale, stale]
+
+
+@pytest.mark.parametrize(
+    "window_override",
+    [
+        pytest.param(None, id="unknown-window"),
+        # An unparseable override makes the real lookup raise.
+        pytest.param("not-a-number", id="lookup-fails"),
+    ],
+)
+def test_no_window_never_clears_tool_results(
+    monkeypatch: pytest.MonkeyPatch, window_override: str | None
+) -> None:
+    """Without a known window no prompt size triggers lossy clearing, and the turn still ends."""
+    _offline_model_metadata(monkeypatch)
+    if window_override is not None:
+        monkeypatch.setenv("AP_CONTEXT_WINDOW_OVERRIDE", window_override)
+
+    inputs = _run_turn_with_billed_prompt_sizes("uncatalogued-model", [900_000, 2_000_000, 10])
+
+    assert [_cleared_outputs(items) for items in inputs] == [[], [], []]
+
+
+def test_thinking_level_is_sent_as_gemini_thinking_config_instead_of_effort(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Gemini rejects thinking_config combined with reasoning_effort, so only the config is sent.
+
+    The fake ModelSettings has no ``reasoning`` field, so passing the effort too would fail here.
+    """
+    monkeypatch.setattr(_FakeRunner, "last_calls", [])
+    monkeypatch.setattr(_FakeRunner, "next_results", [])
+    monkeypatch.setattr(_FakeRunner, "next_result", _FakeResult(events=[], final_output="done"))
+    executor = OpenAIAgentsSDKExecutor(client=object(), model="gpt-test", thinking_level="medium")
+    with patch(
+        "omnigent.inner.openai_agents_sdk_executor._ensure_agents_sdk",
+        return_value=_fake_agents_sdk(),
+    ):
+        _run(
+            _collect(
+                executor.run_turn(
+                    [{"role": "user", "content": "hi"}],
+                    [],
+                    "",
+                    ExecutorConfig(extra={"reasoning_effort": "high"}),
+                )
+            )
+        )
+
+    model_settings = _FakeRunner.last_calls[0]["agent"].model_settings
+    assert model_settings.extra_body == {
+        "google": {"thinking_config": {"thinking_level": "medium", "include_thoughts": True}}
+    }
+
+
+def test_invalid_thinking_level_is_rejected() -> None:
+    with pytest.raises(ValueError, match="thinking_level"):
+        OpenAIAgentsSDKExecutor(client=object(), thinking_level="xhigh")
