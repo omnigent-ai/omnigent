@@ -792,6 +792,12 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                 "Start the Lead, then use Repair to set up its Slack manager"
             )
             return binding
+        if placement.execution_target == "managed_sandbox":
+            # Only Link's first start runs a sandbox Lead's manager; Repair can't replace it yet.
+            raise OmnigentError(
+                "The Slack manager can't run yet when the Lead runs in a managed sandbox",
+                code=ErrorCode.CONFLICT,
+            )
         loop = asyncio.get_running_loop()
 
         def resolve_agent(_previous: ScheduledTask | None) -> tuple[str, tuple[str, ...]]:

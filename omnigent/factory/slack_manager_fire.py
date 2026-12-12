@@ -44,12 +44,8 @@ async def manager_fire_problem(
     tasks: ScheduledTaskStore,
     task: ScheduledTask,
     check: Callable[[], Awaitable[None]],
-    loaded: dict[str, Any] | None = None,
 ) -> tuple[str, str] | None:
-    """Ordinary tasks return without a query; disabled marked managers stay inert.
-
-    *loaded* receives the binding preflight read, for the rest of this run to reuse.
-    """
+    """Ordinary tasks return without a query; disabled marked managers stay inert."""
     from omnigent.server.scheduled.source_session import (
         MANAGER_CHECKPOINT,
         MANAGER_CHECKPOINT_CLAIM,
@@ -75,7 +71,7 @@ async def manager_fire_problem(
     if preflight is None:
         return "Slack manager preparation is unavailable.", "factory_slack_binding_unavailable"
     await check()
-    loaded = {} if loaded is None else loaded
+    loaded: dict[str, Any] = {}
     problem = await asyncio.to_thread(preflight, tasks, task, target, loaded=loaded)
     if problem is not None:
         _logger.warning("scheduled fire: Slack manager %s did not run: %s", task.id, problem)
@@ -195,40 +191,4 @@ async def clear_manager_initializing(app_state: Any, task: ScheduledTask) -> Non
         {INITIALIZING_FIELD: None, START_FAILURE_FIELD: None},
         claim_kind=CLAIM_KIND,
         expected_metadata={INITIALIZING_FIELD: task.id},
-    )
-
-
-async def is_candidate_fire(
-    app_state: Any, task: ScheduledTask, loaded: dict[str, Any] | None = None
-) -> bool:
-    """Whether *task* is a Repair replacement; its start attaches a sandbox, with no prompt.
-
-    *loaded* is the run's preflight state; its binding, when present, is used without a read.
-    """
-    from omnigent.factory.beta.slack_link import BINDING_KIND
-
-    target = factory_target(task.prompt)
-    factory = getattr(app_state, "factory", None)
-    if target is None or factory is None:
-        return False
-    if loaded is not None and "binding" in loaded:
-        payload = loaded["binding"]
-    else:
-        doc = await asyncio.to_thread(
-            factory.beta.get_doc_after_gate, target[0], BINDING_KIND, target[1]
-        )
-        payload = doc.payload if doc is not None else None
-    return payload is not None and payload.get("manager_candidate_task_id") == task.id
-
-
-async def retire_failed_candidate(app_state: Any, task: ScheduledTask, reason: str) -> bool:
-    """Remove a replacement that gave up; ``False`` when *task* is not a replacement."""
-    from omnigent.factory.beta.slack_manager import give_up_candidate
-
-    target = factory_target(task.prompt)
-    factory = getattr(app_state, "factory", None)
-    if target is None or factory is None:
-        return False
-    return await asyncio.to_thread(
-        give_up_candidate, factory, target[0], target[1], task.id, reason
     )

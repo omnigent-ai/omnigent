@@ -82,8 +82,7 @@ def configure_slack_managers(runtime: FactoryRuntime, state: Any) -> None:
         ).result()
 
         def discard() -> None:
-            if not asyncio.run_coroutine_threadsafe(_discard_session(deps, conv), loop).result():
-                raise RuntimeError("the prepared session could not be removed")
+            asyncio.run_coroutine_threadsafe(_discard_session(deps, conv), loop).result()
 
         return PreparedManagerSession(conv.id, discard, host_id=conv.host_id)
 
