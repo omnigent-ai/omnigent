@@ -951,11 +951,11 @@ teardown, no deletion, and unarchiving restores the session — and a pin is
 never removed: pinned sessions are skipped instead. A session is kept when it
 is busy (mid-turn, waiting on input, or holding background work), when it or
 an unarchived member of its chain had activity inside the window, when any user
-pinned it or one of its session families, when it is the continuation target of
-any scheduled task (paused or deleted ones included), or when an unarchived
-member of its chain is kept for any of those reasons. The archive write
-re-checks busy state, activity and pins under the session's row locks, so a
-resume or pin that lands after the sweep's snapshot keeps the session.
+pinned it or one of its session families, when any automation has ever
+continued it, or when an unarchived member of its chain is kept for any of
+those reasons. The archive write re-checks busy state, activity, pins and the
+continued marker under the session's row locks, so a resume, pin or
+continuation that lands after the sweep's snapshot keeps the session.
 
 Each sweep walks the sessions in fixed-size primary-key batches — every query
 examines only the rows it returns — and reads only the three provenance label
@@ -969,20 +969,26 @@ through the conversation row lock — per-user pins in `set_labels` and
 like an older server in a mixed fleet, is caught by a locked second read that
 rolls the archive back. Those pin locks exist only while retention runs:
 ordinary label mutations, and every pin operation on a deployment with
-retention disabled, keep their previous statements. The continuation-target
-read checks the flag before each of its pages and aborts without a usable
-target set, so a closed flag stops a sweep within one bounded batch. Deployments should choose a window of at least
+retention disabled, keep their previous statements. The sweep checks the
+flag before each of its pages, so a closed flag stops it within one bounded
+batch. Deployments should choose a window of at least
 hours: the sweep walks every conversation row each pass, so a very short
 window repeats that walk frequently on every replica.
 
-A task saved to continue a session coordinates with the archive through that
-session's own row lock: the save bumps the session's activity, which the
-conditional archive re-reads under the same lock, so a session an automation
-was just pointed at is kept for a full window after the save — its creator
-descendants too, whose writes re-check the chain. The other order is refused
-instead: a task cannot be saved onto a session the archive already archived;
-unarchive it first. The sweep's own continuation snapshot spans one sweep, so
-a task saved while a sweep holds that snapshot still relies on the bump.
+A session that any automation has ever continued is never archived: the
+task-save path and every continue-mode firing stamp a server-owned
+continued-by-automation marker on the target under its conversation lock, the
+conditional archive re-reads that marker under the same lock, and the sweep
+keeps a marked session and its creator descendants. A fork drops the marker,
+so a person's fork of a continued session is their own. The other order is
+refused instead: a task cannot be saved onto a session the archive already
+archived; unarchive it first.
+
+Residuals, accepted: during a mixed-version rollout an older replica's save
+does not stamp the marker, and a task saved before the upgrade is only
+marked at its next firing. The feature is off by default — enable it only
+after every replica has been upgraded, and fire each existing continue task
+once (or re-save it) to mark its target.
 
 ## Turning automations off for some callers
 

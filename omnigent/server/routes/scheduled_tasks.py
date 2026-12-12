@@ -1160,13 +1160,13 @@ def create_scheduled_tasks_router(
             # The save is activity on the continued session, under its lock: an
             # idle archive racing this save re-reads that activity under the
             # same lock and keeps the session, while a session the archive
-            # already won is refused here.
-            picked = await asyncio.to_thread(
+            # already won is refused here. The hydrated conversation stays the
+            # caller's; the refresh writes only the activity stamp.
+            if not await asyncio.to_thread(
                 conversation_store.note_continuation_target, task.session_id, conv
-            )
-            if picked is None:
+            ):
                 raise OmnigentError("Session not found", code=ErrorCode.NOT_FOUND)
-            return picked
+            return conv
         reason, error_code = problem
         if error_code in ("continued_session_missing", "continued_session_forbidden"):
             raise OmnigentError("Session not found", code=ErrorCode.NOT_FOUND)

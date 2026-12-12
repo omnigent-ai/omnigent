@@ -11,16 +11,15 @@ from omnigent.db.db_models import workspace_scope
 from omnigent.db.utils import now_epoch
 from omnigent.entities import Conversation
 from omnigent.stores.conversation_store import (
+    CONTINUED_BY_AUTOMATION_LABEL_KEY,
     CREATED_BY_SESSION_LABEL_KEY,
-    SCHEDULED_TASK_ORIGIN_LABEL_KEY,
+    SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
     ConversationStore,
 )
-from omnigent.stores.scheduled_task_store import ScheduledTaskStore
 
 _logger = logging.getLogger(__name__)
 
 _SESSION_PAGE_SIZE = 200
-_TASK_PAGE_SIZE = 500
 # Mirrors the provenance walk's cap: a creator chain this deep (or cyclic) is
 # treated as unverifiable and its sessions are kept.
 _MAX_CREATOR_LOOKUPS = 32
@@ -29,8 +28,9 @@ _MAX_SWEEP_INTERVAL_S = 1800.0
 # The only label keys the sweep reads; label sets have no growth-independent
 # cap, so every label read is restricted to these exact keys.
 _PROVENANCE_LABEL_KEYS = (
-    SCHEDULED_TASK_ORIGIN_LABEL_KEY,
+    SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
     CREATED_BY_SESSION_LABEL_KEY,
+    CONTINUED_BY_AUTOMATION_LABEL_KEY,
 )
 
 
@@ -48,14 +48,25 @@ def session_is_busy(session: Conversation) -> bool:
     )
 
 
+def _continues_exempt(session: Conversation) -> bool:
+    """Whether no automation has ever continued this session.
+
+    The marker is stamped at task save and at each firing, so a session any
+    automation has run in — or been pointed at while retention was on — stays
+    in the list for good.
+    """
+    return CONTINUED_BY_AUTOMATION_LABEL_KEY not in session.labels
+
+
 def _created_by_automation(session: Conversation) -> bool:
     """Whether the session itself was created by an automation firing.
 
-    Only the creation-time origin label counts. The run label is also stamped
-    on the human-created sessions a continue-mode task is retargeted onto, so
-    it proves the session ran automation work, not that an automation made it.
+    Only the initial-run label, stamped when a firing creates its session,
+    counts: the origin label is inherited by a person's fork of that session,
+    and the per-run label is also stamped on the human-created sessions a
+    continue-mode task is retargeted onto, so neither proves creation.
     """
-    return SCHEDULED_TASK_ORIGIN_LABEL_KEY in session.labels
+    return SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY in session.labels
 
 
 class AutomationIdleArchiver:
@@ -72,40 +83,34 @@ class AutomationIdleArchiver:
         self,
         *,
         conversations: ConversationStore,
-        scheduled_tasks: ScheduledTaskStore,
         idle_seconds: int,
         sweep_interval_s: float,
         enabled: Callable[[], bool],
         clock: Callable[[], int] = now_epoch,
         session_page_size: int = _SESSION_PAGE_SIZE,
-        task_page_size: int = _TASK_PAGE_SIZE,
     ) -> None:
         """
         Configure the archiver; :meth:`poll_due` drives it.
 
         :param conversations: Store whose idle sessions are swept.
-        :param scheduled_tasks: Store whose continuation targets are protected.
         :param idle_seconds: Idle age at which a session may be archived.
         :param sweep_interval_s: Average seconds between this replica's sweeps.
         :param enabled: Live gate checked before any I/O and between pages.
         :param clock: Returns the current epoch second for each check.
         :param session_page_size: Sessions read per idle-scan page.
-        :param task_page_size: Task rows read per continuation-target page.
         """
         if idle_seconds <= 0:
             raise ValueError("idle_seconds must be positive")
         if sweep_interval_s <= 0:
             raise ValueError("sweep_interval_s must be positive")
-        if session_page_size <= 0 or task_page_size <= 0:
-            raise ValueError("page sizes must be positive")
+        if session_page_size <= 0:
+            raise ValueError("page size must be positive")
         self._conversations = conversations
-        self._scheduled_tasks = scheduled_tasks
         self._idle_seconds = idle_seconds
         self._sweep_interval_s = sweep_interval_s
         self._enabled = enabled
         self._clock = clock
         self._session_page_size = session_page_size
-        self._task_page_size = task_page_size
         self._sweep_task: asyncio.Task[int] | None = None
         self._next_sweep_at: int | None = None
         self._conditional_archive_supported = True
@@ -170,7 +175,6 @@ class AutomationIdleArchiver:
         """
         reference = self._clock() if now is None else now
         idle_before = reference - self._idle_seconds
-        target_cache: dict[int, frozenset[str] | None] = {}
         archived = 0
         cursor: tuple[int, str] | None = None
         while True:
@@ -191,9 +195,7 @@ class AutomationIdleArchiver:
                 return archived
             workspace_id, last = page[-1]
             cursor = (workspace_id, last.id)
-            archived += await self.sweep_page(
-                page, idle_before=idle_before, target_cache=target_cache
-            )
+            archived += await self.sweep_page(page, idle_before=idle_before)
             if len(page) < self._session_page_size:
                 if archived:
                     _logger.info("Idle automation retention archived %s session(s)", archived)
@@ -204,14 +206,13 @@ class AutomationIdleArchiver:
         page: list[tuple[int, Conversation]],
         *,
         idle_before: int,
-        target_cache: dict[int, frozenset[str] | None],
     ) -> int:
         """Decide and archive one scan page, grouped by the row's workspace.
 
-        Every store read runs on a worker thread: the continuation targets in
-        one call, the creator chains of the page's candidates in one bulk read
-        per chain level. The decision over the hydrated rows is then pure
-        Python, and each archive is one conditional store write.
+        Store reads run on worker threads: the creator chains of the page's
+        candidates in one bulk read per chain level. The decision over the
+        hydrated rows is then pure Python, and each archive is one conditional
+        store write.
         """
         by_workspace: dict[int, list[Conversation]] = {}
         for workspace_id, session in page:
@@ -220,14 +221,16 @@ class AutomationIdleArchiver:
         for workspace_id, sessions in by_workspace.items():
             # The scan returns raw primary-key batches; the eligibility rules
             # are applied here. Sub-agent children are listed under their
-            # parent, archived rows are already out, and a session newer than
-            # the window has had activity.
+            # parent, archived rows are already out, a session newer than the
+            # window has had activity, and one any automation has continued
+            # stays for good.
             candidates = [
                 session
                 for session in sessions
                 if session.parent_conversation_id is None
                 and not session.archived
                 and session.updated_at <= idle_before
+                and _continues_exempt(session)
                 and (
                     _created_by_automation(session)
                     or CREATED_BY_SESSION_LABEL_KEY in session.labels
@@ -236,63 +239,15 @@ class AutomationIdleArchiver:
             if not candidates:
                 continue
             with workspace_scope(workspace_id):
-                targets = await asyncio.to_thread(
-                    self._continuation_targets, workspace_id, target_cache, self._enabled
-                )
-                if targets is None:
-                    # The store can't prove a session unprotected, or the gate
-                    # closed mid-pagination: a partial continuation-target set
-                    # must never authorize archiving, so the workspace waits.
-                    continue
                 fetched = await asyncio.to_thread(self._hydrate_creator_chains, candidates)
                 allowed = self._select_archivable(
-                    candidates, idle_before=idle_before, targets=targets, fetched=fetched
+                    candidates, idle_before=idle_before, fetched=fetched
                 )
                 for session, chain in allowed:
                     archived += await self._archive_session(
                         session, chain, idle_before=idle_before
                     )
         return archived
-
-    def _continuation_targets(
-        self,
-        workspace_id: int,
-        cache: dict[int, frozenset[str] | None],
-        gate: Callable[[], bool],
-    ) -> frozenset[str] | None:
-        """Sessions any task in the workspace continues; ``None`` if archiving must not run.
-
-        The scan pages the task table by primary key, so a workspace with many
-        tasks costs several bounded reads once per sweep, not one per session,
-        with the live gate checked before every page: closing it mid-pagination
-        aborts without a usable target set, so no later page archives on a
-        partial one. The cache lives for one sweep only: a task saved between
-        sweeps must protect its target on the next one.
-        """
-        if workspace_id in cache:
-            return cache[workspace_id]
-        targets: set[str] = set()
-        cursor: str | None = None
-        try:
-            while True:
-                if not gate():
-                    return None
-                page, cursor = self._scheduled_tasks.scan_continuation_targets(
-                    after=cursor, limit=self._task_page_size
-                )
-                targets.update(page)
-                if cursor is None:
-                    break
-        except NotImplementedError:
-            _logger.warning(
-                "The scheduled task store cannot scan continuation targets; "
-                "idle automation sessions are kept"
-            )
-            cache[workspace_id] = None
-            return None
-        result = frozenset(targets)
-        cache[workspace_id] = result
-        return result
 
     def _hydrate_creator_chains(
         self, candidates: list[Conversation]
@@ -328,7 +283,6 @@ class AutomationIdleArchiver:
         candidates: list[Conversation],
         *,
         idle_before: int,
-        targets: frozenset[str],
         fetched: dict[str, Conversation | None],
     ) -> list[tuple[Conversation, list[Conversation]]]:
         """Pick the candidates whose whole creator chain may be archived now.
@@ -340,9 +294,7 @@ class AutomationIdleArchiver:
         """
         picked: list[tuple[Conversation, list[Conversation]]] = []
         for session in candidates:
-            chain = self._archivable_chain(
-                session, idle_before=idle_before, targets=targets, fetched=fetched
-            )
+            chain = self._archivable_chain(session, idle_before=idle_before, fetched=fetched)
             if chain is not None:
                 picked.append((session, chain))
         return picked
@@ -352,7 +304,6 @@ class AutomationIdleArchiver:
         session: Conversation,
         *,
         idle_before: int,
-        targets: frozenset[str],
         fetched: dict[str, Conversation | None],
     ) -> list[Conversation] | None:
         """The session's creator chain if it and every member may be archived.
@@ -388,20 +339,20 @@ class AutomationIdleArchiver:
             return None
         unarchived = [member for member in chain if not member.archived]
         for member in [*unarchived, session]:
-            if self._member_is_protected(member, idle_before=idle_before, targets=targets):
+            if self._member_is_protected(member, idle_before=idle_before):
                 return None
         return chain
 
-    def _member_is_protected(
-        self, session: Conversation, *, idle_before: int, targets: frozenset[str]
-    ) -> bool:
+    def _member_is_protected(self, session: Conversation, *, idle_before: int) -> bool:
         """Why a session must not be archived: busy, continued, or recent.
 
         Pins are not decided here — the scan reads only the bounded provenance
         keys — but by the conditional write's locked label probes.
         """
         return (
-            session_is_busy(session) or session.id in targets or session.updated_at > idle_before
+            session_is_busy(session)
+            or not _continues_exempt(session)
+            or session.updated_at > idle_before
         )
 
     async def _archive_session(

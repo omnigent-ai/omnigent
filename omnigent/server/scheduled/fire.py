@@ -1559,13 +1559,16 @@ async def _continue_session(
     progress_token = _PROMPT_SEND_PROGRESS.set(progress)
     # Stamped before the prompt goes in, so the journal entries the session records
     # are attributed to this run on any replica, even after a restart. A task, so
-    # a cancelled fire can still learn whether the write landed.
+    # a cancelled fire can still learn whether the write landed. The same write
+    # marks the session as continued by an automation while idle retention runs,
+    # which also covers tasks saved before retention was enabled.
     stamp = asyncio.ensure_future(
         asyncio.to_thread(
             deps.conversation_store.update_scheduled_run_label,
             session_id,
             recorder.run_id,
             action="begin",
+            note_continuation=True,
         )
     )
     try:

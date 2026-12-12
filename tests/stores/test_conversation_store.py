@@ -262,13 +262,11 @@ def test_fork_drops_the_automation_run_label(
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:
     """A fork serves no automation run, so its journal entries are not the run's,
-    and the automation doesn't share the sessions it launches — nor is the
-    fork itself automation-created."""
+    and the automation doesn't share the sessions it launches."""
     from omnigent.stores.conversation_store import (
         SCHEDULED_TASK_ACTIVITY_LABEL_KEY,
         SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
         SCHEDULED_TASK_LAUNCH_LABEL_KEY,
-        SCHEDULED_TASK_ORIGIN_LABEL_KEY,
         SCHEDULED_TASK_PENDING_RUN_LABEL_PREFIX,
         SCHEDULED_TASK_RUN_LABEL_KEY,
     )
@@ -277,7 +275,6 @@ def test_fork_drops_the_automation_run_label(
     conversation_store.set_labels(
         source.id,
         {
-            SCHEDULED_TASK_ORIGIN_LABEL_KEY: "st_1",
             SCHEDULED_TASK_RUN_LABEL_KEY: "0123456789abcdef0123456789abcdef",
             SCHEDULED_TASK_ACTIVITY_LABEL_KEY: "older-run",
             SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY: "older-run",
@@ -288,12 +285,32 @@ def test_fork_drops_the_automation_run_label(
 
     fork = conversation_store.fork_conversation(source.id)
 
-    assert SCHEDULED_TASK_ORIGIN_LABEL_KEY not in fork.labels
     assert SCHEDULED_TASK_RUN_LABEL_KEY not in fork.labels
     assert SCHEDULED_TASK_ACTIVITY_LABEL_KEY not in fork.labels
     assert SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY not in fork.labels
     assert SCHEDULED_TASK_LAUNCH_LABEL_KEY not in fork.labels
     assert not any(key.startswith(SCHEDULED_TASK_PENDING_RUN_LABEL_PREFIX) for key in fork.labels)
+
+
+def test_fork_drops_the_continued_by_automation_marker(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """A fork of a continued session is not the session the automation continues.
+
+    The marker exempts a session from idle retention for good; a person's
+    fork of it is their own session, so the marker must not ride along.
+    """
+    from omnigent.stores.conversation_store import CONTINUED_BY_AUTOMATION_LABEL_KEY
+
+    source = conversation_store.create_conversation(title="continued source")
+    conversation_store.set_labels(source.id, {CONTINUED_BY_AUTOMATION_LABEL_KEY: "1"})
+
+    fork = conversation_store.fork_conversation(source.id)
+
+    assert CONTINUED_BY_AUTOMATION_LABEL_KEY not in fork.labels
+    assert (
+        CONTINUED_BY_AUTOMATION_LABEL_KEY in conversation_store.get_conversation(source.id).labels
+    )
 
 
 def test_worker_finds_its_creator_run_by_the_stored_creator_id(db_uri: str) -> None:
@@ -3291,11 +3308,11 @@ def test_scan_sessions_pages_keyset_batches_across_workspaces(
     from omnigent.db.db_models import workspace_scope
     from omnigent.stores.conversation_store import (
         CREATED_BY_SESSION_LABEL_KEY,
-        SCHEDULED_TASK_ORIGIN_LABEL_KEY,
+        SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
     )
 
     idle = conversation_store.create_conversation(
-        labels={"omnigent.pinned.x": "1", SCHEDULED_TASK_ORIGIN_LABEL_KEY: "task-1"}
+        labels={"omnigent.pinned.x": "1", SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY: "task-1"}
     )
     recent = conversation_store.create_conversation()
     child = conversation_store.create_conversation(parent_conversation_id=recent.id)
@@ -3305,7 +3322,7 @@ def test_scan_sessions_pages_keyset_batches_across_workspaces(
     # per-workspace, or one workspace's provenance decides the other's archive.
     shared_id = "aabbccddeeff00112233445566778899"
     shared_local = conversation_store.create_conversation(
-        conversation_id=shared_id, labels={SCHEDULED_TASK_ORIGIN_LABEL_KEY: "task-2"}
+        conversation_id=shared_id, labels={SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY: "task-2"}
     )
     with workspace_scope(7):
         other_workspace = conversation_store.create_conversation(
@@ -3327,9 +3344,11 @@ def test_scan_sessions_pages_keyset_batches_across_workspaces(
     by_workspace_and_id = {(workspace, session.id): session for workspace, session in full}
     # Only the bounded provenance keys are hydrated — a pin is not — and each
     # workspace's row carries its own labels alone.
-    assert by_workspace_and_id[(0, idle.id)].labels == {SCHEDULED_TASK_ORIGIN_LABEL_KEY: "task-1"}
+    assert by_workspace_and_id[(0, idle.id)].labels == {
+        SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY: "task-1"
+    }
     assert by_workspace_and_id[(0, shared_id)].labels == {
-        SCHEDULED_TASK_ORIGIN_LABEL_KEY: "task-2"
+        SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY: "task-2"
     }
     assert by_workspace_and_id[(7, other_workspace.id)].labels == {
         CREATED_BY_SESSION_LABEL_KEY: idle.id
@@ -3490,6 +3509,16 @@ def test_archive_if_idle_refuses_protected_sessions(
             is None
         )
         assert conversation_store.get_conversation(protected.id).archived is False
+    # A session marked as continued by any automation is refused too.
+    from omnigent.stores.conversation_store import CONTINUED_BY_AUTOMATION_LABEL_KEY
+
+    marked = conversation_store.create_conversation(title="continued")
+    conversation_store.set_labels(marked.id, {CONTINUED_BY_AUTOMATION_LABEL_KEY: "1"})
+    assert (
+        conversation_store.archive_conversation_if_idle(marked.id, idle_before=far_future) is None
+    )
+    assert conversation_store.get_conversation(marked.id).archived is False
+
     # The pin survives every refused write.
     assert (
         pinned_label_key("u@example.test") in conversation_store.get_conversation(pinned.id).labels
@@ -3553,6 +3582,63 @@ def test_archive_if_idle_rolls_back_when_an_unlocking_pin_lands_mid_write(
     assert fetched.archived is False
     assert "omnigent.archived_at" not in fetched.labels
     assert pin_key in fetched.labels
+
+
+def test_archive_if_idle_rolls_back_when_a_marker_lands_mid_write(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """A continuation marker committed inside the archive transaction refuses it.
+
+    Real two transactions: the archive runs with a hook on its row update, and
+    a marker written on a second connection — what a save on a replica that
+    races this archive does — commits while the first still holds its locks.
+    The locked second protection read must see it and roll the archive back.
+    """
+    engine = conversation_store._conv_engine
+    if engine.dialect.name in ("sqlite", "cockroachdb"):
+        pytest.skip("needs a commit inside another open transaction")
+    from sqlalchemy import event, insert
+
+    from omnigent.db.db_models import SqlConversationLabel, current_workspace_id
+    from omnigent.stores.conversation_store import CONTINUED_BY_AUTOMATION_LABEL_KEY
+
+    session = conversation_store.create_conversation(title="raced marker")
+    far_future = 4_000_000_000
+    racing_write = threading.Event()
+
+    def _plant_marker(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+        if not statement.lstrip().upper().startswith("UPDATE CONVERSATIONS"):
+            return
+        if racing_write.is_set():
+            return
+        racing_write.set()
+        with conversation_store._conv_session_immediate("marker_race") as racing:
+            racing.execute(
+                insert(SqlConversationLabel).values(
+                    workspace_id=current_workspace_id(),
+                    conversation_id=session.id,
+                    key=CONTINUED_BY_AUTOMATION_LABEL_KEY,
+                    value="1",
+                    updated_at=1,
+                )
+            )
+
+    event.listen(engine, "before_cursor_execute", _plant_marker)
+    try:
+        assert (
+            conversation_store.archive_conversation_if_idle(session.id, idle_before=far_future)
+            is None
+        )
+    finally:
+        event.remove(engine, "before_cursor_execute", _plant_marker)
+
+    assert racing_write.is_set()
+    # The rollback undid the archive flag and timestamp; the racing marker
+    # survived, and a later sweep keeps the session.
+    fetched = conversation_store.get_conversation(session.id)
+    assert fetched.archived is False
+    assert "omnigent.archived_at" not in fetched.labels
+    assert CONTINUED_BY_AUTOMATION_LABEL_KEY in fetched.labels
 
 
 def test_loop_supersession_publication_serializes_with_loop_arming(

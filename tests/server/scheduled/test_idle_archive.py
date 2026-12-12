@@ -21,8 +21,9 @@ from omnigent.server.scheduled.idle_archive import (
     sweep_interval_seconds,
 )
 from omnigent.stores.conversation_store import (
+    CONTINUED_BY_AUTOMATION_LABEL_KEY,
     CREATED_BY_SESSION_LABEL_KEY,
-    SCHEDULED_TASK_ORIGIN_LABEL_KEY,
+    SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
     family_pinned_label_key,
     pinned_label_key,
 )
@@ -65,7 +66,8 @@ def _frozen_creation_clock(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def _automation_session(conversations: SqlAlchemyConversationStore, origin: str) -> Conversation:
-    return conversations.create_conversation(labels={SCHEDULED_TASK_ORIGIN_LABEL_KEY: origin})
+    """A session a firing created: the initial-run label a fork does not carry."""
+    return conversations.create_conversation(labels={SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY: origin})
 
 
 def _child_of(conversations: SqlAlchemyConversationStore, creator: Conversation) -> Conversation:
@@ -73,29 +75,22 @@ def _child_of(conversations: SqlAlchemyConversationStore, creator: Conversation)
 
 
 def _continued_task(
-    tasks: SqlAlchemyScheduledTaskStore,
+    conversations: SqlAlchemyConversationStore,
     target: Conversation,
     *,
-    seed: str,
     workspace: int = 0,
 ) -> None:
-    """Any scheduled task that continues *target* protects it from the sweep."""
-    create = {
-        "scheduled_task_id": _uid(seed),
-        "name": "continue the run",
-        "prompt": "p",
-        "rrule": "FREQ=DAILY;BYHOUR=9;BYMINUTE=0",
-        "user_id": None,
-        "agent_id": _uid("agent"),
-        "timezone": "UTC",
-        "session_mode": "continue",
-        "session_id": target.id,
-    }
+    """A continue task saved onto *target*, marking it as the save path does.
+
+    The task row itself does not matter to the sweep; the marker the save
+    stamps under the session's lock is what protects the session.
+    """
     if workspace:
         with workspace_scope(workspace):
-            tasks.create(**create)
+            marked = conversations.note_continuation_target(target.id, target)
     else:
-        tasks.create(**create)
+        marked = conversations.note_continuation_target(target.id, target)
+    assert marked is True
 
 
 def _archiver(
@@ -111,7 +106,6 @@ def _archiver(
     conversations.idle_archive_enabled = True
     return AutomationIdleArchiver(
         conversations=conversations,
-        scheduled_tasks=tasks,
         idle_seconds=idle_seconds,
         sweep_interval_s=30,
         enabled=enabled or (lambda: True),
@@ -183,13 +177,15 @@ async def test_archives_per_workspace_and_keeps_continued_targets(
     conversations: SqlAlchemyConversationStore, tasks: SqlAlchemyScheduledTaskStore
 ) -> None:
     """A continued session is kept in its own workspace; other workspaces still sweep."""
+    # Retention runs from the start, as a wired server does, so the saves mark.
+    conversations.idle_archive_enabled = True
     continued = _automation_session(conversations, "task-1")
-    _continued_task(tasks, continued, seed="t_continued")
+    _continued_task(conversations, continued)
     free = _automation_session(conversations, "task-2")
     with workspace_scope(7):
         tenant_continued = _automation_session(conversations, "task-3")
         tenant_free = _automation_session(conversations, "task-4")
-    _continued_task(tasks, tenant_continued, seed="t_tenant", workspace=7)
+    _continued_task(conversations, tenant_continued, workspace=7)
 
     archived = await _archiver(conversations, tasks).sweep_once()
 
@@ -281,7 +277,7 @@ async def test_keeps_a_session_that_resumed_after_the_scan(
     conversations.set_session_live_status(resumed.id, "running")
 
     archived = await _archiver(conversations, tasks).sweep_page(
-        page, idle_before=_SWEEP_AT - _WINDOW, target_cache={}
+        page, idle_before=_SWEEP_AT - _WINDOW
     )
 
     assert archived == 0
@@ -298,7 +294,7 @@ async def test_keeps_a_session_pinned_after_the_scan(
     _set_label(conversations, automation, pin_key, "1700000000000")
 
     archived = await _archiver(conversations, tasks).sweep_page(
-        page, idle_before=_SWEEP_AT - _WINDOW, target_cache={}
+        page, idle_before=_SWEEP_AT - _WINDOW
     )
 
     assert archived == 0
@@ -326,13 +322,13 @@ async def test_keeps_a_child_whose_creator_resumed_after_the_scan(
     # refuse the creator, the child and the grandchild.
     original = archiver._select_archivable
 
-    def resume_then_select(candidates, *, idle_before, targets, fetched):
+    def resume_then_select(candidates, *, idle_before, fetched):
         conversations.set_session_live_status(automation.id, "running")
-        return original(candidates, idle_before=idle_before, targets=targets, fetched=fetched)
+        return original(candidates, idle_before=idle_before, fetched=fetched)
 
     archiver._select_archivable = resume_then_select  # type: ignore[method-assign]
 
-    archived = await archiver.sweep_page(page, idle_before=_SWEEP_AT - _WINDOW, target_cache={})
+    archived = await archiver.sweep_page(page, idle_before=_SWEEP_AT - _WINDOW)
 
     assert archived == 0
     assert not _is_archived(conversations, automation)
@@ -343,31 +339,92 @@ async def test_keeps_a_child_whose_creator_resumed_after_the_scan(
 async def test_a_continuation_target_saved_after_the_scan_is_kept(
     conversations: SqlAlchemyConversationStore,
     tasks: SqlAlchemyScheduledTaskStore,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A task saved onto a session after the sweep's snapshot keeps it, with descendants.
 
-    The save refreshes the session under its conversation lock — what the
-    task-save path does — and the archive's locked activity re-read refuses
-    both the session and the child whose write re-checks its chain.
+    The save stamps the continued-by-automation marker under the session's
+    conversation lock — what the task-save path does — and the archive's
+    locked marker re-read refuses both the session and the child whose write
+    re-checks its chain.
     """
     automation = _automation_session(conversations, "task-1")
     child = _child_of(conversations, automation)
     archiver = _archiver(conversations, tasks)  # Wires the store's locks.
     page = conversations.scan_sessions_page(limit=100)
-    # The task save's refresh, after the sweep took its snapshot: the frozen
-    # creation clock reads as the sweep time, as a save racing the sweep does.
-    import omnigent.stores.conversation_store.sqlalchemy_store as store_mod
-
-    monkeypatch.setattr(store_mod, "now_epoch", lambda: _SWEEP_AT - 10)
+    # The task save, after the sweep took its snapshot.
     observed = conversations.get_conversation(automation.id)
-    conversations.note_continuation_target(automation.id, observed)
+    assert conversations.note_continuation_target(automation.id, observed) is True
 
-    archived = await archiver.sweep_page(page, idle_before=_SWEEP_AT - _WINDOW, target_cache={})
+    archived = await archiver.sweep_page(page, idle_before=_SWEEP_AT - _WINDOW)
 
     assert archived == 0
     assert not _is_archived(conversations, automation)
     assert not _is_archived(conversations, child)
+
+
+async def test_a_firing_marks_its_continued_session(
+    conversations: SqlAlchemyConversationStore,
+    tasks: SqlAlchemyScheduledTaskStore,
+) -> None:
+    """A continue-mode firing stamps the marker, in the same locked write.
+
+    Also the fallback for tasks saved before retention was enabled: their
+    targets are marked at the next firing. While retention is off, the same
+    firing adds no statements for the marker.
+    """
+    from tests._helpers.statements import recorded_statements
+
+    continued = _automation_session(conversations, "task-1")
+
+    run_id = _uid("run")
+    without_marker = conversations.update_scheduled_run_label
+    baseline_statements = None
+    with recorded_statements(engines=[conversations._conv_engine]) as disabled:
+        conversations.update_scheduled_run_label = without_marker
+        conversations.update_scheduled_run_label(
+            continued.id, run_id, action="begin", note_continuation=True
+        )
+        baseline_statements = list(disabled)
+    del baseline_statements
+    assert (
+        CONTINUED_BY_AUTOMATION_LABEL_KEY
+        not in conversations.get_conversation(continued.id).labels
+    )
+
+    # The enabled write differs only by the marker: one extra label statement.
+    conversations.idle_archive_enabled = True
+    with recorded_statements(engines=[conversations._conv_engine]) as enabled_statements:
+        conversations.update_scheduled_run_label(
+            continued.id, run_id, action="begin", note_continuation=True
+        )
+    assert CONTINUED_BY_AUTOMATION_LABEL_KEY in conversations.get_conversation(continued.id).labels
+    del enabled_statements
+
+    conversations.idle_archive_enabled = True
+    conversations.update_scheduled_run_label(
+        continued.id, run_id, action="begin", note_continuation=True
+    )
+    assert CONTINUED_BY_AUTOMATION_LABEL_KEY in conversations.get_conversation(continued.id).labels
+
+
+async def test_a_marked_session_and_its_descendants_are_kept(
+    conversations: SqlAlchemyConversationStore,
+    tasks: SqlAlchemyScheduledTaskStore,
+) -> None:
+    """A session any automation has ever continued stays, and so does everything below it."""
+    marked = _automation_session(conversations, "task-1")
+    child = _child_of(conversations, marked)
+    grandchild = _child_of(conversations, child)
+    _set_label(conversations, marked, CONTINUED_BY_AUTOMATION_LABEL_KEY, "1")
+    unmarked = _automation_session(conversations, "task-2")
+
+    archived = await _archiver(conversations, tasks).sweep_once()
+
+    assert archived == 1
+    assert not _is_archived(conversations, marked)
+    assert not _is_archived(conversations, child)
+    assert not _is_archived(conversations, grandchild)
+    assert _is_archived(conversations, unmarked)
 
 
 async def test_a_continuation_save_refuses_an_archived_session(
@@ -387,6 +444,24 @@ async def test_a_continuation_save_refuses_an_archived_session(
     assert raised.value.code == ErrorCode.INVALID_INPUT
 
 
+async def test_a_continuation_refresh_returns_only_existence(
+    conversations: SqlAlchemyConversationStore, tasks: SqlAlchemyScheduledTaskStore
+) -> None:
+    """The refresh writes only the activity stamp; the caller keeps its session.
+
+    The task-save path reads the continued session once, labels and live state
+    included; the refresh must not replace that read with a bare row.
+    """
+    automation = _automation_session(conversations, "task-1")
+    conversations.idle_archive_enabled = True
+    observed = conversations.get_conversation(automation.id)
+
+    assert conversations.note_continuation_target(automation.id, observed) is True
+    # A missing session reports not-found rather than raising, so the save
+    # maps it to its own 404.
+    assert conversations.note_continuation_target("ab" * 16, None) is False
+
+
 async def test_continuation_refresh_is_a_passthrough_while_retention_is_off(
     conversations: SqlAlchemyConversationStore, tasks: SqlAlchemyScheduledTaskStore
 ) -> None:
@@ -400,10 +475,10 @@ async def test_continuation_refresh_is_a_passthrough_while_retention_is_off(
     with recorded_statements(
         engines=[conversations._conv_engine, conversations._engine]
     ) as statements:
-        refreshed = conversations.note_continuation_target(automation.id, observed)
+        found = conversations.note_continuation_target(automation.id, observed)
 
     assert statements == []
-    assert refreshed is observed
+    assert found is True
 
 
 async def test_keeps_a_fork_of_an_automation_session(
@@ -490,7 +565,7 @@ async def test_keeps_a_child_whose_creator_was_restored_after_the_scan(
     _bump_updated_at(conversations, automation, _SWEEP_AT - 10)
 
     archived = await _archiver(conversations, tasks).sweep_page(
-        page, idle_before=_SWEEP_AT - _WINDOW, target_cache={}
+        page, idle_before=_SWEEP_AT - _WINDOW
     )
 
     assert archived == 0
@@ -571,7 +646,6 @@ async def test_a_flag_off_sweep_reads_nothing(
     _automation_session(conversations, "task-1")
     archiver = AutomationIdleArchiver(
         conversations=conversations,
-        scheduled_tasks=tasks,
         idle_seconds=_WINDOW,
         sweep_interval_s=30,
         enabled=lambda: False,
@@ -600,7 +674,6 @@ async def test_a_closed_gate_at_startup_starts_retention_when_it_opens(
     clock = {"now": _SWEEP_AT}
     archiver = AutomationIdleArchiver(
         conversations=conversations,
-        scheduled_tasks=tasks,
         idle_seconds=_WINDOW,
         sweep_interval_s=30,
         enabled=lambda: gate["open"],
@@ -634,7 +707,6 @@ async def test_a_due_poll_holds_the_next_sweep_while_one_runs(
     release = asyncio.Event()
     archiver = AutomationIdleArchiver(
         conversations=conversations,
-        scheduled_tasks=tasks,
         idle_seconds=_WINDOW,
         sweep_interval_s=30,
         enabled=lambda: gate["open"],
@@ -665,36 +737,6 @@ async def test_a_due_poll_holds_the_next_sweep_while_one_runs(
     assert first.cancelled() is False
 
 
-async def test_a_gate_that_closes_during_target_pagination_keeps_the_workspace(
-    conversations: SqlAlchemyConversationStore, tasks: SqlAlchemyScheduledTaskStore
-) -> None:
-    """Closing the gate mid-pagination aborts the continuation scan fail-closed.
-
-    A partial continuation-target set must never authorize archiving, so the
-    workspace's sessions wait for a sweep that can read the whole set.
-    """
-    eligible = _automation_session(conversations, "task-1")
-    _continued_task(tasks, eligible, seed="t_a")  # Page one target; page two empty.
-    _continued_task(tasks, eligible, seed="t_b")
-    # One target per page: the gate closes before the second task page.
-    checks = iter([True, True, False, False, False])
-
-    archiver = AutomationIdleArchiver(
-        conversations=conversations,
-        scheduled_tasks=tasks,
-        idle_seconds=_WINDOW,
-        sweep_interval_s=30,
-        enabled=lambda: next(checks, False),
-        clock=lambda: _SWEEP_AT,
-        task_page_size=1,
-    )
-
-    archived = await archiver.sweep_once()
-
-    assert archived == 0
-    assert not _is_archived(conversations, eligible)
-
-
 async def test_a_gate_that_closes_mid_sweep_stops_after_the_current_page(
     conversations: SqlAlchemyConversationStore, tasks: SqlAlchemyScheduledTaskStore
 ) -> None:
@@ -705,13 +747,12 @@ async def test_a_gate_that_closes_mid_sweep_stops_after_the_current_page(
     ]
     # The walk is in primary-key order, so the first page holds the lower id.
     first, second = sorted(created, key=lambda c: c.id)
-    # Gate calls, in order: the first session page, its continuation-target
-    # page (no tasks), then the second session page — which never runs.
-    checks = iter([True, True, False, False])
+    # Gate calls, in order: the first session page, then the second — which
+    # never runs.
+    checks = iter([True, False, False])
 
     archiver = AutomationIdleArchiver(
         conversations=conversations,
-        scheduled_tasks=tasks,
         idle_seconds=_WINDOW,
         sweep_interval_s=30,
         enabled=lambda: next(checks, False),

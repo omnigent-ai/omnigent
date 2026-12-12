@@ -3059,12 +3059,10 @@ def create_app(
             dispatch_config.automation_idle_archive_seconds > 0
             and automations_v2_enabled
             and automations_enabled
-            and scheduled_task_store is not None
             and conversation_store is not None
         ):
             automation_idle_archiver = AutomationIdleArchiver(
                 conversations=conversation_store,
-                scheduled_tasks=scheduled_task_store,
                 idle_seconds=dispatch_config.automation_idle_archive_seconds,
                 sweep_interval_s=sweep_interval_seconds(
                     dispatch_config.automation_idle_archive_seconds,
@@ -3073,8 +3071,10 @@ def create_app(
                 enabled=lambda: app.state.feature_flags.enabled(Feature.AUTOMATION_IDLE_ARCHIVE),
             )
             # Pin writes and continuation saves take their coordination
-            # locks with the archive only while retention runs.
-            conversation_store.idle_archive_enabled = True
+            # locks only while retention actually runs: the window is set and
+            # the flag is on, the same combination the sweeps gate on.
+            if resolved_feature_flags.enabled(Feature.AUTOMATION_IDLE_ARCHIVE):
+                conversation_store.idle_archive_enabled = True
             app_inst.state.automation_idle_archiver = automation_idle_archiver
 
         # The release flag selects one scheduler for the lifetime of this server.

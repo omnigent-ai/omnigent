@@ -246,6 +246,10 @@ SCHEDULED_TASK_WORKTREE_SOURCE_LABEL_KEY = "omnigent.scheduled_task_worktree_sou
 # Server-owned: the automation run this session serves, set before each run's
 # prompt is sent. Journal entries the session records are attributed to it.
 SCHEDULED_TASK_RUN_LABEL_KEY = "omnigent.scheduled_task_run"
+# Server-owned: an automation has continued (or been saved to continue) this
+# session, exempting it from idle retention. Presence is the whole signal; any
+# automation, ever.
+CONTINUED_BY_AUTOMATION_LABEL_KEY = "omnigent.continued_by_automation"
 SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY = "omnigent.scheduled_task_initial_run"
 SCHEDULED_TASK_PENDING_RUN_LABEL_PREFIX = "omnigent.pending_scheduled_run."
 # Server-owned: the session's current loop, shared by all editors.
@@ -371,11 +375,10 @@ _FORK_ONLY_DROPPED_LABEL_KEYS = IMPORT_PROVENANCE_LABEL_KEYS | {
     ARCHIVED_AT_LABEL_KEY,
     # A fork of an automation's copy isn't what the automation runs from.
     SCHEDULED_TASK_SOURCE_LABEL_KEY,
+    # Nor is a fork of a continued session the session an automation continues.
+    CONTINUED_BY_AUTOMATION_LABEL_KEY,
     # Nor is a fork of a session a run launched; the automation doesn't share it.
     SCHEDULED_TASK_LAUNCH_LABEL_KEY,
-    # A fork is the user's own session, not one an automation created; an
-    # automation's own run copies re-stamp the label when they fork their source.
-    SCHEDULED_TASK_ORIGIN_LABEL_KEY,
     # Closing seals only that child (a stopped side chat, a closed sub-agent);
     # forking it is how the user continues it as a session of its own.
     CLOSED_LABEL_KEY,
@@ -1609,26 +1612,25 @@ class ConversationStore(ABC):
         """
         raise NotImplementedError
 
-    def note_continuation_target(
-        self, session_id: str, observed: Conversation | None
-    ) -> Conversation | None:
-        """Refresh a session a scheduled task is saved to continue.
+    def note_continuation_target(self, session_id: str, observed: Conversation | None) -> bool:
+        """Mark a session a scheduled task is saved to continue.
 
-        With idle retention off, returns *observed* unchanged — a deployment
-        without archiving keeps its previous statements. With it on, locks the
-        conversation row, refuses an archived session (the task must be saved
-        onto a live one), and bumps ``updated_at``: the conditional idle
-        archive re-reads activity under the same lock, so a session an
-        automation was just pointed at survives the archive that was racing
-        the save, for a full idle window after it.
+        With idle retention off this is a pure ``observed is not None`` — a
+        deployment without archiving adds no statements to the save, and the
+        session is marked at its task's next firing once retention is on. With
+        it on, the write locks the conversation row, refuses an archived session
+        (the task must be saved onto a live one), and stamps the
+        continued-by-automation marker: the conditional idle archive re-reads
+        that marker under the same lock, so a session an automation was just
+        pointed at is never archived afterwards.
 
         :param session_id: The continued session, e.g. ``"conv_abc123"``.
-        :param observed: The session as the caller just read it.
-        :returns: The refreshed :class:`Conversation`, or ``None`` when it is
-            missing.
+        :param observed: The session as the caller just read it, used only
+            while retention is off.
+        :returns: Whether the session exists.
         """
-        del session_id  # The default implementation cannot refresh anything.
-        return observed
+        del session_id  # The default implementation cannot mark anything.
+        return observed is not None
 
     @abstractmethod
     def update_conversation_with_changes(
@@ -1889,12 +1891,16 @@ class ConversationStore(ABC):
         run_id: str,
         *,
         action: Literal["begin", "commit", "rollback"],
+        note_continuation: bool = False,
     ) -> None:
         """Begin or settle a continued run's tentative session attribution.
 
         A rollback removes this attempt from the pending chain even if another
         attempt replaced it. A commit retains it as a valid predecessor once
         sending may have begun. Each operation must be atomic across replicas.
+        ``note_continuation`` also stamps the continued-by-automation marker,
+        exempting the session from idle retention, but only while retention
+        runs.
         """
         raise NotImplementedError
 

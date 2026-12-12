@@ -118,6 +118,7 @@ from omnigent.stores.conversation_store import (
     _INSTANCE_SCOPED_LABEL_KEYS,
     _SANDBOX_REPO_LABEL_KEY,
     ARCHIVED_AT_LABEL_KEY,
+    CONTINUED_BY_AUTOMATION_LABEL_KEY,
     CREATED_BY_SESSION_LABEL_KEY,
     FACTORY_STOPPED_BY_LABEL_KEY,
     FAMILY_PIN_LABEL_PREFIX,
@@ -670,8 +671,9 @@ _INTERRUPTION_ERROR_LABEL_KEY = "omnigent.last_task_error_code"
 # The bounded label keys the idle-retention scan and creator-chain reads need;
 # fetching every label would examine an unbounded number of rows per session.
 _RETENTION_LABEL_KEYS = (
-    SCHEDULED_TASK_ORIGIN_LABEL_KEY,
+    SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
     CREATED_BY_SESSION_LABEL_KEY,
+    CONTINUED_BY_AUTOMATION_LABEL_KEY,
 )
 
 # Label rows one pin read walks; a session with more labels than this is kept
@@ -5039,12 +5041,17 @@ class SqlAlchemyConversationStore(ConversationStore):
         run_id: str,
         *,
         action: Literal["begin", "commit", "rollback"],
+        note_continuation: bool = False,
     ) -> None:
         """Splice tentative run attribution under the conversation's row lock.
 
         Each pending label holds two run IDs: its predecessor and successor.
         A change touches only this node, its immediate neighbors and the current
         run label, so overlapping attempts never require an unbounded scan.
+
+        ``note_continuation`` stamps the continued-by-automation marker in the
+        same locked write, but only while idle retention runs: a deployment
+        with it disabled keeps this write's previous statements.
         """
         if action not in ("begin", "commit", "rollback"):
             raise ValueError(f"unknown scheduled run label action: {action}")
@@ -5054,6 +5061,15 @@ class SqlAlchemyConversationStore(ConversationStore):
             owner_key = (current_workspace_id(), conversation_id)
             updates: dict[str, str] = {}
             stamp = now_epoch()
+            if note_continuation and self.idle_archive_enabled:
+                # Stamped before the pending-chain early returns below, so an
+                # idempotent repeat still marks the continued session.
+                _upsert_labels(
+                    session,
+                    conversation_id,
+                    {CONTINUED_BY_AUTOMATION_LABEL_KEY: "1"},
+                    stamp,
+                )
 
             def pending(pending_id: str | None) -> SqlConversationLabel | None:
                 if not pending_id:
@@ -6314,20 +6330,22 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         return run_write_transaction(self._session_immediate, "archive_if_runner", write)
 
-    def _pin_label_state(
+    def _protection_label_state(
         self, session: Session, conversation_id: str, *, for_update: bool = False
     ) -> str:
-        """Read a session's pin state: ``"pinned"``, ``"open"``, or ``"undecidable"``.
+        """Read a session's protection labels: what keeps it out of idle retention.
 
-        One bounded walk of the session's label rows — the pin comparison
-        happens in application code, because a key range in SQL follows the
-        database's collation and can miss keys on non-byte collations. Every
-        user's pin counts: the sweep cannot know whose view protects a session.
-        A session with more labels than the cap is ``"undecidable"`` — a pin
-        could sit past the read — and callers must keep it.
+        Returns ``"pinned"``, ``"continued"`` (an automation has continued this
+        session), ``"open"``, or ``"undecidable"``. One bounded walk of the
+        session's label rows — the comparisons happen in application code,
+        because a key range in SQL follows the database's collation and can
+        miss keys on non-byte collations. Every user's pin counts: the sweep
+        cannot know whose view protects a session. A session with more labels
+        than the cap is ``"undecidable"`` — a protection could sit past the
+        read — and callers must keep it.
 
         :param for_update: Read the rows locked, so the caller's transaction
-            also holds every existing pin row it inspected.
+            also holds every existing protection row it inspected.
         """
         statement = (
             select(SqlConversationLabel.key)
@@ -6342,6 +6360,8 @@ class SqlAlchemyConversationStore(ConversationStore):
         keys = session.execute(statement).scalars().all()
         if len(keys) > _PIN_LABEL_READ_CAP:
             return "undecidable"
+        if CONTINUED_BY_AUTOMATION_LABEL_KEY in keys:
+            return "continued"
         pinned = any(
             key == PINNED_LABEL_KEY
             or key.startswith((f"{PINNED_LABEL_KEY}.", FAMILY_PIN_LABEL_PREFIX))
@@ -6420,7 +6440,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                             return None
                     if (
                         row.updated_at > idle_before
-                        or self._pin_label_state(session, session_id) != "open"
+                        or self._protection_label_state(session, session_id) != "open"
                     ):
                         return None
                     probe_ids.append(session_id)
@@ -6432,7 +6452,10 @@ class SqlAlchemyConversationStore(ConversationStore):
                 # A locked re-read catches pins committed before this probe;
                 # later pins do not undo the archive.
                 for session_id in probe_ids:
-                    if self._pin_label_state(session, session_id, for_update=True) != "open":
+                    if (
+                        self._protection_label_state(session, session_id, for_update=True)
+                        != "open"
+                    ):
                         raise _IdleArchiveRefused(conversation_id)
                 recovery = _read_session_recovery(session, conversation_id)
                 if recovery is not None:
@@ -6451,29 +6474,32 @@ class SqlAlchemyConversationStore(ConversationStore):
         except _IdleArchiveRefused:
             return None
 
-    def note_continuation_target(
-        self, session_id: str, observed: Conversation | None
-    ) -> Conversation | None:
+    def note_continuation_target(self, session_id: str, observed: Conversation | None) -> bool:
         """See :meth:`ConversationStore.note_continuation_target`."""
         if not self.idle_archive_enabled:
-            return observed
+            return observed is not None
 
-        def write(session: Session) -> Conversation | None:
+        def write(session: Session) -> bool:
             row = session.get(
                 SqlConversation, (current_workspace_id(), session_id), with_for_update=True
             )
             if row is None:
-                return None
+                return False
             if row.archived:
                 raise OmnigentError(
                     "cannot continue this session: the session is archived",
                     code=ErrorCode.INVALID_INPUT,
                 )
-            # The bump is the task save's mark on the session: the idle
-            # archive re-reads activity under this same lock, so the session
-            # survives the archive racing the save.
-            row.updated_at = now_epoch()
-            return _to_conversation(row, None, {})
+            # The marker is the save's whole mark on the session: the idle
+            # archive re-reads it under this same lock, so the session an
+            # automation was just pointed at is never archived afterwards.
+            _upsert_labels(
+                session,
+                session_id,
+                {CONTINUED_BY_AUTOMATION_LABEL_KEY: "1"},
+                now_epoch(),
+            )
+            return True
 
         return run_write_transaction(
             self._conv_session_immediate, "note_continuation_target", write

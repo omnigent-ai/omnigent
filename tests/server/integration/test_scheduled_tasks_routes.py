@@ -4962,10 +4962,18 @@ def _owned_session(
     return conv.id
 
 
+@pytest.mark.parametrize("retention", [False, True])
 async def test_picking_a_session_pins_the_host_it_runs_on(
-    auth_client: httpx.AsyncClient, db_uri: str
+    auth_app: FastAPI, auth_client: httpx.AsyncClient, db_uri: str, retention: bool
 ) -> None:
-    """The session cannot move, so an unpinned task routes every run to its host."""
+    """The session cannot move, so an unpinned task routes every run to its host.
+
+    With retention coordination on, the save's activity refresh must not
+    replace the picked session's hydrated row: the host the session runs on
+    still pins the task.
+    """
+    if retention:
+        auth_app.state.runner_router._conversation_store.idle_archive_enabled = True
     session_id = _owned_session(db_uri)
     created = await auth_client.post(
         "/v1/scheduled-tasks",
@@ -5139,10 +5147,15 @@ async def test_only_a_task_without_a_session_inherits_its_agents_mode(
     assert cleared.status_code == 200, cleared.text
 
 
+@pytest.mark.parametrize("retention", [False, True])
 async def test_a_picked_session_must_run_the_saved_mcp_services(
-    auth_app: FastAPI, auth_client: httpx.AsyncClient, db_uri: str
+    auth_app: FastAPI, auth_client: httpx.AsyncClient, db_uri: str, retention: bool
 ) -> None:
-    # Continuing reuses the session as it is, so a run could not add services to it.
+    # Continuing reuses the session as it is, so a run could not add services
+    # to it. The MCP labels come from the picked session's hydrated read, which
+    # the save's retention refresh must leave in place.
+    if retention:
+        auth_app.state.runner_router._conversation_store.idle_archive_enabled = True
     _mcp_registry(auth_app)
     plain = _owned_session(db_uri)
     with_github = _owned_session(db_uri, labels={"omnigent.mcp_service.github": "1"})
@@ -5197,12 +5210,14 @@ async def test_a_continue_save_refreshes_its_session_for_idle_retention(
     tmp_path: Path,
     mock_llm: ControllableMockClient,
 ) -> None:
-    """The task save refreshes the continued session while retention runs.
+    """The task save marks the continued session while retention runs.
 
-    The refresh is the save's coordination with the idle archive: activity
+    The marker is the save's coordination with the idle archive: it lands
     under the session's own conversation lock, which the archive re-reads, so
-    a session an automation was just pointed at cannot be archived mid-save.
+    a session an automation was just pointed at is never archived afterwards.
     """
+    from omnigent.stores.conversation_store import CONTINUED_BY_AUTOMATION_LABEL_KEY
+
     store = SqlAlchemyConversationStore(db_uri)
     store.idle_archive_enabled = True
     app = _build_app(db_uri, tmp_path, conversation_store=store)
@@ -5210,6 +5225,7 @@ async def test_a_continue_save_refreshes_its_session_for_idle_retention(
     session_id = _owned_session(db_uri)
     before = store.get_conversation(session_id)
     assert before is not None
+    assert CONTINUED_BY_AUTOMATION_LABEL_KEY not in before.labels
 
     async with _serve(app, mock_llm, tmp_path) as client:
         resp = await client.post(
@@ -5221,7 +5237,7 @@ async def test_a_continue_save_refreshes_its_session_for_idle_retention(
     assert resp.status_code == 200, resp.text
     refreshed = store.get_conversation(session_id)
     assert refreshed is not None
-    assert refreshed.updated_at > before.updated_at
+    assert CONTINUED_BY_AUTOMATION_LABEL_KEY in refreshed.labels
 
 
 async def test_a_picked_session_must_be_the_owners_and_fit_the_task(
