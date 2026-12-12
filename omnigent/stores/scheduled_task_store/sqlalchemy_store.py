@@ -2033,7 +2033,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         """The conversation's starting or running run, held until *running_since* ages it out.
 
         Recovery can keep a starting run open past its lease while its launch is unsettled, so
-        the stale-run cutoff is the only bound for either status.
+        the stale-run cutoff, not the lease, bounds both statuses.
         """
         starting_code = encode_scheduled_task_run_status("starting")
         running_code = encode_scheduled_task_run_status("running")
@@ -2044,10 +2044,8 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                 .where(
                     SqlScheduledTaskRun.workspace_id == current_workspace_id(),
                     SqlScheduledTaskRun.conversation_id == conversation_id,
-                    or_(
-                        SqlScheduledTaskRun.status == starting_code,
-                        and_(SqlScheduledTaskRun.status == running_code, began > running_since),
-                    ),
+                    SqlScheduledTaskRun.status.in_((starting_code, running_code)),
+                    began > running_since,
                 )
                 .limit(1)
             )

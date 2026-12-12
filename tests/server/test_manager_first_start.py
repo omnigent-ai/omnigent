@@ -1065,3 +1065,28 @@ async def test_a_start_unsettled_past_its_lease_still_holds_the_next_poll(
     await _poll_sandbox(app, task, fake=fake, startup=FakeStartupInputs())
     await _drain_managed_launches()
     assert retry.provisioned == []
+
+
+@pytest.mark.asyncio
+async def test_a_starting_run_older_than_the_stale_cutoff_no_longer_holds_the_next_poll(
+    make: Any,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A start recovery never settled stops holding the watcher once it ages past the cutoff."""
+    from omnigent.server.routes import sessions
+    from omnigent.server.scheduled.run_reconciler import STALE_RUN_MAX_AGE_SECONDS
+
+    fake = _fake_launcher()
+    app, _project, task, _binding_id = await _sandbox_first_start_watcher(make)
+    _features(app, LAZY_FEATURES)
+    monkeypatch.setattr(sessions, "_run_managed_launch", _Launches(app, fake, failures=1))
+    await _fire_on_sandbox(app, task, fake=fake, startup=FakeStartupInputs())
+    tasks = app.state.scheduled_task_store
+    task = tasks.get(task.id)
+    stale = int(time.time()) - STALE_RUN_MAX_AGE_SECONDS - 60
+    tasks.create_run(uuid.uuid4().hex, task.id, "starting", stale, conversation_id=task.session_id)
+    retry = _Launches(app, fake)
+    monkeypatch.setattr(sessions, "_run_managed_launch", retry)
+    await _poll_sandbox(app, task, fake=fake, startup=FakeStartupInputs())
+    await _drain_managed_launches()
+    assert len(retry.provisioned) == 1
