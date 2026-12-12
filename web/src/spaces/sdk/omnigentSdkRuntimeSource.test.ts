@@ -1823,6 +1823,100 @@ describe("omnigent SDK runtime", () => {
       expect(ids[0]).toBe("card-mine");
       expect(ids[1]?.startsWith("pending-")).toBe(true);
     });
+    it("does not replay a settled create past a page's limit when a read lands", async () => {
+      await pushEvent({ event: "space.push", live: true });
+      client.data.collection("cards").watch((snapshot) => snapshots.push(snapshot), { limit: 1 });
+      answerEveryList([]);
+      await vi.advanceTimersByTimeAsync(0);
+
+      // A pushed change starts a read; a local create settles into the empty page before that read lands.
+      await pushEvent({
+        event: "space.changes",
+        changed: ["cards"],
+        resync: false,
+        entries: { cards: [{ id: "peer", version: "1", deleted: false }] },
+      });
+      const staleRead = listsOf("cards").at(-1);
+      void client.data
+        .collection("cards")
+        .create({ title: "own" })
+        .catch(() => undefined);
+      answerLast("data.v1.create", { ok: true, result: { id: "own", version: "1", value: {} } });
+      await vi.advanceTimersByTimeAsync(0);
+
+      respond(hostPort, {
+        id: staleRead?.id,
+        ok: true,
+        result: { items: [{ id: "peer", value: {}, version: "1" }], nextCursor: null },
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(snapshots.at(-1)?.items.map((item) => item.id)).toEqual(["peer"]);
+      answerEveryList([{ id: "peer", value: {}, version: "1" }]);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(snapshots.at(-1)?.items.map((item) => item.id)).toEqual(["peer"]);
+    });
+
+    it("does not append a settled create to a page that has a continuation, even under its limit", async () => {
+      await pushEvent({ event: "space.push", live: true });
+      client.data.collection("cards").watch((snapshot) => snapshots.push(snapshot), { limit: 3 });
+      await vi.advanceTimersByTimeAsync(0);
+      // The first page is short of its limit but names a continuation: records past it exist.
+      respond(hostPort, {
+        id: listsOf("cards").at(-1)?.id,
+        ok: true,
+        result: {
+          items: [
+            { id: "r1", value: {}, version: "1" },
+            { id: "r2", value: {}, version: "1" },
+          ],
+          nextCursor: "c1",
+        },
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(snapshots.at(-1)?.items.map((item) => item.id)).toEqual(["r1", "r2"]);
+
+      void client.data
+        .collection("cards")
+        .create({ title: "own" })
+        .catch(() => undefined);
+      answerLast("data.v1.create", { ok: true, result: { id: "own", version: "1", value: {} } });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(snapshots.at(-1)?.items.map((item) => item.id)).toEqual(["r1", "r2"]);
+    });
+
+    it("rejects a queued write with CANCELLED when its caller aborts while the create is unanswered", async () => {
+      await pushEvent({ event: "space.push", live: true });
+      client.data.collection("cards").watch((snapshot) => snapshots.push(snapshot));
+      answerEveryList([]);
+      await vi.advanceTimersByTimeAsync(0);
+
+      const created = client.data.collection("cards").create({ title: "New" });
+      const pendingId = snapshots.at(-1)?.pending?.[0]?.id ?? "";
+      const controller = new AbortController();
+      const replaced = client.data
+        .collection("cards")
+        .replace(
+          pendingId,
+          { title: "Edited" },
+          { ifVersion: "pending", signal: controller.signal },
+        );
+      const replacedOutcome = replaced.then(
+        () => "ok",
+        (error: { code?: string }) => error.code,
+      );
+      controller.abort();
+      expect(await replacedOutcome).toBe("CANCELLED");
+      expect(snapshots.at(-1)?.pending?.map((entry) => entry.value)).toEqual([{ title: "New" }]);
+
+      const createdOutcome = created.then(
+        () => "ok",
+        () => "failed",
+      );
+      answerLast("data.v1.create", { ok: false, error: { code: "CONFLICT", message: "taken" } });
+      expect(await createdOutcome).toBe("failed");
+      expect(requestsWithMethod(hostPort, "data.v1.replace")).toHaveLength(0);
+      expect(snapshots.at(-1)?.pending).toEqual([]);
+    });
   });
 
   describe("watch", () => {

@@ -989,6 +989,29 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
 
   // Sends a write that shows at once in its collection's watches. The answer settles the view; a failure rolls it back.
   // The start function sends the write; a queued write sends once the write it waits for has answered.
+  // Resolves once the write this one waits for has answered; rejects with CANCELLED if the caller aborts first.
+  function waitForPredecessor(write, signal) {
+    return new Promise(function (resolve, reject) {
+      function onAbort() {
+        reject(new OmnigentError('CANCELLED', 'The call was cancelled', false));
+      }
+      if (signal && signal.aborted) {
+        onAbort();
+        return;
+      }
+      if (signal) {
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+      write.waitFor.then(function () {
+        if (signal) signal.removeEventListener('abort', onAbort);
+        resolve();
+      }, function (error) {
+        if (signal) signal.removeEventListener('abort', onAbort);
+        reject(error);
+      });
+    });
+  }
+
   function sendOptimistic(name, write, start) {
     var key = chainKey(name, write.id);
     // Set before any watch listener runs, since a listener may queue a write behind this one.
@@ -996,7 +1019,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     write.done = done;
     var pending;
     try {
-      pending = write.waitFor ? write.waitFor.then(function () {
+      pending = write.waitFor ? waitForPredecessor(write, write.signal).then(function () {
         return start();
       }) : start();
     } catch (error) {
@@ -1178,6 +1201,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
           var ifVersion = queued ? null : requireString(options && options.ifVersion, 'ifVersion', 4096);
           var write = { kind: 'replace', id: targetId, ifVersion: ifVersion, item: pendingItem(targetId, value) };
           queueBehindPending(name, targetId, write);
+          write.signal = options && options.signal;
           return sendOptimistic(name, write, function () {
             return call('data.v1.replace', {
               collection: name,
@@ -1197,6 +1221,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
           var ifVersion = queued ? null : requireString(options && options.ifVersion, 'ifVersion', 4096);
           var write = { kind: 'delete', id: targetId, ifVersion: ifVersion };
           queueBehindPending(name, targetId, write);
+          write.signal = options && options.signal;
           return sendOptimistic(name, write, function () {
             return call('data.v1.delete', {
               collection: name,
@@ -1241,6 +1266,12 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
         var remembered = takeSeed(name, limit);
         // The records as the last read saw them, and this page's writes the server has not answered yet.
         var baseItems = remembered !== null ? remembered.items : [];
+        // The continuation of the page held in baseItems; a page with one has records past it.
+        var baseNextCursor = remembered !== null ? remembered.nextCursor : null;
+        // A settled create joins a page only when that page is complete: no continuation, and room under the limit.
+        function appendFits(items, nextCursor) {
+          return nextCursor === null && items.length < limit;
+        }
         // Orders write answers against reads: a read sent after an answer reflects it.
         var completedReadSent = 0;
         // Settled answers that the last completed read may not reflect, in order.
@@ -1347,14 +1378,19 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
               // A read sent before an answer does not reflect it, so that answer is reapplied over the page.
               var pageItems = page.items;
               unreconciled.forEach(function (entry) {
-                if (entry.answeredAt > sentAt) {
-                  pageItems = applyWriteToItems(pageItems, entry.settled);
+                if (entry.answeredAt <= sentAt) return;
+                if (entry.settled.kind === 'create' && !appendFits(pageItems, page.nextCursor)) {
+                  // The page cannot take the record; a follow-up read brings it up to date.
+                  dirty = true;
+                  return;
                 }
+                pageItems = applyWriteToItems(pageItems, entry.settled);
               });
               unreconciled = unreconciled.filter(function (entry) {
                 return entry.answeredAt > sentAt;
               });
               baseItems = pageItems;
+              baseNextCursor = page.nextCursor;
               snapshot = {
                 status: 'live',
                 items: page.items,
@@ -1384,6 +1420,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
               if (snapshot.cached) {
                 // Cached items are not shown as valid once the read they stood in for failed.
                 baseItems = [];
+                baseNextCursor = null;
                 snapshot = { status: 'loading', items: [], nextCursor: null, updatedAt: null, error: null };
               }
               snapshot = {
@@ -1482,8 +1519,8 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
             if (settled) {
               if (completedReadSent > answeredAt) {
                 // A read sent after the answer already reflects it; applying the answer now would undo that read.
-              } else if (settled.kind === 'create' && baseItems.length >= limit) {
-                // A full first page cannot take the record; a read brings the page up to date.
+              } else if (settled.kind === 'create' && !appendFits(baseItems, baseNextCursor)) {
+                // An incomplete page cannot take the record; a read brings the page up to date.
                 reread = true;
               } else {
                 baseItems = applyWriteToItems(baseItems, settled);
