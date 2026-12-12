@@ -496,7 +496,14 @@ changing schemas, queries, transactions, or storage code. Polly uses this
 reference in its reviews and treats violations of mandatory requirements as
 blocking findings.
 
-Changes under `omnigent/db/migrations/`, to `omnigent/db/alembic.ini`, or to
+The `db-schema` custom-lint rule checks the models and new or edited migrations
+against the guide in "Pre-commit checks". Existing cases are listed in
+`dev/lint/db_schema_baseline.json`, which may only shrink; suppress an
+intentional new case on its line with
+`# custom-lint: disable=<sub-rule> -- <reason>`.
+
+Changes under `omnigent/db/migrations/`, to `omnigent/db/alembic.ini`, to the
+database guide, the `db-schema` rule, its baseline or its tests, or to
 [`.github/CODEOWNERS`](.github/CODEOWNERS) require a GitHub approval from at
 least one of Edwin He (`@Edwinhe03`), Aravind Segu (`@aravind-segu`), Corey
 Zumar (`@dbczumar`), Bryan Qiu (`@bbqiu`), or Aaron Davidson (`@aarondav`). The

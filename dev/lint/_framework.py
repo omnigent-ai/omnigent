@@ -23,16 +23,20 @@ _DISABLE_RE = re.compile(r"custom-lint:\s*disable(-next)?=([a-z0-9-]+(?:\s*,\s*[
 _PRESCREEN = re.compile(r"custom-lint:\s*disable")
 
 
-def disabled_rules_by_line(source: str) -> dict[int, set[str]]:
-    """Map each 1-indexed line to the rule ids suppressed on it.
+# The reason after the id list: ``-- <text>``.
+_REASON_RE = re.compile(r"\s*--\s*\S")
 
-    ``disable`` applies to the comment's own line; ``disable-next`` applies to
-    the following line. Malformed / partial source degrades gracefully to no
-    suppressions rather than raising.
+
+def suppression_reasons_by_line(source: str) -> dict[int, dict[str, bool]]:
+    """Map each 1-indexed line to its suppressed rule ids and whether each has a reason.
+
+    A rule has a reason when its marker comment continues with ``-- <text>`` after
+    the id list. Like :func:`disabled_rules_by_line`, only real comments count, so a
+    string literal can neither suppress a rule nor supply its reason.
     """
-    disabled: dict[int, set[str]] = {}
+    reasons: dict[int, dict[str, bool]] = {}
     if not _PRESCREEN.search(source):
-        return disabled
+        return reasons
     try:
         for token in tokenize.generate_tokens(io.StringIO(source).readline):
             if token.type != tokenize.COMMENT:
@@ -41,11 +45,23 @@ def disabled_rules_by_line(source: str) -> dict[int, set[str]]:
             if match is None:
                 continue
             target = token.start[0] + 1 if match.group(1) else token.start[0]
-            rules = {rule.strip() for rule in match.group(2).split(",")}
-            disabled.setdefault(target, set()).update(rules)
+            explained = bool(_REASON_RE.match(token.string, match.end()))
+            rules = reasons.setdefault(target, {})
+            for rule in match.group(2).split(","):
+                rules[rule.strip()] = rules.get(rule.strip(), False) or explained
     except (tokenize.TokenError, IndentationError):
         # Incomplete/malformed source (e.g. a file mid-edit): degrade to "no
         # suppressions found so far" per the docstring, rather than crashing
         # the whole lint run.
         pass
-    return disabled
+    return reasons
+
+
+def disabled_rules_by_line(source: str) -> dict[int, set[str]]:
+    """Map each 1-indexed line to the rule ids suppressed on it.
+
+    ``disable`` applies to the comment's own line; ``disable-next`` applies to
+    the following line. Malformed / partial source degrades gracefully to no
+    suppressions rather than raising.
+    """
+    return {line: set(rules) for line, rules in suppression_reasons_by_line(source).items()}
