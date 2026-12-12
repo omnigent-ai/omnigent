@@ -2898,9 +2898,10 @@ describe("chatStore — a floating-panel launch's note", () => {
       .filter(([u, init]) => String(u) === `/v1/sessions/${id}/events` && init?.method === "POST")
       .map(([, init]) => String((init as RequestInit).body));
 
-  it.each([
+  const launchCopyCases = [
     {
       case: "a web session, whose copy carries the stable id",
+      copyFirst: true,
       native: false,
       files: [],
       text: "Fix the build",
@@ -2909,6 +2910,7 @@ describe("chatStore — a floating-panel launch's note", () => {
     },
     {
       case: "a Claude-native session, whose copy has its own item id and an attachment prefix",
+      copyFirst: true,
       native: true,
       files: [new File(["notes"], "notes.txt", { type: "text/plain" })],
       text: "Fix the build",
@@ -2940,7 +2942,9 @@ describe("chatStore — a floating-panel launch's note", () => {
         text: "[Attached: notes.txt]",
       },
     },
-  ])(
+  ];
+
+  it.each(launchCopyCases)(
     "settles the panel's message into the window's own posted bubble, then one copy replaces it ($case)",
     async ({ native, files, text, posted, copy }) => {
       if (native) seedNativeSession("conv_copy");
@@ -2982,6 +2986,40 @@ describe("chatStore — a floating-panel launch's note", () => {
       await vi.waitFor(() =>
         expect(postedBodies("conv_copy").some((body) => body.includes("Next prompt"))).toBe(true),
       );
+    },
+  );
+
+  it.each(launchCopyCases.filter((c) => c.copyFirst))(
+    "takes a copy that lands before the panel's settle into the one bubble; the settle is then a no-op ($case)",
+    ({ native, files, text, posted, copy }) => {
+      if (native) seedNativeSession("conv_early");
+      else seedSession("conv_early");
+      showLaunchNote("conv_early", { stableId: ID_A, text, files });
+
+      // The server's copy reaches the window while the panel's reply is still on its way.
+      handleSessionEvent(
+        {
+          type: "session_input_consumed",
+          itemId: copy.itemId,
+          itemType: "message",
+          clearedPendingId: copy.clearedPendingId,
+          data: { role: "user", content: [{ type: "input_text", text: copy.text }] },
+        },
+        "conv_early",
+      );
+
+      expect(useChatStore.getState().pendingUserMessages).toEqual([]);
+      expect(holdsInitialDraft(useChatStore.getState())).toBe(false);
+      const committed = useChatStore.getState().blocks.filter((b) => b.type === "user_message");
+      expect(committed.map((b) => b.ctx.itemId)).toEqual([copy.itemId]);
+
+      // The panel's settle lands after the copy: it finds no bubble and changes nothing.
+      settleLaunchNote("conv_early", ID_A, posted);
+      expect(useChatStore.getState().pendingUserMessages).toEqual([]);
+      expect(holdsInitialDraft(useChatStore.getState())).toBe(false);
+      expect(useChatStore.getState().status).toBe("idle");
+      const after = useChatStore.getState().blocks.filter((b) => b.type === "user_message");
+      expect(after.map((b) => b.ctx.itemId)).toEqual([copy.itemId]);
     },
   );
 

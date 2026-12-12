@@ -534,6 +534,14 @@ export function beginLocalConversation(
   return { tempConvId, pendingMsgTempId, createToken };
 }
 
+/**
+ * Whether a bubble is an unsent first message this window holds back. A launch note isn't one: the
+ * panel posts its message, so the copy of that message may take the bubble at any time.
+ */
+function isUnsentDraft(bubble: PendingUserMessage | undefined): boolean {
+  return bubble?.initialDraft !== undefined && !bubble.sentByPanel;
+}
+
 /** A first message's optimistic bubble, held on screen until the message is sent. */
 function initialDraftBubble(
   tempId: string,
@@ -11120,7 +11128,7 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
           ) {
             return {};
           }
-          if (s.pendingUserMessages.length === 0 || s.pendingUserMessages[0]?.initialDraft)
+          if (s.pendingUserMessages.length === 0 || isUnsentDraft(s.pendingUserMessages[0]))
             return {};
           return { pendingUserMessages: s.pendingUserMessages.slice(1) };
         }
@@ -11170,7 +11178,7 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
           ownsNoBubble ||
           unmatchedEnvelope ||
           (eventContent !== null && isSystemUserContent(eventContent)) ||
-          s.pendingUserMessages[0]?.initialDraft
+          isUnsentDraft(s.pendingUserMessages[0])
             ? undefined
             : s.pendingUserMessages[0];
         if (head) {
