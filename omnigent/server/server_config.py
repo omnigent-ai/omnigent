@@ -484,7 +484,7 @@ def _branding_powered_by(section: Mapping[str, Any]) -> bool:
     return True if value is None else bool(value)
 
 
-LOGO_VARIANTS: tuple[str, ...] = ("main", "loading", "favicon")
+LOGO_VARIANTS: tuple[str, ...] = ("main", "loading", "favicon", "sidebar")
 BRANDING_ASSETS_DIRNAME = "branding-assets"
 BRANDING_ASSET_MAX_BYTES = 5 * 1024 * 1024
 BRANDING_ASSET_MAX_DIMENSION = 4096

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { OttoEyes } from "@/components/OttoEyes";
 import { OttoIcon } from "@/components/icons/OttoIcon";
 import { withBasePath } from "@/lib/basePath";
@@ -86,7 +86,20 @@ function acquireLogo(path: string, generation: number): BlobUrlHandle {
   };
 }
 
-function FallbackLogo({ className, variant }: { className?: string; variant: "eyes" | "icon" }) {
+type BrandLogoVariant = "eyes" | "icon" | "sidebar";
+
+const LOGO_SLOT = { eyes: "main", icon: "loading", sidebar: "sidebar" } as const;
+
+function FallbackLogo({
+  className,
+  variant,
+  fallback,
+}: {
+  className?: string;
+  variant: BrandLogoVariant;
+  fallback?: ReactNode;
+}) {
+  if (fallback !== undefined) return <>{fallback}</>;
   return variant === "eyes" ? (
     <OttoEyes className={className} />
   ) : (
@@ -99,12 +112,14 @@ function EmbeddedBrandLogo({
   appName,
   className,
   variant,
+  fallback,
   generation,
 }: {
   path: string;
   appName: string;
   className?: string;
-  variant: "eyes" | "icon";
+  variant: BrandLogoVariant;
+  fallback?: ReactNode;
   generation: number;
 }) {
   const [src, setSrc] = useState<string | null>(null);
@@ -136,7 +151,7 @@ function EmbeddedBrandLogo({
   return src ? (
     <img src={src} className={className} alt={appName} onError={handleError} />
   ) : (
-    <FallbackLogo className={className} variant={variant} />
+    <FallbackLogo className={className} variant={variant} fallback={fallback} />
   );
 }
 
@@ -145,30 +160,35 @@ function StandaloneBrandLogo({
   appName,
   className,
   variant,
+  fallback,
 }: {
   path: string;
   appName: string;
   className?: string;
-  variant: "eyes" | "icon";
+  variant: BrandLogoVariant;
+  fallback?: ReactNode;
 }) {
   const [failed, setFailed] = useState(false);
-  if (failed) return <FallbackLogo className={className} variant={variant} />;
+  if (failed) return <FallbackLogo className={className} variant={variant} fallback={fallback} />;
   return <img src={path} className={className} alt={appName} onError={() => setFailed(true)} />;
 }
 
 /**
  * The app's brand logo: the operator's custom logo when configured, else the
  * Otto mascot. `variant` picks the logo variant and matching fallback —
- * `"eyes"` (hero) → `main`/`OttoEyes`, `"icon"` (indicators) → `loading`/`OttoIcon`.
+ * `"eyes"` (hero) → `main`/`OttoEyes`, `"icon"` (indicators) → `loading`/`OttoIcon`,
+ * `"sidebar"` → `sidebar`/`fallback`. `fallback` overrides the mascot.
  */
 export function BrandLogo({
   className,
   variant = "eyes",
+  fallback,
 }: {
   className?: string;
-  variant?: "eyes" | "icon";
+  variant?: BrandLogoVariant;
+  fallback?: ReactNode;
 }) {
-  const logoUrl = useLogoUrl(variant === "icon" ? "loading" : "main");
+  const logoUrl = useLogoUrl(LOGO_SLOT[variant]);
   const appName = useAppName();
   if (logoUrl) {
     if (getOmnigentHostConfig().fetcher) {
@@ -180,6 +200,7 @@ export function BrandLogo({
           appName={appName}
           className={className}
           variant={variant}
+          fallback={fallback}
           generation={generation}
         />
       );
@@ -191,8 +212,9 @@ export function BrandLogo({
         appName={appName}
         className={className}
         variant={variant}
+        fallback={fallback}
       />
     );
   }
-  return <FallbackLogo className={className} variant={variant} />;
+  return <FallbackLogo className={className} variant={variant} fallback={fallback} />;
 }
