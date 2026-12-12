@@ -85,6 +85,7 @@ from omnigent.stores.conversation_store import (
     muted_label_key,
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from omnigent.stores.file_store import SessionFilesPartiallyDeletedError
 from omnigent.stores.permission_store import PermissionStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from tests.server.helpers import build_agent_bundle
@@ -5465,6 +5466,45 @@ async def test_a_run_copy_that_cannot_bind_its_host_is_deleted() -> None:
     assert [fork["source_id"] for fork in conv_store.forked] == ["conv_source"]
     assert conv_store.deleted == ["conv_1"]
     assert launched == []
+    assert [run["status"] for run in store.runs] == ["failed"]
+
+
+@pytest.mark.asyncio
+async def test_a_run_copy_whose_files_delete_partway_frees_their_blobs_and_stays() -> None:
+    conv_store = FakeConversationStore()
+
+    class _PartialDeleteFileStore:
+        def list(self, session_id: str, **kwargs: Any) -> SimpleNamespace:
+            return SimpleNamespace(data=[], has_more=False, last_id=None)
+
+        def delete_all_for_session(self, session_id: str) -> list[str]:
+            raise SessionFilesPartiallyDeletedError(session_id, ["blob_committed"])
+
+    class _RecordingArtifactStore:
+        def __init__(self) -> None:
+            self.deleted: list[str] = []
+
+        def delete(self, key: str) -> None:
+            self.deleted.append(key)
+
+    def _no_host(*args: Any, **kwargs: Any) -> None:
+        raise RuntimeError("host binding failed")
+
+    conv_store.set_host_id = _no_host  # type: ignore[method-assign]
+    artifacts = _RecordingArtifactStore()
+    store = FakeScheduledTaskStore(rows={"task_1": _task(source_session_id="conv_source")})
+    deps = _deps(
+        store,
+        conversation_store=conv_store,
+        file_store=_PartialDeleteFileStore(),
+        artifact_store=artifacts,
+    )
+    await build_on_fire(deps, launch_dispatch=lambda conv, task: asyncio.sleep(0))(0, "task_1")
+    await _drain()
+
+    # The committed rows' blobs go now; the copy stays so its remaining rows can be retried.
+    assert artifacts.deleted == ["blob_committed"]
+    assert conv_store.deleted == []
     assert [run["status"] for run in store.runs] == ["failed"]
 
 

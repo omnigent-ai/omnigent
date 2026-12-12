@@ -336,7 +336,7 @@ from omnigent.stores.conversation_store import (
     pinned_label_key,
     runner_seen_is_fresh,
 )
-from omnigent.stores.file_store import FileStore
+from omnigent.stores.file_store import FileStore, SessionFilesPartiallyDeletedError
 from omnigent.stores.host_store import host_is_live
 from omnigent.stores.permission_store import PermissionStore, read_all_grants
 from omnigent.stores.project_store import ProjectStore
@@ -1123,13 +1123,18 @@ def register_core_routes(
         if file_store is not None:
             try:
                 blob_keys = await asyncio.to_thread(file_store.delete_all_for_session, session_id)
-            except Exception:  # the session itself must still go
+            except Exception as exc:  # the session itself must still go
                 _logger.warning(
                     "Failed to delete the files of unreturned session %s",
                     session_id,
                     exc_info=True,
                 )
-                blob_keys = []
+                # Rows already deleted can't be found again, so free their blobs now.
+                blob_keys = (
+                    exc.orphaned_blob_keys
+                    if isinstance(exc, SessionFilesPartiallyDeletedError)
+                    else []
+                )
             if artifact_store is not None:
                 for blob_key in blob_keys:
                     with contextlib.suppress(Exception):

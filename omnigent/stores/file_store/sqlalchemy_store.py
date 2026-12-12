@@ -6,8 +6,9 @@ import builtins
 import json
 from typing import Any
 
-from sqlalchemy import Engine, asc, desc, func, or_, select
+from sqlalchemy import Engine, asc, desc, func, select
 from sqlalchemy.orm import Session
+from sqlalchemy.sql.elements import ColumnElement
 
 from omnigent.db.db_models import SqlFile, Uuid16, current_workspace_id, normalize_uuid
 from omnigent.db.keyset import keyset_after
@@ -22,7 +23,7 @@ from omnigent.db.utils import (
     schema_options,
 )
 from omnigent.entities import PagedList, StoredFile
-from omnigent.stores.file_store import FileStore
+from omnigent.stores.file_store import FileStore, SessionFilesPartiallyDeletedError
 
 
 def _to_entity(row: SqlFile) -> StoredFile:
@@ -51,6 +52,10 @@ def _effective_blob_key(row: SqlFile) -> str:
     return row.blob_key if row.blob_key is not None else row.id
 
 
+# Rows per delete transaction when clearing a session's files.
+_SESSION_FILE_DELETE_BATCH_SIZE = 100
+
+
 def _delete_rows_returning_orphans(
     session: Session, rows: builtins.list[SqlFile]
 ) -> builtins.list[str]:
@@ -74,6 +79,23 @@ def _delete_rows_returning_orphans(
         if still_referenced is None:
             orphaned.append(blob_key)
     return orphaned
+
+
+def _select_session_files_batch(
+    session: Session, session_id: str, limit: int
+) -> builtins.list[SqlFile]:
+    """Read up to *limit* of a session's oldest file rows through its creation-time index."""
+    stmt = (
+        select(SqlFile)
+        .where(
+            SqlFile.workspace_id == current_workspace_id(),
+            SqlFile.session_id == session_id,
+        )
+        .order_by(asc(SqlFile.created_at), asc(SqlFile.id))
+        .limit(limit)
+    )
+    with query_name_scope("omnigent.file_store.list_session_files_batch_for_delete"):
+        return list(session.execute(stmt).scalars().all())
 
 
 def merge_file_metadata(
@@ -259,7 +281,10 @@ class SqlAlchemyFileStore(FileStore):
         List a session's files with cursor-based pagination.
 
         Always scoped to ``session_id`` — the query filters on it, so
-        it is served by ``ix_files_session_id_created_at``.
+        it is served by ``ix_files_session_id_created_at``. With
+        ``include_unscoped`` the session's files and the global ones are read
+        as two index-ordered pages and merged, since an ``OR`` of the two
+        index ranges would have to sort every match before the limit.
 
         :param session_id: Owning session whose files to list.
         :param limit: Maximum number of files to return.
@@ -273,20 +298,14 @@ class SqlAlchemyFileStore(FileStore):
         with self._session("list_files") as session:
             is_desc = order == "desc"
             sort_fn = desc if is_desc else asc
-            stmt = select(SqlFile).where(SqlFile.workspace_id == current_workspace_id())
-            if include_unscoped:
-                stmt = stmt.where(
-                    or_(SqlFile.session_id == session_id, SqlFile.session_id.is_(None))
-                )
-            else:
-                stmt = stmt.where(SqlFile.session_id == session_id)
+            cursor_predicates: builtins.list[ColumnElement[bool]] = []
             for cursor_id, descending in ((after, is_desc), (before, not is_desc)):
                 if not cursor_id:
                     continue
                 cursor = session.get(SqlFile, (current_workspace_id(), cursor_id))
                 if cursor is None:
                     return PagedList(data=[], first_id=None, last_id=None, has_more=False)
-                stmt = stmt.where(
+                cursor_predicates.append(
                     keyset_after(
                         self._engine.dialect.name,
                         (SqlFile.created_at, SqlFile.id),
@@ -294,15 +313,26 @@ class SqlAlchemyFileStore(FileStore):
                         descending=descending,
                     )
                 )
-            stmt = stmt.order_by(
-                sort_fn(SqlFile.created_at),
-                sort_fn(SqlFile.id),
-            ).limit(limit + 1)
-            rows = list(session.execute(stmt).scalars().all())
+            owner_predicates = [SqlFile.session_id == session_id]
+            if include_unscoped:
+                owner_predicates.append(SqlFile.session_id.is_(None))
+            rows: builtins.list[SqlFile] = []
+            for owner_predicate in owner_predicates:
+                stmt = (
+                    select(SqlFile)
+                    .where(
+                        SqlFile.workspace_id == current_workspace_id(),
+                        owner_predicate,
+                        *cursor_predicates,
+                    )
+                    .order_by(sort_fn(SqlFile.created_at), sort_fn(SqlFile.id))
+                    .limit(limit + 1)
+                )
+                rows.extend(session.execute(stmt).scalars().all())
+            # ids are unique lowercase hex, so this matches the SQL byte order.
+            rows.sort(key=lambda row: (row.created_at, row.id), reverse=is_desc)
             has_more = len(rows) > limit
-            if has_more:
-                rows = rows[:limit]
-            entities = [_to_entity(r) for r in rows]
+            entities = [_to_entity(r) for r in rows[:limit]]
             return PagedList(
                 data=entities,
                 first_id=entities[0].id if entities else None,
@@ -348,20 +378,37 @@ class SqlAlchemyFileStore(FileStore):
         **orphaned** — the caller deletes exactly those artifact bytes, so a
         fork's shared blob survives its source session's deletion.
 
+        Each transaction deletes at most one batch of rows and checks their
+        blobs, so a failed check rolls its batch back for a retry. A blob
+        shared with a later batch's row is returned with that batch.
+
         :param session_id: Owning session/conversation id.
         :returns: The now-orphaned artifact-store keys to clean up.
+        :raises SessionFilesPartiallyDeletedError: When a batch fails after
+            earlier ones committed, carrying the blobs they orphaned.
         """
 
-        def write(session: Session) -> builtins.list[str]:
-            stmt = select(SqlFile).where(
-                SqlFile.workspace_id == current_workspace_id(),
-                SqlFile.session_id == session_id,
+        def write(session: Session) -> tuple[int, builtins.list[str]]:
+            rows = _select_session_files_batch(
+                session, session_id, _SESSION_FILE_DELETE_BATCH_SIZE
             )
-            with query_name_scope("omnigent.file_store.list_session_files_for_delete"):
-                rows = list(session.execute(stmt).scalars().all())
-            return _delete_rows_returning_orphans(session, rows)
+            return len(rows), _delete_rows_returning_orphans(session, rows)
 
-        return run_write_transaction(self._session_immediate, "delete_session_files", write)
+        orphaned: builtins.list[str] = []
+        committed_batch = False
+        while True:
+            try:
+                deleted, batch_orphaned = run_write_transaction(
+                    self._session_immediate, "delete_session_files", write
+                )
+            except Exception as exc:
+                if committed_batch:
+                    raise SessionFilesPartiallyDeletedError(session_id, orphaned) from exc
+                raise
+            committed_batch = True
+            orphaned.extend(batch_orphaned)
+            if deleted < _SESSION_FILE_DELETE_BATCH_SIZE:
+                return orphaned
 
     def delete_session_files_batch(
         self, session_id: str, *, limit: int
@@ -380,17 +427,7 @@ class SqlAlchemyFileStore(FileStore):
             raise ValueError("limit must be positive")
 
         def write(session: Session) -> tuple[int, builtins.list[str]]:
-            stmt = (
-                select(SqlFile)
-                .where(
-                    SqlFile.workspace_id == current_workspace_id(),
-                    SqlFile.session_id == session_id,
-                )
-                .order_by(asc(SqlFile.created_at), asc(SqlFile.id))
-                .limit(limit)
-            )
-            with query_name_scope("omnigent.file_store.list_session_files_batch_for_delete"):
-                rows = list(session.execute(stmt).scalars().all())
+            rows = _select_session_files_batch(session, session_id, limit)
             blob_keys = sorted({_effective_blob_key(row) for row in rows})
             for row in rows:
                 session.delete(row)

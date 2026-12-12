@@ -152,6 +152,7 @@ from omnigent.stores.conversation_store import (
     SCHEDULED_TASK_RUN_LABEL_KEY,
     LoopSessionSupersededError,
 )
+from omnigent.stores.file_store import SessionFilesPartiallyDeletedError
 from omnigent.stores.permission_store import MAX_SHARED_SCHEDULED_TASKS_PAGE_SIZE
 from omnigent.stores.project_store import ProjectStore
 from omnigent.stores.scheduled_task_store import (
@@ -1441,7 +1442,14 @@ def create_scheduled_tasks_router(
         """Delete an unused copy with its file rows; blobs another session still uses stay."""
         try:
             if file_store is not None:
-                orphaned = await asyncio.to_thread(file_store.delete_all_for_session, session_id)
+                partial_failure: SessionFilesPartiallyDeletedError | None = None
+                try:
+                    orphaned = await asyncio.to_thread(
+                        file_store.delete_all_for_session, session_id
+                    )
+                except SessionFilesPartiallyDeletedError as exc:
+                    # Free the deleted rows' blobs before reporting the failure.
+                    orphaned, partial_failure = exc.orphaned_blob_keys, exc
                 if artifact_store is not None:
                     for blob_key in orphaned:
                         try:
@@ -1449,6 +1457,8 @@ def create_scheduled_tasks_router(
                         except Exception:
                             # A blob that won't delete must not keep the copy.
                             _logger.warning("could not delete blob %s", blob_key, exc_info=True)
+                if partial_failure is not None:
+                    raise partial_failure
             await conversation_store.delete_conversation(session_id)
         except Exception:
             _logger.exception("could not delete the unused session copy %s", session_id)

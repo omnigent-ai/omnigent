@@ -139,7 +139,7 @@ def test_file_store_names_each_application_query(db_uri: str) -> None:
         query_names.clear()
         file_store.delete_all_for_session("94c349190e241f85a984b3df8f129696")
         assert query_names == [
-            "omnigent.file_store.list_session_files_for_delete",
+            "omnigent.file_store.list_session_files_batch_for_delete",
             "omnigent.file_store.delete_session_files",
             "omnigent.file_store.count_blob_key_refs",
         ]
