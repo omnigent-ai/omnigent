@@ -183,12 +183,26 @@ def test_install_display_hides_the_bash_c_wrapper(key: str, expected: str) -> No
     assert hi.harness_install_display(key) == expected
 
 
-def test_claude_setup_hint_names_the_native_installer() -> None:
+def test_claude_setup_hint_names_the_native_installer(monkeypatch: pytest.MonkeyPatch) -> None:
     """A machine missing the claude CLI is pointed at the working installer."""
+    monkeypatch.delenv("IS_SANDBOX", raising=False)
     hint = hi.harness_setup_hint("claude-native")
     assert "claude.ai/install.sh" in hint
     assert "npm" not in hint
     assert "claude auth login --claudeai" in hint
+
+
+def test_managed_sandbox_setup_hint_routes_host_installable_clis_to_setup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A managed sandbox reinstalls claude through setup; cursor-agent keeps its installer."""
+    monkeypatch.setenv("IS_SANDBOX", "1")
+    monkeypatch.delenv("OMNIGENT_WRAPPER_COMMAND", raising=False)
+
+    claude_hint = hi.harness_setup_hint("claude-native")
+    assert "`omni setup`" in claude_hint
+    assert "claude.ai/install.sh" not in claude_hint
+    assert "cursor.com/install" in hi.harness_setup_hint("cursor-native")
 
 
 def test_kimi_install_spec_is_login_only_no_npm() -> None:

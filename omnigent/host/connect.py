@@ -184,6 +184,7 @@ from omnigent.host.git_worktree import (
     remove_worktree,
 )
 from omnigent.host.identity import HostIdentity, load_or_create_host_identity
+from omnigent.host.identity_env import in_managed_sandbox
 from omnigent.host.maintenance import HostMaintenanceJanitor
 from omnigent.host.runner_zygote import ZygoteManager, ZygoteRunnerProc, ZygoteUnavailable
 from omnigent.host.session_env import consume_session_env_handoff
@@ -198,6 +199,7 @@ from omnigent.onboarding.harness_auth import (
     store_harness_credential,
 )
 from omnigent.onboarding.harness_install import (
+    HarnessInstallResult,
     harness_cli_installed,
     harness_cli_version,
     harness_setup_hint,
@@ -1665,6 +1667,7 @@ class HostProcess:
         # this lock: a session DELETE racing a slow create must not have its
         # stop overtake the launch it targets.
         self._runner_lifecycle_lock = asyncio.Lock()
+        self._harness_reinstalls: dict[str, asyncio.Task[HarnessInstallResult]] = {}
         # Status queries wait for this runner's queued launch before deciding
         # that an unregistered runner is unknown.
         self._pending_runner_launches: dict[str, set[asyncio.Future[None]]] = {}
@@ -2263,6 +2266,55 @@ class HostProcess:
             )
             return await self._handle_launch_impl(frame)
 
+    @staticmethod
+    async def _harness_ready_for_launch(harness: str | None, has_binding: bool) -> bool:
+        """Return whether *harness* can start here; a binding supplies its credential."""
+        if harness is None:
+            return True
+        if has_binding:
+            from omnigent.onboarding.harness_install import (
+                READINESS_CLI_PROBE_TIMEOUT_S,
+                missing_harness_cli,
+            )
+
+            missing = await asyncio.to_thread(
+                missing_harness_cli, harness, READINESS_CLI_PROBE_TIMEOUT_S
+            )
+            return missing is None
+        return await asyncio.to_thread(harness_is_configured, harness)
+
+    async def _reinstall_missing_harness_cli(self, harness: str) -> str | None:
+        """Start or report a background reinstall of a CLI lost with a managed sandbox's HOME.
+
+        :returns: Why the launch must wait, or ``None`` when no reinstall applies.
+        """
+        from omnigent.onboarding.harness_install import (
+            READINESS_CLI_PROBE_TIMEOUT_S,
+            missing_harness_cli,
+        )
+
+        install_key = ui_install_key(harness)
+        if install_key is None:
+            return None
+        install = self._harness_reinstalls.get(install_key)
+        if install is not None:
+            if not install.done():
+                return "still installing in the background"
+            # Report a finished install once; the next launch retries a failed one.
+            del self._harness_reinstalls[install_key]
+            outcome = install.result()
+            return None if outcome.installed else outcome.reason
+        missing = await asyncio.to_thread(
+            missing_harness_cli, harness, READINESS_CLI_PROBE_TIMEOUT_S
+        )
+        if missing is None:
+            return None
+        _logger.info("Reinstalling the CLI for harness %s on this managed sandbox", harness)
+        self._harness_reinstalls[install_key] = asyncio.create_task(
+            self._run_host_subprocess_in_thread(lambda: try_install_harness_cli(install_key))
+        )
+        return "still installing in the background"
+
     async def _handle_launch_impl(
         self,
         frame: HostLaunchRunnerFrame,
@@ -2298,22 +2350,12 @@ class HostProcess:
             and frame.inference_config is not None
             and (binding_for_harness(frame.inference_config, frame.harness) is not None)
         )
-        if has_binding:
-            from omnigent.onboarding.harness_install import (
-                READINESS_CLI_PROBE_TIMEOUT_S,
-                missing_harness_cli,
-            )
-
-            assert frame.harness is not None
-            missing = await asyncio.to_thread(
-                missing_harness_cli, frame.harness, READINESS_CLI_PROBE_TIMEOUT_S
-            )
-            harness_ready = missing is None
-        else:
-            harness_ready = frame.harness is None or await asyncio.to_thread(
-                harness_is_configured, frame.harness
-            )
-        if frame.harness in {"pi", "pi-native"}:
+        harness_ready = await self._harness_ready_for_launch(frame.harness, has_binding)
+        reinstall_status: str | None = None
+        if not harness_ready and frame.harness is not None and in_managed_sandbox():
+            # Never wait for the install: launches and stops queue on the lifecycle lock.
+            reinstall_status = await self._reinstall_missing_harness_cli(frame.harness)
+        if frame.harness in {"pi", "pi-native"} and reinstall_status is None:
             from omnigent.harnesses.pi_native.main import (
                 PiNativeCliOutdatedError,
                 check_pi_cli_version_floor,
@@ -2336,6 +2378,11 @@ class HostProcess:
                     )
         if not harness_ready:
             setup_hint = await asyncio.to_thread(harness_setup_hint, frame.harness)
+            if reinstall_status is not None:
+                setup_hint = (
+                    f"reinstalling its CLI did not complete ({reinstall_status}); "
+                    f"try again, or {setup_hint}"
+                )
             return self._launch_failed(
                 frame,
                 (

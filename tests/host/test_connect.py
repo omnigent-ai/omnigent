@@ -171,6 +171,12 @@ def _isolated_provider_resolution(
 
 
 @pytest.fixture(autouse=True)
+def _default_to_personal_host(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Launch tests assume a person's own host unless they set ``IS_SANDBOX=1``."""
+    monkeypatch.delenv("IS_SANDBOX", raising=False)
+
+
+@pytest.fixture(autouse=True)
 def _no_real_zygote(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep these tests from forking a real runner zygote.
 
@@ -2624,6 +2630,207 @@ async def test_handle_launch_bound_preflight_waits_only_the_readiness_probe_budg
 
     assert result.status == "launched", result.error
     assert probe_timeouts == [READINESS_CLI_PROBE_TIMEOUT_S]
+
+
+_FAKE_CLAUDE_CLI = "#!/bin/sh\necho '2.1.300 (Claude Code)'\n"
+
+
+def _claude_launch_without_cli(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    run_installer: Callable[[list[str]], tuple[int, str]],
+) -> tuple[HostProcess, HostLaunchRunnerFrame]:
+    """Prepare a bound claude-native launch whose CLI resolves only once installed."""
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    # A successful install prepends the CLI's directory to this process's PATH.
+    monkeypatch.setenv("PATH", os.environ["PATH"])
+    original_which = shutil.which
+
+    def _which_without_claude(name: str, *args: object, **kwargs: object) -> str | None:
+        return None if name == "claude" else original_which(name, *args, **kwargs)
+
+    monkeypatch.setattr(shutil, "which", _which_without_claude)
+    monkeypatch.setattr(
+        "omnigent._platform._cli_fallback_dirs", lambda: (home / ".local" / "bin",)
+    )
+    monkeypatch.setattr(
+        harness_install,
+        "_run_installer",
+        lambda cmd, *, timeout: run_installer(cmd),
+    )
+    host = _make_host_process()
+    proc = Mock(spec=subprocess.Popen, pid=1234)
+    proc.poll.return_value = None
+    monkeypatch.setattr(host, "_current_auth_token", lambda **_kwargs: None)
+    monkeypatch.setattr(
+        host, "_spawn_runner_proc", Mock(return_value=(proc, tmp_path / "runner.log"))
+    )
+    monkeypatch.setattr(host, "_watch_runner", AsyncMock())
+    frame = HostLaunchRunnerFrame(
+        request_id="req_claude_without_cli",
+        binding_token="token_bound",
+        workspace=str(tmp_path),
+        harness="claude-native",
+        inference_config={
+            "providers": {
+                "work": {
+                    "kind": "key",
+                    "default": ["anthropic"],
+                    "anthropic": {"base_url": "https://api.example.com", "api_key": "sk-test"},
+                }
+            },
+            "inference": {"harnesses": {"claude-native": {"provider": "work"}}},
+        },
+    )
+    return host, frame
+
+
+@pytest.mark.parametrize("managed_sandbox", [True, False])
+async def test_handle_launch_reinstalls_a_missing_cli_only_in_a_managed_sandbox(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    managed_sandbox: bool,
+) -> None:
+    """A restarted managed sandbox reinstalls the CLI its reset HOME lost, so a retry launches."""
+    installs: list[list[str]] = []
+
+    def _install_claude(cmd: list[str]) -> tuple[int, str]:
+        installs.append(cmd)
+        local_bin = Path(os.environ["HOME"]) / ".local" / "bin"
+        local_bin.mkdir(parents=True)
+        (local_bin / "claude").write_text(_FAKE_CLAUDE_CLI)
+        (local_bin / "claude").chmod(0o755)
+        return 0, ""
+
+    if managed_sandbox:
+        monkeypatch.setenv("IS_SANDBOX", "1")
+    host, frame = _claude_launch_without_cli(tmp_path, monkeypatch, _install_claude)
+
+    result = await host._handle_launch(frame)
+
+    if managed_sandbox:
+        assert result.status == "failed"
+        assert "still installing in the background" in (result.error or "")
+        await asyncio.gather(*host._harness_reinstalls.values())
+        result = await host._handle_launch(frame)
+        assert result.status == "launched", result.error
+        assert installs == [harness_install.harness_install_command("anthropic")]
+    else:
+        assert result.status == "failed"
+        assert result.error_code == HARNESS_NOT_CONFIGURED_ERROR_CODE
+        assert "claude.ai/install.sh" in (result.error or "")
+        assert installs == []
+        assert host._runners == {}
+
+
+async def test_handle_launch_failed_managed_reinstall_points_at_setup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A managed sandbox whose reinstall fails names the failure and the wrapper's setup."""
+    installs: list[list[str]] = []
+
+    def _unreachable_installer(cmd: list[str]) -> tuple[int, str]:
+        installs.append(cmd)
+        return 6, "curl: (6) Could not resolve host\n"
+
+    monkeypatch.setenv("IS_SANDBOX", "1")
+    monkeypatch.setenv("OMNIGENT_WRAPPER_COMMAND", "acme omni")
+    host, frame = _claude_launch_without_cli(tmp_path, monkeypatch, _unreachable_installer)
+    await host._handle_launch(frame)
+    await asyncio.gather(*host._harness_reinstalls.values())
+
+    result = await host._handle_launch(frame)
+
+    assert result.status == "failed"
+    assert result.error_code == HARNESS_NOT_CONFIGURED_ERROR_CODE
+    message = result.error or ""
+    assert "'claude-native'" in message
+    assert "test-laptop" in message
+    assert "installer exited with code 6" in message
+    assert "try again" in message
+    assert "`acme omni setup`" in message
+    assert "claude.ai/install.sh" not in message
+    assert "claude auth login" not in message
+    assert len(installs) == 1
+    assert host._runners == {}
+
+
+async def test_handle_launch_answers_while_a_managed_reinstall_runs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Launches answer without waiting for a running reinstall, and share it."""
+    installs: list[list[str]] = []
+    release = threading.Event()
+
+    def _blocked_install(cmd: list[str]) -> tuple[int, str]:
+        installs.append(cmd)
+        release.wait(timeout=30)
+        return 1, ""
+
+    monkeypatch.setenv("IS_SANDBOX", "1")
+    host, frame = _claude_launch_without_cli(tmp_path, monkeypatch, _blocked_install)
+    try:
+        for _ in range(2):
+            result = await asyncio.wait_for(host._handle_launch(frame), timeout=5)
+            assert result.status == "failed"
+            assert result.error_code == HARNESS_NOT_CONFIGURED_ERROR_CODE
+            assert "still installing in the background" in (result.error or "")
+        assert len(installs) == 1
+    finally:
+        release.set()
+        await asyncio.gather(*host._harness_reinstalls.values())
+
+
+async def test_handle_launch_failed_managed_pi_upgrade_points_at_setup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An outdated Pi left behind by a failed managed upgrade reports that failure."""
+    monkeypatch.setenv("IS_SANDBOX", "1")
+    monkeypatch.setattr("omnigent.host.connect.harness_is_configured", lambda _harness: False)
+    monkeypatch.setattr(
+        "omnigent.onboarding.harness_install.missing_harness_cli",
+        lambda harness, _timeout=None: harness_install.harness_install_spec("pi"),
+    )
+    installs: list[str] = []
+
+    def _failed_upgrade(key: str) -> harness_install.HarnessInstallResult:
+        installs.append(key)
+        return harness_install.HarnessInstallResult(False, "installer exited with code 1")
+
+    monkeypatch.setattr("omnigent.host.connect.try_install_harness_cli", _failed_upgrade)
+    monkeypatch.setattr(
+        "omnigent.harnesses.pi_native.main.resolve_pi_executable", lambda: "/selected/pi"
+    )
+    monkeypatch.setattr(
+        "omnigent.harnesses.pi_native.main.pi_version", lambda _executable: (0, 84, 1)
+    )
+    host = _make_host_process()
+    frame = HostLaunchRunnerFrame(
+        request_id="req_outdated_pi",
+        binding_token="token_pi",
+        workspace=str(tmp_path),
+        harness="pi-native",
+    )
+    upgrading = await host._handle_launch(frame)
+    await asyncio.gather(*host._harness_reinstalls.values())
+
+    result = await host._handle_launch(frame)
+
+    assert "Upgrade with:" not in (upgrading.error or "")
+    assert result.status == "failed"
+    assert result.error_code == HARNESS_NOT_CONFIGURED_ERROR_CODE
+    message = result.error or ""
+    assert "installer exited with code 1" in message
+    assert "try again" in message
+    assert "omni setup" in message
+    assert "Upgrade with:" not in message
+    assert installs == ["pi"]
+    assert host._runners == {}
 
 
 async def test_handle_launch_native_cursor_message_points_at_cursor_installer(

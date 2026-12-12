@@ -61,6 +61,7 @@ from omnigent.harnesses.opencode_native.client import (
     OPENCODE_SKIP_VERSION_CHECK_ENV,
     opencode_version_check_skipped,
 )
+from omnigent.host.identity_env import in_managed_sandbox
 from omnigent.inner import _proc
 from omnigent.inner._proc import run_isolated
 from omnigent.onboarding.provider_config import ANTHROPIC_FAMILY, GEMINI_FAMILY, OPENAI_FAMILY
@@ -753,7 +754,9 @@ def harness_setup_hint(harness: str | None) -> str:
     and no ``package``) is **not** installed by ``omni setup``: pointing a
     native-Cursor user there is a dead end, since setup only configures the
     SDK-based ``cursor`` harness (``cursor-sdk`` + ``CURSOR_API_KEY``). For
-    those, name the vendor installer and the CLI's own login instead.
+    those, name the vendor installer and the CLI's own login instead. On a
+    managed sandbox, a vendor CLI the host can install itself routes to
+    ``omni setup`` instead.
 
     :param harness: An executor harness identifier, e.g. ``"cursor-native"``,
         ``"claude-native"``, or ``"codex"``; ``None`` falls back to the
@@ -779,7 +782,8 @@ def harness_setup_hint(harness: str | None) -> str:
                 )
         except (OSError, ValueError):
             pass
-    if spec is not None and spec.package is None and spec.install_hint:
+    host_installs_cli = in_managed_sandbox() and ui_install_key(harness or "") is not None
+    if spec is not None and spec.package is None and spec.install_hint and not host_installs_cli:
         login = ""
         if spec.login_args:
             login = f", then run `{spec.binary} {' '.join(spec.login_args)}`"
