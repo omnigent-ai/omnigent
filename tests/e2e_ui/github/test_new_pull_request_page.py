@@ -17,7 +17,7 @@ Outdated, until the new ones load, its file filters stay across Overview and Bac
 rail gathers its toolbar's filters and view toggles into Diff options. With
 ``pull_requests_v2`` off, the same host's session shows the classic page in the tabs sidebar,
 and a checkout with no remote says so there instead of pointing at sign-in. On a server with
-sidebar v2 and Pull Requests v2 off, ⌘K's UI flag overrides turn each on, with floating panes,
+sidebar v2 and Pull Requests v2 off, ⌘K's UI flag overrides turn each on, with sharp corners,
 and Automatic turns them off again.
 
 All pull requests in a PR tab opened from a chat link steps that same tab to the list.
@@ -1140,8 +1140,8 @@ def _rest_on_a_row_then_open_it(page: Page, session: PullRequestSession) -> None
 def test_a_chat_pull_request_link_opens_its_menu(
     page: Page, pull_request_session: PullRequestSession
 ) -> None:
-    """Right-clicking the agent's PR link opens the chat's menu: it shows the PR in a tab, and
-    removes it from the session."""
+    """Right-clicking the agent's PR link opens the chat's menu: it leads with GitHub, as a click
+    already shows the PR in a tab, and removes it from the session."""
     session = pull_request_session
     link = _open_chat_pull_request_link(page, session)
     link.click(button="right")
@@ -1154,7 +1154,9 @@ def test_a_chat_pull_request_link_opens_its_menu(
     )
     link_item = menu.get_by_role("menuitem", name=re.compile(r"^Link to this session"))
     expect(link_item).to_have_count(0)
-    expect(menu.get_by_role("menuitem", name="Open on GitHub", exact=True)).to_be_visible()
+    # A click shows the PR in a sidebar tab, so the menu leads with GitHub and doesn't repeat it.
+    expect(menu.get_by_role("menuitem").first).to_have_accessible_name("Open on GitHub")
+    expect(menu.get_by_role("menuitem", name="Open in workspace sidebar")).to_have_count(0)
     expect(menu.get_by_role("menuitem", name="Copy GitHub link", exact=True)).to_be_visible()
     # Shift+F10 opens the same menu from the keyboard; Escape closes it and focus returns.
     page.keyboard.press("Escape")
@@ -1165,14 +1167,6 @@ def test_a_chat_pull_request_link_opens_its_menu(
     page.keyboard.press("Escape")
     expect(menu).to_have_count(0)
     expect(link).to_be_focused()
-    link.click(button="right")
-    expect(menu).to_be_visible(timeout=10_000)
-    menu.get_by_role("menuitem", name="Open in workspace sidebar", exact=True).click()
-    sidebar = page.get_by_role("complementary", name="Workspace")
-    expect(sidebar.locator(".pr-page-header[data-sections]")).to_be_visible(timeout=60_000)
-    expect(sidebar.get_by_role("link", name=f"Open {_REPO} #{_NUMBER} on GitHub")).to_be_visible(
-        timeout=60_000
-    )
     # Removing the linked PR from the session unlinks it.
     link.click(button="right")
     expect(menu).to_be_visible(timeout=10_000)
@@ -1392,9 +1386,8 @@ def test_all_pull_requests_from_a_linked_pr_tab_stays_in_that_tab(
     """A PR tab opened from a chat link, with no list beside it, steps to all pull requests in
     the same tab rather than opening another; Back returns to the PR."""
     link = _open_chat_pull_request_link(page, pull_request_session)
-    link.click(button="right")
-    menu = page.get_by_test_id("chat-pull-request-link-menu")
-    menu.get_by_role("menuitem", name="Open in workspace sidebar", exact=True).click()
+    # A plain click shows the PR in a sidebar tab.
+    link.click()
     sidebar = page.get_by_role("complementary", name="Workspace")
     header = sidebar.locator(".pr-page-header[data-sections]")
     expect(header).to_be_visible(timeout=60_000)
@@ -1838,11 +1831,11 @@ def test_ui_flag_overrides_turn_on_the_tabs_sidebar_and_the_new_pull_request_pag
         expect(tabs).to_have_count(0)
         expect(floating).to_have_count(0)
 
-        # Workspace sidebar v2 brings its floating panes; Pull Requests v2 is still off.
+        # Workspace sidebar v2 keeps sharp corners; Pull Requests v2 is still off.
         _override_ui_flag(page, "Workspace sidebar v2", "On")
         sidebar = _open_pull_requests_app(page)
         expect(tabs).to_be_visible()
-        expect(floating).to_have_count(1)
+        expect(floating).to_have_count(0)
         classic_list = sidebar.get_by_role("list", name="Pull requests")
         expect(classic_list.get_by_role("button", name=name, exact=True)).to_be_visible(
             timeout=60_000

@@ -105,7 +105,7 @@ import {
   readPriorityMeta,
 } from "@/hooks/pullRequestReadPriority";
 import { useSecondaryReadPriority } from "@/hooks/secondaryReadPriority";
-import { recentLabelsOwner, recordRecentLabels } from "@/lib/recentLabels";
+import { recentLabelsOwner, recentLabelsScopeOf, recordRecentLabels } from "@/lib/recentLabels";
 import { recordRequestedReviewers, requestedReviewersOwner } from "@/lib/requestedReviewers";
 import { useDebouncedValue } from "@/hooks/useDebouncedValue";
 import {
@@ -2139,13 +2139,9 @@ export function useUpdatePullRequestLabels(conversationId: string) {
     },
     onSuccess: ({ labels }, change) => {
       // The labels just added lead the picker next time, for the user who added them only.
-      const target = parseCodeHostPullRequestUrl(change.prUrl);
-      if (target && change.add.length > 0) {
-        recordRecentLabels(
-          { host: target.host, repository: target.repository },
-          change.add,
-          change.recentOwner ?? null,
-        );
+      const scope = recentLabelsScopeOf(change.prUrl);
+      if (scope && change.add.length > 0) {
+        recordRecentLabels(scope, change.add, change.recentOwner ?? null);
       }
       return patchPullRequestField(queryClient, {
         conversationId,
@@ -2775,11 +2771,8 @@ export function usePullRequestReviewCandidates(
   enabled: boolean,
 ) {
   return useQuery({
-    queryKey: pullRequestRecordKey(
-      "pr-page-github-reviewers",
-      prUrl,
-      sessionRecordOwner(conversationId),
-    ),
+    // The repository's, as its labels are, so its other PRs' pickers list it without a read.
+    queryKey: pullRequestReviewCandidatesKey(conversationId, prUrl),
     queryFn: () =>
       fetchPullRequestEditResource<PullRequestReviewCandidates>(
         conversationId,
@@ -2792,10 +2785,23 @@ export function usePullRequestReviewCandidates(
       ),
     enabled,
     retry: false,
-    // Repository collaborators rarely change while the picker is in use.
+    // Repository collaborators rarely change: read again at most this often, behind the list.
     staleTime: 5 * 60_000,
-    gcTime: 5 * 60_000,
+    gcTime: 30 * 60_000,
   });
+}
+
+/** The key of the people a session's reviewer pickers offer in `prUrl`'s repository. */
+export function pullRequestReviewCandidatesKey(
+  conversationId: string,
+  prUrl: string,
+): readonly unknown[] {
+  return [
+    "pr-page-github-reviewer-candidates",
+    conversationId,
+    "repository",
+    ...hostRouteRepository(prUrl),
+  ];
 }
 
 /** Who a review is requested from or withdrawn for. */
