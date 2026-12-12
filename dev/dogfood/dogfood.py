@@ -786,8 +786,8 @@ def drain(
 
     Each status probe gets only what is left of the deadline (at least a second); a probe
     that runs past it counts as a drain that timed out. A probe without a usable session
-    listing (a failed command, or a daemon reporting an error) is retried until the
-    deadline: an unknown host isn't an idle one.
+    listing (a failed or unlaunchable command, or a daemon reporting an error) is retried
+    until the deadline: an unknown host isn't an idle one.
     """
     deadline = time.monotonic() + config.drain_timeout
 
@@ -795,7 +795,7 @@ def drain(
         left = max(deadline - time.monotonic(), 1.0)
         try:
             daemons = host_status(config, runner, environ, release, timeout=left)
-        except StatusUnavailable as exc:
+        except (StatusUnavailable, OSError) as exc:  # e.g. an interpreter that can't launch
             runner.say(f"can't list the host's sessions: {exc}")
             return None
         if any(daemon.get("error") for daemon in daemons):
@@ -968,7 +968,12 @@ def switch_to(
     """
     old_current = resolve_link(config.current)
     old_previous = resolve_link(config.previous)
-    old_pid = host_pid(host_status(config, runner, environ)) if old_current else None
+    # The old host's pid from systemd, not `host status`: the release being left may be
+    # what broke. Unknown is fine; the old host is stopped before the new one is judged.
+    old_pid = None
+    if old_current is not None:
+        with contextlib.suppress(*SWITCH_ERRORS):
+            old_pid = service_main_pid(runner)
     release = release.resolve()
     new_previous = old_current if old_current not in (None, release) else old_previous
     options = {"regenerate": regenerate}
@@ -1083,7 +1088,8 @@ def do_update(config: Config, runner: Runner, environ: Mapping[str, str], *, for
                 return 0
             require_own_host(config, environ)
             release = build_release(config, sha, runner, environ)
-            timed_out = drain(config, runner, environ)
+            # Through the built release: the current one's interpreter may be what broke.
+            timed_out = drain(config, runner, environ, release)
             # The build and drain take minutes; a unit replaced meanwhile isn't touched.
             require_own_host(config, environ)
             healthy, outcome = switch_to(

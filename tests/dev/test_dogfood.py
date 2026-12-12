@@ -643,12 +643,21 @@ def test_forced_update_of_the_current_release_does_not_roll_onto_itself(system, 
     assert links(system.config) == ("a", "z")
 
 
-@pytest.mark.parametrize("target_healthy", [True, False])
-def test_rollback_switches_to_previous_or_undoes_itself(system, tmp_path, target_healthy) -> None:
+@pytest.mark.parametrize(
+    ("target_healthy", "current_unusable"),
+    [(True, False), (False, False), (True, True)],
+    ids=["healthy", "unhealthy", "current's interpreter gone"],
+)
+def test_rollback_switches_to_previous_or_undoes_itself(
+    system, tmp_path, target_healthy, current_unusable
+) -> None:
     install(system, tmp_path, "z")
     install(system, tmp_path, "a")
     if not target_healthy:
         system.broken.add("z" * 12)
+    if current_unusable:
+        # The release being left can't run `host status`; the rollback mustn't need it.
+        system.missing_python.add("a" * 12)
 
     code = dogfood.do_rollback(system.config, runner(), environ_for(tmp_path))
 
@@ -659,6 +668,24 @@ def test_rollback_switches_to_previous_or_undoes_itself(system, tmp_path, target
     else:
         assert code == 1 and links(system.config) == ("a", "z")
         assert system.host_release == "a" * 12 and rollback["outcome"] == "rolled back"
+
+
+def test_an_update_doesnt_need_the_current_release_to_run_host_status(system, tmp_path):
+    install(system, tmp_path, "a")
+    system.missing_python.add("a" * 12)
+    system.running_sessions.append({"id": "s1", "status": "running"})
+
+    def turn_ends() -> None:
+        system.running_sessions.clear()
+
+    system.on_status = turn_ends
+
+    assert update(system, tmp_path, "b") == 0
+
+    # The drain asked through the new release, so it saw the turn end instead of timing out.
+    last_update = dogfood.read_state(system.config)["last_update"]
+    assert (last_update["result"], last_update["drain_timed_out"]) == ("ok", False)
+    assert links(system.config) == ("b", "a") and system.host_release == "b" * 12
 
 
 def test_rollback_and_update_never_restart_a_host_unit_dogfood_did_not_write(
