@@ -1231,7 +1231,8 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
             if (!active || stopped || record.deferred || inFlight) {
               return;
             }
-            if (pendingWhileHidden || failures > 0 || changeFeed.state === 'unsupported' || changeFeed.state === 'failing') {
+            // Under live push the stream covers the watch, so only a read that is actually pending or retrying polls.
+            if (pendingWhileHidden || failures > 0 || (!pushLive && (changeFeed.state === 'unsupported' || changeFeed.state === 'failing'))) {
               clearTimeout(timer);
               timer = null;
               poll();

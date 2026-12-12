@@ -1053,6 +1053,11 @@ describe("omnigent SDK runtime", () => {
       await vi.advanceTimersByTimeAsync(0);
       const readsWhileLive = listsOf("cards").length;
 
+      // Hiding and showing the page under live push reads nothing the stream already covers.
+      await pushEvent({ event: "ui.visibility", hidden: true });
+      await pushEvent({ event: "ui.visibility", hidden: false });
+      expect(listsOf("cards")).toHaveLength(readsWhileLive);
+
       await vi.advanceTimersByTimeAsync(10_000);
       expect(listsOf("cards")).toHaveLength(readsWhileLive);
 
