@@ -361,6 +361,7 @@ _DIRECT_TMUX_ATTACH_TERMINATE_TIMEOUT_S = 5.0
 _DIRECT_TMUX_ATTACH_KILL_TIMEOUT_S = 1.0
 _CLAUDE_TERMINAL_GONE_WATCH_INTERVAL_S = 2.0
 _CLAUDE_TERMINAL_GONE_WATCH_HTTP_TIMEOUT_S = 1.0
+_CLAUDE_TERMINAL_LOOKUP_TIMEOUT_S = 30.0
 _CLAUDE_STARTUP_PROFILE_ENV_VAR = "OMNIGENT_CLAUDE_STARTUP_PROFILE"
 
 
@@ -5186,34 +5187,38 @@ async def _wait_for_claude_terminal_ready(
     """
     deadline = asyncio.get_event_loop().time() + timeout_s
     intervals = daemon_poll_intervals()
-    # Errors persisted before the wait began (e.g. a resumed session's old
-    # failure) are not this launch's outcome; only fail fast on a new one.
-    baseline = await _newest_session_error_item(client, session_id)
-    baseline_id = baseline[0] if baseline is not None else None
-
-    def _launch_failure(error: tuple[str, str] | None) -> str | None:
-        if error is None or error[0] == baseline_id:
-            return None
-        return error[1]
-
-    while asyncio.get_event_loop().time() < deadline:
-        terminal_id = await _find_running_claude_terminal(client, session_id)
-        if terminal_id is not None:
-            return terminal_id
-        failure = _launch_failure(await _newest_session_error_item(client, session_id))
-        if failure is not None:
-            raise click.ClickException(
-                f"The runner could not start the Claude terminal for {session_id!r}:\n\n{failure}"
-            )
-        await asyncio.sleep(next(intervals))
-    failure = _launch_failure(await _newest_session_error_item(client, session_id))
-    if failure is not None:
-        raise click.ClickException(
-            f"The runner could not start the Claude terminal for {session_id!r}:\n\n{failure}"
-        )
+    lookup_timed_out = False
+    try:
+        async with asyncio.timeout_at(deadline):
+            # Errors persisted before the wait began (e.g. a resumed session's old
+            # failure) are not this launch's outcome; only fail fast on a new one.
+            baseline = await _newest_session_error_item(client, session_id)
+            baseline_id = baseline[0] if baseline is not None else None
+            while True:
+                lookup_timed_out = True
+                try:
+                    async with asyncio.timeout(_CLAUDE_TERMINAL_LOOKUP_TIMEOUT_S):
+                        terminal_id = await _find_running_claude_terminal(client, session_id)
+                except (httpx.TimeoutException, TimeoutError):
+                    # A runner whose event loop is blocked answers late; keep polling.
+                    terminal_id = None
+                else:
+                    lookup_timed_out = False
+                if terminal_id is not None:
+                    return terminal_id
+                error = await _newest_session_error_item(client, session_id)
+                if error is not None and error[0] != baseline_id:
+                    raise click.ClickException(
+                        f"The runner could not start the Claude terminal for {session_id!r}:"
+                        f"\n\n{error[1]}"
+                    )
+                await asyncio.sleep(next(intervals))
+    except TimeoutError:
+        pass
+    unanswered = " The runner did not answer the last terminal lookup." if lookup_timed_out else ""
     raise click.ClickException(
         f"The runner did not create the Claude terminal for {session_id!r} "
-        f"within {timeout_s:.0f}s."
+        f"within {timeout_s:.0f}s.{unanswered}"
     )
 
 

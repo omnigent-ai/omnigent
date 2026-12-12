@@ -3245,6 +3245,112 @@ async def test_terminal_ready_wait_ignores_stale_error_items() -> None:
     assert "an earlier failure" not in excinfo.value.message
 
 
+@pytest.mark.asyncio
+async def test_terminal_ready_wait_survives_a_timed_out_lookup() -> None:
+    """
+    One terminal lookup that times out does not abort the terminal-ready wait.
+
+    A runner whose event loop is briefly blocked after launching Claude answers
+    the lookup late; the wait keeps polling within its budget.
+    """
+    terminal_id = claude_native.claude_terminal_resource_id()
+    lookups = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal lookups
+        if request.url.path.endswith("/items"):
+            return httpx.Response(200, json={"data": []})
+        lookups += 1
+        if lookups == 1:
+            raise httpx.ReadTimeout("timed out", request=request)
+        return httpx.Response(
+            200,
+            json={"id": terminal_id, "type": "terminal", "metadata": {"running": True}},
+        )
+
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport, base_url="https://example.com") as client:
+        found = await claude_native._wait_for_claude_terminal_ready(
+            client, "conv_abc", timeout_s=5.0
+        )
+
+    assert found == terminal_id
+    assert lookups == 2
+
+
+@pytest.mark.asyncio
+async def test_terminal_ready_wait_cuts_off_a_stalled_lookup_and_polls_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A lookup that outlasts the per-lookup cap is cut off and the next one finds the terminal."""
+    monkeypatch.setattr(claude_native, "_CLAUDE_TERMINAL_LOOKUP_TIMEOUT_S", 0.1)
+    terminal_id = claude_native.claude_terminal_resource_id()
+    lookups = 0
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal lookups
+        if request.url.path.endswith("/items"):
+            return httpx.Response(200, json={"data": []})
+        lookups += 1
+        if lookups == 1:
+            await asyncio.sleep(5.0)
+        return httpx.Response(
+            200,
+            json={"id": terminal_id, "type": "terminal", "metadata": {"running": True}},
+        )
+
+    transport = httpx.MockTransport(handler)
+    loop = asyncio.get_running_loop()
+    async with httpx.AsyncClient(transport=transport, base_url="https://example.com") as client:
+        started_s = loop.time()
+        found = await claude_native._wait_for_claude_terminal_ready(
+            client, "conv_abc", timeout_s=5.0
+        )
+        elapsed_s = loop.time() - started_s
+
+    assert found == terminal_id
+    assert lookups == 2
+    assert elapsed_s < 2.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "stall", [None, "lookup", "error-read"], ids=["read-timeout", "no-answer", "slow-error-read"]
+)
+async def test_terminal_ready_wait_reports_lookups_that_keep_timing_out(
+    stall: str | None,
+) -> None:
+    """
+    A runner that never answers ends the wait at its deadline with a clear error.
+
+    The deadline also cuts off requests whose transport has not timed out yet.
+    """
+    items_reads = 0
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal items_reads
+        if request.url.path.endswith("/items"):
+            items_reads += 1
+            if stall == "error-read" and items_reads > 1:
+                await asyncio.sleep(5.0)
+            return httpx.Response(200, json={"data": []})
+        if stall == "lookup":
+            await asyncio.sleep(5.0)
+        raise httpx.ReadTimeout("timed out", request=request)
+
+    transport = httpx.MockTransport(handler)
+    loop = asyncio.get_running_loop()
+    async with httpx.AsyncClient(transport=transport, base_url="https://example.com") as client:
+        started_s = loop.time()
+        with pytest.raises(click.ClickException) as excinfo:
+            await claude_native._wait_for_claude_terminal_ready(client, "conv_abc", timeout_s=0.3)
+        elapsed_s = loop.time() - started_s
+
+    assert "did not create the Claude terminal" in excinfo.value.message
+    assert "did not answer the last terminal lookup" in excinfo.value.message
+    assert elapsed_s < 2.0
+
+
 # ── same-machine tmux attach (Phase 4) ─────────────────────
 
 
