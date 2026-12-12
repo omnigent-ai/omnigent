@@ -1,16 +1,18 @@
 """E2E: a pinned space's session-state marker lines up with the session rows' markers.
 
-The session list reserves a scrollbar gutter. Where scrollbars take room (this desktop
-Chromium) the gutter is a few pixels wide; a phone overlays its scrollbars, so it takes none.
+The session list reserves a scrollbar gutter. Where scrollbars take room, as in a desktop
+browser, the gutter is a few pixels wide; a phone overlays its scrollbars, so it takes none.
 The pinned list keeps the same gutter, and its marker sits at the same edge as a session row's,
 so the dots form one column in both modes. Each test checks which mode it ran in.
 """
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import httpx
 import pytest
-from playwright.sync_api import Page, expect
+from playwright.sync_api import Browser, Page, expect
 
 from tests.e2e_ui.spaces.space_setup import session, space_with_session
 
@@ -71,9 +73,15 @@ def test_on_a_phone_the_pinned_marker_lines_up_with_the_session_markers(
     _check_markers_line_up(page, spaces_server, scrollbars_take_room=False)
 
 
-@pytest.mark.browser_context_args(viewport={"width": 1440, "height": 900})
 @pytest.mark.timeout(240)
 def test_on_desktop_the_pinned_marker_lines_up_with_the_session_markers(
-    page: Page, spaces_server: str
+    launch_browser: Callable[..., Browser], spaces_server: str
 ) -> None:
-    _check_markers_line_up(page, spaces_server, scrollbars_take_room=True)
+    # Headless Chromium hides scrollbars by default; keep them so the gutter takes real
+    # width, as it does in desktop browsers.
+    browser = launch_browser(ignore_default_args=["--hide-scrollbars"])
+    try:
+        page = browser.new_page(viewport={"width": 1440, "height": 900})
+        _check_markers_line_up(page, spaces_server, scrollbars_take_room=True)
+    finally:
+        browser.close()
