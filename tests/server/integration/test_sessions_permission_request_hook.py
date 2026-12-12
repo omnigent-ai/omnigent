@@ -2137,6 +2137,123 @@ async def test_permission_request_hook_timeout_clears_pending_index(
     pending_elicitations.reset_for_tests()
 
 
+async def test_answer_after_hook_expiry_is_rejected_until_the_hook_asks_again(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Once a hook stops waiting and no retry re-asks within the grace, an
+    accept is rejected as ``elicitation_expired`` on both answer routes.
+
+    Claude has already moved the question to its terminal, so the answer
+    can't be delivered; accepting it showed "Submitted" while the session
+    stayed blocked. A decline still settles quietly, since older REPLs post
+    one after the unanswered clear. A later re-ask takes answers again.
+    """
+    from omnigent.runtime import pending_elicitations
+
+    monkeypatch.setattr(sessions_route, "_CLAUDE_NATIVE_PERMISSION_HOOK_TIMEOUT_S", 0.1)
+    monkeypatch.setattr(sessions_route, "_HARNESS_ELICITATION_REPARK_GRACE_S", 0.05)
+    agent = await create_test_agent(client, "test-permission-expired-answer")
+    session_id = await _create_session(client, agent["id"])
+    payload = {
+        **(await _claude_permission_payload()),
+        "_omnigent_elicitation_id": _REATTACH_ELICITATION_ID,
+    }
+
+    collector = await start_session_stream_collector(session_id)
+    try:
+        timed_out = await client.post(
+            f"/v1/sessions/{session_id}/hooks/permission-request", json=payload
+        )
+        assert timed_out.status_code == 200, timed_out.text
+        assert timed_out.content == b""
+        assert (await collector.next_event())["type"] == "response.elicitation_request"
+        cleared = await collector.next_event()
+        assert cleared["type"] == "response.elicitation_resolved"
+        assert cleared.get("reason") == "unanswered"
+
+        declined = await client.post(
+            f"/v1/sessions/{session_id}/elicitations/{_REATTACH_ELICITATION_ID}/resolve",
+            json={"action": "decline"},
+        )
+        assert declined.status_code == 202, declined.text
+        assert (await collector.next_event())["type"] == "response.elicitation_resolved"
+
+        resolve = await client.post(
+            f"/v1/sessions/{session_id}/elicitations/{_REATTACH_ELICITATION_ID}/resolve",
+            json={"action": "accept"},
+        )
+        assert resolve.status_code == 409, resolve.text
+        assert resolve.json()["error"]["code"] == "elicitation_expired"
+        approval = await _post_approval(client, session_id, _REATTACH_ELICITATION_ID, "accept")
+        assert approval.status_code == 409, approval.text
+        assert approval.json()["error"]["code"] == "elicitation_expired"
+
+        monkeypatch.setattr(sessions_route, "_CLAUDE_NATIVE_PERMISSION_HOOK_TIMEOUT_S", 5.0)
+        reasked = asyncio.create_task(
+            client.post(f"/v1/sessions/{session_id}/hooks/permission-request", json=payload)
+        )
+        assert (await collector.next_event())["type"] == "response.elicitation_request"
+        verdict = await _post_approval(client, session_id, _REATTACH_ELICITATION_ID, "accept")
+        assert verdict.status_code == 202, verdict.text
+        delivered = await asyncio.wait_for(reasked, timeout=budget(5.0))
+        assert delivered.json()["hookSpecificOutput"]["decision"]["behavior"] == "allow"
+    finally:
+        await collector.stop()
+        pending_elicitations.reset_for_tests()
+
+
+async def test_answer_after_hook_expiry_clears_a_card_the_deferred_clear_missed(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    An expired prompt is rejected even when its deferred clear never ran,
+    and the rejection clears the card that was still listed as pending.
+
+    A host can drop the deferred clear task (e.g. a cancelled request
+    scope), leaving the card answerable long after the hook gave up.
+    """
+    from omnigent.runtime import pending_elicitations
+    from omnigent.server.routes._sessions import orchestration
+
+    monkeypatch.setattr(sessions_route, "_CLAUDE_NATIVE_PERMISSION_HOOK_TIMEOUT_S", 0.1)
+    monkeypatch.setattr(sessions_route, "_HARNESS_ELICITATION_REPARK_GRACE_S", 0.0)
+    monkeypatch.setattr(
+        orchestration, "_schedule_deferred_elicitation_clear", lambda *_args, **_kwargs: None
+    )
+    agent = await create_test_agent(client, "test-permission-expired-no-clear")
+    session_id = await _create_session(client, agent["id"])
+    payload = {
+        **(await _claude_permission_payload()),
+        "_omnigent_elicitation_id": _REATTACH_ELICITATION_ID,
+    }
+
+    collector = await start_session_stream_collector(session_id)
+    try:
+        timed_out = await client.post(
+            f"/v1/sessions/{session_id}/hooks/permission-request", json=payload
+        )
+        assert timed_out.status_code == 200, timed_out.text
+        assert (await collector.next_event())["type"] == "response.elicitation_request"
+        assert pending_elicitations.count_for(session_id) == 1
+
+        resolve = await client.post(
+            f"/v1/sessions/{session_id}/elicitations/{_REATTACH_ELICITATION_ID}/resolve",
+            json={"action": "accept"},
+        )
+        assert resolve.status_code == 409, resolve.text
+        assert resolve.json()["error"]["code"] == "elicitation_expired"
+        cleared = await collector.next_event()
+        assert cleared["type"] == "response.elicitation_resolved"
+        assert cleared.get("reason") == "unanswered"
+        assert pending_elicitations.count_for(session_id) == 0
+    finally:
+        await collector.stop()
+        pending_elicitations.reset_for_tests()
+
+
 async def test_publish_elicitation_resolved_keeps_verdict_and_reason_exclusive(
     client: httpx.AsyncClient,
 ) -> None:

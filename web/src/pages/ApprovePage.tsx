@@ -28,6 +28,7 @@ import { ElicitationMessage } from "@/components/blocks/ElicitationMessage";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { authenticatedFetch } from "@/lib/identity";
+import { apiErrorFromResponse } from "@/lib/sessionsApi";
 import { formatPreview } from "@/lib/previewFormat";
 import { fileEditRequestFromWire } from "@/lib/toolEditDiff";
 
@@ -47,6 +48,7 @@ type PageState =
   | { kind: "loading" }
   | { kind: "pending"; data: ElicitationData }
   | { kind: "resolved" }
+  | { kind: "expired"; message: string }
   | { kind: "recovering" }
   | { kind: "submitted"; action: "accept" | "decline" | "cancel" }
   | { kind: "error"; message: string };
@@ -156,8 +158,15 @@ export function ApprovePage() {
             }),
           },
         );
-        if (!res.ok && submission.current === submitted) {
-          setState({ kind: "error", message: `Resolve failed: ${res.status}` });
+        if (!res.ok) {
+          const apiError = await apiErrorFromResponse(res);
+          if (submission.current === submitted) {
+            setState(
+              apiError.code === "elicitation_expired"
+                ? { kind: "expired", message: apiError.message }
+                : { kind: "error", message: `Resolve failed: ${res.status}` },
+            );
+          }
         }
       } catch (err) {
         if (submission.current === submitted) {
@@ -201,6 +210,13 @@ export function ApprovePage() {
             This approval request is no longer pending. It may have been resolved, timed out, or
             cancelled.
           </AlertDescription>
+        </Alert>
+      )}
+
+      {state.kind === "expired" && (
+        <Alert className="flex flex-col gap-2 border-muted py-4 px-5">
+          <AlertTitle className="text-ui">Prompt expired</AlertTitle>
+          <AlertDescription className="text-sm">{state.message}</AlertDescription>
         </Alert>
       )}
 
