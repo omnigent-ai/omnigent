@@ -130,21 +130,48 @@ async def test_a_session_keeps_messaging_the_workers_it_created(db_uri: str) -> 
 def test_only_a_successful_create_is_remembered() -> None:
     policy = contain_session()
 
-    def remembered(tool: str, result: dict[str, Any]) -> list[str]:
-        response = policy(tool_result_event(tool, json.dumps(result)))
-        return [update["value"] for update in (response or {}).get("state_updates", [])]
+    def remembered(
+        tool: str, result: dict[str, Any], state: dict[str, Any] | None = None
+    ) -> list[str] | None:
+        """The session IDs kept after the result, or None when nothing changes."""
+        updates = (policy(tool_result_event(tool, json.dumps(result), state)) or {}).get(
+            "state_updates", []
+        )
+        return updates[0]["value"] if updates else None
 
     assert remembered("sys_session_create", {"conversation_id": _WORKER}) == [_WORKER]
     assert remembered("mcp__omnigent__sys_session_create", {"session_id": _WORKER}) == [_WORKER]
     # A refused create names no session the caller owns.
     failed = {"error": "sys_session_create returned 409", "conversation_id": _OTHER_SESSION}
-    assert remembered("sys_session_create", failed) == []
+    assert remembered("sys_session_create", failed) is None
     # Another tool's result cannot add a session.
-    assert remembered("sys_session_get_history", {"conversation_id": _OTHER_SESSION}) == []
-    # A session that already remembers the most workers remembers no more.
-    full = {CREATED_SESSIONS_STATE_KEY: [f"{n:032x}" for n in range(MAX_CREATED_SESSIONS)]}
-    created = json.dumps({"conversation_id": _WORKER})
-    assert policy(tool_result_event("sys_session_create", created, full)) is None
+    assert remembered("sys_session_get_history", {"conversation_id": _OTHER_SESSION}) is None
+
+
+def test_a_long_running_session_remembers_its_newest_workers() -> None:
+    policy = contain_session()
+    earlier = [f"{n:032x}" for n in range(MAX_CREATED_SESSIONS)]
+    full = {CREATED_SESSIONS_STATE_KEY: earlier}
+    created = tool_result_event(
+        "sys_session_create", json.dumps({"conversation_id": _WORKER}), full
+    )
+
+    response = policy(created)
+
+    assert response is not None
+    kept = response["state_updates"][0]["value"]
+    # The oldest worker makes room for the new one, so the state stops growing.
+    assert kept == [*earlier[1:], _WORKER]
+    after = {CREATED_SESSIONS_STATE_KEY: kept}
+
+    def message(session_id: str) -> object:
+        arguments = {"session_id": session_id, "message": "next"}
+        return policy(tool_call_event("sys_session_message", arguments, after))
+
+    assert message(_WORKER) is None
+    assert message(earlier[-1]) is None
+    forgotten = message(earlier[0])
+    assert forgotten is not None and forgotten["result"] == "DENY"
 
 
 def test_the_registry_offers_the_policy_as_an_automation_default() -> None:

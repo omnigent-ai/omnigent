@@ -202,7 +202,8 @@ async def test_a_channel_listed_by_name_is_readable_once_a_lookup_shows_its_id(
             {"id": _OTHER, "name": "finance-private"},
         ],
     }
-    lookup = {"endpoint": "conversations.list", "params": {"types": "public_channel"}}
+    # The lookup a Slack channel trigger's prompt asks for.
+    lookup = {"endpoint": "users.conversations", "params": {"types": "public_channel"}}
     recorded = await engine.evaluate(
         EvaluationContext(
             phase=Phase.TOOL_RESULT,
@@ -232,24 +233,31 @@ def test_only_a_lookup_result_teaches_a_channel_id() -> None:
     policy = slack_policy(read_channels=["eng-support"])
     channel = json.dumps({"ok": True, "channel": {"id": _WATCHED, "name": "eng-support"}})
 
-    def learned(tool: str, method: str, result: str = channel) -> list[str]:
-        response = policy(tool_result_event(tool, result, request_arguments={"endpoint": method}))
-        return [update["value"] for update in (response or {}).get("state_updates", [])]
+    def learned(
+        tool: str, method: str, result: str = channel, state: dict[str, Any] | None = None
+    ) -> list[str] | None:
+        """The name-ID entries the session keeps after the result, or None when unchanged."""
+        event = tool_result_event(tool, result, state, {"endpoint": method})
+        updates = (policy(event) or {}).get("state_updates", [])
+        return updates[0]["value"] if updates else None
 
     assert learned(_READ, "conversations.info") == [f"eng-support={_WATCHED}"]
+    assert learned(_READ, "users.conversations") == [f"eng-support={_WATCHED}"]
     # A message that quotes a channel object is not a lookup.
-    assert learned(_READ, "conversations.history") == []
-    assert learned("mcp__other__search", "conversations.info") == []
-    assert learned(_READ, "conversations.info", "not json") == []
+    assert learned(_READ, "conversations.history") is None
+    assert learned("mcp__other__search", "conversations.info") is None
+    assert learned(_READ, "conversations.info", "not json") is None
     # A channel whose name is not listed stays unreadable.
     other = json.dumps({"channel": {"id": _OTHER, "name": "finance-private"}})
-    assert learned(_READ, "conversations.info", other) == []
-    # A session that already holds the most entries learns no more.
-    full = {
+    assert learned(_READ, "conversations.info", other) is None
+    # Entries for names the policy no longer lists are dropped when it next learns one.
+    stale = {
         CHANNEL_NAME_IDS_STATE_KEY: [f"old-{n}=C0OLD{n:05d}" for n in range(MAX_CHANNEL_NAME_IDS)]
     }
-    event = tool_result_event(_READ, channel, full, {"endpoint": "conversations.info"})
-    assert policy(event) is None
+    assert learned(_READ, "conversations.info", state=stale) == [f"eng-support={_WATCHED}"]
+    # Learning the same ID again writes nothing.
+    known = {CHANNEL_NAME_IDS_STATE_KEY: [f"eng-support={_WATCHED}"]}
+    assert learned(_READ, "conversations.info", state=known) is None
 
 
 def test_the_registry_offers_the_policy_and_its_automation_default() -> None:

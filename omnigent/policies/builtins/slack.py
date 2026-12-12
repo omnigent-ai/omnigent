@@ -16,9 +16,9 @@ sent through the write tool is treated as a read:
 
 A channel may be listed by ID (``C0123ABCD``) or by name (``eng-support``). The
 history methods take an ID, so a channel listed by name is readable once a lookup
-result (``conversations.info`` or ``conversations.list``) has shown which ID has
-that name. The session's ``session_state`` keeps each name with its ID, and an ID
-is readable only while its name is still listed.
+result (one of :data:`CHANNEL_LOOKUP_METHODS`) has shown which ID has that name.
+The session's ``session_state`` keeps each name with its ID, and an ID is readable
+only while its name is still listed.
 
 Like the Google policies, this enforces only at the Slack MCP tool-call boundary.
 It does not cover a shell calling the Slack API with a token, or another tool
@@ -42,7 +42,6 @@ from dataclasses import dataclass
 from typing import Any
 
 from omnigent.policies.builtins._tool_calls import (
-    append_updates,
     canonical_tool_name,
     deny,
     parse_result_payload,
@@ -53,8 +52,9 @@ from omnigent.policies.schema import PolicyEvent, PolicyResponse
 # Session-state key for ``"<name>=<ID>"`` entries: the ID a lookup showed for a
 # channel listed by name. The name stays with the ID so unlisting it revokes the ID.
 CHANNEL_NAME_IDS_STATE_KEY = "slack_channel_name_ids"
-# Entries kept per session; past it no further name is learned, so its reads are denied.
-MAX_CHANNEL_NAME_IDS = 500
+# Entries kept per session, newest last. Only currently listed names are kept, so
+# the limit is reached only by a policy that lists more names than this.
+MAX_CHANNEL_NAME_IDS = 200
 
 # Server prefixes stripped to obtain the canonical tool name, longest first.
 _DEFAULT_TOOL_PREFIXES: tuple[str, ...] = ("mcp__slack__", "slack__")
@@ -76,13 +76,15 @@ CHANNEL_READ_METHODS = frozenset(
         "reactions.get",
     }
 )
+# Lookups whose result names channels with their IDs.
+CHANNEL_LOOKUP_METHODS = frozenset(
+    {"conversations.info", "conversations.list", "users.conversations"}
+)
 # Methods that return names and IDs of channels, people or the workspace.
-LOOKUP_METHODS = frozenset(
+LOOKUP_METHODS = CHANNEL_LOOKUP_METHODS | frozenset(
     {
         "auth.test",
         "team.info",
-        "conversations.info",
-        "conversations.list",
         "users.info",
         "users.list",
         "users.lookupByEmail",
@@ -208,7 +210,8 @@ def _method_denial(
     if config.channel_names:
         return (
             "Reading is limited to this policy's channels. A channel listed by name "
-            "becomes readable after conversations.info is called with its ID."
+            "becomes readable after a channel lookup, such as conversations.info with "
+            "its ID, returns it."
         )
     return "Reading is limited to this policy's channels."
 
@@ -249,8 +252,7 @@ def _channels_in(payload: object) -> Iterator[dict[str, Any]]:  # type: ignore[e
     """
     The channel objects in a lookup result.
 
-    :param payload: A parsed ``conversations.info`` or ``conversations.list``
-        result, or a list of them from a batch.
+    :param payload: A parsed channel lookup result, or a list of them from a batch.
     :returns: Each channel object found.
     """
     if isinstance(payload, list):
@@ -283,7 +285,8 @@ def _record_looked_up_channels(
     :param event: A ``tool_result`` event.
     :param prefixes: Server prefixes for canonicalization.
     :param config: Resolved configuration.
-    :returns: ALLOW with APPEND ``state_updates`` for new IDs, or ``None``.
+    :returns: ALLOW with a SET ``state_updates`` entry when the kept names change,
+        or ``None``.
     """
     if not config.channel_names:
         return None
@@ -296,7 +299,7 @@ def _record_looked_up_channels(
         return None
     arguments = request.get("arguments")
     method = arguments.get("endpoint") if isinstance(arguments, dict) else None
-    if method not in ("conversations.info", "conversations.list"):
+    if method not in CHANNEL_LOOKUP_METHODS:
         return None
     found = {
         f"{name.lower()}={channel_id}"
@@ -307,11 +310,18 @@ def _record_looked_up_channels(
         and name.lower() in config.channel_names
     }
     learned = (event.get("session_state") or {}).get(CHANNEL_NAME_IDS_STATE_KEY)
-    updates = append_updates(found, learned, CHANNEL_NAME_IDS_STATE_KEY)
-    room = MAX_CHANNEL_NAME_IDS - (len(learned) if isinstance(learned, list) else 0)
-    if not updates or room <= 0:
+    known = (
+        [entry for entry in learned if isinstance(entry, str)] if isinstance(learned, list) else []
+    )
+    # Entries for names no longer listed are dropped here, so the state stays bounded.
+    listed = [entry for entry in known if entry.partition("=")[0] in config.channel_names]
+    kept = (listed + sorted(found.difference(listed)))[-MAX_CHANNEL_NAME_IDS:]
+    if kept == known:
         return None
-    return {"result": "ALLOW", "state_updates": updates[:room]}
+    return {
+        "result": "ALLOW",
+        "state_updates": [{"key": CHANNEL_NAME_IDS_STATE_KEY, "action": "set", "value": kept}],
+    }
 
 
 def slack_policy(

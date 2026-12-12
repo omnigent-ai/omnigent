@@ -15,8 +15,9 @@ messages from a channel. Other session tools, such as sharing or renaming a
 session, keep their own access checks and are not gated here.
 
 The sessions a session created are remembered in ``session_state`` from the
-results of ``sys_session_create``, so it can keep messaging its own workers: up
-to :data:`MAX_CREATED_SESSIONS` of them, after which a new one cannot be messaged.
+results of ``sys_session_create``, so it can keep messaging its own workers: the
+:data:`MAX_CREATED_SESSIONS` it created most recently. An older one can no longer
+be messaged, which suits a long-running session that starts a worker per item.
 
 YAML usage::
 
@@ -35,7 +36,6 @@ from dataclasses import dataclass
 from typing import Any
 
 from omnigent.policies.builtins._tool_calls import (
-    append_updates,
     deny,
     parse_result_payload,
     parse_tool_call,
@@ -44,8 +44,8 @@ from omnigent.policies.schema import PolicyEvent, PolicyResponse
 
 # Session-state key for the IDs of sessions this session created.
 CREATED_SESSIONS_STATE_KEY = "contained_created_session_ids"
-# Created sessions remembered per session; a later one is not, so messaging it is denied.
-MAX_CREATED_SESSIONS = 1000
+# Created sessions remembered per session, newest last; older ones are forgotten.
+MAX_CREATED_SESSIONS = 200
 
 _SCHEDULED_TASK_TOOLS = frozenset(
     {
@@ -137,7 +137,8 @@ def _record_created_session(event: PolicyEvent) -> PolicyResponse | None:
     Record the ID of a session that ``sys_session_create`` reports it created.
 
     :param event: A ``tool_result`` event.
-    :returns: ALLOW with APPEND ``state_updates`` for a new ID, or ``None``.
+    :returns: ALLOW with a SET ``state_updates`` entry holding the newest IDs, or
+        ``None`` when the result names no new session.
     """
     raw_tool = event.get("target")
     if not isinstance(raw_tool, str) or raw_tool.removeprefix(_TOOL_PREFIXES[0]) != (
@@ -153,11 +154,19 @@ def _record_created_session(event: PolicyEvent) -> PolicyResponse | None:
         if isinstance(value := result.get(key), str) and value
     }
     recorded = (event.get("session_state") or {}).get(CREATED_SESSIONS_STATE_KEY)
-    updates = append_updates(created, recorded, CREATED_SESSIONS_STATE_KEY)
-    room = MAX_CREATED_SESSIONS - (len(recorded) if isinstance(recorded, list) else 0)
-    if not updates or room <= 0:
+    known = (
+        [entry for entry in recorded if isinstance(entry, str)]
+        if isinstance(recorded, list)
+        else []
+    )
+    new = sorted(created.difference(known))
+    if not new:
         return None
-    return {"result": "ALLOW", "state_updates": updates[:room]}
+    kept = (known + new)[-MAX_CREATED_SESSIONS:]
+    return {
+        "result": "ALLOW",
+        "state_updates": [{"key": CREATED_SESSIONS_STATE_KEY, "action": "set", "value": kept}],
+    }
 
 
 def contain_session(
