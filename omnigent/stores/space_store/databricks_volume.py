@@ -182,6 +182,12 @@ _DRAIN_NOTE_CANDIDATES = 32
 # step never walks or reads without bound, whatever the tree's width.
 _DRAIN_DIR_VISITS_PER_STEP = 64
 _DRAIN_READS_PER_STEP = 128
+# The smaller budget a step piggybacked on a committed request runs with, so
+# the request pays a bounded cleanup cost; the saved frontier carries the rest
+# to the next trigger.
+_DRAIN_PIGGYBACK_REMOVALS = 8
+_DRAIN_PIGGYBACK_READS = 16
+_DRAIN_PIGGYBACK_NOTES = 2
 # Concurrent Files API calls inside one read or drain wave.
 _DRAIN_CONCURRENCY = 8
 
@@ -1136,20 +1142,35 @@ class DatabricksVolumeSpaceStore(SpaceStore):
             _LOG.warning("A deleted directory's cleanup note could not be recorded", exc_info=True)
 
     def _drain_piggyback(self) -> None:
-        """One bounded drain step after a committed operation.
+        """One small bounded drain step after a committed operation.
 
-        Never fails the operation it follows: the step's work is cleanup, and
-        the next one goes on from wherever this stopped. Read live, so
-        turning the spaces feature off stops the cleanup.
+        The request pays at most :data:`_DRAIN_PIGGYBACK_REMOVALS` removals
+        and :data:`_DRAIN_PIGGYBACK_READS` reads, so a deletion's own request
+        stays fast while pending cleanups still make progress on every later
+        committed write — the frontier saved in each note resumes exactly
+        where the previous step stopped. Never fails the operation it follows:
+        the step's work is cleanup, and the next one goes on from wherever
+        this stopped. Read live, so turning the spaces feature off stops the
+        cleanup.
         """
         if not self._maintain_flag():
             return
         try:
-            self._drain_step()
+            self._drain_step(
+                budget=_DRAIN_PIGGYBACK_REMOVALS,
+                reads=_DRAIN_PIGGYBACK_READS,
+                notes=_DRAIN_PIGGYBACK_NOTES,
+            )
         except Exception:  # noqa: BLE001 — the step only cleans up; it continues later
             _LOG.warning("A space cleanup step failed; it continues later", exc_info=True)
 
-    def _drain_step(self, budget: int | None = None) -> int:
+    def _drain_step(
+        self,
+        budget: int | None = None,
+        *,
+        reads: int | None = None,
+        notes: int | None = None,
+    ) -> int:
         """One bounded step of the deferred drain; how many entries it removed.
 
         Each note is claimed without waiting (a zero-timeout try), so a note
@@ -1157,7 +1178,8 @@ class DatabricksVolumeSpaceStore(SpaceStore):
         across the notes it drains, so a wide note cannot starve the rest.
         """
         remaining = _DRAIN_REMOVALS_PER_STEP if budget is None else budget
-        reads_left = [_DRAIN_READS_PER_STEP]
+        note_cap = _DRAIN_NOTES_PER_STEP if notes is None else notes
+        reads_left = [_DRAIN_READS_PER_STEP if reads is None else reads]
         removed = drained = 0
         try:
             candidates = self._list_directory(
@@ -1169,7 +1191,7 @@ class DatabricksVolumeSpaceStore(SpaceStore):
         reads_left[0] -= len(candidates)
         pending = sum(1 for _, is_dir, _ in candidates if not is_dir)
         for note, is_dir, _ in candidates:
-            if remaining <= 0 or reads_left[0] <= 0 or drained >= _DRAIN_NOTES_PER_STEP:
+            if remaining <= 0 or reads_left[0] <= 0 or drained >= note_cap:
                 break
             if is_dir:
                 continue
@@ -1200,21 +1222,42 @@ class DatabricksVolumeSpaceStore(SpaceStore):
         the deletion failed: the note is dropped, with its files untouched.
         Only a committed plan's doomed directory is removed, unlocked — its
         generation is unreachable, so nothing live can be under it.
+
+        The traversal's frontier is written back into the note when a step
+        ends with work left, so the next step resumes inside the tree
+        instead of re-listing the same wide root from the top: a root whose
+        children alone exceed the read budget still makes progress.
         """
+        note_path = self._join(_TRASH_DIR, note)
         try:
-            plan = _decode_stored_json(self._download(self._join(_TRASH_DIR, note)))
+            plan = _decode_stored_json(self._download(note_path))
         except NotFound:
             return 0, True
         except CorruptData:
-            self._delete_file(self._join(_TRASH_DIR, note))
+            self._delete_file(note_path)
             return 0, True
         committed = self._note_committed(plan)
         if committed is None:
             return 0, False  # The deletion is in flight; the note stays.
         if not committed:
-            self._delete_file(self._join(_TRASH_DIR, note))
+            self._delete_file(note_path)
             return 0, True
-        return self._drain_subtree(plan.get("doomed", ""), budget, reads_left)
+        doomed = plan.get("doomed")
+        frontier = plan.get("frontier")
+        stack: list[str] = (
+            [str(part) for part in frontier] if isinstance(frontier, list) and frontier else []
+        )
+        if not stack:
+            stack = [doomed] if isinstance(doomed, str) else []
+        started = list(stack)
+        removed, complete, remaining = self._drain_subtree(stack, budget, reads_left)
+        if complete:
+            self._delete_file(note_path)
+        elif remaining != started:
+            plan["frontier"] = remaining
+            with contextlib.suppress(Exception):  # the next step retries
+                self._upload(note_path, json.dumps(plan).encode("utf-8"), overwrite=True)
+        return removed, complete
 
     def _note_committed(self, plan: dict) -> bool | None:
         """Whether a note's deletion committed; ``None`` when it is in flight.
@@ -1270,27 +1313,33 @@ class DatabricksVolumeSpaceStore(SpaceStore):
             return False
         return generation > (doomed_generation if isinstance(doomed_generation, int) else 0)
 
-    def _drain_subtree(self, doomed: str, budget: int, reads_left: list[int]) -> tuple[int, bool]:
-        """Remove a doomed directory's entries, bottom-up, within *budget*.
+    def _drain_subtree(
+        self, stack: list[str], budget: int, reads_left: list[int]
+    ) -> tuple[int, bool, list[str]]:
+        """Remove a doomed tree's entries, bottom-up, within *budget*.
 
+        The traversal starts from *stack* — a fresh walk's root, or a note's
+        saved frontier — and returns what remains, so a step that runs out of
+        budget inside a wide tree leaves the next one positioned there: a
+        root whose children alone exceed the read budget still makes progress.
         The budget counts *removed entries*; each listing consumes from the
-        step's *reads_left* budget and is cut to it, so a step never reads
-        or walks without bound however wide the tree; directory visits are
+        step's *reads_left* budget and is cut to it, so a step never reads or
+        walks without bound however wide the tree; directory visits are
         capped as well. Emptied directories are removed, so the frontier
         shrinks every step. Doomed directories are fenced by their
         generation: no live path can ever be under one, so no lock guards
         this walk.
         """
-        stack = [doomed]
         visited = 0
         removed = 0
         while stack and budget > 0 and visited < _DRAIN_DIR_VISITS_PER_STEP:
-            if reads_left[0] <= 0:
-                return removed, False  # The step's reads are spent; it resumes.
+            if reads_left[0] <= 0 and visited > 0:
+                break  # The step's reads are spent; the frontier resumes it.
             top = stack[-1]
             visited += 1
+            bound = reads_left[0] if reads_left[0] > 0 else 1
             try:
-                entries = self._list_directory(top, bound=reads_left[0])
+                entries = self._list_directory(top, bound=bound)
             except NotFound:
                 stack.pop()
                 continue
@@ -1316,13 +1365,7 @@ class DatabricksVolumeSpaceStore(SpaceStore):
             if not self._delete_directory(top):
                 continue  # Entries appeared again; revisit them next step.
             stack.pop()
-        return removed, not stack
-
-    def close(self) -> None:
-        """Release the store's pooled resources; the store is unusable afterwards."""
-        if self._executor is not None:
-            self._executor.shutdown(wait=True)
-            self._executor = None
+        return removed, not stack, stack
 
 
 class _VolumeSpaceFiles(SpaceFiles):
@@ -1488,15 +1531,15 @@ class _VolumeSpaceFiles(SpaceFiles):
 
     @contextlib.contextmanager
     def exclusive(self, name: str) -> Iterator[bool]:
+        # Every document write holds a record lock across its commit, so its
+        # release is the committed-write boundary the drain piggybacks on: one
+        # small bounded cleanup step per record write, read live from the
+        # maintenance flag — after the lock's lease closes, so cleanup never
+        # holds the writer's connection while its note validation opens
+        # another.
         with self._store._name_lock(self._scope, name, query_name="lock_space_scope") as held:
-            # Every document write holds a record lock across its commit, so
-            # its release is the committed-write boundary the drain piggybacks
-            # on: one bounded cleanup step per record write, read live from
-            # the maintenance flag.
-            try:
-                yield held
-            finally:
-                self._store._drain_piggyback()
+            yield held
+        self._store._drain_piggyback()
 
     # ── reads ───────────────────────────────────────────────
 
@@ -1749,12 +1792,15 @@ class _VolumeSpaceFiles(SpaceFiles):
         resolved = self._directory(parts, alive=True)
         if resolved is None:
             return  # The scope is gone; nothing of it is left to delete.
-        directory, snapshot = resolved
-        if not self._store._directory_exists(directory):
-            parent = self._resolve_parent(parts, snapshot)
+        if not self._store._directory_exists(resolved[0]):
+            parent = self._resolve_parent(parts, resolved[1])
             self._store._delete_file(f"{parent}/{parts[-1]}")
             return
         # A directory: hide it in O(1) under the exclusive lock on it alone.
+        # The lock is the serialization point, so the current generation, the
+        # physical target and its existence are resolved under it: a stale
+        # pre-lock snapshot could otherwise roll the pointer back to an older
+        # generation, restoring deleted data and hiding acknowledged writes.
         # The note (durable intent: the plan and the doomed physical directory)
         # goes first; the pointer upload commits the deletion.
         with self._store._hold_exclusive_dir(
@@ -1762,6 +1808,14 @@ class _VolumeSpaceFiles(SpaceFiles):
         ) as held:
             if not held:
                 raise self._store._busy()
+            resolved = self._resolve_or_none(parts)
+            if resolved is None:
+                return  # Deleted by another request while this one waited.
+            directory, snapshot = resolved
+            if not self._store._directory_exists(directory):
+                parent = self._resolve_parent(parts, snapshot)
+                self._store._delete_file(f"{parent}/{parts[-1]}")
+                return
             current = snapshot.get("/".join(parts))
             self._store._note_trash(
                 {
@@ -1777,6 +1831,13 @@ class _VolumeSpaceFiles(SpaceFiles):
                 str((current or 0) + 1).encode("utf-8"),
                 overwrite=True,
             )
+
+    def _resolve_or_none(self, parts: Sequence[str]) -> tuple[str, dict[str, int | None]] | None:
+        """Resolve a directory without the liveness gates; None only on error."""
+        resolved = self._resolve(parts, include_self=True)
+        if resolved is None:
+            return None
+        return resolved
 
     def _resolve_parent(self, parts: Sequence[str], snapshot: dict[str, int | None]) -> str:
         """The file target's parent from an existing snapshot."""

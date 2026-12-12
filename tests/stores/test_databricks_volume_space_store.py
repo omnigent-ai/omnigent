@@ -1173,3 +1173,140 @@ def test_nested_deletes_then_recreation_keep_their_own_trees() -> None:
     while store._drain_step():
         pass
     assert handle.read_json("docs/x/a.json") == {"n": 3}
+
+
+def test_a_stale_snapshot_cannot_roll_a_pointer_back_to_deleted_data() -> None:
+    # Polly's interleaving: a delete resolves a directory, pauses before the
+    # lock, and two other deletes meanwhile move the directory through two
+    # generations. The slow delete resolves the CURRENT pointer under the lock,
+    # so it cannot publish generation 1 over generation 2 — deleted data
+    # would reappear and acknowledged writes vanish.
+    store, files, _ = make_volume_space_store(maintain=False)
+    handle = store.space_files(store.create(ALICE, "Board").id)
+    handle.mkdirs("docs")
+    handle.create_json("docs/y.json", {"n": 1})
+    handle.create_json("docs/keep.json", {"n": 0})
+    # Gate B's pre-lock resolution; A and C then delete and re-create docs.
+    arrived, resume = files.gate_calls("docs", count=1)
+    outcomes: dict[str, object] = {}
+
+    def slow_delete() -> None:
+        outcomes["slow"] = handle.delete_tree("docs")
+
+    thread = threading.Thread(target=slow_delete)
+    thread.start()
+    assert arrived.wait(10)
+    # Drop the gate so A's and C's calls run; B's paused call waits on resume.
+    files._gates.clear()
+    # A deletes docs and re-creates it at generation 1 with its own writer.
+    handle.delete_tree("docs")
+    handle.mkdirs("docs")
+    handle.create_json("docs/y.json", {"n": 2})
+    # C does the same, moving the live tree to generation 2.
+    handle.delete_tree("docs")
+    handle.mkdirs("docs")
+    handle.create_json("docs/z.json", {"n": 3})
+    resume.set()
+    thread.join(10)
+    # The slow delete ran with a fresh resolution and committed last, so it
+    # removed the live generation-2 tree — the pointer only ever moved
+    # forward. A rollback would publish generation 1 over 2: A's deleted
+    # y.json would become readable again while the live z.json vanished.
+    with pytest.raises(NotFound):
+        handle.read_json("docs/z.json")
+    with pytest.raises(NotFound):
+        handle.read_json("docs/y.json")  # A's generation stays deleted
+    # The pointer advanced to 3, so a fresh write lands in its own tree.
+    handle.mkdirs("docs")
+    handle.create_json("docs/fresh.json", {"n": 4})
+    assert handle.read_json("docs/fresh.json") == {"n": 4}
+
+
+def test_a_listing_survives_a_pointer_read_finishing_first() -> None:
+    # Polly's exact repro: delete and re-create docs/x with docs/other.json
+    # present, and delay the content listing until the pointer listing has
+    # finished. The two reads keep their own results, so the listing shows
+    # both the untouched file and the re-created directory.
+    store, files, _ = make_volume_space_store(maintain=False)
+    handle = store.space_files(store.create(ALICE, "Board").id)
+    handle.mkdirs("docs/x")
+    handle.create_json("docs/x/a.json", {"n": 1})
+    handle.create_json("docs/other.json", {"n": 2})
+    handle.delete_tree("docs/x")
+    handle.mkdirs("docs/x")
+    handle.create_json("docs/x/b.json", {"n": 3})
+    # Delay the content directory's listing only; the pointer slot listing
+    # returns first.
+    arrived, resume = files.gate_calls("/files/docs", count=1)
+    listed: list = []
+
+    def reader() -> None:
+        listed.append(handle.list_paths("docs"))
+
+    thread = threading.Thread(target=reader)
+    thread.start()
+    assert arrived.wait(10)
+    resume.set()
+    thread.join(10)
+    assert listed[0] == ["other.json", "x"]
+
+
+def test_a_wide_directory_frontier_drains_across_bounded_steps(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # More child directories than one step's read budget: the traversal
+    # saves its frontier in the note, so every step resumes inside the tree
+    # and both the content and the note are eventually gone.
+    monkeypatch.setattr(volume_module, "_DRAIN_REMOVALS_PER_STEP", 64)
+    store, files, _ = make_volume_space_store(maintain=False)
+    space = store.create(ALICE, "Frontier")
+    handle = store.space_files(space.id)
+    handle.mkdirs("data/cards")
+    for record in range(150):
+        handle.mkdirs(f"data/cards/r{record:03d}")
+        handle.create_json(f"data/cards/r{record:03d}/00000001.json", {"n": record})
+    assert store.delete(space.id) is True
+
+    steps = 0
+    while True:
+        store._drain_step()
+        steps += 1
+        content = [
+            path
+            for path, entry in files.tree().items()
+            if not entry.is_directory and f"/spaces/{space.id}/" in path
+        ]
+        notes = [
+            path
+            for path, entry in files.tree().items()
+            if "/.trash/" in path and not entry.is_directory
+        ]
+        if not content and not notes:
+            break
+        assert steps < 300, "the drain made no progress"
+    assert steps > 1  # the read budget really bounded each step
+
+
+def test_a_partway_create_failure_leaves_no_visible_space() -> None:
+    # The store's create fails between publishing the marker and the space's
+    # metadata: the marker is removed under the owner lock, so the space
+    # never appears in the owner's list (the 500 window on the real App was
+    # the listing bug, fixed separately; this pins the store's own boundary).
+    store, files, _ = make_volume_space_store(maintain=False)
+    real_upload = files.upload
+
+    def refusing_metadata_upload(path, contents, *, overwrite=False):  # type: ignore[no-untyped-def]
+        if path.endswith("/space.json") and "/owners/" not in path:
+            raise RuntimeError("the volume refused the metadata upload")
+        return real_upload(path, contents, overwrite=overwrite)
+
+    files.upload = refusing_metadata_upload
+    with pytest.raises(RuntimeError):
+        store.create(ALICE, "Board")
+    files.upload = real_upload
+    assert [space.name for space in store.list_owned_page(ALICE, limit=10)[0]] == []
+    assert not [path for path in files.tree() if "/.trash/" in path]
+    # The next create works and lists.
+    created = store.create(ALICE, "Board")
+    assert [space.name for space in store.list_owned_page(ALICE, limit=10)[0]] == ["Board"]
+    assert store.get(created.id) is not None

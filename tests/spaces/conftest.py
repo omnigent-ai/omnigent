@@ -1,10 +1,13 @@
 """Shared setup for the space service tests: a store and explicit grants.
 
-Every scenario runs over both stores: the local one, and the UC-volume one
-over the fake Files API with in-process locks, so the service and document
-layers keep both stores' contract. The ``Fixture`` exposes each store's files
-through layout-neutral helpers (:meth:`Fixture.snapshot`, :class:`StoredFile`)
-so scenarios assert on content, not on where a store keeps it.
+The service and document layers keep both stores' contract: the local store
+everywhere, and the UC-volume one (over the fake Files API with in-process
+locks) in the change-log and user-folder suites, whose scenarios exercise
+store behavior — writes, crashes, replicas and user-scope lifecycles. Other
+suites keep their local-only matrix. The ``Fixture`` exposes each store's
+files through layout-neutral helpers (:meth:`Fixture.snapshot`,
+:class:`StoredFile`) so scenarios assert on content, not on where a store
+keeps it.
 """
 
 from __future__ import annotations
