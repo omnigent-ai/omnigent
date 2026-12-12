@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import hashlib
 import json
 import math
@@ -2355,7 +2356,7 @@ def _persist_native_cumulative_usage(
     session_id: str,
     data: dict[str, Any],
     conversation_store: ConversationStore,
-) -> dict[str, Any] | None:
+) -> Conversation | None:
     """
     Persist cumulative cost / token usage reported by a native harness.
 
@@ -2415,9 +2416,9 @@ def _persist_native_cumulative_usage(
     :param session_id: Session/conversation identifier, e.g. ``"conv_abc"``.
     :param data: The ``external_session_usage`` event ``data`` dict.
     :param conversation_store: Store for reading and writing ``session_usage``.
-    :returns: The ``session_usage`` document this update wrote, e.g.
-        ``{"total_cost_usd": 4.5, "by_model": {...}}``, or ``None`` when no
-        cumulative field was present and nothing was written.
+    :returns: The session's freshly read row carrying the ``session_usage``
+        this update wrote, or ``None`` when no cumulative field was present or
+        the session wasn't found.
     :raises OmnigentError: When a cumulative field is the wrong type.
     """
     cost = _coerce_cumulative_field(data, "cumulative_cost_usd", numeric=True)
@@ -2609,7 +2610,7 @@ def _persist_native_cumulative_usage(
     _set_usage_and_record_daily_cost(
         session_id, conv, current, max(0.0, new_cost - old_cost), conversation_store
     )
-    return current
+    return dataclasses.replace(conv, session_usage=current) if conv is not None else None
 
 
 async def _persist_external_session_usage(
@@ -2646,13 +2647,18 @@ async def _persist_external_session_usage(
     :returns: The persisted ``context_tokens`` when present, else ``None``.
     :raises OmnigentError: On missing / malformed fields.
     """
-    if not serving_feature_enabled(Feature.SOLO_SESSION_USAGE_ROLLUP):
-        return await _persist_and_publish_external_usage(
-            session_id, body, conversation_store, conv, user_id, host_installation_id, None
-        )
+    # Every report counts toward overlap, so a report that took the flag before a
+    # live change still sees the ones that didn't.
     with _watching_overlapping_usage_reports(session_id) as report:
+        solo = serving_feature_enabled(Feature.SOLO_SESSION_USAGE_ROLLUP)
         return await _persist_and_publish_external_usage(
-            session_id, body, conversation_store, conv, user_id, host_installation_id, report
+            session_id,
+            body,
+            conversation_store,
+            conv,
+            user_id,
+            host_installation_id,
+            report if solo else None,
         )
 
 
@@ -2670,7 +2676,7 @@ async def _persist_and_publish_external_usage(
 
     :param report: This report's in-flight record (see
         :func:`_watching_overlapping_usage_reports`), or ``None`` when
-        ``solo_session_usage_rollup`` is off and every roll-up reads its tree.
+        ``solo_session_usage_rollup`` was off as it started, so it reads its tree.
     """
     raw_tokens = body.data.get("context_tokens")
     if raw_tokens is not None and (not isinstance(raw_tokens, int) or raw_tokens < 0):
@@ -2704,7 +2710,7 @@ async def _persist_and_publish_external_usage(
     # Native harnesses report cumulative cost / tokens (SET semantics) — distinct
     # from the Omnigent relay's per-response accumulation. Persist this session's
     # own cumulative usage; a solo session's roll-up below reuses what it wrote.
-    written_usage = await asyncio.to_thread(
+    written = await asyncio.to_thread(
         _persist_native_cumulative_usage,
         session_id,
         body.data,
@@ -2755,9 +2761,9 @@ async def _persist_and_publish_external_usage(
         # Publish the SUBTREE total, as the GET snapshot does: own cost alone would flip
         # a parent's badge own ⇄ subtree. A solo root may reuse its own write; see
         # :func:`_load_publish_rollup`.
-        own_usage = written_usage if report is not None and not report.overlapped else None
+        own_write = written if report is not None and not report.overlapped else None
         subtree_usage, tree = await asyncio.to_thread(
-            _load_publish_rollup, session_id, conversation_store, conv, own_usage
+            _load_publish_rollup, session_id, conversation_store, conv, own_write
         )
         subtree_cost = _priced_cost_for_display(subtree_usage)
         usage_by_model = _usage_by_model_for_display(subtree_usage)
@@ -2820,7 +2826,7 @@ def _load_publish_rollup(
     session_id: str,
     conversation_store: ConversationStore,
     conv: Conversation | None,
-    written_usage: dict[str, Any] | None,
+    written: Conversation | None,
 ) -> tuple[dict[str, Any], Sequence[Conversation | SpawnTreeUsage]]:
     """
     Load the subtree usage a usage flush publishes, and the tree it was summed from.
@@ -2835,25 +2841,24 @@ def _load_publish_rollup(
 
     :param session_id: The reporting session, e.g. ``"conv_abc123"``.
     :param conversation_store: Store to read from.
-    :param conv: The caller's row for the session, or ``None``. Its parent and
-        root say whether the session can be a childless root (usage writes don't
-        change them), and its root is the full read's hint.
-    :param written_usage: The ``session_usage`` document this flush wrote, or
-        ``None`` when it wrote none, another report may have written later, or
-        ``solo_session_usage_rollup`` is off.
+    :param conv: The caller's row for the session, or ``None``; its root is the
+        full read's hint, verified against the tree it produces.
+    :param written: The row this flush read fresh and wrote its usage to. Its
+        parent, root and archived flag say whether the session is a childless
+        root. ``None`` when the flush wrote nothing, another report may have
+        written later, or ``solo_session_usage_rollup`` is off.
     :returns: ``(usage, tree)``, as :func:`load_session_usage_and_tree_usage`
         returns them.
     """
     if (
-        written_usage is not None
-        and conv is not None
-        and conv.parent_conversation_id is None
-        and conv.root_conversation_id == session_id
-        and not conv.archived
+        written is not None
+        and written.parent_conversation_id is None
+        and written.root_conversation_id == session_id
+        and not written.archived
         and not conversation_store.list_child_conversation_ids_page(session_id, limit=1)
     ):
         own = SpawnTreeUsage(
-            id=session_id, parent_conversation_id=None, session_usage=written_usage
+            id=session_id, parent_conversation_id=None, session_usage=written.session_usage
         )
         return _sum_subtree_usage([own], session_id), [own]
     return load_session_usage_and_tree_usage(

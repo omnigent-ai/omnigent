@@ -1452,6 +1452,7 @@ async def test_a_childless_root_flush_reads_no_tree_and_no_extra_row(
         await _flush(store, root, {"cumulative_cost_usd": 4.5})
 
     assert _conversation_tree_scans(statements) == []
+    assert len(_conversation_child_checks(statements)) == 1, statements
     assert len(_conversation_point_reads(statements)) == 2, statements
     assert [(e["conversation_id"], e["total_cost_usd"]) for e in usage_events] == [(root, 4.5)]
 
@@ -1567,6 +1568,91 @@ async def test_an_older_report_rolled_up_after_a_newer_one_shows_the_stored_tota
 
     assert _usage(store, root)["total_cost_usd"] == 5.0
     assert _latest_costs(usage_events)[root] == 5.0
+
+
+@pytest.mark.asyncio
+async def test_a_report_made_after_the_flags_change_still_overrides_an_older_ones_total(
+    db_uri: str,
+    usage_events: list[dict],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A solo session's badge ends on its stored total when the flags change between reports.
+
+    The older report starts with ``serving_capacity`` on and is slow between its
+    write and its roll-up. The flags then go back to their defaults, and a newer
+    report writes and rolls up. The older report's roll-up runs inline last, and
+    its badge must show the newer report's stored total.
+    """
+    import threading
+
+    from tests.budgets import budget
+
+    _serve_flags(monkeypatch, "serving_capacity")
+    clock = _frozen_rollups(monkeypatch)
+    store = SqlAlchemyConversationStore(db_uri)
+    root = _solo_root(store)
+    entered, release = threading.Event(), threading.Event()
+    set_labels = store.set_labels
+    held: list[bool] = []
+
+    def hold_the_first_report(*args: Any, **kwargs: Any) -> Any:
+        # The step between a report's usage write and its roll-up.
+        if not held:
+            held.append(True)
+            entered.set()
+            assert release.wait(timeout=budget(10))
+        return set_labels(*args, **kwargs)
+
+    monkeypatch.setattr(store, "set_labels", hold_the_first_report)
+
+    older = asyncio.create_task(_flush(store, root, {"cumulative_cost_usd": 4.5}))
+    assert await asyncio.to_thread(entered.wait, budget(10))
+    _serve_flags(monkeypatch, "")
+    await _flush(store, root, {"cumulative_cost_usd": 5.0})
+    assert _latest_costs(usage_events)[root] == 5.0
+    clock.now = 2.0  # past the newer roll-up's interval: the older one runs inline
+    release.set()
+    await older
+
+    assert _usage(store, root)["total_cost_usd"] == 5.0
+    assert _latest_costs(usage_events)[root] == 5.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("solo_rollups_on")
+async def test_a_root_recreated_as_a_sub_agent_updates_its_new_parents_badge(
+    db_uri: str,
+    usage_events: list[dict],
+) -> None:
+    """A row read before a session was recreated under a parent can't hide the parent's spend.
+
+    The caller holds the session's row from when it was a top-level session. It is
+    then deleted and recreated, under the same id, as a parent's sub-agent. Its
+    report must roll up its new tree, so the parent's badge gains its spend.
+    """
+    from omnigent.server.routes._sessions.orchestration import (
+        _persist_external_session_usage,
+    )
+    from omnigent.server.schemas import SessionEventInput
+
+    store = SqlAlchemyConversationStore(db_uri)
+    session = _solo_root(store)
+    stale_row = store.get_conversation(session)
+    await store.delete_conversation(session)
+    parent = store.create_conversation(title="new parent", agent_id=_AGENT_ID)
+    store.set_session_usage(parent.id, {"total_cost_usd": 1.0})
+    store.create_conversation(
+        conversation_id=session, kind="sub_agent", parent_conversation_id=parent.id
+    )
+
+    await _persist_external_session_usage(
+        session,
+        SessionEventInput(type="external_session_usage", data={"cumulative_cost_usd": 2.0}),
+        store,
+        stale_row,
+    )
+
+    assert _latest_costs(usage_events) == {session: 2.0, parent.id: 3.0}
 
 
 def test_usage_reports_that_run_together_each_read_the_stored_total() -> None:
