@@ -1404,11 +1404,15 @@ def create_spaces_router(
                 raise _Close(CLOSE_MOVED)
             if decision.drop is not None:
                 # Run the epoch transition here too, or a fresh process never leaves warm-up.
+                # Once per decision: the decision is taken again, and waited on below if needed.
                 await asyncio.to_thread(decision.drop, app_id)
-                continue
+                decision = _decide(True, app_id)
+                if decision.routing_key is not None:
+                    raise _Close(CLOSE_MOVED)
             if decision.catch_up is not None:
                 if await asyncio.to_thread(decision.catch_up, app_id):
                     return decision.cache
+                await asyncio.sleep(0.25)
                 continue
             if not decision.warming:
                 return decision.cache
@@ -1510,6 +1514,10 @@ def create_spaces_router(
             noticed = asyncio.ensure_future(subscriber.notice.wait())
             try:
                 await asyncio.wait({task, noticed}, return_when=asyncio.FIRST_COMPLETED)
+            except asyncio.CancelledError:
+                # The sender is being torn down: the work it started must not outlive it.
+                task.cancel()
+                raise
             finally:
                 noticed.cancel()
             if task.done():
