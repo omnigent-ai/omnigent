@@ -361,6 +361,11 @@ _FAMILY_FILE_SCOPE_HEADERS = {
 _image_compression_gate: asyncio.Semaphore | None = None
 
 
+def _bypass_rules_param(body: dict[str, Any]) -> dict[str, Any]:
+    """A merge body's ``bypass_rules``, forwarded only when sent so plain merges keep their shape."""
+    return {"bypass_rules": body["bypass_rules"]} if "bypass_rules" in body else {}
+
+
 def _get_image_compression_gate() -> asyncio.Semaphore:
     """Return the process-wide image-compression admission semaphore."""
     global _image_compression_gate
@@ -4866,7 +4871,8 @@ def register_resources_routes(
         :param request: The incoming FastAPI request (for auth).
         :param session_id: Session/conversation identifier.
         :param pr_url: The selected PR, which must be tracked by the session.
-        :returns: A ``session.github.merge_options`` with ``methods`` and ``default``.
+        :returns: A ``session.github.merge_options`` with ``methods``, ``default``,
+            and ``can_bypass``.
         """
         conv = await _validate_session(session_id, request, LEVEL_EDIT)
         await _require_pull_request_owner(conv, request)
@@ -4894,7 +4900,8 @@ def register_resources_routes(
         the runner when it's online, else by the host over its tunnel.
 
         :param request: JSON body with ``pr_url``, ``merge_method`` (``merge``,
-            ``squash``, or ``rebase``), and ``expected_head``, a full commit SHA.
+            ``squash``, or ``rebase``), ``expected_head``, a full commit SHA, and
+            optional ``bypass_rules`` to merge before requirements are met.
         :param session_id: Session/conversation identifier.
         :returns: A ``session.github.pr_merge``.
         """
@@ -4912,6 +4919,7 @@ def register_resources_routes(
                 "pr_url": body["pr_url"],
                 "merge_method": body.get("merge_method"),
                 "expected_head": body.get("expected_head"),
+                **_bypass_rules_param(body),
             },
             failure_detail="Cannot merge the pull request",
         )
@@ -4951,6 +4959,7 @@ def register_resources_routes(
                 "merge_method": body.get("merge_method"),
                 "expected_head": body.get("expected_head"),
                 "account": account,
+                **_bypass_rules_param(body),
             },
             failure_detail="Cannot merge the pull request",
         )

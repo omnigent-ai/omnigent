@@ -228,6 +228,9 @@ if args[:1] == ["api"] and "graphql" in args:
     if "isDraft" in query and "pullRequest(number" in query:
         answer({"data": {"repository": {"pullRequest": {
             "id": "PR_kwDOAAAA", "headRefOid": head, "state": "OPEN", "isDraft": is_draft()}}}})
+    # Merge options ask whether the viewer may bypass branch rules; this viewer may not.
+    if "viewerCanMergeAsAdmin" in query:
+        answer({"data": {"repository": {"pullRequest": {"viewerCanMergeAsAdmin": False}}}})
 # The repository's labels, and adding them to the PR through the issue labels API. A slow list
 # answers after a wait, as a large repository's can.
 if args[:2] == ["label", "list"]:

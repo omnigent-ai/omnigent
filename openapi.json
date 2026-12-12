@@ -29406,7 +29406,7 @@
     },
     "/v1/sessions/{session_id}/resources/github/merge-options": {
       "get": {
-        "description": "List the merge methods the selected PR's repository allows, for the merge dialog.\n\nRequires edit access, like the merge it feeds. Falls back to the host\ntunnel when the runner is offline.\n\n**Returns:** A `session.github.merge_options` with `methods` and `default`.",
+        "description": "List the merge methods the selected PR's repository allows, for the merge dialog.\n\nRequires edit access, like the merge it feeds. Falls back to the host\ntunnel when the runner is offline.\n\n**Returns:** A `session.github.merge_options` with `methods`, `default`, and `can_bypass`.",
         "operationId": "get_session_github_merge_options_v1_sessions__session_id__resources_github_merge_options_get",
         "parameters": [
           {

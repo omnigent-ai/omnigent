@@ -13872,6 +13872,9 @@ def test_github_merge_ops_are_served_on_host(
                 json.dumps({"viewerDefaultMergeMethod": "REBASE", "rebaseMergeAllowed": True}),
                 "",
             )
+        if argv[:2] == ["api", "graphql"]:
+            pull_request = {"viewerCanMergeAsAdmin": True}
+            return 0, json.dumps({"data": {"repository": {"pullRequest": pull_request}}}), ""
         return 0, "", ""
 
     host, url = _host_with_tracked_pr(tmp_path, monkeypatch, gh)
@@ -13899,6 +13902,20 @@ def test_github_merge_ops_are_served_on_host(
                 },
             )
         )
+        bypassed = host._handle_fs_write(
+            HostFsWriteFrame(
+                request_id="bypass-merge",
+                op="github_merge",
+                workspace=str(tmp_path),
+                session_id="session",
+                params={
+                    "pr_url": url,
+                    "merge_method": "rebase",
+                    "expected_head": "a" * 40,
+                    "bypass_rules": True,
+                },
+            )
+        )
         disabled = host._handle_fs_write(
             HostFsWriteFrame(
                 request_id="disable-auto-merge",
@@ -13912,17 +13929,21 @@ def test_github_merge_ops_are_served_on_host(
         _cleanup_host(host)
 
     assert disabled.status == "ok", disabled
-    assert calls[2][-1] == "--disable-auto"
+    assert calls[4][-1] == "--disable-auto"
     assert options.status == "ok", options
     assert options.payload == {
         "object": "session.github.merge_options",
         "methods": ["rebase"],
         "default": "rebase",
+        "can_bypass": True,
     }
+    assert calls[1][:2] == ["api", "graphql"]
     assert merged.status == "ok", merged
     assert merged.payload == {"object": "session.github.pr_merge", "pr_url": url}
-    assert calls[1][:2] == ["pr", "merge"]
-    assert calls[1][-3:] == ["--rebase", "--match-head-commit", "a" * 40]
+    assert calls[2][:2] == ["pr", "merge"]
+    assert calls[2][-3:] == ["--rebase", "--match-head-commit", "a" * 40]
+    assert bypassed.status == "ok", bypassed
+    assert calls[3][-4:] == ["--rebase", "--match-head-commit", "a" * 40, "--admin"]
 
 
 def test_github_reviewer_ops_are_served_on_host(

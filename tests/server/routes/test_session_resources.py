@@ -4509,12 +4509,14 @@ async def test_github_merge_relays_the_runner_refusal(
     }
 
     resp = await client.post(path, json={**body, "admin": True})
+    bypassed = await client.post(path, json={**body, "bypass_rules": True})
 
     assert resp.status_code == 400
     assert resp.json()["detail"] == detail
-    assert timeouts == [routes_resources._PR_EDIT_PROXY_TIMEOUT_S]
-    # Only the known fields are forwarded.
-    assert fake_runner.post_json_calls == [(path, body)]
+    assert bypassed.status_code == 400
+    assert timeouts == [routes_resources._PR_EDIT_PROXY_TIMEOUT_S] * 2
+    # Only the known fields are forwarded, and bypass_rules only when sent.
+    assert fake_runner.post_json_calls == [(path, body), (path, {**body, "bypass_rules": True})]
 
 
 @pytest.mark.asyncio
@@ -12509,6 +12511,12 @@ async def test_pr_attachment_uses_bound_session_when_runner_offline(
             {"merge_method": "squash", "expected_head": "a" * 40, "account": "personal"},
             "github_merge_as",
             {"merge_method": "squash", "expected_head": "a" * 40, "account": "personal"},
+        ),
+        (
+            "/merge",
+            {"merge_method": "squash", "expected_head": "a" * 40, "bypass_rules": True},
+            "github_merge",
+            {"merge_method": "squash", "expected_head": "a" * 40, "bypass_rules": True},
         ),
         ("/disable-auto-merge", {"extra": True}, "github_disable_auto_merge", {}),
     ],

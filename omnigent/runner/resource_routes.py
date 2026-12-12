@@ -1911,6 +1911,7 @@ def register_resource_routes(
             **_server_tracking_fields(body),
             merge_method=body.get("merge_method"),
             expected_head=body.get("expected_head"),
+            bypass_rules=body.get("bypass_rules"),
         )
 
     @app.post("/v1/sessions/{session_id}/resources/github/merge-as")
@@ -1926,6 +1927,7 @@ def register_resource_routes(
             merge_method=body.get("merge_method"),
             expected_head=body.get("expected_head"),
             account=body.get("account"),
+            bypass_rules=body.get("bypass_rules"),
         )
 
     @app.post("/v1/sessions/{session_id}/resources/github/disable-auto-merge")
