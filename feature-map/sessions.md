@@ -30,9 +30,9 @@ the header menu), and each place is a separate entry point.
 
 - `main-session`: with `main_session` (off by default), the sidebar's logo opens
   the viewer's Main session instead of New session. Before they have one it opens
-  `/main`, a setup page whose host, directory, agent and model start on Claude
-  Code with Opus (where the host offers it) on the last-used host; **Start**
-  creates the session and makes it Main (`PUT /v1/main-session`). A viewer has
+  `/main`, a setup page whose host, directory, agent and model start as New
+  session's do (the last-used host and agent); **Start** creates the session
+  and makes it Main (`PUT /v1/main-session`). A viewer has
   one: archiving or deleting it sends the logo back to setup, and unarchiving it
   before another is made restores it.
 

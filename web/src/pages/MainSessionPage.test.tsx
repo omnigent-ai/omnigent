@@ -1,5 +1,5 @@
-// Guards the Main setup page: it opens an existing Main session, starts a new one on Main's
-// defaults once the model list is known, and recovers when naming it is refused or fails.
+// Guards the Main setup page: it opens an existing Main session, starts a new one as New
+// session would, and recovers when naming it is refused or fails.
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
@@ -98,19 +98,6 @@ function newServer(overrides: Partial<Server> = {}): Server {
   return server;
 }
 
-/** The host's model list: loaded with these ids, or still loading. */
-function setHostModels(ids: string[] | "loading") {
-  vi.mocked(useHostModelOptions).mockReturnValue(
-    (ids === "loading"
-      ? { data: undefined, isLoading: true, isPending: true }
-      : {
-          data: ids.map((id) => ({ id, displayName: id, isDefault: id === "sonnet" })),
-          isLoading: false,
-          isPending: false,
-        }) as unknown as ReturnType<typeof useHostModelOptions>,
-  );
-}
-
 function renderPage(
   client = new QueryClient({ defaultOptions: { queries: { retry: false, retryDelay: 1 } } }),
 ) {
@@ -125,8 +112,8 @@ function renderPage(
       </CapabilitiesProvider>
     </QueryClientProvider>
   );
-  const view = render(ui());
-  return { client, rerender: () => view.rerender(ui()) };
+  render(ui());
+  return { client };
 }
 
 const startButton = () => screen.getByTestId("main-session-start");
@@ -146,7 +133,10 @@ describe("MainSessionPage", () => {
     vi.mocked(useAvailableAgents).mockReturnValue({
       data: [CODEX, CLAUDE_CODE],
     } as unknown as ReturnType<typeof useAvailableAgents>);
-    setHostModels(["sonnet", "opus"]);
+    vi.mocked(useHostModelOptions).mockReturnValue({
+      data: [],
+      isLoading: false,
+    } as unknown as ReturnType<typeof useHostModelOptions>);
     vi.mocked(useHostFilesystem).mockReturnValue({
       data: undefined,
       isLoading: false,
@@ -180,43 +170,20 @@ describe("MainSessionPage", () => {
     expect(navigate).not.toHaveBeenCalled();
   });
 
-  it("starts Claude Code on Opus once the host's models load, whatever was used last", async () => {
+  it("starts as New session would, with the agent and host it last used", async () => {
     const server = newServer();
-    // The new-session page last started Codex; Main has its own defaults.
     localStorage.setItem("omnigent:last-agent-id", CODEX.id);
-    setHostModels("loading");
-    const { rerender } = renderPage();
+    renderPage();
 
-    await screen.findByTestId("main-session-setup");
-    expect(screen.getByTestId("main-session-agent")).toHaveTextContent("Claude Code");
-    // Until the list confirms Opus, starting would fall back to the host default.
-    expect(startButton()).toBeDisabled();
-    setHostModels(["sonnet", "opus"]);
-    rerender();
-    await waitFor(() => expect(startButton()).toBeEnabled());
+    expect(await screen.findByTestId("main-session-agent")).toHaveTextContent("Codex");
     fireEvent.click(startButton());
 
     await waitFor(() => expect(navigate).toHaveBeenCalledWith("/c/conv_new"));
     const [agentId, , options] = vi.mocked(createSession).mock.calls[0]!;
-    expect(agentId).toBe(CLAUDE_CODE.id);
-    expect(options).toMatchObject({
-      title: "Main",
-      hostId: "host_1",
-      workspace: "/srv/app",
-      modelOverride: "opus",
-    });
+    expect(agentId).toBe(CODEX.id);
+    expect(options).toMatchObject({ title: "Main", hostId: "host_1", workspace: "/srv/app" });
+    expect(options?.modelOverride).toBeUndefined();
     expect(server.mainSessionId).toBe("conv_new");
-  });
-
-  it("keeps the host's default model where the host doesn't offer Opus", async () => {
-    newServer();
-    setHostModels(["sonnet"]);
-    renderPage();
-
-    fireEvent.click(await screen.findByTestId("main-session-start"));
-
-    await waitFor(() => expect(navigate).toHaveBeenCalledWith("/c/conv_new"));
-    expect(vi.mocked(createSession).mock.calls[0]![2]?.modelOverride).toBeUndefined();
   });
 
   it("archives its session and opens the other one when another tab made Main first", async () => {

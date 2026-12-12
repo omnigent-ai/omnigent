@@ -1,59 +1,26 @@
 // The Main session's page: it opens the caller's Main session, or, before they have one, sets
-// it up. Its host, agent and model start from Main's defaults or what it last started with.
+// it up. Its host, agent and model start as New session's do.
 import { useEffect, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { HouseIcon, Loader2Icon } from "lucide-react";
 import { toast } from "sonner";
 
 import { PageScroll } from "@/components/PageScroll";
-import {
-  SessionStartFields,
-  useSessionStart,
-  type SessionStart,
-  type SessionStartDefaults,
-} from "@/components/sessionStart/SessionStartFields";
+import { SessionStartFields, useSessionStart } from "@/components/sessionStart/SessionStartFields";
 import { Button } from "@/components/ui/button";
 import { archiveConversation } from "@/hooks/useConversations";
-import { useHostModelOptions } from "@/hooks/useHosts";
 import {
   MainSessionError,
   isMainSessionUnsupported,
   useChooseMainSession,
   useMainSession,
 } from "@/hooks/useMainSession";
-import { nativeCodingAgentForAvailableAgent } from "@/lib/nativeCodingAgents";
 import { useNavigate } from "@/lib/routing";
 
 /** Remembers what Main last started with, apart from other start forms. */
 const MAIN_SESSION_SCOPE = "main-session";
 
-/** Main starts as native Claude Code on Opus until its setup is changed. */
-export const MAIN_SESSION_DEFAULTS: SessionStartDefaults = {
-  agentName: "claude-native-ui",
-  settings: { modelOverride: "opus" },
-};
-
 export const MAIN_SESSION_TITLE = "Main";
-
-/**
- * Whether the agent's model list is still loading. The model picker settles on Main's model only
- * once the list confirms the host offers it, so starting before then would use the host default.
- */
-function useModelsPending(start: SessionStart): boolean {
-  const { agent } = start;
-  const harness = agent
-    ? (nativeCodingAgentForAvailableAgent(agent)?.harness ?? agent.harness ?? null)
-    : null;
-  const fromHost = harness !== null && !start.sandboxSelected && start.hostOnline;
-  const hostModels = useHostModelOptions(
-    fromHost ? start.hostId : null,
-    harness ?? "claude-native",
-    fromHost,
-    { poll: false },
-  );
-  if (start.sandboxSelected) return start.sandboxModels.isLoading;
-  return fromHost && hostModels.isPending;
-}
 
 function MainSessionSetup({
   created,
@@ -65,8 +32,7 @@ function MainSessionSetup({
 }) {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
-  const start = useSessionStart(MAIN_SESSION_SCOPE, MAIN_SESSION_DEFAULTS);
-  const modelsPending = useModelsPending(start);
+  const start = useSessionStart(MAIN_SESSION_SCOPE);
   const choose = useChooseMainSession();
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -143,7 +109,7 @@ function MainSessionSetup({
         <Button
           type="button"
           onClick={() => void startMain()}
-          disabled={starting || (created === null && (!start.ready || modelsPending))}
+          disabled={starting || (created === null && !start.ready)}
           data-testid="main-session-start"
         >
           {starting && <Loader2Icon className="size-4 animate-spin" aria-hidden />}
