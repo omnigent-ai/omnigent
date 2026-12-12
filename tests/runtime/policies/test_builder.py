@@ -2348,6 +2348,8 @@ class _UsagePageStore(SqlAlchemyConversationStore):
         self.decline_after_pages: int | None = None
         # Fail the next non-first page once, as when its cursor row is deleted.
         self.stale_cursor_once = False
+        # Runs once, after the next page is read: a change landing mid-read.
+        self.after_usage_page: Callable[[], None] | None = None
 
     def list_spawn_tree_usage_page(
         self, root_conversation_id: str, *, limit: int, after: str | None = None
@@ -2361,7 +2363,11 @@ class _UsagePageStore(SqlAlchemyConversationStore):
             self.stale_cursor_once = False
             raise StaleCursorError(after)
         rows = self.list_spawn_tree_usage(root_conversation_id, limit=1000).data
-        return paginate_in_memory(rows, lambda row: row.id, limit=limit, after=after, order="asc")
+        page = paginate_in_memory(rows, lambda row: row.id, limit=limit, after=after, order="asc")
+        if self.after_usage_page is not None:
+            hazard, self.after_usage_page = self.after_usage_page, None
+            hazard()
+        return page
 
     def list_conversations(self, *args: object, **kwargs: object) -> PagedList[Conversation]:
         if kwargs.get("root_conversation_id") is not None:
@@ -2491,6 +2497,135 @@ def test_session_usage_restarts_when_a_usage_page_cursor_goes_stale(
     assert len(store.cursors) == 4
     assert store.cursors[0] is None
     assert store.cursors[2] is None
+    assert store.full_tree_listings == 0
+
+
+def _subtree_budget_spec() -> AgentSpec:
+    """A spec whose policy makes the builder seed the per-node subtree usage."""
+    from omnigent.spec.types import FunctionPolicySpec, FunctionRef
+
+    return AgentSpec(
+        spec_version=1,
+        name="x",
+        guardrails=GuardrailsSpec(
+            policies=[
+                FunctionPolicySpec(
+                    name="subtree_budget",
+                    on=None,
+                    function=FunctionRef(
+                        path="omnigent.policies.builtins.cost.subagent_cost_budget",
+                        arguments={"max_cost_usd": 100.0},
+                    ),
+                )
+            ]
+        ),
+    )
+
+
+@pytest.mark.parametrize("decline_after_pages", [None, 0, 1], ids=["served", "declined", "midway"])
+def test_build_takes_its_sums_from_the_stores_usage_read(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, decline_after_pages: int | None
+) -> None:
+    """
+    An engine built over a store's usage read equals one built from full rows.
+
+    Both usage seeds, the labels, and the approval inherited from the root
+    match for every member, and no full-row tree listing runs. A store that
+    declines, at once or partway, gets the full-row listing instead.
+    """
+    from omnigent.policies.schema import SESSION_COST_ASK_APPROVED_STATE_KEY
+    from omnigent.runtime.policies import builder as builder_mod
+
+    monkeypatch.setattr(builder_mod, "_SUBTREE_USAGE_PAGE_SIZE", 3)
+    store = _UsagePageStore(db_uri)
+    members = _seed_usage_page_tree(store)
+    store.set_session_state(members[0].id, {SESSION_COST_ASK_APPROVED_STATE_KEY: 9.99})
+    store.set_labels(members[1].id, {"guard": "tripped"})
+    store.update_conversation(members[3].id, archived=True)
+    store.decline_after_pages = decline_after_pages
+    full_rows = SqlAlchemyConversationStore(db_uri)
+
+    for conv in members:
+        store.cursors.clear()
+        engine, expected = (
+            build_policy_engine(
+                spec=_subtree_budget_spec(), conversation_id=conv.id, conversation_store=each
+            )
+            for each in (store, full_rows)
+        )
+        assert engine.usage == expected.usage
+        assert engine._subtree_usage == expected._subtree_usage
+        assert engine._subtree_usage is not None
+        assert engine.labels == expected.labels
+        assert engine.session_state == expected.session_state
+    assert (store.full_tree_listings == 0) is (decline_after_pages is None)
+
+
+@pytest.mark.parametrize("preloaded", [True, False], ids=["preload", "no-preload"])
+@pytest.mark.parametrize("hazard", ["write", "switch", "delete", "move"])
+def test_build_over_a_usage_read_decides_from_rows_read_after_the_tree(
+    db_uri: str, preloaded: bool, hazard: str
+) -> None:
+    """
+    A usage read carries no full rows, so the builder reads its own afterwards.
+
+    A change landing during the tree read must reach the engine (a label
+    write) or fail closed (an agent switch, a delete, a recreation under
+    another root), as it does when the row comes from a full-row tree.
+    """
+    import asyncio
+
+    from omnigent.errors import OmnigentError
+
+    agent_a = "2" * 32
+    store = _UsagePageStore(db_uri)
+    root = store.create_conversation(agent_id=agent_a)
+    child = store.create_conversation(
+        kind="sub_agent",
+        parent_conversation_id=root.id,
+        title=_sub_agent_title(),
+        agent_id=agent_a,
+    )
+    row = store.get_conversation(child.id)
+    refusal = {
+        "switch": "no longer resolves to agent",
+        "delete": "disappeared",
+        "move": "moved after its spawn tree",
+    }.get(hazard)
+
+    def _apply() -> None:
+        if hazard == "write":
+            store.set_labels(child.id, {"guard": "tripped"})
+        elif hazard == "switch":
+            _rebind(store, child.id, uuid.uuid4().hex)
+        else:
+            asyncio.run(store.delete_conversation(child.id))
+        if hazard == "move":
+            other_root = store.create_conversation(agent_id=agent_a)
+            store.create_conversation(
+                conversation_id=child.id,
+                kind="sub_agent",
+                parent_conversation_id=other_root.id,
+                title=_sub_agent_title(),
+                agent_id=agent_a,
+            )
+
+    store.after_usage_page = _apply
+
+    def _build() -> object:
+        return build_policy_engine(
+            spec=AgentSpec(spec_version=1, name="x"),
+            conversation_id=child.id,
+            conversation_store=store,
+            conversation=row if preloaded else None,
+            expected_agent_id=agent_a,
+        )
+
+    if refusal is None:
+        assert _build().labels.get("guard") == "tripped"  # type: ignore[attr-defined]
+    else:
+        with pytest.raises(OmnigentError, match=refusal):
+            _build()
     assert store.full_tree_listings == 0
 
 

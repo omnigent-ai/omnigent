@@ -701,16 +701,16 @@ def build_policy_engine(
     # Deriving the root from the pre-refresh row while taking rows from a
     # corrected tree was the defect: a conversation deleted and recreated under
     # another root seeded the OLD tree's spend.
-    verified = (
-        load_verified_session_tree(
-            conversation_id,
-            conversation_store,
-            conv.root_conversation_id if conv is not None else None,
-        )
+    # ``usage_tree`` feeds the sums. ``tree`` holds full rows only when the store
+    # has no usage read; otherwise it is empty and the two rows this function
+    # decides from are read below, after the tree.
+    verified, usage_tree = (
+        _load_engine_tree(conversation_id, conversation_store, conv.root_conversation_id)
         if conv is not None
-        else VerifiedSessionTree([], conversation_id, False)
+        else (VerifiedSessionTree([], conversation_id, False), [])
     )
     tree = verified.rows
+    usage_only = usage_tree is not tree
     root_conversation_id = verified.root_conversation_id
     db_default_policy_specs = _load_default_policy_specs(policy_store)
     admin_policy_specs: list[PolicySpec] = db_default_policy_specs + list(default_policies or [])
@@ -754,6 +754,15 @@ def build_policy_engine(
             raise OmnigentError(
                 f"Conversation {conversation_id!r} disappeared while building its "
                 f"policy engine; refusing to authorize from a stale snapshot.",
+                code=ErrorCode.CONFLICT,
+            )
+        if usage_only and fresh_self.root_conversation_id != root_conversation_id:
+            # A full-row tree supplies this row from the verified tree itself.
+            # Read after a usage-only tree, it can have been recreated under
+            # another root since: its state must not gate against this tree's sums.
+            raise OmnigentError(
+                f"Conversation {conversation_id!r} moved after its spawn tree was "
+                f"read; refusing to authorize against another tree's usage.",
                 code=ErrorCode.CONFLICT,
             )
         conv = fresh_self
@@ -869,7 +878,7 @@ def build_policy_engine(
     # (including the empty seed when the root row is missing) this
     # preserves while reusing the single tree load.
     initial_usage = (
-        _normalize_usage_for_engine(_sum_subtree_usage(tree, root_conversation_id))
+        _normalize_usage_for_engine(_sum_subtree_usage(usage_tree, root_conversation_id))
         if conv is not None and root_conv is not None
         else {}
     )
@@ -879,7 +888,7 @@ def build_policy_engine(
     initial_subtree_usage: dict[str, float] | None = None
     if _needs_subtree_usage(all_policy_specs):
         initial_subtree_usage = (
-            _normalize_usage_for_engine(_sum_subtree_usage(tree, conversation_id))
+            _normalize_usage_for_engine(_sum_subtree_usage(usage_tree, conversation_id))
             if conv is not None
             else {}
         )
@@ -1546,6 +1555,60 @@ def load_verified_session_tree(
         conversation_id, conversation_store, root_conversation_id, _load_tree_pages
     )
     return VerifiedSessionTree(rows, root, paged)
+
+
+class _UsageReadDeclined(Exception):
+    """The store has no usage read for the tree being loaded."""
+
+
+def _require_tree_usage_pages(
+    root_conversation_id: str,
+    conversation_store: ConversationStore,
+) -> tuple[list[SpawnTreeUsage], bool]:
+    """
+    Page a tree through the store's usage read, raising when it declines.
+
+    :param root_conversation_id: The tree's root conversation id.
+    :param conversation_store: Store to read from.
+    :returns: ``(rows, paged)`` as :func:`_load_tree_pages` returns them.
+    :raises _UsageReadDeclined: If the store has no usage read for this tree.
+    """
+    loaded = _read_tree_usage_pages(root_conversation_id, conversation_store)
+    if loaded is None:
+        raise _UsageReadDeclined
+    return loaded
+
+
+def _load_engine_tree(
+    conversation_id: str,
+    conversation_store: ConversationStore,
+    root_conversation_id: str,
+) -> tuple[VerifiedSessionTree, Sequence[Conversation | SpawnTreeUsage]]:
+    """
+    Load the spawn tree a policy engine sums, as narrowly as the store allows.
+
+    The engine needs every member's usage but only two full rows (the
+    conversation and its root). A store with a usage read supplies the
+    members without hydrating them; any other store lists full rows, exactly
+    as :func:`load_verified_session_tree` does.
+
+    :param conversation_id: The conversation the engine is built for.
+    :param conversation_store: Store to read from.
+    :param root_conversation_id: Caller-supplied root, treated as a hint.
+    :returns: ``(verified, usage_tree)``. With a usage read, ``verified.rows``
+        is empty and ``usage_tree`` holds the members; otherwise both are the
+        same list of full rows.
+    """
+    try:
+        usage_rows, root, paged = _load_verified_tree(
+            conversation_id, conversation_store, root_conversation_id, _require_tree_usage_pages
+        )
+    except _UsageReadDeclined:
+        verified = load_verified_session_tree(
+            conversation_id, conversation_store, root_conversation_id
+        )
+        return verified, verified.rows
+    return VerifiedSessionTree([], root, paged), usage_rows
 
 
 _TreeRow = TypeVar("_TreeRow", Conversation, SpawnTreeUsage)
