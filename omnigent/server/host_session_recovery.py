@@ -198,8 +198,10 @@ class HostSessionRecoverer:
         # Saved-input service and app, used to drain queued input after a runner restart.
         self.startup_inputs = startup_inputs
         self.app = app
-        # Host id -> (its current connection, queued session id -> (state, launch time)).
-        self._queued_restarts: dict[str, tuple[HostConnection, dict[str, tuple[str, int]]]] = {}
+        # Host id -> (its current connection, queued session id -> (state, launch time, detail)).
+        self._queued_restarts: dict[
+            str, tuple[HostConnection, dict[str, tuple[str, int, str]]]
+        ] = {}
         self._retirement_tasks: set[asyncio.Task[None]] = set()
         self._validate_prompt(recovery_prompt)
         for config in sandbox_config.configs if sandbox_config is not None else ():
@@ -537,23 +539,36 @@ class HostSessionRecoverer:
             if attempt.attempts >= MAX_RECOVERY_ATTEMPTS:
                 await self._fail(conv, retry, f"Automatic session recovery stopped: {exc}")
 
-    def _queued_restart_states(self, connection: HostConnection) -> dict[str, tuple[str, int]]:
-        """Restart states with launch times for this connection; a replacement starts over."""
+    def _queued_restart_states(
+        self, connection: HostConnection
+    ) -> dict[str, tuple[str, int, str]]:
+        """Restart states for this connection; a new connection starts over."""
         entry = self._queued_restarts.get(connection.host_id)
         if entry is None or entry[0] is not connection:
             entry = (connection, {})
             self._queued_restarts[connection.host_id] = entry
         return entry[1]
 
-    @staticmethod
     async def _report_queued_restart_failure(
-        startup: ManagedStartupInputs, session_id: str, detail: str
+        self,
+        states: dict[str, tuple[str, int, str]],
+        startup: ManagedStartupInputs,
+        session_id: str,
+        launched_at: int,
+        detail: str,
     ) -> None:
-        await startup.report_failure(
-            session_id,
-            "queued_relaunch",
-            f"The agent could not restart on its host: {detail[:1000]}",
-        )
+        """Mark the report pending, then failed once it lands. A failure retries the report."""
+        states[session_id] = ("report_pending", launched_at, detail)
+        try:
+            await startup.report_failure(
+                session_id,
+                "queued_relaunch",
+                f"The agent could not restart on its host: {detail[:1000]}",
+            )
+        except Exception:
+            _logger.exception("Could not report failed queued restart for session=%s", session_id)
+            return
+        states[session_id] = ("failed", launched_at, detail)
 
     async def _restart_for_queued_input(
         self,
@@ -565,8 +580,8 @@ class HostSessionRecoverer:
     ) -> None:
         """Queued input is the next turn: restart its runner once per connection, then drain.
 
-        The launch is not awaited: a later pass drains once the runner is online, or reports
-        the launch failed once the attempt window has passed.
+        The pass doesn't wait for the runner to come online: a later pass drains once it is
+        online, or reports the failure once the attempt window has passed.
         """
         from omnigent.server.routes.sessions import _launch_runner_on_host
 
@@ -580,34 +595,35 @@ class HostSessionRecoverer:
             return
         states = self._queued_restart_states(connection)
         if session_id in states:
-            state, launched_at = states[session_id]
-            if state != "relaunched":
-                return
-            if conv.runner_id and self.runners.runner_is_online(conv.runner_id):
-                states[session_id] = ("drained", launched_at)
-                await startup.deliver_pending(self.app, session_id, conv)
-            elif now_epoch() - launched_at > RECOVERY_ATTEMPT_S:
-                states[session_id] = ("failed", launched_at)
+            state, launched_at, detail = states[session_id]
+            if state == "report_pending":
                 await self._report_queued_restart_failure(
-                    startup, session_id, "the runner did not come online"
+                    states, startup, session_id, launched_at, detail
                 )
+            elif state == "relaunched":
+                if conv.runner_id and self.runners.runner_is_online(conv.runner_id):
+                    states[session_id] = ("drained", launched_at, "")
+                    await startup.deliver_pending(self.app, session_id, conv)
+                elif now_epoch() - launched_at > RECOVERY_ATTEMPT_S:
+                    await self._report_queued_restart_failure(
+                        states, startup, session_id, launched_at, "the runner did not come online"
+                    )
             return
         now = now_epoch()
         if conv.runner_id and self.runners.runner_is_online(conv.runner_id):
-            states[session_id] = ("drained", now)
+            states[session_id] = ("drained", now, "")
             await startup.deliver_pending(self.app, session_id, conv)
             return
         if conv.runner_id in live_runners or runner_seen_is_fresh(conv.runner_last_seen):
             return
-        states[session_id] = ("relaunched", now)
+        states[session_id] = ("relaunched", now, "")
         try:
             launch = await _launch_runner_on_host(conv, self.store, self.hosts, connection)
             if launch.error or launch.error_code:
                 raise RuntimeError(launch.error or launch.error_code)
         except Exception as exc:  # noqa: BLE001 — any failed launch is reported once, never retried.
-            states[session_id] = ("failed", now)
             await self._report_queued_restart_failure(
-                startup, session_id, str(exc) or "the host refused the launch"
+                states, startup, session_id, now, str(exc) or "the host refused the launch"
             )
 
     async def _continue(

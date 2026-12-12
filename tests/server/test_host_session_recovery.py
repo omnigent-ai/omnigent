@@ -1195,3 +1195,35 @@ async def test_failed_queued_restart_is_reported_once_and_not_retried(
         recovery.initializer.initialize.assert_not_awaited()
     finally:
         await restarted.inputs.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_failed_restart_report_is_retried_without_relaunching(
+    recovery: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    queued_input(recovery.store, recovery.conv.id)
+    restarted = restart_server(recovery, monkeypatch)
+    recovery.launch.side_effect = RuntimeError("host refused the launch")
+    append = recovery.store.append
+    report_writes: list[str] = []
+
+    def append_failing_once_for_report(
+        session_id: str, items: Any, *args: Any, **kwargs: Any
+    ) -> Any:
+        if any(item.type == "error" for item in items) and not report_writes:
+            report_writes.append(session_id)
+            raise RuntimeError("store unavailable")
+        return append(session_id, items, *args, **kwargs)
+
+    recovery.store.append = append_failing_once_for_report
+    try:
+        await restarted.service.recover(recovery.connection, [])
+        assert recovery.publish_status.call_count == 0
+        await restarted.service.recover(recovery.connection, [])
+        await restarted.service.recover(recovery.connection, [])
+        recovery.launch.assert_awaited_once()
+        assert len(report_writes) == 1
+        assert recovery.publish_status.call_count == 1
+        assert recovery.publish_status.call_args.args[1] == "failed"
+    finally:
+        await restarted.inputs.shutdown()
