@@ -1083,6 +1083,7 @@ describe("omnigent SDK runtime", () => {
         result: { id: "card-9", version: "1", value: { title: "New" } },
       });
       await write;
+      await vi.advanceTimersByTimeAsync(0);
       const settled = snapshots.at(-1);
       expect(settled?.items.map((item) => item.id)).toEqual(["card-9", "a"]);
       expect(settled?.pending).toEqual([]);
@@ -1128,6 +1129,7 @@ describe("omnigent SDK runtime", () => {
         result: { id: "card-9", version: "2", value: { title: "Edited" } },
       });
       await outcomes;
+      await vi.advanceTimersByTimeAsync(0);
       expect(snapshots.at(-1)?.items.map((item) => [item.id, item.version])).toEqual([
         ["card-9", "2"],
         ["a", "1"],
@@ -1161,6 +1163,7 @@ describe("omnigent SDK runtime", () => {
 
       answerLast("data.v1.delete", { ok: true, result: { id: "card-9", version: "2" } });
       await outcomes;
+      await vi.advanceTimersByTimeAsync(0);
       expect(snapshots.at(-1)?.items.map((item) => item.id)).toEqual(["a"]);
     });
 
@@ -1286,6 +1289,7 @@ describe("omnigent SDK runtime", () => {
         },
       });
       await write;
+      await vi.advanceTimersByTimeAsync(0);
       expect(snapshots.at(-1)?.items[0]?.version).toBe("4");
     });
 
@@ -1317,7 +1321,27 @@ describe("omnigent SDK runtime", () => {
       expect(ids()).toEqual(["a"]);
       answerLast("data.v1.delete", { ok: true, result: { id: "card-9", version: "2" } });
       await outcomes;
+      await vi.advanceTimersByTimeAsync(0);
       expect(ids()).toEqual(["a"]);
+    });
+
+    it("answers the caller before a watch shows the settled record", async () => {
+      await pushEvent({ event: "space.push", live: true });
+      client.data.collection("cards").watch((snapshot) => snapshots.push(snapshot));
+      answerLatestList([]);
+      await vi.advanceTimersByTimeAsync(0);
+
+      const write = client.data.collection("cards").create({ title: "New" });
+      let watchedBeforeAnswer: boolean | null = null;
+      write.then(() => {
+        watchedBeforeAnswer = (snapshots.at(-1)?.items ?? []).some((item) => item.id === "card-9");
+      });
+      answerLast("data.v1.create", { ok: true, result: { id: "card-9", version: "1", value: {} } });
+      await write;
+      expect(watchedBeforeAnswer).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(0);
+      expect(snapshots.at(-1)?.items.map((item) => item.id)).toEqual(["card-9"]);
     });
 
     it("never shows a pending create in items, so a typed listener reading each version is safe", async () => {
@@ -1336,6 +1360,7 @@ describe("omnigent SDK runtime", () => {
       expect(seen.at(-1)?.pending).toHaveLength(1);
       answerLast("data.v1.create", { ok: true, result: { id: "card-9", version: "1", value: {} } });
       await write;
+      await vi.advanceTimersByTimeAsync(0);
       expect(seen.at(-1)?.pending).toEqual([]);
     });
 
@@ -1364,6 +1389,7 @@ describe("omnigent SDK runtime", () => {
         result: { id: "card-9", version: "2", value: { title: "Edited" } },
       });
       await outcomes;
+      await vi.advanceTimersByTimeAsync(0);
       expect(snapshots.at(-1)?.pending).toEqual([]);
       expect(snapshots.at(-1)?.items.map((item) => [item.id, item.version])).toEqual([
         ["card-9", "2"],

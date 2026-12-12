@@ -981,7 +981,10 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
       }
       done.resolve(result);
       var settled = write.kind === 'delete' ? { kind: 'delete', id: write.id } : { kind: write.kind, id: write.kind === 'create' ? result.id : write.id, item: result, settled: true };
-      settleOptimistic(name, write, settled);
+      // Watches show the answer after the caller has it, so the caller can act on it before a watch does.
+      setTimeout(function () {
+        settleOptimistic(name, write, settled);
+      }, 0);
       return afterOwnWrite(name)(result);
     }, function (error) {
       if (writeChains.get(key) === write) {
