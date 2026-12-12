@@ -2571,7 +2571,8 @@ async def _require_scheduled_harness_allowed(
         if conversation is not None and harness_override is None
         else harness_override
     )
-    if effective_override == "auto":
+    routes_auto = effective_override == "auto"
+    if routes_auto:
         from omnigent.server.server_config import _normalize_harness_id
         from omnigent.server.smart_routing import _AUTO_ROUTING_HARNESSES
 
@@ -2580,10 +2581,19 @@ async def _require_scheduled_harness_allowed(
                 "No harness allowed on this server is available for auto harness selection",
                 error_code="harness_not_allowed",
             )
-        return
+        # Runner initialization launches the declared harness before routing runs,
+        # so it must be allowed too.
+        effective_override = None
     resolved: str | None = None
     if conversation is not None and getattr(conversation, "agent_id", None) is not None:
-        resolved = await asyncio.to_thread(_resolve_harness, conversation)
+        import dataclasses
+
+        resolved = await asyncio.to_thread(
+            _resolve_harness,
+            dataclasses.replace(conversation, harness_override=None)
+            if routes_auto
+            else conversation,
+        )
     if resolved is None and effective_override:
         resolved = effective_override
     if resolved is None:

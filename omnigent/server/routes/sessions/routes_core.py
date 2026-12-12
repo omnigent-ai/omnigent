@@ -6275,23 +6275,23 @@ def register_core_routes(
                         "No harness allowed on this server is available for auto harness selection",
                         code=ErrorCode.INVALID_INPUT,
                     )
-            else:
-                from omnigent.runtime import get_agent_cache
-                from omnigent.server.routes._sessions.orchestration import (
-                    _create_resolved_harness,
-                )
+            from omnigent.runtime import get_agent_cache
+            from omnigent.server.routes._sessions.orchestration import (
+                _create_resolved_harness,
+            )
 
-                fork_harness = (
-                    continuation_harness
-                    or fork_harness_override
-                    or await asyncio.to_thread(
-                        _create_resolved_harness,
-                        base_agent,
-                        None,
-                        agent_cache or get_agent_cache(),
-                    )
+            # An ``auto`` fork launches its declared harness until routing picks one.
+            fork_harness = (
+                (continuation_harness if continuation_harness != "auto" else None)
+                or (fork_harness_override if fork_harness_override != "auto" else None)
+                or await asyncio.to_thread(
+                    _create_resolved_harness,
+                    base_agent,
+                    None,
+                    agent_cache or get_agent_cache(),
                 )
-                require_harness_allowed(request, fork_harness)
+            )
+            require_harness_allowed(request, fork_harness)
 
         if role_target_spec is not None and copy_model_settings:
             from omnigent.factory.agent_rules import require_spec_keeps_approval

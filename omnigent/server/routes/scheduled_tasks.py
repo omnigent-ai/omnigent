@@ -861,7 +861,8 @@ async def _require_scheduled_request_harness_allowed(
         if conversation is not None and harness_override is None
         else harness_override
     )
-    if effective_override == "auto":
+    routes_auto = effective_override == "auto"
+    if routes_auto:
         from omnigent.server.smart_routing import _AUTO_ROUTING_HARNESSES
 
         if not any(_normalize_harness_id(h) in allowed for h in _AUTO_ROUTING_HARNESSES):
@@ -869,10 +870,19 @@ async def _require_scheduled_request_harness_allowed(
                 "No harness allowed on this server is available for auto harness selection",
                 code=ErrorCode.INVALID_INPUT,
             )
-        return
+        # Runner initialization launches the declared harness before routing runs,
+        # so it must be allowed too.
+        effective_override = None
     resolved: str | None = None
     if conversation is not None and getattr(conversation, "agent_id", None) is not None:
-        resolved = await asyncio.to_thread(_resolve_harness, conversation)
+        import dataclasses
+
+        resolved = await asyncio.to_thread(
+            _resolve_harness,
+            dataclasses.replace(conversation, harness_override=None)
+            if routes_auto
+            else conversation,
+        )
     if resolved is None:
         resolved = (
             await asyncio.to_thread(
@@ -999,6 +1009,9 @@ def create_scheduled_tasks_router(
         if resolve_allowed_harnesses(request) is not None:
             continued_conv: Conversation | None = None
             if continued_session_id is not None:
+                # Scope first, so a session outside a scoped token's reach stays a
+                # masked 404 instead of revealing its harness through a policy error.
+                await require_session_scope(request, continued_session_id)
                 if permission_store is not None and not await asyncio.to_thread(
                     permission_store.check_access, owner, continued_session_id, LEVEL_OWNER
                 ):

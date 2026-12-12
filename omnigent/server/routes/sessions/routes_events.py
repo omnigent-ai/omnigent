@@ -1672,10 +1672,12 @@ def register_events_routes(
         """Refuse an event for a harness the deployment's ``allowed_harnesses`` excludes.
 
         Runs right after authorization, before any branch can resume a side chat,
-        wake or initialize a runner, or forward to one. A Codex side chat is also
-        checked against the parent whose runtime a resume relaunches. Returns the
-        session's declared harness when it resolved one, so later checks reuse it;
-        ``None`` when no allowlist is active or the session routes ``auto``.
+        wake or initialize a runner, or forward to one. An ``auto`` session needs an
+        allowed routing candidate and an allowed declared harness, because runner
+        initialization launches the declared one before routing runs. A Codex side
+        chat is also checked against the parent whose runtime a resume relaunches.
+        Returns the session's declared harness (ignoring an ``auto`` override) so
+        later checks reuse it, or ``None`` when no allowlist is active.
         """
         from omnigent.server.server_config import (
             _normalize_harness_id,
@@ -1690,17 +1692,22 @@ def register_events_routes(
             return None
 
         async def _check(target: Conversation) -> str | None:
+            import dataclasses
+
             require_wrapper_label_allowed(allowed, target.labels)
-            if target.harness_override == "auto":
-                if not any(_normalize_harness_id(h) in allowed for h in _AUTO_ROUTING_HARNESSES):
-                    raise OmnigentError(
-                        "No harness allowed on this server is available for auto harness "
-                        "selection",
-                        code=ErrorCode.INVALID_INPUT,
-                    )
-                return None
+            routes_auto = target.harness_override == "auto"
+            if routes_auto and not any(
+                _normalize_harness_id(h) in allowed for h in _AUTO_ROUTING_HARNESSES
+            ):
+                raise OmnigentError(
+                    "No harness allowed on this server is available for auto harness selection",
+                    code=ErrorCode.INVALID_INPUT,
+                )
             harness = await asyncio.to_thread(
-                _resolve_harness, target, agent_store=agent_store, agent_cache=agent_cache
+                _resolve_harness,
+                dataclasses.replace(target, harness_override=None) if routes_auto else target,
+                agent_store=agent_store,
+                agent_cache=agent_cache,
             )
             require_harness_in_allowlist(allowed, harness)
             return harness
@@ -2018,7 +2025,7 @@ def register_events_routes(
             body.type == _COMPACT_TYPE
             and (
                 admitted_harness
-                if admitted_harness is not None
+                if admitted_harness is not None and conv.harness_override != "auto"
                 else await asyncio.to_thread(
                     _resolve_harness, conv, agent_store=agent_store, agent_cache=agent_cache
                 )
@@ -4763,22 +4770,6 @@ def register_events_routes(
                     f"Session {session_id!r} has no agent; cannot run slash command",
                     code=ErrorCode.INVALID_INPUT,
                 )
-            from omnigent.server.server_config import (
-                require_harness_in_allowlist,
-                resolve_allowed_harnesses,
-            )
-
-            allowed = resolve_allowed_harnesses(request)
-            if allowed is not None and conv.harness_override == "auto":
-                import dataclasses
-
-                fallback_harness = await asyncio.to_thread(
-                    _resolve_harness,
-                    dataclasses.replace(conv, harness_override=None),
-                    agent_store=agent_store,
-                    agent_cache=agent_cache,
-                )
-                require_harness_in_allowlist(allowed, fallback_harness)
             if runner_router is not None:
                 await asyncio.to_thread(runner_router.require_runtime_support, conv)
             item_id = await _dispatch_skill_slash_command_to_runner(

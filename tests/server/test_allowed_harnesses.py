@@ -1093,7 +1093,11 @@ async def test_put_session_agent_enforces_effective_harness(tmp_path: Path) -> N
 async def test_patch_continuing_scheduled_task_preserves_unresolved_auto_session(
     tmp_path: Path,
 ) -> None:
-    """PATCH /v1/scheduled-tasks/{id} accepts switching between unresolved auto sessions."""
+    """PATCH /v1/scheduled-tasks/{id} accepts switching between unresolved auto sessions.
+
+    Both the routing candidate (codex) and the agent's declared harness
+    (claude-sdk) are allowed, as an ``auto`` session needs.
+    """
     from omnigent.stores.scheduled_task_store.sqlalchemy_store import (
         SqlAlchemyScheduledTaskStore,
     )
@@ -1121,7 +1125,7 @@ async def test_patch_continuing_scheduled_task_preserves_unresolved_auto_session
         scheduled_task_store=task_store,
         automations=True,
         default_agents_seeded=True,
-        allowed_harnesses=["codex"],
+        allowed_harnesses=["claude-sdk", "codex"],
         server_config={},
     )
     polly = agent_store.get_by_name("polly")
@@ -2106,3 +2110,175 @@ async def test_tightened_policy_refuses_closed_side_chat_retry_before_resume(
         assert runner_lookups == []
         child_after = store.get_conversation(child.id)
         assert child_after is not None and child_after.labels == child.labels
+
+
+async def test_auto_session_needs_its_declared_harness_allowed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An ``auto`` session needs its declared harness allowed, not only a routing candidate.
+
+    Runner initialization launches the declared harness before routing runs, so
+    an allowed candidate alone must not admit the session.
+    """
+    from omnigent.runtime import get_agent_cache, get_agent_store, get_conversation_store
+    from omnigent.server.routes.sessions import routes_events
+    from omnigent.server.scheduled.fire import (
+        FireDeps,
+        _CannotLaunchScheduledFire,
+        _require_scheduled_harness_allowed,
+    )
+
+    state: dict[str, Any] = {"allowed": None}
+    app = _build_app(tmp_path, allowed_harnesses=lambda: state["allowed"])
+    runner_lookups: list[str] = []
+    initializations: list[str] = []
+
+    async def _recording_get_runner_client(session_id: str, *_a: Any, **_kw: Any) -> Any:
+        runner_lookups.append(session_id)
+        return None
+
+    real_init = routes_events._ensure_runner_session_initialized
+
+    async def _spy_init(*args: Any, **kwargs: Any) -> Any:
+        initializations.append("init")
+        return await real_init(*args, **kwargs)
+
+    monkeypatch.setattr(routes_events, "_get_runner_client", _recording_get_runner_client)
+    monkeypatch.setattr(routes_events, "_ensure_runner_session_initialized", _spy_init)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        agents = {a["name"]: a["id"] for a in (await client.get("/v1/agents")).json()["data"]}
+        # Created while unrestricted: polly declares claude-sdk and routes auto.
+        created = await client.post(
+            "/v1/sessions",
+            json={"agent_id": agents["polly"], "harness_override": "auto", "title": "auto"},
+        )
+        assert created.status_code == 201, created.text
+        sid = created.json()["id"]
+
+        # codex is an allowed routing candidate; the declared claude-sdk is not.
+        state["allowed"] = ["codex"]
+        denied_create = await client.post(
+            "/v1/sessions",
+            json={"agent_id": agents["polly"], "harness_override": "auto", "title": "auto-2"},
+        )
+        assert denied_create.status_code == 400, denied_create.text
+        assert "claude-sdk" in denied_create.text
+
+        items_before = get_conversation_store().list_items(sid).data
+        runner_lookups.clear()
+        initializations.clear()
+        message = await client.post(
+            f"/v1/sessions/{sid}/events",
+            json={
+                "type": "message",
+                "data": {"role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+            },
+        )
+        assert message.status_code == 400, message.text
+        assert "claude-sdk" in message.text
+        assert runner_lookups == []
+        assert initializations == []
+        assert get_conversation_store().list_items(sid).data == items_before
+
+        # A continuing automation's fire applies the same rule.
+        conv = get_conversation_store().get_conversation(sid)
+        assert conv is not None and conv.harness_override == "auto"
+        fire_deps = FireDeps(
+            scheduled_task_store=None,  # type: ignore[arg-type]
+            agent_store=get_agent_store(),
+            conversation_store=get_conversation_store(),
+            permission_store=None,
+            host_store=None,
+            host_registry=None,
+            agent_cache=get_agent_cache(),
+            file_store=None,  # type: ignore[arg-type]
+            artifact_store=None,  # type: ignore[arg-type]
+            app_state=app.state,
+        )
+        with pytest.raises(_CannotLaunchScheduledFire) as exc:
+            await _require_scheduled_harness_allowed(fire_deps, None, conversation=conv)
+        assert exc.value.error_code == "harness_not_allowed"
+
+        # With the declared harness allowed as well, the auto session is admitted.
+        state["allowed"] = ["claude-sdk", "codex"]
+        await _require_scheduled_harness_allowed(fire_deps, None, conversation=conv)
+
+
+async def test_patch_checks_continuation_scope_before_reading_its_harness(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PATCH refuses an out-of-scope continuation target with the masked 404, not a harness 400."""
+    from omnigent.errors import ErrorCode, OmnigentError
+    from omnigent.server.routes import scheduled_tasks
+    from omnigent.stores.scheduled_task_store.sqlalchemy_store import (
+        SqlAlchemyScheduledTaskStore,
+    )
+
+    db_uri = f"sqlite:///{tmp_path / 'chat.db'}"
+    agent_store = SqlAlchemyAgentStore(db_uri)
+    conversation_store = SqlAlchemyConversationStore(db_uri)
+    file_store = SqlAlchemyFileStore(db_uri)
+    task_store = SqlAlchemyScheduledTaskStore(db_uri)
+    artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
+    agent_cache = AgentCache(artifact_store=artifact_store, cache_dir=tmp_path / "cache")
+    _ensure_default_agents(agent_store, artifact_store, agent_cache)
+    init_runtime(
+        conversation_store=conversation_store,
+        agent_store=agent_store,
+        agent_cache=agent_cache,
+        file_store=file_store,
+    )
+    policy: dict[str, Any] = {"value": None}
+    app = create_app(
+        agent_store=agent_store,
+        conversation_store=conversation_store,
+        file_store=file_store,
+        artifact_store=artifact_store,
+        agent_cache=agent_cache,
+        scheduled_task_store=task_store,
+        automations=True,
+        default_agents_seeded=True,
+        allowed_harnesses=lambda: policy["value"],
+        server_config={},
+    )
+    out_of_scope: set[str] = set()
+
+    async def _scope(_request: Any, session_id: str, *_a: Any, **_kw: Any) -> None:
+        if session_id in out_of_scope:
+            raise OmnigentError("Session not found", code=ErrorCode.NOT_FOUND)
+
+    monkeypatch.setattr(scheduled_tasks, "require_session_scope", _scope)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        agents = {a["name"]: a["id"] for a in (await client.get("/v1/agents")).json()["data"]}
+        in_scope = await client.post(
+            "/v1/sessions", json={"agent_id": agents["codex-native-ui"], "title": "in"}
+        )
+        hidden = await client.post(
+            "/v1/sessions", json={"agent_id": agents["cursor-native-ui"], "title": "hidden"}
+        )
+        assert in_scope.status_code == 201 and hidden.status_code == 201
+        hidden_id = hidden.json()["id"]
+        created = await client.post(
+            "/v1/scheduled-tasks",
+            json={
+                "name": "continue-in-scope",
+                "prompt": "ping",
+                "rrule": "FREQ=DAILY;BYHOUR=9;BYMINUTE=0",
+                "agent_id": agents["codex-native-ui"],
+                "session_mode": "continue",
+                "session_id": in_scope.json()["id"],
+            },
+        )
+        assert created.status_code in (200, 201), created.text
+        task_id = created.json()["id"]
+
+        policy["value"] = ["codex-native"]
+        out_of_scope.add(hidden_id)
+        patched = await client.patch(
+            f"/v1/scheduled-tasks/{task_id}",
+            json={"session_id": hidden_id, "agent_id": agents["cursor-native-ui"]},
+        )
+        assert patched.status_code == 404, patched.text
+        assert "cursor" not in patched.text

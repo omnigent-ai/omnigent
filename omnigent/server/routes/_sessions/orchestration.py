@@ -8921,6 +8921,7 @@ async def _preflight_auto_harness(
     *,
     allowed_harnesses: frozenset[str],
     host_store: HostStore | None = None,
+    known_fallback_harness: str | None = None,
 ) -> tuple[
     Conversation,
     tuple[str | None, str | None, dict[str, Any] | None, str | None] | None,
@@ -8949,8 +8950,12 @@ async def _preflight_auto_harness(
             "No harness allowed on this server is available for auto harness selection",
             code=ErrorCode.INVALID_INPUT,
         )
-    fallback_harness = await asyncio.to_thread(
-        _resolve_harness, dataclasses.replace(conv, harness_override=None)
+    fallback_harness = (
+        known_fallback_harness
+        if known_fallback_harness is not None
+        else await asyncio.to_thread(
+            _resolve_harness, dataclasses.replace(conv, harness_override=None)
+        )
     )
     auto_text = _extract_user_text_for_routing(body)
     if auto_text:
@@ -9088,6 +9093,7 @@ async def _forward_event_to_runner(
             runner_client,
             allowed_harnesses=allowed_harnesses,
             host_store=host_store,
+            known_fallback_harness=_declared_harness,
         )
 
     # Run controls wait for routing and a fresh guard before entering replayable history.
@@ -10178,14 +10184,22 @@ async def _dispatch_session_event_to_runner_impl(
         if allowed_harnesses is _UNSET_ALLOWED_HARNESSES
         else allowed_harnesses
     )
-    # Resolved once per dispatch (or passed in by a caller that already admitted
-    # it) and handed to _forward_event_to_runner's final check.
+    # The session's declared harness (ignoring an ``auto`` override), resolved once
+    # per dispatch or passed in by a caller that already admitted it. An ``auto``
+    # session's declared harness is checked too: native terminals and runner
+    # initialization launch it before routing runs.
     if effective_allowed_harnesses is not None:
+        import dataclasses
+
         require_wrapper_label_allowed(effective_allowed_harnesses, conv.labels)
-        if conv.harness_override != "auto":
-            if validated_declared_harness is None:
-                validated_declared_harness = await asyncio.to_thread(_resolve_harness, conv)
-            require_harness_in_allowlist(effective_allowed_harnesses, validated_declared_harness)
+        if validated_declared_harness is None:
+            validated_declared_harness = await asyncio.to_thread(
+                _resolve_harness,
+                dataclasses.replace(conv, harness_override=None)
+                if conv.harness_override == "auto"
+                else conv,
+            )
+        require_harness_in_allowlist(effective_allowed_harnesses, validated_declared_harness)
 
     if runner_router is not None:
         await asyncio.to_thread(runner_router.require_runtime_support, conv)
@@ -10591,6 +10605,7 @@ async def _dispatch_session_event_to_runner_impl(
             runner_client,
             allowed_harnesses=effective_allowed_harnesses,
             host_store=host_store,
+            known_fallback_harness=validated_declared_harness,
         )
     if startup_input is not None and not await startup_input.claim(
         conversation_store, session_id, conversation=conv
@@ -14601,13 +14616,15 @@ async def _create_session_from_existing_agent(
             and (_subagent_labels := _native_subagent_wrapper_labels_from_spec(selection_spec))
         ):
             require_wrapper_label_allowed(allowed_create, _subagent_labels)
-        if harness_override != "auto":
-            effective_harness = harness_override or (
-                effective_spec_harness(selection_spec, root_selection_spec)
-                if selection_spec is not None
-                else None
-            )
-            require_harness_in_allowlist(allowed_create, effective_harness)
+        # An ``auto`` session launches its declared harness until routing picks one.
+        effective_harness = (
+            harness_override
+            if harness_override is not None and harness_override != "auto"
+            else effective_spec_harness(selection_spec, root_selection_spec)
+            if selection_spec is not None
+            else None
+        )
+        require_harness_in_allowlist(allowed_create, effective_harness)
 
     # Inherit runner affinity from the parent session so the child
     # is assigned to the same runner (sub-agent co-location).
