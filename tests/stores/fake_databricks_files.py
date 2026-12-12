@@ -108,6 +108,9 @@ class FakeDatabricksFiles:
         self._lock = threading.RLock()
         self._calls: list[str] = []
         self._upload_conflict_raises = upload_conflict_raises
+        # How many listing entries callers have consumed, so a test can assert
+        # a bounded step never drains an unbounded iterator.
+        self._listed_entries = 0
         # Gates a test sets to stall calls on a path: (substring, arrived, resume).
         self._gates: list[tuple[str, threading.Event, threading.Event]] = []
 
@@ -115,9 +118,15 @@ class FakeDatabricksFiles:
     def calls(self) -> list[str]:
         return list(self._calls)
 
+    @property
+    def listed_entries(self) -> int:
+        """How many listing entries callers have consumed so far."""
+        return self._listed_entries
+
     def reset_calls(self) -> None:
-        """Forget the call log; the tree stays."""
+        """Forget the call log and the listing counter; the tree stays."""
         self._calls.clear()
+        self._listed_entries = 0
 
     def gate_calls(
         self, path_substring: str, *, count: int = 1
@@ -270,6 +279,7 @@ class FakeDatabricksFiles:
 
         def iterate() -> Iterator[_DirectoryEntry]:
             for path, entry in listed:
+                self._listed_entries += 1
                 yield _DirectoryEntry(
                     name=path.rsplit("/", 1)[-1],
                     path=path,

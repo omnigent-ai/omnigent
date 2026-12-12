@@ -3,16 +3,19 @@
 The interim store for a server deployed as a Databricks App, which runs on
 Lakebase and a UC volume and has no shared file system for the local store.
 A database-backed store may replace it; until then this one serves Spaces
-there with no schema change. Read speed is addressed separately by the owner
-cache (#17434): this store only has to be correct underneath it and cheap
-enough for the uncached paths.
+there with no schema change. Read speed is addressed separately by a
+forthcoming owner-side cache: this store only has to be correct underneath
+it and cheap enough for the uncached paths.
 
 ## Deletion: hide, then clean up
 
 The Files API has no rename, so a deletion cannot move a tree out of sight.
-Instead every deletable directory has a *generation pointer*: a small file
-under the scope's ``.p/`` mirror tree, named for the directory's logical path,
-whose content names the live generation. A directory lives at its logical
+Instead every deletable directory has a *generation pointer*: a small
+``@ptr`` file in the scope's ``.p/`` mirror tree, at the directory's logical
+path, whose content names the live generation. The mirror tree sits beside
+the scope's content — ``spaces/<id>/.p`` for a space, ``users/.p/<key>`` for
+a user — so a pointer never collides with a child directory's slot and the
+tree survives the deletions it describes. A directory lives at its logical
 path until it is deleted; ``delete_tree`` uploads the next generation's
 pointer, and after that the directory's live content is
 ``<name>.g<generation>`` — materialized lazily by the next ``mkdirs``.
@@ -21,9 +24,14 @@ The pointer upload is the atomic commit. Every operation resolves the
 pointers covering its path before it touches the volume, so from that moment
 the deleted tree answers ``NotFound`` for everyone, and the old directory —
 still physically there — drains later in bounded, resumable steps recorded in
-``.trash/`` notes. Because a re-created directory goes to a fresh
-generation, the drain can never address a new file: no timestamps, no
-watermarks, and no race between cleanup and replacement.
+``.trash/`` notes. Each note is validated before it drains: the drain takes
+that deletion's own lock in a short separate session and checks the commit
+record — the pointer moved past the doomed generation, or a space's metadata
+went — so a failed deletion's note is dropped with its files untouched and an
+in-flight deletion's note is left pending, never mistaken for either. Because
+a re-created directory goes to a fresh generation, the drain can never
+address a new file: no timestamps, no watermarks, and no race between cleanup
+and replacement.
 
 Reads take no advisory locks at all — the pointer consult *is* the atomicity
 — so a reader never blocks a deletion and vice versa; a read that resolves a
@@ -68,12 +76,12 @@ share a deployment.
 
     spaces/<id>/space.json        # metadata; deleting it deletes the space
     spaces/<id>/files/...         # the space's SpaceFiles scope
-    spaces/<id>/files/.p/<path>   # generation pointers for that scope
+    spaces/<id>/.p/<path>/@ptr    # generation pointers for that scope
     owners/<owner key>/head.json   # the owner's first and newest marker segments
     owners/<owner key>/sNNNNNNNN/<id>  # empty marker: which spaces a user owns
     users/<user key>/...          # one user's SpaceFiles scope
-    users/.p/<user key>           # that scope root's generation pointer
-    users/<user key>/.p/<path>     # generation pointers inside the scope
+    users/.p/<key>/@ptr           # that scope root's generation pointer
+    users/.p/<key>/<path>/@ptr    # generation pointers inside the scope
     .trash/<note id>               # JSON note of a doomed physical directory
 
 Pointer files and generation directories are store-internal: a logical
@@ -170,9 +178,10 @@ _DRAIN_REMOVALS_PER_STEP = 64
 _DRAIN_NOTES_PER_STEP = 8
 # Notes one step may consider, past the busy ones other instances hold.
 _DRAIN_NOTE_CANDIDATES = 32
-# Directories one drain step may visit; listings do not consume the removal
-# budget, so a step always descends past a listing.
+# Directories one drain step may visit, and listing entries it may read: a
+# step never walks or reads without bound, whatever the tree's width.
 _DRAIN_DIR_VISITS_PER_STEP = 64
+_DRAIN_READS_PER_STEP = 128
 # Concurrent Files API calls inside one read or drain wave.
 _DRAIN_CONCURRENCY = 8
 
@@ -187,6 +196,9 @@ _METADATA_FILE = "space.json"
 _HEAD_FILE = "head.json"
 # The scope-root directory holding generation pointers, mirrored by logical path.
 _POINTER_TREE = ".p"
+# The pointer file inside a directory's slot of the mirror tree, so a
+# directory's pointer never collides with a child directory's slot.
+_POINTER_LEAF = "@ptr"
 # A live detached directory: <name>.g<generation>.
 _GEN_SUFFIX = re.compile(r"\.g[0-9]+$")
 
@@ -677,6 +689,48 @@ class DatabricksVolumeSpaceStore(SpaceStore):
         """Run independent calls concurrently; the first failure stops the batch."""
         self._together(calls)
 
+    def _pointer_root(self, scope: str, user_key: str | None) -> str:
+        """The fixed directory holding one scope's generation pointers.
+
+        Beside the content, never inside it: ``users/.p/<key>`` for a user
+        scope, ``spaces/<id>/.p`` for a space. A scope's deletions never doom
+        its own pointer tree, and a directory's pointer slot (``<path>/@ptr``)
+        never collides with a child directory's slot.
+        """
+        if user_key is not None:
+            return self._join(_USERS_DIR, _POINTER_TREE, user_key)
+        return self._join(scope.rsplit("/", 1)[0], _POINTER_TREE)
+
+    def _pointer_path(self, pointer_root: str, parts: Sequence[str]) -> str:
+        """The pointer file for a logical directory, in its scope's mirror tree."""
+        slot = "/".join(parts)
+        leaf = f"{slot}/{_POINTER_LEAF}" if slot else _POINTER_LEAF
+        return f"{pointer_root}/{leaf}"
+
+    @contextlib.contextmanager
+    def _hold_fresh(
+        self,
+        requests: Sequence[tuple[str, bool]],
+        *,
+        query_name: str,
+        timeout_s: float | None = None,
+    ) -> Iterator[bool]:
+        """Hold the locks in their own short session, apart from this thread's open one.
+
+        The drain validates a note under the deletion's lock but must not hold
+        it while it removes the doomed tree, so this runs the check in a
+        separate lease that closes — releasing the deletion's lock — before
+        the removal begins.
+        """
+        state = self._lock_state()
+        saved = (state["lease"], state["keys"], state["sticky"])
+        state["lease"], state["keys"], state["sticky"] = None, {}, {}
+        try:
+            with self._hold(requests, query_name=query_name, timeout_s=timeout_s) as held:
+                yield held
+        finally:
+            state["lease"], state["keys"], state["sticky"] = saved  # type: ignore[assignment]
+
     def _probe_pointers(
         self, paths: dict[str, str], *, liveness: str | None = None
     ) -> tuple[dict[str, int | None], bool]:
@@ -716,7 +770,13 @@ class DatabricksVolumeSpaceStore(SpaceStore):
     # ── SpaceFiles ──────────────────────────────────────────
 
     def _files(self, scope: str, *, create_root: bool, user_key: str | None = None) -> SpaceFiles:
-        return _VolumeSpaceFiles(self, scope, create_root=create_root, user_key=user_key)
+        return _VolumeSpaceFiles(
+            self,
+            scope,
+            create_root=create_root,
+            user_key=user_key,
+            pointer_root=self._pointer_root(scope, user_key),
+        )
 
     # ── SpaceStore ──────────────────────────────────────────
 
@@ -822,9 +882,16 @@ class DatabricksVolumeSpaceStore(SpaceStore):
                 return False
             space, segment = found
             # The cleanup note first, inside the lock: if anything fails from
-            # here the space stands, and the drain drops the note because the
-            # metadata still exists. The metadata delete is the commit.
-            self._note_trash(self._join(_SPACES_DIR, space.id))
+            # here the space stands, and the drain — checking the metadata
+            # under this same lock — drops the note. The metadata delete is
+            # the commit.
+            self._note_trash(
+                {
+                    "kind": "space",
+                    "space_id": space.id,
+                    "doomed": self._join(_SPACES_DIR, space.id),
+                }
+            )
             self._delete_file(self._join(_SPACES_DIR, space.id, _METADATA_FILE))
         owner_dir = self._owner_dir(space.owner_id, space.owner_registration)
         self._delete_file(self._join(owner_dir, segment, space_id))
@@ -848,26 +915,28 @@ class DatabricksVolumeSpaceStore(SpaceStore):
     def delete_user_files(self, user_id: str, *, owner_registration: str | None = None) -> None:
         user_key = self._user_dir_name(user_id, owner_registration)
         scope = f"{_USERS_DIR}/{user_key}"
+        pointer = self._pointer_path(self._pointer_root(scope, user_key), ())
         with self._hold_exclusive_dir(scope, (), query_name="delete_user_files") as held:
             if not held:
                 raise self._busy()
             # The scope root's own pointer decides which physical root is live;
             # a missing generation means the scope is deleted and not resurrected.
-            root = self._probe_pointers(
-                {user_key: self._join(_USERS_DIR, _POINTER_TREE, user_key)}
-            )[0][user_key]
+            root = self._probe_pointers({"": pointer})[0][""]
             physical = self._join(scope) if root is None else self._join(f"{scope}.g{root}")
             if root is not None and not self._directory_exists(physical):
                 return  # Already deleted, never resurrected.
-            # The note (durable intent, naming the doomed physical root) goes
-            # first; the pointer upload commits, and a mkdirs resurrects the
-            # scope by materializing the next generation.
-            self._note_trash(physical)
-            self._upload(
-                self._join(_USERS_DIR, _POINTER_TREE, user_key),
-                str((root or 0) + 1).encode("utf-8"),
-                overwrite=True,
+            # The note (durable intent, naming the doomed physical root and the
+            # generation it dooms) goes first; the pointer upload commits, and a
+            # mkdirs resurrects the scope by materializing the next generation.
+            self._note_trash(
+                {
+                    "kind": "user",
+                    "key": user_key,
+                    "generation": root or 0,
+                    "doomed": physical,
+                }
             )
+            self._upload(pointer, str((root or 0) + 1).encode("utf-8"), overwrite=True)
         self._drain_piggyback()
 
     def list_owned_page(
@@ -1050,17 +1119,18 @@ class DatabricksVolumeSpaceStore(SpaceStore):
 
     # ── Deferred drain ──────────────────────────────────────
 
-    def _note_trash(self, doomed: str) -> None:
-        """Record a note of a doomed physical directory, absolute in the volume.
+    def _note_trash(self, plan: dict) -> None:
+        """Record a note of a deletion's intent: its plan and doomed directory.
 
-        The note only describes cleanup of a deletion that has committed or
-        is committing, so a failure to record it costs the files, not any
-        caller's answer.
+        The note only describes cleanup of a deletion that is committing, so
+        a failure to record it costs the files, not any caller's answer. The
+        drain validates the plan under the deletion's own lock before it
+        removes anything (see :meth:`_drain_note`).
         """
         try:
             self._upload_create_only(
                 self._join(_TRASH_DIR, uuid.uuid4().hex),
-                json.dumps({"path": doomed}).encode("utf-8"),
+                json.dumps(plan).encode("utf-8"),
             )
         except Exception:  # noqa: BLE001 — the note only describes cleanup
             _LOG.warning("A deleted directory's cleanup note could not be recorded", exc_info=True)
@@ -1087,13 +1157,19 @@ class DatabricksVolumeSpaceStore(SpaceStore):
         across the notes it drains, so a wide note cannot starve the rest.
         """
         remaining = _DRAIN_REMOVALS_PER_STEP if budget is None else budget
+        reads_left = [_DRAIN_READS_PER_STEP]
         removed = drained = 0
         try:
-            candidates = self._list_directory(self._join(_TRASH_DIR), bound=_DRAIN_NOTE_CANDIDATES)
+            candidates = self._list_directory(
+                self._join(_TRASH_DIR),
+                bound=min(_DRAIN_NOTE_CANDIDATES, reads_left[0]),
+            )
         except NotFound:
             return 0
+        reads_left[0] -= len(candidates)
+        pending = sum(1 for _, is_dir, _ in candidates if not is_dir)
         for note, is_dir, _ in candidates:
-            if remaining <= 0 or drained >= _DRAIN_NOTES_PER_STEP:
+            if remaining <= 0 or reads_left[0] <= 0 or drained >= _DRAIN_NOTES_PER_STEP:
                 break
             if is_dir:
                 continue
@@ -1105,61 +1181,120 @@ class DatabricksVolumeSpaceStore(SpaceStore):
             ) as held:
                 if not held:
                     continue  # Another instance is draining this note.
-                share = max(1, remaining // (_DRAIN_NOTES_PER_STEP - drained))
-                step, _ = self._drain_note(note, share)
+                share = max(1, remaining // max(1, pending - drained))
+                step, complete = self._drain_note(note, share, reads_left)
                 drained += 1
                 removed += step
                 remaining -= step
+                if complete:
+                    self._delete_file(self._join(_TRASH_DIR, note))
         return removed
 
-    def _drain_note(self, note: str, budget: int) -> tuple[int, bool]:
-        """Drain one note's doomed directory within *budget*; (removed, complete)."""
+    def _drain_note(self, note: str, budget: int, reads_left: list[int]) -> tuple[int, bool]:
+        """Drain one note's doomed directory within *budget*; (removed, complete).
+
+        The plan is validated before anything is removed: the drain takes the
+        deletion's own lock — in a short session of its own, without waiting —
+        and reads the deletion's commit record. A busy lock means the deletion
+        is in flight: the note stays pending. A record that did not move means
+        the deletion failed: the note is dropped, with its files untouched.
+        Only a committed plan's doomed directory is removed, unlocked — its
+        generation is unreachable, so nothing live can be under it.
+        """
         try:
-            value = _decode_stored_json(self._download(self._join(_TRASH_DIR, note)))
-            doomed = value.get("path")
-            if not isinstance(doomed, str):
-                raise CorruptData("Invalid space trash note")
+            plan = _decode_stored_json(self._download(self._join(_TRASH_DIR, note)))
         except NotFound:
             return 0, True
         except CorruptData:
             self._delete_file(self._join(_TRASH_DIR, note))
             return 0, True
-        prefix = self._join(_SPACES_DIR) + "/"
-        rest = doomed[len(prefix) :] if doomed.startswith(prefix) else ""
-        if _valid_space_id(rest):
-            # A space deletion's note — the doomed path is the space directory
-            # itself — whose commit record is its metadata: a note whose space
-            # still has one describes a delete that never committed, and the
-            # space stands. The intent is kept until then, never drained.
-            if self._file_exists(self._join(_SPACES_DIR, rest, _METADATA_FILE)):
-                self._delete_file(self._join(_TRASH_DIR, note))
-                return 0, True
-        step, complete = self._drain_subtree(doomed, budget)
-        if complete:
+        committed = self._note_committed(plan)
+        if committed is None:
+            return 0, False  # The deletion is in flight; the note stays.
+        if not committed:
             self._delete_file(self._join(_TRASH_DIR, note))
-        return step, complete
+            return 0, True
+        return self._drain_subtree(plan.get("doomed", ""), budget, reads_left)
 
-    def _drain_subtree(self, doomed: str, budget: int) -> tuple[int, bool]:
+    def _note_committed(self, plan: dict) -> bool | None:
+        """Whether a note's deletion committed; ``None`` when it is in flight.
+
+        The check runs under the deletion's own lock, taken without waiting
+        in a separate short session, so it never races the deletion it
+        describes: an in-flight deletion holds the lock, a failed one has
+        released it with its commit record unmoved.
+        """
+        kind = plan.get("kind")
+        if kind == "space":
+            space_id = plan.get("space_id")
+            if not _valid_space_id(space_id):
+                return False
+            assert isinstance(space_id, str)
+            scope = f"{_SPACES_DIR}/{space_id}/{_FILES_DIR}"
+            requests = [(_lock_material(self._root, _PATH_NS, scope, ""), True)]
+            with self._hold_fresh(requests, query_name="check_space_note", timeout_s=0) as held:
+                if not held:
+                    return None
+                return not self._file_exists(self._join(_SPACES_DIR, space_id, _METADATA_FILE))
+        if kind == "dir":
+            scope = plan.get("scope")
+            parts = tuple(plan.get("parts") or ())
+            if not isinstance(scope, str):
+                return False
+            user_key = scope[len(_USERS_DIR) + 1 :] if scope.startswith(f"{_USERS_DIR}/") else None
+            pointer = self._pointer_path(self._pointer_root(scope, user_key), parts)
+            key = "/".join(parts)
+            requests = [(_lock_material(self._root, _PATH_NS, scope, key), True)]
+            with self._hold_fresh(requests, query_name="check_dir_note", timeout_s=0) as held:
+                if not held:
+                    return None
+                return self._pointer_advanced(pointer, plan.get("generation"))
+        if kind == "user":
+            user_key = plan.get("key")
+            if not isinstance(user_key, str):
+                return False
+            scope = f"{_USERS_DIR}/{user_key}"
+            pointer = self._pointer_path(self._pointer_root(scope, user_key), ())
+            requests = [(_lock_material(self._root, _PATH_NS, scope, ""), True)]
+            with self._hold_fresh(requests, query_name="check_user_note", timeout_s=0) as held:
+                if not held:
+                    return None
+                return self._pointer_advanced(pointer, plan.get("generation"))
+        return False  # An unknown plan never removes anything.
+
+    def _pointer_advanced(self, pointer_path: str, doomed_generation: object) -> bool:
+        """Whether the pointer moved past the generation a note dooms."""
+        try:
+            generation = int(self._download(pointer_path))
+        except (NotFound, CorruptData):
+            return False
+        return generation > (doomed_generation if isinstance(doomed_generation, int) else 0)
+
+    def _drain_subtree(self, doomed: str, budget: int, reads_left: list[int]) -> tuple[int, bool]:
         """Remove a doomed directory's entries, bottom-up, within *budget*.
 
-        The budget counts *removed entries*; listings do not consume it, so a
-        wide directory never spends the step rediscovering its children, and
-        directory visits are capped so a step cannot walk forever. Emptied
-        directories are removed, so the frontier shrinks every step. Doomed
-        directories are fenced by their generation: no live path can ever be
-        under one, so no lock guards this walk.
+        The budget counts *removed entries*; each listing consumes from the
+        step's *reads_left* budget and is cut to it, so a step never reads
+        or walks without bound however wide the tree; directory visits are
+        capped as well. Emptied directories are removed, so the frontier
+        shrinks every step. Doomed directories are fenced by their
+        generation: no live path can ever be under one, so no lock guards
+        this walk.
         """
         stack = [doomed]
         visited = 0
         removed = 0
         while stack and budget > 0 and visited < _DRAIN_DIR_VISITS_PER_STEP:
+            if reads_left[0] <= 0:
+                return removed, False  # The step's reads are spent; it resumes.
             top = stack[-1]
             visited += 1
             try:
-                entries = self._list_directory(top)
+                entries = self._list_directory(top, bound=reads_left[0])
             except NotFound:
                 stack.pop()
                 continue
+            reads_left[0] -= len(entries)
             directories = [name for name, is_dir, _ in entries if is_dir]
             files = [name for name, is_dir, _ in entries if not is_dir]
             batch = files[:budget]
@@ -1204,6 +1339,7 @@ class _VolumeSpaceFiles(SpaceFiles):
         *,
         create_root: bool,
         user_key: str | None = None,
+        pointer_root: str | None = None,
     ) -> None:
         """
         :param store: The owning store.
@@ -1211,11 +1347,15 @@ class _VolumeSpaceFiles(SpaceFiles):
         :param create_root: Create the scope on its first ``mkdirs``, as for a
             user's scope, by materializing its live generation.
         :param user_key: The user's directory key, whose scope root has a pointer.
+        :param pointer_root: The scope's fixed pointer-tree directory.
         """
         self._store = store
         self._scope = scope
         self._create_root = create_root
         self._user_key = user_key
+        self._pointer_root = (
+            pointer_root if pointer_root is not None else store._pointer_root(scope, user_key)
+        )
 
     # ── resolution ─────────────────────────────────────────
 
@@ -1225,46 +1365,77 @@ class _VolumeSpaceFiles(SpaceFiles):
             return None  # A user scope's live root is its resolved generation.
         return self._store._join(self._scope.rsplit("/", 1)[0], _METADATA_FILE)
 
+    def _probe_scope(
+        self,
+        targets: Sequence[tuple[str, ...]],
+        *,
+        liveness: str | None = None,
+        optimistic: Sequence[Callable[[], object]] = (),
+    ) -> tuple[dict[str, int | None], bool, list]:
+        """One wave: the pointer-tree sentinel, the scope's liveness, and the
+        caller's optimistic calls against the logical path.
+
+        The sentinel is the scope's pointer root: when that directory does
+        not exist, no deletion has ever advanced a pointer in the scope, so
+        the logical path *is* the physical one — the optimistic results are
+        valid and every pointer is absent, without probing each ancestor.
+        When it exists, the optimistic results are discarded (empty list) and
+        the caller falls back to a full resolution.
+
+        :returns: ``(snapshot, alive, optimistic results)`` — the snapshot is
+            ``{}`` when no pointer tree exists, a full mapping when it does;
+            ``alive=False`` means the scope is deleted.
+        """
+        calls: list[Callable[[], object]] = [
+            lambda: self._store._directory_exists(self._pointer_root)
+        ]
+        if liveness is not None:
+            calls.append(lambda: self._store._file_exists(liveness))
+        else:
+            calls.append(lambda: True)
+        calls.extend(optimistic)
+        wave = self._store._together(calls)
+        sentinel, live = wave[0], wave[1]
+        if not live:
+            return {}, False, []
+        if not sentinel:
+            return {}, True, wave[2:]
+        paths: dict[str, str] = {}
+        if self._user_key is not None:
+            paths[""] = self._store._pointer_path(self._pointer_root, ())
+        for target in targets:
+            paths["/".join(target)] = self._store._pointer_path(self._pointer_root, target)
+        snapshot, _ = self._store._probe_pointers(paths)
+        return snapshot, True, []
+
     def _resolve(
-        self, chain: Sequence[str], *, include_self: bool, alive: bool = False
+        self,
+        chain: Sequence[str],
+        *,
+        include_self: bool,
+        snapshot: dict[str, int | None] | None = None,
+        alive: bool = False,
     ) -> tuple[str, dict[str, int | None]] | None:
         """A directory chain's physical path, with the pointer snapshot.
 
         :param chain: The path's segments; the last names the target directory
             when *include_self* is set, and the file's parent otherwise.
+        :param snapshot: A snapshot :meth:`_probe_scope` already took; taken
+            here when omitted.
         :returns: ``(physical directory, pointer snapshot)``, or ``None`` when
-            a user scope is deleted (its live generation is not materialized).
-
-        All probes are independent — pointer files are addressed by logical
-        path — so they run in one wave, alongside the scope's liveness probe.
-        A user scope's own pointer is probed with them; when it names a
-        generation, the inner pointers are read at that generation's root,
-        since the plain root's mirror tree belongs to the doomed root.
+            the scope is deleted (a space's metadata is gone, or a user
+            scope's live generation is not materialized).
         """
         depth = len(chain) if include_self else max(0, len(chain) - 1)
-        targets = [tuple(chain[: end + 1]) for end in range(depth)]
-        plain_root = self._store._join(self._scope)
-        paths: dict[str, str] = {}
-        if self._user_key is not None:
-            paths[self._user_key] = self._store._join(_USERS_DIR, _POINTER_TREE, self._user_key)
-        for target in targets:
-            paths["/".join(target)] = f"{plain_root}/{_POINTER_TREE}/{'/'.join(target)}"
-        liveness = self._alive_path() if alive else None
-        snapshot, live = self._store._probe_pointers(paths, liveness=liveness)
-        if not live:
-            return None  # A deleted space: every operation in it refuses.
-        root_generation = snapshot.get(self._user_key) if self._user_key is not None else None
-        base = plain_root
-        if self._user_key is not None and root_generation is not None:
-            # The scope root is detached: the inner pointers were probed at the
-            # doomed root; read them at the live generation instead, whose
-            # existence says whether the scope stands.
+        if snapshot is None:
+            targets = [tuple(chain[: end + 1]) for end in range(depth)]
+            snapshot, live, _ = self._probe_scope(targets, liveness=self._alive_path())
+            if not live:
+                return None
+        base = self._store._join(self._scope)
+        root_generation = snapshot.get("") if self._user_key is not None else None
+        if root_generation is not None:
             base = self._store._join(f"{self._scope}.g{root_generation}")
-            inner_paths = {
-                "/".join(target): f"{base}/{_POINTER_TREE}/{'/'.join(target)}"
-                for target in targets
-            }
-            snapshot = {**snapshot, **self._store._probe_pointers(inner_paths)[0]}
             if alive and not self._store._directory_exists(base):
                 return None  # A deleted user scope: not yet resurrected.
         physical = base
@@ -1291,41 +1462,72 @@ class _VolumeSpaceFiles(SpaceFiles):
         depth = len(parts) if include_self else max(0, len(parts) - 1)
         return [tuple(parts[: end + 1]) for end in range(depth)]
 
-    def _moved(self, snapshot: dict[str, int | None], covering: Sequence[tuple[str, ...]]) -> bool:
-        """Whether any covering pointer moved since a read's resolution."""
-        plain_root = self._store._join(self._scope)
+    def _moved(
+        self,
+        snapshot: dict[str, int | None],
+        covering: Sequence[tuple[str, ...]],
+        *,
+        fast: bool = False,
+    ) -> bool:
+        """Whether any covering pointer moved since a read's resolution.
+
+        The same fixed pointer paths the resolution used. With *fast*, the
+        read ran optimistically against the logical path because the scope
+        had no pointer tree: any pointer tree appearing since — the sentinel —
+        is itself the move, one call instead of a wave.
+        """
+        if fast:
+            return self._store._directory_exists(self._pointer_root)
         paths: dict[str, str] = {}
         if self._user_key is not None:
-            paths[self._user_key] = self._store._join(_USERS_DIR, _POINTER_TREE, self._user_key)
+            paths[""] = self._store._pointer_path(self._pointer_root, ())
         for target in covering:
-            paths["/".join(target)] = f"{plain_root}/{_POINTER_TREE}/{'/'.join(target)}"
+            paths["/".join(target)] = self._store._pointer_path(self._pointer_root, target)
         fresh, _ = self._store._probe_pointers(paths)
-        if self._user_key is not None:
-            root_generation = fresh[self._user_key]
-            if root_generation is not None and snapshot.get(self._user_key) != root_generation:
-                return True
-        return any(
-            fresh["/".join(target)] != snapshot.get("/".join(target)) for target in covering
-        )
+        return any(fresh.get(key) != snapshot.get(key) for key in paths)
 
     @contextlib.contextmanager
     def exclusive(self, name: str) -> Iterator[bool]:
         with self._store._name_lock(self._scope, name, query_name="lock_space_scope") as held:
-            yield held
+            # Every document write holds a record lock across its commit, so
+            # its release is the committed-write boundary the drain piggybacks
+            # on: one bounded cleanup step per record write, read live from
+            # the maintenance flag.
+            try:
+                yield held
+            finally:
+                self._store._drain_piggyback()
 
     # ── reads ───────────────────────────────────────────────
 
     def read_json(self, path: str) -> dict:
         parts = _validate_segments(path)
         # No locks and no post-read re-check: a single-file read is
-        # linearizable without one (see the module docstring).
-        resolved = self._target(parts, alive=True)
-        if resolved is None:
+        # linearizable without one (see the module docstring). The download
+        # rides the probe wave optimistically against the logical path: with
+        # no pointer tree in the scope the logical path is the physical one,
+        # so the common case costs one wave.
+        logical = f"{self._store._join(self._scope)}/{'/'.join(parts)}"
+        snapshot, alive, optimistic = self._probe_scope(
+            self._covering(parts, include_self=False),
+            liveness=self._alive_path(),
+            optimistic=[
+                lambda: self._store._try_download(logical),
+                lambda: self._store._directory_exists(logical),
+            ],
+        )
+        if not alive:
             raise NotFound("Space not found")
-        directory, _ = resolved
-        target = f"{directory}/{parts[-1]}"
-        raw = self._store._try_download(target)
-        if raw is None and self._store._directory_exists(target):
+        if optimistic:
+            raw, is_directory = optimistic
+        else:
+            resolved = self._resolve(parts, include_self=False, snapshot=snapshot)
+            if resolved is None:
+                raise NotFound("Space not found")
+            target = f"{resolved[0]}/{parts[-1]}"
+            raw = self._store._try_download(target)
+            is_directory = raw is None and self._store._directory_exists(target)
+        if raw is None and is_directory:
             raise CorruptData("Expected a space file, found a directory") from None
         if raw is None:
             raise NotFound("Space file not found") from None
@@ -1340,23 +1542,59 @@ class _VolumeSpaceFiles(SpaceFiles):
         page = names[start : start + limit]
         return page, start + limit < len(names)
 
-    def _listed(self, parts: Sequence[str]) -> list[str]:
+    def _listed(self, parts: Sequence[str], *, snapshot: dict | None = None) -> list[str]:
         """One directory's logical child names, with the atomicity re-checked.
 
-        A listing is a multi-entry observation: after reading it, the
-        covering pointers are re-probed, and a committed deletion underneath
-        makes the read repeat once (its fresh resolution answers what the tree
-        is now) or answer ``NotFound`` if the tree moved again — the reader
-        never observes a partly drained old generation.
+        A listing is a multi-entry observation: the directory itself is read
+        optimistically against the logical path in the probe wave — valid
+        whenever the scope has no pointer tree, since the logical path is then
+        the physical one — and the covering pointers are re-probed afterwards,
+        so a committed deletion underneath makes the read repeat once (its
+        fresh resolution answers what the tree is now) or answer ``NotFound``
+        if the tree moved again. The reader never observes a partly drained
+        old generation.
         """
-        resolved = self._directory(parts, alive=True)
+        logical = f"{self._store._join(self._scope)}/{'/'.join(parts)}"
+        covering = self._covering(parts, include_self=True)
+        if snapshot is None:
+            snapshot, alive, optimistic = self._probe_scope(
+                covering,
+                liveness=self._alive_path(),
+                optimistic=[self._read_entries_at(logical)],
+            )
+        else:
+            # A batch's shared snapshot: resolve from it, and read directly —
+            # its wave already proved the scope live and pointer-free or not.
+            alive = True
+            optimistic = [self._read_entries_at(logical)()] if snapshot == {} else []
+        if not alive:
+            raise NotFound("Space not found")
+        if optimistic:
+            entries = optimistic[0]
+            if entries is None:
+                raise NotFound("Space directory not found") from None
+            if self._moved({}, covering, fast=True):
+                return self._relisted(parts)
+            return self._present(entries, {})
+        resolved = self._resolve(parts, include_self=True, snapshot=snapshot, alive=True)
         if resolved is None:
             raise NotFound("Space not found")
         directory, snapshot = resolved
         entries, detached = self._read_listing(directory, parts)
-        if self._moved(snapshot, self._covering(parts, include_self=True)):
+        if self._moved(snapshot, covering):
             return self._relisted(parts)
         return self._present(entries, detached)
+
+    def _read_entries_at(self, directory: str) -> Callable[[], list[Any] | None]:
+        """Read a directory's entries as a wave call, NotFound becoming ``None``."""
+
+        def read() -> list[Any] | None:
+            try:
+                return self._store._list_directory(directory)
+            except NotFound:
+                return None
+
+        return read
 
     def _relisted(self, parts: Sequence[str]) -> list[str]:
         """Read a listing once more after a covering pointer moved."""
@@ -1374,40 +1612,37 @@ class _VolumeSpaceFiles(SpaceFiles):
     ) -> tuple[list[tuple[str, bool, int | None]], dict[str, int]]:
         """The directory's entries and its detached children's generations.
 
-        The directory and the parent's slot in the pointer mirror tree are
-        listed together; the pointers present — the rare case — are read in
-        one more wave.
+        The directory and the parent's slot in the fixed pointer mirror tree
+        are listed together; each child slot present — the rare case — holds
+        a directory whose ``@ptr`` names the live generation, read in one
+        more wave.
         """
-        pointer_dir = "/".join(
-            (self._store._join(self._scope), _POINTER_TREE, *parts)  # type: ignore[arg-type]
-        )
+        slot = "/".join((self._pointer_root, *parts))  # type: ignore[arg-type]
         holders: list[Any] = []
 
         def read_entries() -> None:
-            try:
-                holders.append(("entries", self._store._list_directory(directory)))
-            except NotFound:
-                holders.append(("entries", None))
+            holders.append(self._read_entries_at(directory)())
 
         def read_pointers() -> None:
             try:
-                holders.append(("pointers", self._store._list_directory(pointer_dir)))
+                holders.append(self._store._list_directory(slot))
             except NotFound:
-                holders.append(("pointers", []))
+                holders.append([])
 
         self._store._together([read_entries, read_pointers])
-        by_kind = dict(holders)
-        if by_kind.get("entries") is None:
+        entries, pointers = holders[0], holders[1]
+        if entries is None:
             raise NotFound("Space directory not found") from None
-        pointer_names = [name for name, _, _ in by_kind.get("pointers") or []]
+        children = [name for name, is_dir, _ in pointers if is_dir]
         pointer_paths = {
-            name: f"{pointer_dir}/{name}" for name in pointer_names if name != _POINTER_TREE
+            name: self._store._pointer_path(self._pointer_root, (*parts, name))
+            for name in children
         }
         detached = self._store._probe_pointers(pointer_paths)[0] if pointer_paths else {}
         generations = {
             name: generation for name, generation in detached.items() if generation is not None
         }
-        return by_kind["entries"], generations
+        return entries, generations
 
     def _present(
         self, entries: list[tuple[str, bool, int | None]], detached: dict[str, int]
@@ -1443,20 +1678,39 @@ class _VolumeSpaceFiles(SpaceFiles):
         parts = _validate_segments(path)
         encoded = _encode(value)
         # A writer's locks: shared on the scope root and each ancestor,
-        # excluding a deletion of any of them.
+        # excluding a deletion of any of them. The parent check rides the
+        # probe wave optimistically against the logical path — valid with no
+        # pointer tree — so the common case is one wave plus the upload.
         with self._store._hold_shared_chain(
             self._scope, parts[:-1], query_name="create_space_file"
         ) as held:
             if not held:
                 raise self._store._busy()
-            resolved = self._target(parts, alive=True)
-            if resolved is None:
+            chain = "/".join(parts[:-1])
+            logical = f"{self._store._join(self._scope)}/{chain}" if chain else self._scope_root()
+            snapshot, alive, optimistic = self._probe_scope(
+                self._covering(parts, include_self=False),
+                liveness=self._alive_path(),
+                optimistic=[lambda: self._store._directory_exists(logical)],
+            )
+            if not alive:
                 raise NotFound("Space not found")
-            parent, _ = resolved
-            if not self._store._directory_exists(parent):
+            if optimistic:
+                parent, parent_exists = logical, optimistic[0]
+            else:
+                resolved = self._resolve(parts, include_self=False, snapshot=snapshot)
+                if resolved is None:
+                    raise NotFound("Space not found")
+                parent, _ = resolved
+                parent_exists = self._store._directory_exists(parent)
+            if not parent_exists:
                 raise NotFound("Space directory not found")
             if not self._store._upload_create_only(f"{parent}/{parts[-1]}", encoded):
                 raise Conflict("Space file already exists", reason="already_exists")
+
+    def _scope_root(self) -> str:
+        """The scope's plain root path."""
+        return self._store._join(self._scope)
 
     def mkdirs(self, path: str) -> None:
         parts = _validate_segments(path)
@@ -1466,13 +1720,18 @@ class _VolumeSpaceFiles(SpaceFiles):
         ) as held:
             if not held:
                 raise self._store._busy()
-            resolved = self._directory(parts, alive=True)
+            snapshot, alive, _ = self._probe_scope(
+                self._covering(parts, include_self=True), liveness=self._alive_path()
+            )
+            if not alive and not self._create_root:
+                raise NotFound("Space not found")
+            resolved = self._resolve(parts, include_self=True, snapshot=snapshot, alive=alive)
             if resolved is None:
                 if not self._create_root:
                     raise NotFound("Space not found")
                 # A deleted user scope: resolve without its liveness gate, so
                 # the call below materializes the live generation — reborn.
-                resolved = self._directory(parts, alive=False)
+                resolved = self._resolve(parts, include_self=True, snapshot=snapshot)
                 if resolved is None:
                     raise NotFound("Space not found")
             directory, _ = resolved
@@ -1497,22 +1756,25 @@ class _VolumeSpaceFiles(SpaceFiles):
             self._store._delete_file(f"{parent}/{parts[-1]}")
             return
         # A directory: hide it in O(1) under the exclusive lock on it alone.
-        # The note (durable intent, naming the doomed physical directory) goes
-        # first; the pointer upload commits the deletion.
+        # The note (durable intent: the plan and the doomed physical directory)
+        # goes first; the pointer upload commits the deletion.
         with self._store._hold_exclusive_dir(
             self._scope, parts, query_name="delete_space_tree"
         ) as held:
             if not held:
                 raise self._store._busy()
             current = snapshot.get("/".join(parts))
-            self._store._note_trash(directory)
-            plain_root = self._store._join(self._scope)
-            base = plain_root
-            root_generation = snapshot.get(self._user_key) if self._user_key else None
-            if self._user_key and root_generation is not None:
-                base = self._store._join(f"{self._scope}.g{root_generation}")
+            self._store._note_trash(
+                {
+                    "kind": "dir",
+                    "scope": self._scope,
+                    "parts": list(parts),
+                    "generation": current or 0,
+                    "doomed": directory,
+                }
+            )
             self._store._upload(
-                f"{base}/{_POINTER_TREE}/{'/'.join(parts)}",
+                self._store._pointer_path(self._pointer_root, parts),
                 str((current or 0) + 1).encode("utf-8"),
                 overwrite=True,
             )
@@ -1520,7 +1782,7 @@ class _VolumeSpaceFiles(SpaceFiles):
     def _resolve_parent(self, parts: Sequence[str], snapshot: dict[str, int | None]) -> str:
         """The file target's parent from an existing snapshot."""
         physical = self._store._join(self._scope)
-        root_generation = snapshot.get(self._user_key) if self._user_key else None
+        root_generation = snapshot.get("") if self._user_key else None
         if self._user_key and root_generation is not None:
             physical = self._store._join(f"{self._scope}.g{root_generation}")
         for index, part in enumerate(parts[:-1]):
@@ -1548,7 +1810,7 @@ class _VolumeSpaceFiles(SpaceFiles):
     def _read_batch(
         self,
         paths: Sequence[str],
-        read_one: Callable[[Sequence[str]], Any],
+        read_one: Callable[..., Any],
     ) -> list[BatchResult]:
         outcomes: list[BatchResult | None] = [None] * len(paths)
         entries: list[tuple[int, tuple[str, ...]]] = []
@@ -1568,22 +1830,17 @@ class _VolumeSpaceFiles(SpaceFiles):
             own = self._covering(parts, include_self=True)
             covering[index] = own
             targets.extend(own)
-        plain_root = self._store._join(self._scope)
-        paths_to_probe: dict[str, str] = {}
-        if self._user_key is not None:
-            paths_to_probe[self._user_key] = self._store._join(
-                _USERS_DIR, _POINTER_TREE, self._user_key
-            )
-        for target in targets:
-            paths_to_probe["/".join(target)] = f"{plain_root}/{_POINTER_TREE}/{'/'.join(target)}"
         liveness = self._alive_path()
-        snapshot, alive = self._store._probe_pointers(paths_to_probe, liveness=liveness)
+        batch_snapshot, alive, _ = self._probe_scope(targets, liveness=liveness)
+        snapshot = batch_snapshot
 
         def read_at(parts: tuple[str, ...]) -> BatchResult:
             if not alive:
                 return BatchResult(error=NotFound("Space not found"))
             try:
-                return BatchResult(value=read_one(parts))
+                # The batch's shared snapshot resolves each path: one probe
+                # wave served the whole window, not one per path.
+                return BatchResult(value=read_one(parts, snapshot=batch_snapshot))
             except Exception as error:  # noqa: BLE001 - reported per path
                 return BatchResult(error=error)
 
@@ -1591,17 +1848,19 @@ class _VolumeSpaceFiles(SpaceFiles):
             [lambda parts=parts: read_at(parts) for _, parts in entries]
         )
         # The window is one multi-entry observation: re-probe its pointers, and
-        # a path a committed deletion moved underneath reads once more.
-        fresh, _ = self._store._probe_pointers(paths_to_probe)
+        # a path a committed deletion moved underneath reads once more. With no
+        # pointer tree in the scope (the common case), the re-probe is one
+        # sentinel call and nothing can have moved.
+        fresh, _, _ = self._probe_scope(targets)
         moved_keys = {key for key, generation in fresh.items() if snapshot.get(key) != generation}
 
         def answer(index: int, parts: tuple[str, ...], base: BatchResult) -> BatchResult:
             if not any("/".join(target) in moved_keys for target in covering[index]) and not (
-                self._user_key is not None and self._user_key in moved_keys
+                self._user_key is not None and "" in moved_keys
             ):
                 return base
             try:
-                return BatchResult(value=read_one(parts))
+                return BatchResult(value=read_one(parts, snapshot=None))
             except Exception as error:  # noqa: BLE001 - reported per path
                 return BatchResult(error=error)
 
@@ -1609,13 +1868,12 @@ class _VolumeSpaceFiles(SpaceFiles):
             outcomes[index] = answer(index, parts, base)
         return [outcome or BatchResult() for outcome in outcomes]
 
-    def _read_one(self, parts: Sequence[str]) -> dict:
+    def _read_one(self, parts: Sequence[str], *, snapshot: dict | None = None) -> dict:
         """One path's read: resolution, download, and the directory probe on a miss."""
-        resolved = self._target(parts, alive=False)
+        resolved = self._resolve(parts, include_self=False, snapshot=snapshot)
         if resolved is None:
             raise NotFound("Space not found")
-        directory, _ = resolved
-        target = f"{directory}/{parts[-1]}"
+        target = f"{resolved[0]}/{parts[-1]}"
         raw = self._store._try_download(target)
         if raw is None and self._store._directory_exists(target):
             raise CorruptData("Expected a space file, found a directory") from None
@@ -1623,6 +1881,6 @@ class _VolumeSpaceFiles(SpaceFiles):
             raise NotFound("Space file not found") from None
         return _decode_stored_json(raw)
 
-    def _list_one(self, parts: Sequence[str]) -> list[str]:
+    def _list_one(self, parts: Sequence[str], *, snapshot: dict | None = None) -> list[str]:
         """One path's listing inside a batch: the same re-checked read."""
-        return self._listed(tuple(parts))
+        return self._listed(tuple(parts), snapshot=snapshot)

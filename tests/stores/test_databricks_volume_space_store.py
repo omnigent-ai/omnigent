@@ -318,22 +318,72 @@ def test_a_delete_that_fails_keeps_the_space_and_drops_its_intent() -> None:
 def test_the_drain_removes_a_deleted_spaces_files_a_bounded_step_at_a_time(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # Both budgets hold: at most 5 entries removed per step, and at most
+    # _DRAIN_READS_PER_STEP listing entries consumed — a step never
+    # materializes a whole wide directory, whatever its width.
     monkeypatch.setattr(volume_module, "_DRAIN_REMOVALS_PER_STEP", 5)
     store, files, _ = make_volume_space_store()
     space_id = _space_with_files(store, 20)
 
     removed_per_step = []
+    consumed_per_step = []
     assert store.delete(space_id) is True  # its own step drains some of it
-    left = lambda: [  # noqa: E731 — a count, not a statement
-        path for path in files.tree() if f"/spaces/{space_id}/" in path
-    ]
-    while left():
+    files.reset_calls()
+
+    def left() -> list:
+        return [
+            path
+            for path, entry in files.tree().items()
+            if not entry.is_directory and f"/spaces/{space_id}/" in path
+        ]
+
+    def trash_notes() -> list:
+        return [
+            path
+            for path, entry in files.tree().items()
+            if "/.trash/" in path and not entry.is_directory
+        ]
+
+    guard = 0
+    while left() or trash_notes():
         before = len(left())
         assert store._drain_step() <= 5
         removed_per_step.append(before - len(left()))
+        consumed_per_step.append(files.listed_entries)
+        files.reset_calls()
+        guard += 1
+        assert guard < 100, "the drain made no progress"
     assert max(removed_per_step) <= 5
+    assert max(consumed_per_step) <= volume_module._DRAIN_READS_PER_STEP
     # The notes went with the last of their files.
-    assert not [path for path in files.tree() if ".trash/" in path]
+    assert not trash_notes()
+
+
+def test_a_step_never_materializes_a_wide_directory(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A single directory with far more entries than the step's read budget:
+    # each step consumes at most the budget, and the tree still completes.
+    monkeypatch.setattr(volume_module, "_DRAIN_REMOVALS_PER_STEP", 16)
+    store, files, _ = make_volume_space_store(maintain=False)
+    space = store.create(ALICE, "Wide")
+    handle = store.space_files(space.id)
+    handle.mkdirs("data/flat")
+    for number in range(300):
+        handle.create_json(f"data/flat/{number:03d}.json", {"n": number})
+    assert store.delete(space.id) is True
+
+    steps = 0
+    while store._drain_step():
+        assert files.listed_entries <= volume_module._DRAIN_READS_PER_STEP
+        files.reset_calls()
+        steps += 1
+        assert steps < 200, "the drain made no progress"
+    assert not [
+        path
+        for path, entry in files.tree().items()
+        if not entry.is_directory and f"/spaces/{space.id}/" in path
+    ]
 
 
 def test_drain_notes_are_held_one_instance_at_a_time() -> None:
@@ -626,14 +676,20 @@ def test_delete_tree_holds_its_lock_session_for_its_commit_only() -> None:
         handle.read_json("data/big/000.json")
     while store._drain_step():
         pass
-    # The drain claims each note in its own short session — never under the
-    # deletion's — and finishes the doomed generation. With the removal budget
-    # shared per note and twenty files, several bounded steps may each claim
-    # the note again once the previous step releases it.
+    # The drain claims the note in its own short session, validates the plan
+    # in another, and never runs under the deletion's — the deletion's lease
+    # closed when its pointer commit landed.
     assert opened[0] == "delete_space_tree"
     assert opened.count("delete_space_tree") == 1
-    assert all(name == "drain_trash_note" for name in opened[1:])
-    assert not [path for path in files.tree() if "/data/big/" in path]
+    assert all(name in ("drain_trash_note", "check_dir_note") for name in opened[1:])
+    # The doomed generation is gone; the pointer tree survives by design, as
+    # the fence that keeps a re-created directory in its own tree.
+    content_left = [
+        path
+        for path, entry in files.tree().items()
+        if "/files/data/big" in path and not entry.is_directory
+    ]
+    assert not content_left
 
 
 # ── Real Postgres advisory locks ────────────────────────────
@@ -938,3 +994,147 @@ def test_the_documents_bulk_list_rides_the_native_hooks() -> None:
     # The page's reads ride multi-path windows of at most eight, not one path
     # at a time.
     assert batched and max(batched) == 8 and min(batched) > 1
+
+
+# ── Deletion-intent validation (Polly round 3) ─────────────
+
+
+def test_a_failed_directory_delete_keeps_its_files_and_its_fence() -> None:
+    # The pointer upload fails at the SDK boundary after the note is written:
+    # the files stay live, and the drain drops the note instead of removing
+    # them — the plan is validated under the deletion's lock first.
+    store, files, _ = make_volume_space_store(maintain=False)
+    handle = store.space_files(store.create(ALICE, "Board").id)
+    handle.mkdirs("docs")
+    handle.create_json("docs/a.json", {"n": 1})
+    handle.create_json("docs/b.json", {"n": 2})
+    real_upload = files.upload
+
+    def refusing_pointer_upload(path, contents, *, overwrite=False):  # type: ignore[no-untyped-def]
+        if "/.p/" in path:
+            raise RuntimeError("the volume refused the pointer upload")
+        return real_upload(path, contents, overwrite=overwrite)
+
+    files.upload = refusing_pointer_upload
+    with pytest.raises(RuntimeError):
+        handle.delete_tree("docs")
+    files.upload = real_upload
+    assert handle.read_json("docs/a.json") == {"n": 1}
+    assert handle.list_paths("docs") == ["a.json", "b.json"]
+    # The intent note exists and is dropped by the drain; the files survive.
+    assert [path for path in files.tree() if "/.trash/" in path]
+    while store._drain_step():
+        pass
+    assert handle.read_json("docs/a.json") == {"n": 1}
+    assert handle.list_paths("docs") == ["a.json", "b.json"]
+    assert not [path for path in files.tree() if "/.trash/" in path]
+    # The deletion fence was never uploaded: a later delete still works.
+    handle.delete_tree("docs")
+    with pytest.raises(NotFound):
+        handle.read_json("docs/a.json")
+
+
+def test_a_failed_user_scope_delete_keeps_its_files_and_its_fence() -> None:
+    # A failed user-scope deletion: the scope's files and its previous
+    # deletion fences (the pointer tree, which lives outside the content)
+    # survive the drain.
+    store, files, _ = make_volume_space_store(maintain=False)
+    handle = store.user_files(ALICE)
+    handle.mkdirs("shelf")
+    handle.create_json("shelf/old.json", {"x": 1})
+    store.delete_user_files(ALICE)  # the scope's first deletion commits
+    handle.mkdirs("shelf")
+    handle.create_json("shelf/new.json", {"x": 2})
+    real_upload = files.upload
+
+    def refusing_pointer_upload(path, contents, *, overwrite=False):  # type: ignore[no-untyped-def]
+        if "/users/.p/" in path:
+            raise RuntimeError("the volume refused the pointer upload")
+        return real_upload(path, contents, overwrite=overwrite)
+
+    files.upload = refusing_pointer_upload
+    with pytest.raises(RuntimeError):
+        store.delete_user_files(ALICE)
+    files.upload = real_upload
+    assert handle.read_json("shelf/new.json") == {"x": 2}
+    while store._drain_step():
+        pass
+    # The live generation's file survives; the first deletion's fence keeps
+    # the old plain root's files unreachable.
+    assert handle.read_json("shelf/new.json") == {"x": 2}
+    with pytest.raises(NotFound):
+        handle.read_json("shelf/old.json")
+    assert not [path for path in files.tree() if "/.trash/" in path]
+
+
+def test_a_concurrent_drain_keeps_an_in_flight_space_deletes_note() -> None:
+    # A second instance drains between the note's creation and the metadata
+    # removal: the delete holds the scope-root lock, so the drain's check
+    # finds it busy and leaves the note pending — the committed delete still
+    # cleans up, instead of losing its only note.
+    from omnigent.stores.space_store.databricks_volume import DatabricksVolumeSpaceStore
+    from tests.stores.fake_databricks_files import VOLUME_URI, FakeWorkspaceClient
+
+    store, files, locks = make_volume_space_store(maintain=False)
+    space_id = _space_with_files(store, 2)
+    other = DatabricksVolumeSpaceStore(
+        VOLUME_URI, lock_coordinator=locks, workspace_client=FakeWorkspaceClient(files)
+    )
+    # Gate the metadata delete itself — after the note upload, before the
+    # commit — at the SDK boundary.
+    arrived, resume = threading.Event(), threading.Event()
+    metadata_path = store._join("spaces", space_id, "space.json")
+    real_delete = files.delete
+
+    def gated_delete(file_path: str) -> None:
+        if file_path == metadata_path:
+            arrived.set()
+            resume.wait(10)
+        real_delete(file_path)
+
+    files.delete = gated_delete
+    outcome: dict[str, object] = {}
+
+    def deleter() -> None:
+        outcome["deleted"] = store.delete(space_id)
+
+    thread = threading.Thread(target=deleter)
+    thread.start()
+    assert arrived.wait(10)
+    assert other._drain_step() == 0  # the in-flight delete's note stays
+    assert [path for path in files.tree() if "/.trash/" in path]
+    resume.set()
+    thread.join(10)
+    files.delete = real_delete
+    assert outcome["deleted"] is True
+    while other._drain_step():
+        pass
+    assert not [path for path in files.tree() if f"/spaces/{space_id}/" in path]
+    assert not [path for path in files.tree() if "/.trash/" in path]
+
+
+def test_nested_deletes_then_recreation_keep_their_own_trees() -> None:
+    # Deleting a child creates its pointer slot as a directory; the parent's
+    # own pointer file sits beside it, so the ancestor's deletion still
+    # commits, and each re-created directory lives in its own generation.
+    store, _, _ = make_volume_space_store(maintain=False)
+    handle = store.space_files(store.create(ALICE, "Board").id)
+    handle.mkdirs("docs/x")
+    handle.create_json("docs/x/a.json", {"n": 1})
+    handle.create_json("docs/other.json", {"n": 2})
+
+    handle.delete_tree("docs/x")
+    assert handle.list_paths("docs") == ["other.json"]
+    handle.delete_tree("docs")
+    with pytest.raises(NotFound):
+        handle.list_paths("docs")
+
+    handle.mkdirs("docs/x")
+    handle.create_json("docs/x/a.json", {"n": 3})
+    assert handle.read_json("docs/x/a.json") == {"n": 3}
+    assert handle.list_paths("docs") == ["x"]
+    assert handle.list_paths("docs/x") == ["a.json"]
+    # The doomed trees drain away; the re-created generation survives.
+    while store._drain_step():
+        pass
+    assert handle.read_json("docs/x/a.json") == {"n": 3}

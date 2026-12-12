@@ -45,6 +45,7 @@ from tests.stores.fake_databricks_files import (
 )
 
 _POINTER_SEG = ".p"
+_POINTER_LEAF = "@ptr"
 
 READ = SpacePermissions(read=True)
 DATA_EDIT = SpacePermissions(read=True, write_data=True)
@@ -325,21 +326,32 @@ class StoreLayout:
         return path.startswith(f"{prefix}/") if prefix else not path.startswith(".")
 
     def _pointers(self, tree: dict) -> dict[str, int]:
-        """The store's generation pointers, keyed by the logical path they detach."""
+        """The store's generation pointers, keyed by the logical path they detach.
+
+        A pointer file lives at ``<scope>/.p/<logical path>/@ptr`` — for a
+        space the scope is ``spaces/<id>`` and content keys carry ``files/``;
+        for a user scope the pointer tree hangs at ``users/.p/<key>`` and the
+        root pointer is the key itself.
+        """
         pointers: dict[str, int] = {}
         for path, entry in tree.items():
             if entry.is_directory:
                 continue
             parts = path[len(VOLUME_ROOT) + 1 :].split("/")
-            if _POINTER_SEG not in parts:
+            if _POINTER_SEG not in parts or parts[-1] != _POINTER_LEAF:
                 continue
             cut = parts.index(_POINTER_SEG)
             scope_root = parts[:cut]
+            mirror = parts[cut + 1 : -1]
             match = _GEN.search(scope_root[-1])
             if match is not None:
                 scope_root[-1] = scope_root[-1][: match.start()]
+            if scope_root[0] == "spaces":
+                key = [*scope_root, "files", *mirror]
+            else:
+                key = [*scope_root, *mirror]
             try:
-                pointers["/".join([*scope_root, *parts[cut + 1 :]])] = int(entry.content)
+                pointers["/".join(key)] = int(entry.content)
             except ValueError:
                 continue
         return pointers
