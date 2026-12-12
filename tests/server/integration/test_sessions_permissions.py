@@ -45,6 +45,7 @@ from omnigent.stores.host_store import HostStore
 from omnigent.stores.permission_store.sqlalchemy_store import (
     SqlAlchemyPermissionStore,
 )
+from tests.budgets import budget
 from tests.server.conftest import ControllableMockClient
 from tests.server.helpers import (
     build_agent_bundle,
@@ -1154,6 +1155,57 @@ async def test_cost_control_override_patch_requires_edit_access(
 
 
 # ── Public access via __public__ sentinel ────────────────────
+
+
+async def test_public_grant_policy_check_runs_off_the_event_loop(
+    auth_client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A ``__public__`` grant reads the public-sharing policy on a worker thread.
+
+    The policy reads the admin's override files, so it must not block the event loop.
+    """
+    from omnigent.server.routes.sessions import routes_permissions
+
+    agent = await create_test_agent(auth_client, user="bryan")
+    session = await _create_session_as(auth_client, agent["id"], "user-a", title="public-off-loop")
+    policy_threads: list[threading.Thread] = []
+    real_check = routes_permissions.require_public_grant_allowed
+
+    def recording_check(*args: Any, **kwargs: Any) -> None:
+        policy_threads.append(threading.current_thread())
+        return real_check(*args, **kwargs)
+
+    monkeypatch.setattr(routes_permissions, "require_public_grant_allowed", recording_check)
+    resp = await _grant_permission(
+        auth_client,
+        session["id"],
+        granter="user-a",
+        target_user="__public__",
+        level=LEVEL_READ,
+    )
+    assert resp.status_code == 200, resp.text
+    assert len(policy_threads) == 1
+    # The ASGI app runs on this test's event loop, i.e. this thread.
+    assert threading.current_thread() not in policy_threads
+
+
+async def test_public_grant_refused_by_kill_switch_off_the_event_loop(
+    auth_client: httpx.AsyncClient,
+    auth_app: FastAPI,
+) -> None:
+    """The public-sharing kill switch still refuses a ``__public__`` grant after the hop."""
+    agent = await create_test_agent(auth_client, user="bryan")
+    session = await _create_session_as(auth_client, agent["id"], "user-a", title="public-killed")
+    auth_app.state.public_sharing = lambda: False
+    resp = await _grant_permission(
+        auth_client,
+        session["id"],
+        granter="user-a",
+        target_user="__public__",
+        level=LEVEL_READ,
+    )
+    assert resp.status_code == 403, resp.text
 
 
 async def test_public_grant_hides_from_list_but_allows_direct_access(
@@ -3949,7 +4001,7 @@ async def test_stream_presence_spans_subagent_conversations(
         )
     )
     try:
-        join = await root_collector.next_event()
+        join = await root_collector.next_event(timeout=budget(2.0))
         assert join["type"] == "session.presence"
         assert [v["user_id"] for v in join["viewers"]] == ["alice@example.com"]
 
@@ -3966,7 +4018,7 @@ async def test_stream_presence_spans_subagent_conversations(
             # Alice's root stream learns of Bob. Pre-fix this never
             # fired: Bob's registration lived under the child id and
             # the root stream got no presence event at all.
-            both = await root_collector.next_event()
+            both = await root_collector.next_event(timeout=budget(2.0))
             assert both["type"] == "session.presence"
             assert both["conversation_id"] == parent_id
             assert [v["user_id"] for v in both["viewers"]] == [
@@ -3975,7 +4027,7 @@ async def test_stream_presence_spans_subagent_conversations(
             ]
             # Bob's child stream gets the SAME tree-wide list, stamped
             # with the child id his client guards incoming events by.
-            child_event = await child_collector.next_event()
+            child_event = await child_collector.next_event(timeout=budget(2.0))
             assert child_event["type"] == "session.presence"
             assert child_event["conversation_id"] == child.id
             assert [v["user_id"] for v in child_event["viewers"]] == [

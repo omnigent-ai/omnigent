@@ -5770,10 +5770,10 @@ async def _prepare_claude_terminal(
         marks. ``None`` disables output.
     :param startup_progress: Optional user-visible progress renderer,
         e.g. a handle from :func:`runner_startup_progress`.
-    :param append_system_prompt: Session startup instructions for
-        ``--append-system-prompt``, applied on fresh launch and cold
-        resume only — the hot-reattach fast path below returns before
-        this is used, so it never relaunches or duplicates the flag.
+    :param append_system_prompt: Session startup instructions. Fresh launches
+        read them from a private prompt file; a resumed conversation uses
+        SessionStart context. The hot-reattach fast path below returns before
+        this is used, so it never relaunches Claude or re-applies them.
     :returns: Prepared terminal details.
     :raises click.ClickException: If any server operation fails.
     """

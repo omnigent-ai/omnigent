@@ -1,4 +1,4 @@
-import { useQuery } from "@tanstack/react-query";
+import { queryOptions, useQuery } from "@tanstack/react-query";
 import { useProjects } from "@/hooks/useConversations";
 import { isFeatureEnabled } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
@@ -32,7 +32,16 @@ export class AmbiguousFactoryProjectError extends Error {
   }
 }
 
-async function findSharedProject(
+/** The shared project a name-only lookup resolved to: its last result, unless the name is ambiguous. */
+export function resolvedSharedProjectId(lookup: {
+  data?: string | null;
+  error: unknown;
+}): string | null {
+  return lookup.error instanceof AmbiguousFactoryProjectError ? null : (lookup.data ?? null);
+}
+
+/** Finds the one shared project with this name, walking every page; a second match is ambiguous. */
+export async function findSharedProject(
   projectName: string,
   after: string | null = null,
   cursors = new Set<string>(),
@@ -49,6 +58,19 @@ async function findSharedProject(
   if (cursors.has(page.next_cursor)) throw new Error("Shared project paging did not advance");
   cursors.add(page.next_cursor);
   return findSharedProject(projectName, page.next_cursor, cursors, projectId);
+}
+
+/**
+ * The shared-project lookup by name. Every observer of it uses these options, so a refetch
+ * that one of them drives never retries and always runs the real lookup.
+ */
+export function sharedProjectLookupOptions(projectName: string) {
+  return queryOptions({
+    queryKey: [...FACTORY_SHARED_PROJECT_KEY, projectName],
+    queryFn: () => findSharedProject(projectName),
+    retry: false,
+    staleTime: 30_000,
+  });
 }
 
 /**
@@ -104,13 +126,7 @@ export function useFactoryProject(projectName: string): {
   const ownId = ownerFeatureOn ? (ownProject?.id ?? null) : null;
   const lookShared =
     featureOn && !requestedId && projects.data !== undefined && ownProject === undefined;
-  const shared = useQuery({
-    queryKey: [...FACTORY_SHARED_PROJECT_KEY, projectName],
-    queryFn: () => findSharedProject(projectName),
-    enabled: lookShared,
-    retry: false,
-    staleTime: 30_000,
-  });
+  const shared = useQuery({ ...sharedProjectLookupOptions(projectName), enabled: lookShared });
   const sharedAmbiguous = shared.error instanceof AmbiguousFactoryProjectError;
   const sharedLookupFailed =
     lookShared &&
@@ -119,8 +135,7 @@ export function useFactoryProject(projectName: string): {
   const candidateId =
     (featureOn ? requestedId : null) ??
     ownId ??
-    (lookShared && !sharedAmbiguous ? shared.data : null) ??
-    null;
+    (lookShared ? resolvedSharedProjectId(shared) : null);
   const settings = useQuery({
     queryKey: factoryKeys.settings(candidateId ?? ""),
     queryFn: () => readFactorySettings(candidateId!),

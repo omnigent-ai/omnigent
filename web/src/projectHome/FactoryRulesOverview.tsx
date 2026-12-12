@@ -21,8 +21,10 @@ import { useLocation, useRebasePath } from "@/lib/routing";
 import { getShareableAppLink } from "@/lib/shareLink";
 import { FactoryHelperLimitField } from "./FactoryHelperLimitField";
 import { FactorySessionDefaults } from "./FactorySessionDefaults";
+import { AttentionCount } from "./FactoryAttentionBadges";
+import { pendingProposalsLabel, usePendingMandateProposals } from "./usePendingMandateProposals";
 
-export type RulesSectionKey = "mandate" | "stages" | "approvals" | "people" | "advanced";
+export type RulesSectionKey = "mandate" | "stages" | "approvals" | "team" | "people" | "advanced";
 
 const signOffs = [
   { name: "Review", label: "approved" },
@@ -40,7 +42,7 @@ function Section({
   children,
 }: {
   title: string;
-  edit?: { label: string; open: () => void };
+  edit?: { label: string; open: () => void; badge?: ReactNode };
   children: ReactNode;
 }) {
   return (
@@ -50,6 +52,7 @@ function Section({
         {edit && (
           <Button size="sm" variant="outline" onClick={edit.open}>
             {edit.label}
+            {edit.badge}
           </Button>
         )}
       </div>
@@ -108,6 +111,11 @@ export function FactoryRulesOverview({
   });
   const identitiesKey = [...factoryKeys.identities(projectId), "rules"] as const;
   const manage = settings.permission_level >= LEVEL_MANAGE;
+  const pendingProposals = usePendingMandateProposals(
+    projectId,
+    active && manage && !refusal.data,
+    settings.beta_available === true,
+  );
   // Observe Team's cache without changing its query function or starting a read.
   const teamError = useSyncExternalStore(
     (changed) => client.getQueryCache().subscribe(changed),
@@ -170,7 +178,9 @@ export function FactoryRulesOverview({
     void client.cancelQueries({ queryKey: factorySharesKey(projectId) });
   }, [refused, client, projectId]);
   if (refused)
-    return <p role="status">Rules are unavailable. Reload the page to check access again.</p>;
+    return active ? (
+      <p role="status">Rules are unavailable. Reload the page to check access again.</p>
+    ) : null;
   const pages = identities.isError ? [] : (identities.data?.pages ?? []);
   const roles = [
     ...new Map(pages.flatMap((page) => page.data).map((role) => [role.id, role])).values(),
@@ -197,7 +207,20 @@ export function FactoryRulesOverview({
       <div hidden={selected !== "mandate"}>
         <Section
           title="Mandate"
-          edit={manage ? { label: "Edit mandate", open: onMandate } : undefined}
+          edit={
+            manage
+              ? {
+                  label: "Edit mandate",
+                  open: onMandate,
+                  badge: (
+                    <AttentionCount
+                      count={pendingProposals}
+                      label={pendingProposalsLabel(pendingProposals)}
+                    />
+                  ),
+                }
+              : undefined
+          }
         >
           <h4 className="flex items-center gap-3 font-medium">
             <FileTextIcon aria-hidden className="size-5 text-brand-accent" />
@@ -473,8 +496,11 @@ export function FactoryRulesOverview({
               </Button>
             )}
           </div>
-          {!onSettings && manage && selected === "advanced" && (
-            <FactorySessionDefaults projectId={projectId} enabled={active} />
+          {!onSettings && manage && (
+            <FactorySessionDefaults
+              projectId={projectId}
+              enabled={active && selected === "advanced"}
+            />
           )}
           {!onSettings && !manage && (
             <p className="text-muted-foreground">

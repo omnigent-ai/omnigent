@@ -35,7 +35,7 @@ import logging
 import time
 import uuid
 from collections import OrderedDict, deque
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from itertools import chain, groupby
@@ -173,13 +173,13 @@ LEVEL_CAP_ACTOR_KEY = "level_cap"
 
 @dataclass(frozen=True)
 class TurnActor:
-    """Whom a delivered turn acts as.
+    """The delivered input's audit author and write cap, not the agent's authority.
 
     :param user_id: The person who wrote the event, or the user the agent that wrote
         it runs as; ``None`` on a single-user server.
     :param level_cap: The most the turn may do in the project, one of :data:`LEVEL_CAPS`,
         such as ``LEVEL_EDIT`` for a message from someone outside it; ``None`` leaves the
-        user's own level.
+        author's input-trust level unchanged.
     """
 
     user_id: str | None
@@ -187,8 +187,11 @@ class TurnActor:
 
 
 def turn_level(runtime: FactoryRuntime, project: Project, actor: TurnActor) -> int | None:
-    """The level *actor*'s turn acts at in *project* now: the user's current level,
-    lowered to the cap when one is set. ``None`` once the user has no access."""
+    """The author's current input-trust level, lowered by the input cap.
+
+    Delivery drops an event when its author loses access. This is not the receiving
+    agent's authority, which comes from its own session and project grants.
+    """
     level = runtime.project_level(project, actor.user_id)
     if level is None or actor.level_cap is None or actor.level_cap >= level:
         return level
@@ -211,7 +214,7 @@ def read_level_cap(written: str) -> int:
 
 
 def tool_turn(user_id: str | None, actor: Mapping[str, str] | None) -> TurnActor:
-    """The turn a tool call acts for: *user_id*, capped at the level that the call's
+    """The tool call's audit author and input cap: *user_id*, with the cap that the call's
     *actor* carries under :data:`LEVEL_CAP_ACTOR_KEY`, which is its session's cap.
 
     :raises OmnigentError: ``FORBIDDEN`` for a cap :func:`read_level_cap` can't read.
@@ -289,6 +292,7 @@ class FactoryNotifications:
         monotonic: Callable[[], float] = time.monotonic,
         elect_scanner: Callable[[], bool] = lambda: False,
         batch_writes_enabled: Callable[[], bool] = lambda: False,
+        github_credential: Callable[[str | None], Awaitable[tuple[str, str | None]]] | None = None,
     ) -> None:
         self._runtime = runtime
         self._deliver = deliver
@@ -309,6 +313,7 @@ class FactoryNotifications:
             clock=clock,
             monotonic=monotonic,
             enabled=lambda: self._enabled(),
+            github_credential=github_credential,
         )
         self._cursor: str | None = None
         self._lane_cursors: dict[int, str | None] = {}
@@ -864,9 +869,16 @@ class FactoryNotifications:
                         batch.session_id,
                         input_id,
                     )
-                except (SQLAlchemyError, ValueError, EnvelopeCipherUnavailableError):
+                except (SQLAlchemyError, EnvelopeCipherUnavailableError):
+                    # Unknown whether it was saved, so it isn't settled or counted yet.
                     _logger.warning(
                         "Expired digest receipt unavailable (%d events)", len(batch.members)
+                    )
+                    return True
+                except ValueError:
+                    # Retrying can't repair a damaged receipt, so settle it without counting.
+                    _logger.warning(
+                        "Expired digest receipt unreadable (%d events)", len(batch.members)
                     )
                 _logger.warning(
                     "Digest retry window expired (%d events, %d saved inputs)",
