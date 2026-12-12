@@ -476,9 +476,8 @@ def _candidate_preflight(
             else None
         )
         if conv is not None and conv.host_id is not None:
-            now = int(time.time())
             in_flight = tasks.get_in_flight_run_for_conversation(
-                conv.id, now=now, running_since=now - STALE_RUN_MAX_AGE_SECONDS
+                conv.id, running_since=int(time.time()) - STALE_RUN_MAX_AGE_SECONDS
             )
             if in_flight is None:
                 if adopt_candidate(factory, target[0], target[1], task.id):

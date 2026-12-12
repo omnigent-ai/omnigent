@@ -2028,9 +2028,13 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         return run_write_transaction(self._session_immediate, "fail_stale_task_runs", write)
 
     def get_in_flight_run_for_conversation(
-        self, conversation_id: str, *, now: int, running_since: int
+        self, conversation_id: str, *, running_since: int
     ) -> ScheduledTaskRun | None:
-        """The conversation's run that holds its manager's start, bounded as recovery bounds it."""
+        """The conversation's starting or running run, held until *running_since* ages it out.
+
+        Recovery can keep a starting run open past its lease while its launch is unsettled, so
+        the stale-run cutoff is the only bound for either status.
+        """
         starting_code = encode_scheduled_task_run_status("starting")
         running_code = encode_scheduled_task_run_status("running")
         began = func.coalesce(SqlScheduledTaskRun.fired_at, SqlScheduledTaskRun.scheduled_at)
@@ -2041,10 +2045,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                     SqlScheduledTaskRun.workspace_id == current_workspace_id(),
                     SqlScheduledTaskRun.conversation_id == conversation_id,
                     or_(
-                        and_(
-                            SqlScheduledTaskRun.status == starting_code,
-                            SqlScheduledTaskRun.lease_expires_at > now,
-                        ),
+                        SqlScheduledTaskRun.status == starting_code,
                         and_(SqlScheduledTaskRun.status == running_code, began > running_since),
                     ),
                 )

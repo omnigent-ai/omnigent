@@ -1451,8 +1451,8 @@ async def _release_replaceable_session(deps: FireDeps, task: ScheduledTask) -> S
         conv is not None
         and factory_target(task.prompt) is not None
         and _lazy_start_factory(deps.app_state) is not None
-        and await asyncio.to_thread(_active_attach_run, deps, conv.id) is not None
         and (conv.host_id is None or await is_candidate_fire(deps.app_state, task))
+        and await asyncio.to_thread(_active_attach_run, deps, conv.id) is not None
     ):
         # A poll during a manager's start leaves its session for that start to bind.
         raise _CannotLaunchScheduledFire(
@@ -1496,9 +1496,8 @@ async def _release_replaceable_session(deps: FireDeps, task: ScheduledTask) -> S
 
 def _active_attach_run(deps: FireDeps, conversation_id: str) -> Any | None:
     """The run of this session that still holds its manager's start, if any."""
-    now = int(time.time())
     return deps.scheduled_task_store.get_in_flight_run_for_conversation(
-        conversation_id, now=now, running_since=now - STALE_RUN_MAX_AGE_SECONDS
+        conversation_id, running_since=int(time.time()) - STALE_RUN_MAX_AGE_SECONDS
     )
 
 

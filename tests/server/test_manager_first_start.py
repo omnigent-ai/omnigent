@@ -1039,3 +1039,29 @@ async def test_an_unusable_replacement_session_is_removed_at_the_swap(
     assert stored["manager_task_id"] == watcher.id
     assert app.state.scheduled_task_store.get(candidate.id) is None
     assert launches.provisioned[0] in fake.terminated
+
+
+@pytest.mark.asyncio
+async def test_a_start_unsettled_past_its_lease_still_holds_the_next_poll(
+    make: Any,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A starting run whose lease lapsed, with its launch unsettled, keeps the watcher held."""
+    from omnigent.server.routes import sessions
+
+    fake = _fake_launcher()
+    app, _project, task, _binding_id = await _sandbox_first_start_watcher(make)
+    _features(app, LAZY_FEATURES)
+    monkeypatch.setattr(sessions, "_run_managed_launch", _Launches(app, fake, failures=1))
+    await _fire_on_sandbox(app, task, fake=fake, startup=FakeStartupInputs())
+    tasks = app.state.scheduled_task_store
+    task = tasks.get(task.id)
+    # Recovery keeps this start open with no live lease while the launch is unsettled.
+    tasks.create_run(
+        uuid.uuid4().hex, task.id, "starting", int(time.time()), conversation_id=task.session_id
+    )
+    retry = _Launches(app, fake)
+    monkeypatch.setattr(sessions, "_run_managed_launch", retry)
+    await _poll_sandbox(app, task, fake=fake, startup=FakeStartupInputs())
+    await _drain_managed_launches()
+    assert retry.provisioned == []

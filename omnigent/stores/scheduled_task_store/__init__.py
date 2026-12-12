@@ -730,14 +730,13 @@ class ScheduledTaskStore(ABC):
 
     @abstractmethod
     def get_in_flight_run_for_conversation(
-        self, conversation_id: str, *, now: int, running_since: int
+        self, conversation_id: str, *, running_since: int
     ) -> ScheduledTaskRun | None:
         """
-        Return the conversation's run that still holds its manager's start, or ``None``.
+        Return the conversation's ``starting`` or ``running`` run, or ``None``.
 
-        A ``starting`` run holds it while its lease runs past *now*. A ``running`` run holds
-        it when it began after *running_since*, the stale-run cutoff. Older runs are left to
-        lease recovery and the stale-run backstop.
+        A ``starting`` run is held until recovery settles it. A ``running`` run is held when
+        it began after *running_since*, the stale-run cutoff, which bounds both statuses.
         """
         ...
 
