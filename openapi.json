@@ -17552,8 +17552,11 @@
             "anyOf": [
               {
                 "items": {
+                  "maxLength": 64,
+                  "minLength": 1,
                   "type": "string"
                 },
+                "maxItems": 64,
                 "type": "array"
               },
               {
@@ -17594,6 +17597,7 @@
                   ],
                   "type": "string"
                 },
+                "maxItems": 64,
                 "type": "array"
               },
               {
@@ -17608,6 +17612,7 @@
                 "additionalProperties": {
                   "type": "string"
                 },
+                "maxProperties": 16,
                 "type": "object"
               },
               {
@@ -17620,8 +17625,11 @@
             "anyOf": [
               {
                 "items": {
+                  "maxLength": 64,
+                  "minLength": 1,
                   "type": "string"
                 },
+                "maxItems": 256,
                 "type": "array"
               },
               {
@@ -17634,8 +17642,11 @@
             "anyOf": [
               {
                 "items": {
+                  "maxLength": 64,
+                  "minLength": 1,
                   "type": "string"
                 },
+                "maxItems": 256,
                 "type": "array"
               },
               {
@@ -17648,8 +17659,11 @@
             "anyOf": [
               {
                 "items": {
+                  "maxLength": 64,
+                  "minLength": 1,
                   "type": "string"
                 },
+                "maxItems": 64,
                 "type": "array"
               },
               {
@@ -17662,8 +17676,11 @@
             "anyOf": [
               {
                 "items": {
+                  "maxLength": 64,
+                  "minLength": 1,
                   "type": "string"
                 },
+                "maxItems": 128,
                 "type": "array"
               },
               {
@@ -17687,8 +17704,11 @@
             "anyOf": [
               {
                 "items": {
+                  "maxLength": 64,
+                  "minLength": 1,
                   "type": "string"
                 },
+                "maxItems": 256,
                 "type": "array"
               },
               {

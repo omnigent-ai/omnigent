@@ -1145,6 +1145,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                         "agent_id",
                         "mcp_services",
                         "trigger_config",
+                        "permission_mode",
                     )
                 ):
                     raise OmnigentError(

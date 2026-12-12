@@ -5070,6 +5070,171 @@ async def test_shutdown_cancelling_the_bind_write_keeps_the_session_startable(
         future.cancel()
 
 
+async def test_shutdown_hands_a_launch_to_the_host_it_started(
+    managed_session_env: ManagedSessionEnv,
+    monkeypatch: pytest.MonkeyPatch,
+    db_uri: str,
+    tmp_path: Path,
+) -> None:
+    """
+    A launch shutdown cancels after its host started binds the session to that host.
+
+    The host runs with an armed token, so it can still connect once this replica
+    is gone, and the replica it reaches starts the session's runner. Failing the
+    launch instead would leave a running sandbox with nothing to run.
+    """
+    from omnigent.server.routes.sessions import cancel_managed_launch_tasks
+
+    env = managed_session_env
+    monkeypatch.setattr("omnigent.server.managed_hosts.MANAGED_HOST_ONLINE_TIMEOUT_S", 10)
+    started: list[HostStartInvocation] = []
+    # The host starts but doesn't reach this replica before it shuts down.
+    install_fake_modal_launcher(monkeypatch, FakeSandboxLauncher(on_host_start=started.append))
+    agent = await create_test_agent(env.client, name="managed-shutdown-handoff-agent")
+    resp = await env.client.post(
+        "/v1/sessions", json={"agent_id": agent["id"], "host_type": "managed"}
+    )
+    assert resp.status_code == 201, resp.text
+    session_id = resp.json()["id"]
+    launch = env.app.state.managed_launches.get(session_id)
+    assert launch is not None
+    await poll_until_async(lambda: launch.handoff_host is not None)
+
+    await asyncio.wait_for(cancel_managed_launch_tasks(), timeout=budget(5.0))
+
+    [invocation] = started
+    conv = env.conv_store.get_conversation(session_id)
+    assert conv is not None
+    assert (conv.host_id, conv.runner_id) == (invocation.host_id, None)
+    assert conv.labels.get(STARTUP_LABEL) == "pending"
+
+    # Replicas share artifact storage, which holds the session's agent bundle.
+    next_replica, _, _ = _managed_app(db_uri, tmp_path)
+    # Returns once the replica it reached asks it to start the runner; kept
+    # referenced so the host stays online.
+    _tunnel = await asyncio.wait_for(
+        _fake_sandbox_host(
+            next_replica, invocation.host_id, invocation.host_name, invocation.token
+        ),
+        timeout=budget(15.0),
+    )
+    await poll_until_async(
+        lambda: (
+            (current := env.conv_store.get_conversation(session_id)) is not None
+            and current.runner_id is not None
+        )
+    )
+
+
+async def test_shutdown_fails_a_launch_whose_host_is_still_starting(
+    managed_session_env: ManagedSessionEnv,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Shutdown still fails a launch whose host hasn't finished starting.
+
+    The host may never run, so nothing would connect for the session.
+    """
+    import threading
+
+    from omnigent.server.routes.sessions import cancel_managed_launch_tasks
+
+    env = managed_session_env
+    monkeypatch.setattr("omnigent.server.managed_hosts.MANAGED_HOST_ONLINE_TIMEOUT_S", 10)
+    starting = threading.Event()
+    release = threading.Event()
+
+    def start_host(_invocation: HostStartInvocation) -> None:
+        starting.set()
+        release.wait(timeout=10)
+
+    install_fake_modal_launcher(monkeypatch, FakeSandboxLauncher(on_host_start=start_host))
+    agent = await create_test_agent(env.client, name="managed-shutdown-host-starting-agent")
+    resp = await env.client.post(
+        "/v1/sessions", json={"agent_id": agent["id"], "host_type": "managed"}
+    )
+    assert resp.status_code == 201, resp.text
+    session_id = resp.json()["id"]
+    await asyncio.wait_for(asyncio.to_thread(starting.wait, 10), timeout=budget(15.0))
+
+    try:
+        await asyncio.wait_for(cancel_managed_launch_tasks(), timeout=budget(5.0))
+    finally:
+        release.set()
+
+    conv = env.conv_store.get_conversation(session_id)
+    assert conv is not None and conv.host_id is None
+    assert conv.labels.get(STARTUP_LABEL) == "failed"
+
+
+async def test_shutdown_during_a_failed_launch_rollback_does_not_hand_off_the_host(
+    managed_session_env: ManagedSessionEnv,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A launch that shutdown cancels while it rolls back a failure still fails.
+
+    The rollback terminates the host, and the binding store accepts a host id
+    once its row is gone, so binding the session to it would leave its startup
+    pending on a host that never connects.
+    """
+    import threading
+
+    from omnigent.server.routes._sessions.common import _managed_launch_tasks
+    from omnigent.server.routes.sessions import cancel_managed_launch_tasks
+
+    env = managed_session_env
+    monkeypatch.setattr("omnigent.server.managed_hosts.MANAGED_HOST_ONLINE_TIMEOUT_S", 10)
+    # The host launches the runner, which never connects, so the launch rolls back.
+    monkeypatch.setattr(
+        "omnigent.server.routes.sessions._HOST_RELAUNCH_RUNNER_CONNECT_TIMEOUT_S", 0.2
+    )
+    loop = asyncio.get_running_loop()
+    host_futures: list[asyncio.Future[ApplicationCommunicator]] = []
+
+    def start_host(invocation: HostStartInvocation) -> None:
+        future = asyncio.run_coroutine_threadsafe(
+            _fake_sandbox_host(
+                env.app, invocation.host_id, invocation.host_name, invocation.token
+            ),
+            loop,
+        )
+        host_futures.append(asyncio.wrap_future(future, loop=loop))
+
+    fake = FakeSandboxLauncher(on_host_start=start_host)
+    terminating = threading.Event()
+    release = threading.Event()
+
+    def terminate(_sandbox_id: str) -> None:
+        terminating.set()
+        release.wait(timeout=10)
+
+    monkeypatch.setattr(fake, "terminate", terminate)
+    install_fake_modal_launcher(monkeypatch, fake)
+    agent = await create_test_agent(env.client, name="managed-shutdown-rollback-agent")
+    resp = await env.client.post(
+        "/v1/sessions", json={"agent_id": agent["id"], "host_type": "managed"}
+    )
+    assert resp.status_code == 201, resp.text
+    session_id = resp.json()["id"]
+    await asyncio.wait_for(asyncio.to_thread(terminating.wait, 10), timeout=budget(15.0))
+
+    launches = list(_managed_launch_tasks)
+    shutdown = asyncio.create_task(cancel_managed_launch_tasks())
+    try:
+        # Shutdown cancels the launch while the provider is still terminating its host.
+        await poll_until_async(lambda: all(t.cancelling() or t.done() for t in launches))
+    finally:
+        release.set()
+    await asyncio.wait_for(shutdown, timeout=budget(10.0))
+
+    conv = env.conv_store.get_conversation(session_id)
+    assert conv is not None and conv.host_id is None
+    assert conv.labels.get(STARTUP_LABEL) == "failed"
+    for future in host_futures:
+        future.cancel()
+
+
 async def test_managed_session_deleted_during_provision_terminates_sandbox(
     managed_session_env: ManagedSessionEnv,
     monkeypatch: pytest.MonkeyPatch,

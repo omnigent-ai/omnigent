@@ -767,8 +767,8 @@ class SysTriggerSubscriptionUpdateTool(Tool):
                             "items": {"type": "string"},
                             "description": (
                                 "Session IDs to add to muted_session_ids (suppresses routine "
-                                "turn/status/comment noise; never mutes input.requested or "
-                                "turn.failed)."
+                                "turn/status/comment noise; never mutes input.requested, "
+                                "turn.failed or ticket.ask)."
                             ),
                         },
                         "unmute_session_ids": {

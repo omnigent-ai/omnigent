@@ -232,7 +232,11 @@ def main() -> None:
         frozen = [args.diff.resolve(), args.prompt.resolve()]
         # Preserve the prompt's original absolute guidance paths as read-only
         # exceptions; the checkout and publishing scripts remain unreachable.
-        for relative in ("docs/DATABASE_BEST_PRACTICES.md", "dev/lint/lint_reference_policy.py"):
+        for relative in (
+            "docs/DATABASE_BEST_PRACTICES.md",
+            "docs/EVENT_LOOP_BEST_PRACTICES.md",
+            "dev/lint/lint_reference_policy.py",
+        ):
             guidance_file = checkout / relative
             if guidance_file.exists():
                 frozen.append(guidance_file)

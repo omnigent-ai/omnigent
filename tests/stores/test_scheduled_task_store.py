@@ -1306,6 +1306,27 @@ def test_update_from_a_stale_snapshot_conflicts_on_schedule_changes(
     assert saved.name == snapshot.name
 
 
+def test_a_stale_snapshot_conflicts_when_the_permission_mode_changed(
+    store: SqlAlchemyScheduledTaskStore,
+) -> None:
+    """A write that resends a mode a person has since cleared must not write it back."""
+    snapshot = _session_task(store, "st_stale_mode", permission_mode="bypassPermissions")
+    # Unchanged since the snapshot, so an update that checks it still applies.
+    assert store.update(snapshot.id, expected_schedule=snapshot, name="Renamed") is not None
+    store.update(snapshot.id, permission_mode=None)
+
+    with pytest.raises(OmnigentError, match="Reload and try again") as raised:
+        store.update(
+            snapshot.id,
+            expected_schedule=snapshot,
+            permission_mode="bypassPermissions",
+        )
+
+    assert raised.value.code == ErrorCode.CONFLICT
+    saved = store.get(snapshot.id)
+    assert saved is not None and saved.permission_mode is None
+
+
 def test_update_guard_sees_the_locked_task_and_a_refusal_saves_nothing(
     store: SqlAlchemyScheduledTaskStore,
 ) -> None:
