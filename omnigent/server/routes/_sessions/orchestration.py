@@ -8901,29 +8901,31 @@ async def _record_turn_actor(
         )
 
 
-def _pins_queued_turns(
+async def _pins_queued_turns(
     conv: Conversation,
     factory: FactoryRuntime | None,
     runner_router: RunnerRouter | None,
 ) -> bool:
     """Whether a queued turn's sender is pinned by its runner rather than at forward time.
 
-    Only when the session's bound runner advertised the pin capability, and Factory is
-    on for the project's owner. The capability is checked first, so a runner without it
-    does no owner lookup. Factory's flag can differ per owner, so the owner is the one
-    whose flag counts.
+    Checked in order, cheapest first: Factory must be possibly on for the deployment, the
+    session's runner must advertise the pin capability, and the session must belong to a
+    project. Only then is the project owner's flag asked, with the owner read off the event
+    loop, since a memo miss reads the database. Factory's flag can differ per owner, so the
+    owner's flag is the one that counts.
     """
     from omnigent.runner.transports.ws_tunnel.frames import TURN_INPUT_PIN_CAPABILITY
 
     if (
         factory is None
+        or not factory.may_be_enabled()
         or runner_router is None
         or conv.runner_id is None
         or conv.project_id is None
         or not runner_router.runner_has_capability(conv.runner_id, TURN_INPUT_PIN_CAPABILITY)
     ):
         return False
-    owner = factory.project_owner(conv.project_id)
+    owner = await asyncio.to_thread(factory.project_owner, conv.project_id)
     return owner is not None and factory.enabled_for(owner)
 
 
@@ -10402,7 +10404,7 @@ async def _dispatch_session_event_to_runner_impl(
         agent_revision=agent_revision,
         startup_input_id=startup_input.input_id if startup_input is not None else None,
         sender_context=sender_context,
-        pin_turns=_pins_queued_turns(conv, factory, runner_router),
+        pin_turns=await _pins_queued_turns(conv, factory, runner_router),
     )
     return _SessionEventDispatchResult(item_id=item_id, pending_id=None)
 

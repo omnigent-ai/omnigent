@@ -829,6 +829,54 @@ async def test_a_sender_with_factory_does_not_pin_when_the_owner_is_off(
     assert sum("INSERT INTO conversation_labels" in str(x) for x in statements) == 1
 
 
+async def test_deployment_factory_off_reads_no_project_for_the_pin(
+    factory_client_for,  # noqa: F811
+    db_uri,
+    monkeypatch,
+) -> None:
+    """Factory off for the deployment: a capable runner's project session reads no project."""
+    from omnigent.server.feature_flags import FeatureFlags
+    from omnigent.server.routes import sessions as sessions_mod
+    from omnigent.server.schemas import SessionEventInput
+    from tests.server.routes.test_factory_identity_sessions import _message
+
+    client, lead_id, _, _ = await _factory_message_peers(
+        factory_client_for, db_uri, direction="lead-to-role", shared=True
+    )
+    app = client._transport.app
+    store = app.state.factory.conversation_store
+    _stub_late_runner_bind(monkeypatch)
+    store.set_labels(lead_id, {"omnigent.startup": "ready"})
+    app.state.feature_flags = FeatureFlags()
+    factory = app.state.factory
+    # A cold owner memo: the setup above warmed it, and a warm memo would hide a read.
+    factory._gate_cache.clear()
+    project_reads: list[str] = []
+    real_project = factory.project
+
+    def counting_project(project_id: str, **kwargs: object) -> object:
+        project_reads.append(project_id)
+        return real_project(project_id, **kwargs)
+
+    monkeypatch.setattr(factory, "project", counting_project)
+    runner = await sessions_mod._get_runner_client(lead_id, None)
+    await sessions_mod._dispatch_session_event_to_runner(
+        lead_id,
+        store.get_conversation(lead_id),
+        SessionEventInput(**_message("Queued")),
+        store,
+        runner,
+        agent_name=None,
+        file_store=None,
+        artifact_store=None,
+        created_by="bob@example.com",
+        native_terminal_ready=True,
+        factory=factory,
+        runner_router=app.state.runner_router,
+    )
+    assert project_reads == []
+
+
 @pytest.mark.parametrize(
     "creator",
     ["capped-lead", "forwarded-lead", "capped-lead-factory-off", "uncapped-lead", "person"],
