@@ -186,11 +186,33 @@ def test_forgetting_a_session_restarts_its_drop_count(
     ]
 
 
+def _spawn_async_tool_kwargs(conversation_id: str) -> dict[str, Any]:
+    return {
+        "server_client": None,
+        "terminal_registry": None,
+        "resource_registry": None,
+        "agent_spec": None,
+        "conversation_id": conversation_id,
+        "task_id": None,
+        "agent_id": None,
+        "agent_name": None,
+        "runner_workspace": None,
+        "mcp_manager": None,
+        "filesystem_registry": None,
+    }
+
+
 async def test_evicted_subagent_completions_release_their_work_entries(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Completions pushed out of a full inbox unregister their work, as draining them does."""
     monkeypatch.setattr(subagent_work, "INBOX_CAP", 2)
+    monkeypatch.setattr(tool_dispatch, "INBOX_CAP", 2)
+
+    async def _quick_tool(**_kwargs: Any) -> str:
+        return "async output"
+
+    monkeypatch.setattr(tool_dispatch, "execute_tool", _quick_tool)
     parent_session_id = f"conv_{uuid.uuid4().hex}"
     child_session_ids = [f"conv_child_{uuid.uuid4().hex}" for _ in range(4)]
     inbox: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
@@ -248,6 +270,31 @@ async def test_evicted_subagent_completions_release_their_work_entries(
             (child_session_ids[3], "completed"),
             (child_session_ids[2], "failed"),
         ]
+        for item in queued:
+            inbox.put_nowait(item)
+
+        # An async-tool result at capacity evicts child 3's completion, which must be released.
+        async_tasks: dict[str, tuple[asyncio.Task[str], asyncio.Event]] = {}
+        handle = json.loads(
+            tool_dispatch._spawn_async_tool(
+                {"tool": "slow", "args": "{}"},
+                session_inbox=inbox,
+                session_async_tasks=async_tasks,
+                **_spawn_async_tool_kwargs(parent_session_id),
+            )
+        )
+        background_task, _cancel_event = async_tasks[handle["handle_id"]]
+        await background_task
+        retained = [inbox.get_nowait() for _ in range(2)]
+        assert retained[0]["conversation_id"] == child_session_ids[2]
+        assert retained[1] == {
+            "handle_id": handle["handle_id"],
+            "tool_name": "slow",
+            "status": "completed",
+            "output": "async output",
+        }
+        assert subagent_work.get_subagent_work(child_session_ids[3]) is None
+        assert subagent_work.get_subagent_work(child_session_ids[2]) is not None
     finally:
         subagent_work._session_inboxes_ref.pop(parent_session_id, None)
         for child_session_id in child_session_ids:
@@ -257,7 +304,7 @@ async def test_evicted_subagent_completions_release_their_work_entries(
 async def test_late_async_cancellation_after_delete_does_not_recount_drops(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A pending async tool cancelled by delete reports into a full, torn-down inbox uncounted."""
+    """Late reports into a torn-down session's full queues leave no counter and keep the result."""
     monkeypatch.setattr(tool_dispatch, "INBOX_CAP", 1)
 
     async def _never_finishes(**_kwargs: Any) -> str:
@@ -272,24 +319,24 @@ async def test_late_async_cancellation_after_delete_does_not_recount_drops(
     )
     inbox: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
     inbox.put_nowait({"type": "test.marker"})
+    # Seed a nonzero drop count on the inbox before deletion.
+    bounded_queue.bounded_put(
+        inbox, {"type": "test.marker"}, cap=1, what="sub-agent inbox", session_id=session_id
+    )
     subagent_work._session_inboxes_ref[session_id] = inbox
+    event_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+    event_queue.put_nowait({"type": "test.marker"})
+    bounded_queue.bounded_put(
+        event_queue, {"type": "test.marker"}, cap=1, what="event queue", session_id=session_id
+    )
+    runner_app._session_event_queues_ref[session_id] = event_queue
     session_async_tasks = app.state.session_async_tasks.setdefault(session_id, {})
     handle = json.loads(
         tool_dispatch._spawn_async_tool(
             {"tool": "slow", "args": "{}"},
             session_inbox=inbox,
             session_async_tasks=session_async_tasks,
-            server_client=None,
-            terminal_registry=None,
-            resource_registry=None,
-            agent_spec=None,
-            conversation_id=session_id,
-            task_id=None,
-            agent_id=None,
-            agent_name=None,
-            runner_workspace=None,
-            mcp_manager=None,
-            filesystem_registry=None,
+            **_spawn_async_tool_kwargs(session_id),
         )
     )
     background_task, _cancel_event = session_async_tasks[handle["handle_id"]]
@@ -299,7 +346,13 @@ async def test_late_async_cancellation_after_delete_does_not_recount_drops(
             resp = await client.delete(f"/v1/sessions/{session_id}")
             assert resp.status_code == 200, resp.text
         await background_task
+        # A suspended event stream re-puts its event when its client disconnects.
+        bounded_queue.bounded_put(
+            event_queue, {"type": "test.late"}, cap=1, what="event queue", session_id=session_id
+        )
     finally:
         subagent_work._session_inboxes_ref.pop(session_id, None)
+        runner_app._session_event_queues_ref.pop(session_id, None)
 
     assert [key for key in bounded_queue._dropped_counts if key[1] == session_id] == []
+    assert inbox.get_nowait()["status"] == "cancelled"

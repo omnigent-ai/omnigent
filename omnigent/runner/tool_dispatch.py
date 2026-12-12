@@ -11032,6 +11032,8 @@ def _spawn_async_tool(
     handle_id = f"handle_{uuid.uuid4().hex[:12]}"
     cancel_event = asyncio.Event()
 
+    from omnigent.runner import subagent_work as _subagent_work
+
     def _report(status: str, output: str) -> None:
         bounded_put(
             session_inbox,
@@ -11039,6 +11041,7 @@ def _spawn_async_tool(
             cap=INBOX_CAP,
             what="sub-agent inbox",
             session_id=conversation_id,
+            on_evict=_subagent_work.release_evicted_subagent_completion,
         )
         if status == "cancelled" or wake_on_async_result is None or conversation_id is None:
             return

@@ -4582,7 +4582,9 @@ def create_runner_app(
             _binding.relay.close()
         _session_histories.pop(session_id, None)
         _last_server_item_id.pop(session_id, None)
-        _session_event_queues.pop(session_id, None)
+        if torn_down_event_queue := _session_event_queues.pop(session_id, None):
+            # A suspended event stream may still re-put its event on cancellation.
+            retire_bounded_queue(torn_down_event_queue)
         if torn_down_inbox := _session_inboxes.pop(session_id, None):
             # Late async-tool cancellations still hold this queue and report into it.
             retire_bounded_queue(torn_down_inbox)
