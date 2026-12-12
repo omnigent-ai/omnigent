@@ -759,3 +759,12 @@ def test_sessions_of_other_harnesses_never_list_claude_servers(home, tmp_path) -
     assert servers == []
     with pytest.raises(ValueError):
         mcp_inventory.session_configured_mcp_servers("openai-agents", tmp_path)
+
+
+def test_a_claude_session_refuses_an_unreadable_project_layer(home, tmp_path) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / ".mcp.json").write_text("{not json")
+
+    with pytest.raises(ValueError, match="unreadable harness MCP layer"):
+        mcp_inventory.session_configured_mcp_servers("claude-native", project)

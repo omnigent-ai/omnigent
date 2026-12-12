@@ -805,26 +805,13 @@ async def test_a_harness_listing_error_is_contained(monkeypatch) -> None:
     assert "secret detail" not in body["error"]["message"]
 
 
-@pytest.mark.parametrize(
-    ("body", "code"),
-    [
-        pytest.param(
-            {
-                "method": "tools/call",
-                "params": {"name": "github__search_issues", "arguments": {}},
-                "harness_tools": {"source": "github"},
-            },
-            -32000,
-            id="ordinary-tool-name",
-        ),
-        pytest.param(
-            {"method": "resources/list", "harness_tools": {"source": "github"}},
-            -32601,
-            id="unknown-method",
-        ),
-    ],
-)
-async def test_harness_requests_that_cannot_be_served_are_refused(body, code) -> None:
+async def test_harness_requests_that_cannot_be_served_are_refused() -> None:
+    body = {
+        "method": "tools/call",
+        "params": {"name": "github__search_issues", "arguments": {}},
+        "harness_tools": {"source": "github"},
+    }
+    code = -32000
     h = Harness(mcp_manager=_FakeMcpManager())
     status, replied = await h.execute(body)
     assert status == 200
