@@ -11416,7 +11416,10 @@ async def _relay_runner_stream_once(
                         or bool(event.get("blocked_on"))
                         or (status == "idle" and event.get("turn_completed") is True)
                     )
-                    if terminal_turn or blocked_turn or evt_type == "response.in_progress":
+                    # Without a recovery integration there is nothing to record, so skip the hop.
+                    if (
+                        terminal_turn or blocked_turn or evt_type == "response.in_progress"
+                    ) and session_live_state.records_recovery_turns(conversation_store):
                         await asyncio.to_thread(
                             session_live_state.record_recovery_turn,
                             conversation_store,
