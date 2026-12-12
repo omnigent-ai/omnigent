@@ -6441,6 +6441,7 @@ def _upgrade_to_nightly(
 
     current = importlib.metadata.version("omnigent")
     target = _latest_nightly_version()
+    launcher_tmpdir: Path | None = None
     if target is None:
         raise click.ClickException(
             "Couldn't find a nightly tag. Check your connection to github.com "
@@ -9243,6 +9244,7 @@ def _dispatch_run(
                 "--fork requires interactive REPL mode; remove -p/--prompt."
             )
 
+    launcher_tmpdir: Path | None = None
     if target is None:
         # Truthiness, not ``is not None``: an empty ``--server ""`` selects local
         # mode (see ``_ensure_backend``), so it must not be treated as a direct
@@ -9352,14 +9354,14 @@ def _dispatch_run(
                 "--no-session requires an AGENT path; no-AGENT harness launch "
                 "already uses a generated temporary agent spec."
             )
-        target = str(
-            _materialize_harness_launcher_file(
-                harness=harness,
-                model=model,
-                system_prompt=system_prompt,
-                acp_agent=acp_agent,
-            )
+        launcher_path = _materialize_harness_launcher_file(
+            harness=harness,
+            model=model,
+            system_prompt=system_prompt,
+            acp_agent=acp_agent,
         )
+        launcher_tmpdir = launcher_path.parent
+        target = str(launcher_path)
         harness = None
         model = None
         system_prompt = None
@@ -9371,95 +9373,99 @@ def _dispatch_run(
         # path above). Reject rather than silently launch the broken surface.
         _reject_agent_with_native_terminal_harness(harness)
 
-    if server is not None:
-        if _is_server_url(target):
-            raise click.ClickException(
-                "--server is for binding a LOCAL agent YAML to a remote "
-                "server. Pass a YAML path as the target (got a URL)."
-            )
+    try:
+        if server is not None:
+            if _is_server_url(target):
+                raise click.ClickException(
+                    "--server is for binding a LOCAL agent YAML to a remote "
+                    "server. Pass a YAML path as the target (got a URL)."
+                )
 
-    harness = canonicalize_harness(harness)
-    if prompt is not None:
-        if resume_conversation_id is not None or resume_latest or resume_picker:
-            from omnigent.chat import run_chat
+        harness = canonicalize_harness(harness)
+        if prompt is not None:
+            if resume_conversation_id is not None or resume_latest or resume_picker:
+                from omnigent.chat import run_chat
 
-            run_chat(
+                run_chat(
+                    target=target,
+                    client_tools=tools,
+                    server_url=server,
+                    harness=harness,
+                    model=model,
+                    prompt=prompt,
+                    system_prompt=system_prompt,
+                    ephemeral=ephemeral,
+                    resume_conversation_id=resume_conversation_id,
+                    resume_latest=resume_latest,
+                    resume_picker=resume_picker,
+                    debug_events=debug_events,
+                    auto_open_conversation=auto_open_conversation,
+                )
+                return
+            if log:
+                raise click.ClickException(
+                    "--log is only supported in interactive REPL mode on this CLI path; "
+                    "remove -p/--prompt to run headlessly."
+                )
+            # Headless ``-p`` runs against the daemon-backed server too (the
+            # host daemon connects to ``--server`` or starts a local server),
+            # so it stays consistent with interactive mode. ``run_chat`` runs
+            # one-shot and exits when ``initial_message`` is set. The only
+            # exception is ``--no-session``: it keeps the legacy in-process
+            # ephemeral path via ``run_prompt`` (no daemon, no persistence).
+            if not ephemeral:
+                from omnigent.chat import run_chat
+
+                run_chat(
+                    target=target,
+                    client_tools=tools,
+                    server_url=server,
+                    harness=harness,
+                    model=model,
+                    prompt=prompt,
+                    system_prompt=system_prompt,
+                    ephemeral=False,
+                    debug_events=debug_events,
+                    auto_open_conversation=auto_open_conversation,
+                )
+                return
+
+            from omnigent.chat import run_prompt
+
+            run_prompt(
                 target=target,
                 client_tools=tools,
-                server_url=server,
                 harness=harness,
                 model=model,
                 prompt=prompt,
                 system_prompt=system_prompt,
                 ephemeral=ephemeral,
-                resume_conversation_id=resume_conversation_id,
-                resume_latest=resume_latest,
-                resume_picker=resume_picker,
-                debug_events=debug_events,
-                auto_open_conversation=auto_open_conversation,
-            )
-            return
-        if log:
-            raise click.ClickException(
-                "--log is only supported in interactive REPL mode on this CLI path; "
-                "remove -p/--prompt to run headlessly."
-            )
-        # Headless ``-p`` runs against the daemon-backed server too (the
-        # host daemon connects to ``--server`` or starts a local server),
-        # so it stays consistent with interactive mode. ``run_chat`` runs
-        # one-shot and exits when ``initial_message`` is set. The only
-        # exception is ``--no-session``: it keeps the legacy in-process
-        # ephemeral path via ``run_prompt`` (no daemon, no persistence).
-        if not ephemeral:
-            from omnigent.chat import run_chat
-
-            run_chat(
-                target=target,
-                client_tools=tools,
-                server_url=server,
-                harness=harness,
-                model=model,
-                prompt=prompt,
-                system_prompt=system_prompt,
-                ephemeral=False,
-                debug_events=debug_events,
-                auto_open_conversation=auto_open_conversation,
             )
             return
 
-        from omnigent.chat import run_prompt
+        from omnigent.chat import run_chat
 
-        run_prompt(
+        run_chat(
             target=target,
             client_tools=tools,
+            server_url=server,
             harness=harness,
             model=model,
-            prompt=prompt,
+            prompt=None,
             system_prompt=system_prompt,
             ephemeral=ephemeral,
+            resume_conversation_id=resume_conversation_id,
+            resume_latest=resume_latest,
+            resume_picker=resume_picker,
+            fork_session_id=fork_session_id,
+            log=log,
+            debug_events=debug_events,
+            resume_parts=resume_parts,
+            auto_open_conversation=auto_open_conversation,
         )
-        return
-
-    from omnigent.chat import run_chat
-
-    run_chat(
-        target=target,
-        client_tools=tools,
-        server_url=server,
-        harness=harness,
-        model=model,
-        prompt=None,
-        system_prompt=system_prompt,
-        ephemeral=ephemeral,
-        resume_conversation_id=resume_conversation_id,
-        resume_latest=resume_latest,
-        resume_picker=resume_picker,
-        fork_session_id=fork_session_id,
-        log=log,
-        debug_events=debug_events,
-        resume_parts=resume_parts,
-        auto_open_conversation=auto_open_conversation,
-    )
+    finally:
+        if launcher_tmpdir is not None:
+            shutil.rmtree(launcher_tmpdir, ignore_errors=True)
 
 
 def _resolve_attach_server(server: str | None, configured_server: str | None) -> str | None:
@@ -11607,6 +11613,7 @@ def _host_linked(text: str, *, target: str | None) -> str:
     :returns: Rich markup for the display text.
     """
     escaped = _host_markup(text)
+    launcher_tmpdir: Path | None = None
     if target is None:
         return escaped
     return f"[link={target}]{escaped}[/link]"
