@@ -196,15 +196,25 @@ def test_an_unreadable_main_session_id_reads_as_none(
     assert store.read_main_session(user_id=ALICE) == "conv_new"
 
 
-def test_concurrent_first_choices_leave_exactly_one_main_session(db_uri: str) -> None:
-    """Two requests that both saw no Main session race to set one; one wins."""
+@pytest.mark.parametrize("previous", [None, "conv_archived"], ids=["first-choice", "replacement"])
+def test_concurrent_choices_leave_exactly_one_main_session(
+    db_uri: str, previous: str | None
+) -> None:
+    """Two requests that saw the same Main session (or none) race to replace it; one wins.
+
+    A first choice inserts the row; a replacement relies on its row lock.
+    """
     stores = [UserSettingsStore(db_uri), UserSettingsStore(db_uri)]
+    if previous is not None:
+        assert stores[0].replace_main_session(previous, expected=None, user_id=ALICE) is None
     barrier = threading.Barrier(2)
     results: dict[str, str | None] = {}
 
     def choose(store: UserSettingsStore, session_id: str) -> None:
         barrier.wait()
-        results[session_id] = store.replace_main_session(session_id, expected=None, user_id=ALICE)
+        results[session_id] = store.replace_main_session(
+            session_id, expected=previous, user_id=ALICE
+        )
 
     threads = [
         threading.Thread(target=choose, args=(store, session_id))

@@ -238,6 +238,39 @@ describe("MainSessionPage", () => {
     expect(navigate).not.toHaveBeenCalledWith("/c/conv_archived", { replace: true });
   });
 
+  it("opens New session when the visit's read reaches a server without Main", async () => {
+    const server = newServer();
+    function Logo() {
+      const link = useMainSessionLink();
+      return <Link to={link?.to ?? "/"}>{link ? "Main logo" : "New session logo"}</Link>;
+    }
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, features: { main_session: true } }}>
+          <TooltipProvider>
+            <MemoryRouter initialEntries={["/"]}>
+              <Logo />
+              <Routes>
+                <Route path="/main" element={<MainSessionPage />} />
+                <Route path="*" element={null} />
+              </Routes>
+            </MemoryRouter>
+          </TooltipProvider>
+        </CapabilitiesProvider>
+      </QueryClientProvider>,
+    );
+    // The sidebar's read reached a newer server.
+    await waitFor(() => expect(authenticatedFetch).toHaveBeenCalledOnce());
+    // From here, reads reach an older server.
+    server.getAnswers.push(...Array.from({ length: 3 }, () => Response.json({}, { status: 404 })));
+    fireEvent.click(await screen.findByRole("link", { name: "Main logo" }));
+
+    await waitFor(() => expect(navigate).toHaveBeenCalledWith("/", { replace: true }));
+    // The logo follows: it opens New session too.
+    expect(await screen.findByRole("link", { name: "New session logo" })).toBeInTheDocument();
+  });
+
   it("keeps a Main session just chosen when an older read of none finishes after", async () => {
     const server = newServer();
     const { client } = renderPage();

@@ -151,6 +151,13 @@ export function MainSessionPage() {
   // Kept here, not in the setup, which an error screen can replace while a read is failing.
   const [created, setCreated] = useState<string | null>(null);
 
+  // An older server answered this visit's read: open New session, as the logo would there,
+  // unless this page started a session that Try again still has to name.
+  const unsupported = isMainSessionUnsupported(query.error);
+  useEffect(() => {
+    if (unsupported && created === null) navigate("/", { replace: true });
+  }, [created, navigate, unsupported]);
+
   useEffect(() => {
     if (sessionId === null) return;
     // Another session became Main meanwhile: the one this page started isn't needed.

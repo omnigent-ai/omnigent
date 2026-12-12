@@ -89,7 +89,16 @@ export function useMainSessionVisit(visit: string) {
     retry: retryUnlessUnsupported,
     queryFn: async ({ signal }) => {
       const startedAt = Date.now();
-      const state = await readJson(await authenticatedFetch("/v1/main-session", { signal }));
+      let state: MainSessionState;
+      try {
+        state = await readJson(await authenticatedFetch("/v1/main-session", { signal }));
+      } catch (error) {
+        // An older server answered: the logo reads again, and follows what the next one says.
+        if (isMainSessionUnsupported(error)) {
+          void queryClient.invalidateQueries({ queryKey: sharedKey, exact: true });
+        }
+        throw error;
+      }
       // A cancelled read, or one a newer write overtook (a Main just chosen), mustn't replace it.
       const shared = queryClient.getQueryState(sharedKey);
       if (!signal.aborted && (shared === undefined || shared.dataUpdatedAt <= startedAt)) {
