@@ -115,7 +115,10 @@ export const composerFindTheme = EditorView.theme({
     display: "flex",
     alignItems: "center",
     gap: "4px",
-    margin: "0 0 6px",
+    // About a third of the prompt, right-aligned; the floor keeps the field usable
+    // beside the buttons, and the cap stops it growing on a wide panel.
+    width: "clamp(15rem, 33%, 20rem)",
+    margin: "0 0 6px auto",
     padding: "4px 6px",
     border: "1px solid var(--border)",
     borderRadius: "6px",
