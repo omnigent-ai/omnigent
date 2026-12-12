@@ -4,7 +4,8 @@ With a Factory cipher registered, ``config["factory"]`` is stored as
 ``{"enabled": <bool>, "sealed_settings": <base64 envelope>}``. ``enabled`` stays in
 plain text so gates never need a key call. Everything else is opened on demand
 through a per-process cache keyed by the SHA-256 of the sealed bytes, so a warm read
-calls no key service. An edit writes new ciphertext, so another replica's entry
+calls no key service. The key includes the active workspace, so a workspace never
+reads another's entry. An edit writes new ciphertext, so another replica's entry
 misses and decrypts the new value once.
 """
 
@@ -20,6 +21,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Mapping
 from typing import Any
 
+from omnigent.db.db_models import current_workspace_id
 from omnigent.db.envelope import (
     FACTORY_ENVELOPE_DOMAIN,
     EnvelopeDecodeError,
@@ -36,6 +38,8 @@ FACTORY_KEY = "factory"
 #: Settings that stay in plain text, so gates and deletion never need a key call.
 #: ``files_deleting`` is set while a project's files are removed.
 PLAIN_SETTINGS_KEYS = frozenset({"enabled", "files_deleting"})
+#: A cache entry's key: the workspace id, then the SHA-256 of the sealed bytes.
+_OpenedKey = tuple[int, str]
 #: Most opened settings kept per process, counted as UTF-8 JSON text. Least recently
 #: used entries go first. A project's settings are at most 64 KiB of JSON.
 OPENED_CACHE_MAX_BYTES = 64 * 1024 * 1024
@@ -58,29 +62,29 @@ class _OpenedSettingsCache:
         self._ttl_seconds = ttl_seconds
         self._clock = clock
         self._lock = threading.Lock()
-        self._entries: OrderedDict[str, tuple[float, str, int]] = OrderedDict()
+        self._entries: OrderedDict[_OpenedKey, tuple[float, str, int]] = OrderedDict()
         self._total_bytes = 0
 
-    def get(self, digest: str) -> str | None:
+    def get(self, key: _OpenedKey) -> str | None:
         with self._lock:
-            entry = self._entries.get(digest)
+            entry = self._entries.get(key)
             if entry is None:
                 return None
             expires_at, text, _ = entry
             if self._clock() >= expires_at:
-                self._remove(digest)
+                self._remove(key)
                 return None
-            self._entries.move_to_end(digest)
+            self._entries.move_to_end(key)
             return text
 
-    def put(self, digest: str, text: str) -> None:
+    def put(self, key: _OpenedKey, text: str) -> None:
         size = len(text.encode("utf-8"))
         if size > self._max_bytes:
             return
         with self._lock:
-            if digest in self._entries:
-                self._remove(digest)
-            self._entries[digest] = (self._clock() + self._ttl_seconds, text, size)
+            if key in self._entries:
+                self._remove(key)
+            self._entries[key] = (self._clock() + self._ttl_seconds, text, size)
             self._total_bytes += size
             while self._total_bytes > self._max_bytes:
                 self._remove(next(iter(self._entries)))
@@ -90,14 +94,19 @@ class _OpenedSettingsCache:
             self._entries.clear()
             self._total_bytes = 0
 
-    def _remove(self, digest: str) -> None:
-        _, _, size = self._entries.pop(digest)
+    def _remove(self, key: _OpenedKey) -> None:
+        _, _, size = self._entries.pop(key)
         self._total_bytes -= size
 
 
 _opened_settings = _OpenedSettingsCache(
     max_bytes=OPENED_CACHE_MAX_BYTES, ttl_seconds=OPENED_CACHE_TTL_SECONDS
 )
+
+
+def _opened_key(sealed: bytes) -> _OpenedKey:
+    """The cache key: the active workspace and the digest of the sealed bytes."""
+    return (current_workspace_id(), hashlib.sha256(sealed).hexdigest())
 
 
 def clear_opened_settings_cache() -> None:
@@ -121,7 +130,7 @@ def stored_factory_settings(settings: Mapping[str, Any]) -> Mapping[str, Any]:
     plain = {key: value for key, value in settings.items() if key not in PLAIN_SETTINGS_KEYS}
     sealed = seal(plain, domain=FACTORY_ENVELOPE_DOMAIN)
     plain_text = json.dumps(plain, separators=(",", ":"), ensure_ascii=False)
-    _opened_settings.put(hashlib.sha256(sealed).hexdigest(), plain_text)
+    _opened_settings.put(_opened_key(sealed), plain_text)
     stored: dict[str, Any] = {key: settings[key] for key in PLAIN_SETTINGS_KEYS if key in settings}
     stored[SEALED_SETTINGS_KEY] = base64.b64encode(sealed).decode("ascii")
     stored[SEALED_LENGTH_KEY] = len(json.dumps(plain, separators=(",", ":")))
@@ -180,14 +189,14 @@ def open_factory_settings(stored: Mapping[str, Any]) -> dict[str, Any]:
         sealed = base64.b64decode(sealed_text, validate=True)
     except binascii.Error as exc:
         raise EnvelopeDecodeError("sealed Factory settings are not base64") from exc
-    digest = hashlib.sha256(sealed).hexdigest()
-    text = _opened_settings.get(digest)
+    key = _opened_key(sealed)
+    text = _opened_settings.get(key)
     if text is None:
         opened = open_envelope(sealed, domain=FACTORY_ENVELOPE_DOMAIN)
         if not isinstance(opened, dict):
             raise EnvelopeDecodeError("sealed Factory settings are not an object")
         text = json.dumps(opened, separators=(",", ":"), ensure_ascii=False)
-        _opened_settings.put(digest, text)
+        _opened_settings.put(key, text)
     settings: dict[str, Any] = json.loads(text)
     settings.update({key: stored[key] for key in PLAIN_SETTINGS_KEYS if key in stored})
     return settings
