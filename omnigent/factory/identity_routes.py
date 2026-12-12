@@ -296,8 +296,7 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
     async def set_reviewer(
         request: Request, body: ReviewerChoice, caller: manager_in_person
     ) -> dict[str, Any]:
-        """Choose the identities whose sessions may approve changes; the owner only, in
-        person."""
+        """Choose the identities whose sessions may approve changes; a Manager in person."""
         return await run(request, caller, identities.set_reviewer, body.chosen())
 
     return router

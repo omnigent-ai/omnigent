@@ -23,7 +23,7 @@ from omnigent.factory.beta.slack_link import (
     record,
 )
 from omnigent.factory.beta.store import BetaStoreError
-from omnigent.factory.project_settings import factory_settings
+from omnigent.factory.project_settings import factory_enabled
 from omnigent.factory.slack_manager_edits import WATCHER_SETTINGS_MESSAGE
 from omnigent.factory.slack_trigger import (
     ManagerPlacement,
@@ -276,7 +276,7 @@ def pause_unbound_manager(
     reason = "The Slack link or its project is no longer available; the manager is paused."
     if (
         project is not None
-        and factory_settings(project.config).get("enabled") is True
+        and factory_enabled(project.config)
         and owns_scheduled_task(task, scheduled_task_owner_id(project.user_id))
     ):
         if not factory.beta_ready():
@@ -924,7 +924,20 @@ def ensure_manager(
             )
             if saved is None:
                 raise OmnigentError("The Slack watcher changed; retry", code=ErrorCode.CONFLICT)
+            # The target is committed: the prepared session is the watcher's,
+            # and nothing after this point may discard it.
             attached = True
+            # The watcher continues the prepared session: mark it as a
+            # continue target so idle retention keeps the manager's session.
+            # Best-effort after the durable attachment: a factory without
+            # the store skips it, the firing marks the session anyway, and a
+            # failed write must not pause the watcher or drop its session.
+            conversations = factory.conversation_store
+            if conversations is not None:
+                try:
+                    conversations.note_continuation_target(prepared_session.session_id, None)
+                except Exception:
+                    _logger.exception("Could not mark the Slack watcher's session as continued")
             if pending is not None:
                 cleanup_pending_manager(
                     factory,

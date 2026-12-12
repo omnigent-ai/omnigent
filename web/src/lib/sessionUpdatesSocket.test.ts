@@ -5,7 +5,9 @@ import {
   HIDDEN_RECONNECT_MS,
   RECONNECT_BASE_MS,
   RECONNECT_MAX_MS,
+  RECONNECT_STRETCH_AFTER,
 } from "./reconnectBackoff";
+import { observeServerResponse } from "./serverRestart";
 import {
   RATE_LIMIT_WAIT_JITTER,
   noteRateLimited,
@@ -825,5 +827,68 @@ describe("sharing the updates socket between tabs", () => {
     // A different routing key is a different replica, so a different group.
     const otherHost = await namesFor("csrf=token-one", "host_b");
     expect(otherHost).not.toEqual(first);
+  });
+});
+
+describe("sessionUpdatesSocket after many opens that never connect", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    FakeWebSocket.instances = [];
+    vi.stubGlobal("WebSocket", FakeWebSocket as unknown as typeof WebSocket);
+    setPageHidden(false);
+    vi.spyOn(Math, "random").mockReturnValue(1);
+  });
+
+  afterEach(() => {
+    sessionUpdatesSocket.stop();
+    resetRateLimitWindowForTests();
+    Reflect.deleteProperty(document, "visibilityState");
+    Reflect.deleteProperty(document, "hidden");
+    vi.clearAllTimers();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  });
+
+  it("slows its redials, and only a success after a 429 brings it back sooner", async () => {
+    const answer = (status: number, type = "application/json") =>
+      observeServerResponse(() =>
+        Promise.resolve(new Response("{}", { status, headers: { "content-type": type } })),
+      );
+    await answer(200);
+    sessionUpdatesSocket.start();
+    // A minute of refused upgrades: every reopen fails before it connects.
+    for (let failure = 1; failure <= RECONNECT_STRETCH_AFTER; failure += 1) {
+      latestWs().close();
+      vi.advanceTimersByTime(RECONNECT_MAX_MS);
+    }
+    const dials = FakeWebSocket.instances.length;
+
+    // The next retry waits past the usual cap.
+    latestWs().close();
+    vi.advanceTimersByTime(RECONNECT_MAX_MS);
+    expect(FakeWebSocket.instances.length).toBe(dials);
+    vi.advanceTimersByTime(RECONNECT_MAX_MS);
+    expect(FakeWebSocket.instances.length).toBe(dials + 1);
+
+    // A 20 s wait. Successes on routes that never failed say nothing about the socket.
+    latestWs().close();
+    vi.advanceTimersByTime(1_000);
+    await answer(200);
+    vi.advanceTimersByTime(RECONNECT_MAX_MS);
+    expect(FakeWebSocket.instances.length).toBe(dials + 1);
+
+    // A gateway error on one route, then a success on another, leaves the wait alone.
+    await answer(502, "text/html");
+    await answer(200);
+    vi.advanceTimersByTime(RECONNECT_MAX_MS);
+    expect(FakeWebSocket.instances.length).toBe(dials + 1);
+
+    // A 429, then a request that gets through: the limit may have lifted, so the wait
+    // goes back to the usual cap, after the page's rate-limit window.
+    await answer(429);
+    await answer(200);
+    vi.advanceTimersByTime(RECONNECT_MAX_MS);
+    expect(FakeWebSocket.instances.length).toBe(dials + 2);
   });
 });

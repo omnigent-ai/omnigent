@@ -613,10 +613,16 @@ async def test_an_input_that_ends_before_its_enqueue_returns_is_not_capped_again
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("requester", ["owner@example.com", "manager@example.com"])
 async def test_saved_cap_survives_a_queue_restart_and_is_bound_before_dispatch(
-    capped_input, db_uri
+    capped_input, db_uri, requester
 ):
+    from omnigent.server.auth import LEVEL_OWNER
+    from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+
     store, sid = capped_input
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    permissions.grant("owner@example.com", sid, LEVEL_OWNER)
     event = SessionEventInput(
         type="message",
         data={
@@ -626,20 +632,24 @@ async def test_saved_cap_survives_a_queue_restart_and_is_bound_before_dispatch(
         },
     )
     saved = await ManagedStartupInputs(store, None).enqueue(
-        sid, event, user_id=None, headers=Headers(), first=False, factory_level_cap=LEVEL_EDIT
+        sid, event, user_id=requester, headers=Headers(), first=False, factory_level_cap=LEVEL_EDIT
     )
     replica = SqlAlchemyConversationStore(db_uri)
     recovered = ManagedStartupInputs(replica, None)
     app = SimpleNamespace(
         state=SimpleNamespace(
-            factory=SimpleNamespace(may_be_enabled=lambda: True, enabled_for=lambda _owner: True),
+            factory=SimpleNamespace(
+                may_be_enabled=lambda: True, enabled_for=lambda owner: owner == "owner@example.com"
+            ),
             factory_forwarded_caps_enabled=lambda: True,
+            permission_store=permissions,
         )
     )
     observed = []
 
     async def dispatch(context, session_id, body):
         assert context.factory_level_cap == LEVEL_EDIT
+        assert context.user_id == requester
         assert await context.claim(replica, session_id)
         observed.append(
             entries(
@@ -650,20 +660,23 @@ async def test_saved_cap_survives_a_queue_restart_and_is_bound_before_dispatch(
 
     recovered.dispatch = dispatch
     [restored] = replica.list_pending_inputs(sid)
+    assert restored.created_by == requester
     assert restored.data.startup_options.factory_level_cap == LEVEL_EDIT
     await recovered._deliver(app, sid, restored)
     assert observed == [{saved.id: LEVEL_EDIT}]
     # A replica that loses the claim after the winner's input ended must not save the cap
     # again: an outdated reservation here would keep a finished input capped for good.
     finish_input(replica, sid, saved.id)
-    loser = StartupInputContext(app, Headers(), None, saved.id, factory_level_cap=LEVEL_EDIT)
+    loser = StartupInputContext(app, Headers(), requester, saved.id, factory_level_cap=LEVEL_EDIT)
     assert not await loser.claim(SqlAlchemyConversationStore(db_uri), sid)
     assert FORWARDED_INPUT_CAP_LABEL not in store.get_labels(sid, (FORWARDED_INPUT_CAP_LABEL,))
     # A retried input is capped again when it is claimed, though its earlier end cleared the
     # cap; dropping the claim-time reservation would let the retry run uncapped.
     assert replica.transition_pending_input(sid, saved.id, expected="incomplete", status="failed")
-    assert await recovered.retry(sid)
-    retried = StartupInputContext(app, Headers(), None, saved.id, factory_level_cap=LEVEL_EDIT)
+    assert (await recovered.retry(sid)).changed
+    retried = StartupInputContext(
+        app, Headers(), requester, saved.id, factory_level_cap=LEVEL_EDIT
+    )
     assert await retried.claim(SqlAlchemyConversationStore(db_uri), sid)
     assert entries(
         store.get_labels(sid, (FORWARDED_INPUT_CAP_LABEL,))[FORWARDED_INPUT_CAP_LABEL]
@@ -671,7 +684,7 @@ async def test_saved_cap_survives_a_queue_restart_and_is_bound_before_dispatch(
     # A winner whose cap can't be saved puts the unsent input back, so it fails cleanly
     # rather than looking sent and waiting out a receipt that never comes.
     assert replica.transition_pending_input(sid, saved.id, expected="incomplete", status="failed")
-    assert await recovered.retry(sid)
+    assert (await recovered.retry(sid)).changed
     store.set_labels(sid, {FORWARDED_INPUT_CAP_LABEL: "damaged"})
     with pytest.raises(OmnigentError, match="cannot be saved or read"):
         await retried.claim(SqlAlchemyConversationStore(db_uri), sid)
@@ -683,11 +696,13 @@ async def test_saved_cap_survives_a_queue_restart_and_is_bound_before_dispatch(
     # A switch that can't be read leaves the input queued and unsent, not claimed.
     broken_app = SimpleNamespace(
         state=SimpleNamespace(
-            factory=app.state.factory, factory_forwarded_caps_enabled=unreadable_switch
+            factory=app.state.factory,
+            factory_forwarded_caps_enabled=unreadable_switch,
+            permission_store=permissions,
         )
     )
     broken = StartupInputContext(
-        broken_app, Headers(), None, saved.id, factory_level_cap=LEVEL_EDIT
+        broken_app, Headers(), requester, saved.id, factory_level_cap=LEVEL_EDIT
     )
     with pytest.raises(RuntimeError, match="flag service is unavailable"):
         await broken.claim(SqlAlchemyConversationStore(db_uri), sid)
@@ -707,6 +722,15 @@ async def test_saved_cap_survives_a_queue_restart_and_is_bound_before_dispatch(
     assert deferred == [False]
     assert store.get_item(sid, saved.id).status == "in_progress"
     assert recovered._closed_retry_wait((current_workspace_id(), sid)) >= 0.5
+    app.state.factory_forwarded_caps_enabled = lambda: False
+    with recorded_statements(db_uri) as statements:
+        assert not await retried.factory_cap_enabled(replica, sid)
+    assert not statements
+    app.state.factory_forwarded_caps_enabled = lambda: True
+    uncapped = StartupInputContext(app, Headers(), requester, saved.id)
+    with recorded_statements(db_uri) as statements:
+        assert not await uncapped.factory_cap_enabled(replica, sid)
+    assert not statements
     await recovered.shutdown()
 
 
@@ -840,12 +864,16 @@ async def test_client_input_options_cannot_introduce_a_cap(capped_input):
         data={
             "role": "user",
             "content": [{"type": "input_text", "text": "Ordinary input"}],
-            "startup_options": {"factory_level_cap": LEVEL_EDIT},
+            "startup_options": {
+                "factory_level_cap": LEVEL_EDIT,
+                "factory_source_session_id": "a" * 32,
+            },
         },
     )
     inputs = ManagedStartupInputs(store, None)
     saved = await inputs.enqueue(sid, event, user_id=None, headers=Headers(), first=False)
     assert saved.data.startup_options.factory_level_cap is None
+    assert saved.data.startup_options.factory_source_session_id is None
     assert store.get_labels(sid, (FORWARDED_INPUT_CAP_LABEL,)) == {}
 
 

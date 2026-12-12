@@ -1101,7 +1101,7 @@ async def test_expired_cleanup_failure_is_retried_without_another_fire(
 async def test_recovery_retries_discovery_and_resumes_deleted_task_purge(
     store, monkeypatch, caplog
 ):
-    monkeypatch.setattr(store, "_cleanup_batch_size", 1)
+    monkeypatch.setattr(store, "_deleted_task_purge_batch_size", 1)
     deleted = [_task(store, f"deleted-{index}") for index in range(2)]
     for task in deleted:
         for index in range(2):
@@ -2210,6 +2210,40 @@ async def test_a_failed_startup_retries_on_the_next_poll(store, monkeypatch, ove
     assert (unfinished.call_count, session_busy.await_count) == (checks, checks)
 
 
+async def test_a_rate_limited_startup_starts_again_only_once_it_is_due(store, monkeypatch) -> None:
+    from omnigent.stores.scheduled_task_store import sqlalchemy_store
+
+    monkeypatch.setattr(sqlalchemy_store, "deferred_start_delay_s", lambda attempt: 30)
+    _create_tasks_half_past_the_hour(monkeypatch)
+    task = _task(store)
+    assert task.max_retries == 0
+    clock = FakeClock(task.next_run_at)
+    fired = []
+    poll_over = asyncio.Event()
+
+    async def fire(snapshot, lease):
+        fired.append(lease.run.trigger_key)
+        await poll_over.wait()
+        if len(fired) == 1:
+            await lease.finish("failed", error_code="rate_limited", retryable=True)
+        else:
+            await lease.finish("succeeded", conversation_id=uuid.uuid4().hex)
+
+    scheduler = PersistentTaskScheduler(store, fire, AsyncMock(), now=clock.now)
+    await scheduler.poll_once()
+    poll_over.set()
+    await _drain(scheduler)
+    # Deferred outside max_retries, and due 30 s later: still waiting a second before that.
+    clock.advance(29)
+    await scheduler.poll_once()
+    await _drain(scheduler)
+    assert fired == [f"schedule:{task.next_run_at}"]
+    clock.advance(1)
+    await scheduler.poll_once()
+    await _drain(scheduler)
+    assert fired == [f"schedule:{task.next_run_at}", f"retry:1:schedule:{task.next_run_at}"]
+
+
 @pytest.mark.parametrize(("found", "retried"), [("unsent", True), ("failed", False)])
 async def test_recovery_retries_only_a_startup_whose_prompt_was_never_sent(
     store, monkeypatch, caplog, found, retried
@@ -3303,3 +3337,47 @@ async def test_a_busy_session_never_holds_back_a_timer(store, repeat: bool) -> N
     await _drain(scheduler)
     busy.assert_not_awaited()
     fire.assert_awaited_once()
+
+
+async def test_an_event_task_skips_its_rule_and_runs_its_event_runs(store) -> None:
+    from omnigent.server.scheduled.schedule import event_trigger_key
+    from omnigent.server.scheduled.session_triggers import EVENT_TRIGGER_RULE
+
+    clock = FakeClock(1_800_000_000)
+    task = store.create(
+        uuid.uuid4().hex,
+        "watcher",
+        "prompt",
+        EVENT_TRIGGER_RULE,
+        None,
+        uuid.uuid4().hex,
+        "UTC",
+        trigger_config={"provider": "omnigent", "events": ["turn.completed"]},
+    )
+    assert task.next_run_at is not None
+    fire = AsyncMock()
+    scheduler = PersistentTaskScheduler(store, fire, AsyncMock(), now=clock.now)
+    # The rule's occurrence comes due: it is passed over without a run.
+    clock.advance(task.next_run_at - int(clock.now()) + 1)
+    await scheduler.poll_once()
+    await _drain(scheduler)
+    fire.assert_not_awaited()
+    stored = store.get(task.id)
+    assert stored.next_run_at > task.next_run_at
+    assert store.list_runs(task.id)[0] == []
+    # An event's run starts like a Run now request.
+    key = event_trigger_key("omnigent", "s1")
+    assert (
+        store.record_event_run(
+            stored,
+            now=int(clock.now()),
+            trigger_key=key,
+            host_id=occurrence_host_id(stored, key),
+            max_runs_per_minute=10,
+        )
+        == "recorded"
+    )
+    await scheduler.poll_once()
+    await _drain(scheduler)
+    [(_, lease)] = [call.args for call in fire.await_args_list]
+    assert lease.run.trigger_key == key

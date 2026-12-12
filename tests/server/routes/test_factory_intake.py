@@ -122,6 +122,7 @@ def _change_stage_after_admission(board: Board) -> Iterator[None]:
         ("http", "owner", "global-off"),
         ("mcp", "owner", "target-off"),
         ("provider", "owner", "source-off"),
+        ("http", "owner", "unlinked"),
     ],
 )
 async def test_cross_board_intake_contract(
@@ -136,7 +137,7 @@ async def test_cross_board_intake_contract(
         db_uri,
         board.target,
         BOB,
-        person,
+        ALICE,
         LEVEL_READ
         if gate == "viewer"
         else None
@@ -172,6 +173,11 @@ async def test_cross_board_intake_contract(
             board.target if gate == "target-off" else board.source,
             actor_user_id=BOB if gate == "target-off" else ALICE,
             changes={"enabled": False},
+        )
+    elif gate == "unlinked":
+        # The target no longer lists the source project as a board reader.
+        board.factory.settings.update(
+            board.target, actor_user_id=BOB, changes={"board_readers": []}
         )
     before = _state(board)
     notices: SimpleQueue[Any] = SimpleQueue()
@@ -272,3 +278,49 @@ async def test_intake_driver_failure_contract(board: Board, db_uri: str, transpo
     assert window is not None and len(window.payload["times"]) == 1
     audit = await board.client.get(_url(board) + "/audit", headers=AS_BOB)
     assert audit.status_code == 200 and len(audit.json()["data"]) == 1
+
+
+@pytest.mark.parametrize(
+    "home,route,linked,allowed",
+    [
+        ("source", "create", False, False),
+        ("source", "create", True, True),
+        ("source", "patch", False, False),
+        ("source", "patch", True, True),
+        ("unfiled", "create", False, True),
+        ("target", "create", False, True),
+        ("plain", "create", True, True),
+    ],
+)
+async def test_agent_writes_to_another_board_need_the_link(
+    board: Board, db_uri: str, home: str, route: str, linked: bool, allowed: bool
+) -> None:
+    """An agent's ticket write on another board needs its reader link, unless it is unfiled."""
+    _grant(db_uri, board.target, BOB, ALICE, LEVEL_EDIT)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    if home == "unfiled":
+        conversations.set_conversation_project(board.session_id, None)
+    elif home == "target":
+        conversations.set_conversation_project(board.session_id, board.target)
+    elif home == "plain":
+        # The agent's own project has Factory off, but the target still lists it as a reader.
+        board.factory.settings.update(
+            board.source, actor_user_id=ALICE, changes={"enabled": False}
+        )
+    if not linked:
+        board.factory.settings.update(
+            board.target, actor_user_id=BOB, changes={"board_readers": []}
+        )
+    before = _state(board)
+    url = f"/v1/projects/{board.target}/tickets"
+    if route == "create":
+        response = await board.client.post(url, headers=board.agent, json={"title": "Filed"})
+    else:
+        response = await board.client.patch(
+            f"{url}/{board.ticket}", headers=board.agent, json={"title": "Edited"}
+        )
+    if allowed:
+        assert response.status_code == 200, response.text
+    else:
+        assert response.status_code == 404, response.text
+        assert _state(board) == before

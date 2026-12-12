@@ -1,3 +1,4 @@
+import { RateLimitBanner } from "@/components/RateLimitBanner";
 import { ServerRestartBanner } from "@/components/ServerRestartBanner";
 import { applyMobileAppTargetAttribute } from "./lib/mobileAppTargets";
 import { appConfig, type SidebarConfig } from "./appConfig";
@@ -232,6 +233,7 @@ function OmnigentProviders({
         style={{ height: "100%", width: "100%", colorScheme: isDarkMode ? "dark" : "light" }}
       >
         <ServerRestartBanner />
+        <RateLimitBanner />
         <TooltipProvider>
           <ImageLightboxProvider>
             <RoutingProvider value={routing}>

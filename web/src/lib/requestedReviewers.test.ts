@@ -57,6 +57,14 @@ describe("requested reviewers", () => {
     expect(listed(OTHER_ORG)).toEqual([]);
   });
 
+  it("keeps an organization's on a GitHub Enterprise host the app doesn't know by name", () => {
+    const enterprise = "https://git.example.com/acme/app/pull/3";
+    recordRequestedReviewers(enterprise, [user("ada")], requestedReviewersOwner());
+    expect(listed("https://git.example.com/acme/web/pull/4")).toEqual(["user:ada"]);
+    // Another host's same-named organization keeps its own.
+    expect(listed(APP)).toEqual([]);
+  });
+
   it(`keeps at most ${MAX_REQUESTED_REVIEWERS}`, () => {
     const owner = requestedReviewersOwner();
     for (let index = 0; index < MAX_REQUESTED_REVIEWERS + 5; index++) {

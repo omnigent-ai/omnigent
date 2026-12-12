@@ -8,6 +8,8 @@ import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 
 import type { ConversationsInfiniteData } from "@/lib/sessionListCache";
 import type { Session } from "@/lib/types";
 import { ApiError } from "@/lib/sessionsApi";
+import { actionFailedMessage } from "@/lib/actionFailedToast";
+import { resetRateLimitWindowForTests } from "@/lib/throttleWindow";
 import { ProjectMembersNotMovedError } from "@/lib/projectsApi";
 import * as identity from "@/lib/identity";
 import * as projectsApi from "@/lib/projectsApi";
@@ -27,6 +29,7 @@ import {
   undoArchiveConversations,
   retryListFetch,
   useConversations,
+  useCreateProject,
   useLeaveSession,
   useSessionSearch,
   useDeleteProject,
@@ -36,6 +39,7 @@ import {
   useRenameProject,
   useUpdateProjectConfig,
   useSyncMutedProjects,
+  moveConversationToProject,
   useMoveToProject,
   useMoveToNest,
   withMoveTombstone,
@@ -1558,6 +1562,352 @@ describe("useRenameConversation cache patching", () => {
     return { queryClient, rendered };
   }
 
+  it("keeps a newer rename when an older one refused with 429 would retry after it", async () => {
+    // Start from a closed page window: earlier tests' 429s would hold the retry past the wait below.
+    resetRateLimitWindowForTests();
+    // Short real waits: no Retry-After and no jitter make the refused rename's retry due in 0.5 s.
+    const random = vi.spyOn(Math, "random").mockReturnValue(0);
+    onTestFinished(() => {
+      random.mockRestore();
+      resetRateLimitWindowForTests();
+    });
+    const { queryClient, rendered } = seedAndRename();
+    const titles: string[] = [];
+    fetchMock.mockReset();
+    fetchMock.mockImplementation((_input: RequestInfo | URL, init?: RequestInit) => {
+      const { title } = JSON.parse(String(init?.body)) as { title: string };
+      titles.push(title);
+      return Promise.resolve(
+        titles.length === 1
+          ? mockResponse(
+              { error: { code: "rate_limited", message: "slow down" } },
+              { ok: false, status: 429 },
+            )
+          : mockResponse({
+              id: "conv_x",
+              object: "conversation",
+              title,
+              created_at: 0,
+              updated_at: 300,
+              labels: {},
+            }),
+      );
+    });
+    const toasts: string[] = [];
+    const onToast = (e: Event) =>
+      toasts.push(String((e as CustomEvent<{ content: unknown }>).detail.content));
+    window.addEventListener("omnigent:toast", onToast);
+    onTestFinished(() => window.removeEventListener("omnigent:toast", onToast));
+
+    rendered.result.current.mutate({ id: "conv_x", title: "First" });
+    await waitFor(() => expect(titles).toEqual(["First"]));
+    rendered.result.current.mutate({ id: "conv_x", title: "Second" });
+    await waitFor(() => expect(rendered.result.current.isSuccess).toBe(true));
+    // Past the refused rename's retry time: it must not go out.
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 1_000);
+    });
+
+    expect(titles).toEqual(["First", "Second"]);
+    const row = queryClient
+      .getQueryData<ConversationsInfiniteData>(["conversations", "", false])!
+      .pages[0].data.find((c) => c.id === "conv_x")!;
+    expect(row.title).toBe("Second");
+    expect(toasts).toEqual([]);
+  });
+
+  it("rolls back to the saved title when a rename that replaced a refused one fails", async () => {
+    // Start from a closed page window: earlier tests' 429s would hold the retry past the wait below.
+    resetRateLimitWindowForTests();
+    const random = vi.spyOn(Math, "random").mockReturnValue(0);
+    onTestFinished(() => {
+      random.mockRestore();
+      resetRateLimitWindowForTests();
+    });
+    const { queryClient, rendered } = seedAndRename();
+    const listTitle = () =>
+      queryClient
+        .getQueryData<ConversationsInfiniteData>(["conversations", "", false])!
+        .pages[0].data.find((c) => c.id === "conv_x")!.title;
+    const saved = {
+      list: listTitle(),
+      session: queryClient.getQueryData<Session>(["session", "conv_x"])?.title,
+      backfill: queryClient.getQueryData<Conversation>(["conversation-backfill", "conv_x"])?.title,
+    };
+    const titles: string[] = [];
+    fetchMock.mockReset();
+    fetchMock.mockImplementation((_input: RequestInfo | URL, init?: RequestInit) => {
+      const { title } = JSON.parse(String(init?.body)) as { title: string };
+      titles.push(title);
+      // "First" is refused and waits; "Second", which replaces it, fails outright.
+      return Promise.resolve(
+        titles.length === 1
+          ? mockResponse(
+              { error: { code: "rate_limited", message: "slow down" } },
+              { ok: false, status: 429 },
+            )
+          : mockResponse({ detail: "boom" }, { ok: false, status: 500 }),
+      );
+    });
+    const toasts: unknown[] = [];
+    const onToast = (e: Event) => toasts.push((e as CustomEvent<{ content: unknown }>).detail);
+    window.addEventListener("omnigent:toast", onToast);
+    onTestFinished(() => window.removeEventListener("omnigent:toast", onToast));
+
+    rendered.result.current.mutate({ id: "conv_x", title: "First" });
+    await waitFor(() => expect(titles).toEqual(["First"]));
+    rendered.result.current.mutate({ id: "conv_x", title: "Second" });
+    await waitFor(() => expect(rendered.result.current.isError).toBe(true));
+    // Past the refused rename's retry time: it must not go out.
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 1_000);
+    });
+
+    // Neither rename reached the server, so every cache shows the saved title, not "First".
+    expect(titles).toEqual(["First", "Second"]);
+    expect({
+      list: listTitle(),
+      session: queryClient.getQueryData<Session>(["session", "conv_x"])?.title,
+      backfill: queryClient.getQueryData<Conversation>(["conversation-backfill", "conv_x"])?.title,
+    }).toEqual(saved);
+    // Only the failed replacement reports.
+    expect(toasts).toHaveLength(1);
+  });
+
+  it("rolls back to a replaced rename's title when its retry landed before the replacement failed", async () => {
+    // Start from a closed page window: earlier tests' 429s would hold the retry past the wait below.
+    resetRateLimitWindowForTests();
+    const random = vi.spyOn(Math, "random").mockReturnValue(0);
+    onTestFinished(() => {
+      random.mockRestore();
+      resetRateLimitWindowForTests();
+    });
+    const { queryClient, rendered } = seedAndRename();
+    const titles: string[] = [];
+    const held: ((response: Response) => void)[] = [];
+    fetchMock.mockReset();
+    fetchMock.mockImplementation((_input: RequestInfo | URL, init?: RequestInit) => {
+      const { title } = JSON.parse(String(init?.body)) as { title: string };
+      titles.push(title);
+      // "First" is refused, then its retry and "Second" are held for the test to answer.
+      if (titles.length === 1) {
+        return Promise.resolve(
+          mockResponse(
+            { error: { code: "rate_limited", message: "slow down" } },
+            { ok: false, status: 429 },
+          ),
+        );
+      }
+      return new Promise<Response>((resolve) => {
+        held.push(resolve);
+      });
+    });
+
+    rendered.result.current.mutate({ id: "conv_x", title: "First" });
+    await waitFor(() => expect(titles).toEqual(["First", "First"]), { timeout: 3_000 });
+    rendered.result.current.mutate({ id: "conv_x", title: "Second" });
+    await waitFor(() => expect(titles).toEqual(["First", "First", "Second"]));
+    // The retry of "First" lands, so the server now holds "First"; then "Second" fails.
+    await act(async () => {
+      held[0](
+        mockResponse({
+          id: "conv_x",
+          object: "conversation",
+          title: "First",
+          created_at: 0,
+          updated_at: 300,
+          labels: {},
+        }),
+      );
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 50);
+      });
+    });
+    held[1](mockResponse({ detail: "boom" }, { ok: false, status: 500 }));
+    await waitFor(() => expect(rendered.result.current.isError).toBe(true));
+
+    const row = queryClient
+      .getQueryData<ConversationsInfiniteData>(["conversations", "", false])!
+      .pages[0].data.find((c) => c.id === "conv_x")!;
+    expect({
+      list: row.title,
+      session: queryClient.getQueryData<Session>(["session", "conv_x"])?.title,
+      backfill: queryClient.getQueryData<Conversation>(["conversation-backfill", "conv_x"])?.title,
+    }).toEqual({ list: "First", session: "First", backfill: "First" });
+  });
+
+  it("shows a replaced rename's title when its retry lands after the replacement failed", async () => {
+    // Start from a closed page window: earlier tests' 429s would hold the retry past the wait below.
+    resetRateLimitWindowForTests();
+    const random = vi.spyOn(Math, "random").mockReturnValue(0);
+    onTestFinished(() => {
+      random.mockRestore();
+      resetRateLimitWindowForTests();
+    });
+    const { queryClient, rendered } = seedAndRename();
+    const titles: string[] = [];
+    const held: ((response: Response) => void)[] = [];
+    fetchMock.mockReset();
+    fetchMock.mockImplementation((_input: RequestInfo | URL, init?: RequestInit) => {
+      const { title } = JSON.parse(String(init?.body)) as { title: string };
+      titles.push(title);
+      // "First" is refused, then its retry and "Second" are held for the test to answer.
+      if (titles.length === 1) {
+        return Promise.resolve(
+          mockResponse(
+            { error: { code: "rate_limited", message: "slow down" } },
+            { ok: false, status: 429 },
+          ),
+        );
+      }
+      return new Promise<Response>((resolve) => {
+        held.push(resolve);
+      });
+    });
+
+    rendered.result.current.mutate({ id: "conv_x", title: "First" });
+    await waitFor(() => expect(titles).toEqual(["First", "First"]), { timeout: 3_000 });
+    rendered.result.current.mutate({ id: "conv_x", title: "Second" });
+    await waitFor(() => expect(titles).toEqual(["First", "First", "Second"]));
+    // "Second" fails first and rolls back; then the retry of "First" lands on the server.
+    held[1](mockResponse({ detail: "boom" }, { ok: false, status: 500 }));
+    await waitFor(() => expect(rendered.result.current.isError).toBe(true));
+    await act(async () => {
+      held[0](
+        mockResponse({
+          id: "conv_x",
+          object: "conversation",
+          title: "First",
+          created_at: 0,
+          updated_at: 300,
+          labels: {},
+        }),
+      );
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 50);
+      });
+    });
+
+    const row = queryClient
+      .getQueryData<ConversationsInfiniteData>(["conversations", "", false])!
+      .pages[0].data.find((c) => c.id === "conv_x")!;
+    expect({
+      list: row.title,
+      session: queryClient.getQueryData<Session>(["session", "conv_x"])?.title,
+      backfill: queryClient.getQueryData<Conversation>(["conversation-backfill", "conv_x"])?.title,
+    }).toEqual({ list: "First", session: "First", backfill: "First" });
+  });
+
+  it("keeps a newer landed rename's title when an older replaced one lands after it", async () => {
+    resetRateLimitWindowForTests();
+    const random = vi.spyOn(Math, "random").mockReturnValue(0);
+    onTestFinished(() => {
+      random.mockRestore();
+      resetRateLimitWindowForTests();
+    });
+    const { queryClient, rendered } = seedAndRename();
+    const titles: string[] = [];
+    const held: ((response: Response) => void)[] = [];
+    const answer = (title: string) =>
+      mockResponse({
+        id: "conv_x",
+        object: "conversation",
+        title,
+        created_at: 0,
+        updated_at: 300,
+        labels: {},
+      });
+    fetchMock.mockReset();
+    fetchMock.mockImplementation((_input: RequestInfo | URL, init?: RequestInit) => {
+      const { title } = JSON.parse(String(init?.body)) as { title: string };
+      titles.push(title);
+      if (titles.length === 1) {
+        return Promise.resolve(
+          mockResponse(
+            { error: { code: "rate_limited", message: "slow down" } },
+            { ok: false, status: 429 },
+          ),
+        );
+      }
+      return new Promise<Response>((resolve) => {
+        held.push(resolve);
+      });
+    });
+
+    rendered.result.current.mutate({ id: "conv_x", title: "First" });
+    await waitFor(() => expect(titles).toEqual(["First", "First"]), { timeout: 3_000 });
+    rendered.result.current.mutate({ id: "conv_x", title: "Second" });
+    rendered.result.current.mutate({ id: "conv_x", title: "Third" });
+    await waitFor(() => expect(titles).toEqual(["First", "First", "Second", "Third"]));
+    // "Second" lands, then the older retry of "First" reports late, then "Third" fails.
+    await act(async () => {
+      held[1](answer("Second"));
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 50);
+      });
+      held[0](answer("First"));
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 50);
+      });
+    });
+    held[2](mockResponse({ detail: "boom" }, { ok: false, status: 500 }));
+    await waitFor(() => expect(rendered.result.current.isError).toBe(true));
+
+    const row = queryClient
+      .getQueryData<ConversationsInfiniteData>(["conversations", "", false])!
+      .pages[0].data.find((c) => c.id === "conv_x")!;
+    expect(row.title).toBe("Second");
+  });
+
+  it.each([
+    // The server wrote "First" before "Second", but its answer reached the page last.
+    ["keeps the newer title when an older rename's answer arrives after it", 200, "Second"],
+    // Both in the same second (updated_at is in seconds): the later rename made wins.
+    ["keeps the newer title when both renames land in the same second", 300, "Second"],
+    // The server wrote "First" last, so its title is what it holds.
+    ["shows the title the server wrote last when the answers arrive out of order", 400, "First"],
+  ] as const)("%s", async (_name, firstUpdatedAt, shown) => {
+    const { queryClient, rendered } = seedAndRename();
+    const held = new Map<string, (response: Response) => void>();
+    fetchMock.mockReset();
+    fetchMock.mockImplementation((_input: RequestInfo | URL, init?: RequestInit) => {
+      const { title } = JSON.parse(String(init?.body)) as { title: string };
+      return new Promise<Response>((resolve) => {
+        held.set(title, resolve);
+      });
+    });
+    const answer = (title: string, updatedAt: number) =>
+      mockResponse({
+        id: "conv_x",
+        object: "conversation",
+        title,
+        created_at: 0,
+        updated_at: updatedAt,
+        labels: {},
+      });
+
+    rendered.result.current.mutate({ id: "conv_x", title: "First" });
+    rendered.result.current.mutate({ id: "conv_x", title: "Second" });
+    await waitFor(() => expect([...held.keys()]).toEqual(["First", "Second"]));
+    // "Second" answers first, then "First".
+    await act(async () => {
+      held.get("Second")!(answer("Second", 300));
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 20);
+      });
+      held.get("First")!(answer("First", firstUpdatedAt));
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 20);
+      });
+    });
+
+    const row = queryClient
+      .getQueryData<ConversationsInfiniteData>(["conversations", "", false])!
+      .pages[0].data.find((c) => c.id === "conv_x")!;
+    expect(row.title).toBe(shown);
+    expect(queryClient.getQueryData<Session>(["session", "conv_x"])?.title).toBe(shown);
+  });
+
   it("patches the new title into every cached list variant in place", async () => {
     const { queryClient, rendered } = seedAndRename();
 
@@ -2762,6 +3112,129 @@ describe("useStopSession invalidation", () => {
 });
 
 describe("useBulkArchiveConversations", () => {
+  it("doesn't count a row an Undo superseded while its archive waited out a 429 as failed", async () => {
+    resetRateLimitWindowForTests();
+    const random = vi.spyOn(Math, "random").mockReturnValue(0);
+    onTestFinished(() => {
+      random.mockRestore();
+      resetRateLimitWindowForTests();
+    });
+    const writes: boolean[] = [];
+    fetchMock.mockReset();
+    fetchMock.mockImplementation((_input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method !== "PATCH")
+        return Promise.resolve(mockResponse({ object: "list", data: [] }));
+      const { archived } = JSON.parse(String(init.body)) as { archived: boolean };
+      writes.push(archived);
+      return Promise.resolve(
+        writes.length === 1
+          ? mockResponse(
+              { error: { code: "rate_limited", message: "slow down" } },
+              { ok: false, status: 429 },
+            )
+          : mockResponse({
+              id: "conv_a",
+              object: "conversation",
+              title: "A",
+              created_at: 0,
+              updated_at: 20,
+              labels: {},
+              archived,
+            }),
+      );
+    });
+    const queryClient = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
+    const row = {
+      id: "conv_a",
+      object: "conversation",
+      title: "A",
+      created_at: 0,
+      updated_at: 10,
+      labels: {},
+      archived: false,
+    } as unknown as Conversation;
+    // The open session's row, outside the loaded list pages.
+    queryClient.setQueryData(["conversation-backfill", "conv_a"], row);
+    const wrapper = ({ children }: { children: ReactNode }) =>
+      createElement(QueryClientProvider, { client: queryClient }, children);
+    const bulk = renderHook(() => useBulkArchiveConversations(), { wrapper });
+
+    bulk.result.current.mutate({ ids: ["conv_a"], archived: true });
+    await waitFor(() => expect(writes).toEqual([true]));
+    // The toast's Undo, while that row's archive waits to retry.
+    await act(() => undoArchiveConversations(queryClient, [row]));
+    await waitFor(() => expect(bulk.result.current.isPending).toBe(false));
+
+    expect(bulk.result.current.isError).toBe(false);
+    expect(writes).toEqual([true, false]);
+    // The bulk archive's success leaves the Undo's row unarchived.
+    expect(
+      queryClient.getQueryData<Conversation>(["conversation-backfill", "conv_a"])?.archived,
+    ).toBe(false);
+  });
+
+  it("doesn't report an Undo a newer archive superseded while it waited out a 429 as failed", async () => {
+    resetRateLimitWindowForTests();
+    const random = vi.spyOn(Math, "random").mockReturnValue(0);
+    onTestFinished(() => {
+      random.mockRestore();
+      resetRateLimitWindowForTests();
+    });
+    const writes: boolean[] = [];
+    fetchMock.mockReset();
+    fetchMock.mockImplementation((_input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method !== "PATCH")
+        return Promise.resolve(mockResponse({ object: "list", data: [] }));
+      const { archived } = JSON.parse(String(init.body)) as { archived: boolean };
+      writes.push(archived);
+      return Promise.resolve(
+        writes.length === 1
+          ? mockResponse(
+              { error: { code: "rate_limited", message: "slow down" } },
+              { ok: false, status: 429 },
+            )
+          : mockResponse({
+              id: "conv_a",
+              object: "conversation",
+              title: "A",
+              created_at: 0,
+              updated_at: 20,
+              labels: {},
+              archived,
+            }),
+      );
+    });
+    const toasts: string[] = [];
+    const onToast = (e: Event) =>
+      toasts.push(String((e as CustomEvent<{ content: unknown }>).detail.content));
+    window.addEventListener("omnigent:toast", onToast);
+    onTestFinished(() => window.removeEventListener("omnigent:toast", onToast));
+    const queryClient = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
+    const row = {
+      id: "conv_a",
+      object: "conversation",
+      title: "A",
+      created_at: 0,
+      updated_at: 10,
+      labels: {},
+      archived: true,
+    } as unknown as Conversation;
+    const wrapper = ({ children }: { children: ReactNode }) =>
+      createElement(QueryClientProvider, { client: queryClient }, children);
+    const single = renderHook(() => useArchiveConversation(), { wrapper });
+
+    // The toast's Undo is refused and waits to retry.
+    const undo = undoArchiveConversations(queryClient, [row]);
+    await waitFor(() => expect(writes).toEqual([false]));
+    // The user archives the restored row again meanwhile.
+    single.result.current.mutate({ id: "conv_a", archived: true });
+    await waitFor(() => expect(single.result.current.isSuccess).toBe(true));
+    await act(() => undo);
+
+    expect(writes).toEqual([false, true]);
+    expect(toasts).toEqual([]);
+  });
+
   function renderBulkArchiveHook() {
     const queryClient = new QueryClient({
       defaultOptions: { mutations: { retry: false } },
@@ -3443,7 +3916,167 @@ describe("useMoveToNest", () => {
   );
 });
 
+describe("useCreateProject", () => {
+  it("retries a create the rate limiter refused, as the New project button sends it", async () => {
+    // Start from a closed page window: earlier tests' 429s would hold the retry past the wait below.
+    resetRateLimitWindowForTests();
+    // Short real waits: no Retry-After and no jitter make the refused create's retry due in 0.5 s.
+    const random = vi.spyOn(Math, "random").mockReturnValue(0);
+    onTestFinished(() => {
+      random.mockRestore();
+      resetRateLimitWindowForTests();
+    });
+    let creates = 0;
+    fetchMock.mockReset();
+    fetchMock.mockImplementation(() => {
+      creates += 1;
+      return Promise.resolve(
+        creates === 1
+          ? mockResponse(
+              { error: { code: "rate_limited", message: "slow down" } },
+              { ok: false, status: 429 },
+            )
+          : mockResponse({ id: "p_new", name: "New" }),
+      );
+    });
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const wrapper = ({ children }: { children: ReactNode }) =>
+      createElement(QueryClientProvider, { client: queryClient }, children);
+    const { result } = renderHook(() => useCreateProject(), { wrapper });
+
+    result.current.mutate({ name: "New" });
+    await waitFor(() => expect(result.current.isSuccess).toBe(true), { timeout: 3_000 });
+
+    expect(creates).toBe(2);
+    expect(result.current.data?.id).toBe("p_new");
+  });
+});
+
 describe("useMoveToProject", () => {
+  it("keeps a newer move when an older one refused with 429 would retry after it", async () => {
+    // Start from a closed page window: earlier tests' 429s would hold the retry past the wait below.
+    resetRateLimitWindowForTests();
+    // Short real waits: no Retry-After and no jitter make the refused move's retry due in 0.5 s.
+    const random = vi.spyOn(Math, "random").mockReturnValue(0);
+    onTestFinished(() => {
+      random.mockRestore();
+      resetRateLimitWindowForTests();
+    });
+    const moves: string[] = [];
+    fetchMock.mockReset();
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input) === "/v1/projects") {
+        return Promise.resolve(
+          mockResponse({
+            object: "list",
+            data: [
+              { id: "p_alpha", name: "Alpha" },
+              { id: "p_beta", name: "Beta" },
+            ],
+          }),
+        );
+      }
+      const { project_id: projectId } = JSON.parse(String(init?.body)) as { project_id: string };
+      moves.push(projectId);
+      return Promise.resolve(
+        moves.length === 1
+          ? mockResponse(
+              { error: { code: "rate_limited", message: "slow down" } },
+              { ok: false, status: 429 },
+            )
+          : mockResponse({
+              id: "conv_move",
+              object: "conversation",
+              title: "t",
+              created_at: 0,
+              updated_at: 2,
+              project_id: projectId,
+            }),
+      );
+    });
+    const toasts: string[] = [];
+    const onToast = (e: Event) =>
+      toasts.push(String((e as CustomEvent<{ content: unknown }>).detail.content));
+    window.addEventListener("omnigent:toast", onToast);
+    onTestFinished(() => window.removeEventListener("omnigent:toast", onToast));
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const wrapper = ({ children }: { children: ReactNode }) =>
+      createElement(QueryClientProvider, { client: queryClient }, children);
+    const { result } = renderHook(() => useMoveToProject(), { wrapper });
+
+    result.current.mutate({ id: "conv_move", project: "Alpha" });
+    await waitFor(() => expect(moves).toEqual(["p_alpha"]));
+    result.current.mutate({ id: "conv_move", project: "Beta" });
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+    // Past the refused move's retry time: it must not go out and put the session back in Alpha.
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 1_000);
+    });
+
+    expect(moves).toEqual(["p_alpha", "p_beta"]);
+    expect(result.current.data?.project_id).toBe("p_beta");
+    expect(toasts).toEqual([]);
+  });
+
+  it("doesn't let a move whose new project's create was refused with 429 land after a newer unfile", async () => {
+    // Start from a closed page window: earlier tests' 429s would hold any retry past the wait below.
+    resetRateLimitWindowForTests();
+    // No Retry-After and no jitter: a retried create would be due in 0.5 s.
+    const random = vi.spyOn(Math, "random").mockReturnValue(0);
+    onTestFinished(() => {
+      random.mockRestore();
+      resetRateLimitWindowForTests();
+    });
+    const moves: string[] = [];
+    let creates = 0;
+    fetchMock.mockReset();
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input) === "/v1/projects" && init?.method === "POST") {
+        creates += 1;
+        // Refused once. A retry would create the project, then file the session into it.
+        return Promise.resolve(
+          creates === 1
+            ? mockResponse(
+                { error: { code: "rate_limited", message: "slow down" } },
+                { ok: false, status: 429 },
+              )
+            : mockResponse({ id: "p_gamma", name: "Gamma" }),
+        );
+      }
+      if (String(input) === "/v1/projects") {
+        return Promise.resolve(mockResponse({ object: "list", data: [] }));
+      }
+      const { project_id: projectId } = JSON.parse(String(init?.body)) as { project_id: string };
+      moves.push(projectId);
+      return Promise.resolve(
+        mockResponse({
+          id: "conv_move",
+          object: "conversation",
+          title: "t",
+          created_at: 0,
+          updated_at: 2,
+          project_id: projectId,
+        }),
+      );
+    });
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const wrapper = ({ children }: { children: ReactNode }) =>
+      createElement(QueryClientProvider, { client: queryClient }, children);
+    const { result } = renderHook(() => useMoveToProject(), { wrapper });
+
+    result.current.mutate({ id: "conv_move", project: "Gamma" });
+    await waitFor(() => expect(creates).toBe(1));
+    result.current.mutate({ id: "conv_move", project: "" });
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+    // Past a retried create's due time: the older move must not file the session into Gamma.
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 1_000);
+    });
+
+    expect(moves).toEqual([""]);
+    expect(creates).toBe(1);
+  });
+
   it("resolves the project name to an id, then PATCHes project_id", async () => {
     // Filing by name first lists projects to resolve the id, then PATCHes.
     fetchMock
@@ -3805,6 +4438,48 @@ describe("useMoveToProject", () => {
     await waitFor(() => expect(result.current.isError).toBe(true));
 
     expect(queryClient.getQueryData(openRowKey)).toBeNull();
+  });
+
+  it("rejects a move the limiter keeps refusing with its status, so its toast names the limit", async () => {
+    vi.useFakeTimers();
+    onTestFinished(() => {
+      vi.useRealTimers();
+      // The refusals opened the page's rate-limit window; later tests' retries mustn't wait it out.
+      resetRateLimitWindowForTests();
+    });
+    fetchMock.mockReset();
+    fetchMock.mockResolvedValue(
+      mockResponse(
+        { error: { code: "rate_limited", message: "slow down" } },
+        { ok: false, status: 429 },
+      ),
+    );
+
+    const moved = moveConversationToProject("conv_move", "").catch((error: unknown) => error);
+    await vi.runAllTimersAsync();
+
+    expect(actionFailedMessage("move the session", await moved)).toBe(
+      "Couldn't move the session: rate limited. Try again shortly.",
+    );
+  });
+
+  it("says so when a move fails, since no caller shows its own failure", async () => {
+    fetchMock.mockReset();
+    fetchMock.mockResolvedValue(mockResponse({ error: "boom" }, { ok: false, status: 500 }));
+    const toasts: string[] = [];
+    const onToast = (e: Event) =>
+      toasts.push(String((e as CustomEvent<{ content: unknown }>).detail.content));
+    window.addEventListener("omnigent:toast", onToast);
+    onTestFinished(() => window.removeEventListener("omnigent:toast", onToast));
+    const queryClient = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
+    const wrapper = ({ children }: { children: ReactNode }) =>
+      createElement(QueryClientProvider, { client: queryClient }, children);
+    const { result } = renderHook(() => useMoveToProject(), { wrapper });
+
+    result.current.mutate({ id: "conv_move", project: "" });
+    await waitFor(() => expect(result.current.isError).toBe(true));
+
+    expect(toasts).toEqual(["Couldn't remove the session from its project."]);
   });
 
   it("unfiles optimistically without needing the projects cache", async () => {
@@ -4174,6 +4849,62 @@ describe("useArchiveConversation", () => {
     last_id: "conv_a",
     has_more: true,
   };
+
+  it("keeps an Undo when the archive it undid was refused with 429 and would retry after it", async () => {
+    // Short real waits: no Retry-After and no jitter make the refused archive's retry due in 0.5 s.
+    resetRateLimitWindowForTests();
+    const random = vi.spyOn(Math, "random").mockReturnValue(0);
+    onTestFinished(() => {
+      random.mockRestore();
+      resetRateLimitWindowForTests();
+    });
+    const writes: boolean[] = [];
+    fetchMock.mockReset();
+    fetchMock.mockImplementation((_input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method !== "PATCH") return Promise.resolve(mockResponse(staleListPage));
+      const { archived } = JSON.parse(String(init.body)) as { archived: boolean };
+      writes.push(archived);
+      return Promise.resolve(
+        writes.length === 1
+          ? mockResponse(
+              { error: { code: "rate_limited", message: "slow down" } },
+              { ok: false, status: 429 },
+            )
+          : mockResponse({
+              id: "conv_a",
+              object: "conversation",
+              title: "A",
+              created_at: 0,
+              updated_at: 20,
+              labels: {},
+              archived,
+            }),
+      );
+    });
+    const toasts: string[] = [];
+    const onToast = (e: Event) =>
+      toasts.push(String((e as CustomEvent<{ content: unknown }>).detail.content));
+    window.addEventListener("omnigent:toast", onToast);
+    onTestFinished(() => window.removeEventListener("omnigent:toast", onToast));
+    const queryClient = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
+    const wrapper = ({ children }: { children: ReactNode }) =>
+      createElement(QueryClientProvider, { client: queryClient }, children);
+    const { result } = renderHook(() => useArchiveConversation(), { wrapper });
+
+    result.current.mutate({ id: "conv_a", archived: true });
+    await waitFor(() => expect(writes).toEqual([true]));
+    // Undo: unarchive while the refused archive waits to retry.
+    result.current.mutate({ id: "conv_a", archived: false });
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+    // Past the refused archive's retry time: it must not go out and archive the session again.
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 1_000);
+    });
+
+    expect(writes).toEqual([true, false]);
+    expect(result.current.data?.archived).toBe(false);
+    expect(toasts).toEqual([]);
+  });
 
   it("PATCHes archived, overlays the flag optimistically, and doesn't race the reindex", async () => {
     fetchMock.mockResolvedValueOnce(

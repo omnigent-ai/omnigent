@@ -22,6 +22,8 @@ import {
   FolderIcon,
   GitPullRequestIcon,
   MessageSquareIcon,
+  PinIcon,
+  PinOffIcon,
 } from "lucide-react";
 import { toast } from "sonner";
 import { defaultRemarkPlugins } from "streamdown";
@@ -61,8 +63,21 @@ import { withBasePath } from "@/lib/basePath";
 import { copyText } from "@/lib/clipboard";
 import { absoluteWorkspacePath } from "@/lib/composerContext";
 import { followLinkWithPopupFallback } from "@/lib/openLinkInApp";
+import {
+  isPinned,
+  normalizePinnableUrl,
+  pinResultMessage,
+  pinSessionLink,
+  shortUrlLabel,
+  unpinSessionLink,
+  usePinnedSessionLinks,
+} from "@/lib/pinnedSessionLinks";
 import { cn } from "@/lib/utils";
-import { parseMentionPillTitle, type PersonMentionForm } from "@/lib/mentionPills";
+import {
+  parseMentionPillTitle,
+  type PersonMentionForm,
+  type RoleMentionForm,
+} from "@/lib/mentionPills";
 import { randomUUID } from "@/lib/randomUUID";
 import {
   useFileViewer,
@@ -373,6 +388,55 @@ function ServerSessionLink({
   );
 }
 
+function ChatLinkPin({
+  href,
+  conversationId,
+  label,
+  children,
+}: {
+  href: string | undefined;
+  conversationId: string | undefined;
+  label: React.ReactNode;
+  children: React.ReactNode;
+}) {
+  const pins = usePinnedSessionLinks(conversationId);
+  const url = href ? normalizePinnableUrl(href) : null;
+  if (!url || !conversationId) return children;
+  const link = {
+    kind: "url" as const,
+    target: url.href,
+    label: typeof label === "string" && label.trim() ? label.trim() : shortUrlLabel(url),
+  };
+  const pinned = isPinned(pins, link);
+  const action = `${pinned ? "Unpin" : "Pin"} ${link.label}`;
+  return (
+    <span className="group/pinnable-link inline">
+      {children}
+      <button
+        type="button"
+        aria-label={action}
+        aria-pressed={pinned}
+        title={action}
+        data-testid="chat-link-pin"
+        className="ml-1 inline-flex align-middle text-muted-foreground opacity-60 hover:text-foreground hover:opacity-100 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 group-hover/pinnable-link:opacity-100"
+        onClick={() => {
+          const result = pinned
+            ? unpinSessionLink(conversationId, link)
+            : pinSessionLink(conversationId, link);
+          const message = pinResultMessage(result);
+          if (message) toast.error(message);
+        }}
+      >
+        {pinned ? (
+          <PinOffIcon className="size-3.5" aria-hidden />
+        ) : (
+          <PinIcon className="size-3.5" aria-hidden />
+        )}
+      </button>
+    </span>
+  );
+}
+
 /**
  * Anchor renderer for markdown links. A link to a workspace file, its href
  * parked on a fragment by `markWorkspaceFileLinks` and the real path moved to
@@ -468,26 +532,30 @@ function WorkspaceFileLink({
     );
     if (!video) {
       return (
-        <WithChatPullRequestMenu
-          href={rebased}
-          reference={{
-            linkProps: { ...props, onClick },
-            plain: {
-              className: cn(STREAMDOWN_LINK_CLASS, className),
-              title: linkTitle,
-              attributes: STREAMDOWN_LINK_DATA,
-              children: label,
-            },
-            written: children === href ? undefined : children,
-          }}
-        >
-          {link}
-        </WithChatPullRequestMenu>
+        <ChatLinkPin href={rebased} conversationId={conversationId} label={children}>
+          <WithChatPullRequestMenu
+            href={rebased}
+            reference={{
+              linkProps: { ...props, onClick },
+              plain: {
+                className: cn(STREAMDOWN_LINK_CLASS, className),
+                title: linkTitle,
+                attributes: STREAMDOWN_LINK_DATA,
+                children: label,
+              },
+              written: children === href ? undefined : children,
+            }}
+          >
+            {link}
+          </WithChatPullRequestMenu>
+        </ChatLinkPin>
       );
     }
     return (
       <>
-        {link}
+        <ChatLinkPin href={rebased} conversationId={conversationId} label={children}>
+          {link}
+        </ChatLinkPin>
         <MessageVideo
           src={video}
           title={typeof children === "string" ? children : "Video recording"}
@@ -979,6 +1047,9 @@ const MENTION_PILL_CLASS =
 const PERSON_MENTION_ATTRIBUTE = "data-omnigent-person-mention";
 const PERSON_MENTION_TITLE_PREFIX = "omnigent-person-mention:";
 const NO_PERSON_MENTIONS: readonly PersonMentionForm[] = [];
+const NO_ROLE_MENTIONS: readonly RoleMentionForm[] = [];
+const ROLE_MENTION_ATTRIBUTE = "data-omnigent-role-mention";
+type TicketMentionForm = PersonMentionForm & { roleId?: string | null };
 
 /** A tagged file in a sent message; opens it like a workspace file link. */
 function FileMentionPill({
@@ -1015,9 +1086,18 @@ function FileMentionPill({
 }
 
 /** Links rendered as mention pills when their title carries the mention sentinel. */
-function MarkdownLink(props: WithHastNode<React.ComponentPropsWithoutRef<"a">>) {
+export function MarkdownLink(props: WithHastNode<React.ComponentPropsWithoutRef<"a">>) {
   const personName = trustedPersonMentionName(props);
-  if (personName !== null) return <PersonMentionPill name={personName} />;
+  if (personName !== null) {
+    const node = props.node as { properties?: Record<string, unknown> } | undefined;
+    const roleId = node?.properties?.[ROLE_MENTION_ATTRIBUTE];
+    return (
+      <PersonMentionPill
+        name={personName}
+        roleId={typeof roleId === "string" ? roleId : undefined}
+      />
+    );
+  }
   const target = parseMentionPillTitle(props.title);
   if (!target) return <WorkspaceFileLink {...props} />;
   if (target.kind === "file") {
@@ -1044,11 +1124,14 @@ function trustedPersonMentionName(
   return typeof property === "string" && property ? property : null;
 }
 
-/** A resolved person tagged in a ticket comment. */
-function PersonMentionPill({ name }: { name: string }) {
+/** A person or role tagged in a ticket comment. */
+function PersonMentionPill({ name, roleId }: { name: string; roleId?: string }) {
   return (
-    <span data-testid="person-mention-pill" className={cn(MENTION_PILL_CLASS, "cursor-default")}>
-      <FactoryAvatar name={name} className="size-3.5" />@{name}
+    <span
+      data-testid={roleId ? "role-mention-pill" : "person-mention-pill"}
+      className={cn(MENTION_PILL_CLASS, "cursor-default align-middle leading-5")}
+    >
+      <FactoryAvatar name={name} colorKey={roleId} className="size-3.5" />@{name}
     </span>
   );
 }
@@ -1294,12 +1377,12 @@ function personMentionTitle(marker: string, label: string): string {
   return `${marker}${label}`;
 }
 
-/** Turn trusted person forms into links tagged for the non-clickable person renderer. */
-function remarkPersonMentions(forms: readonly PersonMentionForm[], marker: string) {
+/** Turn trusted roster and person forms into links for non-clickable mention chips. */
+function remarkPersonMentions(forms: readonly TicketMentionForm[], marker: string) {
   const orderedForms = [...forms].sort((left, right) => right.form.length - left.form.length);
-  const labels = orderedForms.map(({ form, label }) => ({
-    label,
-    pattern: new RegExp(`^${escapeRegExp(form)}$`, "iu"),
+  const labels = orderedForms.map((mention) => ({
+    mention,
+    pattern: new RegExp(`^${escapeRegExp(mention.form)}$`, "iu"),
   }));
   const pattern = new RegExp(
     `(?<![\\p{L}\\p{N}_@])@(${orderedForms
@@ -1313,13 +1396,18 @@ function remarkPersonMentions(forms: readonly PersonMentionForm[], marker: strin
     for (const match of value.matchAll(pattern)) {
       const index = match.index;
       const form = match[1];
-      const label = form && labels.find((candidate) => candidate.pattern.test(form))?.label;
-      if (index === undefined || !label) continue;
+      const candidates = form ? labels.filter((candidate) => candidate.pattern.test(form)) : [];
+      const roles = candidates.filter(({ mention }) => mention.roleId !== undefined);
+      if (index === undefined || roles.length > 1) continue;
+      const mention = (roles[0] ?? candidates[0])?.mention;
+      if (!mention) continue;
+      if (mention.roleId === null) continue;
+      const { label } = mention;
       if (index > offset) result.push({ type: "text", value: value.slice(offset, index) });
       result.push({
         type: "link",
         url: "#mention",
-        title: personMentionTitle(marker, label),
+        title: personMentionTitle(marker, String(forms.indexOf(mention))),
         children: [{ type: "text", value: `@${label}` }],
       });
       offset = index + match[0].length;
@@ -1346,12 +1434,15 @@ function remarkPersonMentions(forms: readonly PersonMentionForm[], marker: strin
 }
 
 /** Hand trusted mention links to the person renderer after sanitizing strips custom attributes. */
-function rehypePersonMentions(labels: readonly string[], marker: string) {
-  const titles = new Map(labels.map((label) => [personMentionTitle(marker, label), label]));
+function rehypePersonMentions(forms: readonly TicketMentionForm[], marker: string) {
+  const titles = new Map(
+    forms.map((mention, index) => [personMentionTitle(marker, String(index)), mention]),
+  );
   const visit = (node: MarkdownNode) => {
     if (node.tagName === "a") {
       const title = node.properties?.title;
-      const label = typeof title === "string" ? titles.get(title) : undefined;
+      const mention = typeof title === "string" ? titles.get(title) : undefined;
+      const label = mention?.label;
       const child = node.children?.[0] as MarkdownTextNode | undefined;
       if (
         label &&
@@ -1360,7 +1451,10 @@ function rehypePersonMentions(labels: readonly string[], marker: string) {
         child?.type === "text" &&
         child.value === `@${label}`
       ) {
-        node.properties = { [PERSON_MENTION_ATTRIBUTE]: label };
+        node.properties = {
+          [PERSON_MENTION_ATTRIBUTE]: label,
+          ...(mention?.roleId ? { [ROLE_MENTION_ATTRIBUTE]: mention.roleId } : {}),
+        };
         return;
       }
     }
@@ -1425,6 +1519,7 @@ export function FilePathAwareMessageResponse({
   isStreaming = false,
   linkPullRequestRefs = false,
   personMentions = NO_PERSON_MENTIONS,
+  roleMentions = NO_ROLE_MENTIONS,
   components: componentOverrides,
   rehypePluginsAfterSanitizing,
   ...props
@@ -1433,8 +1528,13 @@ export function FilePathAwareMessageResponse({
   literalHtml?: boolean;
   linkPullRequestRefs?: boolean;
   personMentions?: readonly PersonMentionForm[];
+  roleMentions?: readonly RoleMentionForm[];
   leadingCommand?: string;
 }) {
+  const mentionForms = useMemo(
+    () => [...roleMentions, ...personMentions.map(({ form, label }) => ({ form, label }))],
+    [roleMentions, personMentions],
+  );
   const components = useMemo(() => {
     const defaults =
       leadingCommand === undefined ? FILE_PATH_AWARE_COMPONENTS : LEADING_COMMAND_COMPONENTS;
@@ -1450,18 +1550,18 @@ export function FilePathAwareMessageResponse({
       breaks ||
       literalHtml ||
       linkPullRequestRefs ||
-      personMentions.length > 0 ||
+      mentionForms.length > 0 ||
       leadingCommand !== undefined
         ? [
             ...Object.values(defaultRemarkPlugins),
             // Before the leading command split: PR splitting rebuilds text nodes, which
             // would drop its `kbd` tag, and its new nodes have no source position.
             ...(linkPullRequestRefs ? [remarkPullRequestRefs] : []),
-            ...(personMentions.length > 0
+            ...(mentionForms.length > 0
               ? [
-                  [remarkPersonMentions, personMentions, personMentionMarker] as [
+                  [remarkPersonMentions, mentionForms, personMentionMarker] as [
                     typeof remarkPersonMentions,
-                    readonly PersonMentionForm[],
+                    readonly TicketMentionForm[],
                     string,
                   ],
                 ]
@@ -1473,22 +1573,22 @@ export function FilePathAwareMessageResponse({
             ...(breaks ? [remarkBreaks] : []),
           ]
         : undefined,
-    [breaks, literalHtml, linkPullRequestRefs, personMentions, personMentionMarker, leadingCommand],
+    [breaks, literalHtml, linkPullRequestRefs, mentionForms, personMentionMarker, leadingCommand],
   );
   const finalRehypePlugins = useMemo(
     () => [
-      ...(personMentions.length > 0
+      ...(mentionForms.length > 0
         ? [
-            [
-              rehypePersonMentions,
-              personMentions.map(({ label }) => label),
-              personMentionMarker,
-            ] as [typeof rehypePersonMentions, string[], string],
+            [rehypePersonMentions, mentionForms, personMentionMarker] as [
+              typeof rehypePersonMentions,
+              readonly TicketMentionForm[],
+              string,
+            ],
           ]
         : []),
       ...(rehypePluginsAfterSanitizing ?? []),
     ],
-    [personMentions, personMentionMarker, rehypePluginsAfterSanitizing],
+    [mentionForms, personMentionMarker, rehypePluginsAfterSanitizing],
   );
 
   // Throttle the markdown so the live (still-growing) bubble re-parses a few
@@ -1524,7 +1624,7 @@ export function FilePathAwareMessageResponse({
       <MessageResponse
         // Streamdown's memo ignores plugin changes, so a command published after
         // the first render needs a fresh tree.
-        key={`${leadingCommand ?? ""}:${personMentions.map(({ form, label }) => `${form}:${label}`).join("|")}`}
+        key={`${leadingCommand ?? ""}:${mentionForms.map((mention) => JSON.stringify(mention)).join("|")}`}
         {...props}
         components={components}
         remarkPlugins={remarkPlugins}
@@ -1561,12 +1661,14 @@ export function ProseMarkdown({
   components,
   allowWorkspaceImages,
   personMentions,
+  roleMentions,
 }: {
   children: string;
   className?: string;
   components?: React.ComponentProps<typeof MessageResponse>["components"];
   allowWorkspaceImages?: boolean;
   personMentions?: readonly PersonMentionForm[];
+  roleMentions?: readonly RoleMentionForm[];
 }) {
   return (
     <FilePathAwareMessageResponse
@@ -1576,6 +1678,7 @@ export function ProseMarkdown({
       components={components}
       allowWorkspaceImages={allowWorkspaceImages}
       personMentions={personMentions}
+      roleMentions={roleMentions}
       className={cn(PROSE_MARKDOWN_CLASS, className)}
     >
       {children}

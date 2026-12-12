@@ -614,6 +614,7 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
           return;
         case "hosts_changed":
           void queryClient.invalidateQueries({ queryKey: ["hosts"] });
+          void queryClient.invalidateQueries({ queryKey: ["host-file-mentions"] });
           void queryClient.invalidateQueries({ queryKey: ["session-agent"] });
           return;
         case "projects_changed":

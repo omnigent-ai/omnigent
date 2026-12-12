@@ -17,9 +17,11 @@ import json
 import logging
 import os
 import shlex
+import shutil
 import subprocess
 from pathlib import Path
 
+import httpx
 import pytest
 
 from omnigent.harnesses.claude_native.bridge import claude_launch_permission_mode
@@ -394,6 +396,153 @@ async def test_claude_prompt_in_history_stops_on_a_stalled_cursor(
     assert requested_cursors == [None, "item_0"][:requests]
 
 
+def _session_items_transport(
+    history: list[dict[str, object]],
+    *,
+    honors_type_filter: bool,
+    page_requests: list[dict[str, str]],
+) -> httpx.MockTransport:
+    """
+    Serve a session's items with cursor and page semantics.
+
+    :param history: Items in chronological order, each with a unique ``id``.
+    :param honors_type_filter: ``False`` models a server that predates the ``type``
+        parameter: it ignores the parameter and returns every item.
+    :param page_requests: Receives the query parameters of every items request.
+    """
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/v1/sessions/conv_long/items"
+        page_requests.append(dict(request.url.params))
+        wanted_type = request.url.params.get("type") if honors_type_filter else None
+        rows = [row for row in history if wanted_type is None or row["type"] == wanted_type]
+        after = request.url.params.get("after")
+        start = (
+            0
+            if after is None
+            else next(index for index, row in enumerate(rows) if row["id"] == after) + 1
+        )
+        limit = int(request.url.params["limit"])
+        page = rows[start : start + limit]
+        return httpx.Response(
+            200,
+            json={
+                "data": page,
+                "has_more": start + limit < len(rows),
+                "last_id": page[-1]["id"] if page else None,
+            },
+        )
+
+    return httpx.MockTransport(handler)
+
+
+def _tool_call_item(index: int) -> dict[str, object]:
+    return {"id": f"item_{index}", "type": "function_call", "name": "Bash", "arguments": "{}"}
+
+
+def _user_message_item(index: int, text: str) -> dict[str, object]:
+    return {
+        "id": f"item_{index}",
+        "type": "message",
+        "role": "user",
+        "content": [{"type": "input_text", "text": text}],
+    }
+
+
+def _assistant_message_item(index: int, text: str) -> dict[str, object]:
+    return {
+        "id": f"item_{index}",
+        "type": "message",
+        "role": "assistant",
+        "content": [{"type": "output_text", "text": text}],
+    }
+
+
+@pytest.mark.parametrize(
+    "honors_type_filter", [True, False], ids=["current-server", "legacy-server"]
+)
+async def test_claude_prompt_in_history_requests_message_items_and_matches_user_turns_only(
+    honors_type_filter: bool,
+) -> None:
+    """
+    The scan asks for message items on any server, and a mixed history still matches correctly.
+
+    The assistant copy of the prompt must not count as a user turn, and the user turn after
+    it must. A legacy server returns all four items, and the user-turn check still finds it.
+    """
+    import httpx
+
+    from omnigent.runner.native.orchestration import _claude_prompt_in_history
+
+    history = [
+        _tool_call_item(0),
+        _assistant_message_item(1, "old prompt"),
+        _tool_call_item(2),
+        _user_message_item(3, "old prompt"),
+    ]
+    page_requests: list[dict[str, str]] = []
+    transport = _session_items_transport(
+        history, honors_type_filter=honors_type_filter, page_requests=page_requests
+    )
+
+    async with httpx.AsyncClient(transport=transport, base_url="http://runner") as client:
+        assert await _claude_prompt_in_history(client, "conv_long", "old prompt") is True
+
+    assert len(page_requests) == 1
+    assert page_requests[0]["type"] == "message"
+    assert page_requests[0]["order"] == "asc"
+
+
+@pytest.mark.parametrize(
+    ("honors_type_filter", "prompt", "expected", "expected_requests"),
+    [
+        (True, "turn 7497", True, 3),
+        (True, "never sent", False, 3),
+        (False, "turn 7497", True, 8),
+        (False, "never sent", False, 8),
+    ],
+    ids=[
+        "current-server-found-on-last-message-page",
+        "current-server-absent",
+        "legacy-server-found-on-last-page",
+        "legacy-server-absent",
+    ],
+)
+async def test_claude_prompt_in_history_pages_a_long_tool_call_history(
+    honors_type_filter: bool,
+    prompt: str,
+    expected: bool,
+    expected_requests: int,
+) -> None:
+    """
+    A 7,500-item history of which 2,500 are user messages.
+
+    A server that honors ``type`` pages only the messages (three pages); a legacy server that
+    ignores it pages every item (eight pages). The prompt is the last user message, so both
+    reach it.
+    """
+    import httpx
+
+    from omnigent.runner.native.orchestration import _claude_prompt_in_history
+
+    history: list[dict[str, object]] = []
+    for index in range(7500):
+        if index % 3 == 0:
+            history.append(_user_message_item(index, f"turn {index}"))
+        else:
+            history.append(_tool_call_item(index))
+    page_requests: list[dict[str, str]] = []
+    transport = _session_items_transport(
+        history, honors_type_filter=honors_type_filter, page_requests=page_requests
+    )
+
+    async with httpx.AsyncClient(transport=transport, base_url="http://runner") as client:
+        assert await _claude_prompt_in_history(client, "conv_long", prompt) is expected
+
+    assert len(page_requests) == expected_requests
+    assert all(request["type"] == "message" for request in page_requests)
+
+
 def test_build_claude_native_base_args_carries_pinned_permission_mode_into_resume() -> None:
     """
     A pinned ``--permission-mode`` reaches the cold-resume argv unchanged.
@@ -694,7 +843,9 @@ def test_auto_harness_launch_names_the_routed_spawn_tool_and_preapproves_it(
     """
     args = _augmented(bridge_dir, auto_harness=True)
 
-    note = args[args.index("--append-system-prompt") + 1]
+    assert args.count("--append-system-prompt-file") == 1
+    assert "--append-system-prompt" not in args
+    note = Path(args[args.index("--append-system-prompt-file") + 1]).read_text(encoding="utf-8")
     assert "mcp__omnigent__sys_session_create" in note
     assert "mcp__omnigent__sys_agent_list" in note
     # Bare spellings would send the model looking for a tool Claude does not
@@ -724,6 +875,7 @@ def test_pinned_harness_launch_argv_is_unchanged(bridge_dir: Path) -> None:
 
     assert _augmented(bridge_dir, auto_harness=False) == baseline
     assert "--append-system-prompt" not in baseline
+    assert "--append-system-prompt-file" not in baseline
     assert "--allowedTools" not in baseline
 
 
@@ -1484,11 +1636,19 @@ async def _auto_create_claude_terminal_for_test(
     )
 
 
-@pytest.mark.parametrize("command", ["claude", "/opt/tools/claude-pinned"])
+@pytest.mark.parametrize(
+    ("command", "stdin_enabled"),
+    [
+        pytest.param("claude", True, id="claude"),
+        pytest.param("claude", False, id="default-off"),
+        pytest.param("/opt/tools/claude-pinned", True, id="/opt/tools/claude-pinned"),
+    ],
+)
 async def test_auto_launch_prepares_configured_caller_settings(
     bridge_dir: Path,
     monkeypatch: pytest.MonkeyPatch,
     command: str,
+    stdin_enabled: bool,
 ) -> None:
     from unittest.mock import AsyncMock, Mock
 
@@ -1496,6 +1656,16 @@ async def test_auto_launch_prepares_configured_caller_settings(
     from omnigent.inner.terminal import TerminalInstance
     from omnigent.runner.resource_registry import SessionResourceRegistry
 
+    # A distinct caller shell catches baseline selection overriding composed settings.
+    caller_env = {"CALLER_VALUE": "configured"}
+    real_shell = shutil.which("bash") if os.name == "posix" else None
+    caller_shell = bridge_dir / "caller" / "bash"
+    if real_shell is not None:
+        caller_shell.parent.mkdir()
+        caller_shell.write_text(f'#!/bin/sh\nexec {shlex.quote(real_shell)} "$@"\n')
+        caller_shell.chmod(0o700)
+        caller_env["CLAUDE_CODE_SHELL"] = str(caller_shell)
+        monkeypatch.setenv("SHELL", real_shell)
     registry = Mock(spec=SessionResourceRegistry)
     validator = AsyncMock()
     monkeypatch.setattr(settings_validation, "validate_caller_settings", validator)
@@ -1503,7 +1673,7 @@ async def test_auto_launch_prepares_configured_caller_settings(
         "omnigent.harness_startup_config.resolve_harness_args",
         lambda _harness, args, cfg=None: [
             "--settings",
-            '{"env":{"CALLER_VALUE":"configured"}}',
+            json.dumps({"env": caller_env}),
             *args,
         ],
     )
@@ -1513,7 +1683,9 @@ async def test_auto_launch_prepares_configured_caller_settings(
     observed = []
 
     async def launch(*, spec, prepare_terminal, **kwargs):
-        private = bridge_dir / "terminal-private"
+        assert "OMNIGENT_CLAUDE_REAL_SHELL" not in spec.env
+        assert "CLAUDE_CODE_SHELL" not in spec.env
+        private = bridge_dir / f"terminal-private-{len(observed)}"
         private.mkdir(mode=0o700)
         instance = TerminalInstance(
             name="claude",
@@ -1528,19 +1700,44 @@ async def test_auto_launch_prepares_configured_caller_settings(
         )
         try:
             await prepare_terminal(instance)
-            observed.append(json.loads((private / "claude-caller-settings.json").read_text()))
+            settings = json.loads((private / "claude-caller-settings.json").read_text())
+            observed.append(settings)
+            if not stdin_enabled:
+                assert settings["env"] == caller_env
+            if real_shell is not None:
+                if command == "claude" and stdin_enabled:
+                    assert settings["env"]["OMNIGENT_CLAUDE_REAL_SHELL"] == str(caller_shell)
+                    completed = subprocess.run(
+                        [settings["env"]["CLAUDE_CODE_SHELL"], "-c", 'printf "%s" "$SHELL"'],
+                        env={**os.environ, **settings["env"]},
+                        capture_output=True,
+                        text=True,
+                        timeout=3,
+                        check=True,
+                    )
+                    assert completed.stdout == str(caller_shell)
+                else:
+                    assert "OMNIGENT_CLAUDE_REAL_SHELL" not in settings["env"]
+                    assert settings["env"]["CLAUDE_CODE_SHELL"] == str(caller_shell)
         finally:
             await instance.close()
         raise RuntimeError("stop after composition")
 
     registry.launch_required_terminal.side_effect = launch
-    with pytest.raises(RuntimeError, match="stop after composition"):
-        await _auto_create_claude_terminal_for_test(
-            monkeypatch,
-            session_id="conv_caller_settings",
-            workspace=bridge_dir,
-            registry=registry,
-        )
+    # Reusing the registry across off/on/off launches catches stale startup snapshots.
+    states = (True,) if stdin_enabled else (False, True, False)
+    for stdin_enabled in states:
+        if stdin_enabled:
+            monkeypatch.setenv("OMNIGENT_FEATURES", "claude_empty_stdin_shell")
+        else:
+            monkeypatch.delenv("OMNIGENT_FEATURES", raising=False)
+        with pytest.raises(RuntimeError, match="stop after composition"):
+            await _auto_create_claude_terminal_for_test(
+                monkeypatch,
+                session_id="conv_caller_settings",
+                workspace=bridge_dir,
+                registry=registry,
+            )
     assert observed[0]["env"]["CALLER_VALUE"] == "configured"
     assert "UserPromptSubmit" in observed[0]["hooks"]
     assert validator.await_args.kwargs["selected_command"] == command

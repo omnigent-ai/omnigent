@@ -1,4 +1,4 @@
-// The `@` and `#` suggestions beside the caret, drawn with the shared popover and command list.
+// The `@`, `#` and `:` suggestions beside the caret, drawn with the shared popover and command list.
 // The textarea keeps focus and its selection throughout: the list never takes focus, its arrows
 // and picks come from the textarea's keys, and a pointer pick doesn't move the caret.
 
@@ -15,6 +15,16 @@ import { textareaCaretRect } from "./textareaCaret";
 import type { MarkdownCompletion, MarkdownCompletionItem } from "./useMarkdownCompletion";
 
 function ItemContent({ item }: { item: MarkdownCompletionItem }) {
+  if (item.kind === "emoji") {
+    return (
+      <>
+        <span aria-hidden className="w-5 shrink-0 text-center">
+          {item.emoji.glyph}
+        </span>
+        <span className="truncate">:{item.emoji.name}:</span>
+      </>
+    );
+  }
   if (item.kind === "person") {
     const { person } = item;
     return (
@@ -40,7 +50,10 @@ function ItemContent({ item }: { item: MarkdownCompletionItem }) {
 const EMPTY_TEXT = {
   person: "No one matches",
   pullRequest: "No pull requests match",
+  emoji: "No emoji match",
 } as const;
+
+const LIST_LABEL = { person: "People", pullRequest: "Pull requests", emoji: "Emoji" } as const;
 
 /** The list's element ids, for the textarea's `aria-controls` and `aria-activedescendant`. */
 export interface CompletionListbox {
@@ -121,7 +134,7 @@ export function MarkdownCompletionPopover({
             onValueChange={completion.setActive}
             className="rounded-lg! p-1"
           >
-            <CommandList label={token?.kind === "person" ? "People" : "Pull requests"}>
+            <CommandList label={LIST_LABEL[token?.kind ?? "pullRequest"]}>
               {items.map((item) => (
                 <CommandItem
                   key={item.key}

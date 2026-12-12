@@ -1038,6 +1038,7 @@ export async function forkSession(
   }
   const res = await authenticatedFetch(`/v1/sessions/${encodeURIComponent(sourceId)}/fork`, {
     method: "POST",
+    retryRateLimited: true,
     headers: {
       "Content-Type": "application/json",
       "X-Omnigent-Client": getClientSurface(),
@@ -1879,10 +1880,18 @@ const HOST_OFFLINE_HOLD_HEADER = "x-omnigent-hold-when-host-offline";
 export async function postEvent(
   sessionId: string,
   event: SessionEventInput,
-  opts?: { holdWhenHostOffline?: boolean },
+  opts?: {
+    holdWhenHostOffline?: boolean;
+    /** Off where the caller resends a rate-limited event itself. */
+    retryRateLimited?: boolean;
+    /** Stops the request, including a rate-limit resend still waiting. */
+    signal?: AbortSignal;
+  },
 ): Promise<PostEventResponse> {
   const res = await authenticatedFetch(`/v1/sessions/${encodeURIComponent(sessionId)}/events`, {
     method: "POST",
+    retryRateLimited: opts?.retryRateLimited,
+    signal: opts?.signal,
     headers: {
       "Content-Type": "application/json",
       ...backgroundSessionTitlesRequestHeaders(),
@@ -1951,11 +1960,26 @@ export function openSessionStream(
  * stream — clients can mark the bubble interrupted from either.
  * Native side chats include their observed response id to target the exact turn.
  */
-export function interrupt(sessionId: string, responseId?: string): Promise<PostEventResponse> {
-  return postEvent(sessionId, {
-    type: "interrupt",
-    data: responseId ? { response_id: responseId } : {},
-  });
+export function interrupt(
+  sessionId: string,
+  responseId?: string,
+  opts?: { signal?: AbortSignal },
+): Promise<PostEventResponse> {
+  return postEvent(
+    sessionId,
+    { type: "interrupt", data: responseId ? { response_id: responseId } : {} },
+    // A main-chat interrupt names no turn: replayed after a rate limit, it could stop a turn
+    // the user started meanwhile. Its caller resends it only while that turn lasts.
+    { retryRateLimited: false, signal: opts?.signal },
+  );
+}
+
+/**
+ * Move a running Claude Code native task (such as a shell command) to the background, as
+ * Ctrl+B does in its terminal. The turn continues while the task keeps running.
+ */
+export function runInBackground(sessionId: string): Promise<PostEventResponse> {
+  return postEvent(sessionId, { type: "run_in_background", data: {} });
 }
 
 /**
@@ -1966,7 +1990,8 @@ export function interrupt(sessionId: string, responseId?: string): Promise<PostE
  * of exiting from inside tmux, but driven from the web UI.
  */
 export function stopSession(sessionId: string): Promise<PostEventResponse> {
-  return postEvent(sessionId, { type: "stop_session", data: {} });
+  // Names no process: replayed after a rate limit, it could stop one started since.
+  return postEvent(sessionId, { type: "stop_session", data: {} }, { retryRateLimited: false });
 }
 
 /** Send *text* to a session as a plain user message, e.g. from a page other than its chat. */
@@ -1984,7 +2009,8 @@ export function sendUserMessage(
 
 /** Reconnect or relaunch the existing runner without replaying user input. */
 export function retrySession(sessionId: string): Promise<PostEventResponse> {
-  return postEvent(sessionId, { type: "retry_session", data: {} });
+  // Replayed after a rate limit, it could restart work the user has moved past.
+  return postEvent(sessionId, { type: "retry_session", data: {} }, { retryRateLimited: false });
 }
 
 // Multiple error cards can describe the same failed turn.
@@ -2034,6 +2060,7 @@ export async function approve(
       `${encodeURIComponent(elicitationId)}/resolve`,
     {
       method: "POST",
+      retryRateLimited: true,
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(result),
     },

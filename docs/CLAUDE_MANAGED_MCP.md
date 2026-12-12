@@ -96,10 +96,14 @@ seconds of active work. Time spent waiting for an approval doesn't count. When a
 call runs past it, Omnigent asks the tool to stop and returns an error: "Omnigent
 tool dispatch timed out after 300s of active work (approval waiting excluded).
 Cancellation requested; completion is unknown." The work may have finished in
-part, so check its effects before retrying. This applies even to a tool given a
-longer timeout of its own, such as a `sys_os_shell` command. No setting changes
-the budget. Claude Code's own MCP tool timeout (`MCP_TOOL_TIMEOUT`, or a
-per-server timeout) also applies, so whichever is shorter ends the call.
+part, so check its effects before retrying. A `sys_os_shell` command given a
+longer `timeout` of its own gets that timeout plus 15 seconds instead, up to 7215
+seconds, and the error names that budget. Other tools keep the 300-second budget.
+Claude Code's own MCP tool timeout (`MCP_TOOL_TIMEOUT`, or a per-server timeout)
+also applies, so whichever is shorter ends the call.
+
+Native sessions use the same relay budget. There, an MCP server's own `timeout`
+in the agent spec also raises it for that server's tools, up to the same limit.
 
 Without a managed file, claude-sdk runs Omnigent's tools in-process, where this
 relay budget doesn't apply.

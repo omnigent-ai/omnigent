@@ -25,7 +25,8 @@ import {
 import { getOmnigentServerIdentity, isHostRoutingEnabled, resolveWebSocketUrl } from "@/lib/host";
 import { getCurrentUserId, resolveIdentity } from "@/lib/identity";
 import { randomUUID } from "@/lib/randomUUID";
-import { isPageHidden, nextReconnectDelay } from "@/lib/reconnectBackoff";
+import { isPageHidden, nextReconnectDelay, RECONNECT_MAX_MS } from "@/lib/reconnectBackoff";
+import { subscribeServerRecovered } from "@/lib/serverRestart";
 import { SLICE_KEY_PARAM } from "@/lib/routingKey";
 import { closeReasonRetryAfterMs, noteRateLimited, rateLimitWaitMs } from "@/lib/throttleWindow";
 import { updatesRoutingKey } from "@/lib/sessionHost";
@@ -129,6 +130,10 @@ export class SessionUpdatesSocket implements UpdatesTransport {
   private connected = false;
   private failedAttempts = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  // When the pending reconnect was scheduled, and when it is due.
+  private reconnectScheduledAt = 0;
+  private reconnectDueAt = 0;
+  private unsubscribeRecovered: (() => void) | null = null;
   // When the current socket opened; null until its handshake completes.
   private openedAt: number | null = null;
   // Set when the pending reconnect timer was scheduled on the hidden cadence.
@@ -158,6 +163,7 @@ export class SessionUpdatesSocket implements UpdatesTransport {
     if (typeof document !== "undefined") {
       document.addEventListener("visibilitychange", this.onVisibilityChange);
     }
+    this.unsubscribeRecovered = subscribeServerRecovered(this.onServerRecovered);
     this.connect();
   }
 
@@ -170,6 +176,8 @@ export class SessionUpdatesSocket implements UpdatesTransport {
     if (typeof document !== "undefined") {
       document.removeEventListener("visibilitychange", this.onVisibilityChange);
     }
+    this.unsubscribeRecovered?.();
+    this.unsubscribeRecovered = null;
     this.clearWatchdog();
     if (this.reconnectTimer !== null) {
       clearTimeout(this.reconnectTimer);
@@ -389,6 +397,19 @@ export class SessionUpdatesSocket implements UpdatesTransport {
     }
   };
 
+  /**
+   * A request got through after refused ones, so the limit may have lifted: a wait the
+   * stretched cap made longer than usual goes back to the usual cap.
+   */
+  private readonly onServerRecovered = (): void => {
+    if (this.reconnectTimer === null || this.hiddenRetryPending || this.redialDeferred) return;
+    const usualDueAt = this.reconnectScheduledAt + RECONNECT_MAX_MS;
+    if (this.reconnectDueAt <= usualDueAt) return;
+    clearTimeout(this.reconnectTimer);
+    this.reconnectDueAt = usualDueAt;
+    this.reconnectTimer = setTimeout(this.redial, Math.max(0, usualDueAt - Date.now()));
+  };
+
   private readonly redial = (): void => {
     this.reconnectTimer = null;
     this.hiddenRetryPending = false;
@@ -417,7 +438,9 @@ export class SessionUpdatesSocket implements UpdatesTransport {
     this.failedAttempts += 1;
     const hidden = !afterHealthyConnection && isPageHidden();
     this.hiddenRetryPending = hidden;
-    const delay = nextReconnectDelay(this.failedAttempts, hidden);
+    const delay = nextReconnectDelay(this.failedAttempts, hidden, true);
+    this.reconnectScheduledAt = Date.now();
+    this.reconnectDueAt = this.reconnectScheduledAt + delay;
     this.reconnectTimer = setTimeout(this.redial, delay);
   }
 

@@ -186,9 +186,11 @@ export function useResizableCommentsPanel() {
     }
     window.addEventListener("mousemove", onMouseMove);
     window.addEventListener("mouseup", onMouseUp);
+    window.addEventListener("blur", onMouseUp);
     return () => {
       window.removeEventListener("mousemove", onMouseMove);
       window.removeEventListener("mouseup", onMouseUp);
+      window.removeEventListener("blur", onMouseUp);
       if (dragging.current) {
         dragging.current = false;
         document.body.style.cursor = "";

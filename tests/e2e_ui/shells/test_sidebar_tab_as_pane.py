@@ -20,6 +20,7 @@ from tests.e2e_ui.shells.test_panes_view import (
     _AGENT_PANE,
     _TWO_FRAMES,
     _capture,
+    _capture_both_schemes,
     _connected,
     _main_panes,
     _open,
@@ -223,6 +224,47 @@ def test_a_sidebar_shell_dragged_over_a_lone_chat_previews_and_opens_beside_it(
         "data-terminal-id", shell_id
     )
     expect(sidebar.get_by_role("tab", name=re.compile(r"^zsh"))).to_have_count(0)
+
+
+def test_a_tab_drag_whose_release_goes_unseen_drops_its_preview(
+    page: Page, panes_session: tuple[str, str]
+) -> None:
+    """A sidebar tab dragged over a lone chat whose button comes up where the page doesn't see
+    it, as in another app: the next move, with no button held, ends the drag. The preview goes
+    and stops following the pointer, the tab stays in the strip, and nothing opens."""
+    base_url, session_id = panes_session
+    _open(page, base_url, session_id, floating=True)
+    _select_view(page, "terminal")
+    _connected(_main_panes(page).locator(_AGENT_PANE).get_by_test_id("terminal-view"))
+    _select_view(page, "chat")
+    expect(page.get_by_placeholder("Send a message…")).to_be_visible(timeout=30_000)
+    sidebar, tab = _open_sidebar_shell(page)
+
+    chat = _box(page.locator("[data-main-view] > main[data-session-id]").first)
+    x, y = chat["x"] + chat["width"] * 0.85, chat["y"] + chat["height"] / 2
+    _drag_tab_over(page, tab, x, y)
+    preview = page.locator("[data-pane-drop]")
+    expect(preview).to_be_visible()
+
+    # The page sees no release, only the moves after it, with no button held.
+    input_events = page.context.new_cdp_session(page)
+    for step in range(1, 4):
+        input_events.send(
+            "Input.dispatchMouseEvent",
+            {"type": "mouseMoved", "x": x - 40 * step, "y": y, "button": "none", "buttons": 0},
+        )
+    page.evaluate(_TWO_FRAMES)
+    _capture_both_schemes(page, "unseen-release")
+    expect(preview).to_have_count(0)
+    expect(sidebar.get_by_role("tab", name=re.compile(r"^zsh"))).to_have_count(1)
+    # The pointer moving on draws no preview, and the button's own release opens nothing.
+    page.mouse.move(chat["x"] + chat["width"] * 0.7, y, steps=4)
+    expect(preview).to_have_count(0)
+    page.mouse.up()
+    # The chat still shows alone: the panes view under it, hidden, holds no pane for the tab.
+    panes = page.get_by_test_id("split-panes-main-view")
+    expect(panes.locator(f"[data-terminal-pane]:not({_AGENT_PANE})")).to_have_count(0)
+    expect(sidebar.get_by_role("tab", name=re.compile(r"^zsh"))).to_have_count(1)
 
 
 # A stand-in for the desktop shell's embedded browser. The real page is a native view the shell

@@ -30,10 +30,13 @@ import { cn } from "@/lib/utils";
 export interface FilterMenuOption {
   id: string;
   label: string;
+  /** Accessible disambiguation when several values share a display name. */
+  ariaLabel?: string;
   icon?: React.ReactNode;
   /** How many items it matches; omitted where nothing is counted. */
   count?: number;
   checked: boolean;
+  disabled?: boolean;
   /** Extra classes for its label, such as the color the value is known by. */
   labelClassName?: string;
 }
@@ -49,7 +52,7 @@ export interface FilterMenuCategory {
   /** Why the category can't be used here; its submenu shows disabled, with this as its reason. */
   disabledReason?: string;
   /** A quiet line under the values, such as how many items can't say yet. */
-  note?: string;
+  note?: React.ReactNode;
   /** Left out of the search across categories, as a second list of the same values is. */
   omitFromSearch?: boolean;
 }
@@ -99,11 +102,13 @@ function OptionItem({
       {...(marked ? MENU_FILTER_TARGET_PROPS : {})}
       className={cn(ITEM, marked && MENU_FILTER_TARGET_PROPS.className)}
       checked={option.checked}
+      disabled={option.disabled}
       onCheckedChange={onToggle}
       // Checking keeps the menu open, so several can be picked.
       onSelect={(event) => event.preventDefault()}
       textValue={prefix ? `${prefix} ${option.label}` : option.label}
-      aria-label={[prefix, option.label].filter(Boolean).join(" ")}
+      aria-label={[prefix, option.ariaLabel ?? option.label].filter(Boolean).join(" ")}
+      title={option.ariaLabel}
     >
       <span
         aria-hidden
