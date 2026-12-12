@@ -279,35 +279,43 @@ def _create_session(client: httpx.Client) -> str:
 
 async def _attach(url: str, *, compression: str | None) -> tuple[list[_Viewer], list[int]]:
     """Attach the viewers; return them and where each one's shared output starts."""
-    viewers = []
-    for _ in range(VIEWERS):
-        # compression="deflate" offers permessage-deflate, as browsers do.
-        ws = await connect(
-            url,
-            compression=compression,
-            max_size=None,
-            open_timeout=60,
-            create_connection=_CountingConnection,
-        )
-        await ws.send(json.dumps({"type": "resize", "cols": 160, "rows": 48}))
-        viewers.append(_Viewer(ws))  # type: ignore[arg-type]
-    # Each viewer's attach seed and the shell's startup output differ by when it attached.
-    # Output after a marker that every viewer receives live reaches them all alike; a viewer
-    # whose live output began after the marker only has it in its seed, so print another.
-    deadline = time.monotonic() + _READY_TIMEOUT_S
-    while True:
-        nonce = uuid.uuid4().hex[:8]
-        await viewers[0].ws.send(f"clear; echo attached-{nonce}-$((3*3))\r".encode())
-        ready = f"attached-{nonce}-9\r\n".encode()
-        try:
-            starts = await asyncio.wait_for(
-                asyncio.gather(*(viewer.wait_live(ready) for viewer in viewers)),
-                timeout=_READY_ATTEMPT_S,
+    viewers: list[_Viewer] = []
+    try:
+        for _ in range(VIEWERS):
+            # compression="deflate" offers permessage-deflate, as browsers do.
+            ws = await connect(
+                url,
+                compression=compression,
+                max_size=None,
+                open_timeout=60,
+                create_connection=_CountingConnection,
             )
-        except TimeoutError:
-            assert time.monotonic() < deadline, "some viewer never received live output"
-            continue
-        return viewers, list(starts)
+            await ws.send(json.dumps({"type": "resize", "cols": 160, "rows": 48}))
+            viewers.append(_Viewer(ws))  # type: ignore[arg-type]
+        # Each viewer's attach seed and the shell's startup output differ by when it attached.
+        # Output after a marker that every viewer receives live reaches them all alike; a
+        # viewer whose live output began after the marker only has it in its seed, so print
+        # another.
+        deadline = time.monotonic() + _READY_TIMEOUT_S
+        while True:
+            nonce = uuid.uuid4().hex[:8]
+            await viewers[0].ws.send(f"clear; echo attached-{nonce}-$((3*3))\r".encode())
+            ready = f"attached-{nonce}-9\r\n".encode()
+            try:
+                starts = await asyncio.wait_for(
+                    asyncio.gather(*(viewer.wait_live(ready) for viewer in viewers)),
+                    timeout=_READY_ATTEMPT_S,
+                )
+            except TimeoutError:
+                assert time.monotonic() < deadline, "some viewer never received live output"
+                continue
+            return viewers, list(starts)
+    except BaseException:
+        # Close what attached, so the failure isn't buried under pending-task noise.
+        for viewer in viewers:
+            with contextlib.suppress(Exception):
+                await viewer.close()
+        raise
 
 
 async def _relay(viewers: list[_Viewer], starts: list[int], server_pid: int) -> Relay:

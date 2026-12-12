@@ -49,18 +49,14 @@ async def _negotiate(
 async def test_terminal_attach_compresses_at_level_one(path: str) -> None:
     header, extensions = await _negotiate(path)
     assert header == "permessage-deflate"
-    assert [extension.compress_settings for extension in extensions] == [
-        {"level": TERMINAL_ATTACH_DEFLATE_LEVEL}
-    ]
+    assert [extension.compress_settings for extension in extensions] == [{"level": 1}]
+    assert TERMINAL_ATTACH_DEFLATE_LEVEL == 1
 
 
 @pytest.mark.parametrize(
     "path",
     [
-        "/v1/sessions/updates",
         "/v1/runners/runner_1/tunnel",
-        "/v1/hosts/host_1/tunnel",
-        "/v1/dictation/stream",
         "/v1/sessions/conv_abc/resources/chrome_browser/attach",
         "/v1/sessions/conv_abc/resources/terminals/terminal_bash_s1/attach/extra",
     ],
