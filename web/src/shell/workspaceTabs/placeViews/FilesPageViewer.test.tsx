@@ -131,6 +131,36 @@ describe("showsInFileViewer", () => {
     expect(showsInFileViewer("README.md", null)).toBe(true);
     expect(showsInFileViewer("src/a.ts", null)).toBe(false);
   });
+  it("sends recordings to the app's viewer by MIME or extension, but not TypeScript's video/mp2t", () => {
+    expect(showsInFileViewer("demo.mkv", "video/x-matroska")).toBe(true);
+    expect(showsInFileViewer("demo.mkv", null)).toBe(true);
+    expect(showsInFileViewer("demo.mkv", "application/octet-stream")).toBe(true);
+    expect(showsInFileViewer("recording", "video/mp4")).toBe(true);
+    expect(showsInFileViewer("source.ts", "video/mp2t")).toBe(false);
+    expect(showsInFileViewer("demo.mkv", "text/plain")).toBe(false);
+  });
+  it.each([
+    ["empty", file("demo.mkv", "", { content_type: "video/x-matroska" })],
+    ["UTF-8", file("demo.mkv", "plain text", { content_type: "video/x-matroska" })],
+    [
+      "base64",
+      file("demo.mkv", btoa("\x1a\x45\xdf\xa3"), {
+        content_type: "video/x-matroska",
+        encoding: "base64",
+      }),
+    ],
+  ])("opens a .mkv recording with %s content in the app's viewer, not the editor", (_, data) => {
+    renderViewer("demo.mkv", { data });
+    expect(screen.getByTestId("file-viewer")).toHaveTextContent("demo.mkv");
+    expect(screen.queryByTestId("editor")).toBeNull();
+  });
+  it("opens TypeScript served as video/mp2t in the editor", () => {
+    renderViewer("source.ts", {
+      data: file("source.ts", "const a = 1;", { content_type: "video/mp2t" }),
+    });
+    expect(screen.getByTestId("editor")).toHaveTextContent("const a = 1;");
+    expect(screen.queryByTestId("file-viewer")).toBeNull();
+  });
 });
 
 describe("FilesPageViewer", () => {
