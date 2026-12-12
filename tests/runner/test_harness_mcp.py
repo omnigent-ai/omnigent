@@ -356,64 +356,53 @@ def _write_codex_home(home: Path, tables: str) -> Path:
 async def test_a_codex_session_lists_its_private_home_servers(
     home, tmp_path, monkeypatch, stubs
 ) -> None:
-    # The private home's table holds what the session's launch materialized: an http
-    # jira server, an Atlassian OAuth entry the runner cannot sign in to, a stdio
-    # entry whose child environment the runner cannot reproduce, and one that is not
-    # for this source.
-    from tests._helpers.live_server import reserve_port
-
+    # The private home's table holds what the session's launch materialized: a stdio
+    # jira server running with the app-server's own filtered environment, an
+    # Atlassian OAuth entry the runner cannot sign in to, and one that is not for
+    # this source.
     jira = stubs.make("jira")
-    with reserve_port() as held:
-        port = held.getsockname()[1]
-    server = spawn_http_stub(jira, port)
-    try:
-        codex_home = _write_codex_home(
-            home,
-            f'[mcp_servers.jira]\nurl = "http://127.0.0.1:{port}/mcp"\n'
-            '[mcp_servers.atlassian]\nurl = "https://mcp.example.test/sse"\n'
-            'bearer_token_env_var = "STUB_OAUTH_TOKEN"\n[mcp_servers.atlassian.oauth]\n'
-            'flow = "device"\n[mcp_servers.jira-stdio]\ncommand = "/bin/sh"\n',
-        )
-        monkeypatch.delenv("STUB_OAUTH_TOKEN", raising=False)
-        monkeypatch.setenv(HARNESS_KEY_ENV, '["codex"]')
+    entry = jira.stdio_entry()
+    env_lines = "\n".join(f'{key} = "{value}"' for key, value in entry["env"].items())
+    codex_home = _write_codex_home(
+        home,
+        f'[mcp_servers.jira]\ncommand = "{entry["command"]}"\n'
+        f'args = ["-I", "{entry["args"][1]}"]\n[mcp_servers.jira.env]\n{env_lines}\n'
+        '[mcp_servers.atlassian]\nurl = "https://mcp.example.test/sse"\n'
+        'bearer_token_env_var = "STUB_OAUTH_TOKEN"\n[mcp_servers.atlassian.oauth]\n'
+        'flow = "device"\n[mcp_servers.reports]\ncommand = "/bin/sh"\n',
+    )
+    monkeypatch.delenv("STUB_OAUTH_TOKEN", raising=False)
+    monkeypatch.setenv(HARNESS_KEY_ENV, '["codex"]')
 
-        schemas, failures = await harness_mcp.list_harness_tools(
-            "jira",
-            harness="codex-native",
-            cwd=tmp_path,
-            codex_home=codex_home,
-            claude_launch_env=None,
-        )
+    schemas, failures = await harness_mcp.list_harness_tools(
+        "jira",
+        harness="codex-native",
+        cwd=tmp_path,
+        codex_home=codex_home,
+        claude_launch_env=None,
+    )
 
-        assert [schema["name"] for schema in schemas] == [
-            "harness_mcp__jira__search_issues",
-            "harness_mcp__jira__list_items",
-        ]
-        # A stdio entry depends on the app-server's environment, which the runner
-        # cannot reproduce, so it is refused rather than started with ambient values.
-        assert failures == {
-            "atlassian": "needs an interactive sign-in",
-            "jira-stdio": "depends on the session's terminal environment",
-        }
-        # The connection serves a call from the session's own private configuration.
-        jira.set_mode("output", '{"total_count": 0, "items": []}')
-        output = await harness_mcp.call_harness_tool(
-            "jira",
-            "harness_mcp__jira__search_issues",
-            {"query": "project = ES"},
-            harness="codex-native",
-            cwd=tmp_path,
-            codex_home=codex_home,
-            claude_launch_env=None,
-        )
-        assert output == '{"total_count": 0, "items": []}'
-        assert jira.calls() == [
-            {"tool": "search_issues", "arguments": {"query": "project = ES", "perPage": 30}}
-        ]
-        await harness_mcp.shutdown_harness_mcp()
-    finally:
-        server.terminate()
-        server.wait(timeout=10)
+    assert [schema["name"] for schema in schemas] == [
+        "harness_mcp__jira__search_issues",
+        "harness_mcp__jira__list_items",
+    ]
+    assert failures == {"atlassian": "needs an interactive sign-in"}
+    # The connection serves a call from the session's own private configuration.
+    jira.set_mode("output", '{"total_count": 0, "items": []}')
+    output = await harness_mcp.call_harness_tool(
+        "jira",
+        "harness_mcp__jira__search_issues",
+        {"query": "project = ES"},
+        harness="codex-native",
+        cwd=tmp_path,
+        codex_home=codex_home,
+        claude_launch_env=None,
+    )
+    assert output == '{"total_count": 0, "items": []}'
+    assert jira.calls() == [
+        {"tool": "search_issues", "arguments": {"query": "project = ES", "perPage": 30}}
+    ]
+    await harness_mcp.shutdown_harness_mcp()
 
 
 async def test_a_codex_home_with_layers_beyond_its_table_declines(home, tmp_path) -> None:

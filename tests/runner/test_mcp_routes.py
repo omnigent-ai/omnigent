@@ -1253,19 +1253,74 @@ async def test_a_sandboxed_session_declines_without_starting_a_server(
     assert harness_stub.server.pid() is None
 
 
-async def test_a_denied_mcp_server_never_starts(harness_home, harness_stub, tmp_path) -> None:
-    # The session's selected settings deny the server; the launch would not load it,
-    # so the check declines rather than read the raw definition.
+async def test_an_mcp_server_restriction_excludes_its_server(
+    harness_home, harness_stub, tmp_path
+) -> None:
+    # URL patterns deny remote servers, not stdio ones; a serverName deny excludes
+    # its own server and nothing else; a command deny excludes only its command.
+    other = harness_stub.server.stdio_entry()
+    other["env"] = {**other["env"], "STUB_PID_FILE": str(tmp_path / "other-pid")}
+    (harness_home / ".claude.json").write_text(
+        json.dumps({"mcpServers": {"github": harness_stub.entry(), "reports": other}})
+    )
+    settings = harness_home / ".claude" / "settings.json"
+    settings.parent.mkdir()
+    settings.write_text(
+        json.dumps(
+            {
+                "deniedMcpServers": [
+                    {"serverUrl": "*://example-remote.test/*"},
+                    {"serverName": "reports"},
+                    {"serverCommand": ["/bin/false"]},
+                ]
+            }
+        )
+    )
+    h = Harness(harness_name="claude-sdk", workspace=tmp_path)
+    h.resolved_spec = _spec()
+    _, listed = await h.execute({"method": "tools/list", "harness_tools": {"source": "github"}})
+
+    names = listed["result"]["tool_names"]
+    assert names and all(name.startswith("harness_mcp__github__") for name in names)
+    assert not any("reports" in name for name in names)
+    assert listed["result"]["failures"] == {}
+    assert harness_stub.server.pid() is not None
+    await harness_mcp_shutdown()
+
+
+async def test_an_allowlist_admits_only_its_servers(harness_home, harness_stub, tmp_path) -> None:
+    # With allowedMcpServers defined, only its members are admitted; nothing
+    # starts when the session's server is not among them.
     (harness_home / ".claude.json").write_text(
         json.dumps({"mcpServers": {"github": harness_stub.entry()}})
     )
     settings = harness_home / ".claude" / "settings.json"
     settings.parent.mkdir()
-    settings.write_text(json.dumps({"deniedMcpServers": [{"serverName": "github"}]}))
+    settings.write_text(json.dumps({"allowedMcpServers": [{"serverName": "elsewhere"}]}))
     h = Harness(harness_name="claude-sdk", workspace=tmp_path)
     h.resolved_spec = _spec()
     _, listed = await h.execute({"method": "tools/list", "harness_tools": {"source": "github"}})
 
     assert listed["result"]["schemas"] == []
-    assert listed["result"]["failures"] == {"session": "the session has MCP allow/deny settings"}
+    assert listed["result"]["failures"] == {}
+    assert harness_stub.server.pid() is None
+
+
+async def test_an_unevaluable_restriction_declines(harness_home, harness_stub, tmp_path) -> None:
+    # An entry kind Claude does not define cannot be evaluated, so the listing
+    # declines rather than guess which servers the session loads.
+    (harness_home / ".claude.json").write_text(
+        json.dumps({"mcpServers": {"github": harness_stub.entry()}})
+    )
+    settings = harness_home / ".claude" / "settings.json"
+    settings.parent.mkdir()
+    settings.write_text(json.dumps({"deniedMcpServers": [{"serverLabel": "x"}]}))
+    h = Harness(harness_name="claude-sdk", workspace=tmp_path)
+    h.resolved_spec = _spec()
+    _, listed = await h.execute({"method": "tools/list", "harness_tools": {"source": "github"}})
+
+    assert listed["result"]["schemas"] == []
+    assert listed["result"]["failures"] == {
+        "session": f"an unevaluable deniedMcpServers entry in {settings}"
+    }
     assert harness_stub.server.pid() is None

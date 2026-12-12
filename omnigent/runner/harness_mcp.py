@@ -99,18 +99,29 @@ def _resolve_source(
     inconclusive. A server the session's own launch settings exclude (inheritance, saved
     disables) is simply absent: its launch never loads it, so it holds nothing new.
     """
+    effective_launch_env = claude_launch_env
+    if SESSION_MCP_HARNESSES.get(harness or "", "") == "codex" and (effective_launch_env is None):
+        # The native app-server's environment is the filtered copy of this runner's
+        # own environment, so its stdio MCP children run with exactly this; the
+        # filter is reused directly rather than reconstructed.
+        from omnigent.inner.codex_executor import _clean_codex_env
+
+        effective_launch_env = _clean_codex_env()
     try:
         configured = session_configured_mcp_servers(
-            harness, cwd, codex_home=codex_home, claude_launch_env=claude_launch_env
+            harness, cwd, codex_home=codex_home, claude_launch_env=effective_launch_env
         )
     except ValueError as exc:
         return [], {"session": str(exc)}
-    if SESSION_MCP_HARNESSES.get(harness or "", "") == "claude" and (
-        _claude_mcp_restriction_present(cwd, claude_launch_env)
-    ):
-        # Allow/deny MCP settings change which servers the session actually loads;
-        # rather than model their precedence here, the whole listing declines.
-        return [], {"session": "the session has MCP allow/deny settings"}
+    try:
+        allow_entries, deny_entries = (
+            _claude_mcp_admission(cwd, claude_launch_env)
+            if SESSION_MCP_HARNESSES.get(harness or "", "") == "claude"
+            else ([], [])
+        )
+    except ValueError as exc:
+        # An unevaluable restriction cannot be guessed; the whole listing declines.
+        return [], {"session": str(exc)}
     harness_key = SESSION_MCP_HARNESSES.get(harness or "", "")
     inheritance = resolve_mcp_inheritance(harness or "")
     excluded = active_disabled_entries(harness_key, runner_mcp_disabled_servers_active_harnesses())
@@ -137,17 +148,19 @@ def _resolve_source(
             continue
         if any(entry.server == name and entry.plugin == plugin for entry in excluded):
             continue
-        if _needs_interactive_auth(server, claude_launch_env):
-            skipped[name] = "needs an interactive sign-in"
+        if any(_restriction_matches(entry, server) for entry in deny_entries):
+            # The session's launch would not load this server.
             continue
-        if harness_key == "codex" and _depends_on_terminal_environment(server):
-            # The app-server's own environment is not reproducible here, so an entry
-            # whose credential or child environment it decides is unusable.
-            skipped[name] = "depends on the session's terminal environment"
+        if allow_entries and not any(
+            _restriction_matches(entry, server) for entry in allow_entries
+        ):
+            continue
+        if _needs_interactive_auth(server, effective_launch_env):
+            skipped[name] = "needs an interactive sign-in"
             continue
         try:
             config, server_cwd, transport = effective_mcp_config(
-                server, launch_env=claude_launch_env
+                server, launch_env=effective_launch_env
             )
         except PermissionError:
             skipped[name] = "needs a credential that is not available"
@@ -168,7 +181,7 @@ def _resolve_source(
                 transport,
                 # A resolved launch environment means the child's env is exactly the
                 # session's, never merged with the runner's own variables.
-                exact_env=claude_launch_env is not None,
+                exact_env=effective_launch_env is not None,
             )
         )
     if ambiguous:
@@ -178,17 +191,20 @@ def _resolve_source(
     return resolved, skipped
 
 
-def _claude_mcp_restriction_present(
+def _claude_mcp_admission(
     cwd: Path | None, launch_env: Mapping[str, str] | None
-) -> bool:
-    """Whether any settings file the session's Claude launch reads restricts MCP servers.
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """The (allow, deny) MCP entries the session's Claude launch applies, merged.
 
-    ``allowedMcpServers`` and ``deniedMcpServers`` appear in user, project and managed
-    settings; the launch applies them, so their presence alone makes the raw
-    configuration an unreliable picture of the session.
+    ``allowedMcpServers`` and ``deniedMcpServers`` are read from the user, project and
+    managed settings files that launch reads. A file that exists but is malformed, or an
+    entry whose kind is not one Claude defines, raises: which servers the session loads
+    is the launch's decision, and an unevaluable restriction cannot be guessed.
+
+    :raises ValueError: When a restriction cannot be evaluated.
     """
     if cwd is None or launch_env is None:
-        return False
+        return [], []
     from omnigent.onboarding.ambient import claude_code_platform_managed_settings_paths
 
     home = Path(launch_env.get("HOME") or Path.home())
@@ -201,15 +217,68 @@ def _claude_mcp_restriction_present(
         cwd / ".claude" / "settings.local.json",
         *claude_code_platform_managed_settings_paths(),
     ]
+    allow: list[dict[str, Any]] = []
+    deny: list[dict[str, Any]] = []
     for path in candidates:
         data = _read_json_if_parseable(path)
         if data is None:
+            if path.exists():
+                raise ValueError(f"an unreadable settings file: {path}")
             continue
-        if isinstance(data.get("allowedMcpServers"), list) or isinstance(
-            data.get("deniedMcpServers"), list
-        ):
-            return True
+        for key, collected in (("allowedMcpServers", allow), ("deniedMcpServers", deny)):
+            entries = data.get(key)
+            if entries is None:
+                continue
+            if not isinstance(entries, list) or not all(
+                isinstance(entry, dict) for entry in entries
+            ):
+                raise ValueError(f"malformed {key} in {path}")
+            for entry in entries:
+                if not _known_restriction_entry(entry):
+                    raise ValueError(f"an unevaluable {key} entry in {path}")
+                collected.append(entry)
+    return allow, deny
+
+
+def _known_restriction_entry(entry: Mapping[str, Any]) -> bool:
+    """Whether the entry is one of Claude Code's restriction kinds, well typed."""
+    fields = set(entry)
+    if fields == {"serverName"}:
+        return isinstance(entry["serverName"], str)
+    if fields == {"serverUrl"}:
+        return isinstance(entry["serverUrl"], str)
+    if fields == {"serverCommand"}:
+        command = entry["serverCommand"]
+        return isinstance(command, list) and all(isinstance(part, str) for part in command)
     return False
+
+
+def _restriction_matches(entry: Mapping[str, Any], server: ConfiguredMcpServer) -> bool:
+    """Whether one restriction entry matches the configured server.
+
+    ``serverName`` matches exactly. ``serverUrl`` is a wildcard pattern against an
+    HTTP server's URL; a stdio server has none, so it never matches. ``serverCommand``
+    is the exact command array of a stdio server; an HTTP server has none.
+    """
+    from fnmatch import fnmatchcase
+
+    if "serverName" in entry:
+        return entry["serverName"] == server.summary["name"]
+    if "serverUrl" in entry:
+        url = server.config.get("url")
+        return (
+            server.summary["transport"] == "http"
+            and isinstance(url, str)
+            and fnmatchcase(url, entry["serverUrl"])
+        )
+    if server.summary["transport"] != "stdio":
+        return False
+    command = entry.get("serverCommand")
+    configured = server.config.get("command")
+    arguments = server.config.get("args", [])
+    if not isinstance(configured, str) or not isinstance(arguments, list):
+        return False
+    return command == [configured, *arguments]
 
 
 def _read_json_if_parseable(path: Path) -> dict[str, Any] | None:
@@ -219,18 +288,6 @@ def _read_json_if_parseable(path: Path) -> dict[str, Any] | None:
     except (OSError, ValueError):
         return None
     return data if isinstance(data, dict) else None
-
-
-def _depends_on_terminal_environment(server: ConfiguredMcpServer) -> bool:
-    """Whether a Codex entry's connection reads the launching process's environment.
-
-    A stdio child inherits it, and a token or header variable resolves from it; the
-    runner's own environment is not the session's, so such entries are refused.
-    """
-    raw = server.config
-    if server.summary["transport"] == "stdio":
-        return True
-    return bool(raw.get("env_http_headers") or raw.get("bearer_token_env_var"))
 
 
 def _needs_interactive_auth(
