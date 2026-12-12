@@ -86,7 +86,10 @@ export function sdkEffortFamilyForHarness(
   harness: string | null | undefined,
   families: Readonly<Record<string, string>>,
 ): string | null {
-  return harness && !nativeCodingAgentForHarness(harness) ? (families[harness] ?? null) : null;
+  if (!harness || nativeCodingAgentForHarness(harness)) return null;
+  // The server's catalog has no row for an ACP agent configured only on a host.
+  if (harness === "acp" || harness.startsWith("acp:")) return ACP_EFFORT_FAMILY;
+  return families[harness] ?? null;
 }
 
 export function effortLevelsForConv(
