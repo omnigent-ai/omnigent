@@ -1685,11 +1685,6 @@ class _SessionSpecWorkdirs:
             await asyncio.to_thread(shutil.rmtree, workdir, ignore_errors=True)
 
 
-# The server waits 10s for session init, so throttled spec fetches retry well inside that.
-_SPEC_FETCH_429_RETRY_DELAYS_S = (0.5, 1.0, 2.0)
-_SPEC_FETCH_MAX_RETRY_AFTER_S = 2.0
-
-
 class AgentSpecFetchError(RuntimeError):
     """The session's agent bundle could not be retrieved after a transient failure."""
 
@@ -1860,7 +1855,7 @@ async def _resolve_agent_spec_from_server(
         directory, or ``None`` when the server returns 404 for the
         requested agent.
     :raises AgentSpecFetchError: For transport errors, credential failures, 5xx
-        responses or exhausted throttling.
+        responses or a rate limit that outlasts the wait.
     :raises RuntimeError: For other non-200 responses except 404.
     """
     from omnigent.automations_availability import (
@@ -1869,7 +1864,7 @@ async def _resolve_agent_spec_from_server(
     )
     from omnigent.inner.databricks_executor import DatabricksAuthError
     from omnigent.mcp_selection import MCP_SELECTION_HEADER
-    from omnigent.native.native_terminal import request_with_429_retry
+    from omnigent.util.http_retry import wait_out_rate_limits
 
     if session_id is None:
         _logger.warning(
@@ -1880,9 +1875,10 @@ async def _resolve_agent_spec_from_server(
         return None
     path = f"/v1/sessions/{session_id}/agent/contents"
     # Every runner re-initializes its sessions when the server restarts, and the
-    # resulting burst gets throttled; a failed fetch here fails the session's init.
+    # resulting burst gets throttled. A 429 is waited out for up to a minute: longer
+    # than the server waits for session init, but a turn's own fetch rides it out.
     try:
-        resp = await request_with_429_retry(
+        resp = await wait_out_rate_limits(
             lambda: server_client.get(
                 path,
                 headers={
@@ -1890,9 +1886,7 @@ async def _resolve_agent_spec_from_server(
                     # This runner parses every group, so the bundle comes as written.
                     ACCEPTED_TOOL_GROUPS_HEADER: ",".join(sorted(NEGOTIATED_TOOL_GROUPS)),
                 },
-            ),
-            delays_s=_SPEC_FETCH_429_RETRY_DELAYS_S,
-            max_retry_after_s=_SPEC_FETCH_MAX_RETRY_AFTER_S,
+            )
         )
     except (httpx.TransportError, DatabricksAuthError) as error:
         raise AgentSpecFetchError(
