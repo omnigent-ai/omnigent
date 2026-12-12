@@ -212,6 +212,7 @@ import {
 } from "./uploadProgress";
 import { sendVerdictFromServer, snapshotRefusesSend } from "@/lib/userInputDelivery";
 import type { ActiveResponse, UploadFailure } from "./types";
+import { sdkEffortFamilyForHarness } from "@/lib/composerCapabilities";
 import { supportsEffortControl } from "@/lib/sessionCapabilities";
 import { fetchHarnessCatalog, type HarnessCatalog } from "@/lib/agentLabels";
 import { claudePermissionModeFromSession } from "@/lib/claudePermissionMode";
@@ -2708,7 +2709,7 @@ async function effortFamilyForSession(
   } catch {
     catalog = queryClient.getQueryData<HarnessCatalog>(HARNESS_CATALOG_QUERY.queryKey);
   }
-  return catalog?.effortFamilies[session.harness] ?? null;
+  return sdkEffortFamilyForHarness(session.harness, catalog?.effortFamilies ?? {});
 }
 
 /**
@@ -2723,11 +2724,13 @@ function cachedEffortFamilyForSession(
   if (queryClient === null || !session?.harness) return null;
   if (nativeCodingAgentForHarness(session.harness)) return null;
   const catalog = queryClient.getQueryData<HarnessCatalog>(HARNESS_CATALOG_QUERY.queryKey);
+  const family = sdkEffortFamilyForHarness(session.harness, catalog?.effortFamilies ?? {});
   if (catalog === undefined) {
     void queryClient.prefetchQuery(HARNESS_CATALOG_QUERY);
-    return undefined;
+    // An ACP family needs no catalog; anything else is not known yet.
+    return family ?? undefined;
   }
-  return catalog.effortFamilies[session.harness] ?? null;
+  return family;
 }
 
 export const useChatStore = create<ChatState>((_rootSet, get) => ({
