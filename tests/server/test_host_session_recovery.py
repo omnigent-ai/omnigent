@@ -33,6 +33,7 @@ from omnigent.session_recovery import (
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.conversation_store import PENDING_INPUT_RESPONSE_ID
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, CLOSED_LABEL_VALUE
 
 
 @pytest.fixture
@@ -1129,6 +1130,19 @@ async def test_submitted_head_awaiting_its_receipt_is_not_resent(recovery: Any) 
         assert [saved.status for saved in recovery.store.list_pending_inputs(session_id)] == [
             "incomplete"
         ]
+    finally:
+        await restarted.inputs.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_closed_session_is_not_sent(recovery: Any) -> None:
+    session_id = recovery.conv.id
+    queue_input(recovery.store, session_id)
+    recovery.store.set_labels(session_id, {CLOSED_LABEL_KEY: CLOSED_LABEL_VALUE})
+    restarted = restart_after_outage(recovery)
+    try:
+        await restarted.service.recover(recovery.connection, [])
+        assert restarted.launches == []
     finally:
         await restarted.inputs.shutdown()
 
