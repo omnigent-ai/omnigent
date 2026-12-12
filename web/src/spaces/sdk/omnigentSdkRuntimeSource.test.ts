@@ -1226,7 +1226,8 @@ describe("omnigent SDK runtime", () => {
       });
 
       it("keeps a watch's safety read on time while change checks keep failing", async () => {
-        client.data.collection("cards").watch(() => undefined);
+        const cardSnapshots: { items: { id: string }[] }[] = [];
+        client.data.collection("cards").watch((snapshot) => cardSnapshots.push(snapshot));
         await answerChangeCheck(hostPort);
         await answerListReads(hostPort); // read at 0; the safety read is due at 300 s
         // The check at 30 s fails; a failing check must not move the safety read.
@@ -1236,6 +1237,14 @@ describe("omnigent SDK runtime", () => {
         expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(1);
         await vi.advanceTimersByTimeAsync(1_000);
         expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(2);
+        // The safety read's records reach the page even though its checks kept failing.
+        respond(hostPort, {
+          id: outstandingRequestId(hostPort, "data.v1.list"),
+          ok: true,
+          result: { items: [{ id: "card-3", version: "1", value: {} }], nextCursor: null },
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(cardSnapshots.at(-1)?.items.map((item) => item.id)).toEqual(["card-3"]);
       });
 
       it("restores the 300 s safety read from the last read once the feed recovers", async () => {
@@ -1249,28 +1258,18 @@ describe("omnigent SDK runtime", () => {
         await vi.advanceTimersByTimeAsync(270_000);
         await answerListReads(hostPort); // read at 300 s: the next safety read is due at 600 s
         // Advance until a check is outstanding, then answer it: the feed recovers with a new cursor.
-        // A check the frame has answered or cancelled is settled; only an open one can take an answer.
-        const settledIds = () =>
-          new Set([
-            ...hostPort.posted.map((message) => (message as { id?: unknown }).id),
-            ...(hostPort.peer?.posted ?? [])
-              .filter((message) => (message as { kind?: string }).kind === "cancel")
-              .map((message) => (message as { id?: unknown }).id),
-          ]);
-        let outstanding: Record<string, unknown> | undefined;
+        let outstandingCheckId: string | undefined;
         await advanceUntil(
           () => {
-            outstanding = requestsWithMethod(hostPort, "data.v1.changes")
-              .filter((request) => !settledIds().has(request.id))
-              .at(-1);
-            return outstanding !== undefined;
+            outstandingCheckId = outstandingRequestId(hostPort, "data.v1.changes");
+            return outstandingCheckId !== undefined;
           },
           1_000,
           30,
         );
-        expect(outstanding).toBeDefined();
+        expect(outstandingCheckId).toBeDefined();
         respond(hostPort, {
-          id: outstanding?.id,
+          id: outstandingCheckId,
           ok: true,
           result: { ...RESYNC_ANSWER, resync: false, cursor: "c1.app-1.9.0", changed: [] },
         });
@@ -1640,7 +1639,8 @@ describe("omnigent SDK runtime", () => {
       });
 
       it("keeps checking every 3 s while an open action's progress answers come every second", async () => {
-        client.data.collection("cards").watch(() => undefined);
+        const cardSnapshots: { items: { id: string }[] }[] = [];
+        client.data.collection("cards").watch((snapshot) => cardSnapshots.push(snapshot));
         await answerChangeCheck(hostPort);
         await answerListReads(hostPort);
         const progress = client.agent.watch(() => undefined, { intervalMs: 1_000 });
@@ -1648,14 +1648,33 @@ describe("omnigent SDK runtime", () => {
         const beforeFast = requestsWithMethod(hostPort, "data.v1.changes").length;
 
         // Progress answers every second; checks still run every 3 s (at 4, 7 and 10 s).
+        // The check at 7 s reports an outside change to cards, which must still reach its listener.
+        let ticks = 0;
         await tick(10, 1_000, () => {
+          ticks += 1;
           answerLatest(hostPort, "agent.v1.progress", { ok: true, result: { items: [item] } });
-          answerLatest(hostPort, "data.v1.changes", {
-            ok: true,
-            result: { ...RESYNC_ANSWER, resync: false, changed: [] },
-          });
+          const check = outstandingRequestId(hostPort, "data.v1.changes");
+          if (check !== undefined) {
+            respond(hostPort, {
+              id: check,
+              ok: true,
+              result: {
+                ...RESYNC_ANSWER,
+                resync: false,
+                cursor: `c1.app-1.${ticks}.0`,
+                changed: ticks === 7 ? ["cards"] : [],
+              },
+            });
+          }
         });
         expect(requestsWithMethod(hostPort, "data.v1.changes")).toHaveLength(beforeFast + 3);
+        respond(hostPort, {
+          id: outstandingRequestId(hostPort, "data.v1.list"),
+          ok: true,
+          result: { items: [{ id: "card-7", version: "1", value: {} }], nextCursor: null },
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(cardSnapshots.at(-1)?.items.map((entry) => entry.id)).toEqual(["card-7"]);
         progress.dispose();
       });
 
