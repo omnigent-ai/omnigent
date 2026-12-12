@@ -22,7 +22,7 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import { browserViewId } from "@/lib/browserTabs";
 import { resetDesktopCommandsForTests, useDesktopCommand } from "@/lib/desktopCommands";
 import type * as UseTerminalsModule from "@/hooks/useTerminals";
-import type * as SessionsApiModule from "@/lib/sessionsApi";
+import * as sessionsApi from "@/lib/sessionsApi";
 import type { PullRequest, PullRequestAssociation } from "@/hooks/usePullRequests";
 import { pullRequestRecordKey, sessionRecordOwner } from "@/lib/pullRequestRecord";
 import type * as PullRequestPageRouteModule from "@/pullRequestPage/pullRequestPageRoute";
@@ -48,6 +48,7 @@ import type { PaneSizing } from "../paneSizing";
 import { registerSplitSizing } from "../splitTargetActions";
 import { mainSplitTarget } from "../terminalSplitTarget";
 import { type TerminalLayout, terminalLayoutKeys } from "@/lib/terminalSplitLayout";
+import { useChatStore } from "@/store/chatStore";
 import { useFileFinderStore } from "@/store/fileFinder";
 import type { TerminalGroup } from "@/lib/terminalGroups";
 import {
@@ -78,6 +79,7 @@ import { registeredPaletteCommands } from "@/test/paletteCommands";
 
 import type { WorkspacePlaceViewProps } from "./placeViews/WorkspacePlaceView";
 import { treeFileChosen } from "./placeViews/placeViewActions";
+import { TAB_CAP_REASON } from "./planOpen";
 import type { RecentPullRequestFacts } from "./recentPullRequestRow";
 import type * as UseTabStripWidth from "./useTabStripWidth";
 import { SHELL_LIST_LIMIT_MS } from "./terminalTabConnection";
@@ -182,7 +184,7 @@ vi.mock("@/hooks/useTerminals", async (importOriginal) => ({
 
 // Resume session asks the server to start the runner; the tests answer for it.
 vi.mock("@/lib/sessionsApi", async (importOriginal) => ({
-  ...(await importOriginal<typeof SessionsApiModule>()),
+  ...(await importOriginal<typeof sessionsApi>()),
   retrySession: vi.fn(async () => ({})),
 }));
 // A shell tab shows upstream's terminal view, whose connection has its own suite.
@@ -878,6 +880,81 @@ describe("WorkspaceTabsPanel and the Workspace settings", () => {
     });
     await waitFor(() => expect(hasTasks()).toBe(true));
     expect(store.tabs()).toHaveLength(MAX_WORKSPACE_TABS);
+  });
+});
+
+describe("WorkspaceTabsPanel and a typed /side question", () => {
+  const initialChatState = useChatStore.getState();
+  afterEach(() => useChatStore.setState(initialChatState, true));
+
+  /** What the composer does for `/side What changed?`: a draft tab that starts itself. */
+  function typeSideQuestion(sessionId: string) {
+    act(() => {
+      const chat = useChatStore.getState();
+      chat.updateSideChatComposer("pending:typed", (draft) => ({
+        ...draft,
+        text: "What changed?",
+        autoStart: true,
+        sourceId: sessionId,
+      }));
+      chat.openSideChatWithDraft("pending:typed", "", sessionId);
+    });
+  }
+  const typedDraft = () => useChatStore.getState().sideChatComposers["pending:typed"];
+  const hasChatTab = (sessionId: string) =>
+    workspaceTabsSession(sessionId)
+      .store.tabs()
+      .some((tab) => "place" in tab && tab.place.kind === "chat");
+
+  it("drops the draft when its starting tab closes, and stops the child that arrives", async () => {
+    const sessionId = "s-side-close";
+    let finishCreate!: (childSessionId: string) => void;
+    const create = vi.spyOn(sessionsApi, "createSideChat").mockReturnValueOnce(
+      new Promise((resolve) => {
+        finishCreate = (childSessionId) => resolve({ childSessionId } as never);
+      }),
+    );
+    const stop = vi.spyOn(sessionsApi, "stopSession").mockResolvedValue({ queued: false });
+    renderPanels([{ conversationId: sessionId, sessionHarness: "openai-agents" }]);
+    typeSideQuestion(sessionId);
+    await waitFor(() => expect(create).toHaveBeenCalledOnce());
+    expect(typedDraft()?.starting).toBe(true);
+
+    act(pressCloseTab);
+
+    // Released before the fork answers, so another typed `/side` can open its tab.
+    await waitFor(() => expect(typedDraft()).toBeUndefined());
+    expect(hasChatTab(sessionId)).toBe(false);
+    await act(async () => finishCreate("conv_child"));
+    await waitFor(() => expect(stop).toHaveBeenCalledExactlyOnceWith("conv_child"));
+    expect(hasChatTab(sessionId)).toBe(false);
+    expect(useChatStore.getState().sideChatToOpen).toBeNull();
+  });
+
+  it("drops the draft and says why when the sidebar has no room for its tab", async () => {
+    const sessionId = "s-side-full";
+    const full = Array.from({ length: MAX_WORKSPACE_TABS }, (_, index) => ({
+      id: `kept-${index}`,
+      place: { kind: "files" as const, path: `src/file-${index}.ts` },
+      openedBy: "user" as const,
+    }));
+    saveWorkspaceTabsSession(sessionId, {
+      tabs: full,
+      selectedTabId: full[0].id,
+      timeline: [{ tabId: full[0].id, place: full[0].place }],
+      cursor: 0,
+      closed: [],
+    });
+    const failed = vi.spyOn(toast, "error").mockImplementation(() => "");
+    const create = vi.spyOn(sessionsApi, "createSideChat");
+    renderPanels([{ conversationId: sessionId, sessionHarness: "openai-agents" }]);
+
+    typeSideQuestion(sessionId);
+
+    await waitFor(() => expect(failed).toHaveBeenCalledWith(TAB_CAP_REASON));
+    expect(typedDraft()).toBeUndefined();
+    expect(hasChatTab(sessionId)).toBe(false);
+    expect(create).not.toHaveBeenCalled();
   });
 });
 

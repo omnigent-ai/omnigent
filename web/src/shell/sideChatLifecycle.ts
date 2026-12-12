@@ -70,7 +70,9 @@ export function startSideChat({
       onCreated(childSessionId);
       // A draft tab closed during the create has no composer: stop the child rather than reopen it.
       if (useChatStore.getState().sideChatComposers[draftKey] === undefined) {
-        void stopSession(childSessionId).catch(() => undefined);
+        void stopSession(childSessionId).catch(() => {
+          toast.error("Couldn't stop the side chat whose tab you closed.");
+        });
         return;
       }
       // The text moved to the real child; a failed create keeps the draft for a retry.

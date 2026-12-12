@@ -187,9 +187,11 @@ def test_typed_side_opens_one_side_chat_before_its_fork_finishes(
     base_url, session_id = seeded_session
     page: Page = request.getfixturevalue("page")
     held: list[Route] = []
+    fork_requests: list[Route] = []
     child_ids: list[str] = []
 
     def hold_fork(route: Route) -> None:
+        fork_requests.append(route)
         held.append(route)
 
     def release_forks() -> None:
@@ -213,7 +215,11 @@ def test_typed_side_opens_one_side_chat_before_its_fork_finishes(
         composer.press("Enter")
         # The fork stays held, so anything shown here appeared before it finished.
         expect(side_tabs).to_have_count(1, timeout=5_000)
-        expect(page.locator("[data-side-chat-pane]")).to_be_visible()
+        pane = page.locator("[data-side-chat-pane]")
+        expect(pane).to_be_visible()
+        expect(pane.get_by_test_id("working-indicator")).to_be_visible()
+        expect(page.get_by_test_id("side-chat-input")).to_have_value("what does this repo do?")
+        expect(composer).to_have_value("")
 
         composer.fill("/side what does this repo do?")
         composer.press("Enter")
@@ -223,7 +229,7 @@ def test_typed_side_opens_one_side_chat_before_its_fork_finishes(
         page.wait_for_timeout(2_000)
         release_forks()
         expect(side_tabs).to_have_count(1)
-        assert len(child_ids) == 1, f"repeating /side while it started forked {child_ids}"
+        assert len(fork_requests) == 1, f"repeating /side forked {len(fork_requests)} times"
     finally:
         release_forks()
         for child_id in child_ids:

@@ -8828,7 +8828,7 @@ describe("Composer side-chat entry points", () => {
     },
   );
 
-  it("holds a typed /side per conversation, across composer remounts, until its tab closes", () => {
+  it("holds a typed /side per conversation, across composer remounts, until its pending entry is cleared", () => {
     clearSessionDrafts();
     // ChatPage mounts a new composer for each conversation it shows.
     const showComposer = (conversationId: string) => {

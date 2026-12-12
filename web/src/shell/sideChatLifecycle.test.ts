@@ -59,33 +59,45 @@ describe("startSideChat on a server-side fork", () => {
   });
 
   it.each([
-    ["is closed during the create", false],
-    ["is gone when the child arrives", true],
-  ])("stops the child instead of opening it when its draft tab %s", async (_case, closedLate) => {
-    useChatStore.setState({
-      sideChatComposers: { "pending:one": { text: "What changed?", files: [], starting: true } },
-    });
-    let finishCreate!: (created: CreatedSideChat) => void;
-    vi.spyOn(sessionsApi, "createSideChat").mockReturnValueOnce(
-      new Promise((resolve) => {
-        finishCreate = resolve;
-      }),
-    );
-    const stop = vi.spyOn(sessionsApi, "stopSession").mockResolvedValueOnce({ queued: false });
-    const onCreated = vi.fn(() => {
-      if (closedLate) useChatStore.getState().clearSideChatComposer("pending:one");
-    });
+    ["is closed during the create", false, false],
+    ["is gone when the child arrives", true, false],
+    ["is closed, and says so when the stop fails", false, true],
+  ])(
+    "stops the child instead of opening it when its draft tab %s",
+    async (_case, closedLate, stopFails) => {
+      useChatStore.setState({
+        sideChatComposers: { "pending:one": { text: "What changed?", files: [], starting: true } },
+      });
+      let finishCreate!: (created: CreatedSideChat) => void;
+      vi.spyOn(sessionsApi, "createSideChat").mockReturnValueOnce(
+        new Promise((resolve) => {
+          finishCreate = resolve;
+        }),
+      );
+      const stop = vi.spyOn(sessionsApi, "stopSession");
+      if (stopFails) stop.mockRejectedValueOnce(new Error("offline"));
+      else stop.mockResolvedValueOnce({ queued: false });
+      const onCreated = vi.fn(() => {
+        if (closedLate) useChatStore.getState().clearSideChatComposer("pending:one");
+      });
 
-    const started = startSideChat(options({ onCreated }));
-    if (!closedLate) await stopSideChat("pending:one", vi.fn());
-    finishCreate({ childSessionId: "conv_child" } as CreatedSideChat);
-    await started;
+      const started = startSideChat(options({ onCreated }));
+      if (!closedLate) await stopSideChat("pending:one", vi.fn());
+      finishCreate({ childSessionId: "conv_child" } as CreatedSideChat);
+      await started;
 
-    expect(stop).toHaveBeenCalledExactlyOnceWith("conv_child");
-    const state = useChatStore.getState();
-    expect(state.sideChatToOpen).toBeNull();
-    expect(state.sideChatDrafts.conv_child).toBeUndefined();
-  });
+      expect(stop).toHaveBeenCalledExactlyOnceWith("conv_child");
+      const state = useChatStore.getState();
+      expect(state.sideChatToOpen).toBeNull();
+      expect(state.sideChatDrafts.conv_child).toBeUndefined();
+      await vi.waitFor(() => expect(toast.error).toHaveBeenCalledTimes(stopFails ? 1 : 0));
+      if (stopFails) {
+        expect(toast.error).toHaveBeenCalledWith(
+          "Couldn't stop the side chat whose tab you closed.",
+        );
+      }
+    },
+  );
 
   it("keeps the draft and rejects with a toast when the create fails", async () => {
     const draft = { text: "What changed?", files: [] };

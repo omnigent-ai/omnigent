@@ -893,7 +893,14 @@ function WorkspaceTabsPanelImpl({
     if (subagentId !== null) {
       void store.open({ place: { kind: "agent", id: subagentId } }, { opener: "user" });
     } else if (childId.startsWith("pending:")) {
-      void store.open({ place: { kind: "chat" } }, { opener: "user", draftKey: childId });
+      void store
+        .open({ place: { kind: "chat" } }, { opener: "user", draftKey: childId })
+        .then((result) => {
+          if (result.ok) return;
+          // No tab to start it from: drop the draft so a typed `/side` can open another.
+          useChatStore.getState().clearSideChatComposer(childId);
+          if ("reason" in result) toast.error(result.reason);
+        });
     } else {
       const awaiting = awaitingDrafts.current.shift();
       const draft =
@@ -936,10 +943,20 @@ function WorkspaceTabsPanelImpl({
   };
   /**
    * A browser view goes after its tab, without holding the strip; a failure only says so.
-   * Forgetting it is awaited so a failed save reaches the store's release log.
+   * Forgetting it is awaited so a failed save reaches the store's release log. A draft side
+   * chat still starting drops its draft, so its child stops when it arrives.
    */
   const releaseFor = (tab: WorkspaceTab) => {
     const binding = tab.binding;
+    if (binding?.kind === "chat" && binding.id === undefined) {
+      return async () => {
+        const draft = useChatStore.getState().sideChatComposers[binding.draftKey];
+        if (draft?.autoStart || draft?.starting) {
+          useChatStore.getState().clearSideChatComposer(binding.draftKey);
+        }
+        return true;
+      };
+    }
     if (binding?.kind !== "browser-view") return undefined;
     return async () => {
       const closed = await closeBrowserView(conversationId, binding.viewKey);
