@@ -570,11 +570,25 @@ export function withMoveTombstone<
   };
 }
 
+// ── Pending-rename titles ─────────────────────────────────────────────
+//
+// A rename refused with 429 waits out the limit for up to a minute. A list fetch
+// or streamed row meanwhile still carries the server's old title; show the newest
+// pending one over it until the rename settles.
+const pendingTitles = new Map<string, string>();
+
+/** Give a fetched or streamed row the title of its newest rename still pending. */
+export function withPendingTitle<T extends { id: string; title?: string | null }>(row: T): T {
+  const title = pendingTitles.get(row.id);
+  return title === undefined || row.title === title ? row : { ...row, title };
+}
+
 /** Wipe module-level tombstones between tests. */
 export function clearSessionTombstones(): void {
   unmarkSessionsDeleting();
   unmarkSessionsArchiving();
   for (const id of [...movingSessions.keys()]) unmarkSessionMoving(id);
+  pendingTitles.clear();
   clearSessionMuteState();
 }
 
@@ -596,6 +610,7 @@ function applySessionTombstones(
     deletingSessionIds.size === 0 &&
     archivingSessions.size === 0 &&
     movingSessions.size === 0 &&
+    pendingTitles.size === 0 &&
     !hasMuteEntries()
   )
     return page;
@@ -607,7 +622,7 @@ function applySessionTombstones(
       changed = true;
       continue;
     }
-    const conv = reconcileMuteLabel(withMoveTombstone(fetched), readMarker);
+    const conv = reconcileMuteLabel(withPendingTitle(withMoveTombstone(fetched)), readMarker);
     if (conv !== fetched) changed = true;
     const move = movingSessions.get(conv.id);
     if (project && move !== undefined && move.project !== project) {
@@ -1201,6 +1216,8 @@ export function useRenameConversation() {
         landedSeq: chain?.landedSeq ?? 0,
       });
       overlayTitle(id, title);
+      // A list fetch while this waits out a 429 would bring the old title back.
+      pendingTitles.set(id, title);
       renameSeq += 1;
       return { snapshot: previous, seq: renameSeq };
     },
@@ -1263,7 +1280,10 @@ export function useRenameConversation() {
     },
     onSettled: (_data, _error, { id }) => {
       const chain = renameBaselines.get(id);
-      if (chain !== undefined && --chain.pending === 0) renameBaselines.delete(id);
+      if (chain !== undefined && --chain.pending === 0) {
+        renameBaselines.delete(id);
+        pendingTitles.delete(id);
+      }
     },
   });
 }
