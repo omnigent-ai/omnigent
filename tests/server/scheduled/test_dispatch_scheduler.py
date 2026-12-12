@@ -3383,7 +3383,10 @@ async def test_an_event_task_skips_its_rule_and_runs_its_event_runs(store) -> No
     assert lease.run.trigger_key == key
 
 
-async def test_a_factory_manager_records_no_runs_while_factory_is_off(store, db_uri) -> None:
+@pytest.mark.parametrize("off_for", ["deployment", "owner"])
+async def test_a_factory_manager_records_no_runs_while_factory_is_off(
+    store, db_uri, off_for
+) -> None:
     from types import SimpleNamespace
 
     from omnigent.factory.beta.slack_manager import manager_configuration
@@ -3399,8 +3402,10 @@ async def test_a_factory_manager_records_no_runs_while_factory_is_off(store, db_
         session_id=uuid.uuid4().hex,
     )
     factory_on = False
+    # Off for the owner only: the deployment could still have Factory on for others.
     factory = SimpleNamespace(
-        may_be_enabled=lambda: factory_on, enabled_for=lambda _owner: factory_on
+        may_be_enabled=lambda: factory_on or off_for == "owner",
+        enabled_for=lambda owner: factory_on and owner == task.user_id,
     )
     deps = SimpleNamespace(
         app_state=SimpleNamespace(factory=factory),
