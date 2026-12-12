@@ -1220,12 +1220,16 @@ class ManagedStartupInputs:
         if not self.drains_here(app, conv):
             return False
         wake = asyncio.Event()
+        # The send time is only written and read with saved-message delivery on.
+        drain_label_keys = (STARTUP_LABEL,)
+        if _feature_enabled(app, Feature.SAVED_MESSAGE_DELIVERY):
+            drain_label_keys = (STARTUP_LABEL, SENT_AT_LABEL)
         task = asyncio.create_task(
             self._drain(
                 app,
                 key,
                 wake,
-                label_keys=(STARTUP_LABEL, SENT_AT_LABEL) if label_keys is not None else None,
+                label_keys=drain_label_keys if label_keys is not None else None,
             ),
             name=f"session-inputs-{session_id}",
         )
