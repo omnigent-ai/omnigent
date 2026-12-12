@@ -308,19 +308,23 @@ def classify_host_service(
     """Tell a dogfood host from a user's own one: only the exact unit setup wrote is dogfood's.
 
     The file must match what setup recorded, and systemd must run that file as is: no
-    `omnigent-host.service.d/` drop-ins, no other fragment, and nothing pending a
-    daemon-reload.
+    drop-in of its own or from the user's ``service.d/``, no other fragment, and nothing
+    pending a daemon-reload.
 
     :param recorded: ``state.json``'s ``host_unit`` record of the unit dogfood last wrote.
     :param loaded: :func:`loaded_unit`'s properties for the host unit.
     """
-    # Only drop-ins for this unit; distro-wide `service.d/` ones apply to every service.
-    unit_drop_ins = f"{HOST_SYSTEMD_UNIT}.d"
-    overrides = tuple(
-        drop_in
-        for drop_in in loaded.get("DropInPaths", "").split()
-        if Path(drop_in).parent.name == unit_drop_ins
-    )
+    # Drop-ins for this unit (its own and its `omnigent-` prefix's), and the user's own
+    # `service.d/`. Distro-wide `service.d/` ones elsewhere apply to every service.
+    unit_dirs = {f"{HOST_SYSTEMD_UNIT}.d", "omnigent-.service.d"}
+
+    def counts(drop_in: Path) -> bool:
+        if drop_in.parent.name in unit_dirs:
+            return True
+        return drop_in.parent.name == "service.d" and drop_in.parent.parent == path.parent
+
+    drop_ins = loaded.get("DropInPaths", "").split()
+    overrides = tuple(drop_in for drop_in in drop_ins if counts(Path(drop_in)))
     fragment = loaded.get("FragmentPath", "")
     ours = (
         isinstance(recorded, dict)

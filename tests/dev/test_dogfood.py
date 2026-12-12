@@ -652,6 +652,11 @@ def test_only_the_unit_dogfood_recorded_is_its_own(system, tmp_path) -> None:
     assert dogfood.existing_host(config, environ).ours
     system.drop_ins = [distro_wide, override]
     assert dogfood.existing_host(config, environ).overrides == (override,)
+    # systemd also applies the unit's truncated-prefix drop-ins and the user's own
+    # `service.d/` for every user service; either can set ExecStart.
+    for applies in ("omnigent-.service.d/override.conf", "service.d/override.conf"):
+        system.drop_ins = [str(system.unit.parent / applies)]
+        assert not dogfood.existing_host(config, environ).ours, applies
     system.drop_ins = []
     system.fragment = "/etc/systemd/user/omnigent-host.service"
     assert not dogfood.existing_host(config, environ).ours
