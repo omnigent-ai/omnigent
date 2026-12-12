@@ -155,8 +155,14 @@ export type CodeHostRecovery =
   /**
    * GitHub is rate limiting the host's login, and no check found its sign-in broken; reads
    * resume at `resumesAt`, or shortly when GitHub didn't say. `host` when the host knew it.
+   * `canPickAccount`: another account can be chosen, as for a read with no answer.
    */
-  | { kind: "rate-limited"; host: string | null; resumesAt: string | null };
+  | {
+      kind: "rate-limited";
+      host: string | null;
+      resumesAt: string | null;
+      canPickAccount: boolean;
+    };
 
 export type UnsupportedRemoteRecovery =
   /** A registered named host whose pull requests this view can't show; `label` names it. */
@@ -221,6 +227,7 @@ export function githubRecovery(info: NormalizedPullRequestInfo): CodeHostRecover
         kind: "rate-limited",
         host: limit.host ?? null,
         resumesAt: rateLimitResumesAt(limit),
+        canPickAccount: info.capabilities.account_switching && (auth.accounts ?? []).length > 1,
       } as const)
     : null;
   if (rateLimited && read && read.outcome !== "answered") return rateLimited;
