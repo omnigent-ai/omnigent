@@ -1165,12 +1165,21 @@ async def test_runner_post_without_a_verified_parent_names_no_one(
 # A child message that claims a parent which doesn't verify names no one, even when the poster is
 # not bound to the child. Drives the runner's real child-message post, which sends the owner as
 # created_by and can retry without it. The owner must never be named for agent text.
-@pytest.mark.parametrize("child_bound_to_poster", [True, False], ids=["bound", "unbound"])
+@pytest.mark.parametrize(
+    ("child_runner", "parent_runner"),
+    [
+        ("runner-token", "other-runner-token"),
+        ("other-runner-token", "other-runner-token"),
+        ("other-runner-token", "runner-token"),
+    ],
+    ids=["child-on-poster", "parent-and-child-elsewhere", "parent-on-poster"],
+)
 async def test_unverified_parent_claim_never_names_the_owner(
     sender_session: Any,
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
-    child_bound_to_poster: bool,
+    child_runner: str,
+    parent_runner: str,
 ) -> None:
     from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
     from omnigent.runner.tool_dispatch import _post_child_message_event
@@ -1196,10 +1205,9 @@ async def test_unverified_parent_claim_never_names_the_owner(
     permissions = SqlAlchemyPermissionStore(db_uri)
     for session in (parent, child):
         permissions.grant(ALICE, session.id, LEVEL_OWNER)
-    # The parent is bound to another runner, so the claim does not verify.
-    assert store.set_runner_id(parent.id, token_bound_runner_id("other-runner-token"))
-    child_token = "runner-token" if child_bound_to_poster else "other-runner-token"
-    assert store.set_runner_id(child.id, token_bound_runner_id(child_token))
+    # The poster is the parent's runner only in the last case, and the child's runner in the first.
+    assert store.set_runner_id(parent.id, token_bound_runner_id(parent_runner))
+    assert store.set_runner_id(child.id, token_bound_runner_id(child_runner))
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app),
         base_url="http://server",
