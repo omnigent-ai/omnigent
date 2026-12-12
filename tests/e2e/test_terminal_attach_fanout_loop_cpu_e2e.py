@@ -45,6 +45,7 @@ import json
 import os
 import re
 import shutil
+import sys
 import tempfile
 import time
 import uuid
@@ -70,6 +71,9 @@ from tests._helpers.session import bind_session_runner, bundle_files, post_sessi
 pytestmark = [
     pytest.mark.min_server_version("0.26.0"),
     pytest.mark.skipif(shutil.which("tmux") is None, reason="terminal resources need tmux"),
+    pytest.mark.skipif(
+        not sys.platform.startswith("linux"), reason="reads /proc for server CPU accounting"
+    ),
 ]
 
 _REPO = Path(__file__).resolve().parents[2]
