@@ -801,7 +801,10 @@ def create_accounts_auth_router(
         persistent = getattr(request.app.state, "scheduled_task_dispatch_enabled", False)
         owned_task_ids: list[str] = []
         if scheduled_task_store is not None and scheduler is not None and not persistent:
-            owned_task_ids = [t.id for t in scheduled_task_store.list(owner_user_id=user_id)]
+            owned_task_ids = [
+                t.id
+                for t in await asyncio.to_thread(scheduled_task_store.list, owner_user_id=user_id)
+            ]
 
         result = account_store.delete_user(user_id)
         if result is None:

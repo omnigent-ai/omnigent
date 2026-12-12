@@ -53,3 +53,43 @@ Remove a damaged generation only after its consumers have stopped. Unsafe links,
 permissions or unexpected files also refuse reuse. Agent activation, the trusted
 bootstrap and CLI acceptance are separate changes; no runtime load or new flag
 is introduced here.
+
+## Inactive OCI guard and engine policy
+
+`build_policy` renders the existing agent seccomp rules in OCI format and fixes
+the daemon configuration. The built-in Dockerfile frontend stays enabled;
+`gateway.v0`, the containerd worker and CDI are disabled. The insecure entitlement
+list is empty, including `network.host` and `security.insecure`. Process sandboxing
+is mandatory. Storage is either the native copying store or verified overlayfs.
+
+`build_oci_guard` is a standalone standard-library program for the later trusted
+bootstrap to install read-only. For `run` it replaces the OCI bundle's seccomp
+with the agent profile, clears every capability set, sets `noNewPrivileges`, and
+uses the captured agent resource limits. It also hardens the separate process
+file used by later `exec` calls. Runtime hooks and arbitrary namespace joins are
+refused, and a private PID and mount namespace are required. Unsupported runtime
+options fail instead of enabling a weaker mode.
+
+The guard accepts the CLI emitted by the pinned BuildKit's go-runc v1.2.1. It
+checks that bundle/process inputs stay in private builder state and refuses
+linked or writable inputs. It opens only the literal pinned runc bytes from a
+read-only mount and executes that verified descriptor, with rootless mode and a
+private runtime root. Its environment contains fixed system search paths and
+the private state paths, without inheriting daemon or agent environment values.
+The literal runtime digest is checked against the distribution manifest by a
+contract test because the copied guard cannot import application code.
+
+There is still no bootstrap or activation caller. Before using these components,
+the trusted bootstrap must install the guard under an isolated trusted Python
+interpreter and supply its protected sibling `policy.json` containing `state`,
+`runc`, `limits` and `seccomp`. The file and guard directory must be outside all
+agent write grants. The daemon's `XDG_RUNTIME_DIR` must be within private builder
+state, where go-runc writes its exec process files.
+
+The later bootstrap must enforce the distinct builder UID, private PID namespace,
+0700 state, protected 0600 agent socket and in-namespace cleanup, including failed
+startup. It must prove the daemon's network namespace matches the filtered
+agent's device/inode identity and differs from the runner's before allowing the
+fixed relative `host` network provider. That provider is not permission to use
+the host machine's network or grant the `network.host` entitlement. These
+requirements and real CLI CI acceptance remain separate, inactive work.
