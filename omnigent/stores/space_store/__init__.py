@@ -22,6 +22,8 @@ from __future__ import annotations
 
 import bisect
 import contextlib
+import hashlib
+import json
 import re
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Iterator, Sequence
@@ -130,6 +132,96 @@ class CorruptData(StoreError):
         super().__init__(message)
         self.collection = collection
         self.doc_id = doc_id
+
+
+def _user_key(user_id: str, registration: str | None = None) -> str:
+    """A user's directory key: a stable hash no file name has to be quoted for.
+
+    A JSON array keeps the parts apart whatever characters a user ID holds.
+    """
+    parts = [user_id] if registration is None else [user_id, registration]
+    material = json.dumps(parts, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()[:32]
+
+
+def _reject_nonfinite(value: str) -> None:
+    raise ValueError(f"Non-finite JSON number {value}")
+
+
+def _encode(value: dict) -> bytes:
+    """Encode one file's JSON object compactly, refusing values a file can't hold."""
+    try:
+        raw = json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise InvalidInput("Expected a finite JSON object") from exc
+    encoded = raw.encode("utf-8")
+    if len(encoded) > MAX_FILE_BYTES:
+        raise CapacityExceeded("Space file exceeds its size limit")
+    return encoded
+
+
+def _decode_stored_json(raw: bytes) -> dict:
+    """Decode one stored file's bytes, failing closed on anything but an object."""
+    if len(raw) > MAX_FILE_BYTES:
+        raise CorruptData("Space file exceeds its size limit")
+    try:
+        value = json.loads(raw, parse_constant=_reject_nonfinite)
+    except (ValueError, UnicodeDecodeError, RecursionError) as exc:
+        raise CorruptData("Space file is not valid JSON") from exc
+    if not isinstance(value, dict):
+        raise CorruptData("Space file must hold a JSON object")
+    return value
+
+
+# The shape of a space's metadata file; every store keeps the same one, so tools
+# built on one store read another's spaces.
+_METADATA_KIND = "omnigent.space.v1"
+_METADATA_FILE = "space.json"
+_OWNER_SEGMENT = re.compile(r"s[0-9]{8}")
+
+
+def _space_metadata(space: Space, segment: str) -> dict:
+    """One space's metadata file content, naming the owner segment holding its marker."""
+    return {
+        "kind": _METADATA_KIND,
+        "id": space.id,
+        "owner_id": space.owner_id,
+        "name": space.name,
+        "created_at": space.created_at,
+        "owner_segment": segment,
+        "owner_registration": space.owner_registration,
+    }
+
+
+def _space_record_from_metadata(space_id: str, value: dict) -> tuple[Space, str] | None:
+    """The space and its owner segment from a metadata file's JSON object.
+
+    :raises CorruptData: When the object is not this store's metadata shape.
+    """
+    owner, name = value.get("owner_id"), value.get("name")
+    created_at = value.get("created_at")
+    segment, registration = value.get("owner_segment"), value.get("owner_registration")
+    if (
+        value.get("kind") != _METADATA_KIND
+        or value.get("id") != space_id
+        or not isinstance(owner, str)
+        or not isinstance(name, str)
+        or not isinstance(created_at, int | float)
+        or not isinstance(segment, str)
+        or _OWNER_SEGMENT.fullmatch(segment) is None
+        or not (registration is None or isinstance(registration, str))
+    ):
+        raise CorruptData("Invalid space metadata")
+    return (
+        Space(
+            id=space_id,
+            owner_id=owner,
+            name=name,
+            created_at=float(created_at),
+            owner_registration=registration,
+        ),
+        segment,
+    )
 
 
 def validate_relative_path(path: str) -> tuple[str, ...]:

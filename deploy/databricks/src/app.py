@@ -204,9 +204,11 @@ try:
     from omnigent.stores.scheduled_task_store.sqlalchemy_store import (
         SqlAlchemyScheduledTaskStore,
     )
+    from omnigent.stores.space_store.databricks_volume import DatabricksVolumeSpaceStore
 
     DB_URI = f"postgresql+psycopg://{PGUSER}@{PGHOST}:{PGPORT}/{PGDATABASE}"
     ARTIFACT_URI = f"dbfs:{VOLUME_PATH}"
+    SPACES_URI = f"dbfs:{VOLUME_PATH}/spaces"
     CACHE_DIR = _Path(tempfile.mkdtemp(prefix="ap_cache_"))
 
     logger.info("DB_URI: %s", DB_URI[:80])
@@ -243,6 +245,20 @@ try:
     project_store = SqlAlchemyProjectStore(DB_URI)
     host_store = HostStore(DB_URI)
     scheduled_task_store = SqlAlchemyScheduledTaskStore(DB_URI)
+
+    # Spaces live in a dedicated folder of the artifact volume and coordinate
+    # through Lakebase advisory locks. Construction does no volume or database
+    # I/O; with the spaces feature off the routes answer 404 per request, the
+    # store connects to nothing, and its cleanup reads the flag live so turning
+    # the feature off stops it.
+    from omnigent.server.feature_flags import Feature, resolve_feature_flags
+
+    space_store = DatabricksVolumeSpaceStore(
+        SPACES_URI,
+        DB_URI,
+        workspace_client=_workspace_client,
+        maintain=lambda: resolve_feature_flags().enabled(Feature.SPACES),
+    )
 
     agent_cache = AgentCache(artifact_store=artifact_store, cache_dir=CACHE_DIR)
 
@@ -350,6 +366,7 @@ try:
         databricks_config=databricks_config,
         databricks_store=databricks_store,
         mcp_registry=build_mcp_registry_from_env(DB_URI),
+        space_store=space_store,
     )
 
     if __name__ == "__main__":

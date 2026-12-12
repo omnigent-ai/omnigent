@@ -87,10 +87,8 @@ def test_viewer_records_live_in_the_viewers_own_folder_for_the_space(spaces: Fix
     app = publish(owner)
     call(owner, app, "create", "progress", id="r1", value={"state": "done"}, operation_id="p1")
 
-    space_files = list((spaces.root / "spaces" / app["id"]).rglob("*.json"))
-    viewer_files = list(
-        (spaces.root / "users").rglob(f"spaces/{app['id']}/viewer-data/progress/**/*")
-    )
+    space_files = spaces.glob(f"spaces/{app['id']}", "*.json")
+    viewer_files = spaces.glob("users", f"spaces/{app['id']}/viewer-data/progress/**/*")
     assert viewer_files
     assert not [path for path in space_files if "/progress/" in str(path)]
 
@@ -275,7 +273,7 @@ def test_an_older_release_never_treats_a_viewer_collection_as_shared(spaces: Fix
     # ...and refuses the published revision outright, as it can't check what it was given.
     with pytest.raises(previous.CorruptData):
         older.content(app["id"])
-    assert not list((spaces.root / "spaces" / app["id"]).rglob("data/progress/**/*.json"))
+    assert not spaces.glob(f"spaces/{app['id']}", "data/progress/**/*.json")
 
 
 def test_an_older_release_refuses_to_publish_a_revision_with_viewer_collections(

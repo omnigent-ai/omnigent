@@ -242,8 +242,27 @@ on new connections.
 |---|---|---|
 | Agent specs, tasks, conversations | Lakebase (PostgreSQL) | Durable metadata |
 | Agent bundles, executor snapshots | UC Volumes | Binary blob storage |
+| Spaces (files and metadata) | UC Volumes (`spaces/` folder of the artifact volume) | Space files, coordinated by Lakebase advisory locks |
 | DBOS workflow state | Lakebase (same DB) | Workflow recovery |
 | Executor working dirs | Local ephemeral disk | Cache (restored from UC Volumes) |
+
+Spaces keep their files in a dedicated `spaces/` folder of the artifact
+volume (agent bundles are content-addressed keys, so they never collide with
+it) and coordinate through transaction-scoped advisory locks on the same
+Lakebase the app already uses — every app instance serving one volume root
+must share that one database. This is the interim store for App deployments;
+a database-backed store may replace it. With the `spaces` feature off the
+store does no volume or database I/O: the routes answer 404 per request and
+the store's cleanup, which reads the flag live, waits until the feature is
+on. Include `spaces` in `--features` for the apps that should serve them, as
+with `canvas` above.
+
+Known limitations of the interim store: removing a large record tree takes
+one Files API call per file (roughly 200 ms each) under its lock; a scope
+resurrected before its deletion finished draining still shows the old
+account's files until the drain reaches them; and a Postgres lock queue can
+stall readers behind a waiting writer on the same key for up to the 5 s
+lock wait.
 
 ## Configuration reference
 

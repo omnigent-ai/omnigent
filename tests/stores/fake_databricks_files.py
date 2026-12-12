@@ -1,0 +1,485 @@
+"""In-memory stand-in for the Databricks Files API and advisory locks.
+
+Reproduces the measured behavior of ``WorkspaceClient.files`` against a UC
+volume, including its rough edges, so the volume space store can be tested
+without a workspace:
+
+- ``upload`` creates missing parent directories, and a create-only upload
+  (``overwrite=False``) is atomic: exactly one of several concurrent writers
+  wins; the losers raise ``AlreadyExists``, or ``TypeError`` when the fake is
+  asked to model the SDK versions whose request logger fails instead.
+- ``list_directory_contents`` returns files before directories, each group in
+  insertion order — not name order.
+- ``delete_directory`` on a non-empty directory raises ``BadRequest``;
+  metadata lookups of a missing path raise ``NotFound`` whose ``error_code``
+  is ``None``, and ``get_metadata`` of a directory path raises ``NotFound``.
+
+:class:`InProcessLocks` is the lock-coordinator double: shared and exclusive
+per-key gates with a wait timeout, matching the store's Postgres advisory
+locks' yield-``False`` timeout semantics for one process.
+"""
+
+from __future__ import annotations
+
+import io
+import threading
+import time
+from collections.abc import Iterator, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+from databricks.sdk.errors.platform import (
+    AlreadyExists,
+    BadRequest,
+    NotFound,
+    ResourceConflict,
+)
+
+from omnigent.stores.space_store import SpaceStore, _user_key
+
+if TYPE_CHECKING:
+    from sqlalchemy import Engine
+
+    from omnigent.stores.space_store.databricks_volume import DatabricksVolumeSpaceStore
+
+
+class _Entry:
+    """One node of the fake tree."""
+
+    __slots__ = ("content", "is_directory", "last_modified_ms")
+
+    def __init__(
+        self, *, is_directory: bool, content: bytes = b"", last_modified_ms: int = 0
+    ) -> None:
+        self.is_directory = is_directory
+        self.content = content
+        self.last_modified_ms = last_modified_ms
+
+
+class _DownloadResponse:
+    """The shape of the SDK's download result the store reads."""
+
+    def __init__(self, content: bytes) -> None:
+        self.contents = io.BytesIO(content)
+
+
+class _DirectoryEntry:
+    """The shape of a listed entry the store reads."""
+
+    def __init__(
+        self, name: str, path: str, is_directory: bool, size: int, last_modified: int
+    ) -> None:
+        self.name = name
+        self.path = path
+        self.is_directory = is_directory
+        self.file_size = size
+        self.last_modified = last_modified
+
+
+class FakeDatabricksFiles:
+    """The ``files`` API surface over one in-memory tree, safe across threads.
+
+    Paths are absolute POSIX paths under the volume root the store was built
+    with. ``calls`` records every operation's name, for asserting a code path
+    did no I/O.
+    """
+
+    def __init__(self, *, upload_conflict_raises: type[Exception] | None = None) -> None:
+        """
+        :param upload_conflict_raises: Raised instead of ``AlreadyExists`` when a
+            create-only upload collides, modeling the SDK versions whose
+            round-trip logger fails on the losing request.
+        """
+        self._entries: dict[str, _Entry] = {}
+        self._lock = threading.RLock()
+        self._calls: list[str] = []
+        self._upload_conflict_raises = upload_conflict_raises
+        # Gates a test sets to stall calls on a path: (substring, arrived, resume).
+        self._gates: list[tuple[str, threading.Event, threading.Event]] = []
+
+    @property
+    def calls(self) -> list[str]:
+        return list(self._calls)
+
+    def gate_calls(self, path_substring: str) -> tuple[threading.Event, threading.Event]:
+        """Stall every call whose path contains *path_substring*.
+
+        The returned events let a test hold one call mid-operation (the first
+        set when the call arrives, and the call proceeds once the second is
+        set), to place a race exactly where it wants it.
+        """
+        arrived, resume = threading.Event(), threading.Event()
+        self._gates.append((path_substring, arrived, resume))
+        return arrived, resume
+
+    def _gated(self, path: str) -> None:
+        for substring, arrived, resume in self._gates:
+            if substring in path:
+                arrived.set()
+                resume.wait(10)
+
+    # ── test-side inspection and fault injection ─────────────
+
+    def tree(self) -> dict[str, _Entry]:
+        """The whole tree, for snapshots and layout assertions."""
+        with self._lock:
+            return dict(self._entries)
+
+    def write_raw(self, path: str, data: bytes, *, last_modified_ms: int | None = None) -> None:
+        """Place a file of exactly these bytes, as a test's corruption or stale data."""
+        with self._lock:
+            self._entries[path] = _Entry(
+                is_directory=False,
+                content=data,
+                last_modified_ms=last_modified_ms
+                if last_modified_ms is not None
+                else int(time.time() * 1000),
+            )
+
+    # ── internals ────────────────────────────────────────────
+
+    def _create_parents(self, path: str) -> None:
+        parts = path.strip("/").split("/")
+        walked = ""
+        for part in parts[:-1]:
+            walked = f"{walked}/{part}"
+            self._entries.setdefault(walked, _Entry(is_directory=True))
+
+    def _get(self, path: str) -> _Entry | None:
+        return self._entries.get(path)
+
+    # ── the files API surface ────────────────────────────────
+
+    def upload(self, file_path: str, contents: object, *, overwrite: bool = False) -> None:
+        self._gated(file_path)
+        self._calls.append(f"upload:{file_path}")
+        data = contents.read() if hasattr(contents, "read") else contents
+        assert isinstance(data, bytes)
+        with self._lock:
+            found = self._get(file_path)
+            if found is not None and found.is_directory:
+                raise ResourceConflict(f"a directory is at {file_path}")
+            if found is not None and not overwrite:
+                if self._upload_conflict_raises is not None:
+                    raise self._upload_conflict_raises("the request logger failed")
+                raise AlreadyExists(f"{file_path} already exists")
+            self._create_parents(file_path)
+            self._entries[file_path] = _Entry(
+                is_directory=False, content=data, last_modified_ms=int(time.time() * 1000)
+            )
+
+    def download(self, file_path: str) -> _DownloadResponse:
+        self._gated(file_path)
+        self._calls.append(f"download:{file_path}")
+        with self._lock:
+            found = self._get(file_path)
+            if found is None or found.is_directory:
+                raise NotFound(f"no file at {file_path}")
+            return _DownloadResponse(found.content)
+
+    def delete(self, file_path: str) -> None:
+        self._gated(file_path)
+        self._calls.append(f"delete:{file_path}")
+        with self._lock:
+            found = self._get(file_path)
+            if found is None or found.is_directory:
+                raise NotFound(f"no file at {file_path}")
+            del self._entries[file_path]
+
+    def delete_directory(self, directory_path: str) -> None:
+        self._gated(directory_path)
+        self._calls.append(f"delete_directory:{directory_path}")
+        with self._lock:
+            found = self._get(directory_path)
+            if found is None:
+                raise NotFound(f"no directory at {directory_path}")
+            if not found.is_directory:
+                raise BadRequest(f"not a directory: {directory_path}")
+            children = [path for path in self._entries if path.startswith(f"{directory_path}/")]
+            if children:
+                raise BadRequest(f"{directory_path} is not empty")
+            del self._entries[directory_path]
+
+    def get_metadata(self, file_path: str) -> None:
+        self._gated(file_path)
+        self._calls.append(f"get_metadata:{file_path}")
+        with self._lock:
+            found = self._get(file_path)
+            if found is None or found.is_directory:
+                raise NotFound(f"no file at {file_path}")
+
+    def get_directory_metadata(self, directory_path: str) -> None:
+        self._gated(directory_path)
+        self._calls.append(f"get_directory_metadata:{directory_path}")
+        with self._lock:
+            found = self._get(directory_path)
+            if found is None or not found.is_directory:
+                raise NotFound(f"no directory at {directory_path}")
+
+    def create_directory(self, directory_path: str) -> None:
+        self._gated(directory_path)
+        self._calls.append(f"create_directory:{directory_path}")
+        with self._lock:
+            found = self._get(directory_path)
+            if found is not None and not found.is_directory:
+                raise BadRequest(f"a file is at {directory_path}")
+            self._create_parents(directory_path)
+            self._entries.setdefault(directory_path, _Entry(is_directory=True))
+
+    def list_directory_contents(
+        self, directory_path: str, *, page_size: int | None = None, page_token: str | None = None
+    ) -> Iterator[_DirectoryEntry]:
+        self._gated(directory_path)
+        self._calls.append(f"list:{directory_path}")
+        with self._lock:
+            found = self._get(directory_path)
+            if found is None or not found.is_directory:
+                raise NotFound(f"no directory at {directory_path}")
+            prefix = f"{directory_path}/"
+            # Direct children only: nothing of the path reaches past the prefix.
+            children = [
+                (path, entry)
+                for path, entry in self._entries.items()
+                if path.startswith(prefix) and "/" not in path[len(prefix) :]
+            ]
+            # Files before directories, each in insertion order: never name order.
+            files = [(path, entry) for path, entry in children if not entry.is_directory]
+            directories = [(path, entry) for path, entry in children if entry.is_directory]
+            listed = files + directories
+
+        def iterate() -> Iterator[_DirectoryEntry]:
+            for path, entry in listed:
+                yield _DirectoryEntry(
+                    name=path.rsplit("/", 1)[-1],
+                    path=path,
+                    is_directory=entry.is_directory,
+                    size=len(entry.content),
+                    last_modified=entry.last_modified_ms,
+                )
+
+        return iterate()
+
+
+class FakeWorkspaceClient:
+    """A ``WorkspaceClient`` whose ``files`` is a :class:`FakeDatabricksFiles`."""
+
+    def __init__(self, files: FakeDatabricksFiles | None = None) -> None:
+        self.files = files if files is not None else FakeDatabricksFiles()
+
+
+class _InProcessLease:
+    """One open lock session of the in-process double.
+
+    Everything the lease takes releases when it closes, as a Postgres
+    transaction does; the store layers re-entrancy per thread on top.
+    """
+
+    def __init__(self, locks: InProcessLocks) -> None:
+        self._locks = locks
+        self._taken: list[tuple[str, bool]] = []
+
+    def acquire(self, requests: Sequence[tuple[str, bool]], *, timeout_s: float) -> bool:
+        deadline = time.monotonic() + timeout_s
+        gained: list[tuple[str, bool]] = []
+        for key, exclusive in requests:
+            mode = next((held for held_key, held in self._taken if held_key == key), None)
+            if mode is not None:
+                # Re-entrant for this lease; an upgrade of its own shared hold is
+                # as untakeable as it is on Postgres.
+                if exclusive and not mode:
+                    self._locks._release(gained)
+                    return False
+                continue
+            if not self._locks._acquire(key, exclusive, deadline, self):
+                self._locks._release(gained)
+                return False
+            gained.append((key, exclusive))
+        self._taken.extend(gained)
+        return True
+
+    def keepalive(self) -> None:
+        pass  # No session to keep alive in-process.
+
+    def close(self) -> None:
+        self._locks._release(self._taken)
+        self._taken = []
+
+
+class InProcessLocks:
+    """Shared and exclusive per-key gates with a wait timeout, for one process.
+
+    The double of the store's Postgres advisory locks: several holders share a
+    key, an exclusive holder is alone, a wait past the timeout gives the whole
+    acquisition up (the lease releases what it had taken), and a lease's locks
+    release when it closes.
+    """
+
+    def __init__(self) -> None:
+        self._condition = threading.Condition()
+        self._readers: dict[str, int] = {}
+        self._writers: dict[str, int] = {}
+
+    def open_lease(self, query_name: str) -> _InProcessLease:
+        return _InProcessLease(self)
+
+    def _acquire(self, key: str, exclusive: bool, deadline: float, lease: _InProcessLease) -> bool:
+        with self._condition:
+            while True:
+                if self._free(key, exclusive, lease):
+                    if exclusive:
+                        self._writers[key] = self._writers.get(key, 0) + 1
+                    else:
+                        self._readers[key] = self._readers.get(key, 0) + 1
+                    return True
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self._condition.wait(remaining)
+
+    def _free(self, key: str, exclusive: bool, lease: _InProcessLease) -> bool:
+        # A lease re-acquiring its own shared hold proceeds, as a session does.
+        if not exclusive and self._writers.get(key, 0) == 0:
+            return True
+        if self._held_only_by(key, lease):
+            return True
+        if exclusive:
+            return key not in self._writers and self._readers.get(key, 0) == 0
+        return key not in self._writers
+
+    def _held_only_by(self, key: str, lease: _InProcessLease) -> bool:
+        # Whether every current holder of the key is this lease: the double keeps
+        # no per-holder ledger, so model it from the lease's own takes.
+        return any(held_key == key for held_key, _ in lease._taken)
+
+    def _release(self, taken: list[tuple[str, bool]]) -> None:
+        with self._condition:
+            for key, exclusive in reversed(taken):
+                if exclusive:
+                    self._writers[key] -= 1
+                    if self._writers[key] <= 0:
+                        del self._writers[key]
+                else:
+                    self._readers[key] -= 1
+                    if self._readers[key] == 0:
+                        del self._readers[key]
+            self._condition.notify_all()
+
+
+# The volume the tests stand a store on, under a reserved example catalog.
+VOLUME_URI = "dbfs:/Volumes/test/main/spaces"
+VOLUME_ROOT = "/Volumes/test/main/spaces"
+
+
+def make_volume_space_store(
+    *,
+    maintain: bool = True,
+    upload_conflict_raises: type[Exception] | None = None,
+    db_uri: str | None = None,
+) -> tuple[DatabricksVolumeSpaceStore, FakeDatabricksFiles, InProcessLocks | Engine]:
+    """A volume space store over the fake Files API.
+
+    Locks coordinate in-process by default; with a Postgres *db_uri* (the
+    stores-postgres lane), through the real advisory locks on an engine the
+    caller disposes. Returns ``(store, files, coordinator-or-engine)``.
+    """
+
+    from omnigent.stores.space_store.databricks_volume import (
+        DatabricksVolumeSpaceStore as _VolumeSpaceStore,
+    )
+
+    files = FakeDatabricksFiles(upload_conflict_raises=upload_conflict_raises)
+    if db_uri is not None:
+        import sqlalchemy
+
+        if sqlalchemy.engine.make_url(db_uri).get_backend_name() == "postgresql":
+            engine = sqlalchemy.create_engine(db_uri)
+            store = _VolumeSpaceStore(
+                VOLUME_URI,
+                engine=engine,
+                workspace_client=FakeWorkspaceClient(files),
+                maintain=maintain,
+            )
+            return store, files, engine
+    locks = InProcessLocks()
+    store = _VolumeSpaceStore(
+        VOLUME_URI,
+        lock_coordinator=locks,
+        workspace_client=FakeWorkspaceClient(files),
+        maintain=maintain,
+    )
+    return store, files, locks
+
+
+@dataclass
+class SpaceStoreCase:
+    """One store under test, with the hooks its layout needs for a scenario.
+
+    ``fake`` and ``locks`` are the volume store's; both are ``None`` for the
+    local store, whose layout ``root`` names instead.
+    """
+
+    kind: str
+    store: SpaceStore
+    fake: FakeDatabricksFiles | None = None
+    locks: InProcessLocks | None = None
+    root: Path | None = None
+    # The Postgres engine behind the store's real advisory locks, when the test
+    # database is one; the case's teardown disposes it.
+    engine: object | None = None
+
+    def reopen(self) -> SpaceStore:
+        """A second store over the same storage, as another process."""
+        if self.kind == "local":
+            from omnigent.stores.space_store.local import LocalSpaceStore
+
+            return LocalSpaceStore(str(self.root))
+        from omnigent.stores.space_store.databricks_volume import (
+            DatabricksVolumeSpaceStore as _VolumeSpaceStore,
+        )
+
+        assert self.fake is not None
+        if self.locks is not None:
+            return _VolumeSpaceStore(
+                VOLUME_URI,
+                lock_coordinator=self.locks,
+                workspace_client=FakeWorkspaceClient(self.fake),
+            )
+        return _VolumeSpaceStore(
+            VOLUME_URI,
+            engine=self.engine,
+            workspace_client=FakeWorkspaceClient(self.fake),
+        )
+
+    def write_raw(self, path: str, data: bytes, *, last_modified_ms: int | None = None) -> None:
+        """Place raw bytes at a storage path, as a stopped writer or corruption."""
+        if self.kind == "local":
+            target = Path(path)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
+        else:
+            assert self.fake is not None
+            self.fake.write_raw(path, data, last_modified_ms=last_modified_ms)
+
+    def space_metadata_path(self, space_id: str) -> str:
+        if self.kind == "local":
+            return str(self.root / "spaces" / space_id / "space.json")
+        return f"{VOLUME_ROOT}/spaces/{space_id}/space.json"
+
+    def space_file_path(self, space_id: str, relative: str) -> str:
+        if self.kind == "local":
+            return str(self.root / "spaces" / space_id / "files" / relative)
+        return f"{VOLUME_ROOT}/spaces/{space_id}/files/{relative}"
+
+    def leave_stale_marker(self, space_id: str, owner_id: str, registration: str | None) -> None:
+        """Put a deleted space's owner marker back, as a deletion that stopped."""
+        key = _user_key(owner_id, registration)
+        if self.kind == "local":
+            owner_dir = self.root / "owners" / key
+            (owner_dir / "s00000000").mkdir(parents=True, exist_ok=True)
+            (owner_dir / "s00000000" / space_id).touch()
+            return
+        assert self.fake is not None
+        # A stopped deletion leaves the marker wherever its segment was; the
+        # first segment is where one that stopped even earlier leaves it.
+        self.fake.write_raw(f"{VOLUME_ROOT}/owners/{key}/s00000000/{space_id}", b"")
