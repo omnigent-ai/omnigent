@@ -18,7 +18,10 @@ from omnigent.server.host_registry import HostRegistry, WebSocketLike
 from omnigent.server.routes import sessions
 from omnigent.server.routes._sessions import common, helpers, orchestration
 from omnigent.server.schemas import ErrorDetail
-from omnigent.stores.conversation_store import RUNNER_LIVENESS_TTL_S
+from omnigent.stores.conversation_store import (
+    RUNNER_LIVENESS_TTL_S,
+    RUNNER_STOP_PENDING_LABEL_KEY,
+)
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 
 _RUNNER = "runner-stopped"
@@ -1079,3 +1082,57 @@ async def test_overlapping_stop_failure_preserves_successful_stop(
         first.cancel()
         second.cancel()
         await asyncio.gather(first, second, return_exceptions=True)
+
+
+async def test_a_pending_stop_finishes_once_the_host_is_back(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.create_conversation()
+    store.set_runner_id(conv.id, _RUNNER)
+    store.set_labels(conv.id, {RUNNER_STOP_PENDING_LABEL_KEY: _RUNNER})
+    calls: list[str] = []
+
+    async def stop_via_runner(session_id: str, _runner_router: object) -> bool:
+        calls.append(f"runner:{session_id}")
+        raise ConnectionError("the reconnecting tunnel dropped again")
+
+    async def stop_via_host(
+        session_id: str, host_id: str, runner_id: str, *_args: object, **_kwargs: object
+    ) -> bool:
+        calls.append(f"host:{host_id}:{runner_id}")
+        return True
+
+    monkeypatch.setattr(sessions, "_stop_session_via_runner", stop_via_runner)
+    monkeypatch.setattr(orchestration, "_stop_host_runner_intentionally", stop_via_host)
+    hosts = SimpleNamespace(get=lambda host_id: object() if host_id == "host-1" else None)
+
+    assert await orchestration._finish_pending_runner_stop(
+        conv.id, "host-1", _RUNNER, None, hosts, store
+    )
+    # A runner that can't take the harness stop is still ended through its host.
+    assert calls == [f"runner:{conv.id}", f"host:host-1:{_RUNNER}"]
+    assert RUNNER_STOP_PENDING_LABEL_KEY not in store.get_conversation(conv.id).labels
+
+
+@pytest.mark.parametrize("host_online", [False, True], ids=["host-offline", "host-rejects"])
+async def test_a_pending_stop_keeps_its_label_until_the_host_confirms(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, host_online: bool
+) -> None:
+    monkeypatch.setattr(orchestration, "_PENDING_RUNNER_STOP_HOST_WAIT_S", 0.05)
+    monkeypatch.setattr(orchestration, "_PENDING_RUNNER_STOP_POLL_S", 0.01)
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.create_conversation()
+    store.set_runner_id(conv.id, _RUNNER)
+    store.set_labels(conv.id, {RUNNER_STOP_PENDING_LABEL_KEY: _RUNNER})
+    monkeypatch.setattr(sessions, "_stop_session_via_runner", AsyncMock(return_value=True))
+    host_stop = AsyncMock(return_value=False)
+    monkeypatch.setattr(orchestration, "_stop_host_runner_intentionally", host_stop)
+    hosts = SimpleNamespace(get=lambda _host_id: object() if host_online else None)
+
+    assert not await orchestration._finish_pending_runner_stop(
+        conv.id, "host-1", _RUNNER, None, hosts, store
+    )
+    assert (host_stop.await_count > 0) == host_online
+    # The next reconnect retries.
+    assert store.get_conversation(conv.id).labels[RUNNER_STOP_PENDING_LABEL_KEY] == _RUNNER
