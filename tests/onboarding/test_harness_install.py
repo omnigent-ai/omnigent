@@ -2206,3 +2206,26 @@ def test_harness_cli_unusable_reason_is_none_for_a_usable_cli(
 def test_harness_cli_unusable_reason_is_none_for_a_harness_without_a_cli() -> None:
     """An SDK harness needs no CLI, so it has no CLI reason to report."""
     assert hi.harness_cli_unusable_reason("claude-sdk") is None
+
+
+def test_harness_cli_unusable_reason_makes_one_bounded_probe_when_the_cli_hangs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A CLI whose ``--version`` hangs gets exactly one probe, bounded by the readiness
+    timeout, and no reason. Two uncached 30 s probes would push the refusal past the
+    host launch deadline."""
+    binary = tmp_path / "claude"
+    binary.touch()
+    monkeypatch.setattr(hi.shutil, "which", lambda name: os.fspath(binary))
+    probe_timeouts: list[object] = []
+
+    def _hung(argv: list[str], **k: object) -> subprocess.CompletedProcess[str]:
+        if argv[1:] == ["--version"]:
+            probe_timeouts.append(k.get("timeout"))
+            raise subprocess.TimeoutExpired(argv, k.get("timeout"))
+        raise AssertionError(f"unexpected subprocess: {argv!r}")
+
+    monkeypatch.setattr(hi, "run_isolated", _hung)
+
+    assert hi.harness_cli_unusable_reason("claude-native") is None
+    assert probe_timeouts == [hi.READINESS_CLI_PROBE_TIMEOUT_S]
