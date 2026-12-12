@@ -291,6 +291,21 @@ class OmnigentWebViewClientTest {
                 workspaceSession = { session },
                 onWorkspaceSessionInvalid = { invalid++ },
             )
+        // Once a root bounce is spent, app and other non-root routes remain unchanged.
+        client.onPageStarted(webView, "$DATABRICKS_ORIGIN/", null)
+        idleMainLooper()
+        webView.loadedUrl = null
+        webView.stopLoadingCalled = false
+        listOf("/omnigent?o=42", "/omnigent/c/abc", "/other").forEach {
+            val url = "$DATABRICKS_ORIGIN$it"
+            assertFalse(client.shouldOverrideUrlLoading(webView, request(url)))
+            client.onPageStarted(webView, url, null)
+        }
+        idleMainLooper()
+        assertNull(webView.loadedUrl)
+        assertFalse(webView.stopLoadingCalled)
+        assertEquals(0, invalid)
+        navigations = 0
         val alias = "https://alias.cloud.databricks.com/omnigent/c/abc?o=42"
 
         val handled = client.shouldOverrideUrlLoading(webView, request(alias))
@@ -478,37 +493,6 @@ class OmnigentWebViewClientTest {
         // A second navigation to the root exhausts the bounce budget.
         assertFalse(client.shouldOverrideUrlLoading(webView, request("$DATABRICKS_ORIGIN/")))
         assertEquals(1, exhausted)
-    }
-
-    @Test
-    fun `workspace root recovery ignores app and other non-root pages`() {
-        val webView = RecordingWebView(ApplicationProvider.getApplicationContext())
-        var recoveries = 0
-        val client =
-            client(
-                pinnedOrigin = DATABRICKS_ORIGIN,
-                workspaceSession = { workspaceSession() },
-                onWorkspaceSessionInvalid = { recoveries++ },
-            )
-
-        client.onPageStarted(webView, "$DATABRICKS_ORIGIN/", null)
-        idleMainLooper()
-        webView.loadedUrl = null
-        webView.stopLoadingCalled = false
-        listOf("/omnigent?o=42", "/omnigent/c/abc", "/other").forEach {
-            val url = "$DATABRICKS_ORIGIN$it"
-            assertFalse(client.shouldOverrideUrlLoading(webView, request(url)))
-            client.onPageStarted(webView, url, null)
-        }
-        idleMainLooper()
-        assertNull(webView.loadedUrl)
-        assertFalse(webView.stopLoadingCalled)
-        assertEquals(0, recoveries)
-        // Login paths retain the existing native authentication recovery behavior.
-        assertTrue(
-            client.shouldOverrideUrlLoading(webView, request("$DATABRICKS_ORIGIN/login")),
-        )
-        assertEquals(1, recoveries)
     }
 
     @Test

@@ -34,6 +34,7 @@ import org.robolectric.annotation.Config
 import org.robolectric.shadow.api.Shadow
 import org.robolectric.shadows.ShadowPopupMenu
 import org.robolectric.shadows.ShadowRestrictionsManager
+import java.net.URI
 import java.time.Duration
 import java.util.concurrent.Executor
 
@@ -177,6 +178,84 @@ class MainActivityTest {
         // Robolectric's WebView has no multi-profile support for workspace cookies.
         val error = setup.getStringExtra(ConnectActivity.EXTRA_ERROR)!!
         assertTrue(error.contains("Update Android System WebView"))
+    }
+
+    @Test
+    fun `a repeated generic root immediately reveals the switcher`() {
+        val activity = launch()
+        val webView = activity.webView()
+        val root = "https://databricks.com/"
+        activity.setDeclared("pinnedOrigin", "https://databricks.com")
+
+        webView.webViewClient.onPageStarted(webView, root, null)
+        webView.webViewClient.doUpdateVisitedHistory(webView, root, false)
+        assertEquals(View.GONE, activity.switchButton().visibility)
+        shadowOf(Looper.getMainLooper()).idle()
+        webView.webViewClient.onPageStarted(webView, root, null)
+
+        assertEquals(View.VISIBLE, activity.switchButton().visibility)
+    }
+
+    @Test
+    fun `an exhausted workspace root recovery returns to setup`() {
+        val activity = launch()
+        val webView = activity.webView()
+        val origin = "https://databricks.com"
+        val page = URI("$origin/omnigent?o=42")
+        val configuration =
+            DatabricksOAuthConfiguration("client", URI("https://login.databricks.com/redirect"))
+        val scope = DatabricksCredentialScope.from(page, configuration)
+        val context = DatabricksWebContext(configuration, scope, page)
+        val session = DatabricksWebSession(page, emptyList(), setOf(origin), configuration, "42")
+        val backend =
+            object : WebProfileBackend {
+                override fun setAcceptCookie(accept: Boolean) {
+                    error("Unexpected profile access")
+                }
+
+                override fun removeAllCookies(callback: (Boolean) -> Unit) {
+                    error("Unexpected profile access")
+                }
+
+                override fun setCookie(
+                    url: String,
+                    value: String,
+                    callback: (Boolean) -> Unit,
+                ) {
+                    error("Unexpected profile access")
+                }
+
+                override fun getCookie(url: String): String? = error("Unexpected profile access")
+
+                override fun flushCookies() {
+                    error("Unexpected profile access")
+                }
+
+                override fun clearWebStorage() {
+                    error("Unexpected profile access")
+                }
+            }
+        activity.setDeclared("pinnedOrigin", origin)
+        activity.setDeclared("workspaceContext", context)
+        activity.setDeclared("workspaceSession", session)
+        activity.setDeclared("workspaceProfile", DatabricksWebProfile(context.profileName, backend))
+        assertTrue(activity.declared<DatabricksRecoveryPolicy>("workspaceRecoveryPolicy").begin())
+        val activityShadow = shadowOf(activity)
+        activityShadow.clearNextStartedActivities()
+
+        webView.webViewClient.onPageStarted(webView, "$origin/?o=42", null)
+        webView.webViewClient.doUpdateVisitedHistory(webView, "$origin/?o=42", false)
+        assertFalse(activity.isFinishing)
+        shadowOf(Looper.getMainLooper()).idle()
+        webView.webViewClient.onPageStarted(webView, "$origin/?o=42", null)
+
+        assertTrue(activity.isFinishing)
+        val setup = activityShadow.nextStartedActivity
+        assertEquals(ConnectActivity::class.java.name, setup.component?.className)
+        assertEquals(
+            activity.getString(R.string.oauth_recovery_exhausted),
+            setup.getStringExtra(ConnectActivity.EXTRA_ERROR),
+        )
     }
 
     @Test
@@ -623,6 +702,17 @@ class MainActivityTest {
             .getDeclaredField(name)
             .apply { isAccessible = true }
             .get(this) as T
+
+    private fun MainActivity.setDeclared(
+        name: String,
+        value: Any?,
+    ) {
+        MainActivity::class
+            .java
+            .getDeclaredField(name)
+            .apply { isAccessible = true }
+            .set(this, value)
+    }
 
     private fun MainActivity.switchButton(): View =
         MainActivity::class

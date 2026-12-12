@@ -699,17 +699,28 @@ final class DatabricksLifecycleTests: XCTestCase {
       session.isAuthenticationURL(URL(string: "https://workspace.databricks.com/omnigent")!))
   }
 
-  func testCoordinatorRecoversSecondRootAfterDuplicateObservation() async throws {
+  func testCoordinatorDefersRootWhileLoadingAndRecoversLastAppPage() async throws {
     var recoveryURLs: [URL] = []
     let h = try await coordinatorFixture(
       recover: { recoveryURLs.append($0) }, failure: { _ in XCTFail("Unexpected failure") })
-    let root = URL(string: h.context.scope.workspaceOrigin.absoluteString + "/?o=123")!
-    h.view.requests.append(URLRequest(url: root))
-    let bounced = expectation(description: "root bounce")
-    h.view.onLoad = { bounced.fulfill() }
-
+    let origin = h.context.scope.workspaceOrigin.absoluteString
+    let deepLink = URL(string: origin + "/omnigent/c/abc?o=123")!
+    let root = URL(string: origin + "/?o=123")!
+    h.view.requests.append(URLRequest(url: deepLink))
     h.coordinator.webView(h.view, didCommit: nil)
-    // The same landing may be observed more than once before the posted load runs.
+
+    let bounced = expectation(description: "deferred root bounce")
+    h.view.onLoad = { bounced.fulfill() }
+    h.view.requests.append(URLRequest(url: root))
+    h.view.simulatedIsLoading = true
+    h.coordinator.workspaceURLDidChange(in: h.view)
+    XCTAssertEqual(h.view.requests.last?.url, root)
+    XCTAssertTrue(recoveryURLs.isEmpty)
+
+    h.view.simulatedIsLoading = false
+    h.coordinator.webView(h.view, didFinish: nil)
+    // Repeated observations before the posted bounce must not spend the budget again.
+    h.coordinator.workspaceURLDidChange(in: h.view)
     h.coordinator.webView(h.view, didCommit: nil)
     XCTAssertTrue(recoveryURLs.isEmpty)
     await fulfillment(of: [bounced], timeout: 2)
@@ -717,7 +728,26 @@ final class DatabricksLifecycleTests: XCTestCase {
 
     h.view.requests.append(URLRequest(url: root))
     h.coordinator.webView(h.view, didCommit: nil)
-    XCTAssertEqual(recoveryURLs, [h.context.pageURL])
+    XCTAssertEqual(recoveryURLs, [deepLink])
+    h.coordinator.detach()
+    h.view.removeFromSuperview()
+    await h.coordinator.websiteDataStore.removeData(
+      ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), modifiedSince: .distantPast)
+  }
+
+  func testCoordinatorRechecksDeferredRootAgainstCurrentURL() async throws {
+    let h = try await coordinatorFixture(
+      recover: { _ in XCTFail("Unexpected recovery") },
+      failure: { _ in XCTFail("Unexpected failure") })
+    let root = URL(string: h.context.scope.workspaceOrigin.absoluteString + "/?o=123")!
+    h.view.simulatedIsLoading = true
+    h.view.requests.append(URLRequest(url: root))
+    h.coordinator.workspaceURLDidChange(in: h.view)
+    h.view.requests.append(URLRequest(url: h.context.pageURL))
+    h.view.simulatedIsLoading = false
+    let requestCount = h.view.requests.count
+    h.coordinator.webView(h.view, didFinish: nil)
+    XCTAssertEqual(h.view.requests.count, requestCount)
     h.coordinator.detach()
     h.view.removeFromSuperview()
     await h.coordinator.websiteDataStore.removeData(
@@ -972,6 +1002,8 @@ private final class BlobNavigationAction: WKNavigationAction {
 @MainActor
 private final class RecordingWorkspaceWebView: WKWebView {
   override var url: URL? { requests.last?.url }
+  override var isLoading: Bool { simulatedIsLoading }
+  var simulatedIsLoading = false
   var requests: [URLRequest] = []
   var onLoad: (() -> Void)?
   override func load(_ request: URLRequest) -> WKNavigation? {
