@@ -21,7 +21,12 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from omnigent.inner.bwrap_sandbox import BwrapSandboxBackend
-from omnigent.inner.sandbox import SandboxPolicy
+from omnigent.inner.sandbox import (
+    SandboxPolicy,
+    _interpreter_startup_entries,
+    _launcher_path_variants,
+    _validate_trusted_hardlink_aliases,
+)
 from omnigent.sandbox import build_bootstrap, build_oci_guard
 from omnigent.sandbox.build_policy import daemon_configuration, payload_seccomp
 from omnigent.sandbox.build_tool_download import FilteredReleaseSource
@@ -68,7 +73,17 @@ def interpreter_locations() -> set[str]:
                 sysconfig.get_config_var("LIBDIR"), sysconfig.get_config_var("INSTSONAME")
             )
         )
+    locations.update(str(path) for path in _interpreter_files())
     return {location for location in locations if location}
+
+
+def _interpreter_files() -> set[Path]:
+    """Return the executable and the startup config it reads before isolation."""
+    files: set[Path] = set()
+    for executable in _launcher_path_variants(Path(sys.executable)):
+        files.add(executable)
+        files.update(_interpreter_startup_entries(executable))
+    return files
 
 
 def trusted_path(path: Path, write_grants: tuple[Path, ...]) -> Path:
@@ -326,8 +341,13 @@ def prepare_builder(
     grants = (*policy.write_roots, *policy.write_files)
     environment = proxy_environment(egress_environment)
     interpreter = trusted_path(Path(sys.executable), grants)
-    for location in interpreter_locations():
+    locations = interpreter_locations()
+    for location in locations:
         refuse_write_grants(Path(location), grants)
+    # Pathname checks miss hard links, so reuse the launcher's inode-aware validation.
+    _validate_trusted_hardlink_aliases(
+        policy, _interpreter_files(), {Path(location) for location in locations}
+    )
     bwrap = trusted_path(
         Path(shutil.which("bwrap", path=_SYSTEM_PATH) or "/missing-bwrap"), grants
     )

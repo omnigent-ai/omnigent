@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import signal
 import socket
 import subprocess
@@ -56,8 +57,6 @@ time.sleep(600)
     [
         "trusted-bootstrap",
         "existing-helpers",
-        "existing-helpers-import-directory",
-        "existing-helpers-import-module",
         "shared-library",
         "mapping-failure",
         "filtered-view",
@@ -97,33 +96,21 @@ def test_bootstrap_security(case: str, tmp_path: Path, monkeypatch: pytest.Monke
         assert not any("setuid" in arg or "sudo" in arg for arg in command)
         with pytest.raises(ValueError, match="existing setuid"):
             mapping_helper(Path("/bin/false"), ())
-        # Import-location cases call the refusal directly: prepare_builder first checks the
-        # interpreter's ancestry, which depends on where the runner installed Python.
-        stdlib = Path(sysconfig.get_path("stdlib"))
-        if case == "existing-helpers-import-directory":
-            assert str(stdlib) in interpreter_locations()
+        grants = [
+            ([Path(sys.executable).resolve().parent], []),
+            ([], [Path(sys.executable).resolve()]),
+        ]
+        for roots, files in grants:
+            policy = SandboxPolicy("linux_bwrap", True, None, roots, files, False)
             with pytest.raises(ValueError, match="write grant"):
-                refuse_write_grants(stdlib, (stdlib,))
-        elif case == "existing-helpers-import-module":
-            assert str(stdlib) in interpreter_locations()
-            with pytest.raises(ValueError, match="write grant"):
-                refuse_write_grants(stdlib, (Path(os.__file__),))
-        else:
-            grants = [
-                ([Path(sys.executable).resolve().parent], []),
-                ([], [Path(sys.executable).resolve()]),
-            ]
-            for roots, files in grants:
-                policy = SandboxPolicy("linux_bwrap", True, None, roots, files, False)
-                with pytest.raises(ValueError, match="write grant"):
-                    prepare_builder(
-                        tmp_path / "cache",
-                        FilteredReleaseSource(tmp_path / "no-proxy", tmp_path / "no-ca"),
-                        policy,
-                        tmp_path,
-                        egress_environment={},
-                        snapshotter="native",
-                    )
+                prepare_builder(
+                    tmp_path / "cache",
+                    FilteredReleaseSource(tmp_path / "no-proxy", tmp_path / "no-ca"),
+                    policy,
+                    tmp_path,
+                    egress_environment={},
+                    snapshotter="native",
+                )
     elif case == "shared-library":
         # The loader maps libpython before Python's own checks run, so its file must be refused.
         if not sysconfig.get_config_var("Py_ENABLE_SHARED"):
@@ -252,6 +239,69 @@ def test_bootstrap_security(case: str, tmp_path: Path, monkeypatch: pytest.Monke
                 launch._ready()
         finally:
             launch.close()
+
+
+def _copied_interpreter(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Stage a copy of this interpreter in a venv we own, so ancestry passes on any runner."""
+    executable = tmp_path / "venv" / "bin" / "python"
+    executable.parent.mkdir(parents=True)
+    shutil.copy2(sys.executable, executable)
+    (executable.parent.parent / "pyvenv.cfg").write_text("home = /usr/bin\n")
+    monkeypatch.setattr(sys, "executable", str(executable))
+    return executable
+
+
+# Preparation must refuse each runtime input before it provisions any builder tool.
+@pytest.mark.parametrize(
+    "case",
+    [
+        "import-directory",
+        "import-module",
+        "hardlink-write-root",
+        "hardlink-write-file",
+        "pyvenv-config",
+        "pth-config",
+    ],
+)
+def test_preparation_refuses_runtime_inputs(
+    case: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    executable = _copied_interpreter(tmp_path, monkeypatch)
+    venv = executable.parent.parent
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    roots: list[Path] = []
+    files: list[Path] = []
+    error: type[Exception] = ValueError
+    message = "write grant"
+    if case == "import-directory":
+        roots = [Path(sysconfig.get_path("stdlib"))]
+    elif case == "import-module":
+        files = [Path(os.__file__)]
+    elif case == "hardlink-write-root":
+        os.link(venv / "pyvenv.cfg", workspace / "alias.cfg")
+        roots = [workspace]
+        error, message = OSError, "hard-link alias"
+    elif case == "hardlink-write-file":
+        os.link(venv / "pyvenv.cfg", workspace / "alias.cfg")
+        files = [workspace / "alias.cfg"]
+        error, message = OSError, "hard-link alias"
+    elif case == "pyvenv-config":
+        files = [venv / "pyvenv.cfg"]
+    else:
+        (executable.parent / "python._pth").write_text("\n")
+        files = [executable.parent / "python._pth"]
+    policy = SandboxPolicy("linux_bwrap", True, None, roots, files, False)
+    with pytest.raises(error, match=message):
+        prepare_builder(
+            tmp_path / "cache",
+            FilteredReleaseSource(tmp_path / "no-proxy", tmp_path / "no-ca"),
+            policy,
+            tmp_path,
+            egress_environment={},
+            snapshotter="native",
+        )
+    assert not (tmp_path / "cache").exists()
 
 
 # Refuse redirected or writable runner configuration before parsing any of its contents.
