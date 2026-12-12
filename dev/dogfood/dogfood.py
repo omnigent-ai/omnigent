@@ -983,6 +983,8 @@ def do_update(config: Config, runner: Runner, environ: Mapping[str, str], *, for
             require_own_host(config, environ)
             release = build_release(config, sha, runner, environ)
             timed_out = drain(config, runner, environ)
+            # The build and drain take minutes; a unit replaced meanwhile isn't touched.
+            require_own_host(config, environ)
             healthy, outcome = switch_to(
                 config, release, runner, environ, on_rollback=rolling_back
             )

@@ -1207,3 +1207,17 @@ def test_a_rollback_that_cannot_put_the_links_back_is_reported_as_failed(
     assert links(system.config) == ("b", "z")
     assert system.host_release == "b" * 12
     assert dogfood.read_state(system.config)["last_update"]["result"] == "rollback failed"
+
+
+def test_update_checks_the_host_unit_again_right_before_the_switch(system, tmp_path) -> None:
+    install(system, tmp_path, "a")
+    # The user replaces the unit with their own while the update builds.
+    system.on_build = lambda: system.unit.write_bytes(SYSTEMD_WRAPPED)
+    pid = system.host_pid
+    system.events.clear()
+
+    assert update(system, tmp_path, "b") == 1
+
+    assert system.unit.read_bytes() == SYSTEMD_WRAPPED
+    assert system.events == [] and system.host_pid == pid
+    assert links(system.config) == ("a", None)
