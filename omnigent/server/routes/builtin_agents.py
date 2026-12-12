@@ -34,6 +34,8 @@ from starlette.types import Message
 from omnigent.db.utils import builtin_agent_id, installed_agent_id
 from omnigent.entities import Agent
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.models.model_override import harness_supports_model_override
+from omnigent.runner.routing import runner_dispatch_harness
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.agent_config import agent_config_object, edit_agent_bundle
 from omnigent.server.auth import AuthProvider
@@ -87,6 +89,8 @@ def _to_agent_object(agent: Agent, agent_cache: AgentCache) -> AgentObject:
     skills: list[SkillSummary] = []
     terminals: list[str] = []
     harness: str | None = None
+    default_model: str | None = None
+    supports_model_override = False
     loads_user_settings = True
     # Prefer the stored entity's description; fall back to the spec's
     # top-level description when the stored value is unset (single-file
@@ -125,6 +129,10 @@ def _to_agent_object(agent: Agent, agent_cache: AgentCache) -> AgentObject:
         # Kind for the Add Agent picker (Codex vs Claude). Stays None
         # when the bundle can't be loaded (the except below).
         harness = loaded.spec.executor.harness_kind
+        default_model = loaded.spec.executor.model
+        supports_model_override = harness_supports_model_override(
+            runner_dispatch_harness(loaded.spec)
+        )
         loads_user_settings = loaded.spec.loads_user_settings
     except Exception:  # spec load failure must not break the list
         _logger.debug(
@@ -140,6 +148,8 @@ def _to_agent_object(agent: Agent, agent_cache: AgentCache) -> AgentObject:
         created_at=agent.created_at,
         updated_at=agent.updated_at,
         harness=harness,
+        default_model=default_model,
+        supports_model_override=supports_model_override,
         mcp_servers=mcp_servers,
         mcp_servers_editable=False,
         loads_user_settings=loads_user_settings,

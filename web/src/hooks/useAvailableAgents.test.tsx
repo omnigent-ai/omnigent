@@ -358,6 +358,8 @@ describe("useAvailableAgents", () => {
             name: "databricks_coding_agent",
             description: "A coding agent",
             harness: "codex",
+            default_model: "gpt-5.4",
+            supports_model_override: true,
           },
         ],
         has_more: false,
@@ -444,6 +446,8 @@ describe("useAvailableAgents", () => {
         display_name: "Databricks_coding_agent",
         description: "A coding agent",
         harness: "codex",
+        default_model: "gpt-5.4",
+        supports_model_override: true,
         skills: [],
       },
     ]);
@@ -1029,7 +1033,7 @@ describe("useAvailableAgents", () => {
 });
 
 describe("prefetchAvailableAgentDetails", () => {
-  it("patches harness, description, and skills into the cache on success", async () => {
+  it("patches harness, model, description, and skills into the cache on success", async () => {
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     const agent = testAgent("ag_doc", "doc-writer", {
       display_name: "Doc-writer",
@@ -1045,6 +1049,8 @@ describe("prefetchAvailableAgentDetails", () => {
         name: "doc-writer",
         description: "Documentation specialist",
         harness: "claude-sdk",
+        default_model: "sonnet",
+        supports_model_override: true,
         skills: [{ name: "humanizer", description: "Remove AI writing patterns" }],
       }),
     );
@@ -1058,6 +1064,8 @@ describe("prefetchAvailableAgentDetails", () => {
         display_name: "Doc-writer",
         description: "Documentation specialist",
         harness: "claude-sdk",
+        default_model: "sonnet",
+        supports_model_override: true,
         sessionId: "conv_3",
         skills: [{ name: "humanizer", description: "Remove AI writing patterns" }],
       },
@@ -1093,7 +1101,10 @@ describe("prefetchAvailableAgentDetails", () => {
     expect(fetchMock.mock.calls.some(([url]) => String(url).startsWith("/v1/agents"))).toBe(false);
   });
 
-  it("leaves the agent name-only when the enrich fetch fails", async () => {
+  it.each([
+    mockResponse({ detail: "boom" }, { ok: false, status: 500 }),
+    mockResponse({ id: "ag_other", harness: "codex", default_model: "gpt-5.4" }),
+  ])("leaves the agent name-only when its details are unavailable", async (response) => {
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     const agent = testAgent("ag_doc", "doc-writer", {
       display_name: "Doc-writer",
@@ -1102,7 +1113,7 @@ describe("prefetchAvailableAgentDetails", () => {
     });
     queryClient.setQueryData(["available-agents"], [agent]);
 
-    fetchMock.mockResolvedValueOnce(mockResponse({ detail: "boom" }, { ok: false, status: 500 }));
+    fetchMock.mockResolvedValueOnce(response);
 
     await prefetchAvailableAgentDetails(agent, queryClient);
 
