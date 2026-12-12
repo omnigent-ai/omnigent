@@ -10,6 +10,7 @@ import {
   type ReactNode,
   useCallback,
   useContext,
+  useEffect,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -359,7 +360,15 @@ export function SpaceSidebarNav({
     spaceCoversConversation(state, routeSessionId ?? undefined, urlSpace),
   );
   const openSessionId = chatCovered ? null : routeSessionId;
-  const collapsed = collapsedPreference.use();
+  // Held here and saved apart, so folding works even where storage refuses the write. A
+  // change saved by another window still comes through.
+  const savedCollapsed = collapsedPreference.use();
+  const [collapsed, setCollapsed] = useState(savedCollapsed);
+  useEffect(() => setCollapsed(savedCollapsed), [savedCollapsed]);
+  const toggleCollapsed = () => {
+    setCollapsed(!collapsed);
+    collapsedPreference.write(!collapsed);
+  };
   if (!enabled) return null;
   const pinned = shelf.data?.pinned ?? [];
   const isCurrent = (pinId: string) =>
@@ -375,9 +384,7 @@ export function SpaceSidebarNav({
         hiddenPins={collapsed ? pinned.filter((pin) => pin !== current) : []}
         openSessionId={openSessionId}
         disclosure={
-          pinned.length > 0
-            ? { expanded: !collapsed, onToggle: () => collapsedPreference.write(!collapsed) }
-            : undefined
+          pinned.length > 0 ? { expanded: !collapsed, onToggle: toggleCollapsed } : undefined
         }
         onNavigate={onNavigate}
       />

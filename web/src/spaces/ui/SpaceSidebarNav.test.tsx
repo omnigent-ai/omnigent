@@ -222,6 +222,27 @@ describe("Space in the sidebar", () => {
       expect(reloaded).toHaveAttribute("aria-expanded", "true");
     });
 
+    it("still folds and unfolds when storage refuses the write", async () => {
+      const refused = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+        throw new DOMException("Storage is full", "QuotaExceededError");
+      });
+      try {
+        renderWithSpaces(<SpaceSidebarNav active={false} />);
+        await screen.findByRole("list", { name: "Pinned spaces" });
+        const spaces = screen.getByRole("link", { name: "Spaces" });
+
+        fireEvent.click(chevron());
+        expect(spaces).toHaveAttribute("aria-expanded", "false");
+        expect(screen.queryByRole("list", { name: "Pinned spaces" })).toBeNull();
+        expect(localStorage.getItem(PINNED_SPACES_COLLAPSED_STORAGE_KEY)).toBeNull();
+        fireEvent.keyDown(spaces, { key: "ArrowRight" });
+        expect(spaces).toHaveAttribute("aria-expanded", "true");
+        expect(pinNames()).toHaveLength(5);
+      } finally {
+        refused.mockRestore();
+      }
+    });
+
     it("keeps the open space listed while folded", async () => {
       localStorage.setItem(PINNED_SPACES_COLLAPSED_STORAGE_KEY, "true");
       renderWithSpaces(<SpaceSidebarNav active />, { path: "/space/pin-6" });
