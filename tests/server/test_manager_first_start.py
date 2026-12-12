@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 import uuid
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -368,3 +369,14 @@ async def test_two_overlapping_claims_make_one_session_and_one_sandbox(
     monkeypatch.setattr(sessions, "_run_managed_launch", launch)
     await _fire_on_sandbox(app, task, fake=fake, startup=FakeStartupInputs())
     assert len(launched) == 1
+
+
+def test_a_replacement_never_inherits_a_watchers_give_up_reason() -> None:
+    """A stored give-up reason names the watcher that failed; a replacement reports none."""
+    from omnigent.factory.beta.slack_manager import START_FAILURE_FIELD, _start_failure
+
+    failed = SimpleNamespace(id="task_failed")
+    replacement = SimpleNamespace(id="task_replacement")
+    payload = {START_FAILURE_FIELD: {"task_id": failed.id, "reason": "boom"}}
+    assert _start_failure(payload, failed) == "boom"
+    assert _start_failure(payload, replacement) is None

@@ -224,10 +224,9 @@ def manager_state(
         )
     if saved is None or saved.payload.get("created_manager_task_id") != task.id:
         return "needs_repair"
-    if task.state == "paused" and isinstance(saved.payload.get(START_FAILURE_FIELD), str):
-        binding["manager_reason"] = (
-            f"The Slack manager's sandbox didn't start: {saved.payload[START_FAILURE_FIELD]}"
-        )
+    failure = _start_failure(saved.payload, task)
+    if task.state == "paused" and failure is not None:
+        binding["manager_reason"] = f"The Slack manager's sandbox didn't start: {failure}"
         return "needs_repair"
     if not matches(task, project.id, binding) or has_scheduled_task_grants(
         factory.slack_manager_permissions, task.id
@@ -252,12 +251,21 @@ STARTING_REASON = "Starting the Slack manager… Retrying at the next check if i
 START_FAILURE_FIELD = "manager_start_failure"
 
 
+def _start_failure(payload: dict[str, Any], task: ScheduledTask) -> str | None:
+    """The give-up reason, if it belongs to *task*; a replacement never inherits another's."""
+    failure = payload.get(START_FAILURE_FIELD)
+    if isinstance(failure, dict) and failure.get("task_id") == task.id:
+        reason = failure.get("reason")
+        return reason if isinstance(reason, str) else None
+    return None
+
+
 def _sessionless_state(
     factory: FactoryRuntime, task: ScheduledTask, payload: dict[str, Any], binding: dict[str, Any]
 ) -> str:
     """A watcher with no session is starting while its marked first start can still run."""
-    failure = payload.get(START_FAILURE_FIELD)
-    if isinstance(failure, str):
+    failure = _start_failure(payload, task)
+    if failure is not None:
         binding["manager_reason"] = f"The Slack manager's sandbox didn't start: {failure}"
         return "needs_repair"
     lazy_start = factory.slack_manager_lazy_start

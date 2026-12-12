@@ -168,7 +168,7 @@ async def record_first_start_failure(app_state: Any, task: ScheduledTask, reason
         target[0],
         BINDING_KIND,
         target[1],
-        {START_FAILURE_FIELD: reason},
+        {START_FAILURE_FIELD: {"task_id": task.id, "reason": reason}},
         claim_kind=CLAIM_KIND,
         expected_metadata={INITIALIZING_FIELD: task.id},
     )
