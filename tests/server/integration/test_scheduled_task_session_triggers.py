@@ -428,3 +428,22 @@ async def test_an_oversized_subscription_update_is_refused(client: httpx.AsyncCl
     )
     assert response.status_code == 400, response.text
     assert "larger than" in response.text
+
+
+async def test_a_subscription_update_with_too_many_inputs_is_refused_before_merging(
+    client: httpx.AsyncClient,
+) -> None:
+    created = await client.post(
+        "/v1/scheduled-tasks", json=_trigger_body(trigger_config=_TRIGGER), headers=_headers()
+    )
+    assert created.status_code == 200, created.text
+    task_id = created.json()["id"]
+    # One ID repeated: the merged mute list would hold one entry, but the input is refused.
+    response = await client.patch(
+        f"/v1/scheduled-tasks/{task_id}/trigger-subscription",
+        json={"mute_session_ids": ["s1"] * 10_000},
+        headers=_headers(),
+    )
+    assert response.status_code in (400, 422), response.text
+    fetched = await client.get(f"/v1/scheduled-tasks/{task_id}", headers=_headers())
+    assert fetched.json()["trigger_config"].get("muted_session_ids") in (None, [])

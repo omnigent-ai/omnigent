@@ -26,7 +26,7 @@ import weakref
 from collections.abc import AsyncIterator, Callable
 from dataclasses import replace
 from datetime import UTC, datetime
-from typing import Any, Literal, cast
+from typing import Annotated, Any, Literal, cast
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -450,6 +450,9 @@ class UpdateScheduledTaskRequest(BaseModel):
 _SUBSCRIPTION_UPDATE_ATTEMPTS = 3
 
 
+_SubscriptionId = Annotated[str, Field(min_length=1, max_length=64)]
+
+
 class UpdateTriggerSubscriptionRequest(BaseModel):
     """Body for ``PATCH /v1/scheduled-tasks/{id}/trigger-subscription``.
 
@@ -460,16 +463,18 @@ class UpdateTriggerSubscriptionRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    events: list[OmnigentEventType] | None = None
-    agent_ids: list[str] | None = None
-    project_ids: list[str] | None = None
-    session_ids: list[str] | None = None
+    # Inputs are bounded here, before the merge iterates them: the trigger's own limits
+    # apply only to the merged result, which duplicates in the input could keep small.
+    events: list[OmnigentEventType] | None = Field(default=None, max_length=64)
+    agent_ids: list[_SubscriptionId] | None = Field(default=None, max_length=64)
+    project_ids: list[_SubscriptionId] | None = Field(default=None, max_length=64)
+    session_ids: list[_SubscriptionId] | None = Field(default=None, max_length=128)
     created_by_session_id: str | None = None
-    labels: dict[str, str] | None = None
+    labels: dict[str, str] | None = Field(default=None, max_length=16)
     title_contains: str | None = None
-    muted_session_ids: list[str] | None = None
-    mute_session_ids: list[str] | None = None
-    unmute_session_ids: list[str] | None = None
+    muted_session_ids: list[_SubscriptionId] | None = Field(default=None, max_length=256)
+    mute_session_ids: list[_SubscriptionId] | None = Field(default=None, max_length=256)
+    unmute_session_ids: list[_SubscriptionId] | None = Field(default=None, max_length=256)
 
     @model_validator(mode="after")
     def _validate_subscription_patch(self) -> UpdateTriggerSubscriptionRequest:
