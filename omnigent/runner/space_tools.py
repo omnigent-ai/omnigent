@@ -136,8 +136,8 @@ class _Server:
         space_id = _space_of(path)
         for attempt in range(2):
             key = self._routing_keys.get(space_id) if space_id is not None else None
-            # The key travels as the host-key request extension, which the client's auth flow
-            # reads when it writes the routing header. A header set here alone would be overwritten.
+            # The key travels as the host-key extension: the auth flow reads it to write the
+            # routing header, so a header set here alone would be overwritten.
             extensions = {REQUEST_HOST_EXTENSION: key} if key is not None else None
             try:
                 response = await self._client.request(
