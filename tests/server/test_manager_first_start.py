@@ -1162,3 +1162,43 @@ async def test_a_failed_attempts_late_cleanup_leaves_the_retrys_sandbox_running(
     runs = [run for run in tasks.list_runs(task.id)[0] if run.conversation_id == bound.id]
     assert runs and all(run.status != "failed" for run in runs)
     assert [item["session_id"] for item in startup.enqueued] == [attempt_b.session_id]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_sandbox_stop_keeps_the_deleted_projects_watcher_for_the_next_pass(
+    make: Any,  # noqa: F811
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The watcher is retired only once its sandbox is stopped, so a later pass retries."""
+    from omnigent.errors import OmnigentError
+    from omnigent.factory.beta.slack_manager import stop_deleted_project_managers
+    from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+    from tests.server.test_factory_beta import ALICE
+
+    fake = _fake_launcher()
+    app, client, project = await _sandbox_lead(make, fake)
+    _binding, watcher = await _started_watcher(app, client, project, fake, monkeypatch)
+    sandbox = _sandbox_id_under(app, watcher)
+    tasks = app.state.scheduled_task_store
+    for run in tasks.list_runs(watcher.id)[0]:
+        if run.status in ("starting", "running"):
+            tasks.update_run(run.id, status="succeeded", finished_at=int(time.time()))
+    assert SqlAlchemyProjectStore(db_uri).delete(project, user_id=ALICE)
+    teardown = app.state.factory.slack_manager_teardown
+
+    def fails_once(task: Any) -> None:
+        monkeypatch.setattr(app.state.factory, "slack_manager_teardown", teardown)
+        raise RuntimeError("the database is unavailable")
+
+    monkeypatch.setattr(app.state.factory, "slack_manager_teardown", fails_once)
+    for _ in range(5):
+        try:
+            await asyncio.to_thread(stop_deleted_project_managers, app.state.factory, project)
+            break
+        except OmnigentError as pending:
+            assert "pending" in pending.message
+    else:
+        raise AssertionError("the deleted project's cleanup never completed")
+    assert sandbox in fake.terminated
+    assert tasks.get(watcher.id) is None

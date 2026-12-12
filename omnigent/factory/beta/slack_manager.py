@@ -1514,6 +1514,7 @@ def stop_deleted_project_managers(factory: FactoryRuntime, project_id: str) -> N
         page = factory.beta.list_docs_after_gate(
             project_id, BINDING_KIND, after=state.get("cursor"), limit=MANAGER_BINDING_PAGE_SIZE
         )
+        stuck = state.get("stuck") is True
         if page.unreadable:
             _logger.warning(
                 "Deleting permanently damaged Slack bindings for project %s; "
@@ -1558,8 +1559,10 @@ def stop_deleted_project_managers(factory: FactoryRuntime, project_id: str) -> N
                             factory, snapshot, doc.payload, (project_id, doc.key)
                         )
                     except OmnigentError:
-                        # The watcher is still retired; a failed stop is not retried.
+                        # Kept for the next pass to stop again; the other links go on.
                         _logger.warning("Could not stop Slack link %s's sandbox", doc.key)
+                        stuck = True
+                        continue
                 action = stop_manager(
                     tasks,
                     project_id,
@@ -1578,11 +1581,16 @@ def stop_deleted_project_managers(factory: FactoryRuntime, project_id: str) -> N
                     manager_task_id=doc.payload["manager_task_id"],
                 )
         # Keep all bindings authoritative until every manager page has been stopped.
-        completed = page.next_cursor is None
+        # Later pages go on; a link kept by a failed stop is retried from the start.
+        completed = page.next_cursor is None and not stuck
+        last = page.next_cursor is None
+        checkpoint = {
+            "cursor": page.next_cursor,
+            "complete": completed,
+            "stuck": stuck and not last,
+        }
         with workspace_scope(DEFAULT_WORKSPACE_ID):
-            store.checkpoint_lease(
-                lease, holder, 120, state={"cursor": page.next_cursor, "complete": completed}
-            )
+            store.checkpoint_lease(lease, holder, 120, state=checkpoint)
     finally:
         # Retain completion through later deletion batches; lease retention removes it.
         with workspace_scope(DEFAULT_WORKSPACE_ID):
