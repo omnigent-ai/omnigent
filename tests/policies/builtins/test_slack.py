@@ -255,6 +255,16 @@ def test_only_a_lookup_result_teaches_a_channel_id() -> None:
         CHANNEL_NAME_IDS_STATE_KEY: [f"old-{n}=C0OLD{n:05d}" for n in range(MAX_CHANNEL_NAME_IDS)]
     }
     assert learned(_READ, "conversations.info", state=stale) == [f"eng-support={_WATCHED}"]
+    # A policy listing more names than the limit keeps the newest entries.
+    names = [f"team-{n}" for n in range(MAX_CHANNEL_NAME_IDS)]
+    crowded = slack_policy(read_channels=[*names, "eng-support"])
+    listed = {
+        CHANNEL_NAME_IDS_STATE_KEY: [f"{name}=C0TEAM{n:04d}" for n, name in enumerate(names)]
+    }
+    event = tool_result_event(_READ, channel, listed, {"endpoint": "conversations.info"})
+    kept = (crowded(event) or {})["state_updates"][0]["value"]
+    assert len(kept) == MAX_CHANNEL_NAME_IDS
+    assert kept[0] == "team-1=C0TEAM0001" and kept[-1] == f"eng-support={_WATCHED}"
     # Learning the same ID again writes nothing.
     known = {CHANNEL_NAME_IDS_STATE_KEY: [f"eng-support={_WATCHED}"]}
     assert learned(_READ, "conversations.info", state=known) is None

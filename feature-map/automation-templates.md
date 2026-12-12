@@ -253,7 +253,9 @@ to customize.
   removing chips replaces the list, and removing the last one clears it. A new
   automation starts with the registry's default policies as chips (no Gmail,
   Drive or Calendar, Slack reads limited to a Slack channel trigger's channels,
-  and session containment), under a line saying they can be removed. On a
+  and session containment), under a line saying they can be removed. Create
+  stays off until those defaults have loaded; if loading fails, the row shows
+  **Couldn't load the policies** with **Retry**. On a
   server without the capability, an automation that still has policies shows
   them with **Remove all** only, since it does not run there until they are
   removed. With `automations_v2` on a server
