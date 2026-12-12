@@ -19,6 +19,13 @@ _CODEX_FILE_CHANGE_REQUEST_APPROVAL_METHOD = "item/fileChange/requestApproval"
 _CODEX_PERMISSIONS_REQUEST_APPROVAL_METHOD = "item/permissions/requestApproval"
 _CODEX_EXEC_COMMAND_APPROVAL_METHOD = "execCommandApproval"
 _CODEX_APPLY_PATCH_APPROVAL_METHOD = "applyPatchApproval"
+# Command approval params, besides ``kind``, that change what approving grants or where the
+# command runs, so the whole call shown for approval must include them.
+_CODEX_COMMAND_APPROVAL_CONTEXT_PARAMS = (
+    "networkApprovalContext",
+    "additionalPermissions",
+    "environmentId",
+)
 
 _CodexParamsBuilder = Callable[[Any, str, dict[str, Any]], ElicitationRequestParams]
 _CodexResponseBuilder = Callable[[ElicitationResult, str, dict[str, Any]], dict[str, Any]]
@@ -649,6 +656,9 @@ def _codex_command_approval_params(
         extras["approval_id"] = approval_id
     if execpolicy_amendment is not None:
         extras["execpolicy_amendment"] = execpolicy_amendment
+    tool_input = _codex_command_tool_input(params)
+    if tool_input is not None:
+        extras["tool_input"] = tool_input
     message = "Codex wants to run a command"
     if command:
         message = f"Codex wants to run **{command}**"
@@ -803,6 +813,37 @@ def _codex_apply_patch_approval_params(
         content_preview=_json_preview(params),
         **extras,
     )
+
+
+def _codex_command_tool_input(params: dict[str, Any]) -> dict[str, Any] | None:
+    """
+    Describe a Codex command approval's whole call in the shape of a Claude ``Bash`` input.
+
+    ``content_preview`` stops at 1024 characters, so without it a consumer could only show a
+    long call cut off. ``kind``, ``networkApprovalContext``, ``additionalPermissions`` and
+    ``environmentId`` change what an approval grants or where the command runs, so they are
+    included; Codex documents a missing kind as ``command``, so it is always sent, and the
+    others are sent when present. Codex's ``reason`` is the call's ``description``.
+
+    :param params: Codex command approval params.
+    :returns: e.g. ``{"command": "ls", "kind": "command"}``; ``None`` when there is no command.
+    """
+    command = _codex_command_preview(params)
+    if command is None:
+        return None
+    kind = params.get("kind")
+    arguments: dict[str, Any] = {
+        "command": command,
+        "kind": kind if isinstance(kind, str) and kind else "command",
+    }
+    for name in _CODEX_COMMAND_APPROVAL_CONTEXT_PARAMS:
+        value = params.get(name)
+        if value is not None:
+            arguments[name] = value
+    reason = params.get("reason")
+    if reason is not None:
+        arguments["description"] = reason
+    return arguments
 
 
 def _codex_command_preview(params: dict[str, Any]) -> str | None:

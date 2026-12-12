@@ -2013,6 +2013,83 @@ async def test_permission_request_hook_omits_structured_extras_for_other_tools(
     await hook_task
 
 
+async def test_permission_request_hook_sends_a_long_calls_whole_input(
+    client: httpx.AsyncClient,
+) -> None:
+    """
+    A Claude shell prompt carries its whole input in ``tool_input``, however
+    long, so a client can show a command longer than the 1024-character
+    ``content_preview`` in full.
+    """
+    agent = await create_test_agent(client, "test-permission-whole-tool-input")
+    session_id = await _create_session(client, agent["id"])
+    payload = await _claude_permission_payload()
+    payload["tool_input"] = {"command": "echo " + "x" * 20_000, "description": "Print a long line"}
+
+    drain_task = asyncio.create_task(_drain_until_elicitation(session_id))
+    await asyncio.sleep(0.05)
+    hook_task = asyncio.create_task(
+        client.post(
+            f"/v1/sessions/{session_id}/hooks/permission-request",
+            json=payload,
+        )
+    )
+
+    event = await drain_task
+    verdict = await _post_approval(client, session_id, event["elicitation_id"], "accept")
+    assert verdict.status_code == 202
+    await hook_task
+
+    params = event["params"]
+    assert payload["tool_input"]["command"] not in params["content_preview"]
+    assert params["tool_input"] == payload["tool_input"], params
+
+
+async def test_codex_command_approval_carries_a_long_commands_whole_call(
+    client: httpx.AsyncClient,
+) -> None:
+    """
+    A Codex command approval is published with its whole call in
+    ``tool_input``, however long, and its verdict goes back to Codex.
+    """
+    agent = await create_test_agent(client, "test-codex-whole-tool-input")
+    session_id = await _create_session(client, agent["id"])
+    command = "echo " + "x" * 20_000
+    payload = {
+        "id": "req_command",
+        "method": "item/commandExecution/requestApproval",
+        "params": {
+            "threadId": "thread_123",
+            "turnId": "turn_123",
+            "itemId": "call_123",
+            "startedAtMs": 0,
+            "command": command,
+            "reason": "Print a long line",
+        },
+    }
+
+    drain_task = asyncio.create_task(_drain_until_elicitation(session_id))
+    await asyncio.sleep(0.05)
+    hook_task = asyncio.create_task(
+        client.post(f"/v1/sessions/{session_id}/hooks/codex-elicitation-request", json=payload)
+    )
+
+    event = await drain_task
+    verdict = await _post_approval(client, session_id, event["elicitation_id"], "accept")
+    assert verdict.status_code == 202, verdict.text
+    resp = await hook_task
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json() == {"decision": "accept"}
+    params = event["params"]
+    assert command not in params["content_preview"]
+    assert params["tool_input"] == {
+        "command": command,
+        "kind": "command",
+        "description": "Print a long line",
+    }, params
+
+
 async def test_permission_request_hook_timeout_returns_empty_body(
     client: httpx.AsyncClient,
     monkeypatch: pytest.MonkeyPatch,

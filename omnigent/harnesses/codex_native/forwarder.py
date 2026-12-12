@@ -250,6 +250,9 @@ _CODEX_TOOL_REQUEST_USER_INPUT_METHOD = "item/tool/requestUserInput"
 _CODEX_COMMAND_EXECUTION_REQUEST_APPROVAL_METHOD = "item/commandExecution/requestApproval"
 _CODEX_FILE_CHANGE_REQUEST_APPROVAL_METHOD = "item/fileChange/requestApproval"
 _CODEX_PERMISSIONS_REQUEST_APPROVAL_METHOD = "item/permissions/requestApproval"
+_CODEX_FILE_CHANGE_PATCH_UPDATED_METHOD = "item/fileChange/patchUpdated"
+# Events wait on user-message recovery, so a hung resume would hold back the turn's approvals.
+_USER_MESSAGE_RECOVERY_TIMEOUT_SECONDS = _SUBSCRIBE_RESUME_TIMEOUT_SECONDS
 _CODEX_EXEC_COMMAND_APPROVAL_METHOD = "execCommandApproval"
 _CODEX_APPLY_PATCH_APPROVAL_METHOD = "applyPatchApproval"
 _CODEX_SERVER_REQUEST_RESOLVED_METHOD = "serverRequest/resolved"
@@ -782,6 +785,10 @@ class _CodexForwarderState:
     posted_tool_calls: set[str] = field(default_factory=set)
     # User shell commands whose input was mirrored at item start.
     started_user_shell_items: set[str] = field(default_factory=set)
+    # Unfinished file changes by item id, as (item/started params, item with the latest patch).
+    pending_file_changes: dict[str, tuple[_JsonObject, _JsonObject]] = field(default_factory=dict)
+    # Turns whose user message a started tool call already tried to recover.
+    user_message_recovery_turns: set[str] = field(default_factory=set)
     partial_text_by_turn: dict[str, list[_PartialTextBuffer]] = field(default_factory=dict)
     _anon_item_counters: dict[tuple[str, str], int] = field(default_factory=dict)
     completed_plan_text_by_turn: dict[str, str] = field(default_factory=dict)
@@ -4301,10 +4308,18 @@ async def _handle_event(
                 if event_state is not None and isinstance(item_id := item.get("id"), str):
                     event_state.started_user_shell_items.add(item_id)
         elif isinstance(item, dict) and item.get("type") == "commandExecution":
-            call_id = await _post_tool_call_item(client, route_session_id, params, item)
-            if call_id is not None and event_state is not None:
-                event_state.note_tool_call_posted(call_id)
+            await _post_started_tool_call(client, route_session_id, params, item, event_state)
+        elif (
+            isinstance(item, dict) and item.get("type") == "fileChange" and event_state is not None
+        ):
+            _note_started_file_change(event_state, params, item)
         return
+    if method == _CODEX_FILE_CHANGE_PATCH_UPDATED_METHOD:
+        if event_state is not None:
+            _note_file_change_patch(event_state, params)
+        return
+    if method == _CODEX_FILE_CHANGE_REQUEST_APPROVAL_METHOD:
+        await _post_file_change_before_its_approval(client, route_session_id, event, event_state)
     if method == _CODEX_SERVER_REQUEST_RESOLVED_METHOD:
         # Resolve on the session the elicitation was published on (a child
         # thread when is_child), not the parent — otherwise a child-thread
@@ -7679,6 +7694,8 @@ async def _handle_completed_item_inner(
         return
     if item_type in _TOOL_ITEM_TYPES:
         if item_type == "fileChange":
+            if forwarder_state is not None and isinstance(file_change_id := item.get("id"), str):
+                forwarder_state.pending_file_changes.pop(file_change_id, None)
             await _observe_file_change(
                 file_observer_bridge_dir if file_observer_bridge_dir is not None else bridge_dir,
                 item,
@@ -8812,7 +8829,10 @@ async def _ensure_user_message_posted(
     if codex_client is None or thread_id is None:
         return
     try:
-        response = await codex_client.request("thread/resume", {"threadId": thread_id})
+        response = await asyncio.wait_for(
+            codex_client.request("thread/resume", {"threadId": thread_id}),
+            timeout=_USER_MESSAGE_RECOVERY_TIMEOUT_SECONDS,
+        )
     except asyncio.CancelledError:
         raise
     except Exception:  # degrade to current behavior on resume failure.
@@ -8967,6 +8987,124 @@ async def _post_agent_message(
         message_id=_completed_streaming_message_id(params, item, "agentMessage"),
         source_id=source_id or _source_id(params, item),
     )
+
+
+def _note_started_file_change(
+    forwarder_state: _CodexForwarderState, params: _JsonObject, item: _JsonObject
+) -> None:
+    """
+    Remember a started file change until its approval or completion.
+
+    Its call is not posted at ``item/started``: Codex can start a file change before listing its
+    changes and stream them as ``item/fileChange/patchUpdated``, so the patch is only final once
+    Codex asks to apply it.
+
+    :param forwarder_state: Mutable forwarder state.
+    :param params: Codex ``item/started`` params.
+    :param item: The started item, e.g. ``{"type": "fileChange", "id": "call_1", "changes": []}``.
+    :returns: None.
+    """
+    item_id = item.get("id")
+    if isinstance(item_id, str) and item_id:
+        forwarder_state.pending_file_changes[item_id] = (params, item)
+
+
+def _note_file_change_patch(forwarder_state: _CodexForwarderState, params: _JsonObject) -> None:
+    """
+    Merge a streamed patch into its unfinished file change, replacing changes by path.
+
+    :param forwarder_state: Mutable forwarder state.
+    :param params: Codex ``item/fileChange/patchUpdated`` params, e.g.
+        ``{"threadId": "thr_1", "turnId": "turn_1", "itemId": "call_1", "changes": [...]}``.
+    :returns: None.
+    """
+    item_id = params.get("itemId")
+    changes = params.get("changes")
+    if not isinstance(item_id, str) or not item_id or not isinstance(changes, list):
+        return
+    started_params, item = forwarder_state.pending_file_changes.get(
+        item_id,
+        (
+            {"threadId": params.get("threadId"), "turnId": params.get("turnId")},
+            {"type": "fileChange", "id": item_id, "changes": []},
+        ),
+    )
+    previous_changes = item.get("changes")
+    by_path = {
+        change.get("path"): change
+        for change in (previous_changes if isinstance(previous_changes, list) else [])
+        if isinstance(change, dict)
+    }
+    by_path.update({change.get("path"): change for change in changes if isinstance(change, dict)})
+    forwarder_state.pending_file_changes[item_id] = (
+        started_params,
+        {**item, "changes": list(by_path.values())},
+    )
+
+
+async def _post_file_change_before_its_approval(
+    client: httpx.AsyncClient,
+    session_id: str,
+    event: CodexMessage,
+    forwarder_state: _CodexForwarderState | None,
+) -> None:
+    """
+    Post a file change's call before its approval is forwarded.
+
+    The approval names only the item, so its diff is posted to history first. A file change
+    whose start was not seen or that has listed no changes is posted at its completion instead.
+
+    :param client: HTTP client for Omnigent event posts.
+    :param session_id: Omnigent conversation id, e.g. ``"conv_abc123"``.
+    :param event: Codex ``item/fileChange/requestApproval`` request, e.g.
+        ``{"id": 7, "params": {"itemId": "call_1"}}``.
+    :param forwarder_state: Mutable forwarder state, or ``None`` in tests.
+    :returns: None.
+    """
+    params = event.get("params")
+    item_id = params.get("itemId") if isinstance(params, dict) else None
+    if forwarder_state is None or not isinstance(item_id, str):
+        return
+    pending = forwarder_state.pending_file_changes.pop(item_id, None)
+    if pending is None or not pending[1].get("changes"):
+        return
+    started_params, item = pending
+    await _post_started_tool_call(client, session_id, started_params, item, forwarder_state)
+
+
+async def _post_started_tool_call(
+    client: httpx.AsyncClient,
+    session_id: str,
+    params: _JsonObject,
+    item: _JsonObject,
+    forwarder_state: _CodexForwarderState | None,
+) -> None:
+    """
+    Post an unfinished item's function call after its turn's user message.
+
+    The live ``userMessage`` can be missed on a fresh thread, and a command or file change can be
+    the turn's first posted item, so without recovery its call would land above the request. Each
+    recovery is a ``thread/resume``, so a turn gets one try rather than one per call.
+
+    :param client: HTTP client for Omnigent event posts.
+    :param session_id: Omnigent conversation id, e.g. ``"conv_abc123"``.
+    :param params: Codex ``item/started`` params.
+    :param item: The item, e.g. ``{"type": "fileChange", "changes": [...]}``.
+    :param forwarder_state: Mutable forwarder state, or ``None`` in tests.
+    :returns: None.
+    """
+    turn_id = _turn_id_from_payload(params)
+    if (
+        forwarder_state is None
+        or not turn_id
+        or turn_id not in forwarder_state.user_message_recovery_turns
+    ):
+        if forwarder_state is not None and turn_id:
+            forwarder_state.user_message_recovery_turns.add(turn_id)
+        await _ensure_user_message_posted(client, session_id, params, forwarder_state)
+    call_id = await _post_tool_call_item(client, session_id, params, item)
+    if call_id is not None and forwarder_state is not None:
+        forwarder_state.note_tool_call_posted(call_id)
 
 
 async def _post_tool_call_item(
