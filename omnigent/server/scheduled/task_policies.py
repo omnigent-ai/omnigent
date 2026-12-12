@@ -19,6 +19,7 @@ from typing import Any, Literal
 from omnigent.entities import Conversation, ScheduledTask
 from omnigent.entities.scheduled_task import ScheduledTaskPolicy
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.runtime.policies.builder import invalidate_session_policy_specs_cache
 from omnigent.stores.conversation_store import (
     SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
@@ -89,16 +90,18 @@ async def sync_task_policies(
     def manages(policy_id: str, name: str) -> bool:
         return policy_id == task_policy_id(task_id, session_id, name)
 
+    def write() -> None:
+        if policy_store.sync_managed(session_id, wanted, manages=manages):
+            invalidate_session_policy_specs_cache(session_id)
+
     try:
-        changed = await asyncio.to_thread(
-            policy_store.sync_managed, session_id, wanted, manages=manages
-        )
+        # Joined: a cancelled caller waits for the write and its cache eviction, so a
+        # later sync of newer policies cannot be overwritten by this one.
+        await to_thread_joined(write)
     except SessionPolicyNameConflict as exc:
         raise TaskPolicyConflict(exc.name) from None
     except Exception as exc:
         raise TaskPoliciesNotSet from exc
-    if changed:
-        invalidate_session_policy_specs_cache(session_id)
 
 
 def release_policies_label(conversation_store: Any, session_id: str, task_id: str) -> bool:

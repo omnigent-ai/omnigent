@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import threading
 from typing import Any
 
 import pytest
@@ -9,6 +11,7 @@ import pytest
 from omnigent.entities import Conversation
 from omnigent.entities.scheduled_task import ScheduledTaskPolicy
 from omnigent.errors import OmnigentError
+from omnigent.server.scheduled import task_policies
 from omnigent.server.scheduled.task_policies import (
     TaskPoliciesNotSet,
     TaskPolicyConflict,
@@ -151,6 +154,43 @@ async def test_a_sync_that_fails_part_way_keeps_the_policies_the_session_had(
         await sync_task_policies(store, _TASK_ID, (changed, unstorable), session_id)
 
     assert _saved(store, session_id) == before
+
+
+async def test_a_cancelled_sync_finishes_its_write_before_a_later_sync_starts(
+    store: _CountingStore, session_id: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A run cancelled while it sets policies cannot overwrite the next sync's newer list."""
+    started, release = threading.Event(), threading.Event()
+    sync_managed = SqlAlchemyPolicyStore.sync_managed
+
+    def paused_once(policy_store: SqlAlchemyPolicyStore, *args: Any, **kwargs: Any) -> int:
+        if not started.is_set():
+            started.set()
+            assert release.wait(timeout=30)
+        return sync_managed(policy_store, *args, **kwargs)
+
+    monkeypatch.setattr(SqlAlchemyPolicyStore, "sync_managed", paused_once)
+    evicted: list[str] = []
+    monkeypatch.setattr(
+        task_policies,
+        "invalidate_session_policy_specs_cache",
+        lambda session: evicted.append(session),
+    )
+
+    older = asyncio.create_task(sync_task_policies(store, _TASK_ID, (_ASK_POLICY,), session_id))
+    assert await asyncio.to_thread(started.wait, 30)
+    older.cancel()
+    # Cancelled, it still holds its caller until the write is done.
+    done, _pending = await asyncio.wait({older}, timeout=0.3)
+    assert not done
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await older
+    assert evicted == [session_id]
+
+    await sync_task_policies(store, _TASK_ID, (_BLOCK_POLICY,), session_id)
+
+    assert set(_saved(store, session_id)) == {_BLOCK_POLICY.name}
 
 
 async def test_a_session_with_more_policies_than_a_sync_reads_is_refused_unchanged(
