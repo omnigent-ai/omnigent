@@ -141,8 +141,10 @@ a statement a full unique key fixes:
 - a per-key reduction in SQL, such as a `GROUP BY` derived table that finds each
   key's newest row, unless it reduces a `LIMIT`-capped derived table and detects
   truncation ("Conditional aggregate" under [Fix patterns](#fix-patterns));
-- a `LEFT JOIN` whose `WHERE` filters the right table (it runs as an inner join,
-  and the outer read continues until `LIMIT` rows pass that filter);
+- a `LEFT JOIN` whose `WHERE` rejects `NULL` on the right table (it runs as an
+  inner join, and the outer read continues until `LIMIT` rows pass that
+  filter); an anti-join filter such as `right.id IS NULL` keeps the outer join
+  and is judged as a `NOT EXISTS`;
 - `UNION`, `UNION ALL`, or a derived table in `FROM`, unless every branch is a
   unique-key lookup or an index seek (equality, at most one range, `ORDER BY`
   on the next index columns in one direction, no other filter, no `GROUP BY`,
@@ -192,9 +194,12 @@ column an `IN` list also filters.
 **Required:** Test existence with `select(literal(1)).where(...).limit(1)` or
 `exists()`, not `COUNT(*)` compared with zero. Do not report a count the caller
 uses as a number, or, on MySQL only, a `COUNT(*) ... FOR UPDATE` that
-deliberately locks a range. PostgreSQL rejects `FOR UPDATE` with an aggregate
-and SQLite has no row locks; there, lock the keyed rows with
-`select(key).where(...).with_for_update()` and count them in Python.
+deliberately locks a range. Elsewhere, guard a check-then-write by locking the
+owning parent row with `with_for_update()` or by a unique constraint, which
+also covers rows that do not exist yet; PostgreSQL rejects `FOR UPDATE` with
+an aggregate. SQLite ignores `with_for_update()`; there, use a session from
+`make_named_managed_session_maker(..., immediate=True)`, which starts with
+`BEGIN IMMEDIATE`.
 
 **Recommended:** A read that returns or locks more than one row, or has a
 `LIMIT`, orders by columns that, with the `WHERE`'s equality columns, contain
@@ -509,9 +514,11 @@ database JSON functions.
 
 **Recommended:** Compress serialized payloads in application code, record the
 scheme per row (a versioned envelope), and store the result in a bounded binary
-type (`BoundedBinary`, `EnvelopedText`, `EnvelopedJSON`) with the declared bound
-far below 16,383 bytes where the payload allows. `CompressedText` alone is a
-`BLOB` on MySQL and fails the rule above. Compression
+type (`BoundedBinary`, `EnvelopedText`, `EnvelopedJSON`, or
+`CompressedText(max_stored_bytes=n, bounded_binary=True)`, which is
+`VARBINARY(n)` on MySQL) with the declared bound far below 16,383 bytes where
+the payload allows. `CompressedText` without `bounded_binary=True` is a `BLOB`
+on MySQL and fails the rule above. Compression
 does not replace the byte limit.
 
 ### Data that may be encrypted
@@ -542,11 +549,11 @@ Migration PRs need the reviews in
 
 **Required:** Before dropping a column or table (`op.drop_column`,
 `op.drop_table`, or their batch forms), a merged earlier migration renamed it to
-a deprecated name, and the PR states the observation period and that no code
-uses it. A type change adds the new column, backfills it, moves readers and
-writers to it, and retires the old column through this process. Replacing a
-column inside one migration (add, copy, drop, rename) drops the original and is
-held to this rule.
+a name containing `deprecated` (such as `<name>_deprecated`), and the PR states
+the observation period and that no code uses it. A type change adds the new
+column, backfills it, moves readers and writers to it, and retires the old
+column through this process. Replacing a column inside one migration (add, copy,
+drop, rename) drops the original and is held to this rule.
 
 **Required where supported:** Make an index `INVISIBLE` before dropping it,
 observe for several days, then drop it in a later migration; on engines without
@@ -677,7 +684,9 @@ engine that rows examined stay near rows returned on a deep page.
   `select(...).where(key.in_(sorted_chunk)).order_by(key).with_for_update()`,
   then write. A batch that walks a secondary index while other paths write by
   primary key reads its keys without a lock first, then locks them with that
-  ordered read before writing.
+  ordered read, repeating the batch predicate so rows that changed in between
+  drop out, before writing. On SQLite, `with_for_update()` takes no lock; use
+  an `immediate=True` session instead.
 - **Batch jobs.** Read work keys ordered by primary key, split them into batches
   of at most 500 keys (the `IN` cap), and run a fixed number of batches at a
   time.
