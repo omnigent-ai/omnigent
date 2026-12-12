@@ -1406,18 +1406,28 @@ describe("startSpaceBridge", () => {
     expect(visibilityEvents()).toHaveLength(2);
   });
 
-  it("refuses a hidden frame's calls without reaching the server, and serves it again once shown", async () => {
+  it("refuses a parked frame's calls without reaching the server, and serves it again once shown", async () => {
+    const callRpc = vi.fn<CallRpc>().mockResolvedValue({ items: [], next_cursor: null });
+    const { port, bridge } = start({ callRpc });
+
+    bridge.setParked(true);
+    port.fromFrame(request("r1", "data.v1.list", { collection: "cards" }));
+    expect(port.responseFor("r1")).toMatchObject({ ok: false, error: { code: "UNAVAILABLE" } });
+    expect(callRpc).not.toHaveBeenCalled();
+
+    bridge.setParked(false);
+    port.fromFrame(request("r2", "data.v1.list", { collection: "cards" }));
+    await waitFor(() => expect(port.responseFor("r2")).toMatchObject({ ok: true }));
+    expect(callRpc).toHaveBeenCalledTimes(1);
+  });
+
+  it("serves a frame that is off screen but not parked, so its own reads and writes still work", async () => {
     const callRpc = vi.fn<CallRpc>().mockResolvedValue({ items: [], next_cursor: null });
     const { port, bridge } = start({ callRpc });
 
     bridge.setHidden(true);
     port.fromFrame(request("r1", "data.v1.list", { collection: "cards" }));
-    expect(port.responseFor("r1")).toMatchObject({ ok: false, error: { code: "UNAVAILABLE" } });
-    expect(callRpc).not.toHaveBeenCalled();
-
-    bridge.setHidden(false);
-    port.fromFrame(request("r2", "data.v1.list", { collection: "cards" }));
-    await waitFor(() => expect(port.responseFor("r2")).toMatchObject({ ok: true }));
+    await waitFor(() => expect(port.responseFor("r1")).toMatchObject({ ok: true }));
     expect(callRpc).toHaveBeenCalledTimes(1);
   });
 

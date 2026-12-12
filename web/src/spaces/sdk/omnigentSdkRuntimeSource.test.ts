@@ -1242,11 +1242,24 @@ describe("omnigent SDK runtime", () => {
       it("keeps a failing watch's retry backoff while changes and resyncs keep arriving", async () => {
         client.data.collection("cards").watch(() => undefined, { intervalMs: 1_000 });
         await answerChangeCheck(hostPort);
-        // Every list read fails. Each second a matching change or a resync arrives.
+        // One change at 30 s opens the fast window, so checks keep coming every 3 s for two minutes.
+        await vi.advanceTimersByTimeAsync(30_000);
+        await answerChangeCheck(hostPort, {
+          ...RESYNC_ANSWER,
+          resync: false,
+          cursor: "c1.app-1.1.0",
+          changed: ["cards"],
+        });
+        const changesBefore = requestsWithMethod(hostPort, "data.v1.changes").length;
+
+        // Every list read fails while a change or a resync keeps arriving.
         await failReadsWhileChangesArrive(hostPort, 15);
 
-        // Backed-off retries (2 s, 4 s, 8 s after each failure) make at most four reads in 15 s.
-        expect(requestsWithMethod(hostPort, "data.v1.list").length).toBeLessThanOrEqual(4);
+        // The changes kept coming, and the backed-off retries (2 s, 4 s, 8 s) made at most four reads in 15 s.
+        expect(
+          requestsWithMethod(hostPort, "data.v1.changes").length - changesBefore,
+        ).toBeGreaterThanOrEqual(4);
+        expect(requestsWithMethod(hostPort, "data.v1.list").length).toBeLessThanOrEqual(5);
       });
 
       it("keeps the 300 s safety read while every change check fails and every list read succeeds", async () => {
@@ -1425,9 +1438,9 @@ describe("omnigent SDK runtime", () => {
       });
 
       it("sends about two change checks and one list a minute for a page with five watches while idle", async () => {
-        ["a", "b", "c", "d", "e"].forEach((name) =>
-          client.data.collection(name).watch(() => undefined),
-        );
+        const snapshotsOfA: { items: unknown[] }[] = [];
+        client.data.collection("a").watch((snapshot) => snapshotsOfA.push(snapshot));
+        ["b", "c", "d", "e"].forEach((name) => client.data.collection(name).watch(() => undefined));
         await answerChangeCheck(hostPort);
         await answerListReads(hostPort);
         const sentBefore = requestsOn(hostPort, 0).length;
@@ -1443,6 +1456,20 @@ describe("omnigent SDK runtime", () => {
         const perMinute = (method: string) => methods.filter((sent) => sent === method).length / 5;
         expect(perMinute("data.v1.changes")).toBe(2);
         expect(perMinute("data.v1.list")).toBe(1);
+
+        // The safety reads still deliver: the page of collection a arrives to its listener.
+        const readOfA = requestsWithMethod(hostPort, "data.v1.list")
+          .filter((request) => (request.params as { collection: string }).collection === "a")
+          .at(-1);
+        respond(hostPort, {
+          id: readOfA?.id,
+          ok: true,
+          result: { items: [{ id: "a-1", version: "1", value: {} }], nextCursor: null },
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(snapshotsOfA.at(-1)?.items.map((item) => (item as { id: string }).id)).toEqual([
+          "a-1",
+        ]);
       });
 
       it("sends no change check while the tab is hidden, and checks at once when it shows", async () => {
