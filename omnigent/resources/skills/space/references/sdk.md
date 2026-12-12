@@ -400,15 +400,16 @@ export type SpaceWireErrorCode = SpaceErrorCode | (string & Record<never, never>
   snapshot on each reconnect is what reconciles a change whose notice was lost. If push drops or is not
   supported, the checks resume at their usual cadence and each watch re-reads at least every 5 minutes. Nothing
   changes for your code.
-- **Optimistic writes.** A `create`, `replace` or `delete` from this page shows in each watch of its collection
-  before the server answers. A new record is not in `items` until the server answers: it is in the snapshot's
-  `pending` list, with its `value` and an `id`: the caller's `id` when the create passed one, otherwise a temporary `id` that starts with `pending-`. `items` holds settled records
-  only, so every entry in it has a `version` and metadata. A `replace` or `delete` of a pending record waits for
-  the create and goes out with the server's `id` and version; any `ifVersion` you pass is ignored, and writes to
-  it run one after another, updating its `pending` entry until the create answers. If the create fails, its
-  `pending` entry is removed, the queued writes fail with the same error, and the watch re-reads. Pages that want
-  creates to show at once render `pending`; the others see a create once the server answers. These entries live
-  only in the page, never in the cache.
+- **Optimistic writes.** A `create` shows at once in each watch of its collection: it is in the snapshot's `pending`
+  list, with its `value` and an `id`. The `id` is the caller's when the create passed one; otherwise it is a
+  temporary `id` that starts with `pending-`. A created record moves into `items` when the server answers, and a
+  failed create leaves `pending` and makes the watch re-read. `items` holds settled records only, so every entry
+  in it has a `version` and metadata. A `replace` or `delete` of a settled record shows at once in `items` and
+  rolls back if the server refuses it. A `replace` or `delete` of a record whose create has not been answered does
+  not show at once: it waits for the create, then sends with the server's `id` and version, and fails with the
+  create's error if the create fails. Any `ifVersion` you pass is ignored in that case. Pages that want creates to
+  show at once render `pending`; the others see a create once the server answers. These entries live only in the
+  page, never in the cache.
 - **Writes.** `replace` replaces the whole value, it does not merge. `ifVersion` is the record's `version`; a
   stale one fails with `CONFLICT`. Mutations are never `retryable`. To retry a write whose outcome is unknown
   (`DEADLINE_EXCEEDED`, or `UNAVAILABLE`), pass `idempotencyKey: error.operationId`: the server returns the
