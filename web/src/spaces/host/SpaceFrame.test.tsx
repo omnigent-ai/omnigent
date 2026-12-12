@@ -60,6 +60,14 @@ import * as sessionsApi from "@/lib/sessionsApi";
 import { ApiError } from "@/lib/apiError";
 import * as projectsApi from "@/lib/projectsApi";
 import type * as spaceTickets from "./spaceTickets";
+import { subscribeSpacePush } from "./spacePushSocket";
+import type * as spacePushSocket from "./spacePushSocket";
+
+// The real subscription runs unless a test reads the listener the frame hands it.
+vi.mock("./spacePushSocket", async (importActual) => {
+  const actual = await importActual<typeof spacePushSocket>();
+  return { ...actual, subscribeSpacePush: vi.fn(actual.subscribeSpacePush) };
+});
 
 // The frame's ticket reads go to this spy, so a test sees which project and viewer they were for.
 const ticketRead = vi.hoisted(() =>
@@ -3318,5 +3326,43 @@ describe("frame error reports and open timing", () => {
     report(frame, { category: "script_error", detail: "TypeError" });
 
     expect(reported()).not.toHaveBeenCalled();
+  });
+});
+
+describe("space push", () => {
+  it("relays live state and pushed changes from the subscription to the frame's port", () => {
+    const { frame } = renderFrame();
+    const frameWindow = frame().contentWindow as Window;
+    vi.spyOn(frameWindow, "postMessage").mockImplementation(() => {});
+    const { frameId, nonce } = mountOf(frame());
+    greet(frameWindow, { type: SPACE_HELLO_MESSAGE_TYPE, frameId, nonce });
+    const port = (FakeMessageChannel.created.at(-1) as FakeMessageChannel).port1;
+    const subscribed = vi.mocked(subscribeSpacePush).mock.calls.at(-1);
+    expect(subscribed?.[0]).toBe("app-1");
+    const listener = subscribed?.[2];
+    if (!listener) throw new Error("the frame did not subscribe to push");
+
+    act(() => listener.onLive(true));
+    expect(port.postMessage).toHaveBeenLastCalledWith(
+      expect.objectContaining({ event: "space.push", live: true }),
+    );
+
+    const entries = { cards: [{ id: "a", version: "2", deleted: false }] };
+    act(() =>
+      listener.onFrame({ kind: "changed", scope: "shared", cursor: "c2", changed: entries }),
+    );
+    expect(port.postMessage).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        event: "space.changes",
+        changed: ["cards"],
+        resync: false,
+        entries,
+      }),
+    );
+
+    act(() => listener.onFrame({ kind: "resync" }));
+    expect(port.postMessage).toHaveBeenLastCalledWith(
+      expect.objectContaining({ event: "space.changes", changed: [], resync: true }),
+    );
   });
 });

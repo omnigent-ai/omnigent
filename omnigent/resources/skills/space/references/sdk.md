@@ -392,9 +392,10 @@ export type SpaceWireErrorCode = SpaceErrorCode | (string & Record<never, never>
   drops, the checks resume at their usual cadence. Nothing changes for your code.
 - **Optimistic writes.** A `create`, `replace` or `delete` from this page shows in each watch of its collection
   before the server answers. A created record first has a temporary `id` that starts with `pending-` and a `null`
-  `version`, so do not pass that `version` as `ifVersion` before the write settles. On success the server's record
-  replaces the temporary one. On failure the view rolls back and the watch re-reads. These entries live only in
-  the page, never in the cache.
+  `version`. A `replace` or `delete` of that record waits for the create and goes out with the server's `id` and
+  version; any `ifVersion` you pass is ignored, and writes to it run one after another. If the create fails, those
+  writes fail with the same error. On success the server's record replaces the temporary one. On failure the view
+  rolls back and the watch re-reads. These entries live only in the page, never in the cache.
 - **Writes.** `replace` replaces the whole value, it does not merge. `ifVersion` is the record's `version`; a
   stale one fails with `CONFLICT`. Mutations are never `retryable`. To retry a write whose outcome is unknown
   (`DEADLINE_EXCEEDED`, or `UNAVAILABLE`), pass `idempotencyKey: error.operationId`: the server returns the

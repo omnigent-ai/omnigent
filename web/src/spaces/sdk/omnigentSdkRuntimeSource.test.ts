@@ -1014,6 +1014,96 @@ describe("omnigent SDK runtime", () => {
       expect(settled.map((item) => item.id)).toEqual(["card-9", "a"]);
     });
 
+    const lastRequest = (method: string) => {
+      const sent = requestsWithMethod(hostPort, method);
+      const request = sent.at(-1);
+      if (!request) throw new Error(`no ${method} request`);
+      return request;
+    };
+    const answerLast = (method: string, response: Record<string, unknown>) =>
+      respond(hostPort, { id: lastRequest(method).id, ...response });
+
+    it("queues a replace on a pending create and sends it with the created record's ID and version", async () => {
+      await pushEvent({ event: "space.push", live: true });
+      client.data.collection("cards").watch((snapshot) => snapshots.push(snapshot));
+      answerLatestList([{ id: "a", value: {}, version: "1" }]);
+      await vi.advanceTimersByTimeAsync(0);
+
+      const created = client.data.collection("cards").create({ title: "New" });
+      const pendingId = snapshots.at(-1)?.items[0]?.id ?? "";
+      const replaced = client.data.collection("cards").replace(pendingId, { title: "Edited" });
+      const outcomes = Promise.allSettled([created, replaced]);
+      expect(requestsWithMethod(hostPort, "data.v1.replace")).toHaveLength(0);
+
+      answerLast("data.v1.create", {
+        ok: true,
+        result: { id: "card-9", version: "1", value: { title: "New" } },
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(requestsWithMethod(hostPort, "data.v1.replace")).toHaveLength(1);
+      expect(lastRequest("data.v1.replace").params).toMatchObject({
+        id: "card-9",
+        ifVersion: "1",
+        value: { title: "Edited" },
+      });
+
+      answerLast("data.v1.replace", {
+        ok: true,
+        result: { id: "card-9", version: "2", value: { title: "Edited" } },
+      });
+      await outcomes;
+      expect(snapshots.at(-1)?.items.map((item) => [item.id, item.version])).toEqual([
+        ["card-9", "2"],
+        ["a", "1"],
+      ]);
+    });
+
+    it("queues a delete behind a replace on the same pending create, one write at a time", async () => {
+      await pushEvent({ event: "space.push", live: true });
+      client.data.collection("cards").watch((snapshot) => snapshots.push(snapshot));
+      answerLatestList([{ id: "a", value: {}, version: "1" }]);
+      await vi.advanceTimersByTimeAsync(0);
+
+      const created = client.data.collection("cards").create({ title: "New" });
+      const pendingId = snapshots.at(-1)?.items[0]?.id ?? "";
+      const replaced = client.data.collection("cards").replace(pendingId, { title: "Edited" });
+      const deleted = client.data.collection("cards").delete(pendingId);
+      const outcomes = Promise.allSettled([created, replaced, deleted]);
+
+      answerLast("data.v1.create", { ok: true, result: { id: "card-9", version: "1", value: {} } });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(requestsWithMethod(hostPort, "data.v1.delete")).toHaveLength(0);
+
+      answerLast("data.v1.replace", {
+        ok: true,
+        result: { id: "card-9", version: "2", value: {} },
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(lastRequest("data.v1.delete").params).toMatchObject({ id: "card-9", ifVersion: "2" });
+
+      answerLast("data.v1.delete", { ok: true, result: { id: "card-9", version: "2" } });
+      await outcomes;
+      expect(snapshots.at(-1)?.items.map((item) => item.id)).toEqual(["a"]);
+    });
+
+    it("fails queued writes with the create's error, sends none, and rolls them back", async () => {
+      await pushEvent({ event: "space.push", live: true });
+      client.data.collection("cards").watch((snapshot) => snapshots.push(snapshot));
+      answerLatestList([{ id: "a", value: {}, version: "1" }]);
+      await vi.advanceTimersByTimeAsync(0);
+
+      const created = client.data.collection("cards").create({ title: "New" });
+      const pendingId = snapshots.at(-1)?.items[0]?.id ?? "";
+      const replaced = client.data.collection("cards").replace(pendingId, { title: "Edited" });
+      const outcomes = Promise.allSettled([created, replaced]);
+
+      answerLast("data.v1.create", { ok: false, error: { code: "CONFLICT", message: "taken" } });
+      const settled = await outcomes;
+      expect(settled.map((result) => result.status)).toEqual(["rejected", "rejected"]);
+      expect(requestsWithMethod(hostPort, "data.v1.replace")).toHaveLength(0);
+      expect(snapshots.at(-1)?.items.map((item) => item.id)).toEqual(["a"]);
+    });
+
     it("rolls a failed write back and re-reads its collection", async () => {
       await pushEvent({ event: "space.push", live: true });
       client.data.collection("cards").watch((snapshot) => snapshots.push(snapshot));
