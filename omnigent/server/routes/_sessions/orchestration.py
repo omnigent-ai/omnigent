@@ -13672,6 +13672,14 @@ def _spec_leaves_permission_mode_open(spec: AgentSpec | None) -> bool:
     return not any(key in spec.executor.config for key in _SPEC_PERMISSION_MODE_KEYS)
 
 
+def _factory_project_active(factory: Any, project_id: str | None) -> bool:
+    """Whether *project_id* is a project with Factory active, as the Factory routes check it."""
+    if factory is None or project_id is None or not factory.may_be_enabled():
+        return False
+    project = factory.project(project_id)
+    return project is not None and factory.project_active(project)
+
+
 def _creator_permission_launch_options(
     creator: Conversation,
     body: SessionCreateInput,
@@ -14575,6 +14583,7 @@ async def _create_session_from_existing_agent(
     # Inherit the creator's mode only when the request, automation and readable spec
     # select none.
     creator_permission_labels: dict[str, str] = {}
+    inherits_factory_mode = False
     if (
         inherits_modes
         and needs_launch_args_from_spec
@@ -14593,14 +14602,15 @@ async def _create_session_from_existing_agent(
         )
         if creator_launch_options is not None:
             validated_launch_args, creator_permission_labels = creator_launch_options
+            # A creator's mode is refused to a child only in a Factory project, as roles are.
+            inherits_factory_mode = await asyncio.to_thread(
+                _factory_project_active, factory, created_by.project_id
+            )
 
-    # No Factory role's session, the Lead's included, runs in a mode that skips
-    # approval, even when the owner asks for it in person. Auto is as hands-off as a
-    # role's session gets.
+    # No Factory role's session, the Lead's included, and no Factory child that inherits
+    # its creator's mode runs in a mode that skips approval, even when the owner asks for
+    # it in person. Auto is as hands-off as a role's session gets.
     if approval_required:
-        from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
-        from omnigent.server.scheduled.fire import launch_args_skip_approval
-
         role_spec = sub_spec if sub_spec is not None else own_spec
         if (
             body.permission_mode is None
@@ -14613,6 +14623,10 @@ async def _create_session_from_existing_agent(
                 from omnigent.factory.role_launch import role_permission_args
 
                 validated_launch_args = role_permission_args(selected_harness, stored_mode)
+
+    if approval_required or inherits_factory_mode:
+        from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
+        from omnigent.server.scheduled.fire import launch_args_skip_approval
 
         modes = {body.permission_mode, *automation_permission_labels.values()}
         modes |= set(creator_permission_labels.values())
