@@ -47,9 +47,11 @@ import secrets
 import select
 import selectors
 import shlex
+import signal
 import socket
 import socketserver
 import stat
+import subprocess
 import sys
 import tempfile
 import threading
@@ -5979,6 +5981,142 @@ def kill_session(
         for marker in markers:
             marker.unlink(missing_ok=True)
         raise
+
+
+# A Claude Code Bash-tool shell sources Claude's shell snapshot first, which is
+# how its process group is told apart from Claude's own and its MCP servers'.
+_CLAUDE_BASH_SHELL_MARKER = "/.claude/shell-snapshots/"
+# How long background shells get to exit on SIGTERM before SIGKILL.
+_BACKGROUND_STOP_GRACE_S = 3.0
+_BACKGROUND_STOP_KILL_WAIT_S = 1.0
+_BACKGROUND_COMMAND_MAX_CHARS = 200
+
+
+@dataclass(frozen=True)
+class BackgroundStopReport:
+    """What :func:`stop_background_shells` ended, by command, and what it couldn't."""
+
+    stopped: list[str]
+    remaining: list[str]
+
+
+def _group_alive(pgid: int) -> bool:
+    """Whether a process group still has a member that isn't a zombie awaiting its parent."""
+    import psutil
+
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        # macOS answers EPERM for a group left with only zombies.
+        pass
+    for member in psutil.process_iter():
+        try:
+            if os.getpgid(member.pid) == pgid and member.status() != psutil.STATUS_ZOMBIE:
+                return True
+        except (psutil.Error, ProcessLookupError):
+            continue
+    return False
+
+
+def _shell_command(leader: Any) -> str:
+    """The command a Bash-tool shell is running, else a generic name."""
+    import psutil
+
+    try:
+        for child in leader.children():
+            words = child.cmdline()
+            if words and os.getpgid(child.pid) == leader.pid:
+                return " ".join(words)[:_BACKGROUND_COMMAND_MAX_CHARS]
+    except (psutil.Error, ProcessLookupError):
+        pass
+    return "background shell"
+
+
+def _pane_pid(socket_path: str, tmux_target: str) -> int | None:
+    """The process tmux runs in the Claude pane, or ``None`` when there is none."""
+    try:
+        proc = subprocess.run(
+            ["tmux", "-S", socket_path, "display-message", "-p", "-t", tmux_target, "#{pane_pid}"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=_TMUX_SEND_TIMEOUT_S,
+        )
+    except (subprocess.SubprocessError, OSError):
+        return None
+    fields = proc.stdout.split() if proc.returncode == 0 else []
+    return int(fields[0]) if fields and fields[0].isdigit() else None
+
+
+def stop_background_shells(
+    bridge_dir: Path,
+    *,
+    grace_s: float = _BACKGROUND_STOP_GRACE_S,
+) -> BackgroundStopReport:
+    """
+    End the Bash-tool shells Claude left running under its pane.
+
+    Claude starts each background shell in its own process group, so killing
+    the tmux session leaves them running. This SIGTERMs each one's group,
+    SIGKILLs any still there after *grace_s*, and reports what is left.
+
+    :param bridge_dir: Bridge directory of the Claude session.
+    :returns: The commands stopped and any still running.
+    """
+    import psutil
+
+    if IS_WINDOWS:
+        return BackgroundStopReport([], [])
+    info = read_tmux_target(bridge_dir)
+    pane_pid = None if info is None else _pane_pid(info["socket_path"], info["tmux_target"])
+    if pane_pid is None:
+        return BackgroundStopReport([], [])
+    groups: dict[int, str] = {}
+    try:
+        pane = psutil.Process(pane_pid)
+        # The pane and Claude itself, its direct child, are never targets.
+        spared = {os.getpgid(pane_pid)} | {os.getpgid(child.pid) for child in pane.children()}
+        for descendant in pane.children(recursive=True):
+            try:
+                pgid = os.getpgid(descendant.pid)
+                if pgid in spared or _CLAUDE_BASH_SHELL_MARKER not in " ".join(
+                    descendant.cmdline()
+                ):
+                    continue
+                groups.setdefault(pgid, _shell_command(descendant))
+                # A shell's command may start processes in groups of their own.
+                for started in descendant.children(recursive=True):
+                    with contextlib.suppress(psutil.Error, ProcessLookupError):
+                        started_pgid = os.getpgid(started.pid)
+                        if started_pgid not in groups:
+                            groups[started_pgid] = " ".join(started.cmdline())[
+                                :_BACKGROUND_COMMAND_MAX_CHARS
+                            ]
+            except (psutil.Error, ProcessLookupError):
+                continue
+    except (psutil.Error, ProcessLookupError):
+        return BackgroundStopReport([], [])
+    for signum, wait_s in (
+        (signal.SIGTERM, grace_s),
+        (signal.SIGKILL, _BACKGROUND_STOP_KILL_WAIT_S),
+    ):
+        alive = [pgid for pgid in groups if _group_alive(pgid)]
+        for pgid in alive:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(pgid, signum)
+        deadline = time.monotonic() + wait_s
+        while alive and time.monotonic() < deadline:
+            time.sleep(0.05)
+            alive = [pgid for pgid in alive if _group_alive(pgid)]
+        if not alive:
+            break
+    remaining = {pgid for pgid in groups if _group_alive(pgid)}
+    return BackgroundStopReport(
+        stopped=[command for pgid, command in groups.items() if pgid not in remaining],
+        remaining=[groups[pgid] for pgid in remaining],
+    )
 
 
 def pane_closed_by_omnigent(private_dir: Path) -> bool:

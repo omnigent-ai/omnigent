@@ -667,6 +667,11 @@ async def test_claude_stop_is_idempotent_without_advertised_tmux(
     monkeypatch.setattr(interrupt_mod, "_claude_native_bridge_id_for_session", _fake_bridge_id)
     monkeypatch.setattr(claude_bridge, "bridge_dir_for_bridge_id", lambda bridge_id: bridge_id)
     monkeypatch.setattr(claude_bridge, "kill_session", _absent)
+    monkeypatch.setattr(
+        claude_bridge,
+        "stop_background_shells",
+        lambda _d: claude_bridge.BackgroundStopReport([], []),
+    )
 
     runner, captured = _make_runner()
     resp = await runner.stop("claude-native", "conv_cn")
@@ -697,6 +702,11 @@ async def test_claude_stop_kill_failure_returns_503_without_idle(
     monkeypatch.setattr(interrupt_mod, "_claude_native_bridge_id_for_session", _fake_bridge_id)
     monkeypatch.setattr(claude_bridge, "bridge_dir_for_bridge_id", lambda bridge_id: bridge_id)
     monkeypatch.setattr(claude_bridge, "kill_session", _boom)
+    monkeypatch.setattr(
+        claude_bridge,
+        "stop_background_shells",
+        lambda _d: claude_bridge.BackgroundStopReport([], []),
+    )
 
     runner, captured = _make_runner()
     resp = await runner.stop("claude-native", "conv_cn")
@@ -705,6 +715,43 @@ async def test_claude_stop_kill_failure_returns_503_without_idle(
     assert json.loads(bytes(resp.body))["error"] == "claude_native_stop_failed"
     assert captured["wakes"] == []
     assert [e for _, e in captured["published"] if e.get("status") == "idle"] == []
+
+
+@pytest.mark.asyncio
+async def test_claude_stop_ends_background_shells_before_the_pane(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Background shells outlive a killed pane, so they go first; the log says what ended."""
+    import omnigent.harnesses.claude_native.bridge as claude_bridge
+    from omnigent.runner.native import interrupt as interrupt_mod
+
+    async def _fake_bridge_id(*, server_client: Any, session_id: str) -> str:
+        del server_client, session_id
+        return "bridge123"
+
+    order: list[str] = []
+
+    def _stop_shells(bridge_dir: Any) -> Any:
+        order.append(f"shells {bridge_dir}")
+        return claude_bridge.BackgroundStopReport(stopped=["sleep 600"], remaining=["stuck"])
+
+    def _kill(bridge_dir: Any, *, timeout_s: float) -> None:
+        order.append(f"pane {bridge_dir}")
+
+    monkeypatch.setattr(interrupt_mod, "_claude_native_bridge_id_for_session", _fake_bridge_id)
+    monkeypatch.setattr(claude_bridge, "bridge_dir_for_bridge_id", lambda bridge_id: bridge_id)
+    monkeypatch.setattr(claude_bridge, "stop_background_shells", _stop_shells)
+    monkeypatch.setattr(claude_bridge, "kill_session", _kill)
+
+    runner, _captured = _make_runner()
+    with caplog.at_level(logging.INFO):
+        resp = await runner.stop("claude-native", "conv_cn")
+
+    assert order == ["shells bridge123", "pane bridge123"]
+    assert resp is not None and resp.status_code == 204
+    messages = [r.getMessage() for r in caplog.records]
+    assert "claude-native stop: ended 1 background shell(s) for conv_cn" in messages
+    assert "claude-native stop: 1 background shell(s) for conv_cn survived SIGKILL" in messages
 
 
 @pytest.mark.asyncio

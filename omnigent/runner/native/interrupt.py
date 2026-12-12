@@ -33,6 +33,7 @@ import importlib
 import logging
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
 import httpx
@@ -668,6 +669,7 @@ class NativeInterruptRunner:
             TmuxSessionNotAdvertised,
             bridge_dir_for_bridge_id,
             kill_session,
+            stop_background_shells,
         )
 
         bridge_id = await _claude_native_bridge_id_for_session(
@@ -675,6 +677,8 @@ class NativeInterruptRunner:
             session_id=conv_id,
         )
         bridge_dir = bridge_dir_for_bridge_id(bridge_id)
+        # Before the pane goes: Claude's background shells outlive it otherwise.
+        background = await asyncio.to_thread(stop_background_shells, Path(bridge_dir))
         try:
             await asyncio.to_thread(kill_session, bridge_dir, timeout_s=1.0)
         except TmuxSessionNotAdvertised:
@@ -706,6 +710,18 @@ class NativeInterruptRunner:
                 "not confirmed; session=%s reason=%s",
                 conv_id,
                 delivery_ack.reason,
+            )
+        if background.stopped:
+            self._logger.info(
+                "claude-native stop: ended %d background shell(s) for %s",
+                len(background.stopped),
+                conv_id,
+            )
+        if background.remaining:
+            self._logger.warning(
+                "claude-native stop: %d background shell(s) for %s survived SIGKILL",
+                len(background.remaining),
+                conv_id,
             )
         return Response(status_code=204)
 
