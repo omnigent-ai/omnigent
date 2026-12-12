@@ -1377,10 +1377,12 @@ async def test_status_not_idle_while_tools_running(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("goal", [False, True], ids=["ordinary", "goal"])
 async def test_status_failed_on_error_planner_close(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     patched_discovery: None,
+    goal: bool,
 ) -> None:
     """A turn that ends in a terminal-ERROR planner closes as FAILED (not idle).
 
@@ -1391,6 +1393,8 @@ async def test_status_failed_on_error_planner_close(
     message item.
     """
     user = _load("user_input")
+    if goal:
+        user["userInput"]["items"] = [{"item": {"slashCommand": {"info": {"name": "goal"}}}}]
     error_planner = _load("planner_response_text")
     error_planner["status"] = "CORTEX_STEP_STATUS_ERROR"
     # No closing text — prove the close is from the ERROR-terminal rule.
@@ -2409,6 +2413,92 @@ async def test_stream_status_running_then_idle(
     # so the web UI renders the user turn ABOVE the reply (#1155).
     assert sink.item_types() == ["message", "message"]
     assert sink.message_roles() == ["user", "assistant"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", ["stream", "poll", "fallback", "reply-retry"])
+async def test_goal_replies_stay_open_until_native_idle(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    patched_discovery: None,
+    transport: str,
+) -> None:
+    user = _load("user_input")
+    user["userInput"].pop("userConfig", None)
+    user["userInput"]["items"] = [{"item": {"slashCommand": {"info": {"name": "goal"}}}}]
+    intermediate = _done_planner("First reply", step_index=1)
+    final = _done_planner("Final reply", step_index=3)
+    native_idle = False
+    final_post_failed = False
+
+    class GoalSink(_PostSink):
+        async def __call__(self, **kwargs: Any) -> httpx.Response:
+            nonlocal final_post_failed
+            data = kwargs["payload"]["data"].get("item_data", {})
+            if (
+                transport == "reply-retry"
+                and not final_post_failed
+                and data.get("role") == "assistant"
+                and data["content"][0]["text"] == "Final reply"
+            ):
+                final_post_failed = True
+                return httpx.Response(503)
+            return await super().__call__(**kwargs)
+
+    sink = GoalSink()
+
+    def summaries(_port: int) -> dict[str, object]:
+        status = "CASCADE_RUN_STATUS_IDLE" if native_idle else "CASCADE_RUN_STATUS_RUNNING"
+        return {"trajectorySummaries": {_CASCADE_ID: {"status": status}}}
+
+    poll_count = 0
+
+    def steps(_port: int, _cascade_id: str) -> list[dict[str, object]]:
+        nonlocal poll_count, native_idle
+        poll_count += 1
+        if not native_idle and poll_count == 1:
+            return [user, intermediate]
+        if not native_idle:
+            assert sink.statuses() == ["running"]
+            assert sink.message_roles() == ["user", "assistant"]
+            native_idle = True
+        return [user, intermediate, final]
+
+    async def stream(_port: int, _cascade_id: str) -> AsyncIterator[dict[str, object]]:
+        nonlocal native_idle
+        if transport == "poll":
+            raise httpx.ConnectError("stream unavailable")
+        yield _frame([user, intermediate])
+        assert sink.statuses() == ["running"]
+        assert sink.message_roles() == ["user", "assistant"]
+        if transport == "fallback":
+            raise httpx.ConnectError("stream disconnected during continuation")
+        yield {"status": "CASCADE_RUN_STATUS_IDLE", "fullyIdle": False}
+        assert sink.statuses() == ["running"]
+        native_idle = True
+        yield {"status": "CASCADE_RUN_STATUS_IDLE", "fullyIdle": True}
+        yield {"status": "CASCADE_RUN_STATUS_IDLE", "fullyIdle": True}
+        raise httpx.ConnectError("stream disconnected after idle")
+
+    monkeypatch.setattr(reader, "get_all_cascade_trajectories", summaries)
+    await _run_stream(
+        bridge_dir=_bridge_dir(tmp_path),
+        sink=sink,
+        stream=stream,
+        poll_steps=steps,
+        monkeypatch=monkeypatch,
+        iterations=6,
+    )
+
+    timeline = []
+    for event_type, data in sink.posts:
+        if event_type == "external_session_status":
+            timeline.append(data["status"])
+        elif event_type == "external_conversation_item":
+            item = cast(dict[str, Any], data["item_data"])
+            if item["role"] == "assistant":
+                timeline.append(item["content"][0]["text"])
+    assert timeline == ["running", "First reply", "Final reply", "idle"]
 
 
 # ---------------------------------------------------------------------------
@@ -5705,4 +5795,4 @@ async def test_subagent_idle_check_failure_keeps_mirroring(
         raise httpx.ConnectError("agy went away")
 
     monkeypatch.setattr(reader, "get_all_cascade_trajectories", _raise)
-    assert await reader._subagent_cascade_is_idle(4242, "child-aaa") is False
+    assert await reader._cascade_reports_idle(4242, "child-aaa") is False
