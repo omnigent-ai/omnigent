@@ -1004,3 +1004,17 @@ def test_a_link_flip_that_fails_after_the_stop_still_starts_the_old_host(
     assert links(system.config) == ("a", "z")
     assert system.host_pid is not None and system.host_release == "a" * 12
     assert dogfood.read_state(system.config)["last_update"]["result"] == "rolled back"
+
+
+@pytest.mark.parametrize(
+    ("remote", "refused"),
+    [
+        ("ssh://git@git.example.com/omnigent.git", False),
+        ("git@git.example.com:omnigent.git", False),
+        ("https://git.example.com/omnigent.git", False),
+        ("https://tok-only@git.example.com/omnigent.git", True),
+        ("ssh://builder:tok-pass@git.example.com/omnigent.git", True),
+    ],
+)
+def test_only_remotes_that_carry_a_secret_count_as_credentials(remote, refused) -> None:
+    assert dogfood.remote_has_credentials(remote) is refused

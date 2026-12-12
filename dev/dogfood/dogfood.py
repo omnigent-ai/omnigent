@@ -395,6 +395,20 @@ def releases_to_prune(
 CREDENTIAL_IN_URL = re.compile(r"(://)[^/@\s]+@")
 
 
+URL_USERINFO = re.compile(r"^(?P<scheme>[A-Za-z][A-Za-z0-9+.-]*)://(?P<userinfo>[^/@\s]+)@")
+
+
+def remote_has_credentials(url: str) -> bool:
+    """A password in the URL, or any userinfo over http(s), where it is a token.
+
+    ``ssh://git@host/repo`` names only the ssh user, so it doesn't count.
+    """
+    found = URL_USERINFO.match(url)
+    if found is None:
+        return False
+    return ":" in found["userinfo"] or found["scheme"].lower() in {"http", "https"}
+
+
 def redact(text: str) -> str:
     """Hide ``user:password@`` in URLs, e.g. a package index passed as an argument."""
     return CREDENTIAL_IN_URL.sub(r"\1***@", text)
@@ -979,7 +993,7 @@ def setup_preflight(config: Config, environ: Mapping[str, str]) -> None:
     """Check everything setup needs before it changes anything."""
     if not config.server:
         raise DogfoodError("Set OMNIGENT_DOGFOOD_SERVER to your Omnigent server URL.")
-    if CREDENTIAL_IN_URL.search(config.remote):
+    if remote_has_credentials(config.remote):
         # git would keep it in repo/.git/config, outside any file dogfood keeps private.
         raise DogfoodError(
             "OMNIGENT_DOGFOOD_REMOTE contains credentials, which git would store in the\n"
