@@ -17,7 +17,7 @@ Outdated, until the new ones load, its file filters stay across Overview and Bac
 rail gathers its toolbar's filters and view toggles into Diff options. With
 ``pull_requests_v2`` off, the same host's session shows the classic page in the tabs sidebar,
 and a checkout with no remote says so there instead of pointing at sign-in. On a server with
-sidebar v2 and Pull Requests v2 off, ⌘K's UI flag overrides turn each on, with floating panes,
+sidebar v2 and Pull Requests v2 off, ⌘K's UI flag overrides turn each on, with sharp corners,
 and Automatic turns them off again.
 
 All pull requests in a PR tab opened from a chat link steps that same tab to the list.
@@ -1838,11 +1838,11 @@ def test_ui_flag_overrides_turn_on_the_tabs_sidebar_and_the_new_pull_request_pag
         expect(tabs).to_have_count(0)
         expect(floating).to_have_count(0)
 
-        # Workspace sidebar v2 brings its floating panes; Pull Requests v2 is still off.
+        # Workspace sidebar v2 keeps sharp corners; Pull Requests v2 is still off.
         _override_ui_flag(page, "Workspace sidebar v2", "On")
         sidebar = _open_pull_requests_app(page)
         expect(tabs).to_be_visible()
-        expect(floating).to_have_count(1)
+        expect(floating).to_have_count(0)
         classic_list = sidebar.get_by_role("list", name="Pull requests")
         expect(classic_list.get_by_role("button", name=name, exact=True)).to_be_visible(
             timeout=60_000
