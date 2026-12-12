@@ -1927,7 +1927,9 @@ class SqlAlchemyConversationStore(ConversationStore):
         Unlike :meth:`get_conversation`, this skips the labels and every other
         metadata column, including the session state, which can grow.
         """
-        with self._conv_session("select_conversation_placement") as session:
+        # As in get_conversation, one pool checkout serves both reads when the metadata,
+        # which can live on another engine, shares this one.
+        with shared_read_scope(), self._conv_session("select_conversation_placement") as session:
             row = session.execute(
                 select(
                     SqlConversation.id,
@@ -1939,16 +1941,15 @@ class SqlAlchemyConversationStore(ConversationStore):
                     SqlConversation.id == conversation_id,
                 )
             ).first()
-        if row is None:
-            return None
-        # The metadata can live on another engine, so its one column is a read of its own.
-        with self._session("select_conversation_side_chat_parent") as meta_session:
-            side_chat_parent_id = meta_session.scalar(
-                select(SqlConversationMetadata.side_chat_parent_id).where(
-                    SqlConversationMetadata.workspace_id == current_workspace_id(),
-                    SqlConversationMetadata.id == conversation_id,
+            if row is None:
+                return None
+            with self._session("select_conversation_side_chat_parent") as meta_session:
+                side_chat_parent_id = meta_session.scalar(
+                    select(SqlConversationMetadata.side_chat_parent_id).where(
+                        SqlConversationMetadata.workspace_id == current_workspace_id(),
+                        SqlConversationMetadata.id == conversation_id,
+                    )
                 )
-            )
         return ConversationPlacement(
             id=row.id,
             root_conversation_id=row.root_conversation_id,

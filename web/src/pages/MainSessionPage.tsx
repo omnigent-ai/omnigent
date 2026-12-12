@@ -68,7 +68,8 @@ function MainSessionSetup({
         return;
       }
       setCreated(null);
-      navigate(`/c/${encodeURIComponent(sessionId)}`);
+      // Back from the new session skips this page, which would only open it again.
+      navigate(`/c/${encodeURIComponent(sessionId)}`, { replace: true });
     } catch (failed) {
       setError(
         isMainSessionUnsupported(failed)

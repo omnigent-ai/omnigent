@@ -286,7 +286,7 @@ describe("MainSessionPage", () => {
     await waitFor(() => expect(authenticatedFetch).toHaveBeenCalledTimes(2));
 
     fireEvent.click(startButton());
-    await waitFor(() => expect(navigate).toHaveBeenCalledWith("/c/conv_new"));
+    await waitFor(() => expect(navigate).toHaveBeenCalledWith("/c/conv_new", { replace: true }));
     await act(async () => releaseRead(Response.json({ session_id: null })));
     await act(async () => {});
 
@@ -305,7 +305,7 @@ describe("MainSessionPage", () => {
     expect(await screen.findByTestId("main-session-agent")).toHaveTextContent("Codex");
     fireEvent.click(startButton());
 
-    await waitFor(() => expect(navigate).toHaveBeenCalledWith("/c/conv_new"));
+    await waitFor(() => expect(navigate).toHaveBeenCalledWith("/c/conv_new", { replace: true }));
     const [agentId, , options] = vi.mocked(createSession).mock.calls[0]!;
     expect(agentId).toBe(CODEX.id);
     expect(options).toMatchObject({ title: "Main", hostId: "host_1", workspace: "/srv/app" });
@@ -326,7 +326,7 @@ describe("MainSessionPage", () => {
       expect(navigate).toHaveBeenCalledWith("/c/conv_other_tab", { replace: true }),
     );
     expect(server.archived).toEqual(["conv_new"]);
-    expect(navigate).not.toHaveBeenCalledWith("/c/conv_new");
+    expect(navigate.mock.calls.map(([to]) => to)).not.toContain("/c/conv_new");
   });
 
   it("says so when it can't archive its extra session, and still opens the other one", async () => {
@@ -357,7 +357,7 @@ describe("MainSessionPage", () => {
     expect(startButton()).toHaveTextContent("Try again");
     fireEvent.click(startButton());
 
-    await waitFor(() => expect(navigate).toHaveBeenCalledWith("/c/conv_new"));
+    await waitFor(() => expect(navigate).toHaveBeenCalledWith("/c/conv_new", { replace: true }));
     expect(createSession).toHaveBeenCalledOnce();
     expect(server.puts).toEqual(["conv_new", "conv_new"]);
     expect(server.archived).toEqual([]);
@@ -378,7 +378,7 @@ describe("MainSessionPage", () => {
     await waitFor(() => expect(startButton()).toHaveTextContent("Try again"));
     fireEvent.click(startButton());
 
-    await waitFor(() => expect(navigate).toHaveBeenCalledWith("/c/conv_new"));
+    await waitFor(() => expect(navigate).toHaveBeenCalledWith("/c/conv_new", { replace: true }));
     expect(createSession).toHaveBeenCalledOnce();
     expect(server.puts).toEqual(["conv_new", "conv_new"]);
   });
