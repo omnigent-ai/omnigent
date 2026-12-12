@@ -1383,8 +1383,8 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
           }
           failures += 1;
           var terminal = !error || TERMINAL_WATCH_CODES.indexOf(error.code) !== -1;
-          // A watch that stopped reading, or never got an answer, no longer holds the change checks fast.
-          if (terminal || !answered) {
+          // A watch that stopped reading no longer counts as open; a failed read leaves its cadence as it was.
+          if (terminal) {
             openAction = false;
           }
           snapshot = {
@@ -1438,8 +1438,9 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     };
     var actionWatch = {
       // Whether the action this watch follows is still open, which keeps change checks fast.
+      // Open for the change checks only once a progress answer has confirmed it; until then the checks stay idle.
       open: function () {
-        return active && openAction;
+        return active && openAction && answered;
       },
       hide: function () {
         clearTimeout(timer);

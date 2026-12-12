@@ -1694,6 +1694,12 @@ describe("omnigent SDK runtime", () => {
           error: { code: "UNAVAILABLE", message: "down" },
         });
         await vi.advanceTimersByTimeAsync(0);
+        // The progress watch keeps its own retry: the next read comes 6 s after the failure (2 x 3 s).
+        const progressReads = requestsWithMethod(hostPort, "agent.v1.progress").length;
+        await vi.advanceTimersByTimeAsync(5_999);
+        expect(requestsWithMethod(hostPort, "agent.v1.progress")).toHaveLength(progressReads);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(requestsWithMethod(hostPort, "agent.v1.progress")).toHaveLength(progressReads + 1);
         const before = requestsWithMethod(hostPort, "data.v1.changes").length;
 
         // A minute of 3 s ticks: the feed is idle, so its checks come at 30 s and 60 s only.
