@@ -382,7 +382,7 @@ def test_slack_unlink_stops_only_the_owners_manager(
         assert store.get(task_id).state == "active"
         assert permissions.list_for_scheduled_task(task_id)[0]
         return
-    assert task_id not in {task.id for task in store.list_active()}
+    assert task_id not in {task.id for task in store.list_active_all_workspaces()}
     if cleanup_fails:
         assert "grant cleanup" in caplog.text
         assert "private grant failure" not in caplog.text

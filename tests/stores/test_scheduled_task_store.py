@@ -1,6 +1,6 @@
 """Tests for :class:`SqlAlchemyScheduledTaskStore`.
 
-Exercises ``create``, ``get``, ``list``, ``list_active``, ``update``,
+Exercises ``create``, ``get``, ``list``, ``list_active_all_workspaces``, ``update``,
 ``delete`` and the run methods (``create_run`` / ``list_runs``) against a real
 SQLite database.
 """
@@ -8,18 +8,22 @@ SQLite database.
 from __future__ import annotations
 
 import json
+import re
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from typing import Any
 
 import pytest
+import sqlalchemy as sa
 
-from omnigent.db.db_models import current_workspace_id, workspace_scope
+from omnigent.db.db_models import SqlScheduledTask, current_workspace_id, workspace_scope
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.scheduled.schedule import next_scheduled_time, timer_rule
 from omnigent.stores.scheduled_task_store import ScheduledTaskStore
 from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
+from tests._helpers.statements import recorded_statements
 
 pytestmark = pytest.mark.usefixtures("frozen_recurrence_clock")
 
@@ -42,6 +46,35 @@ def store(db_uri: str) -> SqlAlchemyScheduledTaskStore:
     :returns: A ready-to-use :class:`SqlAlchemyScheduledTaskStore` instance.
     """
     return SqlAlchemyScheduledTaskStore(db_uri)
+
+
+@contextmanager
+def _task_selects(store: SqlAlchemyScheduledTaskStore) -> Iterator[list[tuple[str, Any]]]:
+    """Record the ``scheduled_tasks`` reads, with parameters, that a block runs."""
+    statements: list[tuple[str, Any]] = []
+
+    def record(_conn: Any, _cursor: Any, statement: str, params: Any, *_: Any) -> None:
+        if statement.lstrip().upper().startswith("SELECT") and "FROM scheduled_tasks" in statement:
+            statements.append((statement, params))
+
+    sa.event.listen(store._engine, "before_cursor_execute", record)
+    try:
+        yield statements
+    finally:
+        sa.event.remove(store._engine, "before_cursor_execute", record)
+
+
+def _assert_sqlite_seeks(
+    store: SqlAlchemyScheduledTaskStore, statements: list[tuple[str, Any]], index: str
+) -> None:
+    """Each statement is limited and, on SQLite, seeks *index* without a sort of its own."""
+    assert statements and all("LIMIT" in statement for statement, _ in statements)
+    if store._engine.dialect.name != "sqlite":
+        return
+    with store._engine.connect() as connection:
+        for statement, params in statements:
+            plan = str(connection.exec_driver_sql("EXPLAIN QUERY PLAN " + statement, params).all())
+            assert index in plan and "TEMP B-TREE" not in plan, plan
 
 
 # ── create / get ────────────────────────────────────────────────────────────
@@ -471,7 +504,7 @@ def test_get_many_reads_the_workspaces_tasks_by_id(store: SqlAlchemyScheduledTas
     assert store.get_many([]) == {}
 
 
-# ── list / list_active ────────────────────────────────────────────────────────
+# ── list / list_active_all_workspaces ─────────────────────────────────────────
 
 
 def test_list_orders_by_created_at_then_id(store: SqlAlchemyScheduledTaskStore) -> None:
@@ -507,7 +540,7 @@ def test_list_orders_by_created_at_then_id(store: SqlAlchemyScheduledTaskStore) 
 
 
 def test_task_lists_exclude_deleted(store: SqlAlchemyScheduledTaskStore) -> None:
-    """General lists keep paused tasks; ``list_active`` returns only active tasks."""
+    """General lists keep paused tasks; the boot scan returns only active tasks."""
     store.create(
         scheduled_task_id=_uid("st_active"),
         name="active",
@@ -529,7 +562,7 @@ def test_task_lists_exclude_deleted(store: SqlAlchemyScheduledTaskStore) -> None
             timezone="UTC",
             state=other_state,
         )
-    active_ids = [r.id for r in store.list_active()]
+    active_ids = [r.id for r in store.list_active_all_workspaces()]
     assert active_ids == [_uid("st_active")]
     expected_ids = {_uid("st_active"), _uid("st_paused")}
     assert {task.id for task in store.list()} == expected_ids
@@ -573,28 +606,147 @@ def test_list_active_all_workspaces_pages_beyond_batch_size(
     store: SqlAlchemyScheduledTaskStore,
 ) -> None:
     """The scheduler-boot scan returns EVERY active task by keyset-paging
-    internally — no silent cap that would leave tasks beyond one batch un-armed."""
-    store._active_boot_batch_size = 5  # force multiple pages
-    total = 17
+    internally — no silent cap that would leave tasks beyond one batch un-armed.
+
+    Tasks with and without a saved next run, across workspaces, each page on the
+    due index in batches, so no batch re-sorts the active tasks it skips.
+    """
+    store._active_boot_batch_size = 3  # force multiple pages in both walks
     created_ids: list[str] = []
-    for i in range(total):
-        task = store.create(
-            scheduled_task_id=_uid(f"st_boot_{i:03d}"),
-            name=f"n{i}",
+    for i in range(17):
+        # Odd tasks save a next run, even ones leave it unset as legacy timers do.
+        store.configure_dispatch(i % 2 == 1)
+        with workspace_scope(5 if i < 9 else 6):
+            task = store.create(
+                scheduled_task_id=_uid(f"st_boot_{i:03d}"),
+                name=f"n{i}",
+                prompt="p",
+                rrule="FREQ=MINUTELY",
+                user_id="u",
+                agent_id=_uid("ag"),
+                timezone="UTC",
+                state="paused" if i % 5 == 0 else "active",
+            )
+        if task.state == "active":
+            created_ids.append(task.id)
+    assert {task.next_run_at is None for task in store.list_active_all_workspaces()} == {
+        True,
+        False,
+    }
+
+    with _task_selects(store) as statements:
+        returned_ids = [t.id for t in store.list_active_all_workspaces()]
+
+    assert sorted(returned_ids) == sorted(created_ids)  # no gaps, no dupes
+    # 7 unscheduled and 6 scheduled active tasks; each walk ends on a short batch.
+    assert len(statements) == 6
+    _assert_sqlite_seeks(store, statements, "ix_scheduled_tasks_due")
+
+
+def test_list_active_all_workspaces_reads_a_task_moved_mid_scan(
+    store: SqlAlchemyScheduledTaskStore,
+) -> None:
+    """A task rescheduled later between batches is read again, and the scan still ends."""
+    store._active_boot_batch_size = 2
+    store.configure_dispatch(True)
+    ids = [_due_task(store, f"moved_{index}").id for index in range(3)]
+    with store._engine.begin() as connection:
+        for task_id, next_run_at in zip(ids, (100, 200, 300), strict=True):
+            connection.execute(
+                sa.update(SqlScheduledTask)
+                .where(SqlScheduledTask.id == task_id)
+                .values(next_run_at=next_run_at)
+            )
+    scheduled_pages = 0
+
+    def reschedule_after_first_page(_conn: Any, _cursor: Any, statement: str, *_: Any) -> None:
+        nonlocal scheduled_pages
+        if "FROM scheduled_tasks" not in statement or "IS NOT NULL" not in statement:
+            return
+        scheduled_pages += 1
+        assert scheduled_pages < 10, "the boot scan stopped advancing"
+        if scheduled_pages == 1:
+            with store._engine.begin() as connection:
+                connection.execute(
+                    sa.update(SqlScheduledTask)
+                    .where(SqlScheduledTask.id == ids[1])
+                    .values(next_run_at=400)
+                )
+
+    sa.event.listen(store._engine, "after_cursor_execute", reschedule_after_first_page)
+    try:
+        tasks = store.list_active_all_workspaces()
+    finally:
+        sa.event.remove(store._engine, "after_cursor_execute", reschedule_after_first_page)
+
+    assert sorted(task.id for task in tasks) == sorted(ids)
+    moved = next(task for task in tasks if task.id == ids[1])
+    # Databases that read the scan from one snapshot never see the move.
+    assert moved.next_run_at in (200, 400)
+
+
+def test_list_page_examines_one_page_of_the_owners_tasks(
+    store: SqlAlchemyScheduledTaskStore,
+) -> None:
+    """Pages one owner's tasks by creation time; filtered-out tasks only shorten pages."""
+
+    def make(seed: str, owner: str | None, created_at: int, **fields: Any) -> str:
+        return store.create(
+            scheduled_task_id=_uid(seed),
+            name=seed,
             prompt="p",
             rrule="FREQ=MINUTELY",
-            user_id="u",
-            agent_id=_uid("ag"),
+            user_id=owner,
+            agent_id=fields.pop("agent_id", _uid("ag")),
             timezone="UTC",
+            schedule_anchor=created_at,
+            **fields,
+        ).id
+
+    kept = [make(f"page_{i}", "u", 100 + i) for i in range(5)]
+    deleted = make("page_deleted", "u", 101, state="deleted")
+    hidden = make("page_hidden", "u", 102, agent_id=_uid("hidden-agent"))
+    timer = make(
+        "page_timer",
+        "u",
+        103,
+        kind="timer",
+        session_mode="continue",
+        session_id=_uid("s"),
+        first_run_at=10_000,
+    )
+    make("page_other_owner", "v", 101)
+    local = make("page_local", None, 101)
+
+    def walk(**query: Any) -> tuple[list[str], int]:
+        seen: list[str] = []
+        cursor = None
+        pages = 0
+        while True:
+            page, cursor = store.list_page(owner_user_id="u", after=cursor, limit=2, **query)
+            assert len(page) <= 2
+            seen += [task.id for task in page]
+            pages += 1
+            if cursor is None:
+                return seen, pages
+
+    with _task_selects(store) as automation_reads:
+        automations, pages = walk(
+            exclude_agent_ids=frozenset({_uid("hidden-agent")}), kinds=("automation",)
         )
-        created_ids.append(task.id)
-
-    tasks = store.list_active_all_workspaces()
-    returned_ids = [t.id for t in tasks]
-
-    assert len(returned_ids) == total
-    assert set(returned_ids) == set(created_ids)  # no gaps
-    assert len(returned_ids) == len(set(returned_ids))  # no dupes
+    # Seven automations, two left out, still take four pages.
+    assert automations == kept and pages == 4
+    _assert_sqlite_seeks(store, automation_reads, "ix_scheduled_tasks_kind_scope")
+    with _task_selects(store) as every_kind_reads:
+        every_kind, _ = walk()
+    assert sorted(every_kind) == sorted([*kept, hidden, timer])
+    assert deleted not in every_kind
+    _assert_sqlite_seeks(store, every_kind_reads, "ix_scheduled_tasks_user_scope")
+    assert store.list_page(owner_user_id=None) == ([store.get(local)], None)
+    assert store.list_page(owner_user_id="u", kinds=()) == ([], None)
+    for limit in (0, 501):
+        with pytest.raises(ValueError):
+            store.list_page(owner_user_id="u", limit=limit)
 
 
 # ── update ────────────────────────────────────────────────────────────────────
@@ -1597,11 +1749,18 @@ def test_list_running_runs_for_tasks_filters_status_and_tasks(
         scheduled_at=200,
     )
 
-    got = store.list_running_runs_for_tasks([_uid("task_a"), _uid("task_b")])
+    # 499 ids that sort first put the two tasks on either side of the 500-id batch boundary.
+    task_ids = [_uid("task_a"), _uid("task_b"), *(f"{i:032x}" for i in range(499))]
+    with recorded_statements(engines=[store._engine]) as statements:
+        got = store.list_running_runs_for_tasks(task_ids)
+        latest = store.list_latest_run_status_for_tasks(task_ids)
     ids = {r.id for r in got}
     assert ids == {_uid("run_a_running"), _uid("run_b_running")}  # terminal excluded
     # Ordered scheduled_at DESC (run_b scheduled_at=200 > run_a=100).
     assert got[0].id == _uid("run_b_running")
+    assert latest == {_uid("task_a"): "running", _uid("task_b"): "running"}
+    # Each lookup puts at most 500 ids in one IN list.
+    assert len([sql for sql in statements if "scheduled_task_runs" in sql]) == 4
 
 
 def test_list_running_runs_for_tasks_empty_ids_returns_empty(
@@ -1785,6 +1944,8 @@ def test_list_latest_run_status_work_stays_flat_as_run_history_grows(
     from omnigent.db.enum_codecs import encode_scheduled_task_run_status
 
     task = _session_task(store, "lst_history")
+    # A second task keeps the lookup correlated; MySQL folds a single-id lookup to a constant.
+    idle = _session_task(store, "lst_history_idle")
     store.create_run(
         run_id=_uid("lst_history_latest"),
         scheduled_task_id=task.id,
@@ -1793,7 +1954,7 @@ def test_list_latest_run_status_work_stays_flat_as_run_history_grows(
     )
 
     def measure() -> tuple[int, str]:
-        """The lookup's SQLite VM steps and query plan; ``(0, "")`` on other databases."""
+        """The lookup's SQLite VM steps and query plan, or MySQL's analyzed plan."""
         queries = []
 
         def capture(conn, cursor, statement, parameters, context, executemany):
@@ -1802,10 +1963,17 @@ def test_list_latest_run_status_work_stays_flat_as_run_history_grows(
 
         event.listen(store._engine, "before_cursor_execute", capture)
         try:
-            assert store.list_latest_run_status_for_tasks([task.id]) == {task.id: "failed"}
+            assert store.list_latest_run_status_for_tasks([task.id, idle.id]) == {
+                task.id: "failed"
+            }
         finally:
             event.remove(store._engine, "before_cursor_execute", capture)
         [(statement, parameters)] = queries
+        if store._engine.dialect.name == "mysql":
+            with store._engine.connect() as connection:
+                return 0, connection.exec_driver_sql(
+                    "EXPLAIN ANALYZE " + statement, parameters
+                ).scalar_one()
         if store._engine.dialect.name != "sqlite":
             return 0, ""
         steps = 0
@@ -1846,7 +2014,12 @@ def test_list_latest_run_status_work_stays_flat_as_run_history_grows(
         )
     long_history_steps, plan = measure()
     assert long_history_steps == short_history_steps
-    if plan:
+    if store._engine.dialect.name == "mysql":
+        # Each task's lookup reads back from its newest run, not its sorted history.
+        assert "ix_scheduled_task_runs_scheduled_task_id" in plan and "Sort:" not in plan, plan
+        examined = re.findall(r"Index lookup on scheduled_task_runs .*?rows=([\d.]+) loops", plan)
+        assert examined and max(map(float, examined)) <= 1, plan
+    elif plan:
         assert "ix_scheduled_task_runs_scheduled_task_id" in plan
         assert "SCAN scheduled_task_runs" not in plan and "TEMP B-TREE" not in plan
 

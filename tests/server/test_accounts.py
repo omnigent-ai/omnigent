@@ -1721,7 +1721,7 @@ def test_delete_user_revokes_durable_authority(accounts_app: TestClient, db_uri:
 
     got = tasks.get(task.id)
     assert got is not None and got.state == "deleted"
-    assert tasks.list_active() == []
+    assert tasks.list_active_all_workspaces() == []
     assert grants.is_revoked(grant.id)
     assert grants.get_by_refresh_hash(hash_secret(refresh_token, cookie_secret)) is None
     assert hosts.get_host(host.host_id) is None

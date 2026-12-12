@@ -83,8 +83,7 @@ class ScheduledTaskStore(ABC):
     """
     Abstract base for scheduled-task persistence.
 
-    Manages the lifecycle of scheduled tasks (CRUD) and their run history. The
-    ``list_active`` read path returns active tasks ordered by ``(created_at, id)``.
+    Manages the lifecycle of scheduled tasks (CRUD) and their run history.
     """
 
     def __init__(self, storage_location: str) -> None:
@@ -274,6 +273,30 @@ class ScheduledTaskStore(ABC):
         """
         ...
 
+    def list_page(
+        self,
+        *,
+        owner_user_id: str | None,
+        exclude_agent_ids: frozenset[str] = frozenset(),
+        kinds: Collection[str] | None = None,
+        after: tuple[int, str] | None = None,
+        limit: int = 100,
+    ) -> tuple[builtins.list[ScheduledTask], tuple[int, str] | None]:
+        """Page one owner's non-deleted tasks ordered by ``created_at ASC, id ASC``.
+
+        :param owner_user_id: The owner; ``None`` is the local user's tasks.
+        :param exclude_agent_ids: Leave out tasks bound to these agents.
+        :param kinds: When given, return only tasks of these kinds.
+        :param after: Continue after this ``(created_at, id)``, from a previous page.
+        :param limit: Most tasks to examine, 1 to 500.
+        :returns: The page and the ``(created_at, id)`` to continue after, or
+            ``None`` at the end. The cursor advances over examined tasks that are
+            left out, so a page can be short or empty and still continue.
+        :raises NotImplementedError: In a store without a bounded page query.
+        """
+        del owner_user_id, exclude_agent_ids, kinds, after, limit
+        raise NotImplementedError
+
     def list_inbox_failures(
         self,
         *,
@@ -309,25 +332,15 @@ class ScheduledTaskStore(ABC):
         return [], None
 
     @abstractmethod
-    def list_active(self) -> builtins.list[ScheduledTask]:
-        """
-        List active scheduled tasks ordered by ``created_at ASC, id ASC``.
-
-        Returns only tasks in the ``active`` state.
-
-        :returns: List of :class:`ScheduledTask` instances in state ``active``.
-        """
-        ...
-
-    @abstractmethod
     def list_active_all_workspaces(self) -> builtins.list[ScheduledTask]:
         """
         List active scheduled tasks across every workspace.
 
         Scheduler startup runs outside a request workspace scope, so it cannot
         rely on ``current_workspace_id()`` without missing tenant-scoped rows.
+        The scheduler arms each task independently, so the order is unspecified.
 
-        :returns: Active tasks ordered by ``workspace_id, created_at, id``.
+        :returns: Every active task, each once.
         """
         ...
 
@@ -719,12 +732,12 @@ class ScheduledTaskStore(ABC):
         scheduled_task_ids: builtins.list[str],
     ) -> dict[str, str]:
         """
-        Return each task's MOST RECENT run status in one query, reading one run per task.
+        Return each task's MOST RECENT run status, reading one run per task.
 
         Powers the Tasks-list completion badge: the route resolves the owner's
         tasks, then this returns ``{task_id: status}`` for the single latest run
-        per task, so a page of N tasks costs ONE query instead of N per-row
-        ``/runs`` fetches. A task with no runs is simply absent from the map (the
+        per task, so a page of N tasks costs one query per 500 tasks instead of N
+        per-row ``/runs`` fetches. A task with no runs is simply absent from the map (the
         caller renders "never run").
 
         "Latest" uses the same ``(scheduled_at DESC, id DESC)`` ordering as
