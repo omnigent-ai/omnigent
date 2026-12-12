@@ -9,6 +9,7 @@ import { RenderErrorBoundary } from "@/components/RenderErrorBoundary";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
+import { useViewerId } from "@/hooks/useViewerId";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { emitOmnigentAnalytics } from "@/lib/analyticsEmit";
 import { useLocation, useNavigate, useRebasePath, useReplaceSearchParams } from "@/lib/routing";
@@ -95,6 +96,8 @@ export interface SpaceRailNewItem {
 
 /** How a space tab is shown. */
 export interface SpaceTabView {
+  /** Whether the viewer can see it now. A hidden space reads no tickets and asks nothing. */
+  shown: boolean;
   /** Whether it fills the screen, alone in its panel. */
   fullScreen: boolean;
   /** In full screen, the panel's bar where the tab puts its controls; null otherwise. */
@@ -133,6 +136,11 @@ const MAX_SHOW_ATTEMPTS = 5;
 // A shown request is kept this long, in case the session's saved tab restores after it.
 const SHOWN_GRACE_MS = 1500;
 
+/** A location's path and query, with the query in one form however it was written. */
+function urlOf(pathname: string, search: string | URLSearchParams): string {
+  return `${pathname}?${new URLSearchParams(search).toString()}`;
+}
+
 /** The space's tab content: its controls above it, or in the panel's bar in full screen. */
 function SpaceRailPane({
   space,
@@ -150,11 +158,14 @@ function SpaceRailPane({
   onOpenSession?: () => void;
 }) {
   const queryClient = useQueryClient();
+  const viewerId = useViewerId();
   const [content, setContent] = useState<SpaceContent | undefined>(undefined);
   return (
     <SpaceView
       space={space}
       sessionId={sessionId}
+      ticketsViewerId={viewerId}
+      ticketsActive={view.shown}
       onReloadSpace={() => invalidateSpaces(queryClient)}
       onContentLoaded={setContent}
       toolbarTarget={view.toolbar}
@@ -686,13 +697,38 @@ export function useSpaceRailTabState(
     },
     [location.key, conversationId],
   );
+  // The URL this panel last wrote naming its full screen space, and the location it replaced.
+  const fullScreenUrlWriteRef = useRef<{ fromKey: string; url: string } | null>(null);
   useEffect(() => {
+    // The first location after that write is the write itself, not a link asking for the space.
+    const write = fullScreenUrlWriteRef.current;
+    const writeLanded = write !== null && write.fromKey !== location.key;
+    if (writeLanded) fullScreenUrlWriteRef.current = null;
+    const isOwnWrite = writeLanded && write.url === urlOf(location.pathname, location.search);
     if (urlSpace === null) {
       handledUrlRef.current = null;
       return;
     }
     const marker = `${location.key}\n${urlSpace}`;
     if (handledUrlRef.current === marker) return;
+    if (isOwnWrite) {
+      handledUrlRef.current = marker;
+      // The full screen changed before the write landed, as when its space went: the URL follows
+      // it, so a reload or Back doesn't show a gone space again.
+      if (fullScreenSpaceId !== urlSpace) {
+        const params = new URLSearchParams(location.search);
+        if (fullScreenSpaceId === null) params.delete(SPACE_FULL_SCREEN_PARAM);
+        else {
+          params.set(SPACE_FULL_SCREEN_PARAM, fullScreenSpaceId);
+          fullScreenUrlWriteRef.current = {
+            fromKey: location.key,
+            url: urlOf(location.pathname, params),
+          };
+        }
+        replaceSearchParams(params);
+      }
+      return;
+    }
     // Asked for only once the session's spaces are known, and only with spaces on: a stale
     // link, or one on a server without spaces, never opens the workspace for nothing.
     if (loading || !enabled) return;
@@ -729,8 +765,11 @@ export function useSpaceRailTabState(
   }, [
     urlSpace,
     location.key,
+    location.pathname,
+    location.search,
     conversationId,
     fullScreenSpaceId,
+    replaceSearchParams,
     keepSidebar,
     mobile,
     loading,
@@ -748,6 +787,10 @@ export function useSpaceRailTabState(
     const current = params.get(SPACE_FULL_SCREEN_PARAM);
     if (fullScreenSpaceId !== null && current !== fullScreenSpaceId) {
       params.set(SPACE_FULL_SCREEN_PARAM, fullScreenSpaceId);
+      fullScreenUrlWriteRef.current = {
+        fromKey: location.key,
+        url: urlOf(location.pathname, params),
+      };
       replaceSearchParams(params);
     } else if (fullScreenSpaceId === null && previous !== null && current === previous) {
       params.delete(SPACE_FULL_SCREEN_PARAM);
@@ -1036,7 +1079,7 @@ function SpaceMobileBody({ state }: { state: SpaceRailTabState }) {
           </div>,
           header.title,
         )}
-      {state.render(state.selected, { fullScreen: true, toolbar: slot })}
+      {state.render(state.selected, { shown: state.mobileOpen, fullScreen: true, toolbar: slot })}
     </>
   );
 }
@@ -1456,7 +1499,11 @@ export const SpaceNewSessionPanel = memo(function SpaceNewSessionPanel({
           <SpaceNewSessionPane
             key={coverSpaceId}
             spaceId={coverSpaceId}
-            view={{ fullScreen: panelMaximized, toolbar: panelMaximized ? toolbar : null }}
+            view={{
+              shown: active,
+              fullScreen: panelMaximized,
+              toolbar: panelMaximized ? toolbar : null,
+            }}
             onOpenSession={() => setFullScreen(false)}
             onDeleted={onDeleted}
           />

@@ -5,8 +5,10 @@ from __future__ import annotations
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
+from collections.abc import Iterator
 from pathlib import Path, PurePosixPath
 
 TESTS = "Tests and test support"
@@ -25,6 +27,52 @@ LINKED_ISSUES_QUERY = """query($owner: String!, $name: String!, $number: Int!) {
     }
   } }
 }"""
+
+
+def process_logs(source: Path) -> Iterator[tuple[str, str]]:
+    """Read bounded regular .log files through directory FDs, without following links."""
+    remaining_entries = 1000
+    remaining_bytes = 20_000_000
+
+    def walk(directory: int, prefix: str, depth: int) -> Iterator[tuple[str, str]]:
+        nonlocal remaining_entries, remaining_bytes
+        if depth > 8:
+            return
+        with os.scandir(directory) as entries:
+            names = [
+                entry.name for _, entry in zip(range(remaining_entries), entries, strict=False)
+            ]
+        for name in names:
+            if remaining_entries <= 0 or remaining_bytes <= 0:
+                return
+            remaining_entries -= 1
+            try:
+                descriptor = os.open(
+                    name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory
+                )
+            except OSError:
+                continue
+            try:
+                info = os.fstat(descriptor)
+                relative = prefix + name
+                if stat.S_ISDIR(info.st_mode):
+                    yield from walk(descriptor, relative + "/", depth + 1)
+                elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and name.endswith(".log"):
+                    # Never read unbounded agent output into the trusted publisher.
+                    data = os.read(descriptor, min(2_000_000, remaining_bytes))
+                    remaining_bytes -= len(data)
+                    yield relative, data.decode(errors="replace")
+            finally:
+                os.close(descriptor)
+
+    try:
+        descriptor = os.open(source, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
+        return
+    try:
+        yield from walk(descriptor, "", 0)
+    finally:
+        os.close(descriptor)
 
 
 def category(filename: str) -> str:

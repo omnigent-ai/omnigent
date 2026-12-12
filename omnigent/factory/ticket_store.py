@@ -1416,9 +1416,13 @@ class SqlAlchemyProjectTicketStore:
         waiting: str | None = None,
         recipient: str | None = None,
     ) -> bool:
-        """Append once under the ticket lock, only while its snapshot is current."""
+        """Append once under the ticket lock, only while its snapshot is current.
+
+        A *recipient* delivers the reminder to that one session instead of the digest;
+        *waiting* also clears that label, and needs a recipient.
+        """
         _check_actor(actor, self._session_ids)
-        if (waiting is None) != (recipient is None):
+        if waiting is not None and recipient is None:
             raise TicketStoreError("a waiting wake requires both its label and recipient")
         if recipient is not None:
             recipient = self._session_ids.to_public(
@@ -1442,6 +1446,7 @@ class SqlAlchemyProjectTicketStore:
                     return False
                 row.labels = [label for label in row.labels if label["key"] != "waiting"]
                 payload["changes"] = {"labels": row.labels}
+            if recipient is not None:
                 payload[BATCH_PAYLOAD_KEY] = {"version": 1, "singleton": recipient}
             event = _append(
                 session,
@@ -1450,7 +1455,7 @@ class SqlAlchemyProjectTicketStore:
                 payload,
                 actor,
                 NOTIFICATION_SINGLETON_PENDING
-                if waiting is not None
+                if recipient is not None
                 else NOTIFICATION_DIGEST_PENDING,
                 session_ids=self._session_ids,
             )
@@ -2968,6 +2973,74 @@ class SqlAlchemyProjectTicketStore:
                     ),
                 )
             )
+
+    def scan_linked_tickets(self, project_id: str, ticket_ids: Sequence[str]) -> set[str]:
+        """Return which of up to a hundred tickets have at least one linked session."""
+        if len(ticket_ids) > 100:
+            raise TicketStoreError("linked-ticket scan takes at most a hundred tickets")
+        project = parse_id(project_id)
+        keys = {parse_id(ticket_id): ticket_id for ticket_id in ticket_ids}
+        if project is None or not keys or None in keys:
+            return set()
+        link = SqlProjectTicketSession
+        # One primary-key probe per ticket, each stopping at its first link.
+        ranges = [
+            select(
+                select(link.ticket_id)
+                .with_hint(link, "FORCE INDEX (PRIMARY)", dialect_name="mysql")
+                .where(
+                    link.workspace_id == current_workspace_id(),
+                    link.project_id == project,
+                    link.ticket_id == ticket,
+                )
+                .limit(1)
+                .subquery()
+            )
+            for ticket in keys
+        ]
+        stmt = union_all(*ranges) if len(ranges) > 1 else ranges[0]
+        with self._session("scan_linked_tickets") as session:
+            return {keys[found] for found in session.scalars(stmt) if found in keys}
+
+    def has_event(self, project_id: str, ticket_id: str, event_id: str) -> bool:
+        """Whether the ticket holds an event with *event_id*, by primary key."""
+        key = self._ticket_key(project_id, ticket_id)
+        if key is None:
+            return False
+        stored = _require_id(event_id, "event")
+        with self._session("select_ticket_event_exists") as session:
+            return session.get(SqlProjectTicketEvent, (*key, stored)) is not None
+
+    def scan_output_tickets(self, project_id: str, ticket_ids: Sequence[str]) -> set[str]:
+        """Return which of up to a hundred tickets have at least one output event."""
+        if len(ticket_ids) > 100:
+            raise TicketStoreError("output-ticket scan takes at most a hundred tickets")
+        project = parse_id(project_id)
+        keys = {parse_id(ticket_id): ticket_id for ticket_id in ticket_ids}
+        if project is None or not keys or None in keys:
+            return set()
+        event = SqlProjectTicketEvent
+        # One probe of ix_project_ticket_events_kind per ticket, each stopping at its first output.
+        ranges = [
+            select(
+                select(event.ticket_id)
+                .with_hint(
+                    event, "FORCE INDEX (ix_project_ticket_events_kind)", dialect_name="mysql"
+                )
+                .where(
+                    event.workspace_id == current_workspace_id(),
+                    event.project_id == project,
+                    event.ticket_id == ticket,
+                    event.kind == EVENT_KINDS["output"],
+                )
+                .limit(1)
+                .subquery()
+            )
+            for ticket in keys
+        ]
+        stmt = union_all(*ranges) if len(ranges) > 1 else ranges[0]
+        with self._session("scan_output_tickets") as session:
+            return {keys[found] for found in session.scalars(stmt) if found in keys}
 
     # ── Deletes ─────────────────────────────────────────────────────────────
 

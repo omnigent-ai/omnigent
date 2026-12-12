@@ -95,8 +95,16 @@ export function FactoryRelatedTickets({
 }
 
 /** Copies the absolute link that opens this ticket on its project's board. */
-export function CopyTicketLinkButton({ ticketId }: { ticketId: string }) {
-  const url = useFactoryTicketLink(ticketId);
+export function CopyTicketLinkButton({
+  ticketId,
+  projectId,
+  number,
+}: {
+  ticketId: string;
+  projectId: string;
+  number?: number | null;
+}) {
+  const url = useFactoryTicketLink(ticketId, projectId, number);
   function copy() {
     void copyText(url).then(
       () => toast.success("Link copied"),

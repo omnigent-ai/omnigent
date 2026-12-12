@@ -326,6 +326,8 @@ async def test_post_event_uses_runner_supplied_created_by(
     items = await asyncio.to_thread(SqlAlchemyConversationStore(db_uri).list_items, session_id)
     [persisted] = items.data
     assert persisted.created_by == "bob@example.com"
+    # Without sender context the stored wake is exactly as on main: no runtime stamp.
+    assert persisted.data.origin is None
 
 
 @pytest.mark.asyncio

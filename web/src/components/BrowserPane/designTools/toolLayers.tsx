@@ -320,8 +320,9 @@ export function DrawLayer({ tabId, url, rect, onNotice, popoverContainer }: Laye
   // Frozen while the screenshot is taken: what's sent is what was on screen.
   const frozen = phase !== "editing";
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  // The shape being drawn, read by pointer events between renders.
+  // The shape being drawn, read by pointer events between renders, and how to end it.
   const drawingRef = useRef<Shape | null>(null);
+  const endStrokeRef = useRef<(() => void) | null>(null);
   const [current, setCurrent] = useState<Shape | null>(null);
   const [kind, setKind] = useState<ShapeKind>("pen");
   // Each tool keeps its own color.
@@ -408,6 +409,17 @@ export function DrawLayer({ tabId, url, rect, onNotice, popoverContainer }: Laye
     y: event.clientY - (rect?.top ?? 0),
   });
 
+  // Marks are drawn against one placement of the page: when the layer moves or resizes, a
+  // stroke in progress ends where it is, and words being typed are put down.
+  const placement = rect ? `${rect.left},${rect.top},${rect.width},${rect.height}` : null;
+  const placementRef = useRef(placement);
+  useEffect(() => {
+    if (placementRef.current === placement) return;
+    placementRef.current = placement;
+    endStrokeRef.current?.();
+    if (draftRef.current) commitText(false);
+  });
+
   // The screenshot shows the marks frozen at Send, never the live canvas.
   const send = async (): Promise<CommandResult> => {
     const notice = session ? await sendDrawing(session, url) : null;
@@ -441,15 +453,17 @@ export function DrawLayer({ tabId, url, rect, onNotice, popoverContainer }: Laye
           // lands. The session drops these listeners, and the stroke, if the tool closes
           // first.
           const canvas = event.currentTarget;
-          const finish = (end: PointerEvent) => {
+          // `end` is the pointer let go; none when the stroke ends where it is.
+          const finish = (end: PointerEvent | null) => {
             stopUp();
             stopCancel();
+            endStrokeRef.current = null;
             const drawn = drawingRef.current;
             drawingRef.current = null;
             setCurrent(null);
             if (!drawn) return;
-            const released = end.type === "pointerup" && Number.isFinite(end.clientX);
-            const shape = released ? extend(drawn, point(end)) : drawn;
+            const released = end?.type === "pointerup" && Number.isFinite(end.clientX);
+            const shape = released && end ? extend(drawn, point(end)) : drawn;
             // Kept if it went anywhere: a loop back to where it started has points between.
             const first = shape.points[0];
             if (first && shape.points.some((p) => p.x !== first.x || p.y !== first.y)) {
@@ -458,6 +472,7 @@ export function DrawLayer({ tabId, url, rect, onNotice, popoverContainer }: Laye
           };
           const stopUp = session.listen(windowOf(canvas), "pointerup", finish);
           const stopCancel = session.listen(windowOf(canvas), "pointercancel", finish);
+          endStrokeRef.current = () => finish(null);
         }}
         onPointerMove={(event) => {
           const shape = drawingRef.current;

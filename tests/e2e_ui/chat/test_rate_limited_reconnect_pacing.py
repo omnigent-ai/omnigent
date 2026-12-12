@@ -30,14 +30,14 @@ _COMPOSER = "Send a message…"
 # Every API read and write, and the liveness probe; the page and its assets load.
 _API = re.compile(r"://[^/]+/(v1/|health)")
 _UPDATES_SOCKET = re.compile(r"/v1/sessions/updates")
-_SERVER_LIMIT_BODY = {
+_SERVER_LIMIT_BODY: dict[str, object] = {
     "error": {
         "code": "rate_limited",
         "message": "Too many requests; retry in 10 s.",
         "limit": {"name": "sessions_read", "scope": "user", "retry_after_s": 10},
     }
 }
-_PLATFORM_LIMIT_BODY = {
+_PLATFORM_LIMIT_BODY: dict[str, object] = {
     "error_code": "REQUEST_LIMIT_EXCEEDED",
     "message": "Too many requests. Please wait a moment and try again.",
 }
@@ -138,6 +138,18 @@ def test_retries_keep_backing_off_under_a_platform_limit(
     :param retry_after_s: The proxy's ``Retry-After``, which stays short however long it limits.
     """
     base_url, session_id = seeded_session
+    # Keep jitter near its midpoint so gaps reach the threshold within the budget.
+    # Seed varying draws rather than repeating IDs that use Math.random.
+    page.add_init_script("""\
+        let seed = 123456789;
+        Math.random = () => {
+            seed |= 0;
+            seed = (seed + 0x6d2b79f5) | 0;
+            let value = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+            value = (value + Math.imul(value ^ (value >>> 7), 61 | value)) ^ value;
+            return 0.25 + (((value ^ (value >>> 14)) >>> 0) / 4294967296) * 0.5;
+        };
+    """)
     limiter = _RateLimiter(retry_after_s=retry_after_s, body=_PLATFORM_LIMIT_BODY)
     _open_rate_limited(page, base_url, session_id, limiter)
     stream_path = f"/v1/sessions/{session_id}/stream"
