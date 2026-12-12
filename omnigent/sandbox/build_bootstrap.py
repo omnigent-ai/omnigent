@@ -283,8 +283,12 @@ def _connect_when_listening(endpoint: Path, exit_pidfd: int) -> socket.socket:
     """Connect once the daemon listens; a bound but not yet listening socket refuses."""
     deadline = time.monotonic() + 30
     while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Build engine did not start listening on its socket")
         connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        connection.settimeout(30)
+        # Each attempt is bounded by the time left, so retries never exceed the deadline.
+        connection.settimeout(remaining)
         try:
             connection.connect(str(endpoint))
         except (ConnectionRefusedError, FileNotFoundError):
@@ -294,8 +298,6 @@ def _connect_when_listening(endpoint: Path, exit_pidfd: int) -> socket.socket:
             raise
         else:
             return connection
-        if time.monotonic() >= deadline:
-            raise TimeoutError("Build engine did not start listening on its socket")
         if select.select([exit_pidfd], [], [], 0.05)[0]:
             raise RuntimeError("Build engine exited during startup")
 
