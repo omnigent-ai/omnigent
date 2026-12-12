@@ -1246,3 +1246,18 @@ def test_a_stop_signal_doesnt_cut_short_the_same_commit_restart(system, tmp_path
 
     assert links(system.config) == ("a", "z")
     assert system.host_pid is not None and system.host_release == "a" * 12
+
+
+def test_setup_refuses_a_foreign_unit_it_cannot_read(system, tmp_path) -> None:
+    foreign = tmp_path / "etc" / "systemd" / "user" / dogfood.HOST_SYSTEMD_UNIT
+    foreign.parent.mkdir(parents=True)
+    foreign.write_bytes(SYSTEMD_WRAPPED)
+    foreign.chmod(0)
+    system.fragment = str(foreign)
+    try:
+        with pytest.raises(dogfood.DogfoodError, match="never replaces a host service"):
+            install(system, tmp_path, "b")
+    finally:
+        foreign.chmod(0o644)
+
+    assert foreign.read_bytes() == SYSTEMD_WRAPPED and not system.unit.exists()

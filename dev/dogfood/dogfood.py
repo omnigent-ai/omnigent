@@ -378,7 +378,10 @@ def existing_host(config: Config, environ: Mapping[str, str]) -> ExistingHost | 
         # systemd loads a host unit from elsewhere, e.g. /etc/systemd/user: a per-user
         # file from `host enable` would shadow it, so it counts as a foreign unit.
         other = Path(fragment)
-        content = other.read_bytes() if other.is_file() else b""
+        try:
+            content = other.read_bytes()
+        except OSError:
+            content = b""  # unreadable here, e.g. root-only: still foreign, command unknown
         return ExistingHost(path=other, command=service_command(content), ours=False)
     recorded = read_state(config).get("host_unit")
     return classify_host_service(path, path.read_bytes(), recorded, loaded)
