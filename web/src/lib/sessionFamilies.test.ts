@@ -2,6 +2,7 @@
 import { describe, expect, it } from "vitest";
 import type { Conversation } from "@/hooks/useConversations";
 import {
+  EVERY_SESSION_FAMILY_COLLAPSED,
   heldFolderRows,
   isIndentedSibling,
   isSessionPinned,
@@ -58,5 +59,15 @@ describe("session families", () => {
     const collapsed = new Set(["family"]);
     expect(ids(heldFolderRows(rows, "a", collapsed))).toEqual(["a", "c", "b"]);
     expect(ids(heldFolderRows(rows, "b", collapsed))).toEqual(["b"]);
+  });
+
+  it("lists only family heads, holding the head for an open nested session, when every family collapses", () => {
+    const [a, b, c] = [member("a", 1), member("b", 2), member("c", 3)];
+    const standalone = { id: "x", created_at: 4 } as Conversation;
+    const rows = [standalone, a, c, b];
+    const ids = (held: Conversation[]) => held.map((row) => row.id);
+    expect(ids(orderSessionFamilies(rows, EVERY_SESSION_FAMILY_COLLAPSED))).toEqual(["x", "a"]);
+    expect(ids(heldFolderRows(rows, "b", EVERY_SESSION_FAMILY_COLLAPSED))).toEqual(["a"]);
+    expect(ids(heldFolderRows(rows, "x", EVERY_SESSION_FAMILY_COLLAPSED))).toEqual(["x"]);
   });
 });
