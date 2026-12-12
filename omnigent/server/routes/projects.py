@@ -24,7 +24,7 @@ from fastapi import APIRouter, Query, Request
 from omnigent.db.envelope import EnvelopeCipherUnavailableError, EnvelopeDecodeError
 from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.factory.project_settings import project_config_view
+from omnigent.factory.project_settings import factory_enabled, project_config_view
 from omnigent.server.auth import AuthProvider
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.routes._session_create_validation import (
@@ -97,19 +97,22 @@ def _to_responses(projects: list[Project], open_settings: bool) -> list[dict[str
     """Convert several projects; run in a thread, since opening a seal may call a key service.
 
     The sealed settings open in chunks of at most ``OPEN_BATCH_MAX_ENTRIES`` per key call, and
-    each project renders from its own result. A project whose settings could not be opened is
-    listed with its plain Factory flags, so the list still returns.
+    each project renders from its own result. A project whose settings could not be opened, or
+    whose own Factory is off, is listed with its plain Factory flags.
     """
     if not open_settings:
         return [_to_response(project, open_settings=False) for project in projects]
     opened = open_factory_settings_batch(
-        [project.config.get(FACTORY_CONFIG_KEY) for project in projects]
+        [
+            project.config.get(FACTORY_CONFIG_KEY) if factory_enabled(project.config) else None
+            for project in projects
+        ]
     )
     listed: list[dict[str, Any]] = []
     for index, project in enumerate(projects):
         result = opened.get(index)
         if result is None:
-            listed.append(_to_response(project, open_settings=True))
+            listed.append(_to_response(project, open_settings=False))
         elif isinstance(result, Exception):
             _logger.warning(
                 "Returned project %s without its Factory settings: %s",
