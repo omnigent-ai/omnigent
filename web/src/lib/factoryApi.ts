@@ -684,6 +684,15 @@ export const factoryKeys = {
     ["factory", projectId, "ticket", ticketId, "attachments"] as const,
 };
 
+/** What a sandbox Slack manager's last Repair couldn't carry to its replacement. */
+export interface SlackManagerRecovery {
+  complete: boolean;
+  since: string | null;
+  older: boolean;
+  unknown: string[];
+  failed: string[];
+}
+
 /** One owner-managed Slack channel link for a Factory project. */
 export interface SlackLink {
   manager_task_id?: string;
@@ -693,6 +702,7 @@ export interface SlackLink {
   manager_operation_pending?: boolean;
   manager_state?: "active" | "paused" | "starting" | "needs_repair" | "lead_not_started";
   manager_reason?: string;
+  manager_recovery?: SlackManagerRecovery;
   id: string;
   channel_id: string;
   team_id: string | null;
