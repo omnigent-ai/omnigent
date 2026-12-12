@@ -12377,9 +12377,36 @@ async def _evaluate_policy_with_fresh_engine(
     """Build and evaluate atomically against persisted policy state."""
     async with _policy_evaluation_lock(session_id):
         engine = await asyncio.to_thread(
-            _build_policy_engine_from_spec, spec, session_id, conversation_store, conv
+            _build_policy_engine_for_context, spec, session_id, conversation_store, conv, ctx
         )
         return engine, await engine.evaluate(ctx)
+
+
+def _build_policy_engine_for_context(
+    spec: AgentSpec,
+    session_id: str,
+    conversation_store: ConversationStore,
+    conv: Conversation,
+    ctx: EvaluationContext,
+) -> PolicyEngine:
+    """
+    Build a fresh engine; read an unread tool result only if it could see it.
+
+    :param spec: The session's agent spec.
+    :param session_id: The session id, e.g. ``"conv_abc123"``.
+    :param conversation_store: Store the engine reads policy state from.
+    :param conv: The session's conversation row.
+    :param ctx: The context the engine is built to evaluate. When its content is
+        an :class:`_UnreadToolResult` and a policy of the new engine could see
+        it, the runner's reply is parsed into it here, before evaluation.
+    :returns: The engine.
+    """
+    engine = _build_policy_engine_from_spec(spec, session_id, conversation_store, conv)
+    if isinstance(ctx.content, _UnreadToolResult) and _tool_result_policy_may_fire(
+        engine, ctx.tool_name or ""
+    ):
+        ctx.content.read()
+    return engine
 
 
 async def _evaluate_tool_call_policy(
@@ -15403,6 +15430,192 @@ async def _child_session_summaries_from_conversations(
     ]
 
 
+# A successful runner ``/mcp/execute`` reply is ``JSONResponse({"result": {"output": output}})``:
+# this prefix, one JSON string, then ``}}``.
+_RUNNER_MCP_OUTPUT_PREFIX = b'{"result":{"output":'
+_RUNNER_MCP_OUTPUT_SUFFIX = b"}}"
+
+
+def _tool_result_policy_may_fire(engine: PolicyEngine, tool_name: str) -> bool:
+    """
+    Whether a TOOL_RESULT policy could see or change this tool's result.
+
+    Conservative: a policy that self-selects (``on`` unset) or has a selector for
+    TOOL_RESULT on this tool counts, whatever its label ``condition``. Content
+    capture counts too, since evaluation records the result on its span.
+
+    :param engine: The engine built for this call's TOOL_CALL phase; it carries the
+        same policies the TOOL_RESULT phase would build.
+    :param tool_name: The namespaced tool name, e.g. ``"github__search"``.
+    :returns: ``False`` only when evaluating TOOL_RESULT is a no-op ALLOW.
+    """
+    from omnigent.runtime import telemetry
+
+    if telemetry.should_capture_content():
+        return True
+    for policy in engine.policies:
+        selectors = policy.spec.on
+        if selectors is None:
+            return True
+        for selector in selectors:
+            if selector.phase == Phase.TOOL_RESULT and selector.tool_name in (None, tool_name):
+                return True
+    return False
+
+
+# Bytes a JSON string may not carry unescaped.
+_JSON_CONTROL_BYTES = bytes(range(0x20))
+
+
+def _runner_mcp_output_json(body: bytes) -> memoryview | None:
+    """
+    Return a runner reply's ``output`` as its serialized JSON string, unparsed.
+
+    :param body: The runner's ``/mcp/execute`` response body.
+    :returns: A view of the ``output`` member's bytes when the reply is exactly
+        ``{"result":{"output":"..."}}`` and that member is one valid JSON string.
+        ``None`` for any other reply (an error, an MRTR ``input_required``, another
+        shape, a malformed string), which the caller parses as before.
+    """
+    start, end = len(_RUNNER_MCP_OUTPUT_PREFIX), len(body) - len(_RUNNER_MCP_OUTPUT_SUFFIX)
+    if (
+        end - start < 2
+        or not body.startswith(_RUNNER_MCP_OUTPUT_PREFIX)
+        or not body.endswith(_RUNNER_MCP_OUTPUT_SUFFIX)
+        or body[start] != 0x22  # '"'
+        or body[end - 1] != 0x22
+    ):
+        return None
+    if (
+        body.find(b"\\", start + 1, end - 1) == -1
+        and body.find(b'"', start + 1, end - 1) == -1
+        and body.isascii()
+        and len(body.translate(None, _JSON_CONTROL_BYTES)) == len(body)
+    ):
+        # Plain ASCII with no escape, quote or control byte: already a valid string.
+        return memoryview(body)[start:end]
+    try:
+        # Exactly one valid JSON string. Decode strictly first: json.loads of bytes
+        # passes encoded surrogates, which would reach the client as invalid UTF-8.
+        valid = isinstance(json.loads(body[start:end].decode("utf-8")), str)
+    except ValueError:
+        return None
+    return memoryview(body)[start:end] if valid else None
+
+
+class _UnreadToolResult(dict[str, Any]):
+    """
+    TOOL_RESULT content, ``{"result": ...}``, whose result hasn't been parsed yet.
+
+    The engine built for the phase reads it (see
+    :func:`_build_policy_engine_for_context`) only when one of its policies
+    could see the result; then :meth:`read` parses the runner's reply into it
+    before the evaluation. Otherwise ``"result"`` stays ``None`` and no policy
+    reads it.
+
+    :param parse: Parses the runner's reply, e.g. ``exec_resp.json``.
+    """
+
+    def __init__(self, parse: Callable[[], Any]) -> None:
+        super().__init__(result=None)
+        self._parse = parse
+        self.exec_data: dict[str, Any] | None = None
+
+    def read(self) -> None:
+        """Parse the runner's reply and put its output in ``"result"``."""
+        self.exec_data = cast("dict[str, Any]", self._parse())
+        self["result"] = self.exec_data.get("result", {}).get("output", "")
+
+
+async def _forward_runner_mcp_output(
+    rpc_id: int | str | None,
+    output_json: memoryview,
+    parse: Callable[[], Any],
+    *,
+    session_id: str,
+    spec: AgentSpec,
+    conversation_store: ConversationStore,
+    conv: Conversation,
+    tool_name: str,
+    arguments: dict[str, Any],
+    actor: dict[str, str] | None,
+) -> Response | tuple[dict[str, Any], PolicyEngine, PolicyResult] | None:
+    """
+    Run the TOOL_RESULT phase and relay the runner's string when nothing reads it.
+
+    The phase evaluates under the session's policy lock against a freshly built
+    engine (its span and any label seeding included). When that engine has no
+    policy that could see the result, the result is left out and the runner's
+    string relayed. When it does (one appeared after the TOOL_CALL phase), the
+    reply is parsed there and the same engine evaluates the real result.
+
+    :param rpc_id: The JSON-RPC request id, e.g. ``1``.
+    :param output_json: The runner's ``output`` as a serialized JSON string, from
+        :func:`_runner_mcp_output_json`.
+    :param parse: Parses the runner's reply, e.g. ``exec_resp.json``.
+    :param session_id: The session id, e.g. ``"conv_abc123"``.
+    :param spec: The session's agent spec.
+    :param conversation_store: Store the engine reads policy state from.
+    :param conv: The session's conversation row.
+    :param tool_name: The namespaced tool name, e.g. ``"github__search"``.
+    :param arguments: The arguments the runner ran the tool with.
+    :param actor: Policy principal, as for the TOOL_CALL phase.
+    :returns: The JSON-RPC response when relayed; ``(exec_data, engine, result)``
+        when the reply was parsed and evaluated, for the caller to finish; or
+        ``None`` when the caller has to parse and evaluate itself (the phase
+        returned anything but a plain ALLOW without reading the result).
+    """
+    unread = _UnreadToolResult(parse)
+    ctx = EvaluationContext(
+        phase=Phase.TOOL_RESULT,
+        content=unread,
+        tool_name=tool_name,
+        request_data={"name": tool_name, "arguments": arguments},
+        actor=actor,
+    )
+    engine, result = await _evaluate_policy_with_fresh_engine(
+        session_id, spec, conversation_store, conv, ctx
+    )
+    if unread.exec_data is not None:
+        return unread.exec_data, engine, result
+    if (
+        result.action != PolicyAction.ALLOW
+        or result.data is not None
+        or result.set_labels
+        or result.state_updates
+    ):
+        return None
+    _logger.debug(
+        "MCP tools/call relayed the runner's result: session=%r tool=%r output_json_len=%d",
+        session_id,
+        tool_name,
+        len(output_json),
+        extra={"session_id": session_id},
+    )
+    return _mcp_ok_text_json_response(rpc_id, output_json)
+
+
+def _mcp_ok_text_json_response(
+    rpc_id: int | str | None, text_json: bytes | memoryview
+) -> Response:
+    """
+    The JSON-RPC success response for one text content block, from its JSON string.
+
+    Same members and order as ``_mcp_ok_response(rpc_id, {"content": [{"type":
+    "text", "text": text}]})``; only the string's escaping may differ (the runner
+    writes non-ASCII as UTF-8 rather than ``\\u`` escapes).
+
+    :param rpc_id: The JSON-RPC request id, e.g. ``1``.
+    :param text_json: The text as a serialized JSON string, quotes included.
+    :returns: A :class:`Response` with ``Content-Type: application/json``.
+    """
+    head = json.dumps({"jsonrpc": "2.0", "id": rpc_id})[:-1].encode()
+    body = b"".join(
+        (head, b', "result": {"content": [{"type": "text", "text": ', text_json, b"}]}}")
+    )
+    return Response(content=body, media_type="application/json")
+
+
 async def _handle_mcp_tools_call(
     rpc_id: int | str | None,
     session_id: str,
@@ -15674,6 +15887,8 @@ async def _handle_mcp_tools_call(
     from omnigent.runner.tool_dispatch import MCP_PROXY_FORWARD_TIMEOUT_S
 
     runner_client: httpx.AsyncClient | None = None
+    output_json: memoryview | None = None
+    tool_result_verdict: PolicyResult | None = None
     registry_config = None
     if request is not None and getattr(request.app.state, "mcp_registry", None) is not None:
         registry_config = next(
@@ -15723,7 +15938,16 @@ async def _handle_mcp_tools_call(
                 timeout=MCP_PROXY_FORWARD_TIMEOUT_S,
             )
             exec_resp.raise_for_status()
-            exec_data = exec_resp.json()
+            # With no TOOL_RESULT policy to apply, relay the runner's output string as
+            # it sent it: parsing a large result and rendering it again holds the
+            # event loop (and the GIL) for every byte.
+            output_json = (
+                None
+                if _tool_result_policy_may_fire(engine, namespaced_name)
+                else _runner_mcp_output_json(exec_resp.content)
+            )
+            # Relayed results never reach the parsed path below; a fallback parses.
+            exec_data = exec_resp.json() if output_json is None else {}
         except ConnectionError as exc:
             _logger.warning("Runner MCP execute detached: %s", exc, exc_info=True)
             if operation_id is not None:
@@ -15736,6 +15960,27 @@ async def _handle_mcp_tools_call(
         except Exception as exc:  # noqa: BLE001
             _logger.warning("Runner MCP execute failed: %s", exc, exc_info=True)
             return _mcp_error_response(rpc_id, -32000, "Runner MCP execute failed.")
+        if output_json is not None:
+            forwarded = await _forward_runner_mcp_output(
+                rpc_id,
+                output_json,
+                exec_resp.json,
+                session_id=session_id,
+                spec=spec,
+                conversation_store=conversation_store,
+                conv=conv,
+                tool_name=namespaced_name,
+                arguments=arguments,
+                actor=actor,
+            )
+            if isinstance(forwarded, Response):
+                return forwarded
+            if forwarded is not None:
+                # A TOOL_RESULT policy appeared during the call: the fresh engine
+                # parsed and evaluated the result; finish with that verdict.
+                exec_data, engine, tool_result_verdict = forwarded
+            else:
+                exec_data = exec_resp.json()
     if "error" in exec_data:
         err = exec_data["error"]
         return _mcp_error_response(
@@ -15847,9 +16092,12 @@ async def _handle_mcp_tools_call(
         request_data={"name": namespaced_name, "arguments": arguments},
         actor=actor,
     )
-    engine, result_policy = await _evaluate_policy_with_fresh_engine(
-        session_id, spec, conversation_store, conv, result_ctx
-    )
+    if tool_result_verdict is None:
+        engine, result_policy = await _evaluate_policy_with_fresh_engine(
+            session_id, spec, conversation_store, conv, result_ctx
+        )
+    else:
+        result_policy = tool_result_verdict
 
     if result_policy.set_labels and result_policy.action != PolicyAction.ASK:
         await asyncio.to_thread(engine.apply_label_writes, result_policy.set_labels)
