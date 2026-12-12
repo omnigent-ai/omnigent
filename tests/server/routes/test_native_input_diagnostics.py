@@ -15,8 +15,10 @@ from omnigent.server.routes._sessions.orchestration import (
     _settle_undelivered_native_input,
 )
 from omnigent.server.schemas import SessionEventInput
+from omnigent.server.startup_inputs import STARTUP_LABEL
 from omnigent.stores.conversation_store import PENDING_INPUT_RESPONSE_ID
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from tests._helpers.statements import recorded_statements
 
 
 @pytest.mark.asyncio
@@ -172,12 +174,14 @@ async def test_skipped_message_logs_committed_ids_once_and_keeps_enqueue_identit
 
 
 @pytest.mark.asyncio
-async def test_failed_awaiting_echo_lookup_unholds_entries_for_the_retry(
+async def test_follower_echo_classifies_held_inputs_from_the_rows_already_loaded(
     db_uri: str,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     store = SqlAlchemyConversationStore(db_uri)
-    conv = store.create_conversation(title="Test", labels={"omnigent.wrapper": "claude-native-ui"})
+    conv = store.create_conversation(
+        title="Test",
+        labels={"omnigent.wrapper": "claude-native-ui", STARTUP_LABEL: "ready"},
+    )
     awaiting_id = "a" * 32
     later_id = "b" * 32
     for stable_id, text in ((awaiting_id, "awaiting echo"), (later_id, "later message")):
@@ -197,18 +201,6 @@ async def test_failed_awaiting_echo_lookup_unholds_entries_for_the_retry(
                 )
             ],
         )
-    awaiting = pending_inputs.record(
-        conv.id,
-        [{"type": "input_text", "text": "awaiting echo"}],
-        stable_id=awaiting_id,
-        background_titles_enabled=False,
-    )
-    pending_inputs.record(
-        conv.id,
-        [{"type": "input_text", "text": "later message"}],
-        stable_id=later_id,
-        background_titles_enabled=False,
-    )
     body = SessionEventInput(
         type="external_conversation_item",
         data={
@@ -221,37 +213,23 @@ async def test_failed_awaiting_echo_lookup_unholds_entries_for_the_retry(
             "source_id": "native:later-record:0",
         },
     )
-    original_get_item = store.get_item
-    skipped_lookup_failures = 1
 
-    def get_item_failing_once(conversation_id: str, item_id: str):
-        nonlocal skipped_lookup_failures
-        if item_id == awaiting_id and skipped_lookup_failures:
-            skipped_lookup_failures -= 1
-            raise RuntimeError("database unavailable")
-        return original_get_item(conversation_id, item_id)
+    with recorded_statements(db_uri) as statements:
+        assert await _persist_external_conversation_item(conv.id, conv, body, store)
 
-    monkeypatch.setattr(store, "get_item", get_item_failing_once)
-    with pytest.raises(RuntimeError, match="database unavailable"):
-        await _persist_external_conversation_item(conv.id, conv, body, store)
-
-    # The retry of the same echo reconciles the later input; the awaiting one stays queued.
-    assert await _persist_external_conversation_item(conv.id, conv, body, store)
+    reads = statements[: statements.index("BEGIN IMMEDIATE")]
+    item_reads = [sql for sql in reads if sql.lstrip().startswith("SELECT conversation_items.")]
+    # The retry lookup, the pending list, and restore's recheck of each row it recorded;
+    # classifying the held input reuses those rows.
+    assert len(item_reads) == 4
     items = store.list_items(conv.id).data
-    transcript = [
-        block["text"]
-        for item in items
-        if item.type == "message"
-        for block in item.data.content
-        if block.get("type") == "input_text"
-    ]
-    assert transcript.count("later message") == 1
     echoed = [item for item in items if item.response_id == "resp_native"]
     assert [item.status for item in echoed] == ["completed"]
     assert [item for item in items if item.type == "error"] == []
-    assert [p["pending_id"] for p in pending_inputs.snapshot_for(conv.id)] == [awaiting]
+    # The input still awaiting its own echo stays queued.
+    [awaiting] = pending_inputs.snapshot_for(conv.id)
     assert [item.id for item in store.list_pending_inputs(conv.id)] == [awaiting_id]
-    pending_inputs.resolve(conv.id, awaiting)
+    pending_inputs.resolve(conv.id, awaiting["pending_id"])
 
 
 @pytest.mark.asyncio

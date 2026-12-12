@@ -3867,8 +3867,13 @@ async def _persist_external_conversation_item_unlocked(
         existing = await asyncio.to_thread(conversation_store.get_item, session_id, item.stable_id)
         if existing is not None:
             return existing.id
+    # Saved inputs as this event loaded them; a session without the label has none.
+    saved_inputs: dict[str, ConversationItem] = {}
     if drains_pending_inputs and STARTUP_LABEL in conv.labels:
-        await restore_pending_inputs(conversation_store, session_id)
+        saved_inputs = {
+            saved.id: saved
+            for saved in await restore_pending_inputs(conversation_store, session_id)
+        }
     # A native user message round-tripping back from the transcript:
     # drain its optimistic pending-input entry and fold the entry's file
     # blocks (image / file) into the item BEFORE persisting. The transcript
@@ -3913,16 +3918,7 @@ async def _persist_external_conversation_item_unlocked(
             held_older = [*matched.skipped, *matched.uncertain]
         elif item.stable_id is not None or _is_kiro_native_session(conv):
             # A saved input still awaiting its own echo is not lost yet; it stays queued.
-            try:
-                awaiting_echo, missing = await _split_saved_echo_waits(
-                    conversation_store, session_id, matched.skipped
-                )
-            except Exception:
-                # The match already held every entry it touched; unhold them so a retry can match.
-                _restore_drained_inputs(
-                    session_id, [*matched.skipped, *matched.uncertain], matched.matched
-                )
-                raise
+            awaiting_echo, missing = _split_saved_echo_waits(saved_inputs, matched.skipped)
             skipped_pending = [
                 pending_inputs.classify_missing_native_record(entry) for entry in missing
             ]
@@ -4697,20 +4693,15 @@ def _release_drained_inputs(
             pending_inputs.release(session_id, entry)
 
 
-async def _split_saved_echo_waits(
-    conversation_store: ConversationStore,
-    session_id: str,
+def _split_saved_echo_waits(
+    saved_inputs: dict[str, ConversationItem],
     entries: list[pending_inputs.DrainedInput],
 ) -> tuple[list[pending_inputs.DrainedInput], list[pending_inputs.DrainedInput]]:
     """Split jumped-over entries into saved inputs awaiting their echo, and the rest."""
     awaiting: list[pending_inputs.DrainedInput] = []
     others: list[pending_inputs.DrainedInput] = []
     for entry in entries:
-        saved = None
-        if entry.stable_id is not None:
-            saved = await asyncio.to_thread(
-                conversation_store.get_item, session_id, entry.stable_id
-            )
+        saved = saved_inputs.get(entry.stable_id) if entry.stable_id is not None else None
         (awaiting if awaits_saved_echo(saved) else others).append(entry)
     return awaiting, others
 
