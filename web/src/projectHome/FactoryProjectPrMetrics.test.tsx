@@ -12,7 +12,7 @@ const STATS = `${BASE}/line-stats`;
 const FIRST = "https://github.com/example/repo/pull/7";
 const SECOND = "https://github.com/example/repo/pull/8";
 const SHA = "a".repeat(40);
-type Reply = [number, unknown];
+type Reply = [number, unknown, Record<string, string>?];
 
 function page(
   urls: string[] = [],
@@ -46,10 +46,10 @@ function setup(
       const url = new URL(String(input), "https://example.test");
       const method = init?.method ?? "GET";
       requested.push({ path: `${url.pathname}${url.search}`, method });
-      const [status, body] = await respond(url, method);
+      const [status, body, headers = {}] = await respond(url, method);
       return new Response(JSON.stringify(body), {
         status,
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", ...headers },
       });
     }),
   );
@@ -76,6 +76,7 @@ const emptyStats: Reply = [200, { items: [], next_cursor: null, unreadable: 0 }]
 
 afterEach(() => {
   cleanup();
+  vi.useRealTimers();
   vi.unstubAllGlobals();
 });
 
@@ -390,103 +391,384 @@ it("lets a Viewer retry a first-page cursor capacity conflict without rebuilding
     { path: `${PR}?limit=50`, method: "GET" },
   ]);
 });
+const NOT_BUILT: Reply = [
+  409,
+  {
+    error: {
+      code: "conflict",
+      message: "This hasn't been calculated yet; an Editor can refresh it",
+      building: false,
+    },
+  },
+];
+const BUILDING_WITHOUT_SNAPSHOT: Reply = [
+  409,
+  {
+    error: {
+      code: "conflict",
+      message: "This hasn't been calculated yet; an Editor can refresh it",
+      building: true,
+    },
+  },
+];
+const BUSY: Reply = [
+  409,
+  { error: { code: "refresh_busy", message: "A refresh is already running" } },
+];
+const FINISHED: Reply = [
+  200,
+  {
+    complete: true,
+    building: false,
+    generation: "B",
+    refreshed_at: 1_700_000_000,
+    count: 1,
+    progress: null,
+  },
+];
+const stepped = (sourcesRead: number): Reply => [
+  200,
+  { complete: false, building: true, progress: { phase: "tickets", sources_read: sourcesRead } },
+];
+const rebuildPosts = (requested: { path: string; method: string }[]) =>
+  requested.filter(({ method }) => method === "POST");
+const rebuildButton = () =>
+  screen.getByRole("button", { name: /^(Rebuild PR list|Continue rebuild)$/ });
 
-it("uses the reloaded marker when another Editor finishes a local rebuild", async () => {
-  let started = false;
-  let finishedElsewhere = false;
-  const { requested } = setup((url, method) => {
-    if (url.pathname === `${PR}/refresh` && method === "POST") {
-      started = true;
-      return [200, { complete: false, building: true, progress: null }];
-    }
-    if (url.pathname !== PR) return emptyStats;
-    const result = finishedElsewhere ? page([SECOND], "B") : page([FIRST]);
-    return [
-      200,
-      { ...result, refresh: { ...result.refresh!, building: started && !finishedElsewhere } },
-    ];
-  }, LEVEL_EDIT);
+/** Advances fake time, letting the replies and timers it starts settle. */
+async function tick(ms = 0): Promise<void> {
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(ms);
+  });
+}
+
+it.each<[Reply, RegExp]>([
+  [BUILDING_WITHOUT_SNAPSHOT, /^Building the PR list\.$/],
+  [NOT_BUILT, /This PR list has not been built yet/],
+])("reads the building flag of an unfinished first build: %j", async (reply, expected) => {
+  setup((url) => (url.pathname === PR ? reply : emptyStats), LEVEL_EDIT);
   fireEvent.click(screen.getByRole("button", { name: "PR metrics · Beta" }));
-  await screen.findByRole("link", { name: /example\/repo #7/ });
-  fireEvent.click(screen.getByRole("button", { name: "Rebuild PR list" }));
-  expect(await screen.findByText(/Rebuild unfinished/)).toBeInTheDocument();
-  await waitFor(() => expect(screen.getByRole("button", { name: "Reload PR list" })).toBeEnabled());
-  finishedElsewhere = true;
-  fireEvent.click(screen.getByRole("button", { name: "Reload PR list" }));
-  expect(await screen.findByRole("link", { name: /example\/repo #8/ })).toBeInTheDocument();
-  expect(screen.queryByText(/Rebuild unfinished/)).toBeNull();
-  expect(screen.queryByRole("button", { name: "Continue rebuild" })).toBeNull();
-  expect(screen.getByRole("button", { name: "Rebuild PR list" })).toBeEnabled();
-  expect(requested.filter(({ method }) => method === "POST")).toHaveLength(1);
+  expect(await screen.findByText(expected)).toBeInTheDocument();
+  expect(screen.queryByText(/temporarily unavailable/)).toBeNull();
+  expect(screen.queryByText(/Could not update the PR list/)).toBeNull();
 });
 
-it.each([false, true])(
-  "rechecks a refused rebuild and explicitly continues each build step (first build: %s)",
-  async (firstBuild) => {
-    let attempts = 0;
-    let failRecheck = !firstBuild;
-    const { requested } = setup((url, method) => {
+it("runs an unbuilt list's steps one after another from one click and publishes at the end", async () => {
+  vi.useFakeTimers();
+  let steps = 0;
+  const { requested } = setup((url, method) => {
+    if (method === "POST") {
+      steps += 1;
+      return steps < 3 ? stepped(steps * 8) : FINISHED;
+    }
+    if (url.pathname !== PR) return emptyStats;
+    return steps < 3 ? NOT_BUILT : [200, page([SECOND], "B")];
+  }, LEVEL_EDIT);
+  fireEvent.click(screen.getByRole("button", { name: "PR metrics · Beta" }));
+  await tick();
+  fireEvent.click(rebuildButton());
+  await tick();
+  expect(screen.getByText(/Building the PR list · 8 sources read/)).toBeInTheDocument();
+  await tick(1_000);
+  expect(screen.getByText(/Building the PR list · 16 sources read/)).toBeInTheDocument();
+  await tick(1_000);
+  expect(rebuildPosts(requested)).toHaveLength(3);
+  expect(screen.getByRole("link", { name: /example\/repo #8/ })).toBeInTheDocument();
+  expect(screen.queryByText(/Building the PR list/)).toBeNull();
+});
+
+it("pauses after thirty steps, and Continue runs further steps", async () => {
+  vi.useFakeTimers();
+  let posts = 0;
+  const { requested } = setup((url, method) => {
+    if (method === "POST") {
+      posts += 1;
+      return posts === 31 ? FINISHED : stepped(posts);
+    }
+    if (url.pathname !== PR) return emptyStats;
+    return posts > 30 ? [200, page([SECOND], "B")] : BUILDING_WITHOUT_SNAPSHOT;
+  }, LEVEL_EDIT);
+  fireEvent.click(screen.getByRole("button", { name: "PR metrics · Beta" }));
+  await tick();
+  fireEvent.click(rebuildButton());
+  await tick(40_000);
+  expect(rebuildPosts(requested)).toHaveLength(30);
+  expect(screen.getByText("Paused after 30 steps — Continue")).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Continue rebuild" })).toBeEnabled();
+  await tick(120_000);
+  expect(rebuildPosts(requested)).toHaveLength(30);
+  fireEvent.click(rebuildButton());
+  await tick();
+  expect(rebuildPosts(requested)).toHaveLength(31);
+  expect(screen.getByRole("link", { name: /example\/repo #8/ })).toBeInTheDocument();
+});
+
+it("pauses at ninety seconds even while a step response is still pending", async () => {
+  vi.useFakeTimers();
+  let posts = 0;
+  const { requested } = setup(async (url, method) => {
+    if (method === "POST") {
+      posts += 1;
+      if (posts > 1)
+        return new Promise<Reply>(() => {
+          // Never settles: the budget must end the step.
+        });
+      await new Promise((resolve) => {
+        setTimeout(resolve, 40_000);
+      });
+      return stepped(1);
+    }
+    return url.pathname === PR ? BUILDING_WITHOUT_SNAPSHOT : emptyStats;
+  }, LEVEL_EDIT);
+  fireEvent.click(screen.getByRole("button", { name: "PR metrics · Beta" }));
+  await tick();
+  fireEvent.click(rebuildButton());
+  await tick(40_000);
+  await tick(1_000);
+  expect(rebuildPosts(requested)).toHaveLength(2);
+  await tick(48_000);
+  expect(screen.getByRole("button", { name: "Rebuilding…" })).toBeDisabled();
+  await tick(1_000);
+  expect(screen.getByText("Paused after 1 step — Continue")).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Continue rebuild" })).toBeEnabled();
+  await tick(120_000);
+  expect(rebuildPosts(requested)).toHaveLength(2);
+});
+
+it("Stop sends no further step, and unmount sends none either", async () => {
+  vi.useFakeTimers();
+  const { requested } = setup(
+    (url, method) =>
+      method === "POST" ? stepped(4) : url.pathname === PR ? BUILDING_WITHOUT_SNAPSHOT : emptyStats,
+    LEVEL_EDIT,
+  );
+  fireEvent.click(screen.getByRole("button", { name: "PR metrics · Beta" }));
+  await tick();
+  fireEvent.click(rebuildButton());
+  await tick();
+  expect(screen.getByRole("button", { name: "Rebuilding…" })).toBeDisabled();
+  fireEvent.click(screen.getByRole("button", { name: "Stop" }));
+  await tick(10_000);
+  expect(rebuildPosts(requested)).toHaveLength(1);
+  expect(screen.getByText("Stopped after 1 step — Continue")).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Continue rebuild" })).toBeEnabled();
+  fireEvent.click(rebuildButton());
+  await tick();
+  expect(rebuildPosts(requested)).toHaveLength(2);
+  fireEvent.click(screen.getByRole("button", { name: "Stop" }));
+  cleanup();
+  await tick(10_000);
+  expect(rebuildPosts(requested)).toHaveLength(2);
+});
+
+it("retries busy refreshes at 1, 2 and 4 s, spends six retries, then pauses without an error", async () => {
+  vi.useFakeTimers();
+  const { requested } = setup(
+    (url, method) => (method === "POST" ? BUSY : url.pathname === PR ? NOT_BUILT : emptyStats),
+    LEVEL_EDIT,
+  );
+  fireEvent.click(screen.getByRole("button", { name: "PR metrics · Beta" }));
+  await tick();
+  fireEvent.click(rebuildButton());
+  await tick();
+  expect(rebuildPosts(requested)).toHaveLength(1);
+  await [1_000, 2_000, 4_000, 4_000, 4_000, 4_000].reduce(async (previous, delay) => {
+    await previous;
+    await tick(delay);
+  }, Promise.resolve());
+  await tick();
+  expect(rebuildPosts(requested)).toHaveLength(7);
+  expect(screen.getByText("Paused after 0 steps — Continue")).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Continue rebuild" })).toBeEnabled();
+  expect(screen.queryByText(/Rebuild failed/)).toBeNull();
+  await tick(60_000);
+  expect(rebuildPosts(requested)).toHaveLength(7);
+});
+
+it("honours a longer Retry-After than the schedule before the next refresh", async () => {
+  vi.useFakeTimers();
+  let posts = 0;
+  const { requested } = setup((url, method) => {
+    if (method === "POST") {
+      posts += 1;
+      return posts === 1
+        ? [
+            429,
+            { error: { code: "rate_limited", message: "Try again in 10s" } },
+            { "Retry-After": "10" },
+          ]
+        : FINISHED;
+    }
+    if (url.pathname !== PR) return emptyStats;
+    return posts === 0 ? NOT_BUILT : [200, page([SECOND], "B")];
+  }, LEVEL_EDIT);
+  fireEvent.click(screen.getByRole("button", { name: "PR metrics · Beta" }));
+  await tick();
+  fireEvent.click(rebuildButton());
+  await tick(9_000);
+  expect(rebuildPosts(requested)).toHaveLength(1);
+  await tick(1_000);
+  expect(rebuildPosts(requested)).toHaveLength(2);
+  expect(screen.getByRole("link", { name: /example\/repo #8/ })).toBeInTheDocument();
+});
+
+it("a failed step keeps the previous snapshot visible and shows its error", async () => {
+  vi.useFakeTimers();
+  let posts = 0;
+  setup(
+    (url, method) => {
       if (method === "POST") {
-        attempts += 1;
-        if (attempts === 1) return [503, { error: { message: "Interrupted" } }];
-        if (attempts === 2)
-          return [
-            200,
-            { complete: false, building: true, progress: { phase: "tickets", sources_read: 8 } },
-          ];
-        return [200, { ...page([], "B").refresh, building: false, progress: null }];
+        posts += 1;
+        return posts === 1
+          ? stepped(8)
+          : [400, { error: { code: "invalid_input", message: "Build step failed" } }];
       }
+      return url.pathname === PR ? [200, page([FIRST], "A")] : emptyStats;
+    },
+    LEVEL_EDIT,
+    true,
+  );
+  fireEvent.click(screen.getByRole("button", { name: "PR metrics · Beta" }));
+  await tick();
+  fireEvent.click(rebuildButton());
+  await tick();
+  expect(screen.getByRole("link", { name: /example\/repo #7/ })).toBeInTheDocument();
+  expect(screen.getByText(/Entries below are from the previous snapshot/)).toBeInTheDocument();
+  await tick(1_000);
+  expect(screen.getByRole("alert")).toHaveTextContent(
+    "Rebuild failed: Build step failed. The previous list stays.",
+  );
+  expect(screen.getByRole("link", { name: /example\/repo #7/ })).toBeInTheDocument();
+});
+
+it("a reload or remount starts nothing, even while a build is open", async () => {
+  vi.useFakeTimers();
+  const building = { ...page([FIRST], "A"), refresh: { ...page().refresh!, building: true } };
+  const { client, requested } = setup(
+    (url) => (url.pathname === PR ? [200, building] : emptyStats),
+    LEVEL_EDIT,
+  );
+  fireEvent.click(screen.getByRole("button", { name: "PR metrics · Beta" }));
+  await tick();
+  expect(screen.getByRole("button", { name: "Continue rebuild" })).toBeInTheDocument();
+  cleanup();
+  render(
+    <QueryClientProvider client={client}>
+      <FactoryProjectPrMetrics projectId={PROJECT} permissionLevel={LEVEL_EDIT} />
+    </QueryClientProvider>,
+  );
+  fireEvent.click(screen.getByRole("button", { name: "PR metrics · Beta" }));
+  await tick(60_000);
+  expect(rebuildPosts(requested)).toEqual([]);
+});
+
+it("a Stop leaves the build paused, and a reload reads another Editor's finished build", async () => {
+  vi.useFakeTimers();
+  let finishedElsewhere = false;
+  let started = false;
+  const { requested } = setup((url, method) => {
+    if (method === "POST") {
+      started = true;
+      return stepped(4);
+    }
+    if (url.pathname !== PR) return emptyStats;
+    if (finishedElsewhere) return [200, page([SECOND], "B")];
+    const current = page([FIRST]);
+    return [200, { ...current, refresh: { ...current.refresh!, building: started } }];
+  }, LEVEL_EDIT);
+  fireEvent.click(screen.getByRole("button", { name: "PR metrics · Beta" }));
+  await tick();
+  fireEvent.click(rebuildButton());
+  await tick();
+  fireEvent.click(screen.getByRole("button", { name: "Stop" }));
+  await tick();
+  expect(screen.getByText("Stopped after 1 step — Continue")).toBeInTheDocument();
+  finishedElsewhere = true;
+  fireEvent.click(screen.getByRole("button", { name: "Reload PR list" }));
+  await tick();
+  expect(screen.getByRole("link", { name: /example\/repo #8/ })).toBeInTheDocument();
+  expect(screen.queryByText(/Building the PR list/)).toBeNull();
+  expect(screen.queryByText(/Paused after/)).toBeNull();
+  expect(screen.queryByRole("button", { name: "Continue rebuild" })).toBeNull();
+  expect(screen.getByRole("button", { name: "Rebuild PR list" })).toBeEnabled();
+  expect(rebuildPosts(requested)).toHaveLength(1);
+});
+
+it("closing the dialog stops the loop before its next step", async () => {
+  vi.useFakeTimers();
+  const { requested } = setup(
+    (url, method) =>
+      method === "POST" ? stepped(4) : url.pathname === PR ? BUILDING_WITHOUT_SNAPSHOT : emptyStats,
+    LEVEL_EDIT,
+  );
+  fireEvent.click(screen.getByRole("button", { name: "PR metrics · Beta" }));
+  await tick();
+  fireEvent.click(rebuildButton());
+  await tick();
+  fireEvent.click(screen.getByRole("button", { name: "Close" }));
+  await tick(10_000);
+  expect(rebuildPosts(requested)).toHaveLength(1);
+});
+
+it("a Retry-After that would pass the ninety-second budget pauses without sending", async () => {
+  vi.useFakeTimers();
+  const { requested } = setup(
+    (url, method) =>
+      method === "POST"
+        ? [
+            429,
+            { error: { code: "rate_limited", message: "Try again in 120s" } },
+            { "Retry-After": "120" },
+          ]
+        : url.pathname === PR
+          ? NOT_BUILT
+          : emptyStats,
+    LEVEL_EDIT,
+  );
+  fireEvent.click(screen.getByRole("button", { name: "PR metrics · Beta" }));
+  await tick();
+  fireEvent.click(rebuildButton());
+  await tick();
+  expect(screen.getByText("Paused after 0 steps — Continue")).toBeInTheDocument();
+  await tick(200_000);
+  expect(rebuildPosts(requested)).toHaveLength(1);
+});
+
+it("a failed first step is a failure, not a build in progress, and keeps no previous list", async () => {
+  vi.useFakeTimers();
+  setup((url, method) => {
+    if (method === "POST")
+      return [400, { error: { code: "invalid_input", message: "Build step failed" } }];
+    return url.pathname === PR ? NOT_BUILT : emptyStats;
+  }, LEVEL_EDIT);
+  fireEvent.click(screen.getByRole("button", { name: "PR metrics · Beta" }));
+  await tick();
+  fireEvent.click(screen.getByRole("button", { name: "Rebuild PR list" }));
+  await tick();
+  expect(screen.getByRole("alert")).toHaveTextContent("Rebuild failed: Build step failed.");
+  expect(screen.getByRole("alert")).not.toHaveTextContent("previous list stays");
+  expect(screen.queryByText(/Building the PR list/)).toBeNull();
+  expect(screen.getByRole("button", { name: "Rebuild PR list" })).toBeEnabled();
+});
+
+it("a completed list read from before the click does not end a pause whose refresh is pending", async () => {
+  vi.useFakeTimers();
+  setup(
+    (url, method) => {
+      if (method === "POST") return stepped(4);
       if (url.pathname !== PR) return emptyStats;
-      if (attempts === 1 && failRecheck)
-        return [503, { error: { message: "Recheck interrupted" } }];
-      if (attempts >= 3) return [200, page([SECOND], "B")];
-      if (firstBuild)
-        return [
-          409,
-          {
-            error: {
-              code: "conflict",
-              message: "This hasn't been calculated yet; an Editor can refresh it",
-            },
-          },
-        ];
-      return [200, { ...page([FIRST]), refresh: { ...page().refresh!, building: attempts > 0 } }];
-    }, LEVEL_EDIT);
-    fireEvent.click(screen.getByRole("button", { name: "PR metrics · Beta" }));
-    if (firstBuild) {
-      expect(
-        await screen.findByText(/temporarily unavailable or has not been calculated/),
-      ).toBeInTheDocument();
-      expect(screen.getByRole("button", { name: "Retry PR list" })).toBeEnabled();
-    } else {
-      await screen.findByRole("link", { name: /example\/repo #7/ });
-    }
-    fireEvent.click(screen.getByRole("button", { name: "Rebuild PR list" }));
-    expect(await screen.findByText(/Could not rebuild the PR list/)).toBeInTheDocument();
-    if (!firstBuild) {
-      expect(await screen.findByText(/Could not update the PR list/)).toBeInTheDocument();
-      expect(screen.getByRole("link", { name: /example\/repo #7/ })).toBeInTheDocument();
-      failRecheck = false;
-      fireEvent.click(screen.getByRole("button", { name: "Retry PR list" }));
-    }
-    const retryName = firstBuild ? "Rebuild PR list" : "Continue rebuild";
-    await waitFor(() => expect(screen.getByRole("button", { name: retryName })).toBeEnabled());
-    fireEvent.click(screen.getByRole("button", { name: retryName }));
-    expect(await screen.findByText(/Rebuild unfinished/)).toBeInTheDocument();
-    const continueButton = screen.getByRole("button", { name: "Continue rebuild" });
-    await waitFor(() => expect(continueButton).toBeEnabled());
-    await act(async () => {});
-    expect(attempts).toBe(2);
-    if (!firstBuild)
-      expect(screen.getByRole("link", { name: /example\/repo #7/ })).toBeInTheDocument();
-    fireEvent.click(continueButton);
-    expect(await screen.findByRole("link", { name: /example\/repo #8/ })).toBeInTheDocument();
-    expect(screen.queryByRole("link", { name: /example\/repo #7/ })).toBeNull();
-    expect(screen.queryByText(/Rebuild unfinished/)).toBeNull();
-    expect(requested.filter(({ method }) => method === "POST")).toEqual([
-      { path: `${PR}/refresh`, method: "POST" },
-      { path: `${PR}/refresh`, method: "POST" },
-      { path: `${PR}/refresh`, method: "POST" },
-    ]);
-  },
-);
+      return new Promise<Reply>(() => {
+        // Never settles: the cached finished read must not count as news.
+      });
+    },
+    LEVEL_EDIT,
+    true,
+  );
+  fireEvent.click(screen.getByRole("button", { name: "PR metrics · Beta" }));
+  await tick();
+  fireEvent.click(screen.getByRole("button", { name: "Rebuild PR list" }));
+  await tick(500);
+  fireEvent.click(screen.getByRole("button", { name: "Stop" }));
+  await tick();
+  expect(screen.getByText("Stopped after 1 step — Continue")).toBeInTheDocument();
+});

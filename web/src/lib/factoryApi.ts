@@ -852,8 +852,14 @@ export function listFactoryMergedPrs(
   );
 }
 
-export function rebuildFactoryMergedPrs(projectId: string): Promise<FactoryPrBuild> {
-  return request(projectPath(projectId, "/factory/beta/merged-prs/refresh"), { method: "POST" });
+export function rebuildFactoryMergedPrs(
+  projectId: string,
+  signal?: AbortSignal,
+): Promise<FactoryPrBuild> {
+  return request(projectPath(projectId, "/factory/beta/merged-prs/refresh"), {
+    method: "POST",
+    signal,
+  });
 }
 
 export function listFactoryLineStats(

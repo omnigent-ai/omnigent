@@ -23,17 +23,21 @@ export class ApiError extends Error {
   readonly code: string | null;
   /** The response's `Retry-After`, in milliseconds, when it sent one. */
   readonly retryAfterMs: number | null;
+  /** The merged-PR "not calculated" 409's build flag; null when the body has none. */
+  readonly building: boolean | null;
   constructor(
     message: string,
     status: number,
     code: string | null,
     retryAfterMs: number | null = null,
+    building: boolean | null = null,
   ) {
     super(message);
     this.name = "ApiError";
     this.status = status;
     this.code = code;
     this.retryAfterMs = retryAfterMs;
+    this.building = building;
   }
 }
 
@@ -58,13 +62,15 @@ export { parseRetryAfterMs };
 export async function apiErrorFromResponse(res: Response): Promise<ApiError> {
   let message = `${res.status} ${res.statusText}`.trim();
   let code: string | null = null;
+  let building: boolean | null = null;
   try {
     const body = (await res.json()) as {
-      error?: { code?: string; message?: string };
+      error?: { code?: string; message?: string; building?: unknown };
       detail?: unknown;
       message?: unknown;
       error_code?: unknown;
     };
+    if (typeof body.error?.building === "boolean") building = body.error.building;
     // FastAPI's validation errors put a list in `detail`; only a plain
     // string is a message meant for the user.
     if (body.error?.message) message = body.error.message;
@@ -77,5 +83,5 @@ export async function apiErrorFromResponse(res: Response): Promise<ApiError> {
   }
   // `headers` is optional on hand-built Response stand-ins.
   const retryAfterMs = parseRetryAfterMs(res.headers?.get("Retry-After") ?? null);
-  return new ApiError(message, res.status, code, retryAfterMs);
+  return new ApiError(message, res.status, code, retryAfterMs, building);
 }
