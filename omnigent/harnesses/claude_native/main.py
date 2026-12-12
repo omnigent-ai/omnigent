@@ -12,6 +12,7 @@ import asyncio
 import contextlib
 import functools
 import importlib.resources
+import io
 import json
 import logging
 import math
@@ -6329,10 +6330,11 @@ def _is_resumable_claude_transcript(path: Path, transcript_root: Path | None = N
     :returns: ``True`` when the file exists and holds a JSON-object line.
     """
     try:
-        handle = (
-            path.open("rb") if transcript_root is None else open_transcript(path, transcript_root)
-        )
-        with handle:
+        with (
+            path.open("r", encoding="utf-8")
+            if transcript_root is None
+            else io.TextIOWrapper(open_transcript(path, transcript_root), encoding="utf-8")
+        ) as handle:
             for line in handle:
                 line = line.strip()
                 if not line:

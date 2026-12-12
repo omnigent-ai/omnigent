@@ -14831,6 +14831,24 @@ def test_resolve_native_claude_config_spec_api_key_auth_skips_connect_broker(
     assert claude_native.resolve_native_claude_config(spec=spec, refresh_models=False) is None
 
 
+@pytest.mark.parametrize(
+    ("content", "resumable"),
+    [
+        (b"\xef\xbb\xbf" + b'{"type": "user"}\n', False),
+        (b'{"type": "user"}\r\n{"type": "assistant"}\r\n', True),
+        (b'{"type": "user"}\r{"type": "assistant"}\r', True),
+    ],
+    ids=["utf8-bom", "crlf", "lone-cr"],
+)
+def test_unsandboxed_resume_check_decides_line_endings_and_bom_as_before(
+    tmp_path: Path, content: bytes, resumable: bool
+) -> None:
+    """An unsandboxed transcript is still read as UTF-8 text with universal newlines."""
+    transcript = tmp_path / "session.jsonl"
+    transcript.write_bytes(content)
+    assert claude_native._is_resumable_claude_transcript(transcript) is resumable
+
+
 @pytest.mark.parametrize("shape", ["symlinked-out", "regular"])
 async def test_cold_resume_reads_a_sandboxed_local_transcript_only_under_its_root(
     shape: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
