@@ -494,3 +494,16 @@ def test_a_write_succeeds_when_its_push_fails(
         )
 
     assert response.status_code == 200, response.text
+
+
+def test_a_malformed_space_id_never_reaches_the_ownership_provider(
+    stores: SimpleNamespace, tmp_path: Path
+) -> None:
+    owner = _Ownership(True)
+    client = TestClient(
+        _app(stores, tmp_path, features="spaces,space_owner_cache", ownership=owner)
+    )
+    response = client.get("/v1/spaces/not%20a%20space!", headers=_as(ALICE))
+
+    assert response.status_code == 404
+    assert owner.asked == []

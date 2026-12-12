@@ -21,12 +21,13 @@ checked reads returned.
 from __future__ import annotations
 
 import bisect
+import contextlib
 import copy
 import json
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from typing import Any, Final
 
@@ -132,7 +133,10 @@ class SpaceCache:
         self._space_entries: dict[str, OrderedDict[EntryKey, int]] = {}
         self._groups: dict[GroupKey, _Group] = {}
         self._space_groups: dict[str, set[GroupKey]] = {}
+        # One counter feeds every epoch, so a retired space never reuses an epoch a fill holds.
         self._epochs: dict[str, int] = {}
+        self._epoch_counter = 0
+        self._filling: dict[str, int] = {}
         self._bytes = 0
         self._space_bytes: dict[str, int] = {}
 
@@ -140,14 +144,39 @@ class SpaceCache:
         """*inner*, cached under the space and scope (``"shared"``, or a viewer's key)."""
         return CachedSpaceFiles(inner, self, space_id, scope)
 
-    def holds(self, space_id: str) -> bool:
-        """Whether any state is cached for *space_id*. A dictionary lookup, no lock."""
-        return space_id in self._space_groups
+    def holds_or_filling(self, space_id: str) -> bool:
+        """Whether state is cached for *space_id* or being filled. Lock-free membership."""
+        return space_id in self._space_groups or space_id in self._filling
 
     def epoch(self, space_id: str) -> int:
-        """The space's invalidation count. A fill is accepted only if it is unchanged."""
+        """The space's invalidation epoch. A fill is accepted only if it is unchanged."""
         with self._lock:
             return self._epochs.get(space_id, 0)
+
+    @contextlib.contextmanager
+    def filling(self, space_id: str) -> Iterator[None]:
+        """Mark a read that may fill the cache for *space_id*, from before its epoch is read."""
+        with self._lock:
+            self._filling[space_id] = self._filling.get(space_id, 0) + 1
+        try:
+            yield
+        finally:
+            with self._lock:
+                remaining = self._filling[space_id] - 1
+                if remaining:
+                    self._filling[space_id] = remaining
+                else:
+                    del self._filling[space_id]
+                self._retire_if_idle(space_id)
+
+    def _bump(self, space_id: str) -> None:
+        self._epoch_counter += 1
+        self._epochs[space_id] = self._epoch_counter
+
+    def _retire_if_idle(self, space_id: str) -> None:
+        """Forget a space's epoch once nothing can hold it: no fill in flight, nothing cached."""
+        if space_id not in self._filling and space_id not in self._space_groups:
+            self._epochs.pop(space_id, None)
 
     # -- entries ------------------------------------------------------------------------
 
@@ -224,6 +253,7 @@ class SpaceCache:
             groups.discard(group_key)
             if not groups:
                 self._space_groups.pop(group_key[0], None)
+                self._retire_if_idle(group_key[0])
 
     # -- groups -------------------------------------------------------------------------
 
@@ -267,9 +297,6 @@ class SpaceCache:
             self._evict(key)
         self._remove_group(group_key)
 
-    def _bump(self, space_id: str) -> None:
-        self._epochs[space_id] = self._epochs.get(space_id, 0) + 1
-
     def drop_subtree(self, space_id: str, scope: str, path: str) -> None:
         """Drop *path*'s groups and everything under it, and its parent's listing."""
         prefix = f"{path}/" if path else ""
@@ -290,6 +317,7 @@ class SpaceCache:
                 self._drop_group_locked(group_key)
             self._space_entries.pop(space_id, None)
             self._space_bytes.pop(space_id, None)
+            self._retire_if_idle(space_id)
 
     def cached_bytes(self) -> int:
         with self._lock:
@@ -304,6 +332,12 @@ class CachedSpaceFiles(SpaceFiles):
         self._cache = cache
         self._space_id = space_id
         self._scope = scope
+        # Reads inside a store lock go to the store: a cached value may predate a write that
+        # the lock holder must see (a tombstone reclaimed by another writer, for one).
+        self._locked = threading.local()
+
+    def _inside_lock(self) -> bool:
+        return getattr(self._locked, "depth", 0) > 0
 
     @property
     def supports_delete(self) -> bool:  # type: ignore[override]
@@ -329,8 +363,15 @@ class CachedSpaceFiles(SpaceFiles):
         self._cache.settle(group_key, current)
         return current
 
-    def exclusive(self, name: str) -> Any:
-        return self._inner.exclusive(name)
+    @contextlib.contextmanager
+    def exclusive(self, name: str) -> Iterator[bool]:
+        with self._inner.exclusive(name) as held:
+            depth = getattr(self._locked, "depth", 0)
+            self._locked.depth = depth + 1
+            try:
+                yield held
+            finally:
+                self._locked.depth = depth
 
     def delete_tree(self, path: str) -> None:
         path = _normalized(path)
@@ -339,21 +380,24 @@ class CachedSpaceFiles(SpaceFiles):
 
     def read_json(self, path: str) -> dict:
         path = _normalized(path)
+        if self._inside_lock():
+            return self._inner.read_json(path)
         directory, name = _split(path)
         group_key = self._group(directory)
         key = (*group_key, _FILE, name)
-        fingerprint = self._cache.fresh_fingerprint(group_key)
-        if fingerprint is not None:
-            hit = self._cache.get(key)
-            if hit is not _MISS:
-                return _private(hit)
-        else:
-            fingerprint = self._trusted_fingerprint(group_key, directory)
-        epoch = self._cache.epoch(self._space_id)
-        value = self._inner.read_json(path)
-        if fingerprint is not None:
-            self._cache.put(group_key, key, _private(value), fingerprint, epoch)
-        return value
+        with self._cache.filling(self._space_id):
+            fingerprint = self._cache.fresh_fingerprint(group_key)
+            if fingerprint is not None:
+                hit = self._cache.get(key)
+                if hit is not _MISS:
+                    return _private(hit)
+            else:
+                fingerprint = self._trusted_fingerprint(group_key, directory)
+            epoch = self._cache.epoch(self._space_id)
+            value = self._inner.read_json(path)
+            if fingerprint is not None:
+                self._cache.put(group_key, key, _private(value), fingerprint, epoch)
+            return value
 
     def create_json(self, path: str, value: dict) -> None:
         path = _normalized(path)
@@ -372,23 +416,30 @@ class CachedSpaceFiles(SpaceFiles):
 
     def list_paths(self, path: str) -> list[str]:
         path = _normalized(path)
+        if self._inside_lock():
+            return self._inner.list_paths(path)
         group_key = self._group(path)
         key = (*group_key, _LISTING, "")
-        fingerprint = self._trusted_fingerprint(group_key, path)
-        if fingerprint is not None:
-            hit = self._cache.get(key)
-            if hit is not _MISS:
-                return list(hit)  # type: ignore[call-overload]
-        epoch = self._cache.epoch(self._space_id)
-        names = self._inner.list_paths(path)
-        if fingerprint is not None:
-            self._cache.put(group_key, key, tuple(names), fingerprint, epoch)
-        return names
+        with self._cache.filling(self._space_id):
+            fingerprint = self._trusted_fingerprint(group_key, path)
+            if fingerprint is not None:
+                hit = self._cache.get(key)
+                if hit is not _MISS:
+                    return list(hit)  # type: ignore[call-overload]
+            epoch = self._cache.epoch(self._space_id)
+            names = self._inner.list_paths(path)
+            if fingerprint is not None:
+                self._cache.put(group_key, key, tuple(names), fingerprint, epoch)
+            return names
 
     def list_page(self, path: str, *, after: str | None, limit: int) -> tuple[list[str], bool]:
         # Only a trusted listing already cached is sliced; a page never fills the cache, so a
         # large directory keeps the store's own paging.
-        names = self._cache.cached_names(self._group(_normalized(path)))
+        names = (
+            None
+            if self._inside_lock()
+            else self._cache.cached_names(self._group(_normalized(path)))
+        )
         if names is None:
             return self._inner.list_page(_normalized(path), after=after, limit=limit)
         start = 0 if after is None else bisect.bisect_right(names, after)
