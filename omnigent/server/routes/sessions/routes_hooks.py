@@ -28,12 +28,6 @@ from omnigent.native.native_coding_agents import (
 )
 from omnigent.native.policy_allow_cache import ALLOW_CACHE_FIELD, MAX_ALLOW_CACHE_SECONDS
 from omnigent.pi_extension_ui import timeout_seconds, to_elicitation_params, to_ui_response
-from omnigent.policies.shell_approval import (
-    SHELL_APPROVAL_PARAM,
-    SHELL_CALL_TOO_LONG_TO_REVIEW_MESSAGE,
-    shell_approval_details,
-    shell_call_too_long_to_review,
-)
 from omnigent.runner.routing import RunnerRouter
 from omnigent.runtime import (
     get_agent_cache,
@@ -64,11 +58,6 @@ from omnigent.server.auth import (
     AuthProvider,
 )
 from omnigent.server.permissions import check_session_access
-from omnigent.server.routes._approval_call_details import (
-    TOOL_CALL_TOO_LONG_TO_REVIEW_MESSAGE,
-    TOOL_INPUT_APPROVAL_PARAM,
-    tool_input_fits_approval,
-)
 from omnigent.server.routes._auth_helpers import (
     get_user_id as _get_user_id,
 )
@@ -117,7 +106,6 @@ from omnigent.server.routes._sessions.orchestration import (
 )
 from omnigent.server.schemas import (
     ElicitationRequestParams,
-    ElicitationResult,
 )
 from omnigent.spec.types import (
     Phase,
@@ -287,46 +275,23 @@ _CLAUDE_NATIVE_STRUCTURED_INPUT_EXTRAS = frozenset(
 )
 
 
-def _claude_native_whole_call(
-    tool_name: str,
+def _claude_native_whole_tool_input(
     extras: dict[str, Any],
     tool_input: dict[str, Any] | None,
-    cwd: str | None,
-) -> tuple[dict[str, Any], str | None]:
+) -> dict[str, Any] | None:
     """
-    The extra carrying a gated Claude call whole, for prompts no structured extra describes.
+    The ``tool_input`` extra for a gated Claude call no structured extra describes.
 
     ``content_preview`` stops at 1024 characters, so without it a consumer could only show
     a long call cut off.
 
-    :param tool_name: The gated tool, e.g. ``"Bash"``.
     :param extras: The extras already chosen for this prompt, e.g. ``{"tool_name": "Bash"}``.
     :param tool_input: The PermissionRequest ``tool_input``, e.g. ``{"command": "ls"}``.
-    :param cwd: The hook's working directory, e.g. ``"/work/repo"``.
-    :returns: The extras to add, e.g. ``{"shell_command": {...}}``, and the denial message
-        when the call is too long to show in full.
+    :returns: The whole input, or ``None`` when it is empty or a structured extra carries it.
     """
     if not tool_input or extras.keys() & _CLAUDE_NATIVE_STRUCTURED_INPUT_EXTRAS:
-        return {}, None
-    if shell_call_too_long_to_review(tool_name, tool_input):
-        return {}, SHELL_CALL_TOO_LONG_TO_REVIEW_MESSAGE
-    details = shell_approval_details(tool_name, tool_input, cwd=cwd)
-    if details is not None:
-        return {SHELL_APPROVAL_PARAM: details}, None
-    if not tool_input_fits_approval(tool_input):
-        return {}, TOOL_CALL_TOO_LONG_TO_REVIEW_MESSAGE
-    return {TOOL_INPUT_APPROVAL_PARAM: tool_input}, None
-
-
-def _too_long_to_review_denial(message: str) -> Response:
-    """The PermissionRequest hook response that refuses a call too long to show in full."""
-    denial = {"behavior": "deny", "message": message}
-    return Response(
-        content=json.dumps(
-            {"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": denial}}
-        ),
-        media_type="application/json",
-    )
+        return None
+    return tool_input
 
 
 def register_hooks_routes(
@@ -569,12 +534,9 @@ def register_hooks_routes(
         ):
             extras["file_edit"] = {"tool_name": tool_name, "tool_input": tool_input}
         if is_claude:
-            whole_call, too_long_message = _claude_native_whole_call(
-                tool_name, extras, tool_input, cwd
-            )
-            if too_long_message is not None:
-                return _too_long_to_review_denial(too_long_message)
-            extras.update(whole_call)
+            whole_tool_input = _claude_native_whole_tool_input(extras, tool_input)
+            if whole_tool_input is not None:
+                extras["tool_input"] = whole_tool_input
         asking_name = native_agent.display_name if native_agent is not None else hook_label
         asking_vendor = (
             _NATIVE_POLICY_VENDORS.get(native_agent.key, native_agent.key)
@@ -1417,14 +1379,6 @@ def register_hooks_routes(
                 code=ErrorCode.INVALID_INPUT,
             )
         codex_request = parse_codex_elicitation_request(payload)
-        if codex_request.too_long_to_review:
-            # Declined unshown and without an interrupt, so Codex continues and can retry shorter.
-            return Response(
-                content=json.dumps(
-                    codex_request.build_response(ElicitationResult(action="decline"))
-                ),
-                media_type="application/json",
-            )
         from omnigent.server.routes import sessions as _sf
 
         result = await _publish_and_wait_for_harness_elicitation(

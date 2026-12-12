@@ -1,4 +1,4 @@
-"""Tests for the whole shell call on Codex command approvals."""
+"""Tests for the whole call on Codex command approvals."""
 
 from __future__ import annotations
 
@@ -11,21 +11,21 @@ from omnigent.server.routes._codex_elicitation import (
     parse_codex_elicitation_request,
 )
 
-LONG_COMMAND = "echo " + "x" * 2000
+# Longer than any card preview or former cap, so only an uncut command matches.
+LONG_COMMAND = "echo " + "x" * 20_000
 NETWORK_CONTEXT = {"host": "pypi.org", "protocol": "https"}
 ADDITIONAL_PERMISSIONS = {"fileSystem": {"write": ["/repo/build"]}, "network": {"enabled": True}}
 
 
-def _shell_command(params: dict[str, Any]) -> dict[str, Any]:
+def _tool_input(params: dict[str, Any]) -> dict[str, Any]:
     request = parse_codex_elicitation_request(
         {"id": 7, "method": _CODEX_COMMAND_EXECUTION_REQUEST_APPROVAL_METHOD, "params": params}
     )
-    assert not request.too_long_to_review
-    return request.params.model_dump()["shell_command"]
+    return request.params.model_dump()["tool_input"]
 
 
-def test_a_long_command_carries_its_whole_shell_command_with_its_grants() -> None:
-    shell_command = _shell_command(
+def test_a_long_command_carries_its_whole_call_with_its_grants() -> None:
+    tool_input = _tool_input(
         {
             "threadId": "thr_1",
             "turnId": "turn_1",
@@ -40,33 +40,29 @@ def test_a_long_command_carries_its_whole_shell_command_with_its_grants() -> Non
         }
     )
 
-    assert shell_command == {
+    assert tool_input == {
         "command": LONG_COMMAND,
-        "command_truncated": False,
-        "purpose": "Install the package",
-        "cwd": "/repo",
-        "other_arguments": {
-            "kind": "command",
-            "networkApprovalContext": NETWORK_CONTEXT,
-            "additionalPermissions": ADDITIONAL_PERMISSIONS,
-            "environmentId": "env_1",
-        },
+        "kind": "command",
+        "networkApprovalContext": NETWORK_CONTEXT,
+        "additionalPermissions": ADDITIONAL_PERMISSIONS,
+        "environmentId": "env_1",
+        "description": "Install the package",
     }
 
 
 @pytest.mark.parametrize(
-    ("params", "other_arguments"),
+    ("params", "tool_input"),
     [
-        ({"command": "ls"}, {"kind": "command"}),
+        ({"command": "ls"}, {"command": "ls", "kind": "command"}),
         (
             {"command": "ls", "networkApprovalContext": None, "additionalPermissions": None},
-            {"kind": "command"},
+            {"command": "ls", "kind": "command"},
         ),
-        ({"command": "python", "kind": "writeStdin"}, {"kind": "writeStdin"}),
+        ({"command": "python", "kind": "writeStdin"}, {"command": "python", "kind": "writeStdin"}),
     ],
     ids=["no_context", "null_context", "stdin_write"],
 )
-def test_other_arguments_name_the_kind_and_only_the_grants_present(
-    params: dict[str, Any], other_arguments: dict[str, Any]
+def test_the_call_names_its_kind_and_only_the_grants_present(
+    params: dict[str, Any], tool_input: dict[str, Any]
 ) -> None:
-    assert _shell_command(params)["other_arguments"] == other_arguments
+    assert _tool_input(params) == tool_input

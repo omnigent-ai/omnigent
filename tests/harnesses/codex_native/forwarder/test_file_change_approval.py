@@ -195,15 +195,15 @@ async def test_a_file_change_started_without_changes_is_posted_with_its_whole_st
     ],
     ids=["no_changes", "start_missed", "call_rejected"],
 )
-async def test_a_file_change_without_its_whole_call_in_history_is_declined(
+async def test_a_file_change_whose_call_is_not_in_history_is_still_forwarded(
     tmp_path: Path, events: list[dict[str, Any]], rejected_item_types: frozenset[str]
 ) -> None:
     server, codex = _SessionServer(rejected_item_types), _CodexAppServer()
 
     await _forward([*events, _file_change_approval()], server, codex, tmp_path)
 
-    assert "approval" not in server.delivered()
-    assert codex.responses == [(7, {"decision": "decline"})]
+    assert server.delivered()[-1] == "approval"
+    assert codex.responses == [(7, {"decision": "accept"})]
 
 
 @pytest.mark.asyncio
