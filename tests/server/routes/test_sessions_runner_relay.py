@@ -744,6 +744,7 @@ def test_context_labels_from_turn_usage_shapes() -> None:
     """The label builder is in-process-only and degrades gracefully.
 
     * ``context_tokens`` + a resolvable model → both labels.
+    * a positive harness-reported ``context_window`` → that window, not the model's.
     * a turn with no ``context_tokens`` → empty (native harnesses post their
       own usage, so this path must not double-write their labels).
     * ``context_tokens`` but an unknown/blank model → numerator only (the ring
@@ -755,6 +756,17 @@ def test_context_labels_from_turn_usage_shapes() -> None:
     both = _context_labels_from_turn_usage({"context_tokens": 1234, "model": "claude-sonnet-5"})
     assert both["omnigent.last_context_tokens"] == "1234"
     assert both["omnigent.last_context_window"] == str(get_model_context_window("claude-sonnet-5"))
+
+    # The CLI reports a [1m] model without its marker; the harness's window wins.
+    reported = _context_labels_from_turn_usage(
+        {"context_tokens": 80_000, "context_window": 1_000_000, "model": "claude-sonnet-4-5"}
+    )
+    assert reported["omnigent.last_context_window"] == "1000000"
+    for unusable_window in (0, -1):
+        fallback = _context_labels_from_turn_usage(
+            {"context_tokens": 1234, "context_window": unusable_window, "model": "claude-sonnet-5"}
+        )
+        assert fallback == both
 
     # No window-fill signal → no labels (native external_session_usage owns it).
     assert _context_labels_from_turn_usage({"input_tokens": 10, "output_tokens": 5}) == {}

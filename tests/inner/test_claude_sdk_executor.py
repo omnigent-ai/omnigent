@@ -6926,7 +6926,7 @@ async def test_context_tokens_uses_last_call_not_cumulative_on_multi_iteration_t
 
 
 def _scripted_usage_sdk(turn_scripts: list[list[object]]):
-    """Real SDK message types whose client replays one script per turn."""
+    """Real SDK message types whose client replays one script per turn; exceptions are raised."""
     from claude_agent_sdk import types as sdk_types
 
     class _FakeSDK(_sdk_types()):
@@ -6944,6 +6944,8 @@ def _scripted_usage_sdk(turn_scripts: list[list[object]]):
         class ClaudeSDKClient(_SDKClient):
             async def receive_response(self):
                 for message in turn_scripts.pop(0):
+                    if isinstance(message, BaseException):
+                        raise message
                     yield message
 
     return _FakeSDK
@@ -7331,6 +7333,55 @@ async def test_assistant_message_model_flows_to_turn_usage(
     # Synthetic errors preserve the last real report, or the configured fallback.
     expected_model = "claude-opus-4-8" if observed else "configured-model"
     assert turn.usage["model"] == expected_model
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("turn_fails", [False, True], ids=["completed", "failed"])
+@pytest.mark.parametrize(
+    ("model", "declared_window", "model_override", "expected_window"),
+    [
+        ("claude-sonnet-4-5[1m]", None, None, 1_000_000),
+        ("claude-sonnet-4-5", 1_000_000, None, 1_000_000),
+        ("claude-sonnet-4-5", 1_000_000, "claude-haiku-4-5", None),
+        ("claude-sonnet-4-5", None, "claude-sonnet-4-5[1m]", 1_000_000),
+        ("claude-sonnet-4-5", None, None, None),
+    ],
+)
+async def test_turn_usage_reports_the_configured_context_window(
+    model, declared_window, model_override, expected_window, turn_fails, monkeypatch
+) -> None:
+    """Usage carries the window the session configures, which the CLI's model report drops."""
+    from claude_agent_sdk.types import AssistantMessage, TextBlock
+
+    from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
+    from omnigent.inner.executor import ExecutorError
+
+    monkeypatch.delenv("AP_CONTEXT_WINDOW_OVERRIDE", raising=False)
+    call_usage = {"input_tokens": 100, "output_tokens": 50}
+    script = [
+        AssistantMessage(
+            content=[TextBlock(text="hi")], model="claude-sonnet-4-5", usage=call_usage
+        ),
+        RuntimeError("stream lost") if turn_fails else _sdk_result(call_usage, num_turns=1),
+    ]
+
+    executor = ClaudeSDKExecutor(model=model, context_window=declared_window)
+    with patch(
+        "omnigent.inner.claude_sdk_executor._ensure_sdk",
+        return_value=_scripted_usage_sdk([script]),
+    ):
+        events = [
+            e
+            async for e in executor.run_turn(
+                [{"role": "user", "content": "hi"}], [], "", ExecutorConfig(model=model_override)
+            )
+        ]
+
+    terminal_type = ExecutorError if turn_fails else TurnComplete
+    turn = next(e for e in events if isinstance(e, terminal_type))
+    assert turn.usage is not None
+    assert turn.usage["model"] == "claude-sonnet-4-5"
+    assert turn.usage.get("context_window") == expected_window
 
 
 @pytest.mark.asyncio
