@@ -54,7 +54,6 @@ const SIGN_IN_ONLY = { signIn: true, copySignIns: false };
 
 // Whether the server serves the setup routes; an older server doesn't.
 let serverHasSetup = true;
-
 vi.mock("@/lib/CapabilitiesContext", () => ({
   useServerInfo: () => ({ chrome_browser_profile_setup: serverHasSetup }),
 }));
@@ -2076,6 +2075,126 @@ describe("ChromeBrowserPane", () => {
   });
 });
 
+describe("ChromeBrowserPane on a new tab", () => {
+  const BLANK = {
+    ...STATE,
+    url: "about:blank",
+    title: "about:blank",
+    opened_by_page: false,
+    can_go_back: false,
+    tabs: [{ id: "t1", title: "about:blank", url: "about:blank" }],
+  };
+  const startScreen = () => screen.queryByTestId("chrome-browser-start-screen");
+  const addressBar = () => screen.getByRole("textbox", { name: "Address bar" });
+
+  async function goLiveOnBlank(readOnly = false, state: Record<string, unknown> = BLANK) {
+    await act(async () => {
+      socket().receiveJson({ type: "ready", read_only: readOnly });
+      socket().receiveJson(state);
+    });
+  }
+
+  it("shows a start screen over Chrome's empty page until a page loads", async () => {
+    render(<ChromeBrowserPane conversationId="conv_1" />);
+    // Chrome may not have titled the new tab yet.
+    await goLiveOnBlank(false, { ...BLANK, title: "" });
+
+    expect(startScreen()).toHaveTextContent("Chrome browser");
+    expect(startScreen()).toHaveTextContent("Enter a URL above to open a page.");
+    expect(addressBar()).toHaveValue("");
+
+    typeAddress("example.com");
+    await act(async () => socket().receiveJson({ ...BLANK, loading: true }));
+    expect(startScreen()).toBeNull();
+
+    await act(async () => socket().receiveJson(STATE));
+    expect(startScreen()).toBeNull();
+  });
+
+  it("shows a pop-up a page filled in, though it is blank and untitled", async () => {
+    // As after window.open("") and popup.document.body.innerHTML = "...".
+    render(<ChromeBrowserPane conversationId="conv_1" />);
+    await goLiveOnBlank(false, { ...BLANK, title: "", opened_by_page: true });
+
+    expect(startScreen()).toBeNull();
+  });
+
+  it("shows no start screen for a host that doesn't say who opened the tab", async () => {
+    const { opened_by_page: _omitted, ...fromOlderHost } = BLANK;
+    render(<ChromeBrowserPane conversationId="conv_1" />);
+    await goLiveOnBlank(false, fromOlderHost);
+
+    expect(startScreen()).toBeNull();
+  });
+
+  it("lets clicks through the start screen to the page", async () => {
+    render(<ChromeBrowserPane conversationId="conv_1" />);
+    await goLiveOnBlank();
+
+    // Hit testing is the browser's; jsdom can only show the overlay opts out of it.
+    expect(startScreen()).toHaveClass("pointer-events-none");
+  });
+
+  it("shows a page written into a blank popup, which has a title of its own", async () => {
+    render(<ChromeBrowserPane conversationId="conv_1" />);
+    await goLiveOnBlank(false, { ...BLANK, title: "Your receipt" });
+
+    expect(startScreen()).toBeNull();
+  });
+
+  it("tells a view-only viewer that nothing is open", async () => {
+    render(<ChromeBrowserPane conversationId="conv_1" readOnly />);
+    await goLiveOnBlank(true);
+
+    expect(startScreen()).toHaveTextContent("Nothing is open in this tab yet.");
+  });
+
+  it("puts the cursor in the address bar of a new tab once it shows", async () => {
+    const onFocused = vi.fn();
+    render(<ChromeBrowserPane conversationId="conv_1" focusAddress onFocused={onFocused} />);
+    expect(onFocused).not.toHaveBeenCalled();
+
+    await goLiveOnBlank();
+
+    expect(addressBar()).toHaveFocus();
+    expect(onFocused).toHaveBeenCalled();
+  });
+
+  it("leaves focus alone on a tab with a page open", async () => {
+    const onFocused = vi.fn();
+    render(<ChromeBrowserPane conversationId="conv_1" focusAddress onFocused={onFocused} />);
+    await goLive();
+
+    expect(addressBar()).not.toHaveFocus();
+    expect(onFocused).toHaveBeenCalled();
+  });
+
+  it("doesn't take focus from a field the user is typing in", async () => {
+    const onFocused = vi.fn();
+    render(
+      <>
+        <textarea aria-label="Message" />
+        <ChromeBrowserPane conversationId="conv_1" focusAddress onFocused={onFocused} />
+      </>,
+    );
+    screen.getByRole("textbox", { name: "Message" }).focus();
+    await goLiveOnBlank();
+
+    expect(screen.getByRole("textbox", { name: "Message" })).toHaveFocus();
+    expect(onFocused).toHaveBeenCalled();
+  });
+
+  it("drops the ask when the host has no Chrome browser", async () => {
+    const onFocused = vi.fn();
+    render(<ChromeBrowserPane conversationId="conv_1" focusAddress onFocused={onFocused} />);
+
+    act(() => socket().drop(4404));
+
+    expect(onFocused).toHaveBeenCalled();
+    expect(addressBar()).not.toHaveFocus();
+  });
+});
+
 describe("ChromeBrowserPane with Chrome tabs in the workspace rail", () => {
   const TABS = [
     { id: "t1", title: "Home", url: "https://example.com/" },
@@ -2211,6 +2330,31 @@ describe("ChromeBrowserPane with Chrome tabs in the workspace rail", () => {
     });
     await connect(1);
     expect(socket(1).sentOfType("close_tab")).toEqual([{ type: "close_tab", id: "t2" }]);
+  });
+
+  it("puts the cursor in the address bar once the menu that opened a new tab closes", async () => {
+    renderWithRail();
+    await connect();
+    // The rail's Open new menu holds focus until it closes, then lets it fall to the page. An
+    // embedding app may portal it into its own root rather than the body.
+    const appRoot = document.createElement("div");
+    const menu = document.createElement("div");
+    menu.setAttribute("role", "menu");
+    menu.tabIndex = -1;
+    appRoot.append(menu);
+    document.body.append(appRoot);
+    menu.focus();
+
+    act(() => queueChromeBrowserNewTab("conv_1", undefined, "r1"));
+    expect(socket().sentOfType("new_tab")).toEqual([{ type: "new_tab", request_id: "r1" }]);
+    const address = screen.getByRole("textbox", { name: "Address bar" });
+    expect(address).not.toHaveFocus();
+
+    await act(async () => menu.remove());
+
+    expect(address).toHaveFocus();
+    expect(address).toHaveValue("");
+    appRoot.remove();
   });
 
   it("opens a queued new tab once live, and passes on the host's answer", async () => {
