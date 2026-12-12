@@ -47,7 +47,7 @@ def _holder(
     arrived, release = threading.Event(), threading.Event()
 
     def hold() -> None:
-        with store._hold_exclusive_path(scope, segments, query_name="file_delete") as held:
+        with store._hold_exclusive_dir(scope, segments, query_name="file_delete") as held:
             assert held
             arrived.set()
             release.wait(10)
@@ -203,9 +203,15 @@ def test_a_rename_racing_a_delete_cannot_resurrect_the_space(
     assert store.get(space.id) is None
 
 
-def test_a_page_racing_a_create_keeps_the_new_spaces_marker() -> None:
+def test_a_page_racing_a_create_keeps_the_new_spaces_marker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     # A create between its marker and its metadata must not have its marker
-    # repaired away, or its owner would never see the new space.
+    # repaired away, or its owner would never see the new space — not even
+    # when the create is slow past the marker grace period: the create holds
+    # the owner lock across its whole publication, and a page's repair takes
+    # that lock and rechecks the metadata first. Age is only the trigger.
+    monkeypatch.setattr(volume_module, "_MARKER_GRACE_MS", 0)
     store, files_api, _ = make_volume_space_store(maintain=False)
     store.create(ALICE, "Existing")
     arrived, resume = files_api.gate_calls("files")
@@ -280,36 +286,39 @@ def test_a_deleted_space_refuses_work_while_its_files_wait_to_drain() -> None:
     assert not any(f"/spaces/{space.id}/" in path for path in files.tree())
 
 
-def test_a_delete_that_fails_leaves_no_note_and_the_space_standing() -> None:
-    # The trash note goes after the committed metadata removal, so a failure
-    # before it leaves a live space no drain would later destroy.
+def test_a_delete_that_fails_keeps_the_space_and_drops_its_intent() -> None:
+    # The cleanup note (the intent) is recorded inside the lock, before the
+    # metadata delete commits it; a Files API failure at the commit leaves the
+    # space standing, and the drain drops the intent because the metadata
+    # still exists. The fault is the volume's, injected at the SDK boundary.
     store, files, _ = make_volume_space_store(maintain=False)
     space = store.create(ALICE, "Board")
-    real_delete = store._delete_file
+    metadata_path = store._join("spaces", space.id, "space.json")
+    real_delete = files.delete
 
-    def failing_metadata_delete(path: str) -> None:
-        if path.endswith("space.json"):
+    def refusing_delete(file_path: str) -> None:
+        if file_path == metadata_path:
             raise RuntimeError("the volume refused the delete")
-        real_delete(path)
+        real_delete(file_path)
 
-    store._delete_file = failing_metadata_delete  # type: ignore[method-assign]
+    files.delete = refusing_delete
     with pytest.raises(RuntimeError):
         store.delete(space.id)
-    store._delete_file = real_delete  # type: ignore[method-assign]
+    files.delete = real_delete
     assert store.get(space.id) is not None
-    assert not [path for path in files.tree() if "/.trash/" in path]
-    # A note whose metadata somehow survived is dropped, not drained.
-    store._note_trash(f"spaces/{space.id}", before_ms=1 << 62)
+    # The intent note stands until the drain drops it: the metadata exists.
+    assert [path for path in files.tree() if "/.trash/" in path]
     while store._drain_step():
         pass
     assert store.get(space.id) is not None
     assert not [path for path in files.tree() if "/.trash/" in path]
+    assert any(path.endswith("space.json") for path in files.tree())
 
 
 def test_the_drain_removes_a_deleted_spaces_files_a_bounded_step_at_a_time(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(volume_module, "_DRAIN_ENTRIES_PER_STEP", 5)
+    monkeypatch.setattr(volume_module, "_DRAIN_REMOVALS_PER_STEP", 5)
     store, files, _ = make_volume_space_store()
     space_id = _space_with_files(store, 20)
 
@@ -363,22 +372,69 @@ def test_drain_notes_are_held_one_instance_at_a_time() -> None:
     thread.join(10)
 
 
+def test_a_directory_heavy_tree_drains_across_bounded_steps(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A tree of many small record directories: listings do not consume the
+    # removal budget, so every step descends past the ancestors it rediscovers
+    # and removes entries, and the tree completes in bounded steps.
+    monkeypatch.setattr(volume_module, "_DRAIN_REMOVALS_PER_STEP", 10)
+    store, files, _ = make_volume_space_store(maintain=False)
+    space = store.create(ALICE, "Board")
+    handle = store.space_files(space.id)
+    for record in range(70):
+        handle.mkdirs(f"data/c/{record:02d}")
+        handle.create_json(f"data/c/{record:02d}/00000001.json", {"n": record})
+    assert store.delete(space.id) is True
+
+    steps = 0
+    while store._drain_step():
+        steps += 1
+        assert steps < 200, "the drain made no progress"
+    assert steps > 1  # the budget really bounded it
+    assert not [path for path in files.tree() if f"/spaces/{space.id}/" in path]
+    assert not [path for path in files.tree() if "/.trash/" in path]
+
+
+def test_incomplete_notes_do_not_starve_a_later_small_one() -> None:
+    # Eight pending notes whose trees exceed one step's shared budget still
+    # leave a later small note room in the same step.
+    store, files, _ = make_volume_space_store(maintain=False)
+    owner = store.create(ALICE, "Boards")
+    small = store.create(ALICE, "Small")
+    for number in range(8):
+        handle = store.space_files(store.create(ALICE, f"Wide {number}").id)
+        handle.mkdirs("data")
+        for entry in range(6):
+            handle.create_json(f"data/{entry:02d}.json", {"n": entry})
+    light = store.space_files(small.id)
+    light.mkdirs("data")
+    light.create_json("data/one.json", {"n": 1})
+    for space_id in [s.id for s in store.iter_owned(ALICE) if s.id not in (owner.id, small.id)]:
+        assert store.delete(space_id) is True
+    assert store.delete(small.id) is True
+
+    steps = 0
+    while store._drain_step():
+        steps += 1
+        assert steps < 100
+    assert not [path for path in files.tree() if "/.trash/" in path]
+    assert not [path for path in files.tree() if f"/spaces/{small.id}/" in path]
+
+
 def test_a_resurrected_user_scope_keeps_its_new_files_through_the_drain() -> None:
+    # Generations fence the drain: a resurrected scope's writes go to the new
+    # generation, and the drain of the old one can never address them.
     store, files, _ = make_volume_space_store(maintain=False)
     handle = store.user_files(ALICE)
     handle.mkdirs("shelf/pins")
     handle.create_json("shelf/pins/all.json", {"items": []})
-    # The fake's clock is instant, so age the old file past the tombstone: on
-    # the real API the last write lands a round trip before the tombstone,
-    # which the watermark's strict comparison keeps ordered.
-    old = f"{VOLUME_ROOT}/users/{store._user_dir_name(ALICE, None)}/shelf/pins/all.json"
-    files.write_raw(old, b'{"items": []}', last_modified_ms=1)
 
     store.delete_user_files(ALICE)
     with pytest.raises(NotFound):
         handle.list_paths("shelf")
 
-    # The scope is reborn by a mkdirs, and the new write is newer than the tombstone.
+    # The scope is reborn by a mkdirs, which materializes the new generation.
     handle.mkdirs("shelf/pins")
     handle.create_json("shelf/pins/new.json", {"items": [1]})
     assert handle.read_json("shelf/pins/new.json") == {"items": [1]}
@@ -388,12 +444,38 @@ def test_a_resurrected_user_scope_keeps_its_new_files_through_the_drain() -> Non
     assert handle.read_json("shelf/pins/new.json") == {"items": [1]}
     with pytest.raises(NotFound):
         handle.read_json("shelf/pins/all.json")
-    # A repeated deletion rewrites the tombstone, and the drain keeps it.
+    # The old generation is gone; the new one and its pointer remain.
     key = store._user_dir_name(ALICE, None)
+    assert f"{VOLUME_ROOT}/users/{key}/shelf" not in files.tree()
+
+
+def test_a_same_path_replacement_between_selection_and_deletion_survives() -> None:
+    # Polly's sequence: cleanup selects an old file, the scope is resurrected,
+    # the same path is replaced, and cleanup then deletes the new file. Under
+    # generations the drain's doomed directory is never the path a replacement
+    # writes, so the new file survives by construction.
+    store, files, _ = make_volume_space_store(maintain=False)
+    handle = store.user_files(ALICE)
+    handle.mkdirs("shelf/pins")
+    handle.create_json("shelf/pins/all.json", {"items": ["old"]})
+
     store.delete_user_files(ALICE)
+    doomed = f"{VOLUME_ROOT}/users/{store._user_dir_name(ALICE, None)}"
+    # The drain's selection step — a listing of the doomed record directory —
+    # runs while the scope is resurrected and the same path replaced.
+    listing = store._list_directory(f"{doomed}/shelf/pins")
+    assert any(name == "all.json" for name, _, _ in listing)
+    handle.mkdirs("shelf/pins")
+    handle.create_json("shelf/pins/all.json", {"items": ["new"]})
+    assert handle.read_json("shelf/pins/all.json") == {"items": ["new"]}
+
     while store._drain_step():
         pass
-    assert f"{VOLUME_ROOT}/users/{key}/.deleted" in files.tree()
+    # The replacement survives; the old generation's file is gone, with the
+    # old physical root itself — nothing of the deleted scope remains.
+    assert handle.read_json("shelf/pins/all.json") == {"items": ["new"]}
+    assert doomed not in files.tree()
+    assert not [path for path in files.tree() if path.startswith(f"{doomed}/")]
 
 
 # ── exclusive() and busy writers ───────────────────────────
@@ -465,23 +547,26 @@ def test_nested_holds_take_one_session_per_thread(
 def test_a_writer_locked_out_of_a_deleting_directory_answers_busy(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # Writers and deletions take the directory's key and answer busy when
+    # another deletion holds it; reads hold no locks, so they answer from the
+    # tree while the deletion is in flight.
     monkeypatch.setattr(volume_module, "_LOCK_WAIT_S", 0.2)
-    store, _, _ = make_volume_space_store()
+    store, _, _ = make_volume_space_store(maintain=False)
     handle = store.space_files(store.create(ALICE, "Board").id)
     handle.mkdirs("data")
+    handle.create_json("data/x.json", {"n": 1})
     release, thread = _holder(store, handle._scope, ("data",))
 
     with pytest.raises(Conflict, match="busy"):
-        handle.create_json("data/x.json", {"n": 1})
-    with pytest.raises(Conflict, match="busy"):
-        handle.read_json("data/x.json")
-    with pytest.raises(Conflict, match="busy"):
-        handle.list_paths("data")
+        handle.create_json("data/y.json", {"n": 2})
     with pytest.raises(Conflict, match="busy"):
         handle.delete_tree("data")
+    assert handle.read_json("data/x.json") == {"n": 1}
+    assert handle.list_paths("data") == ["x.json"]
     release.set()
     thread.join(10)
-    handle.create_json("data/x.json", {"n": 1})
+    handle.create_json("data/y.json", {"n": 2})
+    assert handle.read_json("data/y.json") == {"n": 2}
 
 
 def test_busy_deletions_answer_conflict_not_silence(
@@ -492,19 +577,24 @@ def test_busy_deletions_answer_conflict_not_silence(
     store, _, _ = make_volume_space_store(maintain=False)
     space_id = _space_with_files(store, 2)
     handle = store.space_files(space_id)
-    release, thread = _holder(store, handle._scope, ("data",))
-
+    # The scope root's key is what a space deletion takes.
+    release, thread = _holder(store, handle._scope, ())
     with pytest.raises(Conflict, match="busy"):
         store.delete(space_id)
     assert store.get(space_id) is not None
+    release.set()
+    thread.join(10)
+    # A directory deletion takes that directory's key alone.
+    release, thread = _holder(store, handle._scope, ("data",))
     with pytest.raises(Conflict, match="busy"):
         handle.delete_tree("data")
     release.set()
     thread.join(10)
+    assert store.get(space_id) is not None
     user = store.user_files(ALICE)
     user.mkdirs("shelf")
     user.create_json("shelf/pins.json", {"items": []})
-    release, thread = _holder(store, user._scope, ("shelf",))
+    release, thread = _holder(store, user._scope, ())
     with pytest.raises(Conflict, match="busy"):
         store.delete_user_files(ALICE)
     release.set()
@@ -513,44 +603,37 @@ def test_busy_deletions_answer_conflict_not_silence(
     assert user.read_json("shelf/pins.json") == {"items": []}
 
 
-def test_delete_tree_keeps_its_locks_session_alive_and_fails_when_it_is_lost(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    store, _, _ = make_volume_space_store(maintain=False)
+def test_delete_tree_holds_its_lock_session_for_its_commit_only() -> None:
+    # A deletion is O(1): the session it opens closes when the pointer commit
+    # lands, and no drain ever runs under it — the note drains later, fenced
+    # by its generation.
+    store, files, locks = make_volume_space_store(maintain=False)
     handle = store.space_files(store.create(ALICE, "Board").id)
     handle.mkdirs("data/big")
-    for number in range(volume_module._DRAIN_CONCURRENCY + 3):
+    for number in range(20):
         handle.create_json(f"data/big/{number:03d}.json", {"n": number})
+    opened: list[str] = []
+    real_open = locks.open_lease
 
-    kept_alive = {"count": 0}
+    def counting_open(query_name: str):  # type: ignore[no-untyped-def]
+        opened.append(query_name)
+        return real_open(query_name)
 
-    class CountingLease:
-        def keepalive(self) -> None:
-            kept_alive["count"] += 1
-
-    real_lease = store._current_lease
-    monkeypatch.setattr(store, "_current_lease", lambda: CountingLease(), raising=False)
+    locks.open_lease = counting_open  # type: ignore[method-assign]
     handle.delete_tree("data/big")
-    assert kept_alive["count"] > 0
-    monkeypatch.setattr(store, "_current_lease", real_lease, raising=False)
-
-    # A session lost mid-deletion stops the deletion instead of continuing
-    # without its lock.
-    handle.mkdirs("data/big")
-    for number in range(volume_module._DRAIN_CONCURRENCY + 3):
-        handle.create_json(f"data/big/{number:03d}.json", {"n": number})
-
-    class DyingLease:
-        def keepalive(self) -> None:
-            raise RuntimeError("the session was closed")
-
-    monkeypatch.setattr(store, "_current_lease", lambda: DyingLease(), raising=False)
-    with pytest.raises(Conflict, match="lock was lost"):
-        handle.delete_tree("data/big")
-    monkeypatch.setattr(store, "_current_lease", real_lease, raising=False)
-    # The part already removed stays removed; the rest remains, still guarded.
-    left = handle.list_paths("data/big")
-    assert len(left) > 0 and len(left) < volume_module._DRAIN_CONCURRENCY + 3
+    assert opened == ["delete_space_tree"]  # the commit's session, closed
+    with pytest.raises(NotFound):
+        handle.read_json("data/big/000.json")
+    while store._drain_step():
+        pass
+    # The drain claims each note in its own short session — never under the
+    # deletion's — and finishes the doomed generation. With the removal budget
+    # shared per note and twenty files, several bounded steps may each claim
+    # the note again once the previous step releases it.
+    assert opened[0] == "delete_space_tree"
+    assert opened.count("delete_space_tree") == 1
+    assert all(name == "drain_trash_note" for name in opened[1:])
+    assert not [path for path in files.tree() if "/data/big/" in path]
 
 
 # ── Real Postgres advisory locks ────────────────────────────
@@ -596,7 +679,20 @@ def test_advisory_locks_exclude_and_release_on_a_real_postgres(db_uri: str) -> N
         try:
             assert contender.acquire([(key, True)], timeout_s=0.2) is False
         finally:
+            # A timed-out lock_timeout statement aborts the transaction, so a
+            # failed lease is closed — exactly what the store does with it.
             contender.close()
+        for exclusive in (True, False):
+            # A zero timeout tries without waiting: Postgres's
+            # lock_timeout=0 would mean no timeout at all, so this uses
+            # pg_try_ instead and answers at once.
+            contender = locks.open_lease("lock")
+            try:
+                started = time.monotonic()
+                assert contender.acquire([(key, exclusive)], timeout_s=0) is False
+                assert time.monotonic() - started < 1
+            finally:
+                contender.close()
         release.set()
         thread.join(10)
         # Released with the lease's end, and two shared holders coexist.
@@ -696,7 +792,7 @@ def test_a_batch_reads_its_paths_together_under_one_session() -> None:
     handle.mkdirs("data/cards")
     for number in range(3):
         handle.create_json(f"data/cards/c{number}.json", {"n": number})
-    arrived, resume = files_api.gate_calls("data/cards/", count=3)
+    arrived, resume = files_api.gate_calls("cards/c", count=3)
     opened: list[str] = []
     real_open = locks.open_lease
 
@@ -721,8 +817,8 @@ def test_a_batch_reads_its_paths_together_under_one_session() -> None:
     assert [(result.value, result.error) for result in results[0]] == [
         ({"n": number}, None) for number in range(3)
     ]
-    # One session for the batch of three paths.
-    assert opened == ["read_space_files_batch"]
+    # Reads are lock-free: the whole batch opened no lock session.
+    assert opened == []
     listings = handle.list_paths_batch(["data/cards", "data/missing"])
     assert [(listing.value, type(listing.error)) for listing in listings] == [
         ([f"c{number}.json" for number in range(3)], type(None)),
@@ -744,29 +840,46 @@ def test_a_deleted_space_refuses_every_path_of_a_batch() -> None:
     assert all(isinstance(listing.error, NotFound) for listing in listings)
 
 
-def test_a_locked_out_batch_reports_busy_for_each_path(
+def test_a_batch_racing_a_committed_delete_answers_what_the_tree_is_now(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # One untakeable lock answers busy for every valid path, as each read alone
-    # would; an invalid path still reports its own refusal.
+    # Reads hold no locks, so a batch reads alongside a deletion; when the
+    # pointer commits between the batch's resolution and its reads, the
+    # post-check makes each covered path read once more — its fresh
+    # resolution answers what the tree is now — and a path moved again
+    # answers NotFound. An invalid path still reports its own refusal.
     monkeypatch.setattr(volume_module, "_LOCK_WAIT_S", 0.2)
     from omnigent.stores.space_store import InvalidInput
 
-    store, _, _ = make_volume_space_store(maintain=False)
+    store, files_api, _ = make_volume_space_store(maintain=False)
     handle = store.space_files(store.create(ALICE, "Board").id)
     handle.mkdirs("data")
-    release, thread = _holder(store, handle._scope, ("data",))
-
-    results = handle.read_json_batch(["data/a.json", "data/b.json", "../escape.json"])
-    assert [type(result.error) for result in results] == [Conflict, Conflict, InvalidInput]
-    listings = handle.list_paths_batch(["data", "../escape"])
-    assert [type(listing.error) for listing in listings] == [Conflict, InvalidInput]
-    release.set()
-    thread.join(10)
-
     handle.create_json("data/a.json", {"n": 1})
-    reads = handle.read_json_batch(["data/a.json", "data/b.json"])
-    assert reads[0].value == {"n": 1} and isinstance(reads[1].error, NotFound)
+    handle.create_json("data/b.json", {"n": 2})
+    # Gate the batch's file downloads; while they wait, delete the directory.
+    arrived, resume = files_api.gate_calls("data/a.json", count=1)
+    batched: list = []
+
+    def reader() -> None:
+        batched.append(handle.read_json_batch(["data/a.json", "data/b.json", "../escape.json"]))
+
+    thread = threading.Thread(target=reader)
+    thread.start()
+    assert arrived.wait(10)
+    handle.delete_tree("data")
+    resume.set()
+    thread.join(10)
+    results = batched[0]
+    assert isinstance(results[2].error, InvalidInput)
+    assert all(isinstance(result.error, NotFound) for result in results[:2])
+    # After the deletion, writes into the tree stay refused until a mkdirs
+    # materializes the new generation, and then a create works at once.
+    with pytest.raises(NotFound):
+        handle.create_json("data/c.json", {"n": 3})
+    handle.mkdirs("data")
+    handle.create_json("data/c.json", {"n": 3})
+    assert handle.read_json("data/c.json") == {"n": 3}
+    assert handle.read_json_batch(["data/c.json"])[0].value == {"n": 3}
 
 
 def test_the_documents_bulk_list_rides_the_native_hooks() -> None:

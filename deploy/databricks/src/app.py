@@ -12,6 +12,7 @@ import sys
 import threading
 import time
 import traceback
+from collections.abc import Callable
 from pathlib import Path as _Path
 
 from web_ui_archive import extract_web_ui_archive as _extract_web_ui_archive
@@ -246,18 +247,17 @@ try:
     host_store = HostStore(DB_URI)
     scheduled_task_store = SqlAlchemyScheduledTaskStore(DB_URI)
 
-    # Spaces live in a dedicated folder of the artifact volume and coordinate
-    # through Lakebase advisory locks. Construction does no volume or database
-    # I/O; with the spaces feature off the routes answer 404 per request, the
-    # store connects to nothing, and its cleanup reads the flag live so turning
-    # the feature off stops it.
-    from omnigent.server.feature_flags import Feature, resolve_feature_flags
-
+    # Spaces live in a dedicated folder of the artifact volume, coordinated by
+    # Lakebase advisory locks; construction is lazy, connecting and calling
+    # nothing while the feature is off. The store's cleanup reads the serving
+    # app's own flag predicate — bound after create_app builds it below — so
+    # the store and the routes see one live answer.
+    spaces_serving: list[Callable[[], bool]] = []
     space_store = DatabricksVolumeSpaceStore(
         SPACES_URI,
         DB_URI,
         workspace_client=_workspace_client,
-        maintain=lambda: resolve_feature_flags().enabled(Feature.SPACES),
+        maintain=lambda: bool(spaces_serving) and spaces_serving[0](),
     )
 
     agent_cache = AgentCache(artifact_store=artifact_store, cache_dir=CACHE_DIR)
@@ -368,6 +368,7 @@ try:
         mcp_registry=build_mcp_registry_from_env(DB_URI),
         space_store=space_store,
     )
+    spaces_serving.append(app.state.spaces_available)
 
     if __name__ == "__main__":
         from omnigent.server.graceful_shutdown import SERVER_GRACEFUL_SHUTDOWN_TIMEOUT_S, serve

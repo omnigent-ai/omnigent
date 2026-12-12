@@ -115,6 +115,10 @@ class FakeDatabricksFiles:
     def calls(self) -> list[str]:
         return list(self._calls)
 
+    def reset_calls(self) -> None:
+        """Forget the call log; the tree stays."""
+        self._calls.clear()
+
     def gate_calls(
         self, path_substring: str, *, count: int = 1
     ) -> tuple[threading.Event, threading.Event]:
@@ -296,7 +300,8 @@ class _InProcessLease:
         self._taken: list[tuple[str, bool]] = []
 
     def acquire(self, requests: Sequence[tuple[str, bool]], *, timeout_s: float) -> bool:
-        deadline = time.monotonic() + timeout_s
+        # A zero timeout tries without waiting, as pg_try does.
+        deadline = time.monotonic() + (0 if timeout_s <= 0 else timeout_s)
         gained: list[tuple[str, bool]] = []
         for key, exclusive in requests:
             mode = next((held for held_key, held in self._taken if held_key == key), None)
@@ -486,6 +491,29 @@ class SpaceStoreCase:
         if self.kind == "local":
             return str(self.root / "spaces" / space_id / "files" / relative)
         return f"{VOLUME_ROOT}/spaces/{space_id}/files/{relative}"
+
+    def drain_to_completion(self) -> None:
+        """Run the backend's deferred cleanup, if it has one, until it is done."""
+        if self.kind == "volume":
+            store = self.store
+            while store._drain_step():
+                pass
+        else:
+            from omnigent.stores.space_store.local import LocalSpaceStore
+
+            LocalSpaceStore(str(self.root))._empty_trash()
+
+    def space_scope_files(self, space_id: str) -> list[str]:
+        """Every file still stored under the space's scope, if any."""
+        if self.kind == "local":
+            root = self.root / "spaces" / space_id
+            return sorted(str(path) for path in root.rglob("*") if path.is_file())
+        assert self.fake is not None
+        return [
+            path
+            for path, entry in self.fake.tree().items()
+            if not entry.is_directory and f"/spaces/{space_id}/" in path
+        ]
 
     def leave_stale_marker(self, space_id: str, owner_id: str, registration: str | None) -> None:
         """Put a deleted space's owner marker back, as a deletion that stopped."""

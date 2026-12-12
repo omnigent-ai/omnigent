@@ -246,25 +246,28 @@ def test_metadata_with_the_wrong_shape_is_corrupt(case: SpaceStoreCase, store: S
 
 
 def test_writes_after_a_deletion_fail_and_never_bring_its_files_back(
-    store: SpaceStore, tmp_path: Path
+    case: SpaceStoreCase, store: SpaceStore
 ) -> None:
     space = store.create(ALICE, "Board")
     files = store.space_files(space.id)
     files.mkdirs("data/cards")
+    files.create_json("data/cards/x.json", {"a": 1})
     assert store.delete(space.id) is True
 
     with pytest.raises(NotFound, match="Space not found"):
         files.mkdirs("data/cards/c1")
     with pytest.raises(NotFound, match="Space not found"):
-        files.create_json("data/cards/x.json", {"a": 1})
+        files.create_json("data/cards/y.json", {"a": 2})
     assert store.rename(space.id, "Renamed") is None
-    assert not (tmp_path / "spaces" / "spaces" / space.id).exists()
+    # Nothing of the space remains in the backend's storage, whichever its
+    # layout is, once the deferred cleanup has run.
+    case.drain_to_completion()
+    assert not case.space_scope_files(space.id)
 
 
 def test_deletion_racing_renames_and_writes_leaves_nothing_behind(
-    store: SpaceStore, tmp_path: Path
+    case: SpaceStoreCase, store: SpaceStore
 ) -> None:
-    root = tmp_path / "spaces" / "spaces"
     for trial in range(8):
         space = store.create(ALICE, "Board")
         files = store.space_files(space.id)
@@ -287,6 +290,9 @@ def test_deletion_racing_renames_and_writes_leaves_nothing_behind(
                 scope.create_json(f"data/cards/c{number}/00000001.json", {"n": number})
             except NotFound:
                 pass  # Deleted first: refused, as it should be.
+            except Conflict as exc:
+                if exc.reason != "busy":  # A racing deletion's lock: retryable.
+                    failures.append(exc)
             except BaseException as exc:
                 failures.append(exc)
 
@@ -299,8 +305,8 @@ def test_deletion_racing_renames_and_writes_leaves_nothing_behind(
         for thread in threads:
             thread.join()
         assert failures == [], (trial, failures)
-        if root is not None:
-            assert not (root / space.id).exists(), trial
+        case.drain_to_completion()
+        assert not case.space_scope_files(space.id), trial
         assert store.get(space.id) is None
 
 
@@ -552,6 +558,21 @@ def test_owned_spaces_page_through_once_and_skip_markers_left_by_a_deletion(
     for cursor in ("../x", "s00000000", "s1/abc", made[0]):
         with pytest.raises(InvalidInput):
             store.list_owned_page(ALICE, limit=2, after=cursor)
+
+
+def test_owned_spaces_page_through_with_no_stale_markers(store: SpaceStore) -> None:
+    # A page that fills on the last item of its read wave keeps a same-segment
+    # cursor while unread markers remain: paging never stops a page early.
+    made = sorted(store.create(ALICE, f"Board {n}").id for n in range(5))
+    pages: list[list[str]] = []
+    cursor = None
+    while True:
+        page, cursor = store.list_owned_page(ALICE, limit=2, after=cursor)
+        pages.append([space.id for space in page])
+        if cursor is None:
+            break
+    assert [space_id for page in pages for space_id in page] == made
+    assert all(len(page) == 2 for page in pages[:-1])
 
 
 def test_a_page_of_owned_spaces_reads_a_bounded_part_of_a_large_account(

@@ -1,74 +1,105 @@
 """Unity Catalog volume implementation of :class:`~omnigent.stores.space_store.SpaceStore`.
 
 The interim store for a server deployed as a Databricks App, which runs on
-Lakebase and a UC volume and has no shared file system for the local store
-(``docs/DATABASE_BEST_PRACTICES.md``, "Storage layer and workload design":
-one persistence path per workload). A database-backed store may replace it;
-until then this one serves Spaces there with no schema change. Layout under
-``storage_location`` (a ``dbfs:/Volumes/<catalog>/<schema>/<volume>/spaces``
-URI)::
+Lakebase and a UC volume and has no shared file system for the local store.
+A database-backed store may replace it; until then this one serves Spaces
+there with no schema change. Read speed is addressed separately by the owner
+cache (#17434): this store only has to be correct underneath it and cheap
+enough for the uncached paths.
 
-    spaces/<id>/space.json        # metadata, replaced atomically on rename
+## Deletion: hide, then clean up
+
+The Files API has no rename, so a deletion cannot move a tree out of sight.
+Instead every deletable directory has a *generation pointer*: a small file
+under the scope's ``.p/`` mirror tree, named for the directory's logical path,
+whose content names the live generation. A directory lives at its logical
+path until it is deleted; ``delete_tree`` uploads the next generation's
+pointer, and after that the directory's live content is
+``<name>.g<generation>`` — materialized lazily by the next ``mkdirs``.
+
+The pointer upload is the atomic commit. Every operation resolves the
+pointers covering its path before it touches the volume, so from that moment
+the deleted tree answers ``NotFound`` for everyone, and the old directory —
+still physically there — drains later in bounded, resumable steps recorded in
+``.trash/`` notes. Because a re-created directory goes to a fresh
+generation, the drain can never address a new file: no timestamps, no
+watermarks, and no race between cleanup and replacement.
+
+Reads take no advisory locks at all — the pointer consult *is* the atomicity
+— so a reader never blocks a deletion and vice versa; a read that resolves a
+directory, then meets a committed deletion before its download, reads
+pre-deletion content from the old generation, exactly the local store's
+rename semantics. A *single-file* read is linearizable without a post-read
+check: whether it finds the file or not, its answer equals the state at some
+instant between the read's start and end (before the commit or after it),
+which is all the contract asks. A *multi-entry* read — a listing, or a batch
+window — observes several entries at once, so it re-probes the covering
+pointers after the read and reads the tree once more (or answers
+``NotFound``) when a deletion committed underneath it; otherwise the
+deferred drain could empty the old generation mid-observation and show a
+partly removed tree.
+
+## Coordination
+
+Postgres transaction-scoped advisory locks, one lazy small-pool engine.
+Writers take a shared lock on their scope root and each ancestor directory,
+excluding a deletion of any of them; a directory deletion takes the exclusive
+lock on that directory alone (readers hold nothing, so they are not
+excluded — the pointer consult keeps them correct); a space or user-scope
+deletion takes the exclusive lock on the scope root. ``exclusive(name)``
+locks in its own namespace, so a held record or queue lock never blocks
+unrelated file reads. Nested holds run in the thread's one open session, so
+a record lock with a write inside it takes a single connection; a key the
+lease already holds is covered without asking again, so a block that writes
+into a directory and then removes it — the document layer's record pattern —
+rides on its own earlier hold (the record lock is what excludes that
+directory's other writers there). A wait past five seconds answers
+``Conflict(reason="busy")``, which the routes map to a retryable 503; a
+zero-timeout acquisition tries without waiting — Postgres's
+``lock_timeout=0`` means no timeout, so that case uses the ``pg_try_``
+variants — and is what the drain uses to skip a note another instance holds.
+
+Every app instance serving one volume root must coordinate through the same
+database: advisory locks are per-database. The lock-key derivation is a
+cross-version protocol and must not change while older and newer servers
+share a deployment.
+
+## Layout
+
+    spaces/<id>/space.json        # metadata; deleting it deletes the space
     spaces/<id>/files/...         # the space's SpaceFiles scope
+    spaces/<id>/files/.p/<path>   # generation pointers for that scope
     owners/<owner key>/head.json   # the owner's first and newest marker segments
     owners/<owner key>/sNNNNNNNN/<id>  # empty marker: which spaces a user owns
-    users/<user key>/...          # one user's SpaceFiles scope (shelf, per-space folders)
-    users/<user key>/.deleted     # tombstone: the scope is deleted, awaiting its drain
-    .trash/<note id>               # JSON note of a subtree still to be drained
+    users/<user key>/...          # one user's SpaceFiles scope
+    users/.p/<user key>           # that scope root's generation pointer
+    users/<user key>/.p/<path>     # generation pointers inside the scope
+    .trash/<note id>               # JSON note of a doomed physical directory
 
-Owner and user keys are the same SHA-256 prefixes the local store uses, and
-``space.json`` holds the same shape, so the two stores keep the same semantics.
+Pointer files and generation directories are store-internal: a logical
+segment named ``.p`` or ending ``.g<digits>`` is refused, listings present a
+live generation under its plain name, and doomed trees never appear.
 
-The Files API has no rename and creates missing parents on every write, so
-the guarantees the local store gets from the file system come from elsewhere:
+A user-scope deletion is the same mechanism at the scope root: the pointer in
+``users/.p/`` names the next generation, and a ``mkdirs`` resurrects the
+scope by materializing it. A space deletion removes its metadata under the
+exclusive scope lock — the whole scope refuses at once — after recording the
+cleanup note, so a failed deletion leaves the space standing and the drain
+drops notes whose deletion never committed.
 
-- Coordination is Postgres transaction-scoped advisory locks
-  (:func:`pg_advisory_xact_lock` and its shared twin). Every app instance
-  serving one volume root must coordinate through the same database:
-  advisory locks are per-database. The lock keys are hashes of the volume
-  root, a namespace, a scope and a name — that derivation is a cross-version
-  protocol, so it must not change while older and newer servers share a
-  deployment. Writes take a shared lock on their scope and every ancestor
-  directory, deletions the exclusive one on their target, which is what
-  keeps a write from re-creating a directory a deletion is removing.
-  ``exclusive(name)`` takes an exclusive lock in its own namespace, so a
-  held record or queue lock never blocks unrelated file reads. Nested holds
-  run in the thread's one open session, so a block that reads a subtree and
-  then removes it — the document layer's record pattern — rides on its own
-  earlier shared hold; concurrent readers of that subtree are then not
-  excluded while it goes, which this interim store accepts.
-- Deleting a space removes its metadata first, so the space is gone at once;
-  the trash note goes last, so one only exists once the deletion it
-  describes has committed. Every operation in a deleted space refuses
-  first (the metadata is missing), and a deleted user scope refuses on its
-  ``.deleted`` tombstone until a ``mkdirs`` clears it.
-- A user scope's drain only removes files at or before its note's watermark,
-  which the deletion read from the tombstone's own storage-side mtime, so a
-  scope resurrected after its deletion keeps the new writes.
-
-``delete_tree`` cannot defer the way the local store's rename does: the
-document layer deletes a path and re-creates it at once, and without a
-rename a later drain could not tell the new file from an old one at the same
-path. It removes the whole subtree synchronously, bottom-up, under its
-exclusive lock, keeping the lock's session alive between batches. That
-leaves a known limitation of this interim store: a delete_tree larger than
-a few hundred files takes one Files API call per file (about 200 ms each,
-sequentially), holding its lock and one connection for the whole removal —
-the guide's "Bound transactions and background jobs with batches as well"
-rule is met by the deferred drain, but not by this synchronous one. A
-Postgres lock queue can also convoy: shared readers queue behind a waiting
-exclusive request on the same key until the wait's 5 s timeout.
-
-A failed create leaves empty ``spaces/<id>`` directories behind until the
-volume is cleaned by hand; a scope resurrected before its drain finished
-still shows the deleted account's old files until the drain reaches them.
+Known limitations: uncached deep reads pay one probe wave (~95 ms) before
+their call, and a listing one more concurrent probe of its children's
+pointers; ``data.v1.list`` on an owner's cold scope costs about one call per
+entry. The document layer's capacity probes make a write request cost 15–40 s
+end to end on this store (measured on a deployed App) — addressed separately
+by the owner cache and by batching the probes, not here.
 """
 
 from __future__ import annotations
 
+import bisect
 import contextlib
 import hashlib
-import heapq
 import io
 import json
 import logging
@@ -131,21 +162,22 @@ _LOCK_POOL_TIMEOUT_S = 15
 _OWNER_SEGMENT_SIZE = 1000
 # Missing owner segments one retirement skips before recording how far it got.
 _HEAD_PROBES_PER_CALL = 8
-# A marker younger than this is left alone: it may belong to a create that
-# has written its marker but not its metadata yet.
+# A marker younger than this is not even considered stale; age only triggers
+# the check under the owner lock, it never proves a create stopped.
 _MARKER_GRACE_MS = 10_000
-# Entries a deferred drain may look at per bounded step, and notes it drains.
-_DRAIN_ENTRIES_PER_STEP = 64
+# Entries a deferred drain removes per bounded step, and notes it drains.
+_DRAIN_REMOVALS_PER_STEP = 64
 _DRAIN_NOTES_PER_STEP = 8
 # Notes one step may consider, past the busy ones other instances hold.
 _DRAIN_NOTE_CANDIDATES = 32
-# Files removed at once inside a deferred drain step, and a synchronous
-# delete_tree's keepalive cadence.
+# Directories one drain step may visit; listings do not consume the removal
+# budget, so a step always descends past a listing.
+_DRAIN_DIR_VISITS_PER_STEP = 64
+# Concurrent Files API calls inside one read or drain wave.
 _DRAIN_CONCURRENCY = 8
 
 _LOCK_NS = "lock"
 _PATH_NS = "path"
-_TOMBSTONE = ".deleted"
 _TRASH_DIR = ".trash"
 _SPACES_DIR = "spaces"
 _USERS_DIR = "users"
@@ -153,12 +185,12 @@ _OWNERS_DIR = "owners"
 _FILES_DIR = "files"
 _METADATA_FILE = "space.json"
 _HEAD_FILE = "head.json"
+# The scope-root directory holding generation pointers, mirrored by logical path.
+_POINTER_TREE = ".p"
+# A live detached directory: <name>.g<generation>.
+_GEN_SUFFIX = re.compile(r"\.g[0-9]+$")
 
 _T = TypeVar("_T")
-
-
-def _now_ms() -> int:
-    return int(time.time() * 1000)
 
 
 def _lock_material(root: str, namespace: str, scope: str, name: str) -> str:
@@ -177,17 +209,54 @@ def _errors():
     return platform
 
 
+def _reserved_segment(segment: str) -> bool:
+    """Whether a logical name collides with the store's internal encoding."""
+    return segment == _POINTER_TREE or _GEN_SUFFIX.search(segment) is not None
+
+
+def _validate_segments(path: str) -> tuple[str, ...]:
+    """The path's segments, refusing names the internal layout reserves."""
+    segments = validate_relative_path(path)
+    if any(_reserved_segment(part) for part in segments):
+        raise InvalidInput("Space file path uses a reserved name")
+    return segments
+
+
 class _AdvisoryLease:
-    """One open lock session: take locks, keep it alive, close to release them all."""
+    """One open lock session: take locks, close to release them all."""
 
     def __init__(self, session_cm: contextlib.AbstractContextManager, session: Session) -> None:
         self._session_cm = session_cm
         self._session = session
 
     def acquire(self, requests: Sequence[tuple[str, bool]], *, timeout_s: float) -> bool:
-        """Take each (key, exclusive) lock in one statement; whether all were held."""
+        """Take each (key, exclusive) lock; whether all were held.
+
+        A zero timeout tries without waiting: Postgres's ``lock_timeout=0``
+        disables the timeout rather than skipping the wait, so that case uses
+        the ``pg_try_`` variants and their Boolean results.
+        """
         from sqlalchemy import text
 
+        if timeout_s <= 0:
+            try:
+                for key, exclusive in requests:
+                    function = (
+                        "pg_try_advisory_xact_lock"
+                        if exclusive
+                        else "pg_try_advisory_xact_lock_shared"
+                    )
+                    held = self._session.execute(
+                        text(f"SELECT {function}(:key)"),
+                        {"key": AdvisoryLocks.lock_number(key)},
+                    ).scalar_one()
+                    if not held:
+                        return False
+            except DBAPIError as error:
+                if getattr(getattr(error, "orig", None), "sqlstate", None) == _LOCK_NOT_AVAILABLE:
+                    return False
+                raise
+            return True
         columns = []
         params: dict[str, int] = {}
         for index, (key, exclusive) in enumerate(requests):
@@ -205,12 +274,6 @@ class _AdvisoryLease:
                 return False
             raise
         return True
-
-    def keepalive(self) -> None:
-        """One cheap statement, so an idle-in-transaction timeout cannot fire."""
-        from sqlalchemy import text
-
-        self._session.execute(text("SELECT 1"))
 
     def close(self) -> None:
         self._session_cm.__exit__(None, None, None)
@@ -263,9 +326,9 @@ class DatabricksVolumeSpaceStore(SpaceStore):
             built from ambient credentials when omitted.
         :param lock_coordinator: Locks to coordinate through instead of Postgres.
             For tests and stores on one process only.
-        :param maintain: Whether later writes and deletions run the bounded drain
-            of deleted scopes, read live each time: a bool, or a callable such as
-            the spaces feature flag, so turning the feature off stops the cleanup.
+        :param maintain: Whether committed writes and deletions run the bounded
+            drain of doomed directories, read live each time: a bool, or a
+            callable such as the spaces feature flag.
         :raises ValueError: When neither a database nor a coordinator is given, or
             the engine's dialect is not PostgreSQL.
         """
@@ -340,7 +403,7 @@ class DatabricksVolumeSpaceStore(SpaceStore):
         if state is None:
             state = {"lease": None, "keys": {}, "sticky": {}}
             self._held.state = state
-        return state  # type: ignore[no-any-return,unused-ignore]
+        return state  # type: ignore[no-any-return]
 
     @contextlib.contextmanager
     def _hold(
@@ -356,10 +419,7 @@ class DatabricksVolumeSpaceStore(SpaceStore):
         connection per thread however deep the nesting; the locks an inner
         hold took stay until the outermost block ends, which only lengthens
         every hold. A key the lease already holds — live or sticky — is
-        covered without asking again, so a block that reads a subtree and
-        then removes it (as the document layer does under a record lock)
-        rides on its own shared hold: concurrent readers of that subtree are
-        then not excluded while it goes, which this interim store accepts.
+        covered without asking again.
         """
         wait_s = _LOCK_WAIT_S if timeout_s is None else timeout_s
         state = self._lock_state()
@@ -373,8 +433,6 @@ class DatabricksVolumeSpaceStore(SpaceStore):
         ]
         for key in covered:
             if key not in keys:
-                # Only the sticky lease-held key covers this; depth tracks the
-                # nesting, and the lock itself stays with the lease.
                 keys[key] = [0, sticky.get(key, False)]
             keys[key][0] += 1
         if not fresh:
@@ -433,10 +491,6 @@ class DatabricksVolumeSpaceStore(SpaceStore):
             with contextlib.suppress(Exception):
                 lease.close()  # type: ignore[attr-defined]
 
-    def _current_lease(self) -> object:
-        """This thread's open lease, for keeping a long hold's session alive."""
-        return self._lock_state()["lease"]
-
     @contextlib.contextmanager
     def _name_lock(
         self, scope: str, name: str, *, query_name: str, timeout_s: float | None = None
@@ -447,14 +501,10 @@ class DatabricksVolumeSpaceStore(SpaceStore):
             yield held
 
     @contextlib.contextmanager
-    def _hold_path(
+    def _hold_shared_chain(
         self, scope: str, segments: Sequence[str], *, query_name: str
     ) -> Iterator[bool]:
-        """Shared locks on the scope and each ancestor directory, in path order.
-
-        :param segments: The whole path's segments; the last one is a directory
-            being listed or the target of a deletion, and is locked too.
-        """
+        """A writer's locks: shared on the scope root and each ancestor directory."""
         keys = [_lock_material(self._root, _PATH_NS, scope, "")]
         walked = ""
         for part in segments:
@@ -464,18 +514,17 @@ class DatabricksVolumeSpaceStore(SpaceStore):
             yield held
 
     @contextlib.contextmanager
-    def _hold_exclusive_path(
+    def _hold_exclusive_dir(
         self, scope: str, segments: Sequence[str], *, query_name: str
     ) -> Iterator[bool]:
-        """Shared locks on the ancestors and the exclusive one on the whole path."""
-        keys = [_lock_material(self._root, _PATH_NS, scope, "")]
-        walked = ""
-        for part in segments:
-            walked = f"{walked}/{part}" if walked else part
-            keys.append(_lock_material(self._root, _PATH_NS, scope, walked))
-        requests = [(key, False) for key in keys[:-1]]
-        requests.append((keys[-1], True))
-        with self._hold(requests, query_name=query_name) as held:
+        """A deletion's lock: exclusive on the deleted directory alone.
+
+        Readers hold nothing (the generation pointer is their atomicity), so
+        this excludes only the writers that hold the directory shared.
+        """
+        walked = "/".join(segments)
+        key = _lock_material(self._root, _PATH_NS, scope, walked)
+        with self._hold([(key, True)], query_name=query_name) as held:
             yield held
 
     @staticmethod
@@ -539,11 +588,7 @@ class DatabricksVolumeSpaceStore(SpaceStore):
             self._client.files.delete(path)
 
     def _delete_directory(self, path: str) -> bool:
-        """Remove an empty directory.
-
-        ``True`` when it is gone (removed, or was already missing); ``False``
-        when it still holds entries, as one a concurrent write re-created.
-        """
+        """Remove an empty directory; ``False`` when it still holds entries."""
         errors = _errors()
         try:
             self._client.files.delete_directory(path)
@@ -575,9 +620,7 @@ class DatabricksVolumeSpaceStore(SpaceStore):
         """A directory's (name, is_directory, last_modified) entries.
 
         The Files API lists files before directories and not by name, so callers
-        sort what they need; the mtime is the drain's watermark check. *bound*
-        caps how many entries one call may look at, so a huge directory costs
-        no more than its budget.
+        sort what they need. *bound* caps how many entries one call returns.
         """
         errors = _errors()
         try:
@@ -597,44 +640,78 @@ class DatabricksVolumeSpaceStore(SpaceStore):
         ]
 
     def _together(self, calls: Sequence[Callable[[], _T]]) -> list[_T]:
-        """Run independent reads at once; the first failure stops the batch."""
+        """Run independent reads at once; the first failure stops the batch.
+
+        Called from inside one of this store's own pool workers, the calls run
+        inline instead — a batch task's own probe wave must not queue behind
+        the tasks filling the pool.
+        """
         if not calls:
             return []
-        if len(calls) == 1:
-            return [calls[0]()]
+        if len(calls) == 1 or getattr(self._pool_depth, "depth", 0) > 0:
+            return [call() for call in calls]
         if self._executor is None:
             with self._executor_lock:
                 if self._executor is None:
                     self._executor = ThreadPoolExecutor(
                         max_workers=_DRAIN_CONCURRENCY, thread_name_prefix="space-store"
                     )
-        futures = [self._executor.submit(call) for call in calls]
+        futures = [self._executor.submit(self._pooled, call) for call in calls]
         try:
             return [future.result() for future in futures]
         finally:
             for future in futures:
                 future.cancel()
 
+    _pool_depth = threading.local()
+
+    def _pooled(self, call: Callable[[], _T]) -> _T:
+        depth = getattr(self._pool_depth, "depth", 0)
+        self._pool_depth.depth = depth + 1
+        try:
+            return call()
+        finally:
+            self._pool_depth.depth = depth
+
     def _run(self, calls: Sequence[Callable[[], None]]) -> None:
         """Run independent calls concurrently; the first failure stops the batch."""
         self._together(calls)
 
-    # ── Scope liveness ──────────────────────────────────────
+    def _probe_pointers(
+        self, paths: dict[str, str], *, liveness: str | None = None
+    ) -> tuple[dict[str, int | None], bool]:
+        """Pointer files by logical key: the generation each names, absent as ``None``.
 
-    def _tombstone_mtime(self, scope_path: str) -> int | None:
-        """The storage-side mtime of a scope's tombstone, the drain's watermark.
-
-        Read from the directory listing, the same clock the drain compares
-        files against, so no app-versus-storage skew widens the window.
+        One existence wave (a metadata call per pointer, and the liveness
+        file's, when asked) and, for the rare hits, one download wave — all
+        independent, so probes for a whole path or a batch window run together.
         """
-        try:
-            entries = self._list_directory(scope_path)
-        except NotFound:
-            return None
-        for name, is_dir, last_modified in entries:
-            if name == _TOMBSTONE and not is_dir and last_modified is not None:
-                return last_modified
-        return None
+        if not paths and liveness is None:
+            return {}, True
+        exists: dict[str, bool] = {}
+        alive: list[bool] = []
+        calls: list[Callable[[], None]] = []
+
+        def probe(logical: str) -> None:
+            exists[logical] = self._file_exists(paths[logical])
+
+        calls.extend(lambda logical=logical: probe(logical) for logical in paths)
+        if liveness is not None:
+            calls.append(lambda: alive.append(self._file_exists(liveness)))
+        self._together(calls)
+        generations: dict[str, int | None] = dict.fromkeys(paths, None)
+        hits = [logical for logical, present in exists.items() if present]
+        if hits:
+
+            def read(logical: str) -> None:
+                raw = self._try_download(paths[logical])
+                try:
+                    generations[logical] = int(raw or b"") if raw is not None else None
+                except ValueError:
+                    generations[logical] = None
+
+            self._together([lambda logical=logical: read(logical) for logical in hits])
+        return generations, (alive[0] if liveness is not None else True)
 
     # ── SpaceFiles ──────────────────────────────────────────
 
@@ -652,28 +729,30 @@ class DatabricksVolumeSpaceStore(SpaceStore):
             owner_registration=owner_registration,
         )
         owner_dir = self._owner_dir(owner_id, owner_registration)
-        # The marker goes first, so a create that stops anywhere leaves at most a
-        # stray marker, which the next owner page repairs — never a space the
-        # owner pages can't see.
+        # The lock is held across the whole publication — marker, directories,
+        # metadata — so a page reclaiming a stale marker can never interleave
+        # with a live create. The marker goes first: a create that stops
+        # anywhere leaves at most a stray marker, which the next owner page
+        # repairs once its metadata is missing under the same lock.
         with self._owner_index(owner_dir, query_name="create_space"):
             segment = self._segment_with_room(owner_dir)
-            self._upload_create_only(self._join(owner_dir, segment, space.id), b"")
-        marker = self._join(owner_dir, segment, space.id)
-        try:
-            self._client.files.create_directory(self._join(_SPACES_DIR, space.id, _FILES_DIR))
-            self._upload(
-                self._join(_SPACES_DIR, space.id, _METADATA_FILE),
-                _encode(_space_metadata(space, segment)),
-            )
-        except BaseException:
-            # The half-made space was never handed to anyone; leave no trace the
-            # volume can hold, though a crash (no except) may leave empty dirs.
-            with contextlib.suppress(Exception):
-                self._delete_file(marker)
-            with contextlib.suppress(Exception):
-                self._delete_directory(self._join(_SPACES_DIR, space.id, _FILES_DIR))
-                self._delete_directory(self._join(_SPACES_DIR, space.id))
-            raise
+            if not self._upload_create_only(self._join(owner_dir, segment, space.id), b""):
+                raise Conflict("A space with this ID already exists", reason="already_exists")
+            try:
+                self._client.files.create_directory(self._join(_SPACES_DIR, space.id, _FILES_DIR))
+                self._upload(
+                    self._join(_SPACES_DIR, space.id, _METADATA_FILE),
+                    _encode(_space_metadata(space, segment)),
+                )
+            except BaseException:
+                # The half-made space was never handed to anyone; leave no
+                # trace the volume can hold, though a crash may leave empty dirs.
+                with contextlib.suppress(Exception):
+                    self._delete_file(self._join(owner_dir, segment, space.id))
+                with contextlib.suppress(Exception):
+                    self._delete_directory(self._join(_SPACES_DIR, space.id, _FILES_DIR))
+                    self._delete_directory(self._join(_SPACES_DIR, space.id))
+                raise
         self._drain_piggyback()
         return space
 
@@ -714,7 +793,7 @@ class DatabricksVolumeSpaceStore(SpaceStore):
         scope = f"{_SPACES_DIR}/{space_id}/{_FILES_DIR}"
         # The scope's shared lock keeps the rename out from under a deletion,
         # which would otherwise remove the metadata the rename brings back.
-        with self._hold_path(scope, (), query_name="rename_space") as held:
+        with self._hold_shared_chain(scope, (), query_name="rename_space") as held:
             if not held:
                 raise self._busy()
             found = self._read_record(space_id)
@@ -735,25 +814,25 @@ class DatabricksVolumeSpaceStore(SpaceStore):
         if not _valid_space_id(space_id):
             return False
         scope = f"{_SPACES_DIR}/{space_id}/{_FILES_DIR}"
-        with self._hold_exclusive_path(scope, (), query_name="delete_space") as held:
+        with self._hold_exclusive_dir(scope, (), query_name="delete_space") as held:
             if not held:
                 raise self._busy()
             found = self._read_record(space_id)
             if found is None:
                 return False
             space, segment = found
-            self._delete_file(self._join(_SPACES_DIR, space_id, _METADATA_FILE))
+            # The cleanup note first, inside the lock: if anything fails from
+            # here the space stands, and the drain drops the note because the
+            # metadata still exists. The metadata delete is the commit.
+            self._note_trash(self._join(_SPACES_DIR, space.id))
+            self._delete_file(self._join(_SPACES_DIR, space.id, _METADATA_FILE))
         owner_dir = self._owner_dir(space.owner_id, space.owner_registration)
         self._delete_file(self._join(owner_dir, segment, space_id))
-        # The delete has committed: a busy owner index only puts off retiring the
-        # emptied segment, which a later delete or page does.
+        # The delete has committed: a busy owner index only puts off retiring
+        # the emptied segment, which a later delete or page does.
         with contextlib.suppress(Conflict, NotFound):
             if not self._list_directory(self._join(owner_dir, segment)):
                 self._drop_empty_segment(owner_dir, segment)
-        # The note goes last, isolated like the drain: it only describes cleanup
-        # of a deletion that already committed, so its failure costs files, not
-        # the caller's answer.
-        self._note_trash(f"{_SPACES_DIR}/{space_id}", before_ms=1 << 62)
         self._drain_piggyback()
         return True
 
@@ -768,20 +847,27 @@ class DatabricksVolumeSpaceStore(SpaceStore):
 
     def delete_user_files(self, user_id: str, *, owner_registration: str | None = None) -> None:
         user_key = self._user_dir_name(user_id, owner_registration)
-        scope_path = self._join(_USERS_DIR, user_key)
-        with self._hold_exclusive_path(
-            f"{_USERS_DIR}/{user_key}", (), query_name="delete_user_files"
-        ) as held:
+        scope = f"{_USERS_DIR}/{user_key}"
+        with self._hold_exclusive_dir(scope, (), query_name="delete_user_files") as held:
             if not held:
                 raise self._busy()
-            # The tombstone goes first: from here on the scope reads as gone, and
-            # its own storage-side mtime is the drain's watermark.
-            self._upload(scope_path + "/" + _TOMBSTONE, b"", overwrite=True)
-            before_ms = self._tombstone_mtime(scope_path)
-        if before_ms is not None:
-            self._note_trash(f"{_USERS_DIR}/{user_key}", before_ms=before_ms)
-        else:
-            _LOG.warning("A deleted user scope's watermark could not be read; its files remain")
+            # The scope root's own pointer decides which physical root is live;
+            # a missing generation means the scope is deleted and not resurrected.
+            root = self._probe_pointers(
+                {user_key: self._join(_USERS_DIR, _POINTER_TREE, user_key)}
+            )[0][user_key]
+            physical = self._join(scope) if root is None else self._join(f"{scope}.g{root}")
+            if root is not None and not self._directory_exists(physical):
+                return  # Already deleted, never resurrected.
+            # The note (durable intent, naming the doomed physical root) goes
+            # first; the pointer upload commits, and a mkdirs resurrects the
+            # scope by materializing the next generation.
+            self._note_trash(physical)
+            self._upload(
+                self._join(_USERS_DIR, _POINTER_TREE, user_key),
+                str((root or 0) + 1).encode("utf-8"),
+                overwrite=True,
+            )
         self._drain_piggyback()
 
     def list_owned_page(
@@ -805,12 +891,13 @@ class DatabricksVolumeSpaceStore(SpaceStore):
             if int(match.group(1)[1:]) < first:
                 start_id = ""
         owned: list[Space] = []
-        # Markers can outlive a deletion that stopped half-way; they cost a read but
-        # no slot, and are removed as they are found.
+        # Markers can outlive a deletion that stopped half-way; they cost a read
+        # but no slot, and are reclaimed under the owner lock once the space's
+        # metadata is missing there.
         reads_left = 2 * limit
-        # Bounded work per page: at most two segments listed and 2 * limit metadata
-        # reads, in waves of `limit` so a page of live spaces costs one per space;
-        # a page can come back short or empty and still continue.
+        # Bounded work per page: at most two segments listed and 2 * limit
+        # metadata reads, in waves of `limit` so a page of live spaces costs one
+        # per space; a page can come back short or empty and still continue.
         for number in range(start_number, min(start_number + 2, last + 1)):
             segment = self._segment_name(number)
             try:
@@ -833,7 +920,7 @@ class DatabricksVolumeSpaceStore(SpaceStore):
                 records = self._read_many([name for name, _ in wave])
                 for name, last_modified in wave:
                     if len(owned) == limit or reads_left == 0:
-                        return owned, f"{segment}/{last_read}"
+                        break
                     reads_left -= 1
                     last_read = name
                     found = records.get(name)
@@ -844,13 +931,38 @@ class DatabricksVolumeSpaceStore(SpaceStore):
                     ):
                         owned.append(found)
                         continue
-                    # Young markers may belong to a create between its marker and
-                    # its metadata; only old ones are surely stale.
-                    if last_modified is None or _now_ms() - last_modified > _MARKER_GRACE_MS:
-                        self._delete_file(self._join(owner_dir, segment, name))
+                    self._reclaim_stale_marker(owner_dir, segment, name, last_modified)
+                if len(owned) >= limit or reads_left == 0:
+                    break
+            # A full page keeps a same-segment cursor while unread markers
+            # remain in this segment, so paging never stops a page early.
+            if (len(owned) >= limit or reads_left == 0) and last_read:
+                if any(name > last_read for name, _ in markers):
+                    return owned, f"{segment}/{last_read}"
             if number < last and (len(owned) == limit or reads_left == 0 or number > start_number):
                 return owned, f"{self._segment_name(number + 1)}/"
         return owned, None
+
+    def _reclaim_stale_marker(
+        self, owner_dir: str, segment: str, space_id: str, last_modified: int | None
+    ) -> None:
+        """Remove a marker whose space never finished being created.
+
+        Age only triggers the check. Under the owner lock — which a live
+        create holds across its whole publication — the space's metadata is
+        re-read, and only a marker whose metadata is still missing is removed.
+        """
+        if last_modified is not None:
+            if int(time.time() * 1000) - last_modified <= _MARKER_GRACE_MS:
+                return
+        try:
+            with self._owner_index(owner_dir, query_name="reclaim_owner_marker"):
+                if self._read_record(space_id) is not None:
+                    return  # A live space: the marker stays.
+                self._delete_file(self._join(owner_dir, segment, space_id))
+        except Conflict:
+            # A create is publishing under the lock; its marker is not stale.
+            return
 
     # ── Owner index ─────────────────────────────────────────
 
@@ -938,26 +1050,27 @@ class DatabricksVolumeSpaceStore(SpaceStore):
 
     # ── Deferred drain ──────────────────────────────────────
 
-    def _note_trash(self, subtree: str, *, before_ms: int) -> None:
-        """Record a note of a subtree whose files drain later.
+    def _note_trash(self, doomed: str) -> None:
+        """Record a note of a doomed physical directory, absolute in the volume.
 
-        The note only describes cleanup of a deletion that has committed, so a
-        failure to record it costs the files, not any caller's answer.
+        The note only describes cleanup of a deletion that has committed or
+        is committing, so a failure to record it costs the files, not any
+        caller's answer.
         """
         try:
             self._upload_create_only(
                 self._join(_TRASH_DIR, uuid.uuid4().hex),
-                json.dumps({"path": subtree, "before_ms": before_ms}).encode("utf-8"),
+                json.dumps({"path": doomed}).encode("utf-8"),
             )
         except Exception:  # noqa: BLE001 — the note only describes cleanup
-            _LOG.warning("A deleted scope's cleanup note could not be recorded", exc_info=True)
+            _LOG.warning("A deleted directory's cleanup note could not be recorded", exc_info=True)
 
     def _drain_piggyback(self) -> None:
         """One bounded drain step after a committed operation.
 
         Never fails the operation it follows: the step's work is cleanup, and
-        the next one goes on from wherever this stopped, like the local store's
-        sweep. Read live, so turning the spaces feature off stops the cleanup.
+        the next one goes on from wherever this stopped. Read live, so
+        turning the spaces feature off stops the cleanup.
         """
         if not self._maintain_flag():
             return
@@ -969,12 +1082,12 @@ class DatabricksVolumeSpaceStore(SpaceStore):
     def _drain_step(self, budget: int | None = None) -> int:
         """One bounded step of the deferred drain; how many entries it removed.
 
-        Each note is held by one instance at a time, so app replicas divide the
-        work instead of piling onto the same first notes.
+        Each note is claimed without waiting (a zero-timeout try), so a note
+        another instance holds is skipped, and the step's budget is shared
+        across the notes it drains, so a wide note cannot starve the rest.
         """
-        remaining = _DRAIN_ENTRIES_PER_STEP if budget is None else budget
-        removed = 0
-        drained = 0
+        remaining = _DRAIN_REMOVALS_PER_STEP if budget is None else budget
+        removed = drained = 0
         try:
             candidates = self._list_directory(self._join(_TRASH_DIR), bound=_DRAIN_NOTE_CANDIDATES)
         except NotFound:
@@ -992,134 +1105,83 @@ class DatabricksVolumeSpaceStore(SpaceStore):
             ) as held:
                 if not held:
                     continue  # Another instance is draining this note.
-                step, complete = self._drain_note(note, remaining)
+                share = max(1, remaining // (_DRAIN_NOTES_PER_STEP - drained))
+                step, _ = self._drain_note(note, share)
                 drained += 1
                 removed += step
                 remaining -= step
-                if complete:
-                    self._delete_file(self._join(_TRASH_DIR, note))
         return removed
 
     def _drain_note(self, note: str, budget: int) -> tuple[int, bool]:
-        """Drain one note's subtree within *budget*; (entries removed, complete)."""
+        """Drain one note's doomed directory within *budget*; (removed, complete)."""
         try:
             value = _decode_stored_json(self._download(self._join(_TRASH_DIR, note)))
-            subtree, before_ms = value.get("path"), value.get("before_ms")
-            if not isinstance(subtree, str) or not isinstance(before_ms, int):
+            doomed = value.get("path")
+            if not isinstance(doomed, str):
                 raise CorruptData("Invalid space trash note")
         except NotFound:
             return 0, True
         except CorruptData:
             self._delete_file(self._join(_TRASH_DIR, note))
             return 0, True
-        if subtree.startswith(f"{_SPACES_DIR}/") and self._file_exists(
-            self._join(subtree, _METADATA_FILE)
-        ):
-            # The note describes a deletion that never committed; the space is live.
+        prefix = self._join(_SPACES_DIR) + "/"
+        rest = doomed[len(prefix) :] if doomed.startswith(prefix) else ""
+        if _valid_space_id(rest):
+            # A space deletion's note — the doomed path is the space directory
+            # itself — whose commit record is its metadata: a note whose space
+            # still has one describes a delete that never committed, and the
+            # space stands. The intent is kept until then, never drained.
+            if self._file_exists(self._join(_SPACES_DIR, rest, _METADATA_FILE)):
+                self._delete_file(self._join(_TRASH_DIR, note))
+                return 0, True
+        step, complete = self._drain_subtree(doomed, budget)
+        if complete:
             self._delete_file(self._join(_TRASH_DIR, note))
-            return 0, True
-        return self._drain_subtree(
-            self._join(subtree),
-            before_ms,
-            budget,
-            # A user scope's root outlives its drain: a resurrected scope reuses it.
-            keep_root=subtree.startswith(f"{_USERS_DIR}/"),
-        )
+        return step, complete
 
-    def _drain_subtree(
-        self,
-        subtree: str,
-        before_ms: int,
-        budget: int,
-        *,
-        keep_root: bool = False,
-        sequential: bool = False,
-        keepalive: object = None,
-    ) -> tuple[int, bool]:
-        """Remove a subtree's entries at or before the watermark, bottom-up.
+    def _drain_subtree(self, doomed: str, budget: int) -> tuple[int, bool]:
+        """Remove a doomed directory's entries, bottom-up, within *budget*.
 
-        Every entry the step looks at counts against *budget*, listings
-        included, so a huge directory costs no more than its budget and the
-        next step resumes where it stopped. With *sequential*, files go one
-        at a time and *keepalive* is pinged every few entries, holding one
-        lock session over a synchronous delete_tree.
-
-        :returns: How many entries went, and whether nothing of the watermark's
-            side is left: the subtree is gone, or holds only newer entries.
+        The budget counts *removed entries*; listings do not consume it, so a
+        wide directory never spends the step rediscovering its children, and
+        directory visits are capped so a step cannot walk forever. Emptied
+        directories are removed, so the frontier shrinks every step. Doomed
+        directories are fenced by their generation: no live path can ever be
+        under one, so no lock guards this walk.
         """
-        stack = [subtree]
-        # Directories already left behind with only newer entries: their parent
-        # must not keep re-visiting them, or a finished pass would never end.
-        finished: set[str] = set()
-        # Whether every directory this step listed was listed whole; a listing
-        # that stopped at the budget means more entries may remain.
-        listed_all = True
-        # Whether a pushed directory predates the watermark, so it may go once
-        # emptied; the root itself has no parent listing and always may.
-        old_dirs = {subtree: True}
-        removed = examined = 0
-
-        def is_old(last_modified: int | None) -> bool:
-            # Strictly before: a file written in the same millisecond as the
-            # watermark stays behind (a leak, never a new file taken).
-            return last_modified is None or last_modified < before_ms
-
-        while stack and examined < budget:
+        stack = [doomed]
+        visited = 0
+        removed = 0
+        while stack and budget > 0 and visited < _DRAIN_DIR_VISITS_PER_STEP:
             top = stack[-1]
-            bound = budget - examined
-            entries = self._list_directory(top, bound=bound)
-            if len(entries) >= bound:
-                listed_all = False
-            examined += len(entries)
-            directories = [
-                (name, last_modified)
-                for name, is_dir, last_modified in entries
-                if is_dir and f"{top}/{name}" not in finished
-            ]
-            files = [
-                (name, last_modified)
-                for name, is_dir, last_modified in entries
-                if not is_dir and name != _TOMBSTONE and is_old(last_modified)
-            ]
-            if sequential:
-                for count, (name, _) in enumerate(files, removed + 1):
-                    self._delete_file(f"{top}/{name}")
-                    if keepalive is not None and count % _DRAIN_CONCURRENCY == 0:
-                        self._keepalive_or_fail(keepalive)
-            else:
-                base = top
-                self._run(
-                    [
-                        lambda name=name, base=base: self._delete_file(f"{base}/{name}")
-                        for name, _ in files
-                    ]
-                )
-            removed += len(files)
+            visited += 1
+            try:
+                entries = self._list_directory(top)
+            except NotFound:
+                stack.pop()
+                continue
+            directories = [name for name, is_dir, _ in entries if is_dir]
+            files = [name for name, is_dir, _ in entries if not is_dir]
+            batch = files[:budget]
+            base = top
+            self._run(
+                [
+                    lambda name=name, base=base: self._delete_file(f"{base}/{name}")
+                    for name in batch
+                ]
+            )
+            removed += len(batch)
+            budget -= len(batch)
             if directories:
                 # Deeper first; this directory is revisited once they are gone.
-                for name, last_modified in directories:
-                    child = f"{top}/{name}"
-                    stack.append(child)
-                    old_dirs[child] = is_old(last_modified)
+                stack.extend(f"{top}/{name}" for name in directories)
                 continue
-            if not listed_all and len(entries) >= bound:
-                # This listing stopped at the budget; more entries may remain.
-                return removed, False
-            # Every entry was seen: an emptied old directory goes, and one from
-            # after the watermark (as a resurrecting mkdirs made) stays with
-            # whatever newer content it holds.
-            if (not keep_root or top != subtree) and old_dirs.get(top, True):
-                self._delete_directory(top)
+            if files[len(batch) :]:
+                continue  # The budget stopped mid-directory; it resumes next step.
+            if not self._delete_directory(top):
+                continue  # Entries appeared again; revisit them next step.
             stack.pop()
-            finished.add(top)
-        return removed, not stack and listed_all
-
-    def _keepalive_or_fail(self, keepalive: object) -> None:
-        """Ping the lock's session; a lost lock fails the deletion, not data."""
-        try:
-            keepalive.keepalive()  # type: ignore[attr-defined]
-        except Exception as error:
-            raise Conflict("The deletion's lock was lost; try again", reason="busy") from error
+        return removed, not stack
 
     def close(self) -> None:
         """Release the store's pooled resources; the store is unusable afterwards."""
@@ -1146,198 +1208,414 @@ class _VolumeSpaceFiles(SpaceFiles):
         """
         :param store: The owning store.
         :param scope: The scope's directory path relative to the store root.
-        :param create_root: Create the scope on its first ``mkdirs``, as for a user's
-            scope. A space's scope exists while the space does: a write racing its
-            deletion must not bring the directory back.
-        :param user_key: The user's directory key, for the tombstone check.
+        :param create_root: Create the scope on its first ``mkdirs``, as for a
+            user's scope, by materializing its live generation.
+        :param user_key: The user's directory key, whose scope root has a pointer.
         """
         self._store = store
         self._scope = scope
         self._create_root = create_root
         self._user_key = user_key
 
-    @property
-    def _scope_root(self) -> str:
-        return self._store._join(self._scope)
+    # ── resolution ─────────────────────────────────────────
 
-    def _scope_alive(self) -> bool:
-        """Whether the scope still exists: its space is live, or it has no tombstone."""
+    def _alive_path(self) -> str | None:
+        """The scope's liveness marker: a space's metadata, or a user's live root."""
         if self._user_key is not None:
-            return not self._store._file_exists(
-                self._store._join(_USERS_DIR, self._user_key, _TOMBSTONE)
-            )
-        space_id = self._scope.split("/")[1]
-        return self._store._file_exists(self._store._join(_SPACES_DIR, space_id, _METADATA_FILE))
+            return None  # A user scope's live root is its resolved generation.
+        return self._store._join(self._scope.rsplit("/", 1)[0], _METADATA_FILE)
 
-    def _require_alive(self) -> None:
-        if not self._scope_alive():
-            if self._user_key is not None:
-                raise NotFound("Space directory not found")
-            raise NotFound("Space not found")
+    def _resolve(
+        self, chain: Sequence[str], *, include_self: bool, alive: bool = False
+    ) -> tuple[str, dict[str, int | None]] | None:
+        """A directory chain's physical path, with the pointer snapshot.
+
+        :param chain: The path's segments; the last names the target directory
+            when *include_self* is set, and the file's parent otherwise.
+        :returns: ``(physical directory, pointer snapshot)``, or ``None`` when
+            a user scope is deleted (its live generation is not materialized).
+
+        All probes are independent — pointer files are addressed by logical
+        path — so they run in one wave, alongside the scope's liveness probe.
+        A user scope's own pointer is probed with them; when it names a
+        generation, the inner pointers are read at that generation's root,
+        since the plain root's mirror tree belongs to the doomed root.
+        """
+        depth = len(chain) if include_self else max(0, len(chain) - 1)
+        targets = [tuple(chain[: end + 1]) for end in range(depth)]
+        plain_root = self._store._join(self._scope)
+        paths: dict[str, str] = {}
+        if self._user_key is not None:
+            paths[self._user_key] = self._store._join(_USERS_DIR, _POINTER_TREE, self._user_key)
+        for target in targets:
+            paths["/".join(target)] = f"{plain_root}/{_POINTER_TREE}/{'/'.join(target)}"
+        liveness = self._alive_path() if alive else None
+        snapshot, live = self._store._probe_pointers(paths, liveness=liveness)
+        if not live:
+            return None  # A deleted space: every operation in it refuses.
+        root_generation = snapshot.get(self._user_key) if self._user_key is not None else None
+        base = plain_root
+        if self._user_key is not None and root_generation is not None:
+            # The scope root is detached: the inner pointers were probed at the
+            # doomed root; read them at the live generation instead, whose
+            # existence says whether the scope stands.
+            base = self._store._join(f"{self._scope}.g{root_generation}")
+            inner_paths = {
+                "/".join(target): f"{base}/{_POINTER_TREE}/{'/'.join(target)}"
+                for target in targets
+            }
+            snapshot = {**snapshot, **self._store._probe_pointers(inner_paths)[0]}
+            if alive and not self._store._directory_exists(base):
+                return None  # A deleted user scope: not yet resurrected.
+        physical = base
+        for index, part in enumerate(chain[:depth]):
+            generation = snapshot.get("/".join(chain[: index + 1]))
+            suffix = f".g{generation}" if generation is not None else ""
+            physical = f"{physical}/{part}{suffix}"
+        return physical, snapshot
+
+    def _target(
+        self, parts: Sequence[str], *, alive: bool
+    ) -> tuple[str, dict[str, int | None]] | None:
+        """The physical parent directory of a file path, with its snapshot."""
+        return self._resolve(parts, include_self=False, alive=alive)
+
+    def _directory(
+        self, parts: Sequence[str], *, alive: bool
+    ) -> tuple[str, dict[str, int | None]] | None:
+        """The physical directory itself, with its snapshot."""
+        return self._resolve(parts, include_self=True, alive=alive)
+
+    def _covering(self, parts: Sequence[str], *, include_self: bool) -> list[tuple[str, ...]]:
+        """The logical directories whose pointers cover a path."""
+        depth = len(parts) if include_self else max(0, len(parts) - 1)
+        return [tuple(parts[: end + 1]) for end in range(depth)]
+
+    def _moved(self, snapshot: dict[str, int | None], covering: Sequence[tuple[str, ...]]) -> bool:
+        """Whether any covering pointer moved since a read's resolution."""
+        plain_root = self._store._join(self._scope)
+        paths: dict[str, str] = {}
+        if self._user_key is not None:
+            paths[self._user_key] = self._store._join(_USERS_DIR, _POINTER_TREE, self._user_key)
+        for target in covering:
+            paths["/".join(target)] = f"{plain_root}/{_POINTER_TREE}/{'/'.join(target)}"
+        fresh, _ = self._store._probe_pointers(paths)
+        if self._user_key is not None:
+            root_generation = fresh[self._user_key]
+            if root_generation is not None and snapshot.get(self._user_key) != root_generation:
+                return True
+        return any(
+            fresh["/".join(target)] != snapshot.get("/".join(target)) for target in covering
+        )
 
     @contextlib.contextmanager
     def exclusive(self, name: str) -> Iterator[bool]:
         with self._store._name_lock(self._scope, name, query_name="lock_space_scope") as held:
             yield held
 
+    # ── reads ───────────────────────────────────────────────
+
     def read_json(self, path: str) -> dict:
-        parts = validate_relative_path(path)
-        target = self._scope_root + "/" + "/".join(parts)
-        with self._store._hold_path(self._scope, parts[:-1], query_name="read_space_file") as held:
-            if not held:
-                raise self._store._busy()
-            # The scope check, the download and the directory probe run together:
-            # a directory at the path reads as corrupt, as in the local store.
-            raw, is_directory, alive = self._store._together(
-                [
-                    lambda: self._store._try_download(target),
-                    lambda: self._store._directory_exists(target),
-                    self._scope_alive,
-                ]
-            )
-        if not alive:
-            self._require_alive()
-        if is_directory and raw is None:
+        parts = _validate_segments(path)
+        # No locks and no post-read re-check: a single-file read is
+        # linearizable without one (see the module docstring).
+        resolved = self._target(parts, alive=True)
+        if resolved is None:
+            raise NotFound("Space not found")
+        directory, _ = resolved
+        target = f"{directory}/{parts[-1]}"
+        raw = self._store._try_download(target)
+        if raw is None and self._store._directory_exists(target):
             raise CorruptData("Expected a space file, found a directory") from None
         if raw is None:
             raise NotFound("Space file not found") from None
-        assert isinstance(raw, bytes)
         return _decode_stored_json(raw)
 
+    def list_paths(self, path: str) -> list[str]:
+        return self._listed(_validate_segments(path))
+
+    def list_page(self, path: str, *, after: str | None, limit: int) -> tuple[list[str], bool]:
+        names = self._listed(_validate_segments(path))
+        start = 0 if after is None else bisect.bisect_right(names, after)
+        page = names[start : start + limit]
+        return page, start + limit < len(names)
+
+    def _listed(self, parts: Sequence[str]) -> list[str]:
+        """One directory's logical child names, with the atomicity re-checked.
+
+        A listing is a multi-entry observation: after reading it, the
+        covering pointers are re-probed, and a committed deletion underneath
+        makes the read repeat once (its fresh resolution answers what the tree
+        is now) or answer ``NotFound`` if the tree moved again — the reader
+        never observes a partly drained old generation.
+        """
+        resolved = self._directory(parts, alive=True)
+        if resolved is None:
+            raise NotFound("Space not found")
+        directory, snapshot = resolved
+        entries, detached = self._read_listing(directory, parts)
+        if self._moved(snapshot, self._covering(parts, include_self=True)):
+            return self._relisted(parts)
+        return self._present(entries, detached)
+
+    def _relisted(self, parts: Sequence[str]) -> list[str]:
+        """Read a listing once more after a covering pointer moved."""
+        resolved = self._directory(parts, alive=True)
+        if resolved is None:
+            raise NotFound("Space not found")
+        directory, snapshot = resolved
+        entries, detached = self._read_listing(directory, parts)
+        if self._moved(snapshot, self._covering(parts, include_self=True)):
+            raise NotFound("Space directory not found") from None
+        return self._present(entries, detached)
+
+    def _read_listing(
+        self, directory: str, parts: Sequence[str]
+    ) -> tuple[list[tuple[str, bool, int | None]], dict[str, int]]:
+        """The directory's entries and its detached children's generations.
+
+        The directory and the parent's slot in the pointer mirror tree are
+        listed together; the pointers present — the rare case — are read in
+        one more wave.
+        """
+        pointer_dir = "/".join(
+            (self._store._join(self._scope), _POINTER_TREE, *parts)  # type: ignore[arg-type]
+        )
+        holders: list[Any] = []
+
+        def read_entries() -> None:
+            try:
+                holders.append(("entries", self._store._list_directory(directory)))
+            except NotFound:
+                holders.append(("entries", None))
+
+        def read_pointers() -> None:
+            try:
+                holders.append(("pointers", self._store._list_directory(pointer_dir)))
+            except NotFound:
+                holders.append(("pointers", []))
+
+        self._store._together([read_entries, read_pointers])
+        by_kind = dict(holders)
+        if by_kind.get("entries") is None:
+            raise NotFound("Space directory not found") from None
+        pointer_names = [name for name, _, _ in by_kind.get("pointers") or []]
+        pointer_paths = {
+            name: f"{pointer_dir}/{name}" for name in pointer_names if name != _POINTER_TREE
+        }
+        detached = self._store._probe_pointers(pointer_paths)[0] if pointer_paths else {}
+        generations = {
+            name: generation for name, generation in detached.items() if generation is not None
+        }
+        return by_kind["entries"], generations
+
+    def _present(
+        self, entries: list[tuple[str, bool, int | None]], detached: dict[str, int]
+    ) -> list[str]:
+        """Physical entries as the directory's logical children, sorted.
+
+        A detached child's live generation presents under its plain name;
+        the doomed plain child and stale generations are hidden.
+        """
+        names: list[str] = []
+        for name, is_dir, _ in entries:
+            if not is_dir:
+                # Files never have generations; pointer files live in the
+                # scope root's mirror tree, never in an inner directory.
+                names.append(name)
+                continue
+            match = _GEN_SUFFIX.search(name)
+            if match is not None:
+                plain = name[: match.start()]
+                live = detached.get(plain)
+                if live is None or name[match.start() + 2 :] != str(live):
+                    continue  # A stale generation: doomed, hidden.
+                names.append(plain)
+                continue
+            if name in detached:
+                continue  # The plain name is the doomed tree: hidden.
+            names.append(name)
+        return sorted(names)
+
+    # ── writes ──────────────────────────────────────────────
+
     def create_json(self, path: str, value: dict) -> None:
-        parts = validate_relative_path(path)
+        parts = _validate_segments(path)
         encoded = _encode(value)
-        target = self._scope_root + "/" + "/".join(parts)
-        parent = "/".join(parts[:-1])
-        with self._store._hold_path(
+        # A writer's locks: shared on the scope root and each ancestor,
+        # excluding a deletion of any of them.
+        with self._store._hold_shared_chain(
             self._scope, parts[:-1], query_name="create_space_file"
         ) as held:
             if not held:
                 raise self._store._busy()
-            parent_path = self._scope_root + "/" + parent if parent else self._scope_root
-            # The scope check and the parent check run together; the parent must
-            # exist, since upload would silently create it.
-            parent_exists, alive = self._store._together(
-                [
-                    lambda: self._store._directory_exists(parent_path),
-                    self._scope_alive,
-                ]
-            )
-            if not alive:
-                self._require_alive()
-            if not parent_exists:
+            resolved = self._target(parts, alive=True)
+            if resolved is None:
+                raise NotFound("Space not found")
+            parent, _ = resolved
+            if not self._store._directory_exists(parent):
                 raise NotFound("Space directory not found")
-            if not self._store._upload_create_only(target, encoded):
+            if not self._store._upload_create_only(f"{parent}/{parts[-1]}", encoded):
                 raise Conflict("Space file already exists", reason="already_exists")
 
-    def list_paths(self, path: str) -> list[str]:
-        parts = validate_relative_path(path)
-        with self._store._hold_path(self._scope, parts, query_name="list_space_directory") as held:
+    def mkdirs(self, path: str) -> None:
+        parts = _validate_segments(path)
+        errors = _errors()
+        with self._store._hold_shared_chain(
+            self._scope, parts, query_name="make_space_directories"
+        ) as held:
             if not held:
                 raise self._store._busy()
-            entries = self._listed(parts)
-        return sorted(name for name, _, _ in entries)
+            resolved = self._directory(parts, alive=True)
+            if resolved is None:
+                if not self._create_root:
+                    raise NotFound("Space not found")
+                # A deleted user scope: resolve without its liveness gate, so
+                # the call below materializes the live generation — reborn.
+                resolved = self._directory(parts, alive=False)
+                if resolved is None:
+                    raise NotFound("Space not found")
+            directory, _ = resolved
+            try:
+                # One call creates the deepest directory and with it every
+                # missing ancestor — including a detached ancestor's live
+                # generation, which is how a scope or directory is reborn.
+                self._store._client.files.create_directory(directory)
+            except (errors.BadRequest, errors.AlreadyExists, errors.ResourceConflict):
+                raise InvalidInput("A space file is in the way of that directory") from None
 
-    def list_page(self, path: str, *, after: str | None, limit: int) -> tuple[list[str], bool]:
-        parts = validate_relative_path(path)
-        with self._store._hold_path(self._scope, parts, query_name="list_space_directory") as held:
+    def delete_tree(self, path: str) -> None:
+        parts = _validate_segments(path)
+        # A file has no generations: one physical delete — atomic in the API —
+        # and no lock, since no other operation locks a file's own key.
+        resolved = self._directory(parts, alive=True)
+        if resolved is None:
+            return  # The scope is gone; nothing of it is left to delete.
+        directory, snapshot = resolved
+        if not self._store._directory_exists(directory):
+            parent = self._resolve_parent(parts, snapshot)
+            self._store._delete_file(f"{parent}/{parts[-1]}")
+            return
+        # A directory: hide it in O(1) under the exclusive lock on it alone.
+        # The note (durable intent, naming the doomed physical directory) goes
+        # first; the pointer upload commits the deletion.
+        with self._store._hold_exclusive_dir(
+            self._scope, parts, query_name="delete_space_tree"
+        ) as held:
             if not held:
                 raise self._store._busy()
-            entries = self._listed(parts)
-        names = [name for name, _, _ in entries if after is None or name > after]
-        wanted = heapq.nsmallest(limit + 1, names)
-        return wanted[:limit], len(wanted) > limit
+            current = snapshot.get("/".join(parts))
+            self._store._note_trash(directory)
+            plain_root = self._store._join(self._scope)
+            base = plain_root
+            root_generation = snapshot.get(self._user_key) if self._user_key else None
+            if self._user_key and root_generation is not None:
+                base = self._store._join(f"{self._scope}.g{root_generation}")
+            self._store._upload(
+                f"{base}/{_POINTER_TREE}/{'/'.join(parts)}",
+                str((current or 0) + 1).encode("utf-8"),
+                overwrite=True,
+            )
 
-    def _listed(self, parts: Sequence[str]) -> list[tuple[str, bool, int | None]]:
-        """The directory's entries, with the scope's liveness checked alongside."""
-        holder: list[list[tuple[str, bool, int | None]]] = []
+    def _resolve_parent(self, parts: Sequence[str], snapshot: dict[str, int | None]) -> str:
+        """The file target's parent from an existing snapshot."""
+        physical = self._store._join(self._scope)
+        root_generation = snapshot.get(self._user_key) if self._user_key else None
+        if self._user_key and root_generation is not None:
+            physical = self._store._join(f"{self._scope}.g{root_generation}")
+        for index, part in enumerate(parts[:-1]):
+            generation = snapshot.get("/".join(parts[: index + 1]))
+            suffix = f".g{generation}" if generation is not None else ""
+            physical = f"{physical}/{part}{suffix}"
+        return physical
 
-        def listing() -> None:
-            # A missing directory raises through, as the contract's NotFound.
-            holder.append(self._store._list_directory(self._scope_root + "/" + "/".join(parts)))
-
-        _, alive = self._store._together([listing, self._scope_alive])
-        if not alive:
-            self._require_alive()
-        return holder[0]
+    # ── batched reads ───────────────────────────────────────
 
     def read_json_batch(self, paths: Sequence[str]) -> list[BatchResult]:
-        """Read several JSON objects from one lock session, the paths answered together.
+        """Read several JSON objects together: one probe wave, one read wave.
 
-        Each path's outcome is exactly its one-at-a-time read's: its own
-        refusal, its own missing file, its own damaged content. A lock the
-        batch cannot take reports busy for each valid path, as each read alone
-        would.
+        The window is a multi-entry observation, so its covering pointers
+        are re-probed after the reads: a path a committed deletion moved
+        underneath is answered by reading it once more, whose fresh
+        resolution says what the tree is now.
         """
-        return self._read_batch(paths, self._read_one, last_segment_locked=False)
+        return self._read_batch(paths, self._read_one)
 
     def list_paths_batch(self, paths: Sequence[str]) -> list[BatchResult]:
-        """List several directories from one lock session, the paths answered together."""
-        return self._read_batch(paths, self._list_one, last_segment_locked=True)
+        """List several directories together, each outcome its own listing's."""
+        return self._read_batch(paths, self._list_one)
 
     def _read_batch(
         self,
         paths: Sequence[str],
         read_one: Callable[[Sequence[str]], Any],
-        *,
-        last_segment_locked: bool,
     ) -> list[BatchResult]:
-        """Answer each path as reading it alone does, one lock session for all of them.
-
-        An invalid path reports its own refusal without issuing a call. The
-        valid ones share one lock over the union of their ancestor
-        directories — a locked-out batch reports busy per path — and the scope
-        is checked once: it is the same scope, so every path's read alone
-        would give the same answer. The paths' calls run together on the
-        store's bounded read pool.
-        """
         outcomes: list[BatchResult | None] = [None] * len(paths)
         entries: list[tuple[int, tuple[str, ...]]] = []
         for index, path in enumerate(paths):
             try:
-                entries.append((index, validate_relative_path(path)))
+                entries.append((index, _validate_segments(path)))
             except InvalidInput as error:
                 outcomes[index] = BatchResult(error=error)
         if not entries:
             return [outcome or BatchResult() for outcome in outcomes]
-        keys = {_lock_material(self._store._root, _PATH_NS, self._scope, "")}
-        for _, parts in entries:
-            walked = ""
-            depth = len(parts) if last_segment_locked else len(parts) - 1
-            for part in parts[:depth]:
-                walked = f"{walked}/{part}" if walked else part
-                keys.add(_lock_material(self._store._root, _PATH_NS, self._scope, walked))
-        requests = [(key, False) for key in sorted(keys)]
-        with self._store._hold(requests, query_name="read_space_files_batch") as held:
-            if not held:
-                busy = self._store._busy()
-                for index, _ in entries:
-                    outcomes[index] = BatchResult(error=busy)
-            elif not self._scope_alive():
-                message = "Space directory not found" if self._user_key else "Space not found"
-                refusal = NotFound(message)
-                for index, _ in entries:
-                    outcomes[index] = BatchResult(error=refusal)
-            else:
-                # One task per path on the store's bounded pool; each task's
-                # calls run in its own order, so one path's damage never holds
-                # another's answer.
-                def read_at(parts: tuple[str, ...]) -> BatchResult:
-                    try:
-                        return BatchResult(value=read_one(parts))
-                    except Exception as error:  # noqa: BLE001 - reported per path
-                        return BatchResult(error=error)
 
-                answers = self._store._together(
-                    [lambda parts=parts: read_at(parts) for _, parts in entries]
-                )
-                for (index, _), answer in zip(entries, answers, strict=True):
-                    outcomes[index] = answer
+        # One probe wave covers every path's ancestors (and each path's own
+        # directory, which a listing resolves); the scope's liveness rides it.
+        covering: dict[int, list[tuple[str, ...]]] = {}
+        targets: list[tuple[str, ...]] = []
+        for index, parts in entries:
+            own = self._covering(parts, include_self=True)
+            covering[index] = own
+            targets.extend(own)
+        plain_root = self._store._join(self._scope)
+        paths_to_probe: dict[str, str] = {}
+        if self._user_key is not None:
+            paths_to_probe[self._user_key] = self._store._join(
+                _USERS_DIR, _POINTER_TREE, self._user_key
+            )
+        for target in targets:
+            paths_to_probe["/".join(target)] = f"{plain_root}/{_POINTER_TREE}/{'/'.join(target)}"
+        liveness = self._alive_path()
+        snapshot, alive = self._store._probe_pointers(paths_to_probe, liveness=liveness)
+
+        def read_at(parts: tuple[str, ...]) -> BatchResult:
+            if not alive:
+                return BatchResult(error=NotFound("Space not found"))
+            try:
+                return BatchResult(value=read_one(parts))
+            except Exception as error:  # noqa: BLE001 - reported per path
+                return BatchResult(error=error)
+
+        answers = self._store._together(
+            [lambda parts=parts: read_at(parts) for _, parts in entries]
+        )
+        # The window is one multi-entry observation: re-probe its pointers, and
+        # a path a committed deletion moved underneath reads once more.
+        fresh, _ = self._store._probe_pointers(paths_to_probe)
+        moved_keys = {key for key, generation in fresh.items() if snapshot.get(key) != generation}
+
+        def answer(index: int, parts: tuple[str, ...], base: BatchResult) -> BatchResult:
+            if not any("/".join(target) in moved_keys for target in covering[index]) and not (
+                self._user_key is not None and self._user_key in moved_keys
+            ):
+                return base
+            try:
+                return BatchResult(value=read_one(parts))
+            except Exception as error:  # noqa: BLE001 - reported per path
+                return BatchResult(error=error)
+
+        for (index, parts), base in zip(entries, answers, strict=True):
+            outcomes[index] = answer(index, parts, base)
         return [outcome or BatchResult() for outcome in outcomes]
 
     def _read_one(self, parts: Sequence[str]) -> dict:
-        """One path's read, its checks as the single read's but its calls in order."""
-        target = self._scope_root + "/" + "/".join(parts)
+        """One path's read: resolution, download, and the directory probe on a miss."""
+        resolved = self._target(parts, alive=False)
+        if resolved is None:
+            raise NotFound("Space not found")
+        directory, _ = resolved
+        target = f"{directory}/{parts[-1]}"
         raw = self._store._try_download(target)
         if raw is None and self._store._directory_exists(target):
             raise CorruptData("Expected a space file, found a directory") from None
@@ -1346,55 +1624,5 @@ class _VolumeSpaceFiles(SpaceFiles):
         return _decode_stored_json(raw)
 
     def _list_one(self, parts: Sequence[str]) -> list[str]:
-        """One path's listing: sorted names, or the missing directory's refusal."""
-        directory = self._scope_root + "/" + "/".join(parts)
-        return sorted(name for name, _, _ in self._store._list_directory(directory))
-
-    def mkdirs(self, path: str) -> None:
-        parts = validate_relative_path(path)
-        errors = _errors()
-        with self._store._hold_path(
-            self._scope, parts, query_name="make_space_directories"
-        ) as held:
-            if not held:
-                raise self._store._busy()
-            if self._user_key is not None:
-                # A deleted scope is reborn here, its tombstone cleared.
-                self._store._delete_file(self._store._join(_USERS_DIR, self._user_key, _TOMBSTONE))
-            else:
-                self._require_alive()
-            try:
-                # One call creates the deepest directory and with it every missing
-                # ancestor; the locks above keep a deletion from removing them again.
-                self._store._client.files.create_directory(
-                    self._scope_root + "/" + "/".join(parts)
-                )
-            except (errors.BadRequest, errors.AlreadyExists, errors.ResourceConflict):
-                raise InvalidInput("A space file is in the way of that directory") from None
-
-    def delete_tree(self, path: str) -> None:
-        parts = validate_relative_path(path)
-        with self._store._hold_exclusive_path(
-            self._scope, parts, query_name="delete_space_tree"
-        ) as held:
-            if not held:
-                raise self._store._busy()
-            if not self._scope_alive():
-                return  # The scope is gone; nothing of it is left to delete.
-            target = self._scope_root + "/" + "/".join(parts)
-            if not self._store._directory_exists(target):
-                # A file, or nothing to delete.
-                self._store._delete_file(target)
-                return
-            # No rename exists, so the subtree is removed here, bottom-up, under
-            # the exclusive lock: a deferred drain could not tell a re-created file
-            # at the same path from one of the old ones. Sequential, one call per
-            # file, holding the lock's session alive between batches — a slow,
-            # bounded-only-by-patience removal that this interim store accepts.
-            self._store._drain_subtree(
-                target,
-                1 << 62,
-                1 << 62,
-                sequential=True,
-                keepalive=self._store._current_lease(),
-            )
+        """One path's listing inside a batch: the same re-checked read."""
+        return self._listed(tuple(parts))

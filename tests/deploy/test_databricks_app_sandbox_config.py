@@ -340,40 +340,105 @@ def _space_store_stub() -> MagicMock:
     return volume_store.DatabricksVolumeSpaceStore
 
 
-def test_the_space_store_reaches_create_app_with_spaces_off(
+def test_the_space_store_serving_predicate_counts_no_io_while_spaces_are_off(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One live predicate, bound to the serving app's own flag, off first.
+
+    The store is built for real, against counting fakes at its external
+    boundaries: while the serving flag is off, its maintenance does no Files
+    API call and opens no lock session, and a live transition to on resumes
+    the cleanup — the same predicate the routes consult.
+    """
+    import omnigent.stores.space_store.databricks_volume as volume_module
+    from tests.stores.fake_databricks_files import (
+        VOLUME_URI,
+        FakeDatabricksFiles,
+        FakeWorkspaceClient,
+        InProcessLocks,
+    )
+
+    serving = {"on": False}
+    files = FakeDatabricksFiles()
+    locks = InProcessLocks()
+    opened = []
+    real_open = locks.open_lease
+
+    def counting_open(query_name: str):  # type: ignore[no-untyped-def]
+        opened.append(query_name)
+        return real_open(query_name)
+
+    locks.open_lease = counting_open  # type: ignore[method-assign]
+    store = volume_module.DatabricksVolumeSpaceStore(
+        VOLUME_URI,
+        lock_coordinator=locks,
+        workspace_client=FakeWorkspaceClient(files),
+        maintain=lambda: serving["on"],
+    )
+    space = store.create("alice@example.com", "Board")
+    handle = store.space_files(space.id)
+    handle.mkdirs("data")
+    handle.create_json("data/x.json", {"n": 1})
+    handle.delete_tree("data")
+    assert any("/.trash/" in call for call in files.calls)  # a note is pending
+    # With the flag off, a committed operation runs no cleanup step: the
+    # store's own writes happen, but the trash is never listed.
+    files.reset_calls()
+    opened.clear()
+    serving["on"] = False
+    store.create("alice@example.com", "Again")
+    assert not any("/.trash/" in call for call in files.calls)
+    assert opened == ["create_space"]  # only the create's owner lock
+    # The live transition: the same operation now runs one bounded step.
+    serving["on"] = True
+    store.create("alice@example.com", "Third")
+    assert any("/.trash/" in call for call in files.calls)
+    assert "drain_trash_note" in opened
+
+
+def test_the_deploy_app_binds_one_serving_predicate(
     request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """The app always builds the volume space store; spaces off means no maintenance.
+    """The store's maintenance reads the serving app's own spaces predicate.
 
-    With the feature off the routes stay dark and the store must do no volume
-    or database I/O — its construction is the only thing that runs.
+    The boot hands create_app the store, then binds the predicate it built to
+    the store's maintenance flag — one live answer for routes and cleanup.
     """
     exit_codes = request.getfixturevalue("boot_exit_codes")
     monkeypatch.delenv("OMNIGENT_FEATURES", raising=False)
-    create_app = _boot_with_config(monkeypatch, tmp_path, None)
+    from types import SimpleNamespace
+
+    _patch_migrations(monkeypatch, lambda _attempt: None)
+    _stub_downstream_boot(monkeypatch)
+    flag = {"on": False}
+    fake_app = SimpleNamespace(state=SimpleNamespace(spaces_available=lambda: flag["on"]))
+
+    import omnigent.server.app as server_app
+
+    create_app_calls: list = []
+
+    def recording_create_app(**kwargs):  # type: ignore[no-untyped-def]
+        create_app_calls.append(kwargs)
+        return fake_app
+
+    monkeypatch.setattr(server_app, "create_app", recording_create_app)
+    import importlib
+
+    importlib.import_module(_APP_MODULE)
 
     assert exit_codes == []
-    create_app.assert_called_once()
-    space_store = create_app.call_args.kwargs["space_store"]
+    assert create_app_calls and "space_store" in create_app_calls[0]
     built = _space_store_stub().call_args
     assert built.args[0] == "dbfs:/Volumes/test/catalog/vol/spaces"
     assert built.args[1].startswith("postgresql+psycopg://")
-    # The maintenance flag is read live, so turning spaces off stops the cleanup.
-    assert built.kwargs["maintain"]() is False
-    # The workspace client the entry point already built is reused, and the
-    # app hands the store to create_app so /v1/spaces can answer behind the flag.
+    maintain = built.kwargs["maintain"]
+    # The store's maintenance is the serving app's own predicate, read live:
+    # one answer for the routes and the cleanup, flipping with the flag.
+    assert callable(maintain)
+    assert maintain() is False
+    flag["on"] = True
+    assert maintain() is True
+    flag["on"] = False
+    assert maintain() is False
     assert built.kwargs["workspace_client"] is not None
-    assert space_store is _space_store_stub().return_value
-
-
-def test_the_space_store_follows_the_spaces_feature(
-    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    """Turning spaces on in the app's environment turns the store's maintenance on."""
-    exit_codes = request.getfixturevalue("boot_exit_codes")
-    monkeypatch.setenv("OMNIGENT_FEATURES", "spaces")
-    create_app = _boot_with_config(monkeypatch, tmp_path, None)
-
-    assert exit_codes == []
-    assert _space_store_stub().call_args.kwargs["maintain"]() is True
-    assert create_app.call_args.kwargs["space_store"] is _space_store_stub().return_value
+    assert create_app_calls[0]["space_store"] is _space_store_stub().return_value

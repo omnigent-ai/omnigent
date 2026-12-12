@@ -10,6 +10,7 @@ so scenarios assert on content, not on where a store keeps it.
 from __future__ import annotations
 
 import fnmatch
+import re
 from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 
@@ -42,6 +43,8 @@ from tests.stores.fake_databricks_files import (
     FakeWorkspaceClient,
     InProcessLocks,
 )
+
+_POINTER_SEG = ".p"
 
 READ = SpacePermissions(read=True)
 DATA_EDIT = SpacePermissions(read=True, write_data=True)
@@ -243,6 +246,9 @@ class StoredFile:
         self._fake.write_raw(self._volume_path, data)
 
 
+_GEN = re.compile(r"\.(g[0-9]+)$")
+
+
 class StoreLayout:
     """Where one kind of store keeps its files, behind neutral helpers."""
 
@@ -257,7 +263,11 @@ class StoreLayout:
         self.locks = locks
 
     def snapshot(self) -> dict[str, bytes]:
-        """Every stored file, keyed by its store-relative path."""
+        """Every stored file, keyed by its store-relative path.
+
+        The volume's keys are the live logical paths: pointer files and
+        doomed trees are the store's internals, not the space's content.
+        """
         if self.root is not None:
             return {
                 str(path.relative_to(self.root)): path.read_bytes()
@@ -265,16 +275,17 @@ class StoreLayout:
                 if path.is_file()
             }
         assert self.fake is not None
-        return {
-            self._relative(path): entry.content
-            for path, entry in sorted(self.fake.tree().items())
-            if not entry.is_directory
-        }
-
-    @staticmethod
-    def _relative(volume_path: str) -> str:
-        """A volume path back to its store-relative form."""
-        return volume_path.removeprefix(f"{VOLUME_ROOT}/")
+        tree = self.fake.tree()
+        pointers = self._pointers(tree)
+        snapshot: dict[str, bytes] = {}
+        for path, entry in sorted(tree.items()):
+            if entry.is_directory:
+                continue
+            logical = self._logical(path, pointers)
+            if logical is None:
+                continue
+            snapshot[logical] = entry.content
+        return snapshot
 
     def file(self, relative: str) -> StoredFile:
         """One stored file by its store-relative path."""
@@ -292,14 +303,82 @@ class StoreLayout:
                 if path.is_file()
             ]
         assert self.fake is not None
-        prefix = f"{VOLUME_ROOT}/{directory}".rstrip("/")
+        tree = self.fake.tree()
+        pointers = self._pointers(tree)
+        prefix = directory.strip("/")
+        shown: set[str] = set()
+        for path, entry in sorted(tree.items()):
+            if entry.is_directory:
+                continue
+            logical = self._logical(path, pointers)
+            if logical is None or not self._under(logical, prefix):
+                continue
+            if self.__class__._matches(logical[len(prefix) + 1 :] if prefix else logical, pattern):
+                shown.add(logical)
         return [
-            StoredFile(None, self.fake, path)
-            for path, entry in sorted(self.fake.tree().items())
-            if not entry.is_directory
-            and path.startswith(f"{prefix}/")
-            and self._matches(path, pattern)
+            StoredFile(None, self.fake, self._physical_of(logical, pointers))
+            for logical in sorted(shown)
         ]
+
+    @staticmethod
+    def _under(path: str, prefix: str) -> bool:
+        return path.startswith(f"{prefix}/") if prefix else not path.startswith(".")
+
+    def _pointers(self, tree: dict) -> dict[str, int]:
+        """The store's generation pointers, keyed by the logical path they detach."""
+        pointers: dict[str, int] = {}
+        for path, entry in tree.items():
+            if entry.is_directory:
+                continue
+            parts = path[len(VOLUME_ROOT) + 1 :].split("/")
+            if _POINTER_SEG not in parts:
+                continue
+            cut = parts.index(_POINTER_SEG)
+            scope_root = parts[:cut]
+            match = _GEN.search(scope_root[-1])
+            if match is not None:
+                scope_root[-1] = scope_root[-1][: match.start()]
+            try:
+                pointers["/".join([*scope_root, *parts[cut + 1 :]])] = int(entry.content)
+            except ValueError:
+                continue
+        return pointers
+
+    def _logical(self, path: str, pointers: dict[str, int]) -> str | None:
+        """A file's live logical path, or ``None`` when it is internal or doomed.
+
+        A detached directory is live only at its pointer's generation: the
+        plain directory and stale generations are doomed trees, and the
+        pointer mirror itself is internal.
+        """
+        parts = path[len(VOLUME_ROOT) + 1 :].split("/")
+        if _POINTER_SEG in parts or parts[0] == ".trash":
+            return None
+        logical: list[str] = []
+        for part in parts:
+            prefix = "/".join(logical)
+            match = _GEN.search(part)
+            plain = part[: match.start()] if match is not None else part
+            pointer = pointers.get(f"{prefix}/{plain}" if prefix else plain)
+            if pointer is not None:
+                if match is None or part[match.start() + 2 :] != str(pointer):
+                    return None  # The plain directory, or a stale generation.
+                logical.append(plain)
+                continue
+            if match is not None:
+                return None  # A generation with no pointer for it: stale.
+            logical.append(part)
+        return "/".join(logical)
+
+    def _physical_of(self, logical: str, pointers: dict[str, int]) -> str:
+        """The live physical path a logical path resolves to."""
+        parts = logical.split("/")
+        physical: list[str] = []
+        for index, part in enumerate(parts):
+            prefix = "/".join(parts[:index])
+            pointer = pointers.get(f"{prefix}/{part}" if prefix else part)
+            physical.append(f"{part}.g{pointer}" if pointer is not None else part)
+        return f"{VOLUME_ROOT}/{'/'.join(physical)}"
 
     @staticmethod
     def _matches(path: str, pattern: str) -> bool:
@@ -415,9 +494,25 @@ def spaces(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[Fixture]:
 _VOLUME_STORE_TEST_FILES = frozenset({"test_space_changes.py", "test_space_user_folders.py"})
 
 
+def _selected_volume_store(item: pytest.Item) -> bool:
+    """Whether the case's own parameters selected the volume store.
+
+    Fixture parameters land in the callspec, including parametrized
+    fixtures, so this reads the selected backend instead of matching the
+    rendered node id (whose compound parameter IDs hide the marker).
+    """
+    callspec = getattr(item, "callspec", None)
+    return callspec is not None and callspec.params.get("spaces") == "volume"
+
+
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
-    items[:] = [
+    """Keep the volume store's parametrization to the files that exercise it."""
+    kept = [
         item
         for item in items
-        if "[volume]" not in item.nodeid or Path(item.fspath).name in _VOLUME_STORE_TEST_FILES
+        if not _selected_volume_store(item) or Path(item.fspath).name in _VOLUME_STORE_TEST_FILES
     ]
+    deselected = [item for item in items if item not in kept]
+    if deselected:
+        config.hook.pytest_deselected(items=deselected)
+    items[:] = kept
