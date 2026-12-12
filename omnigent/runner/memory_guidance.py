@@ -34,6 +34,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from omnigent.errors import OmnigentError
+from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.process_logging import data_dir
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.stores.memory_store import path_in_prefix, validate_path
@@ -526,9 +527,21 @@ async def _notes_to_offer(harness: str, notes_home: Path, count: Callable[[Path]
     found = await asyncio.wait_for(
         asyncio.to_thread(count, notes_home), timeout=_IMPORT_COUNT_SECONDS
     )
-    if found and await asyncio.to_thread(_claim_import_offer, harness, notes_home):
-        return found
-    return 0
+    if not found:
+        return 0
+    claimed: list[bool] = []
+
+    def claim() -> None:
+        claimed.append(_claim_import_offer(harness, notes_home))
+
+    try:
+        await to_thread_joined(claim)
+    except BaseException:
+        # Undo only a claim this call made, so an offer an earlier launch made stays made.
+        if claimed and claimed[0]:
+            _import_offer_marker(harness, notes_home).unlink(missing_ok=True)
+        raise
+    return found if claimed[0] else 0
 
 
 async def claude_memory_import_note(cwd: Path, env: Mapping[str, str]) -> str | None:

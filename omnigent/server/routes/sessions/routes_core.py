@@ -989,8 +989,12 @@ def register_core_routes(
         user_id: str | None,
         *,
         first: bool = True,
+        sender_session_id: str | None = None,
     ) -> None:
-        """Save a checked first input; a create runs this under its undo guard."""
+        """Save a checked first input; a create runs this under its undo guard.
+
+        :param sender_session_id: The verified session that created it, when an agent did.
+        """
         if event is None:
             return
         factory = getattr(request.app.state, "factory", None)
@@ -1041,7 +1045,12 @@ def register_core_routes(
                 }
             )
         await startup.enqueue(
-            session_id, event, user_id=user_id, headers=request.headers, first=first
+            session_id,
+            event,
+            user_id=user_id,
+            headers=request.headers,
+            first=first,
+            sender_session_id=sender_session_id,
         )
         if not first:
             await startup.deliver_pending(request.app, session_id)
@@ -2446,7 +2455,13 @@ def register_core_routes(
                         app_state=request.app.state,
                         host_registry=getattr(request.app.state, "host_registry", None),
                     )
-                await _accept_initial_input(request, resp.id, body.initial_input, user_id)
+                await _accept_initial_input(
+                    request,
+                    resp.id,
+                    body.initial_input,
+                    user_id,
+                    sender_session_id=source.id if source is not None else None,
+                )
                 if (
                     role_session is None
                     and conv is not None
@@ -2487,7 +2502,12 @@ def register_core_routes(
 
         except IdentitySessionTaken as taken:
             await _accept_initial_input(
-                request, taken.winner_id, body.initial_input, user_id, first=False
+                request,
+                taken.winner_id,
+                body.initial_input,
+                user_id,
+                first=False,
+                sender_session_id=source.id if source is not None else None,
             )
             if propagate_identity_race:
                 from omnigent.factory.runtime import IdentitySessionLive

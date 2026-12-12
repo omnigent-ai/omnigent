@@ -132,7 +132,12 @@ from omnigent.server.failed_status_diagnostics import (
 )
 from omnigent.server.feature_flags import Feature
 from omnigent.server.host_registry import HostConnection, HostRegistry, RunnerExitReports
-from omnigent.server.message_sender import session_sender_context
+from omnigent.server.message_sender import (
+    NO_SENDER_NOTE,
+    parent_sender_label_keys,
+    parent_session_sender,
+    session_sender_context,
+)
 from omnigent.server.routes._auth_helpers import (
     attribution_user as _attribution_user,
 )
@@ -1227,6 +1232,80 @@ def register_events_routes(
         token = (request.headers.get(RUNNER_TUNNEL_TOKEN_HEADER) or "").strip()
         return token_bound_runner_id(token) if token else None
 
+    async def _startup_input_sender(
+        sender_session_id: str,
+        conversation_store: ConversationStore,
+        loaded: Any = None,
+    ) -> str:
+        """Name the verified session that sent a saved input, or no one if it is gone.
+
+        The source was verified when the input was saved. Only the note reads this id.
+        """
+        if loaded is not None and loaded.id == sender_session_id:
+            return parent_session_sender(loaded)
+        source = await asyncio.to_thread(
+            conversation_store.get_conversation,
+            sender_session_id,
+            label_keys=parent_sender_label_keys(),
+        )
+        return parent_session_sender(source) if source is not None else NO_SENDER_NOTE
+
+    async def _runner_notice_sender(
+        request: Request | _RunnerEventContext | StartupInputContext,
+        conv: Any,
+        body: Any,
+        conversation_store: ConversationStore,
+    ) -> str | None:
+        """Name the session that messages this child, or no one.
+
+        A runner post is named only when it claims a parent, the claim matches the
+        child's stored parent, and the posting runner is bound to that parent. Anything
+        else gets no note: the runner's credentials don't say who wrote the text, and
+        a relayed person's prompt must not be labelled as a system message.
+        """
+        # A person's own post, with no parent claim, is named as its owner.
+        if not body.from_session_id and not _has_runner_created_by_authority(request, conv):
+            return None
+        parent = await _verified_parent(request, conv, body, conversation_store)
+        return NO_SENDER_NOTE if parent is None else parent_session_sender(parent)
+
+    async def _verified_parent(
+        request: Request | _RunnerEventContext | StartupInputContext,
+        conv: Any,
+        body: Any,
+        conversation_store: ConversationStore,
+    ) -> Any:
+        """The stored parent that a runner post claims and its runner is bound to, or None."""
+        claimed = body.from_session_id
+        if not claimed or claimed != conv.parent_conversation_id:
+            return None
+        if not _has_runner_created_by_authority(request, conv):
+            return None
+        parent = await asyncio.to_thread(
+            conversation_store.get_conversation,
+            claimed,
+            label_keys=parent_sender_label_keys(),
+        )
+        if parent is None or not _has_bound_runner_authority(request, parent):
+            return None
+        return parent
+
+    async def _admitted_sender_session_id(
+        request: Request | _RunnerEventContext | StartupInputContext,
+        conv: Any,
+        body: Any,
+        conversation_store: ConversationStore,
+        peer_source: Any,
+    ) -> str | None:
+        """The verified session that sent an input saved during startup, or None.
+
+        Saved inputs keep only this id, so a runner post with no verified parent saves none.
+        """
+        if peer_source is not None:
+            return peer_source.id
+        parent = await _verified_parent(request, conv, body, conversation_store)
+        return parent.id if parent is not None else None
+
     def _has_runner_created_by_authority(
         request: Request | _RunnerEventContext | StartupInputContext, conv: Any
     ) -> bool:
@@ -1288,6 +1367,7 @@ def register_events_routes(
                 )
                 if source is None or source.project_id != project.id:
                     raise _session_not_found()
+                request.authorized_source = source
                 caller = await asyncio.to_thread(
                     agent_caller,
                     factory,
@@ -1843,6 +1923,7 @@ def register_events_routes(
             )
         start_fire_stage("input_validation", session_id=session_id)
         peer_message = body.type == "session_message"
+        peer_source: Any = None
         factory_message_actor: str | None = None
         forwarding_source_id: str | None = None
         factory_source_session_id: str | None = None
@@ -1878,6 +1959,7 @@ def register_events_routes(
                 target_id=session_id,
                 manager_alias=manager_alias,
             )
+            peer_source = source
             factory_message_actor = getattr(request.state, "factory_message_actor", None)
             if factory_message_actor is not None and not getattr(
                 request.state, "factory_message_project_active", False
@@ -2302,6 +2384,10 @@ def register_events_routes(
                 first=False,
                 factory_level_cap=forwarding_cap,
                 factory_source_session_id=factory_source_session_id,
+                sender_session_id=await _admitted_sender_session_id(
+                    request, current, body, conversation_store, peer_source
+                ),
+                sender_is_person=human_input,
             )
             await startup.deliver_pending(request.app, session_id, current)
             return {
@@ -4743,12 +4829,36 @@ def register_events_routes(
                 first=False,
                 factory_level_cap=forwarding_cap,
                 factory_source_session_id=factory_source_session_id,
+                sender_session_id=await _admitted_sender_session_id(
+                    request, conv, body, conversation_store, peer_source
+                ),
+                sender_is_person=human_input,
             )
             await startup.deliver_pending(request.app, session_id, conv)
             return {
                 "queued": True,
                 "pending_id": pending_inputs.make_pending_id(session_id, saved.id),
             }
+        # A saved input with no verified source gets no note; it never falls back to its owner.
+        notice_sender = (
+            parent_session_sender(peer_source)
+            if peer_source is not None
+            else await _startup_input_sender(
+                request.sender_session_id, conversation_store, request.authorized_source
+            )
+            if isinstance(request, StartupInputContext) and request.sender_session_id
+            else request.user_id
+            if isinstance(request, StartupInputContext) and request.sender_is_person
+            else NO_SENDER_NOTE
+            if isinstance(request, StartupInputContext)
+            else await _runner_notice_sender(request, conv, body, conversation_store)
+        )
+        # The agent is already loaded above, so only a message needs its harness read.
+        notice_harness = (
+            await asyncio.to_thread(_resolve_harness, conv, agent=_agent, agent_cache=agent_cache)
+            if body.type == "message"
+            else None
+        )
         dispatch = await _dispatch_session_event_to_runner(
             session_id,
             conv,
@@ -4776,9 +4886,9 @@ def register_events_routes(
             startup_input=request if isinstance(request, StartupInputContext) else None,
             native_terminal=native_terminal,
             factory=getattr(request.app.state, "factory", None),
-            # Runner posts (sub-agent wake notices) are runtime status, not a person's message.
-            sender_context=not _has_runner_created_by_authority(request, conv)
-            and await session_sender_context(request.app, conv),
+            sender_context=True,
+            notice_sender=notice_sender,
+            notice_harness=notice_harness,
         )
         if pending_background_title is not None:
             pending_background_title.schedule(expected_seed_title=conv.title)

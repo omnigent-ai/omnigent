@@ -123,11 +123,152 @@ from omnigent.inner.terminal_lifecycle import (
 from omnigent.native import native_bridge_common, policy_allow_cache
 from omnigent.util.reasoning_effort import CLAUDE_EFFORTS
 
-CLAUDE_FRAMEWORK_CONTEXT_FILE = "pending_framework_context.txt"
-# The prompt that context belongs to, so a prompt Claude queued earlier can't take it.
-CLAUDE_FRAMEWORK_CONTEXT_PROMPT_FILE = "pending_framework_context.prompt"
+# One-shot framework context, as a JSON list of {"prompt", "notice"}: a prompt Claude
+# queued mid-turn takes only its own entry when its hook runs.
+CLAUDE_FRAMEWORK_CONTEXT_FILE = "pending_framework_context.json"
 CLAUDE_STARTUP_CONTEXT_FILE = "startup_context.txt"
 CLAUDE_STARTUP_PROMPT_FILE = "startup_prompt.txt"
+
+
+# An entry older than this may belong to a prompt dropped before submission.
+_PENDING_FRAMEWORK_CONTEXT_TTL_S = 600.0
+
+
+def _pending_context_now() -> float:
+    """The clock that stamps queued entries; tests replace it to age them."""
+    return time.time()
+
+
+def _normalized_prompt(prompt: str) -> str:
+    """Compare prompts the way Claude does: whitespace runs count as one space."""
+    return " ".join(prompt.split())
+
+
+def _framework_context_lock(bridge_dir: Path) -> FileLock:
+    """An exclusive lock across the executor and the hook processes; works on Windows too."""
+    return FileLock(str(bridge_dir / f"{CLAUDE_FRAMEWORK_CONTEXT_FILE}.lock"), mode=0o600)
+
+
+def _read_pending_framework_context(bridge_dir: Path) -> list[dict[str, Any]]:
+    """Return the pending entries in queue order, or none when unreadable."""
+    try:
+        data = json.loads((bridge_dir / CLAUDE_FRAMEWORK_CONTEXT_FILE).read_text("utf-8"))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(data, list):
+        return []
+    return [
+        entry
+        for entry in data
+        if isinstance(entry, dict)
+        and isinstance(entry.get("prompt"), str)
+        and isinstance(entry.get("notice"), str)
+    ]
+
+
+def _write_pending_framework_context(bridge_dir: Path, entries: list[dict[str, str]]) -> None:
+    """Replace the pending entries atomically, removing the file when none are left."""
+    path = bridge_dir / CLAUDE_FRAMEWORK_CONTEXT_FILE
+    if not entries:
+        path.unlink(missing_ok=True)
+        return
+    temporary = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    temporary.write_text(json.dumps(entries), encoding="utf-8")
+    os.replace(temporary, path)
+
+
+def _same_text(entry: dict[str, str], prompt: str) -> bool:
+    return _normalized_prompt(entry["prompt"]) == _normalized_prompt(prompt)
+
+
+def _expired(entry: dict[str, Any], now: float) -> bool:
+    """Whether an entry is too old to trust; an entry with no stamp counts as expired."""
+    queued_at = entry.get("at")
+    if not isinstance(queued_at, (int, float)):
+        return True
+    return now - queued_at > _PENDING_FRAMEWORK_CONTEXT_TTL_S
+
+
+def clear_pending_framework_context(bridge_dir: Path) -> None:
+    """Drop every pending entry when a Claude process starts; none can be pending then."""
+    if not bridge_dir.is_dir():
+        return
+    with _framework_context_lock(bridge_dir):
+        _write_pending_framework_context(bridge_dir, [])
+
+
+def add_pending_framework_context(
+    bridge_dir: Path, prompt: str, notice: str, entry_id: str
+) -> None:
+    """Queue *notice* behind earlier prompts under *entry_id*, for a later removal or withdrawal.
+
+    Each submission keeps its own entry, so the same text sent twice keeps two senders.
+    Entries are never evicted: an evicted copy could still be pending, and the next
+    note would then land on another message. The queue is cleared at each launch.
+    """
+    with _framework_context_lock(bridge_dir):
+        entries = _read_pending_framework_context(bridge_dir)
+        entries.append(
+            {"id": entry_id, "prompt": prompt, "notice": notice, "at": _pending_context_now()}
+        )
+        _write_pending_framework_context(bridge_dir, entries)
+
+
+def remove_pending_framework_context(bridge_dir: Path, entry_id: str) -> None:
+    """Drop the entry queued under *entry_id*, e.g. when its injection failed."""
+    with _framework_context_lock(bridge_dir):
+        entries = _read_pending_framework_context(bridge_dir)
+        kept = [entry for entry in entries if entry.get("id") != entry_id]
+        if len(kept) != len(entries):
+            _write_pending_framework_context(bridge_dir, kept)
+
+
+def withdraw_pending_framework_note(bridge_dir: Path, entry_id: str) -> None:
+    """Keep the entry queued under *entry_id* for its hook, but with no note.
+
+    Used when a submission may have gone out: the hook still consumes the entry in order,
+    and no identical prompt from anyone else can take its sender.
+    """
+    with _framework_context_lock(bridge_dir):
+        entries = _read_pending_framework_context(bridge_dir)
+        withdrawn = [
+            {**entry, "notice": ""} if entry.get("id") == entry_id else entry for entry in entries
+        ]
+        if withdrawn != entries:
+            _write_pending_framework_context(bridge_dir, withdrawn)
+
+
+def take_pending_framework_context(bridge_dir: Path, prompt: str | None) -> str | None:
+    """Consume the oldest entry for *prompt* and return its note, if it is trusted.
+
+    An entry can outlive a prompt that was dropped before submission, so a note is
+    trusted only when every queued copy of this text names the same sender, is a real
+    note, and is not expired. Otherwise no note is shown, and the copies that remain
+    become no-note markers, so nothing later is trusted. The oldest copy is always
+    consumed, which keeps the queue aligned with what Claude submits next.
+    """
+    if prompt is None or not (bridge_dir / CLAUDE_FRAMEWORK_CONTEXT_FILE).exists():
+        return None
+    with _framework_context_lock(bridge_dir):
+        entries = _read_pending_framework_context(bridge_dir)
+        group = [i for i, entry in enumerate(entries) if _same_text(entry, prompt)]
+        if not group:
+            return None
+        index = group[0]
+        now = _pending_context_now()
+        notices = {entries[i]["notice"] for i in group}
+        trusted = (
+            len(notices) == 1
+            and "" not in notices
+            and not any(_expired(entries[i], now) for i in group)
+        )
+        if not trusted:
+            for i in group[1:]:
+                entries[i] = {**entries[i], "notice": ""}
+        note = entries[index]["notice"] if trusted else None
+        _write_pending_framework_context(bridge_dir, entries[:index] + entries[index + 1 :])
+        return note
+
 
 _logger = logging.getLogger(__name__)
 _INJECTION_CANCEL_EVENT: ContextVar[threading.Event | None] = ContextVar(
@@ -3263,6 +3404,8 @@ def augment_claude_args(
         *workspace* and this process's environment.
     :returns: Augmented argument list for the terminal resource.
     """
+    # A new Claude process starts with an empty prompt queue.
+    clear_pending_framework_context(bridge_dir)
     hook_settings = build_hook_settings(
         bridge_dir,
         python_executable=python_executable,

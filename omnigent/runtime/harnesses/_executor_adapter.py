@@ -881,6 +881,7 @@ class ExecutorAdapter(HarnessApp):
             content = _extract_injection_content(
                 injection.input,
                 preserve_content_blocks=executor.preserves_message_content_blocks(),
+                keep_framework_notices=_keeps_framework_notices(executor),
             )
             if not content:
                 _logger.warning(
@@ -1836,12 +1837,23 @@ def _extract_last_user_message(
     return last_user_text
 
 
+def _keeps_framework_notices(executor: Any) -> bool:
+    """Whether the executor takes the server's sender notice beside flattened text."""
+    keeps = getattr(executor, "preserves_framework_notices", None)
+    return bool(keeps()) if callable(keeps) else False
+
+
 def _extract_injection_content(
     input_value: str | list[dict[str, Any]],
     *,
     preserve_content_blocks: bool,
+    keep_framework_notices: bool = False,
 ) -> str | list[dict[str, Any]]:
-    """Extract only the newest user input, preserving blocks for capable executors."""
+    """Extract only the newest user input, preserving blocks for capable executors.
+
+    With *keep_framework_notices*, flattened text keeps the server's sender notice
+    block beside it; attachments and other blocks are still flattened away.
+    """
     content: Any = input_value
     if isinstance(input_value, list) and any(_is_role_keyed_message(item) for item in input_value):
         newest_user = next(
@@ -1858,7 +1870,20 @@ def _extract_injection_content(
         return _normalize_message_content(content, preserve_content_blocks=True)
     if isinstance(content, str):
         return content
-    return _join_text_blocks(content) if isinstance(content, list) else ""
+    if not isinstance(content, list):
+        return ""
+    text = _join_text_blocks(content)
+    notices = [
+        block
+        for block in content
+        if keep_framework_notices
+        and isinstance(block, dict)
+        and block.get("type") == FRAMEWORK_NOTICE_BLOCK_TYPE
+        and isinstance(block.get("context"), str)
+    ]
+    if not text or not notices:
+        return text
+    return [{"type": "input_text", "text": text}, *notices]
 
 
 def _translate_input_to_messages(

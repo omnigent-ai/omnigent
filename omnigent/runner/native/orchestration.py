@@ -10365,8 +10365,9 @@ async def _auto_create_claude_terminal(
     # resolves its config only after the bridge exists).
     from omnigent.harnesses.claude_native.bridge import record_model_vocabulary
     from omnigent.harnesses.claude_native.main import stored_claude_picker_values
+    from omnigent.inner._subprocess_lifecycle import to_thread_joined
 
-    await asyncio.to_thread(
+    await to_thread_joined(
         record_model_vocabulary,
         bridge_dir,
         launch_env=claude_config.env if claude_config is not None else None,
@@ -10543,34 +10544,41 @@ async def _auto_create_claude_terminal(
         if offer_claim is not None:
             release_claude_memory_import_offer(*offer_claim)
 
-    claude_args = augment_claude_args(
-        base_claude_args,
-        active_harnesses=runner_mcp_disabled_servers_active_harnesses(),
-        # Strict MCP discovery runs once the wrapper's cwd and environment are known.
-        defer_inherited_mcp_discovery=True,
-        bridge_dir=bridge_dir,
-        workspace=Path(workspace),
-        ap_server_url=server_url,
-        ap_auth_headers=_runner_headers,
-        bundle_dir=bundle_dir,
-        agent_name=agent_name,
-        skills_filter=skills_filter,
-        api_key_helper=claude_config.api_key_helper if claude_config is not None else None,
-        model_overrides=claude_config.model_overrides if claude_config is not None else None,
-        subagent_router_dir=subagent_router_dir,
-        append_system_prompt=await _native_startup_instructions(
-            agent_spec,
-            server_client,
-            session_id,
-            routed_spawn_note,
-            claude_memory_import,
-            workspace=workspace,
-        ),
-        allowed_tools=routed_spawn_tools,
-        # The route-turn hook is registered only when this session can
-        # actually route; otherwise every submit would pay its round trip.
-        turn_routing=_claude_turn_router is not None,
-    )
+    # Off the event loop, and joined on cancel: the launch also clears the session's pending
+    # notes and writes launch files, so the lock must not release while that still runs.
+    try:
+        claude_args = await to_thread_joined(
+            augment_claude_args,
+            base_claude_args,
+            active_harnesses=runner_mcp_disabled_servers_active_harnesses(),
+            # Strict MCP discovery runs once the wrapper's cwd and environment are known.
+            defer_inherited_mcp_discovery=True,
+            bridge_dir=bridge_dir,
+            workspace=Path(workspace),
+            ap_server_url=server_url,
+            ap_auth_headers=_runner_headers,
+            bundle_dir=bundle_dir,
+            agent_name=agent_name,
+            skills_filter=skills_filter,
+            api_key_helper=claude_config.api_key_helper if claude_config is not None else None,
+            model_overrides=claude_config.model_overrides if claude_config is not None else None,
+            subagent_router_dir=subagent_router_dir,
+            append_system_prompt=await _native_startup_instructions(
+                agent_spec,
+                server_client,
+                session_id,
+                routed_spawn_note,
+                claude_memory_import,
+                workspace=workspace,
+            ),
+            allowed_tools=routed_spawn_tools,
+            # The route-turn hook is registered only when this session can
+            # actually route; otherwise every submit would pay its round trip.
+            turn_routing=_claude_turn_router is not None,
+        )
+    except BaseException:
+        release_offer()
+        raise
     skill_overlay = claude_agents_skill_overlay(bridge_dir)
     trusted_added_dirs = (skill_overlay,) if str(skill_overlay) in claude_args else ()
 

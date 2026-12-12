@@ -652,3 +652,40 @@ async def test_both_harnesses_record_their_offers_in_one_data_directory(
     # Codex versions its memory directory, so a marker there could reach its own consolidation.
     assert [path.name for path in (codex_home / "memories").iterdir()] == ["MEMORY.md"]
     assert [path.name for path in (claude_config / "projects").iterdir()] == ["-home-me-repo"]
+
+
+@pytest.mark.parametrize("earlier_offer", [False, True], ids=["new-claim", "earlier-offer"])
+async def test_a_launch_cancelled_during_its_offer_claim_undoes_only_its_own_claim(
+    claude_config: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, earlier_offer: bool
+) -> None:
+    """A cancel during the claim undoes the marker only when this launch made it."""
+    import threading
+
+    from omnigent.runner import memory_guidance
+
+    _claude_note(claude_config, "-home-me-repo", "role.md")
+    if earlier_offer:
+        assert await claude_memory_import_note(tmp_path, _launch_env(claude_config)) is not None
+
+    entered = threading.Event()
+    release = threading.Event()
+    real_claim = memory_guidance._claim_import_offer
+
+    def gated_claim(harness: str, notes_home: Path) -> bool:
+        entered.set()
+        release.wait(5)
+        return real_claim(harness, notes_home)
+
+    monkeypatch.setattr(memory_guidance, "_claim_import_offer", gated_claim)
+    cancelled = asyncio.create_task(
+        claude_memory_import_note(tmp_path, _launch_env(claude_config))
+    )
+    assert await asyncio.to_thread(entered.wait, 5)
+    cancelled.cancel()
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await cancelled
+
+    monkeypatch.setattr(memory_guidance, "_claim_import_offer", real_claim)
+    later = await claude_memory_import_note(tmp_path, _launch_env(claude_config))
+    assert (later is None) == earlier_offer

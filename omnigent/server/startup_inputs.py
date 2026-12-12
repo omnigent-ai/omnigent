@@ -213,6 +213,12 @@ class StartupInputContext:
     input_created_at: int | None = None
     factory_level_cap: int | None = None
     factory_source_session_id: str | None = None
+    #: The verified session that sent this input, for its sender note only.
+    sender_session_id: str | None = None
+    #: Whether the authenticated person who posted this input is its sender.
+    sender_is_person: bool = False
+    #: The source session this replay already authorized, reused for its sender note.
+    authorized_source: Any = None
     #: Set when a native continuation had closed the session's queue at the claim.
     deferred: bool = False
 
@@ -585,6 +591,8 @@ class ManagedStartupInputs:
         automatic: str | None = None,
         factory_level_cap: int | None = None,
         factory_source_session_id: str | None = None,
+        sender_session_id: str | None = None,
+        sender_is_person: bool = False,
         delivery_claim: DeliveryClaim | None = None,
     ) -> ConversationItem:
         """Save *event* as the session's next input, to be delivered in order.
@@ -630,6 +638,8 @@ class ManagedStartupInputs:
                     automatic=automatic,
                     factory_level_cap=factory_level_cap,
                     factory_source_session_id=factory_source_session_id,
+                    sender_session_id=sender_session_id,
+                    sender_is_person=sender_is_person,
                 )
             }
         )
@@ -1413,6 +1423,8 @@ class ManagedStartupInputs:
                 factory_level_cap=options.factory_level_cap if options else None,
                 input_created_at=item.created_at,
                 factory_source_session_id=options.factory_source_session_id if options else None,
+                sender_session_id=options.sender_session_id if options else None,
+                sender_is_person=options.sender_is_person if options else False,
             )
             event = SessionEventInput(
                 type=item.type,

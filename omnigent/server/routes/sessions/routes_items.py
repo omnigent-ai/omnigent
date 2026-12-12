@@ -16,8 +16,6 @@ from fastapi import (
 from omnigent.entities import Conversation
 from omnigent.entities.conversation import ITEM_TYPE_TO_DATA_CLS
 from omnigent.errors import StaleCursorError
-from omnigent.harness_aliases import canonicalize_harness, is_native_harness
-from omnigent.runtime.agent_cache import AgentCache
 from omnigent.runtime.policies.approval import _ELICITATION_MODE
 from omnigent.server._elicitation_registry import (
     _harness_elicitation_owners,
@@ -37,7 +35,6 @@ from omnigent.server.auth import (
     LEVEL_READ,
     AuthProvider,
 )
-from omnigent.server.message_sender import runner_message_content, session_sender_context
 from omnigent.server.permissions import check_session_access
 from omnigent.server.routes._auth_helpers import (
     get_user_id as _get_user_id,
@@ -58,7 +55,7 @@ from omnigent.server.routes._sessions.common import (
     get_server_runner_router,
     set_server_runner_router,
 )
-from omnigent.server.routes._sessions.helpers import SessionLiveness, _resolve_harness
+from omnigent.server.routes._sessions.helpers import SessionLiveness
 from omnigent.server.routes._sessions.orchestration import (
     _agent_costs,
     _child_session_summaries_from_conversations,
@@ -72,7 +69,7 @@ from omnigent.server.schemas import (
     SideChatList,
     SideChatSummary,
 )
-from omnigent.stores import AgentStore, ConversationStore
+from omnigent.stores import ConversationStore
 from omnigent.stores.conversation_store import SPAWN_TREE_READ_CAP, runner_seen_is_fresh
 from omnigent.stores.permission_store import PermissionStore
 
@@ -106,11 +103,9 @@ def register_items_routes(
     router: APIRouter,
     *,
     conversation_store: ConversationStore,
-    agent_store: AgentStore,
     auth_provider: AuthProvider | None = None,
     permission_store: PermissionStore | None = None,
     liveness_lookup: Callable[[list[str]], dict[str, SessionLiveness]] | None = None,
-    agent_cache: AgentCache | None = None,
 ) -> None:
     """Register the items routes on router."""
 
@@ -242,22 +237,6 @@ def register_items_routes(
             type=type,
         )
         data = [m.to_api_dict() for m in page.data]
-        if await session_sender_context(request.app, conv):
-            harness = canonicalize_harness(
-                await asyncio.to_thread(
-                    _resolve_harness, conv, agent_store=agent_store, agent_cache=agent_cache
-                )
-            )
-            # Only SDK replay reads this; native transcripts replay what was typed.
-            if harness not in {None, "auto"} and not is_native_harness(harness):
-                for item in data:
-                    content = item.get("content", [])
-                    if item.get("type") != "message" or item.get("role") != "user":
-                        continue
-                    # The same rendering as live delivery: the sender beside the text.
-                    rendered = runner_message_content(content, item.get("created_by"), harness)
-                    if rendered != content:
-                        item["agent_content"] = rendered
         # Serialize in pydantic's core: returned as a model, a response_model=None
         # route runs FastAPI's jsonable_encoder, a Python walk of every node on the
         # event loop. by_alias matches jsonable_encoder's field names.

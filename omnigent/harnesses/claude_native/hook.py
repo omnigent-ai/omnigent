@@ -20,8 +20,6 @@ from typing import TYPE_CHECKING, NoReturn, TextIO
 from omnigent.harnesses.claude_native.bridge import (
     _CLAUDE_POLICY_HOOK_TIMEOUT_S,
     BRIDGE_ID_LABEL_KEY,
-    CLAUDE_FRAMEWORK_CONTEXT_FILE,
-    CLAUDE_FRAMEWORK_CONTEXT_PROMPT_FILE,
     CLAUDE_STARTUP_CONTEXT_FILE,
     _offset_after_last_main_reply,
     approval_wait_marker_path,
@@ -33,6 +31,7 @@ from omnigent.harnesses.claude_native.bridge import (
     read_permission_hook_config,
     read_seen_claude_session_ids,
     record_hook_event,
+    take_pending_framework_context,
     transcript_has_forked_from_marker,
     transcript_has_recent_local_command,
     url_component,
@@ -1278,22 +1277,17 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
 
 
 def _main_framework_context(argv: list[str], *, startup: bool = False) -> int:
-    """Return persistent startup context or consume one pending prompt notice."""
+    """Return persistent startup context, or the one-shot notice for this prompt."""
     args = _parse_evaluate_policy_args(argv)
     payload = sys.stdin.read()
-    filename = CLAUDE_STARTUP_CONTEXT_FILE if startup else CLAUDE_FRAMEWORK_CONTEXT_FILE
-    path = Path(args.bridge_dir) / filename
-    prompt_path = Path(args.bridge_dir) / CLAUDE_FRAMEWORK_CONTEXT_PROMPT_FILE
-    try:
-        text = path.read_text(encoding="utf-8")
-        if not startup:
-            if not _context_matches_prompt(prompt_path, payload):
-                # Another prompt's context, e.g. one written after Claude queued this prompt.
-                return 0
-            path.unlink(missing_ok=True)
-            prompt_path.unlink(missing_ok=True)
-    except OSError:
-        return 0
+    bridge_dir = Path(args.bridge_dir)
+    if startup:
+        try:
+            text = (bridge_dir / CLAUDE_STARTUP_CONTEXT_FILE).read_text(encoding="utf-8")
+        except OSError:
+            return 0
+    else:
+        text = take_pending_framework_context(bridge_dir, _submitted_prompt(payload))
     if text:
         sys.stdout.write(
             json.dumps(
@@ -1308,20 +1302,13 @@ def _main_framework_context(argv: list[str], *, startup: bool = False) -> int:
     return 0
 
 
-def _context_matches_prompt(prompt_path: Path, payload: str) -> bool:
-    """Whether pending context belongs to the prompt this hook is submitting.
-
-    Context written without its prompt applies to whichever prompt comes next.
-    """
-    try:
-        expected = prompt_path.read_text(encoding="utf-8")
-    except FileNotFoundError:
-        return True
+def _submitted_prompt(payload: str) -> str | None:
+    """The prompt text in a UserPromptSubmit payload, or ``None`` when it has none."""
     try:
         prompt = json.loads(payload).get("prompt")
     except (ValueError, AttributeError):
-        return False
-    return isinstance(prompt, str) and " ".join(prompt.split()) == " ".join(expected.split())
+        return None
+    return prompt if isinstance(prompt, str) else None
 
 
 def _parse_evaluate_policy_args(argv: list[str]) -> argparse.Namespace:

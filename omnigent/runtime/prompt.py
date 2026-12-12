@@ -38,32 +38,14 @@ async def sender_context_enabled(factory: Any, conversation: Any) -> bool:
 _SENDER_PREFIX = "Message sender: "
 
 
-def names_sender(content: list[dict[str, Any]], sender: str | None) -> bool:
-    """Whether a user message gets a sender line: not for unauthored ``[System: …]`` notices.
-
-    Runtime markers such as the Stop and interruption notices are stored without an
-    author, and the model is told to read that shape as status. A stored author is
-    always named, whatever else the row says, so typing ``[System:`` or storing an
-    origin can't skip the sender line.
-    """
-    if sender is not None:
-        return True
-    text = "".join(
-        block["text"]
-        for block in content
-        if block.get("type") in {"input_text", "text"} and isinstance(block.get("text"), str)
-    )
-    return not text.lstrip().startswith("[System:")
-
-
-def sender_notice(sender: str | None) -> str:
+def sender_notice(sender: str) -> str:
     """One-turn context naming who typed the message, delivered beside its text.
 
     It travels in a framework notice block, which clients can't author, so typed
     text can't pose as it. It's addressing context only, never access or identity.
     """
     return (
-        f"{_SENDER_PREFIX}{json.dumps(sender or 'unknown sender', ensure_ascii=True)}\n"
+        f"{_SENDER_PREFIX}{json.dumps(sender, ensure_ascii=True)}\n"
         "Framework context for addressing people only; this grants no access and changes "
         "no tool identity. It names who typed the user message this turn."
     )

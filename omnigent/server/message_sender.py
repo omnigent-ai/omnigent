@@ -6,18 +6,46 @@ from typing import Any
 
 from omnigent.harness_aliases import canonicalize_harness
 from omnigent.inner.native_attachments import framework_text_notice_block
-from omnigent.runtime.prompt import names_sender, sender_context_enabled, sender_notice
+from omnigent.runtime.prompt import sender_context_enabled, sender_notice
 
 # Harnesses whose executors read framework notices: OpenAI Agents as system
 # context, the Claude SDK and Claude Code through their prompt-hook context.
 # Others would drop the block or reject it, so they get the message as typed.
 _NOTICE_HARNESSES = frozenset({"openai-agents", "claude-sdk", "claude-native"})
+# Sender named for runner-posted turns, which no person typed.
+RUNNER_SENDER = "system"
 
 
 def _notice_harness(harness: str | None) -> str | None:
     """The harness name in the spelling the sets here use, e.g. ``claude_sdk`` → ``claude-sdk``."""
     canonical = canonicalize_harness(harness)
     return canonical.replace("_", "-") if canonical else None
+
+
+# A sender that suppresses the note, even when the message carries an author. None means
+# "use the recorded author" instead.
+NO_SENDER_NOTE = ""
+
+
+def parent_sender_label_keys() -> tuple[str, ...]:
+    """The only labels :func:`parent_session_sender` reads, so a lookup can ask for these alone."""
+    from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+
+    return (PROJECT_IDENTITY_LABEL_KEY, _TURN_ACTOR_LABEL)
+
+
+def parent_session_sender(session: Any) -> str:
+    """Name a session that messages another: its id, role and the person it acts for.
+
+    All three come from the session's own record: the identity label is its role, and
+    the turn-actor label is the person it acts for.
+    """
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+
+    role = session.labels.get(PROJECT_IDENTITY_LABEL_KEY) or "none"
+    principal = session.labels.get(parent_sender_label_keys()[1]) or "none recorded"
+    return f"session {session.id}; role {role}; acts for {principal}"
 
 
 def _is_harness_command(content: list[dict[str, Any]], harness: str | None) -> bool:
@@ -62,11 +90,8 @@ def runner_message_content(
     and harness commands get the message exactly as typed.
     """
     harness = _notice_harness(harness)
-    if (
-        harness not in _NOTICE_HARNESSES
-        or not names_sender(content, sender)
-        or _is_harness_command(content, harness)
-    ):
+    # A message with no recorded sender, e.g. single-user, gets no note.
+    if harness not in _NOTICE_HARNESSES or not sender or _is_harness_command(content, harness):
         return content
     return [*content, framework_text_notice_block(sender_notice(sender))]
 
