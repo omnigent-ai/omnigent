@@ -13,6 +13,7 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from unittest.mock import Mock
@@ -22,6 +23,7 @@ import pytest
 
 from omnigent import _platform
 from omnigent.inner import _proc
+from tests._helpers.polling import poll_until
 
 
 def _spin_cmd() -> list[str]:
@@ -514,6 +516,87 @@ def test_run_isolated_timeout_kills_the_whole_tree(tmp_path: Path) -> None:
                 child = psutil.Process(child_pid)
                 if _proc.process_create_time(child_pid) == child_create_time:
                     child.kill()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires a POSIX shell")
+def test_stop_tree_escalates_for_a_tree_that_ignores_sigterm(tmp_path: Path) -> None:
+    child_pid_path = tmp_path / "child.pid"
+    script = (
+        f"trap '' TERM; sh -c \"trap '' TERM; sleep 300\" & echo $! > '{child_pid_path}'; wait"
+    )
+    spawned: list[subprocess.Popen[str]] = []
+    outcome: list[subprocess.CompletedProcess[str]] = []
+    runner = threading.Thread(
+        target=lambda: outcome.append(
+            _proc.run_isolated(
+                ["sh", "-c", script], capture_output=True, text=True, on_spawn=spawned.append
+            )
+        )
+    )
+    runner.start()
+    try:
+        deadline = time.monotonic() + 10
+        while not (child_pid_path.exists() and child_pid_path.read_text().strip()):
+            assert time.monotonic() < deadline
+            time.sleep(0.02)
+        child_pid = int(child_pid_path.read_text())
+
+        started = time.monotonic()
+        _proc.stop_tree(spawned[0], grace=0.5)
+        runner.join(timeout=10)
+
+        assert not runner.is_alive()
+        assert time.monotonic() - started < 5
+        # The leader is left for its waiter to reap, so the SIGKILL status is preserved.
+        assert outcome[0].returncode == -signal.SIGKILL
+        assert not _proc.process_alive(child_pid)
+    finally:
+        if spawned:
+            _proc.kill_tree(spawned[0])
+        runner.join(timeout=10)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires a POSIX shell")
+def test_stop_tree_gives_children_the_grace_after_their_leader_exits(tmp_path: Path) -> None:
+    child_pid_path = tmp_path / "child.pid"
+    cleaned_path = tmp_path / "cleaned"
+    child_script = tmp_path / "child.sh"
+    child_script.write_text(
+        f"trap 'sleep 0.5; touch \"{cleaned_path}\"; exit 0' TERM\n"
+        # Published only once the trap is installed, so a stop always meets the handler.
+        f"echo $$ > '{child_pid_path}'\nwhile :; do sleep 0.05; done\n"
+    )
+    # The leader exits on SIGTERM at once; its child needs a moment to clean up.
+    script = f"sh '{child_script}' & wait"
+    spawned: list[subprocess.Popen[str]] = []
+    outcome: list[subprocess.CompletedProcess[str]] = []
+    runner = threading.Thread(
+        target=lambda: outcome.append(
+            _proc.run_isolated(
+                ["sh", "-c", script], capture_output=True, text=True, on_spawn=spawned.append
+            )
+        )
+    )
+    runner.start()
+    try:
+        poll_until(
+            lambda: child_pid_path.exists() and child_pid_path.read_text().strip(),
+            timeout_s=10,
+            interval_s=0.02,
+        )
+        child_pid = int(child_pid_path.read_text())
+
+        _proc.stop_tree(spawned[0], grace=5.0)
+        runner.join(timeout=10)
+
+        assert not runner.is_alive()
+        assert outcome[0].returncode == -signal.SIGTERM
+        assert cleaned_path.exists()
+        assert not _proc.process_alive(child_pid)
+    finally:
+        if spawned:
+            _proc.kill_tree(spawned[0])
+        runner.join(timeout=10)
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires a POSIX shell")

@@ -4518,3 +4518,47 @@ async def test_status_publication_logs_cached_report_once_per_edge(
                 if report
                 else "raw=busy statusUpdatedAt=123 updatedAt=456"
             ) in row
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancelled_by", ["turn", "caller", "other-session"])
+async def test_shell_calls_stop_on_turn_cancellation_and_propagate_caller_cancellation(
+    cancelled_by: str,
+) -> None:
+    registry = SessionResourceRegistry()
+    started, stopped = asyncio.Event(), asyncio.Event()
+
+    async def shell() -> dict[str, object]:
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            # Stopping the command tree takes a moment; a repeated stop must not cut it short.
+            await asyncio.sleep(0.01)
+            stopped.set()
+            raise
+        return {"stdout": "unreachable"}
+
+    cancelled_result = {"error": "turn cancelled", "cancelled": True}
+    caller = asyncio.create_task(
+        registry.run_cancellable_shell("conv_shell", shell(), cancelled_result=cancelled_result)
+    )
+    await started.wait()
+    if cancelled_by == "other-session":
+        registry.cancel_shell_calls("conv_other")
+        await asyncio.sleep(0.05)
+        assert not stopped.is_set()
+        registry.cancel_shell_calls("conv_shell")
+        cancelled_by = "turn"
+    if cancelled_by == "turn":
+        registry.cancel_shell_calls("conv_shell")
+        await asyncio.sleep(0)
+        registry.cancel_shell_calls("conv_shell")
+        assert await caller is cancelled_result
+    else:
+        caller.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await caller
+    assert stopped.is_set()
+    assert registry._shell_calls == {}
+    assert registry._stopped_shell_calls == set()

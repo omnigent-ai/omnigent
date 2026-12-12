@@ -67,7 +67,7 @@ from omnigent.harness_aliases import (
     is_native_harness,
     native_terminal_name,
 )
-from omnigent.inner._subprocess_lifecycle import await_cleanup_task
+from omnigent.inner._subprocess_lifecycle import await_cleanup_task, to_thread_joined
 from omnigent.inner.async_utils import run_sync_cleanup
 from omnigent.inner.executor import ToolCallStatus, classify_tool_result
 from omnigent.models.model_override import (
@@ -9558,6 +9558,49 @@ async def _execute_os_env_tool(
     """
     Execute sys_os_* through a runner-local OSEnvironment.
 
+    A session's ``sys_os_shell`` call is registered before its environment
+    setup starts, so cancelling the turn during setup never launches it.
+    Parameters are those of :func:`_run_os_env_tool`.
+
+    :returns: Serialized tool result string.
+    """
+    operation = _run_os_env_tool(
+        tool_name,
+        args,
+        agent_spec=agent_spec,
+        conversation_id=conversation_id,
+        runner_workspace=runner_workspace,
+        filesystem_registry=filesystem_registry,
+        resource_registry=resource_registry,
+        bundle_dir=bundle_dir,
+        effective_harness=effective_harness,
+    )
+    if tool_name != SysOsShellTool.name() or resource_registry is None or conversation_id is None:
+        return await operation
+    return await resource_registry.run_cancellable_shell(
+        conversation_id,
+        operation,
+        cancelled_result=json_dumps_transport_safe(
+            {"error": "Command stopped because its turn was cancelled", "cancelled": True}
+        ),
+    )
+
+
+async def _run_os_env_tool(
+    tool_name: str,
+    args: _JsonObject,
+    *,
+    agent_spec: AgentSpec | None = None,
+    conversation_id: str | None = None,
+    runner_workspace: Path | None = None,
+    filesystem_registry: FilesystemRegistry | None = None,
+    resource_registry: SessionResourceRegistry | None = None,
+    bundle_dir: Path | None = None,
+    effective_harness: str | None = None,
+) -> str:
+    """
+    Set up a runner-local OSEnvironment, run one sys_os_* call, and release it.
+
     :param tool_name: Built-in OS tool name, e.g. ``"sys_os_read"``.
     :param args: Parsed tool-call arguments.
     :param agent_spec: Agent spec resolved for the current turn, or
@@ -9704,7 +9747,8 @@ async def _execute_os_env_tool(
         if os_env is None:
             return "Error: unable to create OSEnvironment"
         if model_access is not None and not owns_environment:
-            await asyncio.to_thread(os_env.isolate_model_credentials, model_access)
+            # A cancelled turn releases the environment only after isolation finishes.
+            await to_thread_joined(os_env.isolate_model_credentials, model_access)
 
         if tool_name == SysOsReadTool.name():
             result = await os_env.read(

@@ -4100,6 +4100,11 @@ async def test_runner_os_env_dispatch_preserves_shared_and_fork_ownership(
     registry.lease_tool_environment = AsyncMock(side_effect=AssertionError("unexpected lease"))
     skills_dir = tmp_path / "skills"
     registry.codex_skills_dir.return_value = skills_dir
+
+    async def _run_shell(_session_id: str, shell: Any, **_kwargs: Any) -> Any:
+        return await shell
+
+    registry.run_cancellable_shell = AsyncMock(side_effect=_run_shell)
     spec = AgentSpec(
         spec_version=1,
         os_env=OSEnvSpec(

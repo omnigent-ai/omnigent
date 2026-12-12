@@ -13,6 +13,7 @@ import json
 import locale
 import logging
 import os
+import queue
 import select
 import shutil
 import stat
@@ -39,7 +40,7 @@ from omnigent.sandbox.copy_on_write import SHARED_ENVIRONMENT_VAR, CopyOnWriteEn
 from omnigent.util.json_types import JsonValue
 
 from ._bounded_output import DEFAULT_OUTPUT_CHARS, CapturedOutput
-from ._proc import run_isolated
+from ._proc import kill_tree, run_isolated, stop_tree
 from ._shell_request import ShellRequestResult, run_shell_worker
 from .agent_env import strip_desktop_session_env
 from .async_utils import run_sync_on_thread
@@ -95,6 +96,12 @@ OpRequest: TypeAlias = dict[str, Any]  # type: ignore[explicit-any]
 # Ops without side effects: safe to send again if the helper died before replying.
 _REPLAY_SAFE_OPS = frozenset({"read", "shell_encoding"})
 _SHELL_METADATA_TIMEOUT_S = 10.0
+# Control frame that asks the helper to stop the shell command it is running.
+_HELPER_CANCEL_SHELL_OP = "cancel_shell"
+# SIGTERM-to-SIGKILL grace the helper gives a cancelled command's process tree.
+_SHELL_CANCEL_GRACE_S = 2.0
+# How long the parent waits for the helper to answer a cancelled shell before killing it.
+_HELPER_CANCEL_ESCALATION_S = 10.0
 _MAX_SHELL_METADATA_BYTES = 64 * 1024
 
 logger = logging.getLogger(__name__)
@@ -461,6 +468,109 @@ def _wait_shell_metadata_pipe(
     raise RequestCancelled("Shell request was cancelled during metadata preparation")
 
 
+class _HelperShellCancellation:
+    """Forward an owner's cancellation to the helper running one shell request.
+
+    Pipe writes never happen under ``_lock`` or on :meth:`cancel`'s caller,
+    which may be the event loop.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._cancelled = False
+        self._sending = False
+        self._helper: subprocess.Popen[str] | None = None
+        self._stdin_lock: threading.Lock | None = None
+        self._escalation: threading.Timer | None = None
+        self._escalated = False
+
+    @property
+    def is_cancelled(self) -> bool:
+        with self._lock:
+            return self._cancelled
+
+    def send(
+        self, helper: subprocess.Popen[str], encoded_request: str, stdin_lock: threading.Lock
+    ) -> bool:
+        """Write the request unless it was already cancelled; ``False`` means skipped.
+
+        :param stdin_lock: Serializes every write to ``helper``'s stdin.
+        """
+        assert helper.stdin is not None
+        with self._lock:
+            if self._cancelled:
+                return False
+            # Published before writing so a cancellation can kill a stalled helper.
+            self._helper, self._stdin_lock, self._sending = helper, stdin_lock, True
+        try:
+            with stdin_lock:
+                helper.stdin.write(encoded_request)
+                helper.stdin.flush()
+        finally:
+            with self._lock:
+                self._sending = False
+                forward = self._cancelled and self._helper is helper
+        if forward:
+            # A cancellation that arrived mid-write follows its request.
+            self._forward_cancel(helper, stdin_lock)
+        return True
+
+    def answered(self) -> bool:
+        """Stop forwarding once the helper's response has been read.
+
+        :returns: Whether the escalation killed the helper, which must then be retired.
+        """
+        with self._lock:
+            self._helper = None
+            if self._escalation is not None:
+                self._escalation.cancel()
+                self._escalation = None
+            return self._escalated
+
+    def cancel(self) -> None:
+        with self._lock:
+            if self._cancelled:
+                return
+            self._cancelled = True
+            helper, stdin_lock = self._helper, self._stdin_lock
+            if helper is None or stdin_lock is None:
+                return
+            # A helper that cannot answer is killed with its tree; its reader then sees EOF.
+            self._escalation = threading.Timer(
+                _HELPER_CANCEL_ESCALATION_S, self._kill_unanswered, args=(helper,)
+            )
+            self._escalation.daemon = True
+            self._escalation.start()
+            if self._sending:
+                return
+        threading.Thread(
+            target=self._forward_cancel,
+            args=(helper, stdin_lock),
+            name="os-env-shell-cancel",
+            daemon=True,
+        ).start()
+
+    def _forward_cancel(self, helper: subprocess.Popen[str], stdin_lock: threading.Lock) -> None:
+        assert helper.stdin is not None
+        try:
+            with stdin_lock:
+                with self._lock:
+                    # Once answered, the helper's next request would take this frame.
+                    if self._helper is not helper:
+                        return
+                helper.stdin.write(json.dumps({"op": _HELPER_CANCEL_SHELL_OP}) + "\n")
+                helper.stdin.flush()
+        except (OSError, ValueError):
+            pass
+
+    def _kill_unanswered(self, helper: subprocess.Popen[str]) -> None:
+        with self._lock:
+            # The helper may have answered and moved on to another request.
+            if self._helper is helper:
+                self._escalated = True
+                kill_tree(helper)
+
+
 class _HelperProcessClient:
     """JSON-line RPC client for the sandboxed OS helper process."""
 
@@ -521,7 +631,11 @@ class _HelperProcessClient:
         self._tcp_egress_broker: TcpEgressBroker | None = None
         self._lock = threading.Lock()
         self._shell_request_lock = threading.Lock()
-        self._active_shell_request: BwrapShellRequest | StandaloneShellRequest | None = None
+        # Serializes helper stdin writes with cancellation frames sent from other threads.
+        self._stdin_lock = threading.Lock()
+        self._active_shell_request: (
+            BwrapShellRequest | StandaloneShellRequest | _HelperShellCancellation | None
+        ) = None
         self._closing = False
         # bwrap --die-with-parent kills the helper when the thread that spawned it
         # exits, and each request runs on its own short-lived thread.
@@ -554,6 +668,33 @@ class _HelperProcessClient:
                 self._lock.release()
         with self._lock:
             return self._request_locked(payload, allow_retry=True)
+
+    def cancellable_shell(
+        self, payload: OpRequest, cancellation: _HelperShellCancellation
+    ) -> OpResult:
+        """Run a helper ``shell`` request that ``cancellation`` can stop mid-command."""
+        cancelled: OpResult = {"error": "Shell command was cancelled", "cancelled": True}
+        # Poll so a request queued behind another command is not held until that one ends.
+        while not self._lock.acquire(timeout=0.05):
+            if cancellation.is_cancelled:
+                return cancelled
+        try:
+            with self._shell_request_lock:
+                if self._closed or self._closing:
+                    return {"error": "OS environment helper is closed"}
+                self._active_shell_request = cancellation
+            try:
+                result = self._request_locked(
+                    payload, allow_retry=False, cancellation=cancellation
+                )
+                if cancellation.is_cancelled:
+                    result["cancelled"] = True
+                return result
+            finally:
+                with self._shell_request_lock:
+                    self._active_shell_request = None
+        finally:
+            self._lock.release()
 
     def close(self) -> None:
         with self._shell_request_lock:
@@ -728,6 +869,7 @@ class _HelperProcessClient:
         deadline = time.monotonic() + min(timeout, _SHELL_METADATA_TIMEOUT_S)
         input_fd, output_fd = self._proc.stdin.fileno(), self._proc.stdout.fileno()
         with contextlib.ExitStack() as restore:
+            restore.enter_context(self._stdin_lock)
             for descriptor in (input_fd, output_fd):
                 blocking = os.get_blocking(descriptor)
                 os.set_blocking(descriptor, False)
@@ -779,6 +921,7 @@ class _HelperProcessClient:
         payload: OpRequest,
         *,
         allow_retry: bool,
+        cancellation: _HelperShellCancellation | None = None,
     ) -> OpResult:
         if self._closed:
             return {"error": "OS environment helper is closed"}
@@ -795,9 +938,21 @@ class _HelperProcessClient:
 
         encoded_request = json.dumps(payload) + "\n"
         try:
-            self._proc.stdin.write(encoded_request)
-            self._proc.stdin.flush()
-            line = self._proc.stdout.readline()
+            if cancellation is None:
+                with self._stdin_lock:
+                    self._proc.stdin.write(encoded_request)
+                    self._proc.stdin.flush()
+                line = self._proc.stdout.readline()
+            else:
+                try:
+                    if not cancellation.send(self._proc, encoded_request, self._stdin_lock):
+                        return {"error": "Shell command was cancelled", "cancelled": True}
+                    line = self._proc.stdout.readline()
+                finally:
+                    escalated = cancellation.answered()
+                if escalated and line:
+                    # A helper killed after replying can still look alive to the next request.
+                    self._stop_locked()
             if not line:
                 raise RuntimeError(self._helper_exit_detail_locked())
             result = json.loads(line)
@@ -1468,8 +1623,12 @@ class CallerProcessOSEnvironment(OSEnvironment):
         }
         if max_output is not None:
             request["max_output"] = max_output
-        result = await run_sync_on_thread(self._helper.request, request)
-        return cast(OpResult, result)
+        # Cancelling the caller stops the command's process tree before re-raising.
+        cancellation = _HelperShellCancellation()
+        return await run_shell_worker(
+            cancellation,
+            functools.partial(self._helper.cancellable_shell, request, cancellation),
+        )
 
     async def isolated_shell(
         self,
@@ -1632,6 +1791,7 @@ def _handle_helper_request(
     cwd: Path,
     shell_path: str,
     sandbox: SandboxPolicy,
+    shell_control: _HelperShellControl | None = None,
 ) -> OpResult:
     op = request.get("op")
     if op == "shell_encoding":
@@ -1801,13 +1961,28 @@ def _handle_helper_request(
             max_output_raw if isinstance(max_output_raw, int) else _MAX_TOOL_OUTPUT_CHARS,
             5_000_000,
         )
-        return _shell_impl(
-            command=command,
-            timeout=timeout,
-            shell_path=shell_path,
-            cwd=cwd,
-            max_output=max_output,
-        )
+        if shell_control is None:
+            return _shell_impl(
+                command=command,
+                timeout=timeout,
+                shell_path=shell_path,
+                cwd=cwd,
+                max_output=max_output,
+            )
+        if shell_control.cancelled():
+            return {"error": "Shell command was cancelled before it started", "cancelled": True}
+        try:
+            return _shell_impl(
+                command=command,
+                timeout=timeout,
+                shell_path=shell_path,
+                cwd=cwd,
+                max_output=max_output,
+                on_spawn=shell_control.started,
+            )
+        finally:
+            # A late cancellation must not reach what a completed command left running.
+            shell_control.exited()
 
     return {"error": f"Unsupported os_env helper operation: {op!r}"}
 
@@ -2363,6 +2538,7 @@ def _shell_impl(
     shell_path: str,
     cwd: Path,
     max_output: int = _MAX_TOOL_OUTPUT_CHARS,
+    on_spawn: Callable[[subprocess.Popen[str]], None] | None = None,
 ) -> OpResult:
     """
     Execute a shell command and return its output.
@@ -2374,6 +2550,7 @@ def _shell_impl(
     :param max_output: Maximum characters to return per output field
         (``stdout`` and ``stderr`` each). Defaults to
         :data:`_MAX_TOOL_OUTPUT_CHARS`.
+    :param on_spawn: Called with the started shell so a cancellation can stop it.
     :returns: An :class:`OpResult` dict with ``stdout``, ``stderr``,
         ``exit_code``, ``timed_out``, ``shell``, and ``cwd`` fields.
         ``stdout`` and ``stderr`` are each truncated to ``max_output``
@@ -2385,10 +2562,12 @@ def _shell_impl(
             argv,
             cwd=str(cwd),
             env=_child_shell_env(),
+            # The helper's stdin carries its requests and cancellation frames.
             stdin=subprocess.DEVNULL,
             text=True,
             capture_output=True,
             timeout=timeout,
+            on_spawn=on_spawn,
         )
     except subprocess.TimeoutExpired as exc:
         # ``subprocess.TimeoutExpired.stdout``/``stderr`` are ``str | bytes
@@ -2694,10 +2873,26 @@ def _run_helper(config: JsonValue) -> int:
     sandbox = SandboxPolicy.from_jsonable(sandbox_value)
     activate_sandbox(sandbox)
 
-    for line in sys.stdin:
-        line = line.strip()
-        if not line:
-            continue
+    shell_control = _HelperShellControl()
+    requests: queue.SimpleQueue[str | None] = queue.SimpleQueue()
+
+    def read_requests() -> None:
+        # Reading off the main thread lets a cancellation frame reach a running shell.
+        try:
+            for raw_line in sys.stdin:
+                stripped = raw_line.strip()
+                if not stripped:
+                    continue
+                if _is_cancel_shell_frame(stripped):
+                    shell_control.cancel_latest()
+                    continue
+                shell_control.received()
+                requests.put(stripped)
+        finally:
+            requests.put(None)
+
+    threading.Thread(target=read_requests, name="os-env-helper-stdin", daemon=True).start()
+    while (line := requests.get()) is not None:
         try:
             request = json.loads(line)
             if not isinstance(request, dict):
@@ -2707,12 +2902,70 @@ def _run_helper(config: JsonValue) -> int:
                 cwd=cwd,
                 shell_path=shell_path_value,
                 sandbox=sandbox,
+                shell_control=shell_control,
             )
         except Exception as exc:  # noqa: BLE001 — helper loop surfaces any error through the JSON response envelope
             response = {"error": f"os_env helper exception: {exc}"}
+        finally:
+            shell_control.finished()
         sys.stdout.write(json.dumps(response) + "\n")
         sys.stdout.flush()
     return 0
+
+
+def _is_cancel_shell_frame(line: str) -> bool:
+    try:
+        frame = json.loads(line)
+    except ValueError:
+        return False
+    return isinstance(frame, dict) and frame.get("op") == _HELPER_CANCEL_SHELL_OP
+
+
+class _HelperShellControl:
+    """Let the helper's stdin reader stop the shell its main loop is running.
+
+    The parent sends at most one request at a time, so a cancellation frame
+    targets the most recently received request until that request is answered.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._received = 0
+        self._finished = 0
+        self._cancelled_through = 0
+        self._process: subprocess.Popen[str] | None = None
+
+    def received(self) -> None:
+        with self._lock:
+            self._received += 1
+
+    def finished(self) -> None:
+        with self._lock:
+            self._finished = self._received
+            self._process = None
+
+    def exited(self) -> None:
+        with self._lock:
+            self._process = None
+
+    def cancelled(self) -> bool:
+        with self._lock:
+            return self._cancelled_through > self._finished
+
+    def cancel_latest(self) -> None:
+        # Stopping under the lock keeps a command that has already exited out of reach.
+        with self._lock:
+            if self._received <= self._finished:
+                return
+            self._cancelled_through = self._received
+            if self._process is not None:
+                stop_tree(self._process, grace=_SHELL_CANCEL_GRACE_S)
+
+    def started(self, process: subprocess.Popen[str]) -> None:
+        with self._lock:
+            self._process = process
+            if self._cancelled_through > self._finished:
+                stop_tree(process, grace=_SHELL_CANCEL_GRACE_S)
 
 
 def main(argv: list[str] | None = None) -> int:

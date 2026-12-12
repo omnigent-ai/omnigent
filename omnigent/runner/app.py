@@ -4416,8 +4416,11 @@ def create_runner_app(
 
     @app.delete("/v1/sessions/{session_id}")
     async def delete_session(session_id: str) -> JSONResponse:
+        resource_registry.cancel_shell_calls(session_id)
         await _cancel_session_compaction(session_id)
         resource_registry.note_terminal_control_request(session_id, "delete_session")
+        # Again for shell calls that started while compaction was being cancelled.
+        resource_registry.cancel_shell_calls(session_id)
         _cancel_claude_prompt_waiter(session_id)
         _session_message_buffers.pop(session_id, None)
         _undelivered_input_reports.pop(session_id, None)
@@ -8906,12 +8909,15 @@ def create_runner_app(
 
         if body_type == "interrupt":
             with _interrupting_compaction(conversation_id):
+                resource_registry.cancel_shell_calls(conversation_id)
                 await _cancel_session_compaction(conversation_id)
                 # Stop fences even recovery initialization that has not arrived yet.
                 _recovery_blocked_sessions.add(conversation_id)
                 _cancel_claude_prompt_waiter(conversation_id)
                 _harness = _session_harness_name(conversation_id)
                 resource_registry.note_terminal_control_request(conversation_id, "interrupt")
+                # Again for shell calls that started while compaction was being cancelled.
+                resource_registry.cancel_shell_calls(conversation_id)
                 _interrupt_resp = await _native_interrupt_runner.interrupt(
                     _harness, conversation_id
                 )
@@ -9123,9 +9129,12 @@ def create_runner_app(
 
         if body_type == "stop_session":
             with _interrupting_compaction(conversation_id):
+                resource_registry.cancel_shell_calls(conversation_id)
                 await _cancel_session_compaction(conversation_id)
                 _recovery_blocked_sessions.add(conversation_id)
                 resource_registry.note_terminal_control_request(conversation_id, "stop_session")
+                # Again for shell calls that started while compaction was being cancelled.
+                resource_registry.cancel_shell_calls(conversation_id)
                 _cancel_claude_prompt_waiter(conversation_id)
                 _harness = _session_harness_name(conversation_id)
                 # Killing Claude's pane fails a turn still waiting to deliver into it;
