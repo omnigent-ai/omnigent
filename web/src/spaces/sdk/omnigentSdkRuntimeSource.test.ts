@@ -1504,27 +1504,6 @@ describe("omnigent SDK runtime", () => {
         expect(requestsWithMethod(hostPort, "data.v1.changes")).toHaveLength(beforeFast + 41);
       });
 
-      it("checks every 3 s while an action the page watches is open", async () => {
-        client.data.collection("cards").watch(() => undefined);
-        await answerChangeCheck(hostPort);
-        await answerListReads(hostPort);
-        const progress = client.agent.watch(() => undefined, { intervalMs: 3_000 });
-        const item = { id: "a1", status: "running", reason: null, action: "run", params: {} };
-        answerLatest(hostPort, "agent.v1.progress", { ok: true, result: { items: [item] } });
-        await vi.advanceTimersByTimeAsync(0);
-        const beforeFast = requestsWithMethod(hostPort, "data.v1.changes").length;
-
-        await tick(3, 3_000, () => {
-          answerLatest(hostPort, "data.v1.changes", {
-            ok: true,
-            result: { ...RESYNC_ANSWER, resync: false, changed: [] },
-          });
-          answerLatest(hostPort, "agent.v1.progress", { ok: true, result: { items: [item] } });
-        });
-        expect(requestsWithMethod(hostPort, "data.v1.changes")).toHaveLength(beforeFast + 3);
-        progress.dispose();
-      });
-
       it("keeps checking every 3 s while an open action's progress answers come every second", async () => {
         client.data.collection("cards").watch(() => undefined);
         await answerChangeCheck(hostPort);
@@ -1571,6 +1550,53 @@ describe("omnigent SDK runtime", () => {
         });
         expect(requestsWithMethod(hostPort, "data.v1.changes")).toHaveLength(before + 2);
         progress.dispose();
+      });
+
+      it("keeps change checks running while this page keeps writing", async () => {
+        client.data.collection("cards").watch(() => undefined);
+        client.data.collection("notes").watch(() => undefined);
+        await answerChangeCheck(hostPort);
+        await answerListReads(hostPort);
+        const notesReads = () =>
+          requestsWithMethod(hostPort, "data.v1.list").filter(
+            (request) => (request.params as { collection: string }).collection === "notes",
+          ).length;
+        const notesBefore = notesReads();
+        let writes = 0;
+        let notified = false;
+        let answeredCheckId: unknown = undefined;
+
+        // A write every second for nine seconds; an outside change to notes arrives mid-stream.
+        await tick(9, 1_000, () => {
+          writes += 1;
+          void client.data.collection("cards").create({ title: `write ${writes}` });
+          respond(hostPort, {
+            id: lastRequestId(hostPort),
+            ok: true,
+            result: { id: `card-${writes}`, version: "1" },
+          });
+          // Answer only a check sent since the last answer, so a change is never given to a settled check.
+          const latestCheck = requestsWithMethod(hostPort, "data.v1.changes").at(-1);
+          if (latestCheck === undefined || latestCheck.id === answeredCheckId) {
+            return;
+          }
+          answeredCheckId = latestCheck.id;
+          const changed = !notified && writes >= 5;
+          notified = notified || changed;
+          respond(hostPort, {
+            id: latestCheck.id,
+            ok: true,
+            result: {
+              ...RESYNC_ANSWER,
+              resync: false,
+              cursor: `c1.app-1.${writes}.0`,
+              changed: changed ? ["notes"] : [],
+            },
+          });
+        });
+
+        expect(notified).toBe(true);
+        expect(notesReads()).toBe(notesBefore + 1);
       });
 
       it("sends one change check the moment a write from this page lands, and re-reads only its collection", async () => {

@@ -785,9 +785,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
         record.poll();
       }
     });
-    if (changeFeed.state !== 'failing') {
-      scheduleChangeCheck(changeCheckDelay());
-    }
+    hastenChangeCheck();
   }
 
   // Passes a successful write's result on, after this frame's watches of its collection read it.
