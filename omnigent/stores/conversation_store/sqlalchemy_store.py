@@ -2331,14 +2331,13 @@ class SqlAlchemyConversationStore(ConversationStore):
             closing = stable_updates.get("omnigent.closed") == "true"
             # Pin writes lock the conversation row so they serialize with the
             # conditional idle archive, which holds this lock across its pin
-            # reads, and loop supersession must keep locking it against
-            # arm_loop's own lock; ordinary label mutations keep their
-            # previous, lock-free path.
-            if (
-                closing
-                or LOOP_TIMER_SUPERSEDED_LABEL_KEY in stable_updates
-                or any(_is_pin_label_key(key) for key in stable_updates)
-            ):
+            # reads — but only while retention runs. Loop supersession always
+            # locks it against arm_loop's own lock; ordinary label mutations
+            # keep their previous, lock-free path.
+            takes_lock = closing or LOOP_TIMER_SUPERSEDED_LABEL_KEY in stable_updates
+            if not takes_lock and self.idle_archive_enabled:
+                takes_lock = any(_is_pin_label_key(key) for key in stable_updates)
+            if takes_lock:
                 self._lock_conversation(session, conversation_id)
             if closing:
                 recovery = _read_session_recovery(session, conversation_id)
@@ -2809,9 +2808,10 @@ class SqlAlchemyConversationStore(ConversationStore):
                 # Lock every member row, in the same sorted order the
                 # conditional idle archive locks them, so a family pin
                 # serializes with it as a whole instead of committing
-                # invisibly inside it.
-                for member_id in sorted(ids):
-                    self._lock_conversation(labels_session, member_id)
+                # invisibly inside it — while retention runs.
+                if self.idle_archive_enabled:
+                    for member_id in sorted(ids):
+                        self._lock_conversation(labels_session, member_id)
                 self._require_family_representative(labels_session, ids, session_id, family_id)
                 if value:
                     for member_id in ids:
@@ -4903,8 +4903,9 @@ class SqlAlchemyConversationStore(ConversationStore):
         _prepare_label_updates({key: ""})
 
         def write(session: Session) -> None:
-            # Same serialization as set_labels, for pin keys only.
-            if _is_pin_label_key(key):
+            # Same serialization as set_labels, for pin keys only while
+            # retention runs.
+            if self.idle_archive_enabled and _is_pin_label_key(key):
                 self._lock_conversation(session, conversation_id)
             session.execute(
                 delete(SqlConversationLabel).where(
@@ -6449,6 +6450,34 @@ class SqlAlchemyConversationStore(ConversationStore):
             return run_write_transaction(self._session_immediate, "archive_if_idle", write)
         except _IdleArchiveRefused:
             return None
+
+    def note_continuation_target(
+        self, session_id: str, observed: Conversation | None
+    ) -> Conversation | None:
+        """See :meth:`ConversationStore.note_continuation_target`."""
+        if not self.idle_archive_enabled:
+            return observed
+
+        def write(session: Session) -> Conversation | None:
+            row = session.get(
+                SqlConversation, (current_workspace_id(), session_id), with_for_update=True
+            )
+            if row is None:
+                return None
+            if row.archived:
+                raise OmnigentError(
+                    "cannot continue this session: the session is archived",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+            # The bump is the task save's mark on the session: the idle
+            # archive re-reads activity under this same lock, so the session
+            # survives the archive racing the save.
+            row.updated_at = now_epoch()
+            return _to_conversation(row, None, {})
+
+        return run_write_transaction(
+            self._conv_session_immediate, "note_continuation_target", write
+        )
 
     def restore_session_settings_if_matches(
         self,

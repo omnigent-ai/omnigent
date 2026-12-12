@@ -117,6 +117,7 @@ def _build_app(
     db_uri: str,
     tmp_path: Path,
     *,
+    conversation_store: SqlAlchemyConversationStore | None = None,
     persistent: bool = False,
     one_time: bool = False,
     retries: bool = False,
@@ -137,7 +138,7 @@ def _build_app(
     return create_app(
         agent_store=SqlAlchemyAgentStore(db_uri),
         file_store=SqlAlchemyFileStore(db_uri),
-        conversation_store=SqlAlchemyConversationStore(db_uri),
+        conversation_store=conversation_store or SqlAlchemyConversationStore(db_uri),
         artifact_store=artifact_store,
         agent_cache=AgentCache(artifact_store=artifact_store, cache_dir=tmp_path / "cache"),
         permission_store=SqlAlchemyPermissionStore(db_uri),
@@ -5188,6 +5189,39 @@ async def test_a_picked_session_must_run_the_saved_mcp_services(
     )
     assert moved.status_code == 200, moved.text
     assert (moved.json()["session_id"], moved.json()["mcp_services"]) == (plain, [])
+
+
+async def test_a_continue_save_refreshes_its_session_for_idle_retention(
+    runtime_init: None,
+    db_uri: str,
+    tmp_path: Path,
+    mock_llm: ControllableMockClient,
+) -> None:
+    """The task save refreshes the continued session while retention runs.
+
+    The refresh is the save's coordination with the idle archive: activity
+    under the session's own conversation lock, which the archive re-reads, so
+    a session an automation was just pointed at cannot be archived mid-save.
+    """
+    store = SqlAlchemyConversationStore(db_uri)
+    store.idle_archive_enabled = True
+    app = _build_app(db_uri, tmp_path, conversation_store=store)
+    _register_host(app, _HOST_ID, "alice@example.com")
+    session_id = _owned_session(db_uri)
+    before = store.get_conversation(session_id)
+    assert before is not None
+
+    async with _serve(app, mock_llm, tmp_path) as client:
+        resp = await client.post(
+            "/v1/scheduled-tasks",
+            json=_create_body(session_mode="continue", session_id=session_id),
+            headers=_headers(),
+        )
+
+    assert resp.status_code == 200, resp.text
+    refreshed = store.get_conversation(session_id)
+    assert refreshed is not None
+    assert refreshed.updated_at > before.updated_at
 
 
 async def test_a_picked_session_must_be_the_owners_and_fit_the_task(

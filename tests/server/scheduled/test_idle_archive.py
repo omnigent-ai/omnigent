@@ -107,6 +107,8 @@ def _archiver(
     enabled: Callable[[], bool] | None = None,
     session_page_size: int = 200,
 ) -> AutomationIdleArchiver:
+    # The app enables the store's coordination locks when it wires retention.
+    conversations.idle_archive_enabled = True
     return AutomationIdleArchiver(
         conversations=conversations,
         scheduled_tasks=tasks,
@@ -336,6 +338,95 @@ async def test_keeps_a_child_whose_creator_resumed_after_the_scan(
     assert not _is_archived(conversations, automation)
     assert not _is_archived(conversations, child)
     assert not _is_archived(conversations, grandchild)
+
+
+async def test_a_continuation_target_saved_after_the_scan_is_kept(
+    conversations: SqlAlchemyConversationStore,
+    tasks: SqlAlchemyScheduledTaskStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A task saved onto a session after the sweep's snapshot keeps it, with descendants.
+
+    The save refreshes the session under its conversation lock — what the
+    task-save path does — and the archive's locked activity re-read refuses
+    both the session and the child whose write re-checks its chain.
+    """
+    automation = _automation_session(conversations, "task-1")
+    child = _child_of(conversations, automation)
+    archiver = _archiver(conversations, tasks)  # Wires the store's locks.
+    page = conversations.scan_sessions_page(limit=100)
+    # The task save's refresh, after the sweep took its snapshot: the frozen
+    # creation clock reads as the sweep time, as a save racing the sweep does.
+    import omnigent.stores.conversation_store.sqlalchemy_store as store_mod
+
+    monkeypatch.setattr(store_mod, "now_epoch", lambda: _SWEEP_AT - 10)
+    observed = conversations.get_conversation(automation.id)
+    conversations.note_continuation_target(automation.id, observed)
+
+    archived = await archiver.sweep_page(page, idle_before=_SWEEP_AT - _WINDOW, target_cache={})
+
+    assert archived == 0
+    assert not _is_archived(conversations, automation)
+    assert not _is_archived(conversations, child)
+
+
+async def test_a_continuation_save_refuses_an_archived_session(
+    conversations: SqlAlchemyConversationStore, tasks: SqlAlchemyScheduledTaskStore
+) -> None:
+    """A task cannot be saved onto a session the archive already archived."""
+    from omnigent.errors import ErrorCode, OmnigentError
+
+    automation = _automation_session(conversations, "task-1")
+    await _archiver(conversations, tasks).sweep_once()
+    assert _is_archived(conversations, automation)
+    observed = conversations.get_conversation(automation.id)
+
+    with pytest.raises(OmnigentError, match="archived") as raised:
+        conversations.note_continuation_target(automation.id, observed)
+
+    assert raised.value.code == ErrorCode.INVALID_INPUT
+
+
+async def test_continuation_refresh_is_a_passthrough_while_retention_is_off(
+    conversations: SqlAlchemyConversationStore, tasks: SqlAlchemyScheduledTaskStore
+) -> None:
+    """With retention disabled, the save's refresh adds no statements at all."""
+    from tests._helpers.statements import recorded_statements
+
+    automation = _automation_session(conversations, "task-1")
+    observed = conversations.get_conversation(automation.id)
+    assert conversations.idle_archive_enabled is False
+
+    with recorded_statements(
+        engines=[conversations._conv_engine, conversations._engine]
+    ) as statements:
+        refreshed = conversations.note_continuation_target(automation.id, observed)
+
+    assert statements == []
+    assert refreshed is observed
+
+
+async def test_keeps_a_fork_of_an_automation_session(
+    conversations: SqlAlchemyConversationStore, tasks: SqlAlchemyScheduledTaskStore
+) -> None:
+    """A human fork of an automation session is a human session, kept by the sweep.
+
+    The fork path drops the creation-time origin label with the rest of the
+    automation labels, so the fork is not automation-created however idle it
+    gets; the automation session itself is still archived.
+    """
+    automation = _automation_session(conversations, "task-1")
+    fork = conversations.fork_conversation(automation.id)
+    with conversations._conv_session("test_setup") as session:
+        row = session.get(SqlConversation, (0, fork.id))
+        assert row is not None
+        row.updated_at = _T0  # The fork is as idle as its source.
+
+    archived = await _archiver(conversations, tasks).sweep_once()
+
+    assert archived == 1
+    assert _is_archived(conversations, automation)
+    assert not _is_archived(conversations, fork)
 
 
 async def test_keeps_a_formerly_continued_interactive_session(

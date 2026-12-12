@@ -3072,6 +3072,9 @@ def create_app(
                 ),
                 enabled=lambda: app.state.feature_flags.enabled(Feature.AUTOMATION_IDLE_ARCHIVE),
             )
+            # Pin writes and continuation saves take their coordination
+            # locks with the archive only while retention runs.
+            conversation_store.idle_archive_enabled = True
             app_inst.state.automation_idle_archiver = automation_idle_archiver
 
         # The release flag selects one scheduler for the lifetime of this server.

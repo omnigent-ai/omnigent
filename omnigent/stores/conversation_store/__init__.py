@@ -373,6 +373,9 @@ _FORK_ONLY_DROPPED_LABEL_KEYS = IMPORT_PROVENANCE_LABEL_KEYS | {
     SCHEDULED_TASK_SOURCE_LABEL_KEY,
     # Nor is a fork of a session a run launched; the automation doesn't share it.
     SCHEDULED_TASK_LAUNCH_LABEL_KEY,
+    # A fork is the user's own session, not one an automation created; an
+    # automation's own run copies re-stamp the label when they fork their source.
+    SCHEDULED_TASK_ORIGIN_LABEL_KEY,
     # Closing seals only that child (a stopped side chat, a closed sub-agent);
     # forking it is how the user continues it as a session of its own.
     CLOSED_LABEL_KEY,
@@ -654,6 +657,12 @@ class ConversationStore(ABC):
     paginated listing, appending items, full-text search,
     updates, and deletion.
     """
+
+    # Whether this server runs the idle-automation archive, set once the
+    # retention loop is wired. Pin writes and continuation saves take their
+    # extra coordination locks only while it is on, so a deployment with
+    # retention disabled keeps its previous statements.
+    idle_archive_enabled: bool = False
 
     def sessions_with_pending_inputs(self, session_ids: list[str]) -> list[str]:
         """Find saved inputs among at most 200 sessions in the current workspace."""
@@ -1599,6 +1608,27 @@ class ConversationStore(ABC):
             session is missing, protected or already archived.
         """
         raise NotImplementedError
+
+    def note_continuation_target(
+        self, session_id: str, observed: Conversation | None
+    ) -> Conversation | None:
+        """Refresh a session a scheduled task is saved to continue.
+
+        With idle retention off, returns *observed* unchanged — a deployment
+        without archiving keeps its previous statements. With it on, locks the
+        conversation row, refuses an archived session (the task must be saved
+        onto a live one), and bumps ``updated_at``: the conditional idle
+        archive re-reads activity under the same lock, so a session an
+        automation was just pointed at survives the archive that was racing
+        the save, for a full idle window after it.
+
+        :param session_id: The continued session, e.g. ``"conv_abc123"``.
+        :param observed: The session as the caller just read it.
+        :returns: The refreshed :class:`Conversation`, or ``None`` when it is
+            missing.
+        """
+        del session_id  # The default implementation cannot refresh anything.
+        return observed
 
     @abstractmethod
     def update_conversation_with_changes(

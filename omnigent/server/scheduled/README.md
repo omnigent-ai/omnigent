@@ -967,16 +967,22 @@ through the conversation row lock — per-user pins in `set_labels` and
 `delete_label`, family pins in `set_family_pin`, which locks every member row
 — and a pin that commits inside it anyway, from a writer that does not lock
 like an older server in a mixed fleet, is caught by a locked second read that
-rolls the archive back. Only pin writes take that lock: ordinary label
-mutations keep their previous statements, so a deployment with retention
-disabled sees no new hot-path write. The continuation-target
+rolls the archive back. Those pin locks exist only while retention runs:
+ordinary label mutations, and every pin operation on a deployment with
+retention disabled, keep their previous statements. The continuation-target
 read checks the flag before each of its pages and aborts without a usable
 target set, so a closed flag stops a sweep within one bounded batch. Deployments should choose a window of at least
 hours: the sweep walks every conversation row each pass, so a very short
-window repeats that walk frequently on every replica. Known limitation: a task
-retargeted to a session during a sweep can be archived in that sweep's narrow
-race window, since the continuation snapshot is read once per sweep;
-unarchiving restores it.
+window repeats that walk frequently on every replica.
+
+A task saved to continue a session coordinates with the archive through that
+session's own row lock: the save bumps the session's activity, which the
+conditional archive re-reads under the same lock, so a session an automation
+was just pointed at is kept for a full window after the save — its creator
+descendants too, whose writes re-check the chain. The other order is refused
+instead: a task cannot be saved onto a session the archive already archived;
+unarchive it first. The sweep's own continuation snapshot spans one sweep, so
+a task saved while a sweep holds that snapshot still relies on the bump.
 
 ## Turning automations off for some callers
 

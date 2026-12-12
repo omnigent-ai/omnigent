@@ -262,11 +262,13 @@ def test_fork_drops_the_automation_run_label(
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:
     """A fork serves no automation run, so its journal entries are not the run's,
-    and the automation doesn't share the sessions it launches."""
+    and the automation doesn't share the sessions it launches — nor is the
+    fork itself automation-created."""
     from omnigent.stores.conversation_store import (
         SCHEDULED_TASK_ACTIVITY_LABEL_KEY,
         SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
         SCHEDULED_TASK_LAUNCH_LABEL_KEY,
+        SCHEDULED_TASK_ORIGIN_LABEL_KEY,
         SCHEDULED_TASK_PENDING_RUN_LABEL_PREFIX,
         SCHEDULED_TASK_RUN_LABEL_KEY,
     )
@@ -275,6 +277,7 @@ def test_fork_drops_the_automation_run_label(
     conversation_store.set_labels(
         source.id,
         {
+            SCHEDULED_TASK_ORIGIN_LABEL_KEY: "st_1",
             SCHEDULED_TASK_RUN_LABEL_KEY: "0123456789abcdef0123456789abcdef",
             SCHEDULED_TASK_ACTIVITY_LABEL_KEY: "older-run",
             SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY: "older-run",
@@ -285,6 +288,7 @@ def test_fork_drops_the_automation_run_label(
 
     fork = conversation_store.fork_conversation(source.id)
 
+    assert SCHEDULED_TASK_ORIGIN_LABEL_KEY not in fork.labels
     assert SCHEDULED_TASK_RUN_LABEL_KEY not in fork.labels
     assert SCHEDULED_TASK_ACTIVITY_LABEL_KEY not in fork.labels
     assert SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY not in fork.labels
@@ -3614,32 +3618,39 @@ def test_loop_supersession_publication_serializes_with_loop_arming(
         event.remove(engine, "before_cursor_execute", _pause_before_arming)
 
 
-def test_ordinary_label_writes_keep_their_disabled_path_statements(
+def test_pin_writes_keep_their_disabled_path_statements(
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:
-    """Ordinary label mutations gain no conversation-row write from retention.
+    """Pin operations gain no conversation-row write while retention is off.
 
-    Only pin writes take the conversation-row lock that serializes them with
-    the conditional idle archive; every other label mutation keeps its
-    previous statements, so a deployment with retention disabled sees no new
-    hot-path write.
+    Only an enabled idle archive needs pin writes to serialize through the
+    conversation-row lock: with it off — the default — pinning, unpinning and
+    family pins keep their previous statements, and only the enabled
+    counterpart takes the lock.
     """
     from omnigent.stores.conversation_store import pinned_label_key
     from tests._helpers.statements import recorded_statements
 
     conv = conversation_store.create_conversation()
+    partner = conversation_store.create_conversation()
+    conversation_store.add_new_sibling(conv.id, partner.id, user_id="owner@example.test")
+    pin_key = pinned_label_key("owner@example.test")
 
     with recorded_statements(engines=[conversation_store._conv_engine]) as statements:
         conversation_store.set_labels(conv.id, {"omnigent.note": "one"})
-        conversation_store.delete_label(conv.id, "omnigent.note")
+        conversation_store.set_labels(conv.id, {pin_key: "1"})
+        conversation_store.delete_label(conv.id, pin_key)
+        conversation_store.set_family_pin(conv.id, "1", user_id="owner@example.test")
+        conversation_store.set_family_pin(conv.id, "", user_id="owner@example.test")
     assert not any("UPDATE conversations" in statement for statement in statements), statements
 
-    pin_key = pinned_label_key("owner@example.test")
+    conversation_store.idle_archive_enabled = True
     with recorded_statements(engines=[conversation_store._conv_engine]) as statements:
         conversation_store.set_labels(conv.id, {pin_key: "1"})
         conversation_store.delete_label(conv.id, pin_key)
-    # The pin write and unpin each take the conversation-row lock — a row
-    # UPDATE on SQLite, a locking read where the dialect supports one.
+        conversation_store.set_family_pin(conv.id, "1", user_id="owner@example.test")
+    # Every enabled pin write takes the conversation-row lock — a row UPDATE
+    # on SQLite, a locking read where the dialect supports one.
     assert any(
         "UPDATE conversations" in statement or "FOR UPDATE" in statement.upper()
         for statement in statements
@@ -3674,6 +3685,8 @@ def test_archive_if_idle_serializes_with_family_pin_publication(
         labels={SCHEDULED_TASK_ORIGIN_LABEL_KEY: "task-1"}, title="automation member"
     )
     conversation_store.add_new_sibling(representative.id, member.id, user_id="owner@example.test")
+    # The member locks serialize family pins only while retention runs.
+    conversation_store.idle_archive_enabled = True
     far_future = 4_000_000_000
     archive_at_probe = threading.Event()
     resume_archive = threading.Event()
