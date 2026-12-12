@@ -58,6 +58,8 @@ export const HEARTBEAT_DEAD_MS = 75_000;
 export const PARK_AFTER_HIDDEN_MS = 5 * 60_000;
 /** The server closes a socket with 4409 when the space moved to another server process. */
 export const SPACE_MOVED_CLOSE_CODE = 4409;
+/** A connection that stays up this long counts as healthy for the reconnect backoff. */
+const HEALTHY_CONNECTION_MS = 5_000;
 const MOVED_RETRY_MIN_MS = 200;
 const MOVED_RETRY_JITTER_MS = 300;
 
@@ -170,6 +172,8 @@ interface Channel {
   socket: SpacePushSocket | null;
   /** Whether the open socket has sent its subscribe, so a new watch can send an updated one. */
   subscribed: boolean;
+  /** When the open socket subscribed, so a short-lived connection does not reset the backoff. */
+  openedAt: number | null;
   live: boolean;
   failures: number;
   parked: boolean;
@@ -223,6 +227,7 @@ export class SpacePushHub {
         collections: new Map(),
         socket: null,
         subscribed: false,
+        openedAt: null,
         live: false,
         failures: 0,
         parked: false,
@@ -277,6 +282,14 @@ export class SpacePushHub {
         subscriber.hidden = hidden;
         this.evaluate(current);
         if (!hidden && current.parked) this.unpark(current);
+        // A page shown again retries a pending hidden-tab reconnect on the visible cadence.
+        if (!hidden && !current.parked && current.retryTimer !== null) {
+          clearTimeout(current.retryTimer);
+          current.retryTimer = setTimeout(
+            () => this.connect(current),
+            nextReconnectDelay(Math.max(current.failures, 1), false, true),
+          );
+        }
       },
       release: () => {
         if (!current.subscribers.delete(subscriber)) return;
@@ -317,6 +330,7 @@ export class SpacePushHub {
       if (channel.socket !== socket) return;
       socket.send(this.subscribeMessage(channel));
       channel.subscribed = true;
+      channel.openedAt = Date.now();
       this.armHeartbeat(channel, socket);
     };
     socket.onmessage = (event) => {
@@ -338,7 +352,6 @@ export class SpacePushHub {
     if (frame === null) return;
     if (frame.kind === "heartbeat") return;
     if (frame.kind === "snapshot") {
-      channel.failures = 0;
       channel.movedRetry = false;
       this.setLive(channel, true);
       this.deliver(channel, frame);
@@ -387,6 +400,11 @@ export class SpacePushHub {
 
   /** The socket ended without the hub asking: retry, unless the code refuses push for good. */
   private lose(channel: Channel, code: number): void {
+    // A connection that stayed up for a while counts as healthy, so its failures start the backoff over.
+    if (channel.openedAt !== null && Date.now() - channel.openedAt >= HEALTHY_CONNECTION_MS) {
+      channel.failures = 0;
+    }
+    channel.openedAt = null;
     channel.socket = null;
     channel.subscribed = false;
     if (channel.heartbeatTimer !== null) {
