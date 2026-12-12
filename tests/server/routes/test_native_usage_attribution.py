@@ -631,6 +631,7 @@ async def test_flush_with_stale_row_keeps_monotonic_clamp(db_uri: str) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("solo_rollups_on")
 async def test_flush_with_supplied_row_skips_tree_root_rereads(db_uri: str) -> None:
     """The flush's read-only tree walks must reuse the supplied row's root.
 
