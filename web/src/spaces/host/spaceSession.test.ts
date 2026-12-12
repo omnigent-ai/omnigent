@@ -36,11 +36,7 @@ import {
 const sendUserMessage = vi.fn((_sessionId: string, _text: string) => Promise.resolve({}));
 const queueSpaceComposerQuote = vi.fn((_sessionId: string, _kind: string, _text: string) => {});
 const requestSpaceRailTab = vi.fn(
-  (
-    _sessionId: string,
-    _key: string,
-    _options?: { maximize?: boolean; keepSidebar?: boolean },
-  ) => {},
+  (_sessionId: string, _key: string, _options?: { maximize?: boolean }) => {},
 );
 const exitSpaceRailFullScreen = vi.fn((_sessionId: string | null) => {});
 const setSpaceNewSessionTabMaximized = vi.fn((_maximized: boolean) => {});
@@ -57,9 +53,8 @@ vi.mock("@/lib/spaceComposerQuotes", () => ({
 }));
 vi.mock("@/lib/spaceRailTabs", () => ({
   SPACE_FULL_SCREEN_PARAM: "space",
-  requestSpaceRailTab: (
-    ...args: [string, string, { maximize?: boolean; keepSidebar?: boolean }?]
-  ) => requestSpaceRailTab(...args),
+  requestSpaceRailTab: (...args: [string, string, { maximize?: boolean }?]) =>
+    requestSpaceRailTab(...args),
   exitSpaceRailFullScreen: (sessionId: string | null) => exitSpaceRailFullScreen(sessionId),
   setSpaceNewSessionTabMaximized: (maximized: boolean) => setSpaceNewSessionTabMaximized(maximized),
   spaceFillsScreen: () => fillsScreen,
@@ -253,7 +248,6 @@ describe("space session", () => {
     await linked;
     expect(requestSpaceRailTab).toHaveBeenCalledWith("s_1", "space:app-1", {
       maximize: true,
-      keepSidebar: false,
     });
     expect(parse(navigate.mock.calls[0][0]).pathname).toBe("/c/s_1");
     expect(setSpaceNewSessionTabMaximized).not.toHaveBeenCalled();
@@ -285,14 +279,12 @@ describe("space session", () => {
     );
 
     const checked = openSpaceAtKnownSession(EDITOR, "s_1", navigate, {
-      keepSidebar: true,
       fullScreen: false,
     });
 
     // Opened before the server has answered anything.
     expect(requestSpaceRailTab).toHaveBeenCalledWith("s_1", "space:app-1", {
       maximize: false,
-      keepSidebar: true,
     });
     expect(parse(navigate.mock.calls[0][0]).pathname).toBe("/c/s_1");
     expect(fakeServer.requests("put", `${API}/app-1/sessions/s_1`)).toHaveLength(0);
@@ -742,11 +734,10 @@ describe("space session", () => {
       rest.put(`${API}/app-1/sessions/s_1`, (_req, res, ctx) => res(ctx.json({ items: [] }))),
     );
 
-    await openSpaceFullScreen(EDITOR, navigate, { keepSidebar: true, fullScreen: false });
+    await openSpaceFullScreen(EDITOR, navigate, { fullScreen: false });
 
     expect(requestSpaceRailTab).toHaveBeenCalledWith("s_1", "space:app-1", {
       maximize: false,
-      keepSidebar: true,
     });
     expect(parse(navigate.mock.calls[0][0]).pathname).toBe("/c/s_1");
 
@@ -756,7 +747,7 @@ describe("space session", () => {
         res(ctx.json({ session_id: null, version: "v" })),
       ),
     );
-    await openSpaceFullScreen(EDITOR, navigate, { keepSidebar: true, fullScreen: false });
+    await openSpaceFullScreen(EDITOR, navigate, { fullScreen: false });
 
     expect(setSpaceNewSessionTabMaximized).toHaveBeenCalledWith(false);
     const opened = parse(navigate.mock.calls[0][0]);

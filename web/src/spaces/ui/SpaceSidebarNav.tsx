@@ -67,6 +67,13 @@ const collapsedPreference = createStoredPreference<boolean>(
 const PINNED_LIST_MAX_HEIGHT =
   "max-h-[30dvh] max-md:max-h-[180px] max-md:[@media(max-height:740px)]:max-h-[140px]";
 
+/**
+ * The session list's scrollbar: the same reserved gutter, so pinned rows end where session rows
+ * do, and a thin thumb, here shown while the pointer is over the list.
+ */
+const PINNED_LIST_SCROLLBAR =
+  "[scrollbar-gutter:stable] [scrollbar-width:thin] [&::-webkit-scrollbar]:w-2 [&::-webkit-scrollbar-thumb]:rounded-full [&::-webkit-scrollbar-track]:bg-transparent [scrollbar-color:transparent_transparent] hover:[scrollbar-color:var(--muted-foreground)_transparent] [&::-webkit-scrollbar-thumb]:bg-transparent hover:[&::-webkit-scrollbar-thumb]:bg-muted-foreground";
+
 /** Scrolls the list just enough to show its current row, when it has one out of view. */
 function useCurrentRowInView(currentId: string | null) {
   const listRef = useRef<HTMLUListElement>(null);
@@ -123,8 +130,9 @@ function PinStateMarker({ state, testId }: { state: SessionState | null; testId:
       // so they line up with the session rows' markers below.
       data-marker={state.kind === "awaiting" ? "tag" : "dot"}
       className={cn(
-        // 10px in from a session row's own inset, which the list below adds around its rows.
-        "-translate-y-1/2 pointer-events-none absolute top-1/2 right-3.5 flex h-5 items-center",
+        // At a session row's marker edge: the list keeps the session list's scrollbar gutter,
+        // so its rows end where theirs do whether scrollbars take room or overlay.
+        "-translate-y-1/2 pointer-events-none absolute top-1/2 right-1 flex h-5 items-center",
         state.kind !== "awaiting" && "w-6 justify-center",
       )}
     >
@@ -160,7 +168,7 @@ function PinnedSpaceRow({
           // Inside the row: the scrolling list would clip a ring drawn around it.
           "focus-visible:ring-inset",
           // Room for the session's state after the name, as a session's row leaves.
-          "group-has-[[data-marker=dot]]/pin:pr-10.5 group-has-[[data-marker=tag]]/pin:pr-31.5",
+          "group-has-[[data-marker=dot]]/pin:pr-8 group-has-[[data-marker=tag]]/pin:pr-29",
           SIDEBAR_HOVER_HIGHLIGHT,
           current &&
             "bg-[var(--sidebar-active)] text-[var(--sidebar-active-foreground)] hover:bg-[var(--sidebar-active)] hover:text-[var(--sidebar-active-foreground)]",
@@ -377,6 +385,7 @@ function PinnedSpacesList({
       className={cn(
         "relative m-0 flex shrink-0 list-none flex-col overflow-x-hidden overflow-y-auto overscroll-contain p-0",
         PINNED_LIST_MAX_HEIGHT,
+        PINNED_LIST_SCROLLBAR,
       )}
       aria-label="Pinned spaces"
     >
