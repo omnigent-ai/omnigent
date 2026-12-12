@@ -1211,9 +1211,12 @@ describe("omnigent SDK runtime", () => {
     it("lets a listener queue a write on a pending create before the create answers", async () => {
       await pushEvent({ event: "space.push", live: true });
       let queued: Promise<unknown> | null = null;
+      let queuing = false;
       client.data.collection("cards").watch((snapshot) => {
         const pending = snapshot.items.find((item) => item.id.startsWith("pending-"));
-        if (pending && queued === null) {
+        // Set before the call: the queued write re-enters this listener while the create is pending.
+        if (pending && !queuing) {
+          queuing = true;
           queued = client.data
             .collection("cards")
             .replace(pending.id, { title: "Edited" }, { ifVersion: "pending" });
