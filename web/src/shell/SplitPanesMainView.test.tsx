@@ -245,7 +245,7 @@ describe("SplitPanesMainView", () => {
   it("keeps a pane whose attach the server accepts and then refuses", () => {
     const conversationId = nextConversation();
     updatePaneSplit(conversationId, () => SIDE_BY_SIDE);
-    render(<View conversationId={conversationId} cards />);
+    render(<View conversationId={conversationId} cards floatingLayout />);
     const shell = surfaces.get(SHELL_ID)!;
     act(() => shell.onStateChange?.({ kind: "connected" }));
     act(() =>
@@ -323,7 +323,7 @@ describe("SplitPanesMainView", () => {
       return (
         <>
           {!splitOnScreen && <ChatPaneStrip conversationId={conversationId} overChat={false} />}
-          <View conversationId={conversationId} cards />
+          <View conversationId={conversationId} cards floatingLayout />
         </>
       );
     }
@@ -350,11 +350,13 @@ describe("SplitPanesMainView", () => {
   it("with floating panes, puts the switch in a lone pane's row in Terminal, not in Chat", async () => {
     const conversationId = nextConversation();
     const toggleHosts = () => document.querySelectorAll("[data-pane-strip-view-toggle-host]");
-    const { rerender } = render(<View conversationId={conversationId} cards />);
+    const { rerender } = render(<View conversationId={conversationId} cards floatingLayout />);
     expect(await screen.findByTestId(`terminal-${AGENT_ID}`)).toBeInTheDocument();
     // The chat card's own row gives the switch up, so the card has one toolbar.
     expect(toggleHosts()).toHaveLength(1);
-    rerender(<View conversationId={conversationId} cards chatShown visible={false} />);
+    rerender(
+      <View conversationId={conversationId} cards floatingLayout chatShown visible={false} />,
+    );
     expect(toggleHosts()).toHaveLength(0);
   });
 

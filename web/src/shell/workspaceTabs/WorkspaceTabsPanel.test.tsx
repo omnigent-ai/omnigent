@@ -200,8 +200,7 @@ vi.mock("../panesViewGate", async (importOriginal) => ({
   usePanesSplitsAllowed: (readOnly: boolean) => panesGate.shown && !readOnly,
 }));
 
-// `on` is the Floating panes corners; `layout` is the floating design, which the tabs sidebar has
-// with either corners.
+// `on`: the Floating panes corners. `layout`: the floating design, whichever corners are chosen.
 const floatingPanes = vi.hoisted(() => ({ on: false, wide: true, layout: true }));
 vi.mock("../useFloatingPanes", () => ({
   useFloatingPanes: () => floatingPanes.on,
