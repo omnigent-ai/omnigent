@@ -868,33 +868,6 @@ def test_create_run_and_list_runs(store: SqlAlchemyScheduledTaskStore) -> None:
     assert runs[1].finished_at == 102
 
 
-def test_list_failed_runs_returns_only_the_newest_failures_up_to_the_limit(
-    store: SqlAlchemyScheduledTaskStore,
-) -> None:
-    """Failed runs come most recent first, and the limit bounds how many are read."""
-    task_id = _uid("st_failed")
-    store.create(
-        scheduled_task_id=task_id,
-        name="n",
-        prompt="p",
-        rrule="FREQ=MINUTELY",
-        user_id="u",
-        agent_id=_uid("ag"),
-        timezone="UTC",
-    )
-    for index, status in enumerate(["failed", "skipped", "failed", "failed", "succeeded"]):
-        store.create_run(
-            run_id=_uid(f"sr_{index}"),
-            scheduled_task_id=task_id,
-            status=status,
-            scheduled_at=100 + index,
-            error=f"error {index}" if status == "failed" else None,
-        )
-    failed = store.list_failed_runs(task_id, limit=2)
-    assert [run.error for run in failed] == ["error 3", "error 2"]
-    assert len(store.list_failed_runs(task_id, limit=10)) == 3
-
-
 def test_list_runs_cursor_pagination(store: SqlAlchemyScheduledTaskStore) -> None:
     """Paging by (limit, after_id) returns every run exactly once, newest-first,
     with a null cursor on the last page — no gaps, no dupes."""
@@ -4860,44 +4833,19 @@ def test_inbox_failures_never_list_timers(store: SqlAlchemyScheduledTaskStore) -
     assert last_cursor is None
 
 
+# Guards the failed-run read behind the first-start cap: newest first, bounded, every trigger
+# kind, by an index seek; a reviewer would miss a kind filter, an unordered limit or a walk of
+# every run because each query text still looks right.
 def test_list_failed_runs_seeks_the_task_status_index(
     store: SqlAlchemyScheduledTaskStore, db_uri: str
 ) -> None:
-    """The read is a seek on the task's failed runs, never a walk of its other runs."""
-    if store._engine.dialect.name != "sqlite":
-        pytest.skip("EXPLAIN QUERY PLAN is SQLite's plan syntax")
-    from sqlalchemy import event
-
-    from omnigent.db.utils import get_or_create_engine
-
-    engine = get_or_create_engine(db_uri)
-    plans: list[str] = []
-
-    def explain(conn: Any, _cursor: Any, statement: str, params: Any, *_args: Any) -> None:
-        if "FROM scheduled_task_runs" in statement and "EXPLAIN" not in statement:
-            rows = conn.exec_driver_sql("EXPLAIN QUERY PLAN " + statement, params).fetchall()
-            plans.extend(str(row[-1]) for row in rows)
-
-    event.listen(engine, "before_cursor_execute", explain)
-    try:
-        store.list_failed_runs(_uid("st_plan"), limit=4)
-    finally:
-        event.remove(engine, "before_cursor_execute", explain)
-    assert plans and all("ix_scheduled_task_runs_task_status" in plan for plan in plans), plans
-    assert not any("TEMP B-TREE" in plan for plan in plans), plans
-
-
-def test_list_failed_runs_keeps_the_newest_failures_across_trigger_kinds(
-    store: SqlAlchemyScheduledTaskStore, db_uri: str
-) -> None:
-    """Older retry failures never crowd out a newer scheduled failure."""
-    from sqlalchemy import update
+    from sqlalchemy import event, update
 
     from omnigent.db.db_models import SqlScheduledTaskRun
     from omnigent.db.enum_codecs import SCHEDULED_TASK_RUN_TRIGGER_KIND
     from omnigent.db.utils import get_or_create_engine
 
-    task_id = _uid("st_kinds")
+    task_id = _uid("st_failed")
     store.create(
         scheduled_task_id=task_id,
         name="n",
@@ -4907,19 +4855,41 @@ def test_list_failed_runs_keeps_the_newest_failures_across_trigger_kinds(
         agent_id=_uid("ag"),
         timezone="UTC",
     )
-    for index, kind in enumerate(["retry", "retry", "retry", "retry", "schedule"]):
+    engine = get_or_create_engine(db_uri)
+    runs = [("failed", "retry"), ("skipped", "schedule"), ("failed", "retry")]
+    runs += [("failed", "retry"), ("succeeded", "schedule"), ("failed", "schedule")]
+    for index, (status, kind) in enumerate(runs):
         run = store.create_run(
-            run_id=_uid(f"sr_kind_{index}"),
+            run_id=_uid(f"sr_{index}"),
             scheduled_task_id=task_id,
-            status="failed",
+            status=status,
             scheduled_at=100 * (index + 1),
             error=f"error {index}",
         )
-        with get_or_create_engine(db_uri).begin() as conn:
+        with engine.begin() as conn:
             conn.execute(
                 update(SqlScheduledTaskRun)
                 .where(SqlScheduledTaskRun.id == run.id)
                 .values(trigger_kind=SCHEDULED_TASK_RUN_TRIGGER_KIND[kind])
             )
-    failed = store.list_failed_runs(task_id, limit=4)
-    assert [run.error for run in failed] == ["error 4", "error 3", "error 2", "error 1"]
+    plans: list[str] = []
+
+    def explain(conn: Any, _cursor: Any, statement: str, params: Any, *_args: Any) -> None:
+        if "FROM scheduled_task_runs" in statement and "EXPLAIN" not in statement:
+            rows = conn.exec_driver_sql("EXPLAIN QUERY PLAN " + statement, params).fetchall()
+            plans.extend(str(row[-1]) for row in rows)
+
+    # EXPLAIN QUERY PLAN is SQLite's plan syntax.
+    sqlite = engine.dialect.name == "sqlite"
+    if sqlite:
+        event.listen(engine, "before_cursor_execute", explain)
+    try:
+        failed = store.list_failed_runs(task_id, limit=3)
+    finally:
+        if sqlite:
+            event.remove(engine, "before_cursor_execute", explain)
+    assert [run.error for run in failed] == ["error 5", "error 3", "error 2"]
+    if sqlite:
+        assert plans and all("ix_scheduled_task_runs_task_status" in plan for plan in plans)
+        assert not any("TEMP B-TREE" in plan for plan in plans), plans
+    assert len(store.list_failed_runs(task_id, limit=10)) == 4

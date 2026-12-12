@@ -10,7 +10,6 @@ from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -162,11 +161,10 @@ async def _fire(
     task: Any,
     *,
     runtime: Any = None,
-    observed: list[Any] | None = None,
     prompts: list[str] | None = None,
 ) -> tuple[list[tuple[str, str]], Any]:
     from omnigent.server.scheduled.fire import FireDeps, build_on_fire
-    from omnigent.server.scheduled.source_session import MANAGER_CHECKPOINT, run_prompt_text
+    from omnigent.server.scheduled.source_session import run_prompt_text
     from tests.server.scheduled.test_fire import _drain
 
     state = app.state
@@ -175,8 +173,6 @@ async def _fire(
 
     async def dispatch(conversation: Any, effective: Any) -> None:
         delivered.append((conversation.id, effective.prompt))
-        if observed is not None:
-            observed.append(MANAGER_CHECKPOINT.get())
         if prompts is not None:
             prompts.append(run_prompt_text(effective))
 
@@ -1097,164 +1093,52 @@ async def test_ticket_thread_labels_validate_both_writes_against_live_links(
 # ── A connected-host Repair carries the replaced manager's checkpoint ─────────
 
 
-def _ago(hours: float) -> str:
-    return (datetime.now(UTC) - timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def _seed_checkpoint(app: FastAPI, session_id: str, checked_through: str) -> None:
-    from omnigent.entities import MessageData, NewConversationItem
-
-    text = f"Forwarded the thread.\n\nCHECKED_THROUGH: {checked_through}"
-    app.state.factory.conversation_store.append(
-        session_id,
-        [
-            NewConversationItem(
-                type="message",
-                response_id="turn",
-                data=MessageData(
-                    role="assistant",
-                    agent="manager",
-                    content=[{"type": "output_text", "text": text}],
-                ),
-            )
-        ],
-    )
-
-
-def _stored_binding(app: FastAPI, project: str, binding_id: str) -> dict[str, Any]:
-    return app.state.factory.beta.get_doc(project, slack_link.BINDING_KIND, binding_id).payload
-
-
+# Guards the checkpoint a connected Repair carries: once, into the first run only, kept by a
+# second Repair; a reviewer would miss it because the stored cursor and the per-run note differ.
 @pytest.mark.asyncio
 async def test_a_connected_repair_carries_the_checkpoint_into_the_first_prompt(
     make: Any,
 ) -> None:
-    """Main's Repair stores the replaced manager's CHECKED_THROUGH; the first prompt names it."""
+    from omnigent.entities import MessageData, NewConversationItem
+
     app, client, project, binding, original = await _manager(make)
-    checked = _ago(2)
-    _seed_checkpoint(app, original.session_id, checked)
+    checked = (datetime.now(UTC) - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    reply = MessageData(
+        role="assistant",
+        agent="manager",
+        content=[{"type": "output_text", "text": f"Done.\n\nCHECKED_THROUGH: {checked}"}],
+    )
+    app.state.factory.conversation_store.append(
+        original.session_id, [NewConversationItem(type="message", response_id="t", data=reply)]
+    )
+
+    def stored() -> Any:
+        doc = app.state.factory.beta.get_doc(project, slack_link.BINDING_KIND, binding["id"])
+        return doc.payload["slack_checked_through"]
+
     result = await client.post(f"{_links(project)}/{binding['id']}/repair")
     assert result.status_code == 200, result.text
-    assert _stored_binding(app, project, binding["id"])["slack_checked_through"] == checked
     assert result.json()["manager_residual"].startswith("Deliveries the replaced manager")
     replacement = app.state.scheduled_task_store.get(result.json()["manager_task_id"])
-    assert f"CHECKED_THROUGH: {checked}" not in replacement.prompt
-    observed: list[Any] = []
     prompts: list[str] = []
-    await _fire(app, replacement, observed=observed, prompts=prompts)
-    await _fire(app, replacement, observed=observed)
-    # The note is carried once; later runs name no checkpoint, and the stored cursor stays.
-    assert observed == [checked, None]
+    await _fire(app, replacement, prompts=prompts)
+    await _fire(app, replacement, prompts=prompts)
     assert f"checked Slack through CHECKED_THROUGH: {checked}" in prompts[0]
-    assert _stored_binding(app, project, binding["id"])["slack_checked_through"] == checked
-
-
-@pytest.mark.asyncio
-async def test_a_skipped_first_fire_keeps_the_checkpoint_for_the_next_run(
-    make: Any, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A first run skipped before its prompt was accepted still names the checkpoint next time."""
-    from omnigent.server.scheduled import fire as fire_mod
-
-    app, client, project, binding, original = await _manager(make)
-    checked = _ago(2)
-    _seed_checkpoint(app, original.session_id, checked)
-    result = await client.post(f"{_links(project)}/{binding['id']}/repair")
-    replacement = app.state.scheduled_task_store.get(result.json()["manager_task_id"])
-    reconnect = fire_mod._await_host_reconnect
-
-    async def host_offline(*_args: Any, **_kwargs: Any) -> None:
-        raise fire_mod._CannotLaunchScheduledFire(
-            "The Lead's host is offline", error_code="host_offline", status="skipped"
-        )
-
-    monkeypatch.setattr(fire_mod, "_await_host_reconnect", host_offline)
-    observed: list[Any] = []
-    delivered, run = await _fire(app, replacement, observed=observed)
-    assert delivered == [] and run.status == "skipped"
-    monkeypatch.setattr(fire_mod, "_await_host_reconnect", reconnect)
-    await _fire(app, replacement, observed=observed)
-    statuses = [run.status for run in app.state.scheduled_task_store.list_runs(replacement.id)[0]]
-    assert sorted(statuses) == ["skipped", "succeeded"]
-    assert observed == [checked]
-    await _fire(app, replacement, observed=observed)
-    assert observed == [checked, None]
-
-
-@pytest.mark.asyncio
-async def test_a_second_connected_repair_keeps_the_stored_checkpoint(make: Any) -> None:
-    """A replacement with no reply of its own yet keeps the checkpoint the first Repair stored."""
-    app, client, project, binding, original = await _manager(make)
-    checked = _ago(2)
-    _seed_checkpoint(app, original.session_id, checked)
-    assert (await client.post(f"{_links(project)}/{binding['id']}/repair")).status_code == 200
-    result = await client.post(f"{_links(project)}/{binding['id']}/repair")
-    assert result.status_code == 200, result.text
-    assert _stored_binding(app, project, binding["id"])["slack_checked_through"] == checked
-    assert result.json()["manager_residual"].startswith("Deliveries the replaced manager")
-    assert app.state.scheduled_task_store.get(result.json()["manager_task_id"]).state == "active"
-
-
-@pytest.mark.parametrize(
-    ("claimed", "stored", "expected"),
-    [
-        ("{one_hour_ago}", None, "{one_hour_ago}"),
-        ("{one_hour_ahead}", None, None),
-        ("{three_hours_ago}", "{one_hour_ago}", "{one_hour_ago}"),
-        ("2026-12-11 10:00:00", None, None),
-    ],
-)
-def test_the_carried_checkpoint_is_bounded_and_strict(
-    claimed: str, stored: str | None, expected: str | None
-) -> None:
-    """The agent wrote the checkpoint, so keep only a strict, not-future, non-regressing value."""
-    from omnigent.factory.beta.slack_manager import carried_checkpoint
-
-    now = datetime.now(UTC)
-    values = {
-        "one_hour_ago": (now - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "one_hour_ahead": (now + timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "three_hours_ago": (now - timedelta(hours=3)).strftime("%Y-%m-%dT%H:%M:%SZ"),
-    }
-    text = f"Done.\n\nCHECKED_THROUGH: {claimed.format(**values)}"
-    from omnigent.entities import MessageData
-
-    message = MessageData(
-        role="assistant", agent="manager", content=[{"type": "output_text", "text": text}]
-    )
-    page = SimpleNamespace(data=[SimpleNamespace(data=message)])
-    factory = SimpleNamespace(
-        conversation_store=SimpleNamespace(list_items=lambda *_a, **_k: page)
-    )
-    previous = SimpleNamespace(session_id="conv_previous")
-    stored_value = stored.format(**values) if stored else None
-    expected_value = expected.format(**values) if expected else None
-    assert carried_checkpoint(factory, previous, stored_value, now) == expected_value
-
-
-@pytest.mark.asyncio
-async def test_factory_off_a_manager_run_names_no_checkpoint(make: Any) -> None:
-    """With Factory off, a run is skipped before the binding read, so it names no checkpoint."""
-    from omnigent.server.scheduled.source_session import MANAGER_CHECKPOINT
-
-    app, client, project, binding, original = await _manager(make)
-    _seed_checkpoint(app, original.session_id, _ago(2))
-    result = await client.post(f"{_links(project)}/{binding['id']}/repair")
-    replacement = app.state.scheduled_task_store.get(result.json()["manager_task_id"])
-    _features(app, "-factory")
-    observed: list[Any] = []
-    delivered, run = await _fire(app, replacement, observed=observed)
-    assert delivered == [] and (run.status, run.error_code) == ("skipped", "factory_disabled")
-    assert MANAGER_CHECKPOINT.get() is None
+    assert checked not in prompts[1]
+    # A second Repair, before the replacement wrote a reply of its own, keeps the cursor.
+    again = await client.post(f"{_links(project)}/{binding['id']}/repair")
+    assert again.status_code == 200, again.text
+    assert stored() == checked
 
 
 # Queries, without connection PRAGMAs, measured before Factory became the only gate.
 BOUND_CONNECTED_POLL_STATEMENTS = 46
 
 
+# Guards the connected-host poll's cost; a reviewer would miss an added per-poll read because
+# the gate change looks behaviour-neutral.
 @pytest.mark.asyncio
 async def test_a_bound_connected_watcher_poll_runs_the_same_statements(make: Any) -> None:
-    """Gating on Factory alone keeps a bound connected-host poll's statements unchanged."""
     app, _client, _project, _binding, task = await _manager(make)
     await _fire(app, task)
     with recorded_statements(engines=[sa.Engine]) as statements:

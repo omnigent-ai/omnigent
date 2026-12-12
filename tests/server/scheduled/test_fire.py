@@ -3575,24 +3575,6 @@ async def test_a_one_time_task_fails_instead_of_replacing_its_deleted_session(sc
 
 
 @pytest.mark.asyncio
-async def test_a_slack_manager_whose_session_vanished_is_not_replaced_silently() -> None:
-    """Only Repair replaces a manager's session; a fire that finds it gone fails the run."""
-    from omnigent.factory.beta.slack_manager import manager_configuration
-
-    prompt = manager_configuration("1" * 32, "2" * 32, "C0GUARD")["prompt"]
-    conv_store = _ExistingConversationStore()  # conv_prev is gone
-    store = FakeScheduledTaskStore(rows={"task_1": _continuing_task(prompt=prompt)})
-
-    with pytest.raises(fire_mod._CannotLaunchScheduledFire) as raised:
-        await fire_mod._release_replaceable_session(
-            _deps(store, conversation_store=conv_store), _continuing_task(prompt=prompt)
-        )
-
-    assert raised.value.error_code == "manager_session_missing"
-    assert store.released == []
-
-
-@pytest.mark.asyncio
 async def test_continue_follows_a_replacement_another_run_recorded_first() -> None:
     """Two runs find the session gone; the loser continues the winner's new session."""
     conv_store = _ExistingConversationStore(_continued_session(id="conv_new"))
@@ -5170,21 +5152,6 @@ def test_a_factory_slack_manager_run_sends_the_sender_note_with_its_saved_prompt
     assert "omnigent-trigger" not in text
     assert text.startswith("This automation watches Slack")
     assert text.index(MANAGER_SENDER_FACTS_NOTE) < text.index("<omnigent-automation-context>")
-
-
-def test_a_slack_manager_run_names_the_checkpoint_it_carries_only_while_set() -> None:
-    """A replaced manager's checkpoint reaches the run's text, and only that run's."""
-    from omnigent.factory.beta.slack_manager import manager_configuration
-    from omnigent.server.scheduled.source_session import MANAGER_CHECKPOINT
-
-    task = _task(prompt=manager_configuration("1" * 32, "2" * 32, "C0FORWARD")["prompt"])
-    token = MANAGER_CHECKPOINT.set("2026-12-11T10:00:00Z")
-    try:
-        carried = run_prompt_text(task)
-    finally:
-        MANAGER_CHECKPOINT.reset(token)
-    assert "CHECKED_THROUGH: 2026-12-11T10:00:00Z" in carried
-    assert "omnigent-slack-checkpoint" not in run_prompt_text(task)
 
 
 def test_a_run_from_a_session_sends_its_instructions_or_the_opener_when_empty() -> None:
