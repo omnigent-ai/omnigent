@@ -30,15 +30,16 @@ Resolution order for the config path:
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import warnings
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path, PurePath
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import yaml
 
@@ -55,6 +56,9 @@ SESSION_TITLE_INSTRUCTIONS_KEY = "session_title_instructions"
 RESTRICT_TO_AGENT_NAMES_KEY = "restrict_to_agent_names"
 #: Agent name a fresh New Chat starts on, e.g. ``"polly"``.
 DEFAULT_AGENT_NAME_KEY = "default_agent_name"
+#: Canonical harness ids permitted for session creation. Absent/``None`` is
+#: unrestricted; an empty list fails closed and permits no harnesses.
+ALLOWED_HARNESSES_KEY = "allowed_harnesses"
 SESSION_TITLE_INSTRUCTIONS_MAX_CHARS = 4_000
 
 
@@ -454,6 +458,170 @@ def filesystem_attachment_policy() -> FilesystemAttachmentPolicy:
     return parse_filesystem_attachment_policy(
         load_server_config().get("filesystem_attachment_allowed_extensions")
     )
+
+
+def _normalize_harness_id(harness: str) -> str:
+    """Map aliases and executor-type spellings (e.g. ``claude_sdk``) to dispatch harness id."""
+    from omnigent.harness_aliases import canonicalize_harness
+    from omnigent.onboarding.provider_config import _EXECUTOR_TYPE_HARNESS_ALIASES
+
+    canonical = canonicalize_harness(harness) or harness
+    return _EXECUTOR_TYPE_HARNESS_ALIASES.get(canonical, canonical)
+
+
+def parse_allowed_harnesses(raw: object) -> frozenset[str] | None:
+    """Normalize a configured ``allowed_harnesses`` value.
+
+    ``None`` means unrestricted. An empty collection fails closed (allows no
+    harnesses). Any malformed non-``None`` value also fails closed rather than
+    silently opening every harness.
+
+    :param raw: ``None`` or an iterable of harness ids, e.g.
+        ``["claude-native", "codex-native"]``.
+    :returns: Canonicalized ``frozenset`` of allowed harness ids, or ``None``
+        when unrestricted.
+    """
+    if raw is None:
+        return None
+    if isinstance(raw, (str, bytes, Mapping)) or not isinstance(raw, Iterable):
+        logger.warning(
+            "allowed_harnesses=%r is not a collection of harness ids; failing closed",
+            raw,
+        )
+        return frozenset()
+
+    allowed: set[str] = set()
+    for entry in raw:
+        if not isinstance(entry, str) or not entry.strip():
+            logger.warning(
+                "allowed_harnesses entry %r is not a non-empty string; failing closed",
+                entry,
+            )
+            return frozenset()
+        allowed.add(_normalize_harness_id(entry.strip()))
+    return frozenset(allowed)
+
+
+_RESOLVED_ALLOWED_HARNESSES_SENTINEL = object()
+
+
+def resolve_allowed_harnesses_from_state(state: Any) -> frozenset[str] | None:
+    """Return the active harness allowlist from an ``app.state`` object, or ``None``.
+
+    Fails closed (returns an empty ``frozenset``) if the configured resolver
+    raises an error.
+    """
+    getter = getattr(state, "allowed_harnesses", None)
+    if getter is None:
+        return None
+    try:
+        resolved = getter()
+    except Exception:
+        logger.exception("allowed_harnesses resolver failed; failing closed")
+        return frozenset()
+    if resolved is None or isinstance(resolved, frozenset):
+        return resolved
+    return parse_allowed_harnesses(resolved)
+
+
+def resolve_allowed_harnesses(request: Any) -> frozenset[str] | None:
+    """Return the active harness allowlist for *request*, or ``None`` if unrestricted.
+
+    Caches the resolved policy on ``request.state`` so a dynamic callable is
+    evaluated at most once per request, and fails closed on error.
+    """
+    req_state = getattr(request, "state", None)
+    if req_state is not None:
+        cached = getattr(
+            req_state, "_resolved_allowed_harnesses", _RESOLVED_ALLOWED_HARNESSES_SENTINEL
+        )
+        if cached is not _RESOLVED_ALLOWED_HARNESSES_SENTINEL:
+            return cast("frozenset[str] | None", cached)
+    app = getattr(request, "app", None)
+    resolved = resolve_allowed_harnesses_from_state(getattr(app, "state", None))
+    if req_state is not None:
+        with contextlib.suppress(Exception):
+            req_state._resolved_allowed_harnesses = resolved
+    return resolved
+
+
+def filter_allowed_harnesses(request: Any, candidates: Iterable[str]) -> tuple[str, ...]:
+    """Filter *candidates* to those permitted by *request*'s harness allowlist."""
+    allowed = resolve_allowed_harnesses(request)
+    if allowed is None:
+        return tuple(candidates)
+
+    return tuple(
+        candidate for candidate in candidates if _normalize_harness_id(candidate) in allowed
+    )
+
+
+def effective_spec_harness(spec: Any, root_spec: Any | None = None) -> str | None:
+    """Resolve a spec head's effective harness matching ``_resolve_harness_impl`` fallback.
+
+    Order: head ``executor.config.harness`` -> root ``executor.config.harness`` ->
+    head ``_spec_harness(spec)`` (executor type).
+    """
+    from omnigent.server.routes._sessions.helpers import _spec_harness
+
+    node_cfg = getattr(getattr(spec, "executor", None), "config", None)
+    if isinstance(node_cfg, dict) and node_cfg.get("harness"):
+        return str(node_cfg["harness"])
+    if root_spec is not None and root_spec is not spec:
+        root_cfg = getattr(getattr(root_spec, "executor", None), "config", None)
+        if isinstance(root_cfg, dict) and root_cfg.get("harness"):
+            return str(root_cfg["harness"])
+    return _spec_harness(spec)
+
+
+def require_harness_in_allowlist(allowed: frozenset[str] | None, harness: str | None) -> None:
+    """Raise HTTP 400 if *harness* is not permitted by *allowed*.
+
+    A missing/unresolvable *harness* fails closed when an allowlist is active.
+    """
+    if allowed is None:
+        return
+    from omnigent.errors import ErrorCode, OmnigentError
+
+    if not harness:
+        raise OmnigentError(
+            "Cannot determine session harness to verify against the server's harness allowlist",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    canonical = _normalize_harness_id(harness)
+    if canonical not in allowed:
+        permitted = ", ".join(sorted(allowed)) if allowed else "none"
+        raise OmnigentError(
+            f"Harness {canonical!r} is not allowed on this server (allowed: {permitted})",
+            code=ErrorCode.INVALID_INPUT,
+        )
+
+
+def require_wrapper_label_allowed(
+    allowed: frozenset[str] | None,
+    labels: Mapping[str, str] | None,
+) -> None:
+    """Enforce *allowed* against a caller- or session-supplied ``omnigent.wrapper`` label.
+
+    Native terminal initialization selects a native CLI runtime from
+    ``omnigent.wrapper`` ahead of the agent spec, so any wrapper label that maps
+    to a native coding agent must also satisfy the active harness allowlist.
+    """
+    if allowed is None or not labels:
+        return
+    wrapper = labels.get("omnigent.wrapper")
+    if not wrapper:
+        return
+    from omnigent.native.native_coding_agents import native_coding_agent_for_wrapper_label
+
+    native_agent = native_coding_agent_for_wrapper_label(wrapper)
+    if native_agent is not None:
+        require_harness_in_allowlist(allowed, native_agent.harness)
+
+
+def require_harness_allowed(request: Any, harness: str | None) -> None:
+    """Raise HTTP 400 if *harness* is not permitted by *request*'s allowlist."""
+    require_harness_in_allowlist(resolve_allowed_harnesses(request), harness)
 
 
 def _branding_section(config: Mapping[str, Any]) -> Mapping[str, Any]:
