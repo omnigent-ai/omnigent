@@ -3447,6 +3447,7 @@ def _preaccept_settings_bypass(
         if not value or Path(value) != settings_path:
             return False
 
+    from omnigent.harnesses.claude_native.caller_settings import _read_caller_settings
     from omnigent.mcp_disabled_servers import McpStrictModeError, _claude_inherited_settings_paths
     from omnigent.onboarding import ambient
 
@@ -3464,7 +3465,7 @@ def _preaccept_settings_bypass(
         if managed_drop_in and path.name.startswith("."):
             continue
         try:
-            payload = json.loads(path.read_text(encoding="utf-8"))
+            payload = json.loads(_read_caller_settings(path))
         except FileNotFoundError:
             continue
         except (OSError, ValueError, RecursionError):
