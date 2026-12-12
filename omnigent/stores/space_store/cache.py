@@ -172,11 +172,16 @@ class SpaceCache:
                 return
             if key in self._entries:
                 self._evict(key)
-            space_order = self._space_entries.setdefault(space, OrderedDict())
-            while self._space_bytes.get(space, 0) + size > self._per_space_bytes and space_order:
-                self._evict(next(iter(space_order)))
+            # Evict first, then look the space's index up again: evicting its last entry
+            # unregisters the index, and an insert must land in the one that is registered.
+            while self._space_bytes.get(space, 0) + size > self._per_space_bytes:
+                order = self._space_entries.get(space)
+                if not order:
+                    break
+                self._evict(next(iter(order)))
             while self._bytes + size > self._max_bytes and self._entries:
                 self._evict(next(iter(self._entries)))
+            space_order = self._space_entries.setdefault(space, OrderedDict())
             self._entries[key] = (size, value)
             space_order[key] = size
             self._bytes += size

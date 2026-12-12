@@ -486,3 +486,80 @@ async def test_losing_ownership_drops_the_space_from_the_owner_cache(
         owner.notify_lost(space["id"])
 
     assert dropped == [space["id"]]
+
+
+async def test_a_conditionally_deleted_draft_is_not_served_from_the_owner_cache(
+    stores: SimpleNamespace, tmp_path: Path
+) -> None:
+    owner = _Ownership(True)
+    transport = httpx.ASGITransport(
+        app=_app(stores, tmp_path, features="spaces,space_owner_cache", ownership=owner)
+    )
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        created = await client.post("/v1/spaces", json={"name": "Draft"}, headers=_as(ALICE))
+        space_id = created.json()["id"]
+        warm = await client.get(f"/v1/spaces/{space_id}", headers=_as(ALICE))
+        deleted = await client.delete(f"/v1/spaces/{space_id}?if_unbuilt=true", headers=_as(ALICE))
+        after = await client.get(f"/v1/spaces/{space_id}", headers=_as(ALICE))
+
+    assert warm.status_code == 200
+    assert deleted.json()["deleted"] is True
+    assert after.status_code == 404
+
+
+async def test_an_old_catch_up_does_not_end_a_newer_acquisitions_grace_period(
+    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+
+    from omnigent.spaces import changes as changes_module
+    from omnigent.stores.space_store import cache as cache_module
+
+    real_monotonic = time.monotonic
+    offset = [0.0]
+    monkeypatch.setattr(time, "monotonic", lambda: real_monotonic() + offset[0])
+    owner = _Ownership(True)
+    transport = httpx.ASGITransport(
+        app=_app(stores, tmp_path, features="spaces,space_owner_cache", ownership=owner)
+    )
+    cached: list[str] = []
+    original_files = cache_module.SpaceCache.files
+
+    def spy(self, inner, space_id, scope):  # type: ignore[no-untyped-def]
+        cached.append(space_id)
+        return original_files(self, inner, space_id, scope)
+
+    monkeypatch.setattr(cache_module.SpaceCache, "files", spy)
+    reading = threading.Event()
+    release = threading.Event()
+    original_read = changes_module.ChangeLog.read
+
+    def held_read(self, after):  # type: ignore[no-untyped-def]
+        if not reading.is_set():
+            reading.set()
+            release.wait(10)
+        return original_read(self, after)
+
+    monkeypatch.setattr(changes_module.ChangeLog, "read", held_read)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        space = await _published(client)
+        owner.notify_acquired(space["id"])
+        offset[0] += 46
+        catching = asyncio.create_task(
+            client.post(
+                f"/v1/spaces/{space['id']}/rpc", json=_rpc(space, "list"), headers=_as(ALICE)
+            )
+        )
+        while not reading.is_set():
+            await asyncio.sleep(0.01)
+        # The space is lost and taken again while the first catch-up is still reading.
+        owner.notify_lost(space["id"])
+        owner.notify_acquired(space["id"])
+        release.set()
+        await catching
+        cached.clear()
+        await client.post(
+            f"/v1/spaces/{space['id']}/rpc", json=_rpc(space, "list"), headers=_as(ALICE)
+        )
+
+    assert cached == []  # the new acquisition is still inside its own grace period
