@@ -80,6 +80,9 @@ emit these input-delivery events.
 - `skipped_without_native_record`: an older unmatched input was saved with a
   missing-message error. The row includes the saved message and error IDs,
   the later `matched_item_id` and `matched_pending_id`, and `match_method`.
+- `accepted_without_native_record`: as above, but the input's own native turn
+  completed on a harness that confirms acceptance before completing (Claude or
+  Codex), so the message is saved without the missing-message error.
 - `prior_fifo_match_uncertain`: an earlier FIFO attribution prevents treating
   this older input as definitely missing.
 - `user_interrupted`: the person pressed Stop while this input was queued.
