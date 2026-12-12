@@ -68,6 +68,8 @@ _OWNER_SEGMENT_SIZE = 1000
 _EXCLUSIVE_WAIT_S = 5
 # Lock files behind SpaceFiles.exclusive; two names in one stripe just wait for each other.
 _LOCK_STRIPES = 1024
+# Directories with more children than this have no fingerprint, so they are never cached.
+_FINGERPRINT_MAX_CHILDREN = 4096
 # The stripe lock files each thread holds, with how deeply.
 _HELD_STRIPES = threading.local()
 # A page cursor: the segment, and the last space ID read in it (none: start of the segment).
@@ -329,13 +331,15 @@ class LocalSpaceFiles(SpaceFiles):
         # Names, inodes, mtimes and sizes of the direct children: an overwrite in place or by
         # rename changes one of them.
         target = self._resolve(path)
+        children: list[tuple[str, int, int, int]] = []
         try:
             with os.scandir(target) as entries:
-                children = [
-                    (entry.name, stat.st_ino, stat.st_mtime_ns, stat.st_size)
-                    for entry in entries
-                    for stat in (entry.stat(follow_symlinks=False),)
-                ]
+                for entry in entries:
+                    if len(children) >= _FINGERPRINT_MAX_CHILDREN:
+                        # Too large to recheck cheaply; the caller reads the store instead.
+                        return None
+                    stat = entry.stat(follow_symlinks=False)
+                    children.append((entry.name, stat.st_ino, stat.st_mtime_ns, stat.st_size))
         except (FileNotFoundError, NotADirectoryError):
             raise NotFound("Space directory not found") from None
         return tuple(sorted(children))

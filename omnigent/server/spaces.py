@@ -19,6 +19,7 @@ import contextlib
 import json
 import time
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
@@ -223,8 +224,23 @@ async def _body(request: Request, limit: int = MAX_HTTP_BODY_BYTES) -> dict:
     return value
 
 
-def _no_owner_gate(request: Request, space_id: str | None) -> SpaceCache | None:  # noqa: ARG001
-    return None
+@dataclass(frozen=True)
+class _OwnerDecision:
+    """How a space request meets the owner cache.
+
+    :param cache: The cache the request may read and write through; ``None`` reads the store.
+    :param drop: Drops the space's cached state, to run off the loop before the request; ``None``
+        when there is none to drop.
+    :param routing_key: The key to name in a ``wrong_replica`` refusal, or ``None`` to serve.
+    """
+
+    cache: SpaceCache | None = None
+    drop: Callable[[str], None] | None = None
+    routing_key: str | None = None
+
+
+def _no_owner_gate(request: Request, space_id: str | None) -> _OwnerDecision:  # noqa: ARG001
+    return _OwnerDecision()
 
 
 class _SpaceRoute(APIRoute):
@@ -235,7 +251,7 @@ class _SpaceRoute(APIRoute):
     :func:`_space_route_class`).
     """
 
-    _owner_gate: Callable[[Request, str | None], SpaceCache | None] = staticmethod(_no_owner_gate)
+    _owner_gate: Callable[[Request, str | None], _OwnerDecision] = staticmethod(_no_owner_gate)
 
     def get_route_handler(self) -> Callable[[Request], Any]:
         original = super().get_route_handler()
@@ -246,7 +262,18 @@ class _SpaceRoute(APIRoute):
             space_id = request.path_params.get("app_id") or request.path_params.get("space_id")
             note(space_caller=_caller(request), space_id=space_id)
             try:
-                request.state.space_owner_cache = self._owner_gate(request, space_id)
+                decision = self._owner_gate(request, space_id)
+                if decision.drop is not None and space_id is not None:
+                    # Off the loop: the drop waits for the cache lock, which workers hold.
+                    await asyncio.to_thread(decision.drop, space_id)
+                if decision.routing_key is not None:
+                    raise SpaceError(
+                        "wrong_replica",
+                        "This space is served by another replica; retry with its routing key",
+                        400,
+                        details={"routing_key": decision.routing_key},
+                    )
+                request.state.space_owner_cache = decision.cache
                 response = await original(request)
             except _SPACE_ERRORS as exc:
                 return space_failure(exc, getattr(request.state, "space_request_id", None))
@@ -269,7 +296,7 @@ class _SpaceRoute(APIRoute):
         return guarded
 
 
-def _space_route_class(owner_gate: Callable[[Request, str | None], SpaceCache | None]) -> type:
+def _space_route_class(owner_gate: Callable[[Request, str | None], _OwnerDecision]) -> type:
     """A route class whose space routes pass through *owner_gate*."""
 
     class _Routed(_SpaceRoute):
@@ -360,23 +387,25 @@ def create_spaces_router(
     owner_cache = SpaceCache()
     ownership.on_lost(owner_cache.drop_space)
 
-    def _owner_gate(request: Request, space_id: str | None) -> SpaceCache | None:
-        """The owner cache for a space request, or ``None``.
+    def _owner_gate(request: Request, space_id: str | None) -> _OwnerDecision:
+        """How a space request meets the owner cache.
 
-        Refuses with ``wrong_replica`` when another process owns the space. Off, it does nothing.
+        Off, this makes no ownership call and reads one dictionary entry, so the off path adds no
+        load. A space whose state was cached before the cache went off, or before ownership
+        became unknown, is dropped first, so no later read trusts state from before a write this
+        process made uncached.
         """
-        if space_id is None or not space_owner_cache_enabled(request.app.state):
-            return None
+        if space_id is None:
+            return _OwnerDecision()
+        dropping = owner_cache.drop_space if owner_cache.holds(space_id) else None
+        if not space_owner_cache_enabled(request.app.state):
+            return _OwnerDecision(drop=dropping)
         owns = ownership.owns(space_id)
         if owns is False:
-            owner_cache.drop_space(space_id)
-            raise SpaceError(
-                "wrong_replica",
-                "This space is served by another replica; retry with its routing key",
-                400,
-                details={"routing_key": _routing_key(space_id)},
-            )
-        return owner_cache if owns is True else None
+            return _OwnerDecision(drop=owner_cache.drop_space, routing_key=_routing_key(space_id))
+        if owns is True:
+            return _OwnerDecision(cache=owner_cache)
+        return _OwnerDecision(drop=dropping)
 
     def _routing_key(space_id: str) -> str:
         return ownership.routing_key(current_workspace_id(), space_id)

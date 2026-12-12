@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import threading
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -251,26 +252,33 @@ def test_scopes_and_spaces_never_share_cached_files(
     assert other_space.read_json("data/cards/one.json") == {"owner": "shared"}
 
 
+def _one_entry_bytes(scope: LocalSpaceFiles, clock: Clock, path: str) -> int:
+    probe = _cache(clock)
+    probe.files(CountingFiles(scope), SPACE, SHARED).read_json(path)
+    return probe.cached_bytes()
+
+
 def test_the_least_recently_used_file_is_evicted_first(
     scope: LocalSpaceFiles, clock: Clock
 ) -> None:
     for name in ("a", "b", "c"):
         _write(scope, f"data/cards/{name}.json", {"name": name, "pad": "x" * 100})
+    unit = _one_entry_bytes(scope, clock, "data/cards/a.json")
     counting = CountingFiles(scope)
-    # Two of these entries fit in the budget, three do not.
-    cache = _cache(clock, max_bytes=500, per_space_bytes=500)
+    # Two entries fit in the budget; a third does not.
+    cache = _cache(clock, max_bytes=2 * unit + 1, per_space_bytes=10 * unit)
     files = cache.files(counting, SPACE, SHARED)
 
     files.read_json("data/cards/a.json")
     files.read_json("data/cards/b.json")
-    files.read_json("data/cards/a.json")  # a is now the most recently used
-    files.read_json("data/cards/c.json")  # evicts b
+    assert files.read_json("data/cards/a.json") == {"name": "a", "pad": "x" * 100}  # a is newest
+    assert files.read_json("data/cards/c.json") == {"name": "c", "pad": "x" * 100}  # evicts b
+    assert cache.cached_bytes() <= 2 * unit + 1
 
-    assert cache.cached_bytes() <= 500
     reads = counting.reads
-    files.read_json("data/cards/a.json")
+    assert files.read_json("data/cards/a.json")["name"] == "a"
     assert counting.reads == reads
-    files.read_json("data/cards/b.json")
+    assert files.read_json("data/cards/b.json")["name"] == "b"
     assert counting.reads == reads + 1
 
 
@@ -279,18 +287,19 @@ def test_one_space_over_its_share_evicts_only_its_own_files(
 ) -> None:
     for name in ("a", "b", "c"):
         _write(scope, f"data/cards/{name}.json", {"name": name, "pad": "x" * 200})
-    cache = _cache(clock, max_bytes=10_000, per_space_bytes=500)
+    unit = _one_entry_bytes(scope, clock, "data/cards/a.json")
+    cache = _cache(clock, max_bytes=10 * unit, per_space_bytes=2 * unit + 1)
     big = cache.files(CountingFiles(scope), SPACE, SHARED)
-    small = cache.files(CountingFiles(scope), "b" * 32, SHARED)
+    small_space = "b" * 32
+    small = cache.files(CountingFiles(scope), small_space, SHARED)
     small.read_json("data/cards/a.json")
 
-    big.read_json("data/cards/a.json")
-    big.read_json("data/cards/b.json")
-    big.read_json("data/cards/c.json")
+    for name in ("a", "b", "c"):
+        assert big.read_json(f"data/cards/{name}.json")["name"] == name
 
     counting = CountingFiles(scope)
-    other = cache.files(counting, "b" * 32, SHARED)
-    other.read_json("data/cards/a.json")
+    other = cache.files(counting, small_space, SHARED)
+    assert other.read_json("data/cards/a.json")["name"] == "a"
     assert counting.reads == 0
 
 
@@ -342,29 +351,38 @@ def test_group_commit_runs_each_operation_and_returns_its_own_result() -> None:
 
 
 def test_group_commit_fails_only_the_caller_whose_operation_failed() -> None:
-    commit = GroupCommit(linger_seconds=0.05)
-    outcomes: dict[str, str] = {}
-    gate = threading.Barrier(3, timeout=10)
+    commit = GroupCommit(linger_seconds=0.2)
+    started = threading.Event()
+    release = threading.Event()
 
-    def good(name: str) -> None:
-        gate.wait()
-        outcomes[name] = commit.run(lambda: name)
+    def holds_the_flush() -> None:
+        started.set()
+        release.wait(10)
+
+    holder = threading.Thread(target=commit.run, args=(holds_the_flush,))
+    holder.start()
+    assert started.wait(10)
+
+    outcomes: dict[str, str] = {}
 
     def taken() -> None:
         raise Conflict("taken")
 
-    def bad() -> None:
-        gate.wait()
+    def submit(name: str, operation: Callable[[], str]) -> None:
         try:
-            commit.run(taken)
+            outcomes[name] = commit.run(operation)
         except Conflict:
-            outcomes["bad"] = "conflict"
+            outcomes[name] = "conflict"
 
-    threads = [threading.Thread(target=good, args=("one",)), threading.Thread(target=bad)]
-    threads.append(threading.Thread(target=good, args=("two",)))
-    for thread in threads:
-        thread.start()
-    for thread in threads:
+    writers = [
+        threading.Thread(target=submit, args=("one", lambda: "one")),
+        threading.Thread(target=submit, args=("bad", taken)),
+        threading.Thread(target=submit, args=("two", lambda: "two")),
+    ]
+    for writer in writers:
+        writer.start()
+    release.set()
+    for thread in [holder, *writers]:
         thread.join(timeout=10)
 
     assert outcomes == {"one": "one", "two": "two", "bad": "conflict"}
@@ -403,3 +421,81 @@ def test_writes_that_arrive_during_a_flush_share_the_next_one_and_run_together()
         thread.join(timeout=10)
 
     assert sorted(results) == ["a", "b"]
+
+
+class Interleaved(CountingFiles):
+    """Lets a test order a reader's listing against a writer's cache update.
+
+    The reader thread pauses after the store has answered its listing. The thread named "writer"
+    pauses inside its own fingerprint call, which runs after its create and its invalidation.
+    """
+
+    def __init__(self, inner: SpaceFiles) -> None:
+        super().__init__(inner)
+        self.pause_reader = False
+        self.reader_paused = threading.Event()
+        self.reader_resume = threading.Event()
+        self.pause_writer = False
+        self.writer_paused = threading.Event()
+        self.writer_resume = threading.Event()
+
+    def list_paths(self, path: str) -> list[str]:
+        names = super().list_paths(path)
+        if self.pause_reader:
+            self.pause_reader = False
+            self.reader_paused.set()
+            self.reader_resume.wait(10)
+        return names
+
+    def fingerprint(self, path: str) -> object | None:
+        if self.pause_writer and threading.current_thread().name == "writer":
+            self.pause_writer = False
+            self.writer_paused.set()
+            self.writer_resume.wait(10)
+        return super().fingerprint(path)
+
+
+def test_a_slow_listing_cannot_restore_state_a_write_has_superseded(
+    scope: LocalSpaceFiles, clock: Clock
+) -> None:
+    _write(scope, "data/cards/one.json", {"title": "Ship"})
+    interleaved = Interleaved(scope)
+    files = _cache(clock).files(interleaved, SPACE, SHARED)
+    interleaved.pause_reader = True
+    interleaved.pause_writer = True
+    answers: list[list[str]] = []
+    reader = threading.Thread(target=lambda: answers.append(files.list_paths("data/cards")))
+    reader.start()
+    assert interleaved.reader_paused.wait(10)
+    # The reader holds ["one.json"]. The writer creates and invalidates, then pauses.
+    writer = threading.Thread(
+        name="writer",
+        target=files.create_json,
+        args=("data/cards/two.json", {"title": "Next"}),
+    )
+    writer.start()
+    assert interleaved.writer_paused.wait(10)
+
+    # The reader's fill lands between the writer's invalidation and the writer's own cache update.
+    interleaved.reader_resume.set()
+    reader.join(10)
+    interleaved.writer_resume.set()
+    writer.join(10)
+
+    assert files.list_paths("data/cards") == ["one.json", "two.json"]
+
+
+def test_a_listing_too_large_to_fingerprint_is_read_from_the_store_every_time(
+    scope: LocalSpaceFiles, clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import omnigent.stores.space_store.local as local_module
+
+    monkeypatch.setattr(local_module, "_FINGERPRINT_MAX_CHILDREN", 2)
+    for name in ("a", "b", "c"):
+        _write(scope, f"data/cards/{name}.json", {"name": name})
+    counting = CountingFiles(scope)
+    files = _cache(clock).files(counting, SPACE, SHARED)
+
+    assert files.read_json("data/cards/a.json") == {"name": "a"}
+    assert files.read_json("data/cards/a.json") == {"name": "a"}
+    assert counting.reads == 2
