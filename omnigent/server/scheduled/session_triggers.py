@@ -710,6 +710,26 @@ def _is_event_automation_session(
     )
 
 
+def _continued_project(
+    wiring: _Wiring, task: ScheduledTask, cache: dict[str, str | None]
+) -> str | None:
+    """The project of the session *task* continues, or its root's; ``None`` if unfiled.
+
+    Such a task hears only that project's events, whatever its stored trigger says, so
+    a trigger written outside this server's checks can't reach past the session's project.
+    """
+    session_id = task.session_id
+    if task.session_mode != "continue" or session_id is None:
+        return None
+    if session_id not in cache:
+        conv = wiring.conversation_store.get_conversation(session_id)
+        root = None
+        if conv is not None and conv.project_id is None and _access_root_id(conv) != conv.id:
+            root = wiring.conversation_store.get_conversation(_access_root_id(conv))
+        cache[session_id] = _session_project(conv, root) if conv is not None else None
+    return cache[session_id]
+
+
 def _is_own_session(task: ScheduledTask, conversation: Conversation, root: Conversation) -> bool:
     """Whether the task created or continues the session, or the session's root."""
     return any(
@@ -744,11 +764,14 @@ def _record(event: SessionEvent, conversation: Conversation | None) -> None:
         listed, conv, root
     )
     now = int(time.time())
+    projects: dict[str, str | None] = {}
     for task, _config in matched:
         if not enabled():
             return
         try:
-            _record_for_task(wiring, task, event, conv, root, root_id, now, from_automation)
+            _record_for_task(
+                wiring, task, event, conv, root, root_id, now, from_automation, projects
+            )
         except Exception:
             # One task's failure (a store error, a bad row) must not cost later matches their run.
             _logger.exception(
@@ -768,9 +791,16 @@ def _record_for_task(
     root_id: str,
     now: int,
     from_automation: bool = False,
+    projects: dict[str, str | None] | None = None,
 ) -> None:
+    continued_projects: dict[str, str | None] = {} if projects is None else projects
+
     def matches(task: ScheduledTask, config: SessionTriggerConfig) -> bool:
         if event.type not in config.events or not config.matches(event.type, conv, root):
+            return False
+        # Checked on every try, so a task rebound to another session is checked again.
+        scope = _continued_project(wiring, task, continued_projects)
+        if scope is not None and _session_project(conv, root) != scope:
             return False
         if not config.include_own_sessions and (
             from_automation or _is_own_session(task, conv, root)
@@ -854,8 +884,14 @@ def _record_ticket(change: TicketActivityChange) -> None:
         listed, actor, actor_root
     )
 
+    projects: dict[str, str | None] = {}
+
     def matches(task: ScheduledTask, config: SessionTriggerConfig) -> bool:
         if not config.matches_ticket(event_type, ticket):
+            return False
+        # Checked on every try, so a task rebound to another session is checked again.
+        scope = _continued_project(wiring, task, projects)
+        if scope is not None and ticket.project_id != scope:
             return False
         if (
             not config.include_own_sessions
@@ -955,7 +991,7 @@ def _enrich_session_entry(
     conversation_store: ConversationStore,
     permission_store: PermissionStore | None,
     owner_user_id: str | None,
-    status_lookup: Callable[[str], str | None] | None,
+    status_lookup: Callable[[str, str | None], str | None] | None,
     conv_cache: dict[str, Conversation | None],
 ) -> dict[str, Any]:
     session_id = entry.get("session_id")
@@ -986,7 +1022,10 @@ def _enrich_session_entry(
             enriched[key] = value
     if conv.title:
         enriched["title"] = _clip(conv.title, _MAX_TITLE_CHARS)
-    live_status = status_lookup(session_id) if status_lookup is not None else None
+    # The stored status stands in when this replica's cache hasn't seen the session.
+    live_status = (
+        status_lookup(session_id, conv.live_status) if status_lookup is not None else None
+    )
     if live_status:
         enriched["status"] = live_status
     if conv.archived:
@@ -1001,7 +1040,8 @@ def _enrich_session_entry(
     if entry.get("type") == "input.requested":
         elicitation_id = entry.get("elicitation_id")
         if isinstance(elicitation_id, str):
-            pending = pending_elicitations.lookup(elicitation_id, conversation_id=session_id)
+            found = pending_elicitations.lookup(elicitation_id, conversation_id=session_id)
+            pending = found[1] if found is not None else None
             params = pending.get("params") if isinstance(pending, dict) else None
             msg = params.get("message") if isinstance(params, dict) else None
             if isinstance(msg, str) and msg.strip():
@@ -1127,7 +1167,7 @@ def render_event_prompt(
     trigger_key: str | None,
     *,
     owner_user_id: str | None,
-    status_lookup: Callable[[str], str | None] | None = None,
+    status_lookup: Callable[[str, str | None], str | None] | None = None,
 ) -> str:
     """Append the event a run's trigger key names to the task's prompt, as a JSON line.
 
@@ -1138,7 +1178,7 @@ def render_event_prompt(
     :param prompt: The task's saved prompt.
     :param trigger_key: The run's trigger key.
     :param owner_user_id: The task's owner, whose access bounds the details.
-    :param status_lookup: The live status of a session by ID, if known.
+    :param status_lookup: A session's live status from its ID and its stored status.
     :returns: The prompt, followed by the event.
     """
     event = event_from_trigger_key(trigger_key)
