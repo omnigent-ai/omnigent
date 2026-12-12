@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import pytest
@@ -550,6 +551,143 @@ def test_auth_command_still_valid_for_non_gemini_families() -> None:
     key = {"kind": "key", "openai": {"base_url": "https://x/v1", "auth_command": "mint-tok"}}
     key_entry = load_providers({"providers": {"k": key}})["k"]
     assert key_entry.families[OPENAI_FAMILY].auth_command == "mint-tok"
+
+
+def test_gateway_databricks_auth_is_structured_and_exclusive() -> None:
+    family = {
+        "base_url": "https://gateway.example.com/cyber/v1",
+        "auth": {
+            "type": "databricks",
+            "workspace_host": "https://workspace.example.com",
+            "profile": "security-profile",
+        },
+    }
+    entry = load_providers({"providers": {"cyber": {"kind": "gateway", "openai": family}}})[
+        "cyber"
+    ]
+
+    auth = entry.family(OPENAI_FAMILY).auth
+    assert auth is not None
+    assert auth.workspace_host == "https://workspace.example.com"
+    assert auth.profile == "security-profile"
+
+    from omnigent.onboarding.provider_config import describe_active_credential
+
+    credential = describe_active_credential(
+        {"providers": {"cyber": {"kind": "gateway", "default": "openai", "openai": family}}},
+        "codex",
+    )
+    assert credential is not None
+    assert credential.source == "Databricks profile: security-profile"
+
+    for conflicting_field in ("api_key", "api_key_ref", "auth_command"):
+        conflicting = dict(family)
+        conflicting[conflicting_field] = "secret"
+        with pytest.raises(OmnigentError, match="must set exactly one"):
+            load_providers({"providers": {"cyber": {"kind": "gateway", "openai": conflicting}}})
+
+    for kind in ("key", "local"):
+        with pytest.raises(OmnigentError, match="requires kind 'gateway'"):
+            load_providers({"providers": {"cyber": {"kind": kind, "openai": family}}})
+
+
+_TYPE_ERROR = "auth.type must be 'databricks'"
+_WORKSPACE_ERROR = "auth.workspace_host must be an HTTPS workspace origin"
+_PROFILE_ERROR = "auth.profile must be a Databricks profile name"
+
+
+@pytest.mark.parametrize(
+    "auth,diagnostic",
+    [
+        (
+            {"type": "other", "workspace_host": "https://workspace.example.com", "profile": "p"},
+            _TYPE_ERROR,
+        ),
+        (
+            {
+                "type": "databricks",
+                "workspace_host": "http://workspace.example.com",
+                "profile": "p",
+            },
+            _WORKSPACE_ERROR,
+        ),
+        (
+            {
+                "type": "databricks",
+                "workspace_host": "https://workspace.example.com:8443",
+                "profile": "p",
+            },
+            _WORKSPACE_ERROR,
+        ),
+        (
+            {
+                "type": "databricks",
+                "workspace_host": "https://workspace.example.com:0",
+                "profile": "p",
+            },
+            _WORKSPACE_ERROR,
+        ),
+        (
+            {
+                "type": "databricks",
+                "workspace_host": "https://workspace.example.com/path",
+                "profile": "p",
+            },
+            _WORKSPACE_ERROR,
+        ),
+        (
+            {
+                "type": "databricks",
+                "workspace_host": "https://@workspace.example.com",
+                "profile": "p",
+            },
+            _WORKSPACE_ERROR,
+        ),
+        (
+            {"type": "databricks", "workspace_host": "https://[workspace", "profile": "p"},
+            _WORKSPACE_ERROR,
+        ),
+        (
+            {
+                "type": "databricks",
+                "workspace_host": "https://workspace.example.com",
+                "profile": "",
+            },
+            _PROFILE_ERROR,
+        ),
+        (
+            {
+                "type": "databricks",
+                "workspace_host": "https://workspace.example.com",
+                "profile": "profile\nforged-log-line",
+            },
+            _PROFILE_ERROR,
+        ),
+        # Rejected here rather than when the token helper first runs.
+        (
+            {
+                "type": "databricks",
+                "workspace_host": "https://workspace.example.com",
+                "profile": "my profile",
+            },
+            _PROFILE_ERROR,
+        ),
+    ],
+)
+def test_gateway_databricks_auth_rejects_untrusted_shapes(
+    auth: dict[str, str], diagnostic: str
+) -> None:
+    with pytest.raises(OmnigentError, match=re.escape(diagnostic)):
+        load_providers(
+            {
+                "providers": {
+                    "cyber": {
+                        "kind": "gateway",
+                        "openai": {"base_url": "https://gateway.example.com/v1", "auth": auth},
+                    }
+                }
+            }
+        )
 
 
 def test_key_with_gemini_block_still_serves_gemini() -> None:

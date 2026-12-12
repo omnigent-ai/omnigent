@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import logging
 import socket
 import ssl
 import threading
@@ -23,6 +24,7 @@ from omnigent.inner.credential_proxy import (
     CODEX_GATEWAY_TOKEN_ENV,
     SYNTHETIC_CREDENTIAL_PREFIX,
     CredentialRewriteRule,
+    CredentialSourceUnavailable,
     RefreshingSecretProvider,
     prepare_credential_proxy_runtime,
 )
@@ -142,6 +144,44 @@ async def test_concurrent_credentials_share_resolution_without_exhausting_execut
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_credential_refresh_failure_logs_safe_recovery_guidance(
+    ca_paths: tuple[Path, Path, Path],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    def unavailable() -> str:
+        raise CredentialSourceUnavailable(
+            "raw provider failure with secret-token",
+            operator_hint=(
+                "Databricks profile 'workspace-profile' could not refresh authentication; "
+                "run `databricks auth login --profile workspace-profile` and retry."
+                "\nFORGED-LOG-LINE"
+            ),
+        )
+
+    rule = CredentialRewriteRule(
+        host="gateway.example.com",
+        scheme="bearer",
+        secret_provider=unavailable,
+    )
+    cert_path, key_path, _ = ca_paths
+    proxy = EgressProxy([], cert_path, key_path, credential_rewrites=[rule])
+
+    with caplog.at_level(logging.WARNING):
+        result = await proxy._rewrite_authorization_async(
+            method="POST",
+            host="gateway.example.com",
+            headers_raw=b"Host: gateway.example.com\r\nContent-Length: 0\r\n",
+        )
+
+    assert "databricks auth login --profile workspace-profile" in caplog.text
+    assert "secret-token" not in caplog.text
+    assert "\\nFORGED-LOG-LINE" in caplog.text
+    assert "\nFORGED-LOG-LINE" not in caplog.text
+    assert result.status_code == 502
+    assert result.error == "Credential source unavailable"
 
 
 @pytest.mark.asyncio

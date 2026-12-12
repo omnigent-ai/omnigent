@@ -472,6 +472,48 @@ def test_native_sandbox_resolution_protects_sources_before_proxy_startup(
         resolve_sandbox(spec, sandbox.write_roots[0])
 
 
+def test_worker_resolution_protects_databricks_profile_credentials(
+    tmp_path: Path, sandbox: SandboxPolicy, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    (home / ".databricks").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    sandbox.credential_proxy = CredentialProxySpec(
+        entries=[
+            CredentialProxyEntry(
+                host="gateway.example.com",
+                scheme="bearer",
+                source=CredentialSourceSpec(
+                    kind="databricks_profile",
+                    databricks_profile="security-profile",
+                    workspace_host="https://workspace.example.com",
+                ),
+                inject_env=["OMNIGENT_CODEX_GATEWAY_TOKEN"],
+            )
+        ]
+    )
+    backend = Mock(resolve=Mock(return_value=sandbox))
+    monkeypatch.setattr("omnigent.inner.sandbox._get_backend", lambda name: backend)
+    spec = OSEnvSpec(sandbox=OSEnvSandboxSpec(type="linux_bwrap"))
+
+    policy = resolve_sandbox(spec, sandbox.write_roots[0])
+
+    # Registered paths stay denied even when a broader runtime mount covers them.
+    assert policy.credential_source_paths == [
+        (home / ".databrickscfg").resolve(),
+        (home / ".databricks").resolve(),
+        (home / ".config" / "databricks-sdk-py").resolve(),
+    ]
+    for grant in (
+        home / ".databricks" / "token-cache.json",
+        home / ".config" / "databricks-sdk-py" / "oauth",
+    ):
+        sandbox.credential_source_paths = None
+        sandbox.read_roots = [grant]
+        with pytest.raises(ValueError, match="protected credential paths"):
+            resolve_sandbox(spec, sandbox.write_roots[0])
+
+
 @pytest.mark.parametrize("phase", ["headers", "body"])
 def test_socket_deadline_bounds_dribbling_response(
     short_tmp_parent: Path, sandbox: SandboxPolicy, monkeypatch: pytest.MonkeyPatch, phase: str

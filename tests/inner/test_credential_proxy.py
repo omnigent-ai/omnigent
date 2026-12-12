@@ -10,17 +10,25 @@ injection through a real sandbox + proxy is covered in
 
 from __future__ import annotations
 
+import base64
+import json
 import os
 import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
 
 from omnigent.errors import OmnigentError
 from omnigent.inner.credential_proxy import (
+    CODEX_GATEWAY_TOKEN_ENV,
     SYNTHETIC_CREDENTIAL_PREFIX,
     CredentialProxyRuntime,
+    CredentialSourceUnavailable,
     DatabricksProfileTokenProvider,
+    _CachedProfileToken,
     _prepare_databricks_runtime,
     prepare_credential_proxy_runtime,
 )
@@ -31,6 +39,8 @@ from omnigent.inner.datamodel import (
     DatabricksProfileBinding,
     DatabricksProxySpec,
 )
+from omnigent.inner.model_auth import ProviderAuthRequired
+from omnigent.inner.sandbox import SandboxPolicy
 
 
 def _bearer_entry(
@@ -395,3 +405,224 @@ def test_databricks_runtime_rejects_same_host_profiles() -> None:
 
     with pytest.raises(OmnigentError, match="resolve to workspace host"):
         _prepare_databricks_runtime(spec, CredentialProxyRuntime(), provider_factory=factory)
+
+
+def _managed_gateway_spec(
+    workspace_host: str = "https://workspace.example.com",
+) -> CredentialProxySpec:
+    source = CredentialSourceSpec(
+        kind="databricks_profile",
+        databricks_profile="security-profile",
+        workspace_host=workspace_host,
+    )
+    return CredentialProxySpec(
+        entries=[
+            _bearer_entry("gateway.example.com", env_var=CODEX_GATEWAY_TOKEN_ENV, source=source)
+        ]
+    )
+
+
+def _worker_policy(tmp_path: Path) -> SandboxPolicy:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir(exist_ok=True)
+    return SandboxPolicy("linux_bwrap", True, [], [workspace], [], False)
+
+
+def _jwt(expires_at: float) -> str:
+    payload = base64.urlsafe_b64encode(json.dumps({"exp": expires_at}).encode()).rstrip(b"=")
+    return f"header.{payload.decode()}.signature"
+
+
+def _trust_profile_auth_helper(
+    monkeypatch: pytest.MonkeyPatch, outcomes: list[str | Exception]
+) -> tuple[list[dict[str, object]], list[SandboxPolicy]]:
+    """Stand in for the trusted profile auth helper, covered in test_model_auth."""
+    executable = object()
+    mints: list[dict[str, object]] = []
+    validated: list[SandboxPolicy] = []
+
+    async def mint_profile_token(**kwargs: object) -> str:
+        mints.append(kwargs)
+        outcome = outcomes[min(len(mints), len(outcomes)) - 1]
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    monkeypatch.setattr("omnigent.inner.model_auth._resolve_auth_executable", lambda: executable)
+    monkeypatch.setattr("omnigent.inner.model_auth._pin_auth_python_runtime", lambda found: found)
+    monkeypatch.setattr(
+        "omnigent.inner.model_auth._validate_auth_runtime",
+        lambda found, policy: validated.append(policy),
+    )
+    monkeypatch.setattr("omnigent.inner.model_auth.mint_profile_token", mint_profile_token)
+    return mints, validated
+
+
+def test_managed_gateway_source_mints_through_the_trusted_helper(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # Host-injected workspace selectors must not block managed auth; the
+    # helper runs with a scrubbed environment instead.
+    monkeypatch.setenv("DATABRICKS_WORKSPACE_ID", "1234567890")
+    monkeypatch.setenv("DATABRICKS_TOKEN", "ambient-token")
+    mints, validated = _trust_profile_auth_helper(monkeypatch, ["opaque-token"])
+    policy = _worker_policy(tmp_path)
+    spec = _managed_gateway_spec()
+
+    with pytest.raises(ValueError, match="reserved for the managed Codex gateway"):
+        prepare_credential_proxy_runtime(spec, parent_env={}, sandbox=policy)
+    rule = prepare_credential_proxy_runtime(
+        spec, parent_env={}, sandbox=policy, allow_managed_codex_gateway=True
+    ).rewrites[0]
+
+    # Minting is lazy; the helper is validated against the worker policy up front.
+    assert mints == []
+    assert validated == [policy]
+    assert rule.real_secret is None
+    assert rule.resolve_secret() == "opaque-token"
+    assert rule.resolve_secret() == "opaque-token"
+    assert len(mints) == 1
+    assert mints[0]["host"] == "https://workspace.example.com"
+    assert mints[0]["profile"] == "security-profile"
+
+
+@pytest.mark.parametrize(
+    "case,diagnostic",
+    [
+        ("untrusted-helper", "trusted profile authentication helper"),
+        ("inactive-sandbox", "active sandbox policy"),
+        ("http-workspace", "HTTPS origin"),
+    ],
+)
+def test_managed_gateway_source_rejects_untrusted_setup_before_minting(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, case: str, diagnostic: str
+) -> None:
+    mints, _validated = _trust_profile_auth_helper(monkeypatch, ["token"])
+    policy = _worker_policy(tmp_path)
+    spec = _managed_gateway_spec()
+    if case == "untrusted-helper":
+        # A helper reachable through a sandbox write grant could run as the parent.
+        def reject(_found: object, _policy: SandboxPolicy) -> None:
+            raise ValueError("model auth executable must stay outside sandbox-writable paths")
+
+        monkeypatch.setattr("omnigent.inner.model_auth._validate_auth_runtime", reject)
+    elif case == "inactive-sandbox":
+        policy = SandboxPolicy("none", False, None, [], [], True)
+    else:
+        spec = _managed_gateway_spec("http://workspace.example.com")
+
+    with pytest.raises(OmnigentError, match=diagnostic):
+        prepare_credential_proxy_runtime(
+            spec, parent_env={}, sandbox=policy, allow_managed_codex_gateway=True
+        )
+    assert mints == []
+
+
+def test_managed_gateway_helper_failure_refuses_without_replaying_a_token(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    auth_required = ProviderAuthRequired.for_authority(
+        "https://workspace.example.com", "security-profile"
+    )
+    # A token inside its refresh margin forces the next request to mint again.
+    mints, _validated = _trust_profile_auth_helper(
+        monkeypatch, [_jwt(time.time() + 10), auth_required]
+    )
+    rule = prepare_credential_proxy_runtime(
+        _managed_gateway_spec(),
+        parent_env={},
+        sandbox=_worker_policy(tmp_path),
+        allow_managed_codex_gateway=True,
+    ).rewrites[0]
+    assert rule.resolve_secret().startswith("header.")
+
+    with pytest.raises(CredentialSourceUnavailable) as failure:
+        rule.resolve_secret()
+    assert str(failure.value) == "Credential source unavailable"
+    assert failure.value.operator_hint is not None
+    assert failure.value.operator_hint == str(auth_required)
+    assert len(mints) == 2
+
+
+def test_cached_profile_token_reuses_until_its_bounded_expiry() -> None:
+    clock = {"now": 1_000.0}
+    tokens = iter([_jwt(1_120.0), "opaque-token"])
+    minted: list[str] = []
+
+    def mint() -> str:
+        minted.append(next(tokens))
+        return minted[-1]
+
+    cached = _CachedProfileToken(mint, clock=lambda: clock["now"])
+
+    assert cached() == _jwt(1_120.0)
+    # Reused until 30 seconds before the token's own expiry.
+    clock["now"] = 1_089.0
+    assert cached() == _jwt(1_120.0)
+    clock["now"] = 1_091.0
+    assert cached() == "opaque-token"
+    # An opaque token is reused for at most five minutes minus the margin.
+    clock["now"] = 1_091.0 + 269.0
+    assert cached() == "opaque-token"
+    assert len(minted) == 2
+
+
+def test_cached_profile_token_recovers_after_a_failed_refresh() -> None:
+    clock = {"now": 1_000.0}
+    outcomes: list[str | Exception] = ["first-token", RuntimeError("helper failed"), "next-token"]
+
+    def mint() -> str:
+        outcome = outcomes.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    cached = _CachedProfileToken(mint, clock=lambda: clock["now"])
+    assert cached() == "first-token"
+    # Past the opaque-token reuse deadline, a failed mint is not papered over.
+    clock["now"] = 1_000.0 + 271.0
+    with pytest.raises(RuntimeError, match="helper failed"):
+        cached()
+    assert cached() == "next-token"
+    assert outcomes == []
+
+
+def test_cached_profile_token_coalesces_concurrent_refresh() -> None:
+    started = threading.Event()
+    release = threading.Event()
+    minted: list[str] = []
+
+    def slow_mint() -> str:
+        started.set()
+        assert release.wait(timeout=5)
+        minted.append("shared-token")
+        return "shared-token"
+
+    cached = _CachedProfileToken(slow_mint, clock=lambda: 1_000.0)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        first = pool.submit(cached)
+        assert started.wait(timeout=5)
+        # Later callers wait on the in-flight mint instead of starting their own.
+        waiters = [pool.submit(cached) for _ in range(3)]
+        release.set()
+        results = [first.result(timeout=5), *(waiter.result(timeout=5) for waiter in waiters)]
+
+    assert results == ["shared-token"] * 4
+    assert minted == ["shared-token"]
+
+
+def test_cached_profile_token_rejects_a_token_that_expires_while_minting() -> None:
+    clock = {"now": 1_000.0}
+
+    def slow_mint() -> str:
+        # The helper finishes after the token it returns has already expired.
+        clock["now"] = 1_010.0
+        return _jwt(1_005.0)
+
+    cached = _CachedProfileToken(slow_mint, clock=lambda: clock["now"])
+
+    with pytest.raises(ValueError, match="credential is invalid"):
+        cached()
+    # Nothing was cached, so the next request mints again instead of reusing it.
+    with pytest.raises(ValueError, match="credential is invalid"):
+        cached()

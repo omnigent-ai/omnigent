@@ -29,6 +29,7 @@ import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -405,6 +406,214 @@ def _brokered_codex_spec(
     return spec, sandbox, binding
 
 
+def _managed_databricks_gateway_config() -> dict[str, Any]:
+    return {
+        "providers": {
+            "cyber": {
+                "kind": "gateway",
+                "default": "openai",
+                "openai": {
+                    "base_url": "https://gateway.example.com/cyber/v1",
+                    "wire_api": "responses",
+                    "auth": {
+                        "type": "databricks",
+                        "workspace_host": "https://workspace.example.com",
+                        "profile": "security-profile",
+                    },
+                    "models": {"default": "gpt-security"},
+                },
+            }
+        }
+    }
+
+
+@pytest.mark.parametrize(
+    "locked,sandboxed,diagnostic",
+    [(False, True, "broker_gateway: true"), (True, False, "active Codex sandbox")],
+    ids=["unlocked", "no-sandbox"],
+)
+def test_codex_gateway_databricks_binding_requires_locked_sandboxed_codex(
+    config_home: Path, locked: bool, sandboxed: bool, diagnostic: str
+) -> None:
+    _write_config(config_home, _managed_databricks_gateway_config())
+    os_env = OSEnvSpec(sandbox=OSEnvSandboxSpec(type="darwin_seatbelt")) if sandboxed else None
+    spec = _make_spec(harness="codex", os_env=os_env)
+    spec.executor.config.update(web_search=False, disable_native_tools=True)
+    if locked:
+        spec.executor.config["broker_gateway"] = True
+
+    with pytest.raises(HarnessConfigurationError, match=diagnostic):
+        _build_codex_spawn_env(spec)
+
+
+def test_codex_gateway_builds_databricks_profile_binding(config_home: Path) -> None:
+    provider_config = _managed_databricks_gateway_config()
+    _write_config(config_home, provider_config)
+    sandbox = OSEnvSandboxSpec(
+        type="darwin_seatbelt",
+        egress_rules=["POST gateway.example.com/cyber/v1/responses"],
+    )
+    spec = _make_spec(harness="codex", os_env=OSEnvSpec(sandbox=sandbox))
+    spec.executor.config.update(web_search=False, disable_native_tools=True, broker_gateway=True)
+
+    sandbox.egress_rules = ["POST gateway.example.com/wrong/responses"]
+    with pytest.raises(HarnessConfigurationError, match="matching HTTPS bearer"):
+        _build_codex_spawn_env(spec)
+    assert sandbox.credential_proxy is None
+    sandbox.egress_rules = ["POST gateway.example.com/cyber/v1/responses"]
+
+    env = _build_codex_spawn_env(spec)
+
+    assert env["HARNESS_CODEX_GATEWAY_AUTH_COMMAND"] == BROKERED_CODEX_AUTH_COMMAND
+    serialized_policy = json.loads(env["HARNESS_CODEX_OS_ENV"])
+    binding = serialized_policy["sandbox"]["credential_proxy"]["entries"][0]
+    assert binding["host"] == "gateway.example.com"
+    # The worker-only binding names the source but never carries a token.
+    assert (
+        binding["source"].items()
+        >= {
+            "kind": "databricks_profile",
+            "databricks_profile": "security-profile",
+            "workspace_host": "https://workspace.example.com",
+        }.items()
+    )
+    assert "token" not in binding["source"]
+    assert sandbox.credential_proxy is None
+
+    auth = provider_config["providers"]["cyber"]["openai"]["auth"]
+    auth["workspace_host"] = "https://other-workspace.example.com"
+    auth["profile"] = "other-profile"
+    _write_config(config_home, provider_config)
+    changed_policy = json.loads(_build_codex_spawn_env(spec)["HARNESS_CODEX_OS_ENV"])
+    changed_source = changed_policy["sandbox"]["credential_proxy"]["entries"][0]["source"]
+    assert changed_source["databricks_profile"] == "other-profile"
+    assert changed_source["workspace_host"] == "https://other-workspace.example.com"
+    assert sandbox.credential_proxy is None
+    auth["workspace_host"] = "https://workspace.example.com"
+    auth["profile"] = "security-profile"
+    _write_config(config_home, provider_config)
+
+    from omnigent.inner.os_env_serialization import decode_sandbox_spec
+
+    assert spec.os_env is not None
+    spec.os_env.sandbox = decode_sandbox_spec(serialized_policy["sandbox"])
+    sandbox = spec.os_env.sandbox
+    assert sandbox is not None
+    auth["workspace_host"] = "https://other-workspace.example.com"
+    _write_config(config_home, provider_config)
+    with pytest.raises(HarnessConfigurationError, match="conflicts with the configured"):
+        _build_codex_spawn_env(spec)
+    auth["workspace_host"] = "https://workspace.example.com"
+    _write_config(config_home, provider_config)
+    resumed_env = _build_codex_spawn_env(spec)
+    assert resumed_env["HARNESS_CODEX_GATEWAY_AUTH_COMMAND"] == BROKERED_CODEX_AUTH_COMMAND
+    assert len(sandbox.credential_proxy.entries) == 1
+
+    spec.executor.config["broker_gateway"] = False
+    with pytest.raises(OmnigentError, match="credential_proxy"):
+        _build_codex_spawn_env(spec)
+    spec.executor.config["broker_gateway"] = True
+
+    sandbox.credential_proxy.entries.append(
+        CredentialProxyEntry(
+            host="gateway.example.com",
+            scheme="bearer",
+            source=CredentialSourceSpec(kind="env", env="AMBIENT_TOKEN"),
+            inject_env=["OTHER_TOKEN"],
+        )
+    )
+    with pytest.raises(HarnessConfigurationError, match="another credential_proxy binding"):
+        _build_codex_spawn_env(spec)
+
+
+@pytest.mark.parametrize(
+    "grant",
+    [
+        "read_paths",
+        "nested_read_paths",
+        "sdk_oauth_cache",
+        "write_paths",
+        "write_files",
+        "home_read",
+        "cwd",
+    ],
+)
+def test_codex_gateway_databricks_binding_rejects_grants_reaching_profile_credentials(
+    config_home: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, grant: str
+) -> None:
+    # Runner OS tools resolve these declared grants without the worker-only
+    # binding, so the launch must refuse grants exposing the profile or cache.
+    home = tmp_path / "home"
+    (home / ".databricks").mkdir(parents=True)
+    (home / ".databrickscfg").write_text("[security-profile]\n")
+    monkeypatch.setenv("HOME", str(home))
+    _write_config(config_home, _managed_databricks_gateway_config())
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    sandbox = OSEnvSandboxSpec(
+        type="darwin_seatbelt",
+        egress_rules=["POST gateway.example.com/cyber/v1/responses"],
+    )
+    spec = _make_spec(harness="codex", os_env=OSEnvSpec(sandbox=sandbox))
+    spec.executor.config.update(web_search=False, disable_native_tools=True, broker_gateway=True)
+    assert "HARNESS_CODEX_OS_ENV" in _build_codex_spawn_env(spec, cwd=workspace)
+
+    if grant == "read_paths":
+        sandbox.read_paths = ["~/.databricks"]
+    elif grant == "nested_read_paths":
+        sandbox.read_paths = [str(home / ".databricks" / "token-cache.json")]
+    elif grant == "sdk_oauth_cache":
+        sandbox.read_paths = ["~/.config/databricks-sdk-py/oauth"]
+    elif grant == "write_paths":
+        sandbox.write_paths = [str(home / ".databricks")]
+    elif grant == "write_files":
+        sandbox.write_files = ["~/.databrickscfg"]
+    elif grant == "home_read":
+        sandbox.read_paths = ["~"]
+        sandbox.cwd_allow_hidden = [".databricks"]
+    else:
+        workspace = home
+    with pytest.raises(HarnessConfigurationError, match="Databricks custom-gateway auth"):
+        _build_codex_spawn_env(spec, cwd=workspace)
+
+
+@pytest.mark.parametrize("harness", ["openai-agents", "pi"])
+def test_structured_databricks_auth_rejects_non_codex_harnesses(
+    config_home: Path, harness: str
+) -> None:
+    _write_config(
+        config_home,
+        {
+            "providers": {
+                "cyber": {
+                    "kind": "gateway",
+                    "default": True,
+                    "openai": {
+                        "base_url": "https://gateway.example.com/cyber/v1",
+                        "wire_api": "responses",
+                        "auth": {
+                            "type": "databricks",
+                            "workspace_host": "https://workspace.example.com",
+                            "profile": "security-profile",
+                        },
+                        "models": {"default": "gpt-security"},
+                    },
+                }
+            }
+        },
+    )
+    spec = _make_spec(harness=harness)
+
+    with pytest.raises(
+        HarnessConfigurationError,
+        match="supported only by brokered Codex",
+    ):
+        if harness == "openai-agents":
+            _build_openai_agents_sdk_spawn_env(spec)
+        else:
+            _build_pi_spawn_env(spec, workdir=None)
+
+
 @pytest.mark.parametrize("broker_gateway", [None, False], ids=["absent", "disabled"])
 def test_codex_nonbrokered_credentials_rejected_before_provider_resolution(
     monkeypatch: pytest.MonkeyPatch,
@@ -429,6 +638,22 @@ def test_codex_nonbrokered_credentials_rejected_before_provider_resolution(
     with pytest.raises(OmnigentError, match="credential_proxy"):
         _build_codex_spawn_env(spec)
     resolve_provider.assert_not_called()
+
+
+def test_codex_rejects_untrusted_databricks_profile_binding(config_home: Path) -> None:
+    _write_config(config_home, _openai_default_config())
+    spec, _, _ = _brokered_codex_spec(
+        CredentialSourceSpec(
+            kind="databricks_profile",
+            databricks_profile="security-profile",
+            workspace_host="https://workspace.example.com",
+        ),
+        host="openai.example.com",
+        response_path="/v1/responses",
+    )
+
+    with pytest.raises(HarnessConfigurationError, match="matching HTTPS bearer"):
+        _build_codex_spawn_env(spec)
 
 
 def test_codex_gateway_binding_uses_only_placeholder_auth(config_home: Path) -> None:

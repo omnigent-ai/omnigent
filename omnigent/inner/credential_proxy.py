@@ -27,6 +27,7 @@ This module owns two pieces:
 
 from __future__ import annotations
 
+import asyncio
 import http.client
 import os
 import secrets
@@ -63,6 +64,105 @@ _MAX_BROKER_TOKEN_BYTES = 65536
 
 class CredentialSourceUnavailable(ValueError):
     """A credential source could not supply the requested token."""
+
+    def __init__(self, message: str, *, operator_hint: str | None = None) -> None:
+        super().__init__(message)
+        self.operator_hint = operator_hint
+
+
+# Upper bound on reusing a minted token whose expiry is unreadable, and the
+# margin before a readable expiry at which a replacement is minted.
+_MANAGED_TOKEN_MAX_AGE_SECONDS = 5 * 60.0
+_MANAGED_TOKEN_REFRESH_SKEW_SECONDS = 30.0
+
+
+class _CachedProfileToken:
+    """Reuse one minted profile token until shortly before its bounded expiry.
+
+    Failed mints are never cached, so a refresh failure cannot replay an older
+    token. Thread-safe: the egress proxy resolves from executor threads.
+    """
+
+    def __init__(self, mint: Callable[[], str], *, clock: Callable[[], float] = time.time) -> None:
+        self._mint = mint
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._token: str | None = None
+        self._refresh_at = 0.0
+
+    def __call__(self) -> str:
+        from .model_credential import _authoritative_expiry
+
+        with self._lock:
+            now = self._clock()
+            if self._token is not None and now < self._refresh_at:
+                return self._token
+            self._token = None
+            token = self._mint()
+            # Minting takes time; a token that expired meanwhile must not be sent.
+            expires_at = _authoritative_expiry(
+                token, now=self._clock(), max_cache_age_s=_MANAGED_TOKEN_MAX_AGE_SECONDS
+            )
+            self._token = token
+            self._refresh_at = expires_at - _MANAGED_TOKEN_REFRESH_SKEW_SECONDS
+            return token
+
+
+def _managed_databricks_profile_secret(
+    profile: str, workspace_host: str, *, sandbox: SandboxPolicy | None
+) -> Callable[[], str]:
+    """
+    Mint the managed Codex gateway token through the trusted profile auth helper.
+
+    The helper gets a fixed argv pinned to *profile* and *workspace_host* and a
+    scrubbed environment, so ambient Databricks settings cannot redirect it.
+
+    :param profile: Host-selected ``~/.databrickscfg`` profile.
+    :param workspace_host: HTTPS workspace origin the token is minted for.
+    :param sandbox: Worker sandbox policy; a helper it can replace is rejected.
+    :returns: A cached resolver raising :class:`CredentialSourceUnavailable`.
+    :raises OmnigentError: If the authority or the helper cannot be trusted.
+    """
+    from .model_auth import (
+        ProviderAuthRequired,
+        _pin_auth_python_runtime,
+        _resolve_auth_executable,
+        _validate_auth_runtime,
+        _validated_authority,
+        mint_profile_token,
+    )
+
+    try:
+        host, profile = _validated_authority(workspace_host, profile)
+    except ValueError as error:
+        raise OmnigentError(str(error), code=ErrorCode.INVALID_INPUT) from None
+    if sandbox is None or not sandbox.active:
+        raise OmnigentError(
+            "Databricks gateway auth requires an active sandbox policy.",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    try:
+        executable = _pin_auth_python_runtime(_resolve_auth_executable())
+        # The helper runs outside containment, so no grant may replace it or its runtime.
+        _validate_auth_runtime(executable, sandbox)
+    except (OSError, ValueError):
+        raise OmnigentError(
+            "Databricks gateway auth requires the trusted profile authentication helper on "
+            "PATH, installed outside the workspace and sandbox-writable paths.",
+            code=ErrorCode.INVALID_INPUT,
+        ) from None
+
+    def mint() -> str:
+        try:
+            return asyncio.run(
+                mint_profile_token(host=host, profile=profile, _executable=executable)
+            )
+        except ProviderAuthRequired as error:
+            raise CredentialSourceUnavailable(
+                "Credential source unavailable", operator_hint=str(error)
+            ) from None
+
+    return _CachedProfileToken(mint)
 
 
 class _BrokerSocket(socket.socket):
@@ -147,6 +247,9 @@ class CredentialRewriteRule:
         if self.secret_provider is not None:
             try:
                 return self.secret_provider()
+            except CredentialSourceUnavailable:
+                # The egress proxy keeps this detail out of worker responses.
+                raise
             except Exception as error:
                 raise CredentialSourceUnavailable("Credential source unavailable") from error
         if self.real_secret is not None:
@@ -208,6 +311,7 @@ def prepare_credential_proxy_runtime(
     parent_env: dict[str, str],
     sandbox: SandboxPolicy | None = None,
     cwd: Path | None = None,
+    allow_managed_codex_gateway: bool = False,
 ) -> CredentialProxyRuntime:
     """
     Resolve secrets, mint placeholders, and build the proxy rewrite rules.
@@ -225,6 +329,8 @@ def prepare_credential_proxy_runtime(
         filesystem directly.
     :param sandbox: Effective sandbox policy, required for renewable and socket sources.
     :param cwd: Sandbox workspace, including when it is mounted read-only.
+    :param allow_managed_codex_gateway: Permit the host-created Databricks profile
+        source reserved for the locked Codex gateway path.
     :returns: A :class:`CredentialProxyRuntime` with helper env updates
         (only for ``inject_env`` entries) and the proxy rewrite rules.
     :raises ValueError: If any configured source cannot be resolved to a
@@ -241,7 +347,26 @@ def prepare_credential_proxy_runtime(
     providers: dict[int, RefreshingSecretProvider] = {}
     for entry in spec.entries:
         secret_provider: Callable[[], str] | None = None
-        if entry.source.refresh_interval_seconds is not None:
+        if entry.source.kind == "databricks_profile":
+            source = entry.source
+            if (
+                not allow_managed_codex_gateway
+                or entry.scheme != "bearer"
+                or entry.inject_env != [CODEX_GATEWAY_TOKEN_ENV]
+            ):
+                raise ValueError(
+                    "databricks_profile sources are reserved for the managed Codex gateway"
+                )
+            if not source.databricks_profile or not source.workspace_host:
+                raise ValueError(
+                    "credential_proxy databricks_profile source requires profile and "
+                    "workspace_host"
+                )
+            secret_provider = _managed_databricks_profile_secret(
+                source.databricks_profile, source.workspace_host, sandbox=sandbox
+            )
+            real_secret = None
+        elif entry.source.refresh_interval_seconds is not None:
             source_id = id(entry.source)
             provider = providers.get(source_id)
             if provider is None:

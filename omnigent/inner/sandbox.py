@@ -20,7 +20,7 @@ import sys
 import sysconfig
 import tempfile
 from abc import ABC, abstractmethod
-from collections.abc import Iterator, Mapping, MutableMapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, MutableMapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from importlib.machinery import all_suffixes
@@ -1086,6 +1086,8 @@ def resolve_sandbox(spec: OSEnvSpec, cwd: Path) -> SandboxPolicy:
                 or entry.source.refresh_interval_seconds is not None
             ):
                 protect_credential_source(entry.source, policy, cwd=cwd)
+            elif entry.source.kind == "databricks_profile":
+                protect_credential_paths(databricks_profile_credential_paths(), policy, cwd=cwd)
     if policy.git_ssh:
         for binding in policy.git_ssh:
             for path in (binding.identity_file, binding.known_hosts_file):
@@ -1145,6 +1147,63 @@ def protect_credential_source(
     if canonical not in sandbox.credential_source_paths:
         sandbox.credential_source_paths.append(canonical)
     return canonical
+
+
+def databricks_profile_credential_paths() -> tuple[Path, ...]:
+    """Return the profile file and token caches read by parent-side profile auth."""
+    home = Path.home()
+    return (
+        home / ".databrickscfg",
+        home / ".databricks",
+        # The SDK's browser-login cache, protected even though managed auth rejects it.
+        home / ".config" / "databricks-sdk-py",
+    )
+
+
+def protect_credential_paths(paths: Iterable[Path], policy: SandboxPolicy, *, cwd: Path) -> None:
+    """Reject grants that reach *paths* and keep them unreachable in every launcher."""
+    for path in paths:
+        # A child grant would otherwise re-expose part of a protected directory.
+        sources = (path.absolute(), path.resolve())
+        for grant in (*(policy.read_roots or []), *policy.write_roots, *policy.write_files, cwd):
+            if any(
+                candidate.is_relative_to(source)
+                for candidate in (grant.absolute(), grant.resolve())
+                for source in sources
+            ):
+                raise ValueError(
+                    "protected credential paths must stay outside sandbox grants: "
+                    f"source {str(path)!r} conflicts with grant {str(grant)!r}"
+                )
+        protect_credential_source(
+            CredentialSourceSpec(kind="file", path=str(path)), policy, cwd=cwd
+        )
+
+
+def protect_declared_credential_paths(
+    sandbox_spec: OSEnvSandboxSpec, paths: Iterable[Path], *, cwd: Path
+) -> None:
+    """Apply :func:`protect_credential_paths` to a spec's declared grants.
+
+    Runner OS tools resolve their own policy from the declared spec, so host
+    launch code checks these grants before any policy is built.
+    """
+    protect_credential_paths(
+        paths,
+        SandboxPolicy(
+            backend_type=sandbox_spec.type,
+            active=True,
+            read_roots=[_resolve_grant_root(cwd, root) for root in sandbox_spec.read_paths or []],
+            write_roots=[
+                _resolve_grant_root(cwd, grant.path) for grant in sandbox_spec.write_path_specs
+            ],
+            write_files=[
+                _resolve_grant_root(cwd, root) for root in sandbox_spec.write_files or []
+            ],
+            allow_network=False,
+        ),
+        cwd=cwd,
+    )
 
 
 def containment_prefix(root: str | Path) -> str:

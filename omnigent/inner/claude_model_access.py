@@ -32,7 +32,6 @@ from omnigent.telemetry.surface import harness_client_surface
 from omnigent.util.env_credentials import env_names_with_omnigent_prefix
 
 from .credential_proxy import CredentialRewriteRule
-from .datamodel import CredentialSourceSpec
 from .egress.proxy import EgressProxy, RequestBodyTransform
 from .egress.rules import EgressRule, is_dns_safe_host, parse_rules
 from .model_auth import (
@@ -57,7 +56,7 @@ from .model_signing import (
     _validate_json_body,
     _validate_secret_value,
 )
-from .sandbox import HarnessSandboxValidationError, SandboxPolicy, protect_credential_source
+from .sandbox import HarnessSandboxValidationError, SandboxPolicy, protect_credential_paths
 
 HELPER_ENV = "OMNIGENT_CLAUDE_API_KEY_HELPER"
 _SECRET_ENV = frozenset(
@@ -457,27 +456,7 @@ class ClaudeModelAccess:
         )
         if self.auth_executable is not None:
             _validate_auth_runtime(self.auth_executable, policy)
-        for path in self.source_paths:
-            # A child grant would otherwise re-expose part of a protected directory.
-            sources = (path.absolute(), path.resolve())
-            for grant in (
-                *(policy.read_roots or []),
-                *policy.write_roots,
-                *policy.write_files,
-                cwd,
-            ):
-                if any(
-                    candidate.is_relative_to(source)
-                    for candidate in (grant.absolute(), grant.resolve())
-                    for source in sources
-                ):
-                    raise ValueError(
-                        "protected credential paths must stay outside sandbox grants: "
-                        f"source {str(path)!r} conflicts with grant {str(grant)!r}"
-                    )
-            protect_credential_source(
-                CredentialSourceSpec(kind="file", path=str(path)), policy, cwd=cwd
-            )
+        protect_credential_paths(self.source_paths, policy, cwd=cwd)
         return policy
 
     def worker_environment(

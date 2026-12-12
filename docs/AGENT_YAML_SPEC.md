@@ -881,16 +881,11 @@ os_env:
 Inside the sandbox, `databricks --profile dbc-87654321-dcba current-user me`
 works; the sandbox holds only `oa_cred_*` placeholders, never a live token.
 
-A sandboxed `codex` executor can use an HTTPS gateway through the same proxy.
-Bind the gateway host with `https_bearer`, set `env` to
-`OMNIGENT_CODEX_GATEWAY_TOKEN`, and allow the gateway's exact Responses route.
-The runner replaces the provider's auth command with a fixed command that
-prints only the placeholder. The trusted parent reads the protected source and
-renews its token; Codex receives a private home without host auth or provider
-configuration. A locked profile requires an explicit `broker_gateway: true`;
-missing or mismatched bindings prevent launch. Nonbrokered gateway profiles
-retain their existing authentication only when `credential_proxy` is absent;
-configuring it on a nonbrokered Codex worker prevents launch.
+A sandboxed `codex` executor can use an HTTPS gateway with credentials from an
+explicit Databricks workspace profile. The host creates the reserved credential
+binding; the agent spec allows only the gateway's exact Responses route. Codex
+receives a placeholder and a private home without host auth or provider
+configuration. A locked profile requires an explicit `broker_gateway: true`.
 
 ```yaml
 executor:
@@ -909,13 +904,6 @@ os_env:
     type: darwin_seatbelt # or linux_bwrap
     egress_rules:
       - "POST model.example.com/cyber/v1/responses"
-    credential_proxy:
-      - type: https_bearer
-        target: model.example.com
-        env: OMNIGENT_CODEX_GATEWAY_TOKEN
-        source:
-          unix_socket: /private/model-token.sock
-          refresh_interval_seconds: 300
 ```
 
 Configure this provider in the host's `~/.omnigent/config.yaml`:
@@ -927,36 +915,60 @@ providers:
     openai:
       base_url: https://model.example.com/cyber/v1
       wire_api: responses
-      auth_command: "false" # required by the provider schema; locked mode replaces it
+      auth:
+        type: databricks
+        workspace_host: https://workspace.example.com
+        profile: workspace-profile
       models:
         default: gpt-daybreak-blue-latest
 ```
 
-Before a release includes gateway broker support, the minimum runner build is
-[8ee1f8558f](https://github.com/omnigent-ai/omnigent/commit/8ee1f8558fc8f5e86244e8ac9bbcb1189eb6e375)
-or a later build containing that implementation. Upgrade every runner that can
-launch the profile before enabling it. Older runners
-ignore `broker_gateway` and retain legacy authentication behavior. Keep the
-provider's `auth_command: "false"` exactly as shown: an older runner then fails
-authentication instead of running a real token command. The setting alone
-does not protect an older runner. Verify a real turn and a resumed turn on
+Structured Databricks authentication is mutually exclusive with `api_key`,
+`api_key_ref`, and `auth_command`. The trusted parent mints the token with the
+same profile authentication helper as Databricks profile auth for Claude, for
+exactly the configured `workspace_host` and profile and with a scrubbed
+environment, so ambient Databricks settings cannot change the identity. The
+helper must be on `PATH`, outside the workspace and sandbox-writable paths, and
+sandbox grants and the workspace must not overlap `~/.databrickscfg`,
+`~/.databricks`, or `~/.config/databricks-sdk-py`. Tokens are reused until
+shortly before they expire and are sent only to the configured gateway's exact
+`POST .../responses` route. The host synthesizes this managed binding for each
+launch; it is not persisted in the agent spec. Only brokered Codex supports it:
+other harnesses, including `omnigent codex`, reject it instead of falling back.
+
+Non-Databricks gateways can instead use a renewable protected file or Unix
+socket source. This binding must come from trusted agent configuration; the
+source stays outside sandbox-readable paths and a parent-owned issuer must
+renew it. A Unix-socket issuer must serve `GET /token`; Omnigent does not start
+it. The exact route and locked Codex settings above still apply.
+Because the provider schema still requires a credential field, set
+`auth_command: "false"` on that provider family. Locked mode replaces it with
+the synthetic placeholder command; other uses fail authentication closed.
+
+```yaml
+    credential_proxy:
+      - type: https_bearer
+        target: model.example.com
+        env: OMNIGENT_CODEX_GATEWAY_TOKEN
+        source:
+          unix_socket: /private/model-token.sock
+          refresh_interval_seconds: 300
+```
+
+Upgrade every runner that can launch the profile to a release containing
+structured Databricks gateway authentication before enabling it. Older runners
+reject the structured `auth` block. Verify a real turn and a resumed turn on
 the upgraded runner before rollout.
 
-The locked profile replaces `false` with the brokered placeholder command
-before Codex starts. Other uses of this provider run `false` and fail
-authentication.
+The locked profile uses the brokered placeholder command before Codex starts.
 
 The reserved gateway binding requires a placeholder-bearing HTTPS request on
 port 443 in both the Codex relay and the Omnigent OS-tool proxy. A bare request
 or plaintext HTTP request receives no bearer.
 
-The socket path must be absolute and outside sandbox read/write grants. A
-separate trusted issuer must serve `GET /token` and refresh the bearer; Omnigent
-does not start that issuer. Keep its code, dependencies, configuration, and
-credential storage outside sandbox write grants. Locked Codex profiles must set
-`web_search: false` and `disable_native_tools: true` so their shell and file
-operations use Omnigent tools and policies. Missing or unsafe settings prevent
-launch.
+Locked Codex profiles must set `web_search: false` and
+`disable_native_tools: true` so their shell and file operations use Omnigent
+tools and policies. Missing or unsafe settings prevent launch.
 
 ### Named TCP egress from a sandbox
 

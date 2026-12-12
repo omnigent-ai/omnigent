@@ -395,7 +395,7 @@ def test_protect_sources_rejects_managed_preferences_before_private_source_expos
     )
     credential = Mock(side_effect=AssertionError("credential must remain unread"))
     protect_source = Mock(side_effect=AssertionError("managed preferences must be checked first"))
-    monkeypatch.setattr(claude_model_access, "protect_credential_source", protect_source)
+    monkeypatch.setattr(claude_model_access, "protect_credential_paths", protect_source)
     access = ClaudeModelAccess(
         "https://model.example.test",
         "authorization",
@@ -496,7 +496,7 @@ def test_protect_sources_discovers_managed_auth_before_protecting_private_source
     private_source = tmp_path / "parent-credential.json"
     credential = Mock(side_effect=AssertionError("credential must remain unread"))
     protect_source = Mock(side_effect=AssertionError("managed auth must be checked first"))
-    monkeypatch.setattr(claude_model_access, "protect_credential_source", protect_source)
+    monkeypatch.setattr(claude_model_access, "protect_credential_paths", protect_source)
     access = ClaudeModelAccess(
         "https://model.example.test",
         "authorization",

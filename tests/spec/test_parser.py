@@ -4493,6 +4493,22 @@ def test_parse_credential_proxy_databricks_cli_rejected_on_macos(tmp_path: Path)
             ],
             r"exactly one of 'env', 'file', 'command', or 'unix_socket'",
         ),
+        # Managed Databricks profile sources are synthesized from trusted host
+        # provider config and cannot be supplied by an agent spec.
+        (
+            [
+                {
+                    "type": "https_bearer",
+                    "target": "gateway.example.com",
+                    "source": {
+                        "databricks_profile": "security-profile",
+                        "workspace_host": "https://workspace.example.com",
+                    },
+                    "env": "OMNIGENT_CODEX_GATEWAY_TOKEN",
+                }
+            ],
+            r"source\.(databricks_profile|workspace_host): Extra inputs are not permitted",
+        ),
         # Malformed ``env`` injection-shim name.
         (
             [

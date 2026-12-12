@@ -46,11 +46,18 @@ from omnigent.errors import (
     restart_on_stale_cursor,
 )
 from omnigent.harness_aliases import is_claude_sdk_harness_name
-from omnigent.inner.codex_worker import BROKERED_CODEX_AUTH_COMMAND, CODEX_GATEWAY_TOKEN_ENV
+from omnigent.inner.codex_worker import (
+    BROKERED_CODEX_AUTH_COMMAND,
+    CODEX_GATEWAY_TOKEN_ENV,
+)
 from omnigent.inner.egress.rules import parse_rules
 from omnigent.inner.model_egress import (
     UCODE_SIGNER_BINDING_ID,
     registered_model_provider_binding,
+)
+from omnigent.inner.sandbox import (
+    databricks_profile_credential_paths,
+    protect_declared_credential_paths,
 )
 from omnigent.llms import Client as LLMClient
 from omnigent.models.model_catalog import resolve_catalog_model
@@ -874,11 +881,15 @@ def _apply_provider_family(
             ),
         )
 
+    if family.auth is not None and harness_type != "codex":
+        raise HarnessConfigurationError(
+            "Structured Databricks gateway auth is supported only by brokered Codex."
+        )
     cfg = _UCODE_HARNESS_CONFIGS[harness_type]
     env[_HARNESS_GATEWAY_FLAG[harness_type]] = "true"
     env[cfg.base_url_key] = family.base_url
     env[cfg.host_key] = _origin_of(family.base_url)
-    if cfg.auth_key is not None:
+    if cfg.auth_key is not None and family.auth is None:
         env[cfg.auth_key] = _provider_auth_command(family)
     # Model precedence: spec model (already in env via _resolve_spec_model) >
     # provider ``models.default`` > catalog family default > fail loud.
@@ -905,6 +916,10 @@ def _apply_provider_to_openai_agents(env: dict[str, str], family: FamilyConfig) 
     :raises OmnigentError: If no model is resolvable (neither the spec nor
         the family declares one).
     """
+    if family.auth is not None:
+        raise HarnessConfigurationError(
+            "Structured Databricks gateway auth is supported only by brokered Codex."
+        )
     env["HARNESS_OPENAI_AGENTS_GATEWAY_BASE_URL"] = family.base_url
     if family.api_key:
         env["HARNESS_OPENAI_AGENTS_API_KEY"] = family.api_key
@@ -980,6 +995,10 @@ def _apply_provider_to_pi(env: dict[str, str], entry: ProviderEntry) -> None:
     """
     anthropic, anthropic_err = _optional_provider_family(entry, ANTHROPIC_FAMILY)
     openai, openai_err = _optional_provider_family(entry, OPENAI_FAMILY)
+    if any(family is not None and family.auth is not None for family in (anthropic, openai)):
+        raise HarnessConfigurationError(
+            "Structured Databricks gateway auth is supported only by brokered Codex."
+        )
     base_urls: dict[str, str] = {}
     if anthropic is not None:
         base_urls[_PI_FAMILY_KEY[ANTHROPIC_FAMILY]] = anthropic.base_url
@@ -1611,12 +1630,15 @@ def _apply_codex_provider_env(
     env: dict[str, str],
     spec: AgentSpec,
     provider: ProviderEntry | None,
-) -> None:
+    *,
+    cwd: Path | None = None,
+) -> OSEnvSpec | None:
     """Set the ``HARNESS_CODEX_*`` routing a Codex launch on *provider* uses.
 
     :param env: The spawn-env dict being built (mutated in place).
     :param spec: The agent spec.
     :param provider: The launch's resolved provider, or ``None`` when none resolved.
+    :param cwd: Session workspace that sandbox grants resolve against.
     """
     if provider is not None:
         if provider.kind == DATABRICKS_KIND:
@@ -1631,7 +1653,7 @@ def _apply_codex_provider_env(
         # default model_provider. (Gateway mode never reaches here: it resolves a
         # provider above, and the executor rejects a double pin.)
         env["HARNESS_CODEX_MODEL_PROVIDER"] = "openai"
-    _bind_codex_gateway_credential(env, spec)
+    return _bind_codex_gateway_credential(env, spec, provider, cwd=cwd)
 
 
 def _codex_broker_gateway_enabled(spec: AgentSpec) -> bool:
@@ -1644,8 +1666,20 @@ def _codex_broker_gateway_enabled(spec: AgentSpec) -> bool:
     return locked
 
 
-def _bind_codex_gateway_credential(env: dict[str, str], spec: AgentSpec) -> None:
+def _bind_codex_gateway_credential(
+    env: dict[str, str],
+    spec: AgentSpec,
+    provider: ProviderEntry | None = None,
+    *,
+    cwd: Path | None = None,
+) -> OSEnvSpec | None:
     """Use a host-bound placeholder for an explicitly brokered Codex gateway."""
+    from omnigent.inner.datamodel import (
+        CredentialProxyEntry,
+        CredentialProxySpec,
+        CredentialSourceSpec,
+    )
+
     locked = _codex_broker_gateway_enabled(spec)
     base_url = env.get("HARNESS_CODEX_GATEWAY_BASE_URL")
     sandbox = spec.os_env.sandbox if spec.os_env is not None else None
@@ -1655,8 +1689,66 @@ def _bind_codex_gateway_credential(env: dict[str, str], spec: AgentSpec) -> None
         if proxy is not None
         else []
     )
+    # Unexpanded config is enough to read ``auth``; expanding resolves secrets again.
+    family = provider.families.get(OPENAI_FAMILY) if provider is not None else None
+    managed_auth = family.auth if family is not None else None
+    pending_managed_binding = False
+    if managed_auth is not None:
+        if not locked:
+            raise HarnessConfigurationError(
+                "Databricks custom-gateway auth requires executor.config.broker_gateway: true"
+            )
+        if sandbox is None:
+            raise HarnessConfigurationError(
+                "Databricks custom-gateway auth requires an active Codex sandbox"
+            )
+        parsed_managed = urlparse(base_url or "")
+        if not parsed_managed.hostname:
+            raise HarnessConfigurationError(
+                "Databricks custom-gateway auth requires a gateway URL"
+            )
+        expected_host = parsed_managed.hostname.lower()
+        conflicting_host_bindings = [
+            entry
+            for entry in (proxy.entries if proxy is not None else [])
+            if entry.host == expected_host and entry not in reserved_bindings
+        ]
+        if conflicting_host_bindings:
+            raise HarnessConfigurationError(
+                "Databricks custom-gateway auth conflicts with another credential_proxy "
+                "binding for the gateway host"
+            )
+        if reserved_bindings:
+            existing = reserved_bindings[0] if len(reserved_bindings) == 1 else None
+            if (
+                existing is None
+                or existing.host != expected_host
+                or existing.scheme != "bearer"
+                or existing.inject_env != [CODEX_GATEWAY_TOKEN_ENV]
+                or existing.source.kind != "databricks_profile"
+                or existing.source.databricks_profile != managed_auth.profile
+                or existing.source.workspace_host != managed_auth.workspace_host
+            ):
+                raise HarnessConfigurationError(
+                    "Databricks custom-gateway auth conflicts with the configured "
+                    "credential_proxy binding"
+                )
+            binding = existing
+        else:
+            binding = CredentialProxyEntry(
+                host=expected_host,
+                scheme="bearer",
+                source=CredentialSourceSpec(
+                    kind="databricks_profile",
+                    databricks_profile=managed_auth.profile,
+                    workspace_host=managed_auth.workspace_host,
+                ),
+                inject_env=[CODEX_GATEWAY_TOKEN_ENV],
+            )
+            pending_managed_binding = True
+        reserved_bindings = [binding]
     if not locked and not reserved_bindings:
-        return
+        return spec.os_env
     if not base_url:
         raise HarnessConfigurationError(
             "Codex gateway credential_proxy requires a gateway HTTPS provider",
@@ -1705,8 +1797,13 @@ def _bind_codex_gateway_credential(env: dict[str, str], spec: AgentSpec) -> None
         or binding.host != host
         or binding.scheme != "bearer"
         or binding.inject_env != [CODEX_GATEWAY_TOKEN_ENV]
-        or binding.source.kind not in ("file", "unix_socket")
-        or binding.source.refresh_interval_seconds is None
+        or not (
+            (
+                binding.source.kind in ("file", "unix_socket")
+                and binding.source.refresh_interval_seconds is not None
+            )
+            or (binding.source.kind == "databricks_profile" and managed_auth is not None)
+        )
         or sandbox is None
         or sandbox.type not in ("linux_bwrap", "darwin_seatbelt")
         or len(model_rules) != 1
@@ -1719,13 +1816,37 @@ def _bind_codex_gateway_credential(env: dict[str, str], spec: AgentSpec) -> None
     ):
         raise HarnessConfigurationError(
             "Codex gateway credential_proxy requires one matching HTTPS bearer "
-            "renewable file/socket binding with env OMNIGENT_CODEX_GATEWAY_TOKEN "
+            "renewable file/socket binding or Databricks profile binding with env "
+            "OMNIGENT_CODEX_GATEWAY_TOKEN "
             "and the exact POST Responses egress rule",
         )
+    if managed_auth is not None:
+        # Runner OS tools resolve the declared grants without this worker binding.
+        try:
+            protect_declared_credential_paths(
+                sandbox, databricks_profile_credential_paths(), cwd=cwd or Path.cwd()
+            )
+        except ValueError as error:
+            raise HarnessConfigurationError(
+                "Databricks custom-gateway auth requires sandbox grants and the workspace "
+                "to stay outside ~/.databrickscfg and ~/.databricks.",
+                diagnostic=f"Databricks custom-gateway auth: {error}",
+            ) from error
+    if pending_managed_binding:
+        proxy = CredentialProxySpec(
+            entries=[
+                *(sandbox.credential_proxy.entries if sandbox.credential_proxy else []),
+                binding,
+            ]
+        )
+        sandbox = replace(sandbox, credential_proxy=proxy)
     env["HARNESS_CODEX_GATEWAY_AUTH_COMMAND"] = BROKERED_CODEX_AUTH_COMMAND
     env["HARNESS_CODEX_BROKERED_GATEWAY"] = "true"
     env["HARNESS_CODEX_ENABLE_WEB_SEARCH"] = "false"
     env["HARNESS_CODEX_DISABLE_NATIVE_TOOLS"] = "true"
+    if spec.os_env is None:
+        raise HarnessConfigurationError("brokered Codex gateway requires an OS environment")
+    return replace(spec.os_env, sandbox=sandbox)
 
 
 def _apply_codex_tool_switches(env: dict[str, str], spec: AgentSpec) -> None:
@@ -1799,7 +1920,7 @@ def _build_codex_spawn_env(
     # :func:`_resolve_provider_for_build`. Otherwise the existing path is
     # unchanged.
     provider = _resolve_provider_for_build(spec, harness_type="codex", for_launch=True)
-    _apply_codex_provider_env(env, spec, provider)
+    effective_os_env = _apply_codex_provider_env(env, spec, provider, cwd=cwd)
     _apply_codex_tool_switches(env, spec)
     # Skills bridge — same shape as the claude-sdk variant. Always
     # set so the harness wrap doesn't fall back to its ``"all"``
@@ -1814,7 +1935,7 @@ def _build_codex_spawn_env(
         env["HARNESS_CODEX_CWD"] = str(cwd)
     if workdir is not None:
         env["HARNESS_CODEX_BUNDLE_DIR"] = str(workdir)
-    os_env_payload = _serialize_os_env(spec.os_env)
+    os_env_payload = _serialize_os_env(effective_os_env)
     if os_env_payload is not None:
         env["HARNESS_CODEX_OS_ENV"] = os_env_payload
     # Phase 1f: thread the spec's RetryPolicy through to the
@@ -2083,6 +2204,10 @@ def _build_acp_cli_spawn_env(
             binding = binding_for_harness(config, harness)
             if family is None or not model:
                 raise ValueError("Jcode requires an OpenAI-compatible provider and default model.")
+            if family.auth is not None:
+                raise HarnessConfigurationError(
+                    "Structured Databricks gateway auth is supported only by brokered Codex."
+                )
             if family.wire_api == RESPONSES_WIRE_API:
                 raise ValueError("Jcode's configured gateway must support the chat wire API.")
             token = _resolve_bearer_token(
