@@ -203,6 +203,13 @@ _logger = logging.getLogger(__name__)
 
 _DELETE_METADATA_BATCH_SIZE = 100
 _DELETE_LABEL_BATCH_SIZE = 100
+# Subtree deletion and fork copies run in bounded transactions of these sizes.
+_SUBTREE_PARENT_BATCH_SIZE = 500
+_DELETE_CONVERSATION_BATCH_SIZE = 100
+_DELETE_ITEM_CHUNK_SIZE = 500
+_FORK_COPY_CHUNK_SIZE = 500
+# Collection passes before the root is deleted even if children keep appearing.
+_SUBTREE_DELETE_PASSES = 3
 _FAMILY_READ_BATCH_SIZE = 10
 # Runners show agents only the first 200 characters of an error body; this fits.
 FAMILY_FULL_MESSAGE = (
@@ -1172,10 +1179,9 @@ def _bulk_insert_conversation_items(session: Session, rows: list[dict[str, Any]]
     :func:`_bulk_insert_max_rows` and :func:`_bulk_insert_budget_bytes`),
     with each row's contribution estimated conservatively
     (:func:`_estimated_row_bytes`); a row larger than the byte budget goes
-    in a statement of its own. The whole copy rides the caller's single
-    fork transaction.
+    in a statement of its own. The rows ride the caller's transaction.
 
-    :param session: Active SQLAlchemy session (one fork transaction).
+    :param session: Active SQLAlchemy session (one fork copy chunk).
     :param rows: Pre-built item value dicts keyed by mapped table column.
         An unknown key fails statement compilation loudly instead of being
         silently dropped.
@@ -1198,6 +1204,33 @@ def _bulk_insert_conversation_items(session: Session, rows: list[dict[str, Any]]
         chunk_bytes += row_bytes
     if chunk:
         session.execute(insert(SqlConversationItem).values(chunk))
+
+
+def _delete_conversation_item_chunk(session: Session, conversation_id: str) -> int:
+    """Delete up to one chunk of a conversation's items and return how many it removed.
+
+    Keys come from a ``LIMIT`` scan of the primary-key prefix, so each call examines
+    at most :data:`_DELETE_ITEM_CHUNK_SIZE` rows; ``created_at`` allows partition pruning.
+    """
+    keys = session.execute(
+        select(SqlConversationItem.id, SqlConversationItem.created_at)
+        .where(
+            SqlConversationItem.workspace_id == current_workspace_id(),
+            SqlConversationItem.conversation_id == conversation_id,
+        )
+        .limit(_DELETE_ITEM_CHUNK_SIZE)
+    ).all()
+    if keys:
+        session.execute(
+            delete(SqlConversationItem).where(
+                SqlConversationItem.workspace_id == current_workspace_id(),
+                SqlConversationItem.conversation_id == conversation_id,
+                tuple_(SqlConversationItem.id, SqlConversationItem.created_at).in_(
+                    [tuple(key) for key in keys]
+                ),
+            )
+        )
+    return len(keys)
 
 
 def _to_item(row: SqlConversationItem, data_json: str) -> ConversationItem:
@@ -7854,8 +7887,9 @@ class SqlAlchemyConversationStore(ConversationStore):
         """
         Deep-copy a conversation and its items into a new conversation.
 
-        Reads the source conversation and all its items in one
-        transaction, creates a new top-level ``SqlConversation``
+        Reads the source conversation, then copies its items in bounded
+        keyset chunks that stay invisible until the new top-level
+        ``SqlConversation`` row publishes the fork. Creates it
         (``kind="default"``, ``parent_conversation_id=None``)
         with the source's ``reasoning_effort``,
         ``terminal_launch_args``, and (unless overridden)
@@ -8178,6 +8212,14 @@ class SqlAlchemyConversationStore(ConversationStore):
                 "session_overrides": fork_overrides,
             }
 
+            def max_source_position(read_sess: Session) -> int | None:
+                return read_sess.execute(
+                    select(func.max(SqlConversationItem.position)).where(
+                        SqlConversationItem.workspace_id == current_workspace_id(),
+                        SqlConversationItem.conversation_id == source_conversation_id,
+                    )
+                ).scalar_one()
+
             # Resolve the truncation cutoff: the position of the LAST item
             # of the selected response, so the fork never ends mid-turn.
             # When the selected response is also the conversation's last
@@ -8200,13 +8242,11 @@ class SqlAlchemyConversationStore(ConversationStore):
                         f"response not found in conversation "
                         f"{source_conversation_id!r}: {up_to_response_id!r}"
                     )
-                last_position = session.execute(
-                    select(func.max(SqlConversationItem.position)).where(
-                        SqlConversationItem.workspace_id == current_workspace_id(),
-                        SqlConversationItem.conversation_id == source_conversation_id,
-                    )
-                ).scalar_one()
-                truncated = cutoff_position < last_position
+                # Positions stay below the allocator, so a cutoff at its last slot
+                # copies everything; otherwise a deleted tail may leave a gap.
+                if source.next_position is None or cutoff_position < source.next_position - 1:
+                    last_position = max_source_position(session)
+                    truncated = last_position is not None and cutoff_position < last_position
             if before_item_id is not None:
                 if up_to_response_id is not None:
                     raise ValueError("up_to_response_id and before_item_id are mutually exclusive")
@@ -8229,238 +8269,33 @@ class SqlAlchemyConversationStore(ConversationStore):
                     raise ValueError("copy_items=False excludes a history cutoff")
                 truncated = True
 
-            # Copy items ordered by position so the fork preserves
-            # the original chronological order.
-            items_query = (
-                select(SqlConversationItem)
-                .where(
-                    SqlConversationItem.workspace_id == current_workspace_id(),
-                    SqlConversationItem.conversation_id == source_conversation_id,
-                    SqlConversationItem.response_id != PENDING_INPUT_RESPONSE_ID,
+            # Copy through the tail as of now, so items appended while the chunks
+            # copy stay with the source.
+            copy_through = cutoff_position
+            if copy_items and copy_through is None:
+                copy_through = (
+                    source.next_position - 1
+                    if source.next_position is not None
+                    else max_source_position(session)
                 )
-                .order_by(SqlConversationItem.position.asc())
+            # Items an interrupted fork staged under this id must not join this copy.
+            stale_fork_items = (
+                session.scalar(
+                    select(SqlConversationItem.id)
+                    .where(
+                        SqlConversationItem.workspace_id == current_workspace_id(),
+                        SqlConversationItem.conversation_id == new_conv_id,
+                    )
+                    .limit(1)
+                )
+                is not None
             )
-            if cutoff_position is not None:
-                items_query = items_query.where(SqlConversationItem.position <= cutoff_position)
-            source_items = session.execute(items_query).scalars().all() if copy_items else []
             # The fork carries the journal its history wrote: all of it, or for a
             # truncated fork what was written by its last copied item. A side chat
             # is about the session, not a continuation, so it starts with none, as
             # does a fork whose caller leaves the journal behind.
             copy_journal = copy_journal and copy_items and side_chat_parent_id is None
             journal_through: list[str] | None = [] if cutoff_position is not None else None
-            remapped_journal_data: dict[int, str] = {}
-            if copy_journal:
-                marker_positions = [
-                    pos
-                    for pos, item in enumerate(source_items)
-                    if decode_item_type(item.type) == "resource_event"
-                    and item.response_id.startswith("journal_")
-                ]
-                decoded_markers = (
-                    self._decode_item_data_batch(
-                        [source_items[pos].data for pos in marker_positions]
-                    )
-                    if marker_positions
-                    else []
-                )
-                changed_positions: list[int] = []
-                changed_markers: list[str] = []
-                for pos, payload in zip(marker_positions, decoded_markers, strict=True):
-                    data = json.loads(payload)
-                    resource = data.get("resource")
-                    if data.get("resource_type") != "journal" or not isinstance(resource, dict):
-                        continue
-                    entry_id = resource.get("entry_id")
-                    if not isinstance(entry_id, str):
-                        continue
-                    try:
-                        entry_id = uuid_to_bytes(entry_id).hex()
-                    except ValueError:
-                        continue
-                    if journal_through is not None:
-                        journal_through.append(entry_id)
-                    resource["entry_id"] = fork_journal_entry_id(new_conv_id, entry_id)
-                    if data.get("resource_id") == entry_id:
-                        data["resource_id"] = resource["entry_id"]
-                    changed_positions.append(pos)
-                    changed_markers.append(json.dumps(data))
-                if changed_markers:
-                    remapped_journal_data = dict(
-                        zip(
-                            changed_positions,
-                            self._encode_item_data_batch(changed_markers),
-                            strict=True,
-                        )
-                    )
-                if journal_through == []:
-                    copy_journal = False
-
-            # Compaction cursors refer to item IDs. Since every copied item gets
-            # a fresh ID, build the complete mapping before copying any payloads
-            # so compaction records can point at the fork's boundary item.
-            copy_prefix = (
-                new_conv_id[:SIDE_CHAT_COPY_ID_PREFIX_LEN]
-                if side_chat_parent_id is not None
-                else ""
-            )
-            copied_item_ids = {
-                src_item.id: copy_prefix
-                + generate_item_id(decode_item_type(src_item.type))[len(copy_prefix) :]
-                for src_item in source_items
-            }
-
-            # A fork binds its own workspace. Keep the source diagnosis as a
-            # historical notice, preserving item order and compaction cursors.
-            error_positions = [
-                pos
-                for pos, item in enumerate(source_items)
-                if decode_item_type(item.type) == "error"
-            ]
-            remapped_error_data: dict[int, str] = {}
-            remapped_error_search_text: dict[int, str | None] = {}
-            if error_positions:
-                decoded_errors = self._decode_item_data_batch(
-                    [source_items[pos].data for pos in error_positions]
-                )
-                changed_positions: list[int] = []
-                changed_errors: list[str] = []
-                for pos, payload in zip(error_positions, decoded_errors, strict=True):
-                    error_data = json.loads(payload)
-                    if error_data.get("code") != ErrorCode.WORKSPACE_MISSING:
-                        continue
-                    error_data.update(
-                        code="source_workspace_missing",
-                        level="info",
-                        title="The original session’s workspace was unavailable.",
-                        cause=None,
-                        remediation=None,
-                    )
-                    changed_positions.append(pos)
-                    changed_errors.append(json.dumps(error_data))
-                    remapped_error_search_text[pos] = self._item_search_text(
-                        NewConversationItem(
-                            type="error",
-                            response_id=source_items[pos].response_id,
-                            data=parse_item_data("error", error_data),
-                        )
-                    )
-                if changed_errors:
-                    remapped_error_data = dict(
-                        zip(
-                            changed_positions,
-                            self._encode_item_data_batch(changed_errors),
-                            strict=True,
-                        )
-                    )
-            # Payload rewrites use batch codecs before the insert transaction;
-            # a CockroachDB retry repeats SQL only. Unchanged payloads reuse
-            # their stored encoding, avoiding per-item codec round-trips.
-            compaction_positions = [
-                pos
-                for pos, src_item in enumerate(source_items)
-                if decode_item_type(src_item.type) == "compaction"
-            ]
-            remapped_compaction_data: dict[int, str] = {}
-            if compaction_positions:
-                decoded_compactions = self._decode_item_data_batch(
-                    [source_items[pos].data for pos in compaction_positions]
-                )
-                remapped: list[str] = []
-                for decoded_data in decoded_compactions:
-                    compaction_data = json.loads(decoded_data)
-                    boundary_id = compaction_data.get("last_item_id")
-                    mapped_boundary_id = copied_item_ids.get(boundary_id)
-                    if mapped_boundary_id is not None:
-                        compaction_data["last_item_id"] = mapped_boundary_id
-                    # Replay snapshots own attachment references just like message rows.
-                    if file_id_map:
-                        for message in compaction_data.get("compacted_messages") or []:
-                            if isinstance(message, dict):
-                                _remap_item_file_references(message, file_id_map, new_conv_id)
-                    remapped.append(json.dumps(compaction_data))
-                remapped_compaction_data = dict(
-                    zip(
-                        compaction_positions,
-                        self._encode_item_data_batch(remapped),
-                        strict=True,
-                    )
-                )
-
-            # Copied items reference session-scoped files by file_id
-            # (message attachment blocks, file resource events) that the
-            # fork does not own. When the caller copied those files into
-            # the fork, rewrite the references to the fork's own copies.
-            remapped_file_data: dict[int, str] = {}
-            if file_id_map:
-                file_ref_positions = [
-                    pos
-                    for pos, src_item in enumerate(source_items)
-                    if decode_item_type(src_item.type) in ("message", "resource_event")
-                ]
-                if file_ref_positions:
-                    decoded_payloads = self._decode_item_data_batch(
-                        [source_items[pos].data for pos in file_ref_positions]
-                    )
-                    changed_positions: list[int] = []
-                    changed_payloads: list[str] = []
-                    for ref_pos, decoded_payload in zip(
-                        file_ref_positions, decoded_payloads, strict=True
-                    ):
-                        item_data = json.loads(decoded_payload)
-                        if _remap_item_file_references(item_data, file_id_map, new_conv_id):
-                            changed_positions.append(ref_pos)
-                            changed_payloads.append(json.dumps(item_data))
-                    if changed_payloads:
-                        remapped_file_data = dict(
-                            zip(
-                                changed_positions,
-                                self._encode_item_data_batch(changed_payloads),
-                                strict=True,
-                            )
-                        )
-
-            prepared_item_rows: list[dict[str, Any]] = []
-            fts_rows: list[tuple[str, str, str]] = []
-            for pos, src_item in enumerate(source_items):
-                # Rewrite referenced IDs and historical workspace notices;
-                # other payloads are copied verbatim.
-                new_item_id = copied_item_ids[src_item.id]
-                search_text = remapped_error_search_text.get(pos, src_item.search_text)
-                # Forked items keep the source item's original timestamp
-                # (#6924); only the conversation row itself is stamped `now`.
-                prepared_item_rows.append(
-                    {
-                        "id": new_item_id,
-                        # Complete primary keys let the copies ride multi-row
-                        # INSERTs (see _bulk_insert_conversation_items).
-                        "workspace_id": src_item.workspace_id,
-                        "conversation_id": new_conv_id,
-                        "response_id": src_item.response_id,
-                        "created_at": src_item.created_at,
-                        "status": src_item.status,
-                        "position": pos,
-                        "type": src_item.type,
-                        "data": remapped_compaction_data.get(
-                            pos,
-                            remapped_file_data.get(
-                                pos,
-                                remapped_journal_data.get(
-                                    pos, remapped_error_data.get(pos, src_item.data)
-                                ),
-                            ),
-                        ),
-                        "search_text": search_text,
-                        "created_by": src_item.created_by,
-                    }
-                )
-                fts_rows.append((new_item_id, new_conv_id, search_text or ""))
-
-            # The clone copied len(source_items) items at dense positions
-            # 0..N-1, so its position allocator starts at N. Seed it from the
-            # snapshot (not the source row's counter) so the fork is correct
-            # even when the source predates the counter.
-            new_conv_values["next_position"] = len(source_items)
 
             # Cloned agent: the row itself is written to the Omnigent DB after
             # the AP session commits (see the block below the with-statement);
@@ -8594,6 +8429,253 @@ class SqlAlchemyConversationStore(ConversationStore):
             if extra_labels:
                 fork_labels.update(extra_labels)
 
+        copy_prefix = (
+            new_conv_id[:SIDE_CHAT_COPY_ID_PREFIX_LEN] if side_chat_parent_id is not None else ""
+        )
+        copied_item_ids: dict[str, str] = {}
+
+        def new_copy_item_id(encoded_type: int) -> str:
+            return (
+                copy_prefix + generate_item_id(decode_item_type(encoded_type))[len(copy_prefix) :]
+            )
+
+        def reserve_later_item_id(
+            read_sess: Session, item_id: str, chunk_last: SqlConversationItem
+        ) -> str | None:
+            """Map an item this copy has not reached yet; ``None`` if it is not copied."""
+            try:
+                uuid_to_bytes(item_id)
+            except ValueError:
+                return None
+            row = read_sess.execute(
+                select(
+                    SqlConversationItem.type,
+                    SqlConversationItem.position,
+                    SqlConversationItem.response_id,
+                ).where(
+                    SqlConversationItem.workspace_id == current_workspace_id(),
+                    SqlConversationItem.conversation_id == source_conversation_id,
+                    SqlConversationItem.id == item_id,
+                )
+            ).first()
+            if (
+                row is None
+                or copy_through is None
+                or row.response_id == PENDING_INPUT_RESPONSE_ID
+                or row.position > copy_through
+                or (row.position, item_id) <= (chunk_last.position, chunk_last.id)
+            ):
+                return None
+            copied_item_ids[item_id] = new_copy_item_id(row.type)
+            return copied_item_ids[item_id]
+
+        def prepare_chunk(
+            read_sess: Session, source_items: Sequence[SqlConversationItem], first_position: int
+        ) -> tuple[list[dict[str, Any]], list[tuple[str, str, str]]]:
+            """Build one chunk's copies; ``first_position`` is the fork position of its first."""
+            remapped_journal_data: dict[int, str] = {}
+            if copy_journal:
+                marker_positions = [
+                    pos
+                    for pos, item in enumerate(source_items)
+                    if decode_item_type(item.type) == "resource_event"
+                    and item.response_id.startswith("journal_")
+                ]
+                decoded_markers = (
+                    self._decode_item_data_batch(
+                        [source_items[pos].data for pos in marker_positions]
+                    )
+                    if marker_positions
+                    else []
+                )
+                changed_positions: list[int] = []
+                changed_markers: list[str] = []
+                for pos, payload in zip(marker_positions, decoded_markers, strict=True):
+                    data = json.loads(payload)
+                    resource = data.get("resource")
+                    if data.get("resource_type") != "journal" or not isinstance(resource, dict):
+                        continue
+                    entry_id = resource.get("entry_id")
+                    if not isinstance(entry_id, str):
+                        continue
+                    try:
+                        entry_id = uuid_to_bytes(entry_id).hex()
+                    except ValueError:
+                        continue
+                    if journal_through is not None:
+                        journal_through.append(entry_id)
+                    resource["entry_id"] = fork_journal_entry_id(new_conv_id, entry_id)
+                    if data.get("resource_id") == entry_id:
+                        data["resource_id"] = resource["entry_id"]
+                    changed_positions.append(pos)
+                    changed_markers.append(json.dumps(data))
+                if changed_markers:
+                    remapped_journal_data = dict(
+                        zip(
+                            changed_positions,
+                            self._encode_item_data_batch(changed_markers),
+                            strict=True,
+                        )
+                    )
+
+            # Compaction cursors refer to item IDs. Every copied item gets a fresh
+            # ID, mapped before payloads are copied so a compaction record can
+            # point at the fork's boundary item, even one in a later chunk.
+            for src_item in source_items:
+                if src_item.id not in copied_item_ids:
+                    copied_item_ids[src_item.id] = new_copy_item_id(src_item.type)
+
+            # A fork binds its own workspace. Keep the source diagnosis as a
+            # historical notice, preserving item order and compaction cursors.
+            error_positions = [
+                pos
+                for pos, item in enumerate(source_items)
+                if decode_item_type(item.type) == "error"
+            ]
+            remapped_error_data: dict[int, str] = {}
+            remapped_error_search_text: dict[int, str | None] = {}
+            if error_positions:
+                decoded_errors = self._decode_item_data_batch(
+                    [source_items[pos].data for pos in error_positions]
+                )
+                changed_positions: list[int] = []
+                changed_errors: list[str] = []
+                for pos, payload in zip(error_positions, decoded_errors, strict=True):
+                    error_data = json.loads(payload)
+                    if error_data.get("code") != ErrorCode.WORKSPACE_MISSING:
+                        continue
+                    error_data.update(
+                        code="source_workspace_missing",
+                        level="info",
+                        title="The original session’s workspace was unavailable.",
+                        cause=None,
+                        remediation=None,
+                    )
+                    changed_positions.append(pos)
+                    changed_errors.append(json.dumps(error_data))
+                    remapped_error_search_text[pos] = self._item_search_text(
+                        NewConversationItem(
+                            type="error",
+                            response_id=source_items[pos].response_id,
+                            data=parse_item_data("error", error_data),
+                        )
+                    )
+                if changed_errors:
+                    remapped_error_data = dict(
+                        zip(
+                            changed_positions,
+                            self._encode_item_data_batch(changed_errors),
+                            strict=True,
+                        )
+                    )
+            # Payload rewrites use batch codecs before the insert transaction;
+            # a CockroachDB retry repeats SQL only. Unchanged payloads reuse
+            # their stored encoding, avoiding per-item codec round-trips.
+            compaction_positions = [
+                pos
+                for pos, src_item in enumerate(source_items)
+                if decode_item_type(src_item.type) == "compaction"
+            ]
+            remapped_compaction_data: dict[int, str] = {}
+            if compaction_positions:
+                decoded_compactions = self._decode_item_data_batch(
+                    [source_items[pos].data for pos in compaction_positions]
+                )
+                remapped: list[str] = []
+                for decoded_data in decoded_compactions:
+                    compaction_data = json.loads(decoded_data)
+                    boundary_id = compaction_data.get("last_item_id")
+                    mapped_boundary_id = copied_item_ids.get(boundary_id)
+                    if mapped_boundary_id is None and isinstance(boundary_id, str):
+                        mapped_boundary_id = reserve_later_item_id(
+                            read_sess, boundary_id, source_items[-1]
+                        )
+                    if mapped_boundary_id is not None:
+                        compaction_data["last_item_id"] = mapped_boundary_id
+                    # Replay snapshots own attachment references just like message rows.
+                    if file_id_map:
+                        for message in compaction_data.get("compacted_messages") or []:
+                            if isinstance(message, dict):
+                                _remap_item_file_references(message, file_id_map, new_conv_id)
+                    remapped.append(json.dumps(compaction_data))
+                remapped_compaction_data = dict(
+                    zip(
+                        compaction_positions,
+                        self._encode_item_data_batch(remapped),
+                        strict=True,
+                    )
+                )
+
+            # Copied items reference session-scoped files by file_id
+            # (message attachment blocks, file resource events) that the
+            # fork does not own. When the caller copied those files into
+            # the fork, rewrite the references to the fork's own copies.
+            remapped_file_data: dict[int, str] = {}
+            if file_id_map:
+                file_ref_positions = [
+                    pos
+                    for pos, src_item in enumerate(source_items)
+                    if decode_item_type(src_item.type) in ("message", "resource_event")
+                ]
+                if file_ref_positions:
+                    decoded_payloads = self._decode_item_data_batch(
+                        [source_items[pos].data for pos in file_ref_positions]
+                    )
+                    changed_positions: list[int] = []
+                    changed_payloads: list[str] = []
+                    for ref_pos, decoded_payload in zip(
+                        file_ref_positions, decoded_payloads, strict=True
+                    ):
+                        item_data = json.loads(decoded_payload)
+                        if _remap_item_file_references(item_data, file_id_map, new_conv_id):
+                            changed_positions.append(ref_pos)
+                            changed_payloads.append(json.dumps(item_data))
+                    if changed_payloads:
+                        remapped_file_data = dict(
+                            zip(
+                                changed_positions,
+                                self._encode_item_data_batch(changed_payloads),
+                                strict=True,
+                            )
+                        )
+
+            prepared_item_rows: list[dict[str, Any]] = []
+            fts_rows: list[tuple[str, str, str]] = []
+            for pos, src_item in enumerate(source_items):
+                # Rewrite referenced IDs and historical workspace notices;
+                # other payloads are copied verbatim.
+                new_item_id = copied_item_ids[src_item.id]
+                search_text = remapped_error_search_text.get(pos, src_item.search_text)
+                # Forked items keep the source item's original timestamp
+                # (#6924); only the conversation row itself is stamped `now`.
+                prepared_item_rows.append(
+                    {
+                        "id": new_item_id,
+                        # Complete primary keys let the copies ride multi-row
+                        # INSERTs (see _bulk_insert_conversation_items).
+                        "workspace_id": src_item.workspace_id,
+                        "conversation_id": new_conv_id,
+                        "response_id": src_item.response_id,
+                        "created_at": src_item.created_at,
+                        "status": src_item.status,
+                        "position": first_position + pos,
+                        "type": src_item.type,
+                        "data": remapped_compaction_data.get(
+                            pos,
+                            remapped_file_data.get(
+                                pos,
+                                remapped_journal_data.get(
+                                    pos, remapped_error_data.get(pos, src_item.data)
+                                ),
+                            ),
+                        ),
+                        "search_text": search_text,
+                        "created_by": src_item.created_by,
+                    }
+                )
+                fts_rows.append((new_item_id, new_conv_id, search_text or ""))
+            return prepared_item_rows, fts_rows
+
         def insert_ap(session: Session) -> SqlConversation:
             if (
                 session.get(
@@ -8605,21 +8687,82 @@ class SqlAlchemyConversationStore(ConversationStore):
                 raise LookupError(f"conversation not found: {source_conversation_id!r}")
             new_conv = SqlConversation(**new_conv_values)
             session.add(new_conv)
-            # Flush the parent conversation before the item copies so the
-            # parent-before-items write order holds regardless of autoflush.
-            session.flush()
-            # Explicit multi-row INSERTs avoid comment-sensitive MySQL
-            # executemany rewriting (see _bulk_insert_conversation_items).
-            _bulk_insert_conversation_items(session, prepared_item_rows)
-            insert_fts_bulk(session, fts_rows)
             if fork_labels:
                 _upsert_labels(session, new_conv_id, fork_labels, now)
             return new_conv
 
-        # Journal rows are invisible until the conversation is published. A failed
-        # batch must not expose a fork with only part of its plan history.
+        def insert_item_chunk(
+            session: Session,
+            item_rows: list[dict[str, Any]],
+            chunk_fts_rows: list[tuple[str, str, str]],
+        ) -> None:
+            # Explicit multi-row INSERTs avoid comment-sensitive MySQL
+            # executemany rewriting (see _bulk_insert_conversation_items).
+            _bulk_insert_conversation_items(session, item_rows)
+            insert_fts_bulk(session, chunk_fts_rows)
+
+        def copy_items_in_chunks() -> int:
+            """Stage the copied items in bounded transactions and return how many."""
+            copied_count = 0
+            after: tuple[int, str] | None = None
+            while copy_through is not None:
+                chunk_query = select(SqlConversationItem).where(
+                    SqlConversationItem.workspace_id == current_workspace_id(),
+                    SqlConversationItem.conversation_id == source_conversation_id,
+                    SqlConversationItem.response_id != PENDING_INPUT_RESPONSE_ID,
+                    SqlConversationItem.position <= copy_through,
+                )
+                if after is not None:
+                    # MySQL seeks on ``position >=`` but only filters a row comparison,
+                    # so the tie on ``id`` is a filter after the range start.
+                    chunk_query = chunk_query.where(
+                        SqlConversationItem.position >= after[0],
+                        or_(
+                            SqlConversationItem.position > after[0],
+                            SqlConversationItem.id > after[1],
+                        ),
+                    )
+                with self._conv_session("read_fork_source_items") as read_sess:
+                    # Keyset order over (position, id) keeps the chronological order.
+                    source_items = (
+                        read_sess.execute(
+                            chunk_query.order_by(
+                                SqlConversationItem.position, SqlConversationItem.id
+                            ).limit(_FORK_COPY_CHUNK_SIZE)
+                        )
+                        .scalars()
+                        .all()
+                    )
+                    if not source_items:
+                        break
+                    item_rows, chunk_fts_rows = prepare_chunk(
+                        read_sess, source_items, copied_count
+                    )
+                    after = (source_items[-1].position, source_items[-1].id)
+                run_write_transaction(
+                    self._conv_session_immediate,
+                    "insert_fork_item_chunk",
+                    lambda session, rows=item_rows, fts=chunk_fts_rows: insert_item_chunk(
+                        session, rows, fts
+                    ),
+                )
+                copied_count += len(source_items)
+                if len(source_items) < _FORK_COPY_CHUNK_SIZE or after[0] >= copy_through:
+                    break
+            return copied_count
+
+        # Items and journal rows are staged in bounded transactions and stay invisible
+        # until the conversation row publishes the fork; a failure discards them, so no
+        # fork appears with only part of its history.
         reserve_fork_journal(self._session_immediate, new_conv_id)
         try:
+            if stale_fork_items:
+                self._discard_fork_items(new_conv_id)
+            # The clone copies its items at dense positions 0..N-1, so its position
+            # allocator starts at N, not at the source row's counter.
+            new_conv_values["next_position"] = copy_items_in_chunks()
+            if journal_through == []:
+                copy_journal = False
             if copy_journal:
                 copy_journal_for_fork(
                     self._session_immediate,
@@ -8633,6 +8776,10 @@ class SqlAlchemyConversationStore(ConversationStore):
                 insert_ap,
             )
         except BaseException:
+            try:
+                self._discard_fork_items(new_conv_id)
+            except Exception:
+                _logger.exception("Failed to discard the partial copy of fork %s", new_conv_id)
             discard_fork_journal(self._session_immediate, new_conv_id)
             raise
 
@@ -8838,10 +8985,10 @@ class SqlAlchemyConversationStore(ConversationStore):
         every related row explicitly (no DB-level CASCADE).
 
         Collects the full subtree of conversation IDs (the target plus
-        all direct/indirect children), then deletes their items, labels,
-        comments, policies, and session-permission rows before deleting
-        the conversation rows themselves (children before parent), and
-        finally their journals.
+        all direct/indirect children), then deletes their items, labels and
+        conversation rows in bounded transactions, children before parents and
+        the target last, followed by their comments, policies, session-permission
+        rows, metadata and journals.
 
         :param conversation_id: Unique conversation identifier,
             e.g. ``"conv_abc123"``.
@@ -8852,7 +8999,8 @@ class SqlAlchemyConversationStore(ConversationStore):
         :returns: ``True`` if the conversation existed,
             ``False`` otherwise.
         :raises SQLAlchemyError: When deleting the conversation rows fails, which
-            leaves the conversation in place; a later cleanup failure is logged.
+            leaves the conversation in place, possibly without some descendants or
+            items; deleting it again finishes the job. A later cleanup failure is logged.
         """
         # Public deletion removes AP rows first so the conversation is immediately unreachable.
         # Metadata and journal cleanup runs after deletion; failures are logged because the
@@ -8864,31 +9012,38 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         notify_deleted = run_delete_hooks and bool(getattr(self, "_delete_hooks", ()))
 
-        def delete_ap(
-            ap_sess: Session,
-        ) -> tuple[list[str], dict[str, str], dict[str, dict[str, str]]] | None:
-            row = ap_sess.get(SqlConversation, (current_workspace_id(), conversation_id))
-            if not row:
-                return None
-            # One query per tree level, not a recursive CTE: MySQL 8.4 fails a recursive
-            # CTE with error 1146 when its temporary table has to be created on disk.
-            subtree_ids = [conversation_id]
-            seen_ids = {conversation_id}
-            level_ids = [conversation_id]
-            while level_ids:
-                children_by_parent = self._child_conversation_ids_by_parent(ap_sess, level_ids)
-                level_ids = [
-                    child_id
-                    for child_ids in children_by_parent.values()
-                    for child_id in child_ids
-                    if child_id not in seen_ids
-                ]
-                seen_ids.update(level_ids)
-                subtree_ids.extend(level_ids)
-            # Keep origin capture in the same snapshot as the existing subtree deletion.
-            deleted_labels: dict[str, dict[str, str]] = {}
-            retained_tasks: dict[str, str] = {}
-            if notify_deleted:
+        def collect_subtree(
+            retained_tasks: dict[str, str], deleted_labels: dict[str, dict[str, str]]
+        ) -> list[str] | None:
+            """Return the remaining subtree in breadth-first order, root first."""
+            with self._conv_session("collect_conversation_subtree") as ap_sess:
+                if ap_sess.get(SqlConversation, (current_workspace_id(), conversation_id)) is None:
+                    return None
+                # One query per tree level, not a recursive CTE: MySQL 8.4 fails a recursive
+                # CTE with error 1146 when its temporary table has to be created on disk.
+                subtree_ids = [conversation_id]
+                seen_ids = {conversation_id}
+                level_ids = [conversation_id]
+                while level_ids:
+                    next_level_ids: list[str] = []
+                    for parent_ids in batched(level_ids, _SUBTREE_PARENT_BATCH_SIZE):
+                        for child_id in ap_sess.scalars(
+                            select(SqlConversation.id).where(
+                                SqlConversation.workspace_id == current_workspace_id(),
+                                SqlConversation.parent_conversation_id.in_(parent_ids),
+                            )
+                        ):
+                            if child_id not in seen_ids:
+                                seen_ids.add(child_id)
+                                next_level_ids.append(child_id)
+                    subtree_ids.extend(next_level_ids)
+                    level_ids = next_level_ids
+                # Capture origins before any row goes, so a retry still has them.
+                label_keys = (
+                    (SCHEDULED_TASK_ORIGIN_LABEL_KEY, PROJECT_IDENTITY_LABEL_KEY)
+                    if notify_deleted
+                    else (SCHEDULED_TASK_ORIGIN_LABEL_KEY,)
+                )
                 for label_ids in batched(subtree_ids, _DELETE_LABEL_BATCH_SIZE):
                     label_rows = ap_sess.execute(
                         select(
@@ -8898,54 +9053,112 @@ class SqlAlchemyConversationStore(ConversationStore):
                         ).where(
                             SqlConversationLabel.workspace_id == current_workspace_id(),
                             SqlConversationLabel.conversation_id.in_(label_ids),
-                            SqlConversationLabel.key.in_(
-                                (SCHEDULED_TASK_ORIGIN_LABEL_KEY, PROJECT_IDENTITY_LABEL_KEY)
-                            ),
+                            SqlConversationLabel.key.in_(label_keys),
                         )
                     )
                     for deleted_id, key, value in label_rows:
-                        if value is not None:
-                            if key == PROJECT_IDENTITY_LABEL_KEY:
-                                deleted_labels.setdefault(deleted_id, {})[key] = value
-                            if key == SCHEDULED_TASK_ORIGIN_LABEL_KEY:
-                                retained_tasks[
-                                    continued_sandbox_host_id(value, current_workspace_id())
-                                ] = value
-            else:
-                origin_task_ids = ap_sess.scalars(
-                    select(SqlConversationLabel.value).where(
-                        SqlConversationLabel.workspace_id == current_workspace_id(),
-                        SqlConversationLabel.conversation_id.in_(subtree_ids),
-                        SqlConversationLabel.key == SCHEDULED_TASK_ORIGIN_LABEL_KEY,
-                    )
-                ).all()
-                retained_tasks = {
-                    continued_sandbox_host_id(task_id, current_workspace_id()): task_id
-                    for task_id in origin_task_ids
-                    if task_id is not None
-                }
-            delete_fts_by_conversation_ids(ap_sess, list(subtree_ids))
+                        if value is None:
+                            continue
+                        if key == PROJECT_IDENTITY_LABEL_KEY:
+                            deleted_labels.setdefault(deleted_id, {})[key] = value
+                        else:
+                            retained_tasks[
+                                continued_sandbox_host_id(value, current_workspace_id())
+                            ] = value
+                return subtree_ids
+
+        def delete_rows(ap_sess: Session, batch_ids: Sequence[str]) -> None:
             ap_sess.execute(
-                delete(SqlConversationItem).where(
-                    SqlConversationItem.workspace_id == current_workspace_id(),
-                    SqlConversationItem.conversation_id.in_(subtree_ids),
+                delete(SqlConversation).where(
+                    SqlConversation.workspace_id == current_workspace_id(),
+                    SqlConversation.id.in_(batch_ids),
                 )
             )
             ap_sess.execute(
                 delete(SqlConversationLabel).where(
                     SqlConversationLabel.workspace_id == current_workspace_id(),
-                    SqlConversationLabel.conversation_id.in_(subtree_ids),
+                    SqlConversationLabel.conversation_id.in_(batch_ids),
                 )
             )
-            ap_sess.execute(
-                delete(SqlConversation).where(
-                    SqlConversation.workspace_id == current_workspace_id(),
-                    SqlConversation.id.in_(subtree_ids),
-                    SqlConversation.id != conversation_id,
+
+        def delete_search_rows(deleted: Sequence[str]) -> None:
+            # The SQLite search index can only be filtered by scanning it, so it is
+            # cleared once rows are gone, one statement per batch of conversations.
+            for search_ids in batched(deleted, _SUBTREE_PARENT_BATCH_SIZE):
+                run_write_transaction(
+                    self._conv_session_immediate,
+                    "delete_conversation_search_rows",
+                    lambda ap_sess, batch=search_ids: delete_fts_by_conversation_ids(
+                        ap_sess, list(batch)
+                    ),
                 )
-            )
-            ap_sess.delete(row)
-            return subtree_ids, retained_tasks, deleted_labels
+
+        def delete_items(batch_ids: Sequence[str]) -> None:
+            for batch_id in batch_ids:
+                self._delete_conversation_items_in_chunks(
+                    batch_id, "delete_conversation_item_chunk"
+                )
+
+        def delete_root(ap_sess: Session, *, allow_children: bool) -> bool:
+            if not allow_children and (
+                ap_sess.scalar(
+                    select(SqlConversation.id)
+                    .where(
+                        SqlConversation.workspace_id == current_workspace_id(),
+                        SqlConversation.parent_conversation_id == conversation_id,
+                    )
+                    .limit(1)
+                )
+                is not None
+            ):
+                return False
+            delete_rows(ap_sess, (conversation_id,))
+            return True
+
+        def delete_ap(
+            retained_tasks: dict[str, str],
+            deleted_labels: dict[str, dict[str, str]],
+            deleted_ids: list[str],
+        ) -> list[str] | None:
+            """Delete the subtree in bounded transactions, leaves first and the root last.
+
+            A failure leaves the root and every undeleted descendant reachable from it,
+            so deleting the root again finishes the job.
+            """
+            subtree_ids: dict[str, None] = {}
+            for pass_index in range(_SUBTREE_DELETE_PASSES):
+                pass_ids = collect_subtree(retained_tasks, deleted_labels)
+                if pass_ids is None:
+                    # Gone before this call deleted anything, or a concurrent delete won.
+                    return list(subtree_ids) or None
+                subtree_ids.update(dict.fromkeys(pass_ids))
+                pass_start = len(deleted_ids)
+                # Reversed breadth-first order deletes every child before its parent.
+                for batch_ids in batched(pass_ids[:0:-1], _DELETE_CONVERSATION_BATCH_SIZE):
+                    delete_items(batch_ids)
+                    run_write_transaction(
+                        self._conv_session_immediate,
+                        "delete_conversation_rows",
+                        lambda ap_sess, batch=batch_ids: delete_rows(ap_sess, batch),
+                    )
+                    deleted_ids.extend(batch_ids)
+                    # Appends do not check the row, so drain any committed meanwhile.
+                    delete_items(batch_ids)
+                delete_items((conversation_id,))
+                # A child created after collection would be orphaned; collect again.
+                if run_write_transaction(
+                    self._conv_session_immediate,
+                    "delete_root_conversation_row",
+                    lambda ap_sess, last=pass_index == _SUBTREE_DELETE_PASSES - 1: delete_root(
+                        ap_sess, allow_children=last
+                    ),
+                ):
+                    deleted_ids.append(conversation_id)
+                    delete_items((conversation_id,))
+                    delete_search_rows(deleted_ids[pass_start:])
+                    break
+                delete_search_rows(deleted_ids[pass_start:])
+            return list(subtree_ids)
 
         def delete_metadata(
             session: Session,
@@ -9074,15 +9287,24 @@ class SqlAlchemyConversationStore(ConversationStore):
                     )
                 )
 
-        def delete_all() -> list[DeletedConversation] | None:
-            ap_result = run_write_transaction(
-                self._conv_session_immediate,
-                "delete_conversation_rows",
-                delete_ap,
-            )
-            if ap_result is None:
-                return None
-            subtree_ids, retained_tasks, deleted_labels = ap_result
+        def delete_all() -> tuple[list[DeletedConversation] | None, Exception | None]:
+            retained_tasks: dict[str, str] = {}
+            deleted_labels: dict[str, dict[str, str]] = {}
+            deleted_ids: list[str] = []
+            ap_error: Exception | None = None
+            try:
+                subtree_ids = delete_ap(retained_tasks, deleted_labels, deleted_ids)
+            except Exception as exc:
+                # Descendants already deleted are unreachable from the root, so a retry
+                # cannot find them: clean their metadata now, then report the failure.
+                if not deleted_ids:
+                    raise
+                ap_error = exc
+                subtree_ids = list(deleted_ids)
+                with suppress(SQLAlchemyError):
+                    delete_search_rows(subtree_ids)
+            if subtree_ids is None:
+                return None, None
             # Batches that committed before a failure still notify their hooks.
             deleted_conversations: list[DeletedConversation] = []
             try:
@@ -9095,7 +9317,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                     "Deleted conversation %s but failed to clean up its remaining rows",
                     conversation_id,
                 )
-            return deleted_conversations
+            return deleted_conversations, ap_error
 
         from omnigent.inner._subprocess_lifecycle import await_cleanup_task
 
@@ -9105,7 +9327,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         # caller gets the delete's result rather than CancelledError.
         delete_task = asyncio.create_task(asyncio.to_thread(delete_all))
         await await_cleanup_task(delete_task)
-        deleted_conversations = delete_task.result()
+        deleted_conversations, ap_error = delete_task.result()
         if deleted_conversations is None:
             return False
         if deleted_conversations:
@@ -9115,8 +9337,37 @@ class SqlAlchemyConversationStore(ConversationStore):
                     asyncio.to_thread(self._notify_deleted, tuple(deleted_conversations))
                 )
             )
+        if ap_error is not None:
+            raise ap_error
 
         return True
+
+    def _discard_fork_items(self, fork_id: str) -> None:
+        """Remove the items an unpublished fork staged, in bounded transactions."""
+        with self._conv_session("check_fork_published") as session:
+            # A published conversation under this id owns its items.
+            if session.get(SqlConversation, (current_workspace_id(), fork_id)) is not None:
+                return
+        self._delete_conversation_items_in_chunks(fork_id, "discard_fork_item_chunk")
+        run_write_transaction(
+            self._conv_session_immediate,
+            "discard_fork_search_rows",
+            lambda session: delete_fts_by_conversation_ids(session, [fork_id]),
+        )
+
+    def _delete_conversation_items_in_chunks(
+        self, conversation_id: str, operation_name: str
+    ) -> None:
+        """Delete every item of one conversation, one bounded transaction per chunk."""
+        while (
+            run_write_transaction(
+                self._conv_session_immediate,
+                operation_name,
+                lambda session: _delete_conversation_item_chunk(session, conversation_id),
+            )
+            == _DELETE_ITEM_CHUNK_SIZE
+        ):
+            pass
 
     def _delete_session_journals(self, conversation_ids: list[str]) -> None:
         """Delete journals in bounded transactions.
