@@ -409,10 +409,28 @@ def test_a_step_never_materializes_a_wide_directory(
     assert store.delete(space.id) is True
 
     steps = 0
-    while store._drain_step():
-        assert files.listed_entries <= volume_module._DRAIN_READS_PER_STEP
+    while True:
+        store._drain_step()
+        # The subtree's listings stay within the read budget; enumerating the
+        # pending notes is budget-free, bounded only by the candidate cap.
+        assert (
+            files.listed_entries
+            <= volume_module._DRAIN_READS_PER_STEP + volume_module._DRAIN_NOTE_CANDIDATES
+        )
         files.reset_calls()
         steps += 1
+        content = [
+            path
+            for path, entry in files.tree().items()
+            if not entry.is_directory and f"/spaces/{space.id}/" in path
+        ]
+        notes = [
+            path
+            for path, entry in files.tree().items()
+            if "/.trash/" in path and not entry.is_directory
+        ]
+        if not content and not notes:
+            break
         assert steps < 200, "the drain made no progress"
     assert not [
         path
@@ -1310,3 +1328,114 @@ def test_a_partway_create_failure_leaves_no_visible_space() -> None:
     created = store.create(ALICE, "Board")
     assert [space.name for space in store.list_owned_page(ALICE, limit=10)[0]] == ["Board"]
     assert store.get(created.id) is not None
+
+
+def test_a_backlog_of_notes_never_stalls_the_piggyback() -> None:
+    # Sixteen-plus pending notes once spent the whole small step enumerating
+    # themselves; every committed write then removed nothing, forever. The
+    # candidate listing no longer consumes the step's read budget, so public
+    # writes alone — the production piggyback budgets — drain the backlog.
+    store, files, _ = make_volume_space_store(maintain=True)
+    handles = []
+    for number in range(17):
+        handle = store.space_files(store.create(ALICE, f"Wide {number}").id)
+        handle.mkdirs("data")
+        handle.create_json("data/x.json", {"n": number})
+        handles.append(handle)
+    # Record deletes go through delete_tree, which notes without draining.
+    for handle in handles:
+        handle.delete_tree("data")
+    assert len([path for path, _ in files.tree().items() if "/.trash/" in path]) >= 16
+
+    writes = 0
+    while True:
+        store.create(ALICE, "Scratch")
+        space_id = [space.id for space in store.list_owned_page(ALICE, limit=100)[0]][-1]
+        store.delete(space_id)
+        writes += 1
+        content = [
+            path
+            for path, entry in files.tree().items()
+            if not entry.is_directory and "/data/x.json" in path
+        ]
+        notes = [
+            path
+            for path, entry in files.tree().items()
+            if "/.trash/" in path and not entry.is_directory
+        ]
+        if not content and not notes:
+            break
+        assert writes < 300, "the backlog never drained"
+    assert writes > 1  # the piggyback budget really bounded each step
+
+
+def test_a_listing_costs_no_more_with_a_long_deletion_history(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Hold the live entry count and the page size fixed while fully drained
+    # deletions accumulate: the pointer mirror keeps every historical
+    # pointer forever, but a listing probes only the pointers its physical
+    # entries name, so the answer and the work stay history-independent.
+    monkeypatch.setattr(volume_module, "_DRAIN_REMOVALS_PER_STEP", 64)
+    store, files, _ = make_volume_space_store(maintain=True)
+    handle = store.space_files(store.create(ALICE, "Board").id)
+    handle.mkdirs("docs/x")
+    handle.create_json("docs/keep.json", {"n": 1})
+    work_by_history: dict[int, int] = {}
+    for history in (9, 49, 199):
+        for _ in range(history - len(work_by_history)):
+            handle.mkdirs("docs/x")
+            handle.create_json("docs/x/a.json", {"n": 1})
+            handle.delete_tree("docs/x")
+            while store._drain_step():
+                pass
+        mark = len(files.calls)
+        page, more = handle.list_page("docs", after=None, limit=1)
+        work_by_history[history] = len(files.calls[mark:])
+        assert page == ["keep.json"] and more is False
+        assert handle.list_paths("docs") == ["keep.json"]
+    assert len(set(work_by_history.values())) == 1, work_by_history
+
+
+def test_a_listing_racing_a_space_delete_never_answers_a_partial_tree() -> None:
+    # Polly's interleaving: the listing sees the space live, another instance
+    # deletes it, cleanup removes its files, and the paused listing resumes.
+    # The post-read check re-reads the space's metadata — a whole-space
+    # delete commits without advancing a pointer — so the answer is the
+    # pre-delete tree or NotFound, never a partially drained directory.
+    store, files, _ = make_volume_space_store(maintain=True)
+    space = store.create(ALICE, "Board")
+    handle = store.space_files(space.id)
+    handle.mkdirs("docs")
+    for number in range(6):
+        handle.create_json(f"docs/f{number}.json", {"n": number})
+
+    arrived, resume = files.gate_calls("/files/docs", count=1)
+    listed: list = []
+
+    def lister() -> None:
+        try:
+            listed.append(("listed", handle.list_paths("docs")))
+        except NotFound as error:
+            listed.append(("not_found", error))
+
+    thread = threading.Thread(target=lister)
+    thread.start()
+    assert arrived.wait(10)
+    # The paused listing stays paused on resume; later calls run ungated.
+    files._gates.clear()
+    assert store.delete(space.id) is True
+    while store._drain_step():
+        pass
+    assert not [
+        path
+        for path, entry in files.tree().items()
+        if not entry.is_directory and f"/spaces/{space.id}/" in path
+    ]
+    resume.set()
+    thread.join(10)
+    assert listed[0][0] == "not_found"
+
+    # The batch re-check carries the same liveness probe.
+    results = handle.list_paths_batch(["docs"])
+    assert all(isinstance(result.error, NotFound) for result in results)

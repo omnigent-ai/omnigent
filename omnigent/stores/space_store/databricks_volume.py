@@ -184,7 +184,9 @@ _DRAIN_DIR_VISITS_PER_STEP = 64
 _DRAIN_READS_PER_STEP = 128
 # The smaller budget a step piggybacked on a committed request runs with, so
 # the request pays a bounded cleanup cost; the saved frontier carries the rest
-# to the next trigger.
+# to the next trigger. Enumerating the pending notes is free of the step's
+# read budget — a backlog of notes must never spend the whole step discovering
+# itself — so every enabled step still removes something.
 _DRAIN_PIGGYBACK_REMOVALS = 8
 _DRAIN_PIGGYBACK_READS = 16
 _DRAIN_PIGGYBACK_NOTES = 2
@@ -759,6 +761,8 @@ class DatabricksVolumeSpaceStore(SpaceStore):
         if liveness is not None:
             calls.append(lambda: alive.append(self._file_exists(liveness)))
         self._together(calls)
+        if liveness is not None and not alive[0]:
+            raise NotFound("Space not found")
         generations: dict[str, int | None] = dict.fromkeys(paths, None)
         hits = [logical for logical, present in exists.items() if present]
         if hits:
@@ -1182,13 +1186,12 @@ class DatabricksVolumeSpaceStore(SpaceStore):
         reads_left = [_DRAIN_READS_PER_STEP if reads is None else reads]
         removed = drained = 0
         try:
-            candidates = self._list_directory(
-                self._join(_TRASH_DIR),
-                bound=min(_DRAIN_NOTE_CANDIDATES, reads_left[0]),
-            )
+            # Enumerating candidates does not consume the step's read budget:
+            # a backlog larger than the budget must never spend the whole step
+            # discovering itself and process nothing.
+            candidates = self._list_directory(self._join(_TRASH_DIR), bound=_DRAIN_NOTE_CANDIDATES)
         except NotFound:
             return 0
-        reads_left[0] -= len(candidates)
         pending = sum(1 for _, is_dir, _ in candidates if not is_dir)
         for note, is_dir, _ in candidates:
             if remaining <= 0 or reads_left[0] <= 0 or drained >= note_cap:
@@ -1511,32 +1514,42 @@ class _VolumeSpaceFiles(SpaceFiles):
         covering: Sequence[tuple[str, ...]],
         *,
         fast: bool = False,
+        liveness: str | None = None,
     ) -> bool:
-        """Whether any covering pointer moved since a read's resolution.
+        """Whether the scope or any covering pointer moved since a read's
+        resolution.
 
         The same fixed pointer paths the resolution used. With *fast*, the
         read ran optimistically against the logical path because the scope
         had no pointer tree: any pointer tree appearing since — the sentinel —
-        is itself the move, one call instead of a wave.
+        is itself the move, one call instead of a wave. *liveness* adds the
+        space's metadata to the same wave: a whole-space delete commits by
+        removing it, without advancing a pointer, so a pointer-only recheck
+        would accept a listing read across a partially cleaned dead space.
         """
         if fast:
-            return self._store._directory_exists(self._pointer_root)
+            checks: list[bool] = []
+            calls: list[Callable[[], None]] = [
+                lambda: checks.append(self._store._directory_exists(self._pointer_root))
+            ]
+            if liveness is not None:
+                calls.append(lambda: checks.append(not self._store._file_exists(liveness)))
+            self._store._together(calls)
+            return any(checks)
         paths: dict[str, str] = {}
         if self._user_key is not None:
             paths[""] = self._store._pointer_path(self._pointer_root, ())
         for target in covering:
             paths["/".join(target)] = self._store._pointer_path(self._pointer_root, target)
-        fresh, _ = self._store._probe_pointers(paths)
+        fresh, live = self._store._probe_pointers(paths, liveness=liveness)
+        if not live:
+            return True  # The space's metadata went: the whole scope moved.
         return any(fresh.get(key) != snapshot.get(key) for key in paths)
 
     @contextlib.contextmanager
     def exclusive(self, name: str) -> Iterator[bool]:
-        # Every document write holds a record lock across its commit, so its
-        # release is the committed-write boundary the drain piggybacks on: one
-        # small bounded cleanup step per record write, read live from the
-        # maintenance flag — after the lock's lease closes, so cleanup never
-        # holds the writer's connection while its note validation opens
-        # another.
+        # A record lock's release ends a committed write; one small bounded
+        # cleanup step follows it, after the lock's lease closes.
         with self._store._name_lock(self._scope, name, query_name="lock_space_scope") as held:
             yield held
         self._store._drain_piggyback()
@@ -1616,7 +1629,7 @@ class _VolumeSpaceFiles(SpaceFiles):
             entries = optimistic[0]
             if entries is None:
                 raise NotFound("Space directory not found") from None
-            if self._moved({}, covering, fast=True):
+            if self._moved({}, covering, fast=True, liveness=self._alive_path()):
                 return self._relisted(parts)
             return self._present(entries, {})
         resolved = self._resolve(parts, include_self=True, snapshot=snapshot, alive=True)
@@ -1624,7 +1637,7 @@ class _VolumeSpaceFiles(SpaceFiles):
             raise NotFound("Space not found")
         directory, snapshot = resolved
         entries, detached = self._read_listing(directory, parts)
-        if self._moved(snapshot, covering):
+        if self._moved(snapshot, covering, liveness=self._alive_path()):
             return self._relisted(parts)
         return self._present(entries, detached)
 
@@ -1646,7 +1659,9 @@ class _VolumeSpaceFiles(SpaceFiles):
             raise NotFound("Space not found")
         directory, snapshot = resolved
         entries, detached = self._read_listing(directory, parts)
-        if self._moved(snapshot, self._covering(parts, include_self=True)):
+        if self._moved(
+            snapshot, self._covering(parts, include_self=True), liveness=self._alive_path()
+        ):
             raise NotFound("Space directory not found") from None
         return self._present(entries, detached)
 
@@ -1655,30 +1670,25 @@ class _VolumeSpaceFiles(SpaceFiles):
     ) -> tuple[list[tuple[str, bool, int | None]], dict[str, int]]:
         """The directory's entries and its detached children's generations.
 
-        The directory and the parent's slot in the fixed pointer mirror tree
-        are listed together; each child slot present — the rare case — holds
-        a directory whose ``@ptr`` names the live generation, read in one
-        more wave.
+        The pointer values come from the physical entries themselves: each
+        directory entry names either a live generation (``<name>.g<n>``) or a
+        plain directory, and the entry's logical name is what its pointer
+        names. Probing exactly those pointers keeps a listing's work bounded
+        by the entries present — the pointer mirror keeps every historical
+        deletion forever, so enumerating the mirror slot would make each
+        listing cost work proportional to the scope's whole deletion history.
         """
-        slot = "/".join((self._pointer_root, *parts))  # type: ignore[arg-type]
-
-        def read_entries() -> Any:
-            return self._read_entries_at(directory)()
-
-        def read_pointers() -> Any:
-            try:
-                return self._store._list_directory(slot)
-            except NotFound:
-                return []
-
-        # Results come back in call order, whichever read finishes first.
-        entries, pointers = self._store._together([read_entries, read_pointers])
+        entries = self._read_entries_at(directory)()
         if entries is None:
             raise NotFound("Space directory not found") from None
-        children = [name for name, is_dir, _ in pointers if is_dir]
+        wanted: set[str] = set()
+        for name, is_dir, _ in entries:
+            if not is_dir:
+                continue
+            match = _GEN_SUFFIX.search(name)
+            wanted.add(name[: match.start()] if match is not None else name)
         pointer_paths = {
-            name: self._store._pointer_path(self._pointer_root, (*parts, name))
-            for name in children
+            name: self._store._pointer_path(self._pointer_root, (*parts, name)) for name in wanted
         }
         detached = self._store._probe_pointers(pointer_paths)[0] if pointer_paths else {}
         generations = {
@@ -1907,16 +1917,22 @@ class _VolumeSpaceFiles(SpaceFiles):
         answers = self._store._together(
             [lambda parts=parts: read_at(parts) for _, parts in entries]
         )
-        # The window is one multi-entry observation: re-probe its pointers, and
-        # a path a committed deletion moved underneath reads once more. With no
-        # pointer tree in the scope (the common case), the re-probe is one
-        # sentinel call and nothing can have moved.
-        fresh, _, _ = self._probe_scope(targets)
+        # The window is one multi-entry observation: re-probe its pointers —
+        # and the space's liveness, since a whole-space delete commits by
+        # removing metadata without advancing a pointer — and a path a
+        # committed deletion moved underneath reads once more. With no pointer
+        # tree in the scope (the common case), the re-probe is one sentinel
+        # call plus the liveness probe, and nothing can have moved.
+        fresh, still_alive, _ = self._probe_scope(targets, liveness=self._alive_path())
         moved_keys = {key for key, generation in fresh.items() if snapshot.get(key) != generation}
+        if not still_alive:
+            moved_keys.add("__space_gone__")
 
         def answer(index: int, parts: tuple[str, ...], base: BatchResult) -> BatchResult:
-            if not any("/".join(target) in moved_keys for target in covering[index]) and not (
-                self._user_key is not None and "" in moved_keys
+            if (
+                "__space_gone__" not in moved_keys
+                and not any("/".join(target) in moved_keys for target in covering[index])
+                and not (self._user_key is not None and "" in moved_keys)
             ):
                 return base
             try:

@@ -506,8 +506,14 @@ class SpaceStoreCase:
         """Run the backend's deferred cleanup, if it has one, until it is done."""
         if self.kind == "volume":
             store = self.store
-            while store._drain_step():
-                pass
+            while True:
+                store._drain_step()
+                tree = self.fake.tree() if self.fake is not None else {}
+                pending = any(
+                    "/.trash/" in path and not entry.is_directory for path, entry in tree.items()
+                )
+                if not pending:
+                    break
         else:
             from omnigent.stores.space_store.local import LocalSpaceStore
 
