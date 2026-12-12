@@ -559,6 +559,17 @@ describe("CodeMirrorComposerInput readline keys off macOS", () => {
   });
 });
 
+describe("CodeMirrorComposerInput word keys off macOS", () => {
+  it("deletes one Japanese word on Ctrl+Backspace", () => {
+    const { content, target } = mount({ value: "これはテストです" });
+    act(() => target().setSelectionRange(8, 8));
+
+    fireEvent.keyDown(content, { key: "Backspace", ctrlKey: true });
+
+    expect(target().value).toBe("これはテスト");
+  });
+});
+
 describe("CodeMirrorComposerInput mention tokens", () => {
   const tokenMarks = (container: HTMLElement) =>
     Array.from(container.querySelectorAll('[data-testid="composer-mention-token"]')).map(
