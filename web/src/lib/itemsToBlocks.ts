@@ -451,6 +451,7 @@ function functionCallOutputToBlock(item: FunctionCallOutputItem): ToolResultBloc
     callId: item.call_id,
     agentName: ctx.agent ?? "",
     output: item.output,
+    ...(item.is_error === true ? { isError: true } : {}),
   };
 }
 

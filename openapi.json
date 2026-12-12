@@ -4286,6 +4286,12 @@
             "title": "Call Id",
             "type": "string"
           },
+          "is_error": {
+            "default": false,
+            "description": "The harness itself flagged the call failed or refused, whatever `output` says; omitted when it did not, and on items recorded before it existed.",
+            "title": "Is Error",
+            "type": "boolean"
+          },
           "output": {
             "description": "The tool's string result.",
             "title": "Output",
@@ -11221,6 +11227,11 @@
             "description": "Store-assigned item ID, e.g. `\"msg_abc123\"`.",
             "title": "Id",
             "type": "string"
+          },
+          "is_error": {
+            "default": false,
+            "title": "Is Error",
+            "type": "boolean"
           },
           "output": {
             "title": "Output",

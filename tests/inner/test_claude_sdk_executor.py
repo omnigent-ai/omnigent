@@ -6988,6 +6988,104 @@ async def _run_usage_turns(turn_scripts: list[list[object]]) -> list[dict]:
 
 
 @pytest.mark.asyncio
+async def test_adapter_records_a_refused_tool_result_as_an_error() -> None:
+    """A tool result the CLI flags ``is_error`` reaches the transcript flagged too.
+
+    A TOOL_CALL policy's denial text is its own wording, so only the flag tells a
+    client the call was refused; a successful result stays unflagged, as items
+    recorded before the flag existed are.
+    """
+    from claude_agent_sdk.types import (
+        AssistantMessage,
+        TextBlock,
+        ToolResultBlock,
+        ToolUseBlock,
+        UserMessage,
+    )
+
+    from omnigent.entities.conversation import ConversationItem
+    from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+    from omnigent.runtime.harnesses._scaffold import TurnContext
+    from omnigent.server.routes._sessions.helpers import _extract_persistent_item_from_sse
+    from omnigent.server.schemas import CreateResponseRequest
+
+    def assistant(block: object) -> AssistantMessage:
+        return AssistantMessage(content=[block], model="claude-sonnet-4")
+
+    script = [
+        assistant(ToolUseBlock(id="toolu_denied", name="Read", input={"file_path": "a.md"})),
+        UserMessage(
+            content=[
+                ToolResultBlock(
+                    tool_use_id="toolu_denied", content="Ask the data owner first.", is_error=True
+                )
+            ]
+        ),
+        assistant(ToolUseBlock(id="toolu_read", name="Read", input={"file_path": "b.md"})),
+        UserMessage(content=[ToolResultBlock(tool_use_id="toolu_read", content="1\tok")]),
+        # Output that merely looks like an error record is the command's own, not a failure.
+        assistant(ToolUseBlock(id="toolu_curl", name="Bash", input={"command": "curl api"})),
+        UserMessage(
+            content=[ToolResultBlock(tool_use_id="toolu_curl", content='{"error": "not_found"}')]
+        ),
+        assistant(TextBlock(text="done")),
+        _sdk_result({"input_tokens": 1, "output_tokens": 1}, num_turns=4),
+    ]
+
+    async def allow_policy(*args: object, **kwargs: object) -> SimpleNamespace:
+        return SimpleNamespace(action="POLICY_ACTION_ALLOW")
+
+    executor = ClaudeSDKExecutor()
+    executor._policy_evaluator = allow_policy
+    adapter = ExecutorAdapter(lambda: executor, session_key="session")
+    queue: asyncio.Queue = asyncio.Queue()
+    with (
+        patch(
+            "omnigent.inner.claude_sdk_executor._ensure_sdk",
+            return_value=_scripted_usage_sdk([script]),
+        ),
+        patch("omnigent.runtime.harnesses._executor_adapter.is_tracing_enabled", lambda: False),
+    ):
+        await asyncio.wait_for(
+            adapter.run_turn(
+                CreateResponseRequest(model="test-agent", input="read both"),
+                TurnContext("resp_1", queue, asyncio.Event()),
+            ),
+            timeout=30,
+        )
+    await executor.close()
+
+    outputs = {}
+    while not queue.empty():
+        event = queue.get_nowait().model_dump()
+        if event.get("type") == "response.output_item.done":
+            if event["item"].get("type") == "function_call_output":
+                outputs[event["item"]["call_id"]] = event
+    assert outputs["toolu_denied"]["item"]["is_error"] is True
+    assert "is_error" not in outputs["toolu_read"]["item"]
+    assert "is_error" not in outputs["toolu_curl"]["item"]
+
+    # The flag survives persistence and reaches the API item; an unflagged item omits it.
+    api_items = {}
+    for call_id, event in outputs.items():
+        new_item = _extract_persistent_item_from_sse(event, response_id="resp_1")
+        assert new_item is not None
+        stored = ConversationItem(
+            id=f"fco_{call_id}",
+            response_id="resp_1",
+            type=new_item.type,
+            status="completed",
+            created_at=0,
+            data=new_item.data,
+        )
+        api_items[call_id] = stored.to_api_dict()
+    assert api_items["toolu_denied"]["is_error"] is True
+    assert api_items["toolu_denied"]["output"] == "Ask the data owner first."
+    assert "is_error" not in api_items["toolu_read"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("streaming", [False, True], ids=["non_streaming", "streaming"])
 async def test_context_tokens_measure_last_main_call_with_subagent_traffic(
     streaming: bool,
@@ -7719,6 +7817,16 @@ class TestToolCallPolicyGate(unittest.TestCase):
             # DENY short-circuits — no human prompt.
             elicit.assert_not_awaited()
 
+            # The web's Sources panel reads this default as a refused call.
+            executor._policy_evaluator = AsyncMock(
+                return_value=self._verdict("POLICY_ACTION_DENY")
+            )
+            default = await executor._can_use_tool_gate(
+                "mcp__github__issue_write", {"title": "bug"}, self._perm_ctx()
+            )
+            self.assertIsInstance(default, PermissionResultDeny)
+            self.assertEqual(default.message, "Denied by Omnigent TOOL_CALL policy")
+
         _run(_t())
 
     def test_ask_verdict_prompts_even_under_bypass(self):
@@ -7915,6 +8023,8 @@ class TestToolCallPolicyGate(unittest.TestCase):
                 "mcp__github__issue_read", {}, self._perm_ctx()
             )
             self.assertIsInstance(denied, PermissionResultDeny)
+            # The web's Sources panel reads this text as a refused call.
+            self.assertEqual(denied.message, "Denied via Omnigent elicitation")
 
         _run(_t())
 

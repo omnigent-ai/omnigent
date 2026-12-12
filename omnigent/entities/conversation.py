@@ -554,11 +554,14 @@ class FunctionCallOutputData(BaseModel):
         e.g. ``"call_abc123"``.
     :param output: The tool's string result.
     :param subagent_return_id: Native task id of an explicitly completed child.
+    :param is_error: The harness itself flagged the call failed or refused, whatever
+        ``output`` says; omitted when it did not, and on items recorded before it existed.
     """
 
     call_id: str
     output: str
     subagent_return_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    is_error: bool = Field(default=False, exclude_if=lambda value: value is False)
 
 
 class ErrorData(BaseModel):

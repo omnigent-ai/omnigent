@@ -94,6 +94,8 @@ export type RenderItem =
       itemId: string | null;
       execution: ToolExecution;
       output: string | null;
+      /** The harness reported the call failed or was refused, whatever `output` says. */
+      outputIsError?: boolean;
       state: ToolState;
       startedAt: number | null;
       duration: number | undefined;
@@ -2020,6 +2022,7 @@ function toolItem(
   isLiveToolCall: boolean,
 ): Extract<RenderItem, { kind: "tool" }> {
   const output = result?.output ?? execution.output ?? null;
+  const outputIsError = (result !== undefined ? result.isError : execution.outputIsError) === true;
   const startedAt = startedAtTimestamp > 0 ? startedAtTimestamp : null;
   const duration =
     result !== undefined && startedAt !== null && result.ctx.timestamp >= startedAt
@@ -2043,7 +2046,16 @@ function toolItem(
     state = "no-output";
   }
 
-  return { kind: "tool", itemId, execution, output, state, startedAt, duration };
+  return {
+    kind: "tool",
+    itemId,
+    execution,
+    output,
+    ...(outputIsError ? { outputIsError: true } : {}),
+    state,
+    startedAt,
+    duration,
+  };
 }
 
 /** Same keys, each value strictly equal. */

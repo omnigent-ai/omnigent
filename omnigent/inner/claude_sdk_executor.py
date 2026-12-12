@@ -5137,6 +5137,7 @@ class ClaudeSDKExecutor(Executor):
                                         result=result_block.content,
                                         error=error,
                                         duration_ms=duration_ms,
+                                        is_error=bool(result_block.is_error),
                                         # Same rationale as the
                                         # ToolCallRequest above —
                                         # the call_id is the only

@@ -1442,6 +1442,10 @@ class ExecutorAdapter(HarnessApp):
                 # Cap the mirror; the inner SDK already consumed the full result.
                 "output": cap_tool_output(_serialize_tool_result(event)),
             }
+            # Keep the harness's own failure flag, which the output text alone may not carry
+            # (e.g. a permission denial worded by a policy).
+            if event.is_error:
+                item["is_error"] = True
             if isinstance(raw_args, dict):
                 item["arguments"] = raw_args
             ctx.emit(OutputItemDoneEvent(type="response.output_item.done", item=item))

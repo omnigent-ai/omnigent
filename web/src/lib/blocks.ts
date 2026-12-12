@@ -199,6 +199,8 @@ export interface ToolExecution {
   executedBy: "server" | "client";
   /** Tool output text, or `null` if not yet available. */
   output: string | null;
+  /** The harness reported the call failed or was refused, whatever `output` says. */
+  outputIsError?: boolean;
 }
 
 // ── Response lifecycle ───────────────────────────────────
@@ -277,6 +279,8 @@ export interface ToolResultBlock {
   callId: string;
   agentName: string;
   output: string;
+  /** The harness reported the call failed or was refused, whatever `output` says. */
+  isError?: boolean;
 }
 
 /** A provider-native tool output (web_search, mcp, etc.). */
