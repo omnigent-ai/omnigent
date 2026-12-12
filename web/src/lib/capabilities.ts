@@ -90,6 +90,7 @@ export type FeatureKey =
   | "workspace_sidebar_v2"
   | "sidebar_saved_views"
   | "chrome_browser"
+  | "chrome_browser_agent_tools"
   | "floating_panes"
   | "spaces"
   | "pull_requests_v2"

@@ -1431,6 +1431,15 @@ function WorkspacePanelImpl({
     else if (tab.kind === "opening") chromeBrowser.selectOpening(tab.openingKey);
     openChromeBrowser();
   };
+  // The session whose Chrome browser takes the cursor in its address bar once, if its tab is new.
+  const [chromeAddressFocus, setChromeAddressFocus] = useState<string | null>(null);
+  const clearChromeAddressFocus = useCallback(() => setChromeAddressFocus(null), []);
+  // Leaving before its page showed drops the ask, so a later visit leaves focus where it is.
+  const chromeShownRef = useRef(chromeBrowserSelected);
+  useEffect(() => {
+    if (chromeShownRef.current && !chromeBrowserSelected) setChromeAddressFocus(null);
+    chromeShownRef.current = chromeBrowserSelected;
+  }, [chromeBrowserSelected]);
   // A new Chrome tab, as Open new and ⌘T make one, shown in the rail until the host opens it.
   // Opening the Chrome browser while it isn't in the rail shows what the session already
   // has, or the host's own blank tab.
@@ -1439,6 +1448,9 @@ function WorkspacePanelImpl({
     // Once the Chrome browser is in the rail, even before the host has listed its tabs.
     if (chromeBrowser.open || url !== undefined || onResult !== undefined) {
       chromeBrowser.openTab({ url }, onResult);
+    } else {
+      // The pane focuses a new tab it opens itself; this one is the host's, if it's new.
+      setChromeAddressFocus(conversationId);
     }
     openChromeBrowser();
   };
@@ -2890,6 +2902,8 @@ function WorkspacePanelImpl({
                   onTabsChange={chromeBrowser.applyReport}
                   onNewTabsDropped={chromeBrowser.dropOpening}
                   onNewTabSent={chromeBrowser.markNewTabSent}
+                  focusAddress={chromeAddressFocus === conversationId}
+                  onFocused={clearChromeAddressFocus}
                 />
               </RenderErrorBoundary>
             ) : scopeView === "github" ? (

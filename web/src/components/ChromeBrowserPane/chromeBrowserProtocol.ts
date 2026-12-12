@@ -413,6 +413,11 @@ export function signInSite(raw: string): string | null {
   return host === "localhost" || SITE_PATTERN.test(host) ? host : null;
 }
 
+/** Whether a tab at *url* has nothing open yet, as Chrome opens a new tab. */
+export function isNewTabUrl(url: string): boolean {
+  return url === "about:blank" || url === "";
+}
+
 /** The site of the page at *url*, to suggest copying its sign-ins; null for non-web pages. */
 export function pageSite(url: string): string | null {
   return /^https?:\/\//i.test(url.trim()) ? signInSite(url) : null;

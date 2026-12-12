@@ -54,9 +54,14 @@ const SIGN_IN_ONLY = { signIn: true, copySignIns: false };
 
 // Whether the server serves the setup routes; an older server doesn't.
 let serverHasSetup = true;
+// Whether agents' browser tools drive the host's Chrome.
+let agentToolsOn = false;
 
 vi.mock("@/lib/CapabilitiesContext", () => ({
-  useServerInfo: () => ({ chrome_browser_profile_setup: serverHasSetup }),
+  useServerInfo: () => ({
+    chrome_browser_profile_setup: serverHasSetup,
+    features: { chrome_browser_agent_tools: agentToolsOn },
+  }),
 }));
 
 // Where a page this tab can't open goes instead: true when the in-app or system browser took it.
@@ -192,6 +197,7 @@ beforeEach(() => {
     vi.mocked(call).mockReset();
   }
   serverHasSetup = true;
+  agentToolsOn = false;
   network = settingsRouteTable([]);
   vi.stubGlobal("fetch", network.fetch);
   vi.mocked(startChromeBrowserSetup).mockResolvedValue({ status: "started" });
@@ -2076,6 +2082,130 @@ describe("ChromeBrowserPane", () => {
   });
 });
 
+describe("ChromeBrowserPane on a new tab", () => {
+  const BLANK = {
+    ...STATE,
+    url: "about:blank",
+    title: "about:blank",
+    can_go_back: false,
+    tabs: [{ id: "t1", title: "about:blank", url: "about:blank" }],
+  };
+  const startScreen = () => screen.queryByTestId("chrome-browser-start-screen");
+  const addressBar = () => screen.getByRole("textbox", { name: "Address bar" });
+
+  async function goLiveOnBlank(readOnly = false) {
+    await act(async () => {
+      socket().receiveJson({ type: "ready", read_only: readOnly });
+      socket().receiveJson(BLANK);
+    });
+  }
+
+  it("shows a start screen over Chrome's empty page until a page loads", async () => {
+    render(<ChromeBrowserPane conversationId="conv_1" />);
+    await goLiveOnBlank();
+
+    expect(startScreen()).toHaveTextContent("Chrome browser");
+    expect(startScreen()).toHaveTextContent("Enter a URL above to open a page.");
+    expect(addressBar()).toHaveValue("");
+
+    typeAddress("example.com");
+    await act(async () => socket().receiveJson({ ...BLANK, loading: true }));
+    expect(startScreen()).toBeNull();
+
+    await act(async () => socket().receiveJson(STATE));
+    expect(startScreen()).toBeNull();
+  });
+
+  it("shows no start screen over a page", async () => {
+    render(<ChromeBrowserPane conversationId="conv_1" />);
+    await goLive();
+
+    expect(startScreen()).toBeNull();
+  });
+
+  it("shows a page written into a blank popup, which has a title of its own", async () => {
+    render(<ChromeBrowserPane conversationId="conv_1" />);
+    await act(async () => {
+      socket().receiveJson({ type: "ready", read_only: false });
+      socket().receiveJson({ ...BLANK, title: "Your receipt" });
+    });
+
+    expect(startScreen()).toBeNull();
+  });
+
+  it("shows the start screen on a new tab Chrome hasn't titled yet", async () => {
+    render(<ChromeBrowserPane conversationId="conv_1" />);
+    await act(async () => {
+      socket().receiveJson({ type: "ready", read_only: false });
+      socket().receiveJson({ ...BLANK, title: "" });
+    });
+
+    expect(startScreen()).not.toBeNull();
+  });
+
+  it("offers the agent where agents' browser tools drive this Chrome", async () => {
+    agentToolsOn = true;
+    render(<ChromeBrowserPane conversationId="conv_1" />);
+    await goLiveOnBlank();
+
+    expect(startScreen()).toHaveTextContent(
+      "Enter a URL above, or ask the agent to open a page here.",
+    );
+  });
+
+  it("tells a view-only viewer that nothing is open", async () => {
+    render(<ChromeBrowserPane conversationId="conv_1" readOnly />);
+    await goLiveOnBlank(true);
+
+    expect(startScreen()).toHaveTextContent("Nothing is open in this tab yet.");
+  });
+
+  it("puts the cursor in the address bar of a new tab once it shows", async () => {
+    const onFocused = vi.fn();
+    render(<ChromeBrowserPane conversationId="conv_1" focusAddress onFocused={onFocused} />);
+    expect(onFocused).not.toHaveBeenCalled();
+
+    await goLiveOnBlank();
+
+    expect(addressBar()).toHaveFocus();
+    expect(onFocused).toHaveBeenCalled();
+  });
+
+  it("leaves focus alone on a tab with a page open", async () => {
+    const onFocused = vi.fn();
+    render(<ChromeBrowserPane conversationId="conv_1" focusAddress onFocused={onFocused} />);
+    await goLive();
+
+    expect(addressBar()).not.toHaveFocus();
+    expect(onFocused).toHaveBeenCalled();
+  });
+
+  it("doesn't take focus from a field the user is typing in", async () => {
+    const onFocused = vi.fn();
+    render(
+      <>
+        <textarea aria-label="Message" />
+        <ChromeBrowserPane conversationId="conv_1" focusAddress onFocused={onFocused} />
+      </>,
+    );
+    screen.getByRole("textbox", { name: "Message" }).focus();
+    await goLiveOnBlank();
+
+    expect(screen.getByRole("textbox", { name: "Message" })).toHaveFocus();
+    expect(onFocused).toHaveBeenCalled();
+  });
+
+  it("drops the ask when the host has no Chrome browser", async () => {
+    const onFocused = vi.fn();
+    render(<ChromeBrowserPane conversationId="conv_1" focusAddress onFocused={onFocused} />);
+
+    act(() => socket().drop(4404));
+
+    expect(onFocused).toHaveBeenCalled();
+    expect(addressBar()).not.toHaveFocus();
+  });
+});
+
 describe("ChromeBrowserPane with Chrome tabs in the workspace rail", () => {
   const TABS = [
     { id: "t1", title: "Home", url: "https://example.com/" },
@@ -2211,6 +2341,27 @@ describe("ChromeBrowserPane with Chrome tabs in the workspace rail", () => {
     });
     await connect(1);
     expect(socket(1).sentOfType("close_tab")).toEqual([{ type: "close_tab", id: "t2" }]);
+  });
+
+  it("puts the cursor in the address bar once the menu that opened a new tab closes", async () => {
+    renderWithRail();
+    await connect();
+    // The rail's Open new menu holds focus until it closes, then lets it fall to the page.
+    const menu = document.createElement("div");
+    menu.setAttribute("role", "menu");
+    menu.tabIndex = -1;
+    document.body.append(menu);
+    menu.focus();
+
+    act(() => queueChromeBrowserNewTab("conv_1", undefined, "r1"));
+    expect(socket().sentOfType("new_tab")).toEqual([{ type: "new_tab", request_id: "r1" }]);
+    const address = screen.getByRole("textbox", { name: "Address bar" });
+    expect(address).not.toHaveFocus();
+
+    await act(async () => menu.remove());
+
+    expect(address).toHaveFocus();
+    expect(address).toHaveValue("");
   });
 
   it("opens a queued new tab once live, and passes on the host's answer", async () => {
