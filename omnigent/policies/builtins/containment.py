@@ -3,7 +3,7 @@
 :func:`contain_session` denies five groups of system tools through which one
 prompt could outlive its run or reach the rest of its owner's account:
 
-- creating, changing or deleting scheduled tasks, and setting reminders;
+- creating, changing or deleting scheduled tasks, and setting reminders or timers;
 - adding a policy to the session;
 - writing or deleting long-term memory;
 - messaging a session this one did not create;
@@ -53,6 +53,8 @@ _SCHEDULED_TASK_TOOLS = frozenset(
         "sys_scheduled_task_update",
         "sys_scheduled_task_delete",
         "sys_reminder_set",
+        # A timer is a scheduled task that wakes the session later, once or repeatedly.
+        "sys_timer_set",
     }
 )
 _POLICY_TOOLS = frozenset({"sys_add_policy"})
@@ -70,7 +72,8 @@ class _ContainmentConfig:
     """
     Resolved configuration passed to the decision helper.
 
-    :param allow_scheduled_task_changes: Whether scheduled tasks and reminders may change.
+    :param allow_scheduled_task_changes: Whether scheduled tasks, reminders and timers
+        may be set or changed.
     :param allow_policy_changes: Whether policies may be added to the session.
     :param allow_memory_writes: Whether long-term memory may be written or deleted.
     :param allow_other_sessions: Whether sessions this one did not create may be messaged.
@@ -182,7 +185,7 @@ def contain_session(
     Build a session containment policy callable.
 
     :param allow_scheduled_task_changes: Allow creating, updating and deleting
-        scheduled tasks and setting reminders. Default ``False``.
+        scheduled tasks and setting reminders and timers. Default ``False``.
     :param allow_policy_changes: Allow adding policies to the session. Default ``False``.
     :param allow_memory_writes: Allow writing and deleting long-term memory.
         Default ``False``.
@@ -230,16 +233,17 @@ POLICY_REGISTRY: list[dict[str, Any]] = [  # type: ignore[explicit-any]
         "kind": "factory",
         "name": "Session Containment",
         "description": (
-            "Keeps one prompt from outliving its run or reaching its owner's other "
-            "sessions. Denies changing scheduled tasks and reminders, adding policies, writing "
-            "memory, messaging sessions it did not create, and starting sessions on a "
-            "host chosen by ID. Each can be allowed again."
+            "Denies five groups of system tools: changing scheduled tasks, reminders "
+            "and timers; adding policies; writing memory; messaging sessions it did not "
+            "create; and starting sessions on a host chosen by ID. Each can be allowed "
+            "again. It does not isolate an account: sharing and other session tools "
+            "keep their own access checks."
         ),
         "params_schema": {
             "type": "object",
             "properties": {
                 "allow_scheduled_task_changes": _allow_param(
-                    "Allow creating, updating and deleting scheduled tasks and reminders."
+                    "Allow creating, updating and deleting scheduled tasks, reminders and timers."
                 ),
                 "allow_policy_changes": _allow_param("Allow adding policies to the session."),
                 "allow_memory_writes": _allow_param(

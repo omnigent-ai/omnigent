@@ -574,11 +574,11 @@ A channel listed by name becomes readable once a `conversations.info`, `conversa
 
 #### `contain_session`
 
-Keeps one prompt from outliving its run or reaching its owner's other sessions, for a session whose prompt includes text its owner did not write. It denies changing scheduled tasks and reminders, adding policies, writing or deleting memory, messaging a session it did not create (`sys_session_message`), and starting a session on a host chosen by ID (`sys_session_create` with `placement: "host"`). It keeps messaging the sessions it created with `sys_session_create`: the 200 it created most recently, so a session that starts a worker per item can no longer message its oldest ones. Reads, sub-agents, and sessions started beside it or in a sandbox are left alone, and other session tools such as sharing keep their own access checks.
+Denies five groups of system tools, for a session whose prompt includes text its owner did not write. It denies changing scheduled tasks, reminders and timers (`sys_timer_set`), adding policies, writing or deleting memory, messaging a session it did not create (`sys_session_message`), and starting a session on a host chosen by ID (`sys_session_create` with `placement: "host"`). It keeps messaging the sessions it created with `sys_session_create`: the 200 it created most recently, so a session that starts a worker per item can no longer message its oldest ones. Reads, sub-agents, and sessions started beside it or in a sandbox are left alone, and other session tools such as sharing keep their own access checks: it is not an account-isolation boundary.
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `allow_scheduled_task_changes` | boolean | `false` | Allow creating, updating and deleting scheduled tasks and reminders |
+| `allow_scheduled_task_changes` | boolean | `false` | Allow creating, updating and deleting scheduled tasks, reminders and timers |
 | `allow_policy_changes` | boolean | `false` | Allow adding policies to the session |
 | `allow_memory_writes` | boolean | `false` | Allow writing and deleting long-term memory |
 | `allow_other_sessions` | boolean | `false` | Allow messaging sessions this session did not create |

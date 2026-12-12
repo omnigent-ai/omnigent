@@ -9156,6 +9156,21 @@ describe("CreateScheduledTaskDialog policies", () => {
       NO_GMAIL,
       slackPolicy(["eng-help"]),
     ]);
+
+    // Switching the trigger to direct messages keeps the saved restriction.
+    cleanup();
+    render(
+      <CreateScheduledTaskDialog open onOpenChange={vi.fn()} editingTask={watching("support")} />,
+      { info },
+    );
+    const event = screen.getByTestId("task-trigger-event");
+    fireEvent.pointerDown(event, new MouseEvent("pointerdown", { bubbles: true, button: 0 }));
+    fireEvent.click(event);
+    fireEvent.click(screen.getByTestId("task-trigger-event-dm"));
+    fireEvent.change(screen.getByTestId("task-trigger-scope"), { target: { value: "alice" } });
+    fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+    await waitFor(() => expect(updateMutateAsync).toHaveBeenCalledTimes(3));
+    expect(updateMutateAsync.mock.calls[2][0].input).not.toHaveProperty("policies");
   });
 
   it("creates an automation with the policy picked in the Add Policy dialog", async () => {
