@@ -70,6 +70,7 @@ import {
   useApprovalVerdicts,
   usePendingApprovalItems,
 } from "@/components/approvals/pendingApprovals";
+import { InboxPullRequests } from "@/components/inbox/InboxPullRequests";
 import { SuggestionMedia } from "@/components/inbox/SuggestionMedia";
 import {
   DropdownMenu,
@@ -185,9 +186,22 @@ const INBOX_TABS: { value: InboxFilter; label: string }[] = [
   { value: "unread", label: "Unread" },
   { value: "awaiting", label: "Awaiting response" },
   { value: "advisor", label: PROACTIVE_AGENT_DISPLAY_NAME },
+  { value: "pull_requests", label: "Pull requests" },
 ];
 
-const EMPTY_STATES: Record<InboxFilter, { title: string; body: string }> = {
+/** The tabs shown, for the tab list and ⌘K alike. */
+function shownInboxTabs(advisorTab: boolean, pullRequestsTab: boolean) {
+  return INBOX_TABS.filter(
+    ({ value }) =>
+      (value !== "advisor" || advisorTab) && (value !== "pull_requests" || pullRequestsTab),
+  );
+}
+
+// The Pull requests tab renders its own empty state.
+const EMPTY_STATES: Record<
+  Exclude<InboxFilter, "pull_requests">,
+  { title: string; body: string }
+> = {
   all: {
     title: "Nothing waiting on you",
     body: "When an agent replies or needs your input, or someone comments on a file, it will show up here.",
@@ -277,8 +291,20 @@ export function InboxPage() {
   const advisorSettingsPending = advisorAvailable && advisorSettingsQuery.isPending;
   const advisorSettingsFailed =
     advisorAvailable && advisorSettingsQuery.isError && advisorSettings === undefined;
-  const filter: InboxFilter = storedFilter === "advisor" && !advisorTab ? "all" : storedFilter;
+  // Server-gated; a stored pick reads as All while hidden and stays selected while server info loads.
+  const pullRequestsTab =
+    serverInfo === "loading"
+      ? storedFilter === "pull_requests"
+      : isFeatureEnabled(serverInfo, "inbox_pull_requests");
+  const filter: InboxFilter =
+    (storedFilter === "advisor" && !advisorTab) ||
+    (storedFilter === "pull_requests" && !pullRequestsTab)
+      ? "all"
+      : storedFilter;
   const advisorOnly = filter === "advisor";
+  // The Pull requests tab lists none of the cards below, only its own rows.
+  const pullRequestsOnly = filter === "pull_requests";
+  const tabs = shownInboxTabs(advisorTab, pullRequestsTab);
   const isAdvisorItem = (item: Suggestion) =>
     advisorSettings !== undefined && item.agentId === advisorSettings.agent_id;
   // The Unread tab pages through unread suggestions only, so an older unread
@@ -330,7 +356,7 @@ export function InboxPage() {
   const showApprovals = filter === "all" || filter === "awaiting";
   // Unread sessions, file comments, automation results, and interrupted runs.
   const showUnread = filter === "all" || filter === "unread";
-  const showSuggestions = filter !== "awaiting";
+  const showSuggestions = filter !== "awaiting" && !pullRequestsOnly;
 
   // Latest-output preview per unread session. `updated_at` in the key
   // refetches after a new turn; a failed fetch just leaves the row bare.
@@ -435,7 +461,7 @@ export function InboxPage() {
   ]
     .filter(Boolean)
     .join(" · ");
-  const emptyState = EMPTY_STATES[filter];
+  const emptyState = filter === "pull_requests" ? null : EMPTY_STATES[filter];
 
   // "Mark all as read" covers what the current tab lists as unread; approvals
   // stay, since only an answer clears them. A session whose reply is still
@@ -463,7 +489,8 @@ export function InboxPage() {
     unloadedUnreadSuggestions;
   // Tabs stay switchable while a click is still marking, but Awaiting response
   // lists only approvals, so it never offers the action.
-  const showMarkAllRead = filter !== "awaiting" && (markAllReadCount > 0 || markingAll);
+  const showMarkAllRead =
+    filter !== "awaiting" && !pullRequestsOnly && (markAllReadCount > 0 || markingAll);
   const markSuggestionsRead = async () => {
     // The server marks across every page; on the advisor tab, only that agent's items.
     if (proactiveInbox.canMarkAllRead) {
@@ -587,6 +614,7 @@ export function InboxPage() {
   // approvals exist, we just couldn't fetch them) and get a banner.
   const assembling =
     (!advisorOnly &&
+      !pullRequestsOnly &&
       (conversationsQuery.isLoading ||
         isFetchingNextPage ||
         snapshotQueries.some((q) => q.isLoading) ||
@@ -594,11 +622,12 @@ export function InboxPage() {
     (showUnread && automationInbox.isLoading) ||
     (showSuggestions && (proactiveInbox.isLoading || (advisorOnly && advisorSettingsPending)));
   const failedSnapshots = snapshotQueries.filter((q) => q.isError);
-  const failedSessionCount = advisorOnly
-    ? 0
-    : failedSnapshots.length +
-      commentInbox.failedCount +
-      Number(Boolean(conversationsQuery.isError));
+  const failedSessionCount =
+    advisorOnly || pullRequestsOnly
+      ? 0
+      : failedSnapshots.length +
+        commentInbox.failedCount +
+        Number(Boolean(conversationsQuery.isError));
 
   const chooseFilter = (value: InboxFilter) => {
     setFilter(value);
@@ -1261,19 +1290,17 @@ export function InboxPage() {
           aria-label="Inbox filter"
           className="gap-1 mobile-app:max-w-full mobile-app:flex-wrap mobile-app:justify-start"
         >
-          {INBOX_TABS.filter(({ value }) => value !== "advisor" || advisorTab).map(
-            ({ value, label }) => (
-              <TabsTrigger
-                key={value}
-                value={value}
-                // The list is not rendered as tab panels, so no panel id exists to point at.
-                aria-controls={undefined}
-                className="h-7 mobile-touch-target mobile-app:h-auto flex-none mobile-app:whitespace-normal px-3 text-foreground/70"
-              >
-                {label}
-              </TabsTrigger>
-            ),
-          )}
+          {tabs.map(({ value, label }) => (
+            <TabsTrigger
+              key={value}
+              value={value}
+              // The list is not rendered as tab panels, so no panel id exists to point at.
+              aria-controls={undefined}
+              className="h-7 mobile-touch-target mobile-app:h-auto flex-none mobile-app:whitespace-normal px-3 text-foreground/70"
+            >
+              {label}
+            </TabsTrigger>
+          ))}
         </TabsList>
       </Tabs>
 
@@ -1351,7 +1378,18 @@ export function InboxPage() {
         </div>
       )}
 
-      {!assembling &&
+      {pullRequestsOnly &&
+        (serverInfo === "loading" ? (
+          <div className="flex items-center gap-2 py-12 text-ui text-muted-foreground">
+            <Loader2Icon className="size-4 animate-spin" />
+            Loading inbox…
+          </div>
+        ) : (
+          <InboxPullRequests />
+        ))}
+
+      {emptyState &&
+        !assembling &&
         failedSessionCount === 0 &&
         !(showUnread && automationInbox.isError) &&
         !(advisorOnly && advisorSettingsFailed) &&
@@ -1384,7 +1422,7 @@ export function InboxPage() {
           </div>
         )}
       </div>
-      {!advisorOnly && hasNextPage && (
+      {!advisorOnly && !pullRequestsOnly && hasNextPage && (
         <Button
           variant="outline"
           disabled={conversationsQuery.isFetching}
@@ -1420,7 +1458,7 @@ export function InboxPage() {
       {isFeatureEnabled(serverInfo, "quick_pick_palette") && (
         <InboxPaletteCommands
           filter={filter}
-          tabs={INBOX_TABS.filter(({ value }) => value !== "advisor" || advisorTab)}
+          tabs={tabs}
           entries={groups.flatMap((group) => group.entries)}
           taskDetailsEnabled={taskDetailsEnabled}
           replySending={(sessionId) => replyStatuses[sessionId]?.state === "sending"}

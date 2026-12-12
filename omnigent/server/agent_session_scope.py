@@ -329,17 +329,27 @@ class AgentSessionScope:
         return caller.level >= LEVEL_MANAGE
 
     def hidden_ids(self, connection: HTTPConnection, conversations: list[Any]) -> set[str]:
+        return self.hidden_ids_filter(connection)(conversations)
+
+    def hidden_ids_filter(self, connection: HTTPConnection) -> Callable[[list[Any]], set[str]]:
+        """:meth:`hidden_ids` for many batches, resolving the agent's origin only once."""
         if not agent_scope_enabled(connection):
-            return set()
+            return lambda _conversations: set()
         cache: dict[str, Any] = {}
         source = self.source(connection, cache)
         if source is None:
-            return set()
-        return {
-            conv.id
-            for conv in conversations
-            if not self._own_target(connection, conv, cache) and self.hidden(conv, source, cache)
-        }
+            return lambda _conversations: set()
+        resolved = source
+
+        def hidden_ids(conversations: list[Any]) -> set[str]:
+            return {
+                conv.id
+                for conv in conversations
+                if not self._own_target(connection, conv, cache)
+                and self.hidden(conv, resolved, cache)
+            }
+
+        return hidden_ids
 
     def project_for_create(
         self,

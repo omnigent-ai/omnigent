@@ -548,3 +548,84 @@ def test_initial_run_ids_read_only_the_sessions_a_run_created(
     conversations.set_labels(OTHER, {SCHEDULED_TASK_RUN_LABEL_KEY: "c" * 32})
     assert store.initial_run_ids([SESSION, OTHER, MISSING]) == {SESSION: "a" * 32}
     assert store.initial_run_ids([]) == {}
+
+
+VIEWER = "viewer@example.com"
+
+
+def _granted_sessions(
+    db_uri: str,
+    store: SessionPullRequestStore,
+    conversations: SqlAlchemyConversationStore,
+    count: int,
+) -> list[str]:
+    """Top-level sessions the viewer owns, each linking one PR, in id order."""
+    from omnigent.server.auth import LEVEL_OWNER
+    from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
+    from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+
+    agent = "087b7cb7ac30abf4debfaa578d052ec6"
+    SqlAlchemyAgentStore(db_uri).create(
+        agent_id=agent, name="test-agent", bundle_location=f"{agent}/bundle"
+    )
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    permissions.ensure_user(VIEWER)
+    ids = sorted(secrets.token_hex(16) for _ in range(count))
+    for index, session_id in enumerate(ids):
+        conversations.create_conversation(conversation_id=session_id, agent_id=agent)
+        permissions.grant(VIEWER, session_id, LEVEL_OWNER)
+        store.apply_report(
+            session_id, [_report(f"https://github.com/example/one/pull/{index + 1}")]
+        )
+    return ids
+
+
+@conversation_databases
+def test_grants_visible_leaves_out_count_toward_nothing_but_their_own_cap(
+    store: SessionPullRequestStore, conversations: SqlAlchemyConversationStore, db_uri: str
+) -> None:
+    """Catches left-out grants using up the page or scan, or feeding a cursor below the cap."""
+    ids = _granted_sessions(db_uri, store, conversations, 8)
+    kept = {ids[0], ids[3], ids[7]}
+    batches: list[list[str]] = []
+
+    def visible(batch: list[str]) -> set[str]:
+        batches.append(batch)
+        return kept & set(batch)
+
+    def page(after: str | None, limit: int, max_hidden: int):
+        return store.pull_request_sessions_page(
+            accessible_by=VIEWER,
+            include_archived=False,
+            after=after,
+            limit=limit,
+            max_scanned=limit,
+            max_links=50,
+            visible=visible,
+            max_hidden=max_hidden,
+        )
+
+    between = session_pull_request_store._position_between
+    # Two left-out grants sit between the first two kept ones, and neither counts.
+    first = page(None, 1, 5)
+    assert [each.conversation_id for each in first.sessions] == [ids[0]]
+    assert first.next_cursor == between(ids[0], ids[3])
+    assert first.scanned == 4
+    # A full page still looks for the next kept grant, so the cap can end it.
+    capped = page(None, 2, 2)
+    assert [each.conversation_id for each in capped.sessions] == [ids[0], ids[3]]
+    assert capped.next_cursor == between(ids[3], ids[4])
+    assert capped.scanned == 5
+
+    listed, after, pages = [], None, 0
+    while pages == 0 or after is not None:
+        assert pages < 10, "paging never ends"
+        result = page(after, 1, 1)
+        assert after is None or result.next_cursor is None or result.next_cursor > after
+        listed += [each.conversation_id for each in result.sessions]
+        after, pages = result.next_cursor, pages + 1
+    assert listed == sorted(kept)
+    assert max(len(batch) for batch in batches) <= session_pull_request_store.MAX_IDS_PER_QUERY
+
+    with pytest.raises(ValueError):
+        page(None, 1, 0)

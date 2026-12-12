@@ -13,7 +13,7 @@ describe("inboxFilterPreferences", () => {
   });
 
   it("round-trips every filter value", () => {
-    for (const filter of ["all", "unread", "awaiting"] as const) {
+    for (const filter of ["all", "unread", "awaiting", "advisor", "pull_requests"] as const) {
       writeInboxFilter(filter);
       expect(readInboxFilter()).toBe(filter);
     }

@@ -40,6 +40,7 @@ import { NEW_SESSION_HANDOFF_PARAM, peekNewSessionHandoff } from "@/lib/newSessi
 import * as commentInboxHook from "@/hooks/useCommentInbox";
 import { resetLocalElicitationResolutionsForTests } from "@/lib/localElicitationResolutions";
 import * as sessionsApi from "@/lib/sessionsApi";
+import * as inboxPullRequestsApi from "@/lib/inboxPullRequestsApi";
 import {
   type AskUserQuestionDraft,
   askUserQuestionSignature,
@@ -135,6 +136,10 @@ vi.mock("@/lib/proactiveInbox", async (importActual) => ({
   listSuggestions: vi.fn(),
 }));
 // Real exports (ApiError, codes) so failure handling sees genuine error types.
+vi.mock("@/lib/inboxPullRequestsApi", async (importActual) => ({
+  ...(await importActual<typeof inboxPullRequestsApi>()),
+  listInboxPullRequests: vi.fn(),
+}));
 vi.mock("@/lib/sessionsApi", async (importActual) => ({
   ...(await importActual<typeof sessionsApi>()),
   getSession: vi.fn(),
@@ -201,18 +206,23 @@ function commentInboxStub(overrides: Partial<CommentInbox> = {}): CommentInbox {
 function renderPage(
   queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } }),
   taskDetailsEnabled = false,
-  features: Record<string, boolean> = {},
+  // A function is read on every render, so a test can resolve "loading" by rerendering.
+  features: Record<string, boolean> | (() => Record<string, boolean> | "loading") = {},
 ) {
   // Fresh client per render so cached queries never leak between tests. A
   // fresh element per render too: React skips an identical element object.
+  const serverInfo = () => {
+    const current = typeof features === "function" ? features() : features;
+    return current === "loading"
+      ? "loading"
+      : {
+          ...FALLBACK_SERVER_INFO,
+          features: { automations_v2: taskDetailsEnabled, ...current },
+        };
+  };
   const tree = () => (
     <QueryClientProvider client={queryClient}>
-      <CapabilitiesProvider
-        info={{
-          ...FALLBACK_SERVER_INFO,
-          features: { automations_v2: taskDetailsEnabled, ...features },
-        }}
-      >
+      <CapabilitiesProvider info={serverInfo()}>
         <SidebarDataProvider>
           <MemoryRouter>
             <InboxPage />
@@ -283,6 +293,11 @@ beforeEach(() => {
   );
   vi.mocked(sessionsApi.fetchSessionItemsPage).mockResolvedValue({ items: [], hasMore: false });
   vi.mocked(sessionsApi.postEvent).mockResolvedValue({ queued: true });
+  vi.mocked(inboxPullRequestsApi.listInboxPullRequests).mockResolvedValue({
+    data: [],
+    next_cursor: null,
+    refresh_pending: false,
+  });
 });
 
 it("refreshes suggestions when the Inbox page opens", async () => {
@@ -2277,6 +2292,30 @@ describe("agent suggestions", () => {
     expect(screen.getByTestId("inbox-suggestion-origin")).toHaveTextContent("Posted from");
   });
 
+  it("keeps suggestions, unread cards and Mark all as read off the Pull requests tab", async () => {
+    // Catches the tab inheriting the card lists, whose filters default to showing everything.
+    stub({ items: [suggestion()], unreadCount: 1 });
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(
+      conversationsStub([unreadConversation()]),
+    );
+    window.localStorage.setItem("omnigent:inbox-filter", "pull_requests");
+    renderPage(undefined, false, { inbox_pull_requests: true });
+
+    expect(screen.getByRole("tab", { name: "Pull requests" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    expect(await screen.findByText("No pull requests here")).toBeInTheDocument();
+    expect(screen.queryByTestId("inbox-suggestion")).toBeNull();
+    expect(screen.queryByTestId("inbox-unread")).toBeNull();
+    expect(screen.queryByTestId("inbox-mark-all-read")).toBeNull();
+    expect(screen.queryByText("Loading inbox…")).toBeNull();
+
+    selectTab("All");
+    expect(screen.getByTestId("inbox-suggestion")).toBeInTheDocument();
+    expect(screen.getByTestId("inbox-mark-all-read")).toBeInTheDocument();
+  });
+
   it("has no Omni Advisor tab while it is off for the viewer", () => {
     window.localStorage.setItem("omnigent:inbox-filter", "advisor");
     advisor.settings = { enabled: false };
@@ -2895,5 +2934,98 @@ describe("the Inbox in ⌘K", () => {
     await screen.findByTestId("inbox-unread");
     expect(command("Open “Unread Session”")).toBeDefined();
     expect(command("Reply to “Unread Session”…")).toBeUndefined();
+  });
+});
+
+describe("InboxPage Pull requests tab", () => {
+  const list = () => vi.mocked(inboxPullRequestsApi.listInboxPullRequests);
+
+  it("has no Pull requests tab while the flag is off, and a stored pick reads as All", () => {
+    // Catches an older server or a turned-off flag leaving the page on a tab it can't show,
+    // or the page overwriting the pick so it's lost once the flag returns.
+    window.localStorage.setItem("omnigent:inbox-filter", "pull_requests");
+    renderPage();
+
+    expect(screen.queryByRole("tab", { name: "Pull requests" })).toBeNull();
+    expect(screen.getByRole("tab", { name: "All" })).toHaveAttribute("aria-selected", "true");
+    expect(localStorage.getItem("omnigent:inbox-filter")).toBe("pull_requests");
+    expect(list()).not.toHaveBeenCalled();
+  });
+
+  it("keeps a stored Pull requests pick while the server info loads", () => {
+    // Catches the page flashing the All tab before the flag is known, or asking for the
+    // list before the server says it serves it.
+    window.localStorage.setItem("omnigent:inbox-filter", "pull_requests");
+    let features: Record<string, boolean> | "loading" = "loading";
+    const { rerenderPage } = renderPage(undefined, false, () => features);
+
+    expect(screen.getByRole("tab", { name: "Pull requests" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    expect(list()).not.toHaveBeenCalled();
+
+    features = {};
+    rerenderPage();
+    expect(screen.queryByRole("tab", { name: "Pull requests" })).toBeNull();
+    expect(screen.getByRole("tab", { name: "All" })).toHaveAttribute("aria-selected", "true");
+    expect(localStorage.getItem("omnigent:inbox-filter")).toBe("pull_requests");
+  });
+
+  it("shows the tab with the flag on, and asks for the list only once it is picked", async () => {
+    // Catches the list loading on every Inbox visit rather than when the tab opens.
+    list().mockResolvedValue({
+      data: [
+        {
+          url: "https://git.example.com/acme/widgets/pull/12",
+          provider: "github",
+          host: "git.example.com",
+          repository: "acme/widgets",
+          number: 12,
+          title: "Fix the widget",
+          state: "OPEN",
+          is_draft: false,
+          state_checked_at: null,
+          last_seen_at: 1_700_000_000,
+          sessions: [
+            {
+              id: "conv_a",
+              title: "Widget work",
+              status: "idle",
+              updated_at: 1_700_000_000,
+              archived: false,
+              run_interrupted_at: null,
+              relationship: "created",
+              runner_online: true,
+              host_online: true,
+            },
+          ],
+        },
+      ],
+      next_cursor: null,
+      refresh_pending: false,
+    });
+    renderPage(undefined, false, { inbox_pull_requests: true });
+    expect(list()).not.toHaveBeenCalled();
+
+    selectTab("Pull requests");
+    expect(await screen.findByText("Fix the widget")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Widget work" })).toHaveAttribute("href", "/c/conv_a");
+    expect(list()).toHaveBeenCalledOnce();
+    expect(localStorage.getItem("omnigent:inbox-filter")).toBe("pull_requests");
+  });
+
+  it("offers the tab in ⌘K's Inbox filter only with the flag on", () => {
+    // Catches the palette's tab list drifting from the page's.
+    renderPage(undefined, false, { quick_pick_palette: true });
+    const tabs = ["All", "Unread", "Awaiting response", "Omni Advisor"];
+    expectSetting(registeredPaletteCommands(), "Inbox filter", { current: "All", choices: tabs });
+    cleanup();
+
+    renderPage(undefined, false, { quick_pick_palette: true, inbox_pull_requests: true });
+    expectSetting(registeredPaletteCommands(), "Inbox filter", {
+      current: "All",
+      choices: [...tabs, "Pull requests"],
+    });
   });
 });

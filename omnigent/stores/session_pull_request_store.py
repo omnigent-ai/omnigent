@@ -23,16 +23,19 @@ import time
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import asdict, dataclass, replace
+from itertools import batched
 from typing import Literal, cast
 
 from pydantic import TypeAdapter, ValidationError
-from sqlalchemy import Select, select, update
+from sqlalchemy import Select, desc, select, union_all, update
 from sqlalchemy.orm import Session
 
 from omnigent.db import compression
 from omnigent.db.db_models import (
+    SqlConversation,
     SqlConversationLabel,
     SqlConversationMetadata,
+    SqlSessionPermission,
     current_workspace_id,
 )
 from omnigent.db.utils import (
@@ -187,6 +190,59 @@ class SessionSummary:
 
     primary: StoredPullRequest | None
     synced: bool
+
+
+@dataclass(frozen=True)
+class PullRequestSession:
+    """A session that links PRs, one of a :class:`PullRequestSessionsPage`.
+
+    :ivar conversation_id: The session.
+    :ivar level: The viewer's direct grant level, or ``None`` when no viewer was given.
+    :ivar pull_requests: The session's linked PRs; never empty.
+    """
+
+    conversation_id: str
+    level: int | None
+    pull_requests: SessionPullRequests
+
+
+@dataclass(frozen=True)
+class PullRequestSessionsPage:
+    """One page of the sessions that link PRs, in session id order.
+
+    :ivar sessions: In session id order.
+    :ivar next_cursor: The position the next page starts after; ``None`` at
+        the end. It lies in ``[last, following)`` for two adjacent grants the
+        walk counts (or, without a viewer, sessions), and is ``last`` itself
+        only when ``following`` is ``last + 1``; a page cut short at
+        ``max_hidden`` instead ends next to the grant it left out.
+    :ivar unreadable: How many unreadable documents were left out.
+    :ivar scanned: How many grant rows the page read, counted or not.
+    """
+
+    sessions: list[PullRequestSession]
+    next_cursor: str | None
+    unreadable: int
+    scanned: int
+
+
+# Cloudflare D1 caps a query at 100 bound parameters (SQLite's floor is 999),
+# so an IN list leaves room for the workspace and the other filters.
+MAX_IDS_PER_QUERY = 90
+# Each parent's bounded read binds its workspace, id, limit and offset.
+_PARENTS_PER_CHILDREN_QUERY = MAX_IDS_PER_QUERY // 4
+
+
+def _position_between(last: str, following: str) -> str:
+    """The roundest 128-bit id in ``[last, following)``.
+
+    A cursor at it reads the same next page as one at *last*, but reveals only
+    the leading bits the two ids share, so a page's cursor doesn't hand out its
+    last session's id whole.
+    """
+    low, high = int(last, 16), int(following, 16) - 1
+    dropped = max((low ^ high).bit_length() - 1, 0)
+    return f"{high >> dropped << dropped:032x}"
 
 
 @dataclass(frozen=True)
@@ -439,7 +495,8 @@ class SessionPullRequestStore:
         self._session_immediate = make_named_managed_session_maker(
             engine, query_name_prefix="omnigent.session_pull_request_store", immediate=True
         )
-        # Run labels live with the conversations, which may be a separate database.
+        # Run labels and conversation rows live in the conversation database,
+        # which may be a separate one.
         label_uri = conversation_storage_location or storage_location
         self._label_session = make_named_managed_session_maker(
             engine
@@ -576,6 +633,224 @@ class SessionPullRequestStore:
                 _logger.warning("Unreadable session pull request document", exc_info=True)
                 result[row.id] = SessionPullRequests(entries=[], synced=False)
         return result
+
+    def pull_request_sessions_page(
+        self,
+        *,
+        accessible_by: str | None,
+        include_archived: bool,
+        after: str | None,
+        limit: int,
+        max_scanned: int,
+        max_links: int,
+        visible: Callable[[list[str]], set[str]] | None = None,
+        max_hidden: int = 0,
+    ) -> PullRequestSessionsPage:
+        """Return one page of the top-level sessions that link at least one PR.
+
+        The page walks the viewer's own direct grants in session id order, as
+        the session list counts access: no admin, public or project access.
+        Reading at most ``max_scanned`` grants, it may hold fewer than ``limit``
+        sessions, or none, and still have a next page. Everything it returns,
+        including whether a next page exists, depends only on the viewer's
+        grants, so a forged ``after`` only moves the start among them.
+
+        With ``visible``, grants it leaves out are skipped before they count
+        toward anything: ``limit``, ``max_scanned``, the link cap or the
+        cursor. The page then depends only on the grants it keeps, unless the
+        walk reads more than ``max_hidden`` skipped grants before it finds the
+        grant after the page, which can happen once the page is full. It then
+        ends with a cursor next to the last one, which depends on skipped ids,
+        so forged cursors can locate them.
+
+        :param accessible_by: The viewer; ``None`` (auth off, one user) walks
+            every session's metadata row instead.
+        :param include_archived: Whether archived sessions count.
+        :param after: The previous page's ``next_cursor``; ``None`` starts at the first.
+        :param limit: The most sessions to return.
+        :param max_scanned: The most grant rows to read.
+        :param max_links: The most PR links to return; the first session always fits.
+        :param visible: Which of a batch of session ids the caller may see.
+        :param max_hidden: The most grants ``visible`` leaves out that a page
+            reads; at least 1, or a page cut short at it could never move on.
+        """
+        if visible is not None and max_hidden < 1:
+            raise ValueError("max_hidden must be at least 1 with visible")
+        resume: str | None = None
+        if visible is None:
+            with self._session("list_pull_request_session_grants") as session:
+                grants = self._grants(session, accessible_by, after, max_scanned + 1)
+            read = len(grants)
+        else:
+            grants, read, resume = self._visible_grants(
+                accessible_by, after, max_scanned + 1, visible, max_hidden
+            )
+        rows = grants[:max_scanned]
+        more = len(grants) > max_scanned or resume is not None
+
+        def after_row(index: int) -> str:
+            if index + 1 < len(grants):
+                return _position_between(grants[index][0], grants[index + 1][0])
+            # Only a walk that stopped at max_hidden lacks the following grant.
+            assert resume is not None
+            return resume
+
+        found: list[PullRequestSession] = []
+        links = 0
+        unreadable = 0
+        for start in range(0, len(rows), MAX_IDS_PER_QUERY):
+            chunk = rows[start : start + MAX_IDS_PER_QUERY]
+            listable = self._listable_ids(
+                [conversation_id for conversation_id, _ in chunk], include_archived
+            )
+            candidates = [
+                (index, conversation_id, level)
+                for index, (conversation_id, level) in enumerate(chunk, start)
+                if conversation_id in listable
+            ]
+            # Documents are read only as far as the page fills.
+            for batch in batched(candidates, min(limit, MAX_IDS_PER_QUERY)):
+                documents = self._documents([conversation_id for _, conversation_id, _ in batch])
+                for index, conversation_id, level in batch:
+                    if documents.get(conversation_id) is None:
+                        continue
+                    try:
+                        stored = _result(_decode(documents[conversation_id]))
+                    except UnreadablePullRequestsError:
+                        _logger.warning("Unreadable session pull request document", exc_info=True)
+                        unreadable += 1
+                        continue
+                    if not stored.entries:
+                        continue
+                    if found and links + len(stored.entries) > max_links:
+                        return PullRequestSessionsPage(
+                            found, after_row(index - 1), unreadable, read
+                        )
+                    found.append(PullRequestSession(conversation_id, level, stored))
+                    links += len(stored.entries)
+                    if len(found) == limit:
+                        last = index == len(rows) - 1 and not more
+                        return PullRequestSessionsPage(
+                            found, None if last else after_row(index), unreadable, read
+                        )
+        next_cursor = after_row(len(rows) - 1) if more else None
+        return PullRequestSessionsPage(found, next_cursor, unreadable, read)
+
+    def _visible_grants(
+        self,
+        accessible_by: str | None,
+        after: str | None,
+        wanted: int,
+        visible: Callable[[list[str]], set[str]],
+        max_hidden: int,
+    ) -> tuple[list[tuple[str, int | None]], int, str | None]:
+        """Walk the grants ``visible`` keeps until ``wanted``, the end, or too many left out.
+
+        :returns: The kept grants, how many grants were read, and, when more
+            than ``max_hidden`` were left out first, the cursor past them.
+        """
+        kept: list[tuple[str, int | None]] = []
+        read = hidden = 0
+        position = after
+        while True:
+            size = min(MAX_IDS_PER_QUERY, wanted - len(kept) + max_hidden + 1 - hidden)
+            with self._session("list_pull_request_session_grants") as session:
+                batch = self._grants(session, accessible_by, position, size)
+            shown = visible([conversation_id for conversation_id, _ in batch]) if batch else set()
+            for grant in batch:
+                read += 1
+                if grant[0] in shown:
+                    kept.append(grant)
+                    if len(kept) == wanted:
+                        return kept, read, None
+                else:
+                    hidden += 1
+                    if hidden > max_hidden:
+                        return kept, read, _position_between(position or "0" * 32, grant[0])
+                position = grant[0]
+            if len(batch) < size:
+                return kept, read, None
+
+    @staticmethod
+    def _grants(
+        session: Session, accessible_by: str | None, after: str | None, limit: int
+    ) -> list[tuple[str, int | None]]:
+        """Walk the viewer's grants, or every metadata row without a viewer, by session id.
+
+        Both are primary-key prefix ranges, so ``limit`` bounds the rows read.
+        """
+        if accessible_by is None:
+            # Auth is off only for a single-user server, so every session is the viewer's.
+            ids = select(SqlConversationMetadata.id).where(
+                SqlConversationMetadata.workspace_id == current_workspace_id()
+            )
+            if after is not None:
+                ids = ids.where(SqlConversationMetadata.id > after)
+            ordered = ids.order_by(SqlConversationMetadata.id).limit(limit)
+            return [(conversation_id, None) for conversation_id in session.scalars(ordered)]
+        stmt = select(SqlSessionPermission.conversation_id, SqlSessionPermission.level).where(
+            SqlSessionPermission.workspace_id == current_workspace_id(),
+            SqlSessionPermission.user_id == accessible_by,
+        )
+        if after is not None:
+            stmt = stmt.where(SqlSessionPermission.conversation_id > after)
+        stmt = stmt.order_by(SqlSessionPermission.conversation_id).limit(limit)
+        return [(row[0], row[1]) for row in session.execute(stmt).all()]
+
+    def _listable_ids(self, conversation_ids: list[str], include_archived: bool) -> set[str]:
+        """The given sessions the Inbox lists: top-level, with an agent, archived on request."""
+        stmt = select(SqlConversation.id).where(
+            SqlConversation.workspace_id == current_workspace_id(),
+            SqlConversation.id.in_(conversation_ids),
+            SqlConversation.agent_id.is_not(None),
+            SqlConversation.parent_conversation_id.is_(None),
+        )
+        if not include_archived:
+            stmt = stmt.where(SqlConversation.archived.is_(False))
+        with self._label_session("list_pull_request_listable_sessions") as session:
+            return set(session.scalars(stmt))
+
+    def newest_children(self, parent_ids: Sequence[str], per_parent: int) -> dict[str, list[str]]:
+        """Each parent's newest ``per_parent`` direct sub-agents, in no particular order.
+
+        One statement per batch of parents, each parent a bounded seek on
+        ``idx_conversations_parent``, so an orchestrator's long child history
+        isn't read.
+        """
+        found: dict[str, list[str]] = {parent: [] for parent in parent_ids}
+        child = SqlConversation
+        for batch in batched(found, _PARENTS_PER_CHILDREN_QUERY):
+            seeks = [
+                select(
+                    select(child.parent_conversation_id, child.id)
+                    .with_hint(
+                        child, "FORCE INDEX (idx_conversations_parent)", dialect_name="mysql"
+                    )
+                    .where(
+                        child.workspace_id == current_workspace_id(),
+                        child.parent_conversation_id == parent,
+                    )
+                    .order_by(desc(child.created_at), desc(child.id))
+                    .limit(per_parent)
+                    .subquery()
+                )
+                for parent in batch
+            ]
+            stmt = union_all(*seeks) if len(seeks) > 1 else seeks[0]
+            with self._label_session("list_pull_request_session_children") as session:
+                for parent, child_id in session.execute(stmt).all():
+                    found[parent].append(child_id)
+        return found
+
+    def _documents(self, conversation_ids: list[str]) -> dict[str, str | None]:
+        """The PR documents of the given sessions that aren't side chats."""
+        stmt = select(SqlConversationMetadata.id, SqlConversationMetadata.pull_requests).where(
+            SqlConversationMetadata.workspace_id == current_workspace_id(),
+            SqlConversationMetadata.id.in_(conversation_ids),
+            SqlConversationMetadata.side_chat_parent_id.is_(None),
+        )
+        with self._session("list_session_pull_request_documents") as session:
+            return {row[0]: row[1] for row in session.execute(stmt).all()}
 
     def summaries(self, conversation_ids: Sequence[str]) -> dict[str, SessionSummary]:
         """Return each session's first linked PR and whether it is synced, in one query.

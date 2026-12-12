@@ -767,6 +767,42 @@ When liveness is wired, each list item includes two orthogonal signals
     message to relaunch" from "host offline — reconnect/fork"; never
     folded into reachability.
 
+### List the Inbox's Pull Requests
+
+```
+GET /v1/inbox/pull-requests?include_archived=false&limit=50[&after=<next_cursor>]
+
+200 OK — InboxPullRequestList: {object, data, next_cursor, refresh_pending}
+400 Bad Request — `after` is not a cursor this endpoint returned
+```
+
+Behind the `inbox_pull_requests` release flag; `404` while it is off. Lists
+the pull requests linked to sessions the caller owns or that are shared with
+them directly, once per URL per page, each with the page's sessions that link
+it (`sessions`), newest `last_seen_at` first. Sub-agent and side-chat sessions
+are left out; archived sessions only with `include_archived=true`.
+
+Pages walk the caller's own session grants in session id order, `limit`
+(1–100) sessions at most. Session ids are random, so page order is not
+recency: clients sort what they have loaded. To bound each read, a page reads
+a fixed number of grants per `limit` and ends early before a session that
+would take it past a cap on PR entries, so a page may list few PRs, or none,
+while `next_cursor` is still set. Pass `next_cursor` as `after` for the next
+page; it is `null` at the end. The cursor is a position at or after the
+page's last counted grant and before the next one, so neither it nor whether
+it is set depends on other users' sessions. For an agent caller, grants for
+sessions its project scope hides are skipped before they count toward the
+page, the scan or the cursor, so its pages don't depend on them unless a
+page reads more than a fixed number of hidden grants (1,000), which can happen
+while it looks past its last session. That page then ends with a cursor next
+to the last one, and forged cursors can then locate a hidden session's id.
+A PR linked from sessions on several pages appears on each, with that page's
+sessions, so clients merge pages by `url`. A session's `status` reads
+`running` while one of its newest sub-agents runs; the roll-up is best effort
+and misses an older one. `refresh_pending` is true while a
+refresh of a listed session's PR states is under way, so a client can read
+the list again shortly after.
+
 ### Get Session (Snapshot)
 
 ```
