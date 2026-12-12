@@ -58,7 +58,7 @@ _ROUTING_KEY = re.compile(r"[0-9a-f]{32}")
 
 
 class _Ownership(SpaceOwnership):
-    def __init__(self, answer: bool | None, epoch: int | None = None) -> None:
+    def __init__(self, answer: bool | None, epoch: int | None = 1) -> None:
         self.answer = answer
         self.epoch = epoch
         self.asked: list[str] = []
@@ -787,3 +787,51 @@ async def test_a_settings_repair_by_a_list_is_seen_by_the_next_rename(
         renamed = await client.patch(base, json={"name": "Gamma"}, headers=_as(ALICE))
         assert renamed.status_code == 200, renamed.text
         assert renamed.json()["name"] == "Gamma"
+
+
+async def test_a_multi_process_owner_without_an_epoch_never_serves_a_cached_value(
+    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A provider that gives no epoch cannot tell a write made while this replica was off, so
+    # the owner reads through the store. No epoch advance is needed for the fresh value.
+    monkeypatch.setattr("omnigent.server.spaces.SPACE_OWNER_FLAG_WARMUP_SECONDS", 0.0)
+    app_a = _app(
+        stores,
+        tmp_path / "a",
+        features="spaces,space_owner_cache",
+        ownership=_Ownership(True, epoch=None),
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app_a), base_url="http://test"
+    ) as a:
+        space = await _published(a)
+        base = f"/v1/spaces/{space['id']}/rpc"
+        created = await a.post(
+            base,
+            json=_rpc(space, "create", value={"title": "v1"}, operation_id="c1"),
+            headers=_as(ALICE),
+        )
+        record = created.json()["result"]
+        await a.post(base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE))
+
+        other = _app(stores, tmp_path / "b", features="spaces", ownership=_Ownership(True))
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=other), base_url="http://test"
+        ) as b:
+            replaced = await b.post(
+                base,
+                json=_rpc(
+                    space,
+                    "replace",
+                    id=record["id"],
+                    if_version=record["version"],
+                    value={"title": "v2"},
+                    operation_id="r1",
+                ),
+                headers=_as(ALICE),
+            )
+            assert replaced.status_code == 200, replaced.text
+
+        fetched = await a.post(base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE))
+
+    assert fetched.json()["result"]["value"] == {"title": "v2"}
