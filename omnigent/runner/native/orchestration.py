@@ -6064,6 +6064,8 @@ async def _auto_create_codex_terminal(
             )
         except OSError:
             _logger.warning("Could not link framework skills for %s", session_id, exc_info=True)
+        # The per-bridge Codex home outlives a pane; population only adds links.
+        _drop_disabled_framework_skill_links(bundle_dir, codex_home / "skills")
     try:
         # Native Codex honors $CODEX_HOME; seed skills from that resolved home
         # (not a hardcoded ~/.codex) so the terminal and the web menu list the
@@ -9354,6 +9356,42 @@ def _codex_ensure_response_with_policy_notice(
         body["policy_hook_disabled_reason"] = app_server.policy_hook_disabled_reason
         app_server.policy_notice_pending = False
     return JSONResponse(status_code=200, content=body)
+
+
+def _drop_disabled_framework_skill_links(bundle_dir: Path, codex_skills_dir: Path) -> None:
+    """Remove a Codex home's links to framework skills the bundle no longer links.
+
+    Codex skill population links ``CODEX_HOME/skills/<name>`` straight to the
+    framework source and only ever adds links, so a skill turned off since the
+    home's last launch would stay discoverable. Only a link that resolves to the
+    framework's own source is removed; a user's skill of the same name stays.
+
+    :param bundle_dir: Materialized agent-bundle root, already reconciled.
+    :param codex_skills_dir: The per-bridge ``CODEX_HOME/skills`` directory.
+    """
+    from omnigent.spec.skill_sources import FRAMEWORK_SKILLS_DIR, framework_skill_names
+
+    for name in framework_skill_names():
+        if (bundle_dir / "skills" / name).exists():
+            continue
+        link = codex_skills_dir / name
+        try:
+            junction = link.is_junction()
+            if not (link.is_symlink() or junction):
+                continue
+            if link.resolve() != (FRAMEWORK_SKILLS_DIR / name).resolve():
+                continue
+            if junction:
+                os.rmdir(link)
+            else:
+                link.unlink()
+        except OSError:
+            _logger.debug(
+                "Could not remove the disabled %s skill from the Codex home",
+                name,
+                exc_info=True,
+                extra={"session_id": runner_primary_session_id()},
+            )
 
 
 def _ensure_orchestrator_skills_in_bundle(

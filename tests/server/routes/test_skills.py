@@ -464,17 +464,25 @@ async def test_managed_host_bundle_token_is_bound_to_session_host(
         assert response.headers["Cache-Control"] == "no-store"
 
 
-@pytest.mark.parametrize("host_ships_orchestrator", [True, False], ids=["host", "older-host"])
+@pytest.mark.parametrize(
+    "host_ships_orchestrator,triggers_available",
+    [(True, True), (False, True), (True, False)],
+    ids=["host", "older-host", "automations-unavailable"],
+)
 async def test_the_orchestrator_skill_is_listed_only_for_a_host_that_ships_it(
-    presession_app, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, host_ships_orchestrator: bool
+    presession_app,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    host_ships_orchestrator: bool,
+    triggers_available: bool,
 ) -> None:
     app, _, conn, _, agent, _ = presession_app
     # An older host's runner has neither the skill nor its subscription tool.
     conn.hello.capabilities = [CAP_ORCHESTRATOR_SKILL] if host_ships_orchestrator else []
-    app.state.feature_flags = resolve_feature_flags(
-        {"OMNIGENT_FEATURES": "automations,automations_v2,session_triggers"}
-    )
-    app.state.scheduled_task_dispatch_enabled = True
+    # The server's live predicate, which /v1/info reads too: false when, for example,
+    # the flags are on but the server has no automations store.
+    app.state.session_triggers_available = lambda: triggers_available
+    want = host_ships_orchestrator and triggers_available
     monkeypatch.setattr(Path, "home", lambda: tmp_path / "home")
     discovery = HostSkillDiscovery(lambda _: pytest.fail("Pre-session discovery needs no bundle"))
     async with httpx.AsyncClient(
@@ -496,7 +504,7 @@ async def test_the_orchestrator_skill_is_listed_only_for_a_host_that_ships_it(
             (await asyncio.wait_for(conn.outbound_queue.get(), budget(2))).data
         )
         assert isinstance(frame, HostSkillsFrame)
-        assert frame.session_triggers_enabled is host_ships_orchestrator
+        assert frame.session_triggers_enabled is want
         conn.pending_skills[frame.request_id].set_result(
             HostSkillsResultFrame(
                 frame.request_id,
@@ -508,4 +516,4 @@ async def test_the_orchestrator_skill_is_listed_only_for_a_host_that_ships_it(
         response = await task
     assert response.status_code == 200
     names = {skill["name"] for skill in response.json()["skills"]}
-    assert ("orchestrator" in names) is host_ships_orchestrator
+    assert ("orchestrator" in names) is want

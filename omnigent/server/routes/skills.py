@@ -151,12 +151,13 @@ def create_skills_router(
         workflows_enabled = CAP_WORKFLOWS in conn.hello.capabilities and flags.enabled(
             Feature.WORKFLOWS
         )
-        # An older host's runner has neither the skill nor its subscription tool.
+        # An older host's runner has neither the skill nor its subscription tool. The
+        # same live predicate as /v1/info, so a server without automations lists none.
+        triggers_available = getattr(request.app.state, "session_triggers_available", None)
         session_triggers_enabled = bool(
             CAP_ORCHESTRATOR_SKILL in conn.hello.capabilities
-            and getattr(request.app.state, "scheduled_task_dispatch_enabled", False)
-            and flags.enabled(Feature.AUTOMATIONS)
-            and flags.enabled(Feature.SESSION_TRIGGERS)
+            and triggers_available is not None
+            and triggers_available()
         )
         result = await request_host_skills(
             host_registry=host_registry,

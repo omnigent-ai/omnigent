@@ -3538,6 +3538,16 @@ def create_app(
         )
 
     app.state.automations_available = automations_available
+
+    def session_triggers_available() -> bool:
+        """Whether event triggers are on now: automations, the database scheduler, the flag."""
+        return (
+            automations_available()
+            and automations_v2_enabled
+            and app.state.feature_flags.enabled(Feature.SESSION_TRIGGERS)
+        )
+
+    app.state.session_triggers_available = session_triggers_available
     user_inbox_gate: DeploymentGate = (
         resolved_feature_flags.enabled(Feature.USER_INBOX) if user_inbox is None else user_inbox
     )
@@ -4917,14 +4927,8 @@ def create_app(
         dictation_available, _ = await asyncio.to_thread(engine_availability)
         filesystem_attachment_policy = app.state.filesystem_attachment_policy()
         automations_enabled = app.state.automations_available()
-        # Runners read this to offer the orchestrator skill; event triggers need the
-        # database scheduler as well as the flag.
-        session_triggers_on = (
-            automations_enabled
-            and automations_v2_enabled
-            and scheduled_task_store is not None
-            and app.state.feature_flags.enabled(Feature.SESSION_TRIGGERS)
-        )
+        # Runners read this to offer the orchestrator skill.
+        session_triggers_on = app.state.session_triggers_available()
         frontend_features[Feature.SESSION_TRIGGERS.value] = session_triggers_on
         automation_sharing = automations_enabled and scheduled_task_sharing_supported(
             app.state, permission_store
