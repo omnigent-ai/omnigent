@@ -99,15 +99,17 @@ and background jobs. A statement is bounded only when:
   use "Bounded scan" under [Fix patterns](#fix-patterns).
 
 Not bounds: equality on a key prefix (one owner or parent can have any number
-of rows), an application cap, a current row count, a growth rate, a one-time
-job, a timeout, or a product quota. A true invariant independent of growth
+of rows), an application cap that is configurable or not enforced on every
+write, a current row count, a growth rate, a one-time job, a timeout, or a
+product quota. A true invariant independent of growth
 (seven days of a week) is a bound. When the caller needs every row and code
 enforces a cap of at most 10,000, read `LIMIT cap + 1` and fail when the extra
 row returns; otherwise page.
 
 **Required:** Paginate every list operation from its first release, including
-previews and APIs whose current limits are small. The one exception is the
-code-capped set above, read with `LIMIT cap + 1`.
+previews and APIs whose current limits are small. The one exception is a set
+whose cap of at most 10,000 the code enforces on every write path and checks on
+read with `LIMIT cap + 1`, failing when the extra row returns.
 
 **Required:** An `IN` list, tuple `IN`, or chain of equality `OR` branches looks
 up at most **500** keys per statement. Lists on one index multiply:
@@ -127,7 +129,9 @@ a statement a full unique key fixes:
   a string column compared with a number on MySQL), unless an index on that exact
   expression serves the filter and the order on the engines the code runs on;
 - `ORDER BY` an expression, a column outside the index, columns from more than
-  one joined table, or mixed `ASC` and `DESC`;
+  one joined table, or mixed `ASC` and `DESC` among the columns the `WHERE` does
+  not fix by equality (`WHERE owner = ? ORDER BY owner, id DESC` reads the index
+  backward and passes);
 - an `IN` list on an index column before the `ORDER BY` columns, or a read
   through a prefix-length index;
 - `col = ? OR col IS NULL`, or `OR` branches that do not share a leading index
@@ -154,8 +158,11 @@ a statement a full unique key fixes:
   passes. `EXCEPT` and `INTERSECT` read both sides; for a `NOT NULL` indexed key,
   use `[NOT] EXISTS` with `DISTINCT` where the set semantics matter.
   **Recommended:** `UNION` branches that differ only by a literal in `WHERE`
-  become one query with an `IN` list (a literal in the select list needs a
-  `case()` column).
+  and have no `LIMIT` of their own become one query with an `IN` list (a
+  literal in the select list needs a `case()` column; keep `DISTINCT` where
+  `UNION` removed duplicates). Branches with their own `LIMIT`, such as a top-N
+  per owner, stay separate: one `LIMIT` over the merged query returns different
+  rows.
 
 Do not report a staged rollout whose end state the description states ("this PR
 adds the index; the next PR moves the query to it").
@@ -383,9 +390,9 @@ predicate and collation. A `UNIQUE` prefix index enforces an invariant the
 longer index does not, so it is not redundant. Apply the same checks
 (uniqueness, predicate, ordering, collation) before removing a prefix index.
 
-**Required:** Do not add descending index parts (`col.desc()` or
-`text("col DESC")` in `Index`). Use an
-ascending index read backward. For an `ORDER BY` that mixes directions, store a
+**Required:** Do not add descending index parts (`col.desc()` or `text("col
+DESC")` in `Index`). Use an ascending index read backward. For an `ORDER BY`
+that mixes directions on columns the `WHERE` does not fix by equality, store a
 negated column (`neg_created_at`, written with `created_at`) and index it
 ascending, or read the whole capped set and sort it in Python (see "Small
 bounded set" under [Fix patterns](#fix-patterns)); sorting one page of an
