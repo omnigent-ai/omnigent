@@ -95,6 +95,7 @@ class Feature(StrEnum):
     GITHUB_READ_BUDGET = "github_read_budget"
     HOST_SAVED_INPUT_SCAN = "host_saved_input_scan"
     SERVING_CAPACITY = "serving_capacity"
+    SOLO_SESSION_USAGE_ROLLUP = "solo_session_usage_rollup"
     SAVED_MESSAGE_DELIVERY = "saved_message_delivery"
 
 
@@ -263,6 +264,20 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         ),
         owner="server",
         review_by_release="0.32.0",
+        frontend_visible=False,
+        follows=Feature.SERVING_CAPACITY,
+    ),
+    FeatureDefinition(
+        feature=Feature.SOLO_SESSION_USAGE_ROLLUP,
+        description=(
+            "Publish a top-level session's usage report from the usage it just wrote when "
+            "the session has no sub-agents, instead of reading its spawn tree. Each such "
+            "report first runs one indexed check for a child, which a session with "
+            "sub-agents pays on top of its tree read. Display only, so servers with and "
+            "without it can share a deployment"
+        ),
+        owner="server",
+        review_by_release="0.33.0",
         frontend_visible=False,
         follows=Feature.SERVING_CAPACITY,
     ),
@@ -750,7 +765,7 @@ _serving_feature_flags: Callable[[], FeatureFlags] | None = None
 
 
 def serve_feature_flags(current: Callable[[], FeatureFlags]) -> None:
-    """Record where this server's flags are read, for :func:`host_chrome_agent_tools_stamp`."""
+    """Record where this server's flags are read, for the stamps and gates below."""
     global _serving_feature_flags
     _serving_feature_flags = current
 
@@ -789,6 +804,23 @@ def github_read_budget_stamp() -> bool | None:
     except Exception:  # the default is the safe side: it only removes reads
         _logger.warning("Couldn't read github_read_budget; stamping on", exc_info=True)
         return True
+
+
+def serving_feature_enabled(feature: Feature) -> bool:
+    """
+    Whether *feature* is on right now in the flags this server serves with.
+
+    For server code that runs without the request's app state. Off outside a server,
+    and when the provider fails, so a default-off gate fails closed.
+    """
+    current = _serving_feature_flags
+    if current is None:
+        return False
+    try:
+        return current().enabled(feature)
+    except Exception:  # a live provider fails closed
+        _logger.warning("Couldn't read %s; treating it as off", feature.value, exc_info=True)
+        return False
 
 
 def deployment_gate_enabled(gate: DeploymentGate, name: str) -> bool:

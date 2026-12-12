@@ -64,7 +64,11 @@ def _tree_listings(spans: list[dict[str, Any]]) -> list[str]:
 def test_a_solo_sessions_cost_report_lists_no_spawn_tree(tmp_path: Path) -> None:
     with (
         OtlpTraceCollector() as collector,
-        isolated_local_server(tmp_path / "server", env=collector.exporter_env()) as base_url,
+        # The solo-session roll-up follows serving_capacity.
+        isolated_local_server(
+            tmp_path / "server",
+            env={**collector.exporter_env(), "OMNIGENT_FEATURES": "serving_capacity"},
+        ) as base_url,
         httpx.Client(base_url=base_url, trust_env=False, timeout=60) as client,
     ):
         solo = create_native_session(

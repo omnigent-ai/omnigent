@@ -1371,6 +1371,30 @@ async def test_a_newer_report_supersedes_only_the_context_fields_it_sent(
     assert _context_values(usage_events, tree.leaf, "context_window") == windows
 
 
+def _serve_flags(monkeypatch: pytest.MonkeyPatch, features: str) -> None:
+    """Serve the flags a server started with ``OMNIGENT_FEATURES=<features>`` reads live."""
+    from omnigent.server.feature_flags import resolve_feature_flags
+
+    flags = resolve_feature_flags({"OMNIGENT_FEATURES": features})
+    monkeypatch.setattr("omnigent.server.feature_flags._serving_feature_flags", lambda: flags)
+
+
+@pytest.fixture
+def solo_rollups_on(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Turn on ``serving_capacity``, which the solo-session roll-up follows."""
+    _serve_flags(monkeypatch, "serving_capacity")
+
+
+def _conversation_child_checks(statements: list[str]) -> list[str]:
+    """Filter captured SQL to listings of one conversation's children."""
+    return [
+        normalized
+        for normalized in (" ".join(raw.split()) for raw in statements)
+        if "FROM conversations" in normalized
+        and "parent_conversation_id = " in normalized.split(" WHERE ", 1)[-1]
+    ]
+
+
 def _solo_root(store: SqlAlchemyConversationStore) -> str:
     """A top-level session with no sub-agents and some prior spend."""
     root = store.create_conversation(title="solo", agent_id=_AGENT_ID)
@@ -1387,6 +1411,7 @@ def _solo_root(store: SqlAlchemyConversationStore) -> str:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("usage_read", [False, True], ids=["full-rows", "usage-read"])
+@pytest.mark.usefixtures("solo_rollups_on")
 async def test_a_childless_root_flush_publishes_its_own_usage_once(
     db_uri: str,
     usage_events: list[dict],
@@ -1410,6 +1435,7 @@ async def test_a_childless_root_flush_publishes_its_own_usage_once(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("solo_rollups_on")
 async def test_a_childless_root_flush_reads_no_tree_and_no_extra_row(
     db_uri: str,
     usage_events: list[dict],
@@ -1431,6 +1457,27 @@ async def test_a_childless_root_flush_reads_no_tree_and_no_extra_row(
 
 
 @pytest.mark.asyncio
+async def test_a_childless_root_flush_with_default_flags_reads_its_tree(
+    db_uri: str,
+    usage_events: list[dict],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With the default flags, a solo session's flush lists its tree and checks for no child."""
+    _serve_flags(monkeypatch, "")
+    store = SqlAlchemyConversationStore(db_uri)
+    root = _solo_root(store)
+
+    with _captured_sql(db_uri) as statements:
+        await _flush(store, root, {"cumulative_cost_usd": 4.5})
+
+    assert len(_conversation_tree_scans(statements)) == 1, statements
+    assert _conversation_child_checks(statements) == [], statements
+    assert len(_conversation_point_reads(statements)) == 2, statements
+    assert [(e["conversation_id"], e["total_cost_usd"]) for e in usage_events] == [(root, 4.5)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("solo_rollups_on")
 async def test_a_root_whose_only_child_is_archived_still_sums_the_childs_spend(
     db_uri: str,
     usage_events: list[dict],
@@ -1450,6 +1497,7 @@ async def test_a_root_whose_only_child_is_archived_still_sums_the_childs_spend(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("solo_rollups_on")
 async def test_racing_flushes_on_a_childless_root_settle_on_its_stored_total(
     db_uri: str,
     usage_events: list[dict],
@@ -1475,6 +1523,7 @@ async def test_racing_flushes_on_a_childless_root_settle_on_its_stored_total(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("solo_rollups_on")
 async def test_an_older_report_rolled_up_after_a_newer_one_shows_the_stored_total(
     db_uri: str,
     usage_events: list[dict],
@@ -1539,6 +1588,7 @@ def test_usage_reports_that_run_together_each_read_the_stored_total() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("solo_rollups_on")
 async def test_a_first_sub_agent_added_during_a_roots_roll_up_reaches_its_badge(
     db_uri: str,
     usage_events: list[dict],

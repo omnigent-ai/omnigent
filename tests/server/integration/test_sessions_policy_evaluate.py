@@ -574,9 +574,13 @@ async def test_cost_gate_judges_a_solo_sessions_flush_once_it_returns(
     Its subtree is itself, so the gate, which reads the stored usage, and the
     badge, which the post's roll-up publishes, must agree on every report.
     """
+    from omnigent.server.feature_flags import resolve_feature_flags
     from tests._helpers.polling import poll_until_async
     from tests.budgets import budget
 
+    # The solo-session roll-up follows serving_capacity.
+    flags = resolve_feature_flags({"OMNIGENT_FEATURES": "serving_capacity"})
+    monkeypatch.setattr("omnigent.server.feature_flags._serving_feature_flags", lambda: flags)
     published: list[dict[str, Any]] = []
     monkeypatch.setattr(
         "omnigent.server.routes.sessions.session_stream.publish",

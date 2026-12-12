@@ -172,6 +172,7 @@ from omnigent.server.bundles import (
 )
 from omnigent.server.creation_logging import creation_metadata, creation_stage, session_created
 from omnigent.server.failed_status_diagnostics import failed_status_intake_attributes
+from omnigent.server.feature_flags import Feature, serving_feature_enabled
 from omnigent.server.host_registry import HostConnection, HostRegistry, RunnerExitReports
 from omnigent.server.managed_hosts import (
     MANAGED_REPO_LABEL_KEY,
@@ -2645,6 +2646,10 @@ async def _persist_external_session_usage(
     :returns: The persisted ``context_tokens`` when present, else ``None``.
     :raises OmnigentError: On missing / malformed fields.
     """
+    if not serving_feature_enabled(Feature.SOLO_SESSION_USAGE_ROLLUP):
+        return await _persist_and_publish_external_usage(
+            session_id, body, conversation_store, conv, user_id, host_installation_id, None
+        )
     with _watching_overlapping_usage_reports(session_id) as report:
         return await _persist_and_publish_external_usage(
             session_id, body, conversation_store, conv, user_id, host_installation_id, report
@@ -2658,13 +2663,14 @@ async def _persist_and_publish_external_usage(
     conv: Conversation | None,
     user_id: str | None,
     host_installation_id: str | None,
-    report: _UsageReport,
+    report: _UsageReport | None,
 ) -> int | None:
     """
     Do :func:`_persist_external_session_usage`'s work for one report.
 
-    :param report: This report's in-flight record; see
-        :func:`_watching_overlapping_usage_reports`.
+    :param report: This report's in-flight record (see
+        :func:`_watching_overlapping_usage_reports`), or ``None`` when
+        ``solo_session_usage_rollup`` is off and every roll-up reads its tree.
     """
     raw_tokens = body.data.get("context_tokens")
     if raw_tokens is not None and (not isinstance(raw_tokens, int) or raw_tokens < 0):
@@ -2746,16 +2752,10 @@ async def _persist_and_publish_external_usage(
     superseded: set[str] = set()
 
     async def publish_now() -> None:
-        # The displayed cost is this session's SUBTREE total (itself + its
-        # sub-agents), matching the GET snapshot. A sub-agent persists its spend on
-        # its own child conversation, so broadcasting only this session's own cost
-        # would drop a parent's badge back to own-cost on every parent flush and
-        # hide in-flight sub-agent spend until the next child flush (the badge would
-        # oscillate own ⇄ subtree). For a childless top-level session the subtree is
-        # just itself, so it sums the usage this flush wrote rather than reading the
-        # tree (see :func:`_load_publish_rollup`), unless another report for the
-        # session ran alongside it and may have written last.
-        own_usage = None if report.overlapped else written_usage
+        # Publish the SUBTREE total, as the GET snapshot does: own cost alone would flip
+        # a parent's badge own ⇄ subtree. A solo root may reuse its own write; see
+        # :func:`_load_publish_rollup`.
+        own_usage = written_usage if report is not None and not report.overlapped else None
         subtree_usage, tree = await asyncio.to_thread(
             _load_publish_rollup, session_id, conversation_store, conv, own_usage
         )
@@ -2839,7 +2839,8 @@ def _load_publish_rollup(
         root say whether the session can be a childless root (usage writes don't
         change them), and its root is the full read's hint.
     :param written_usage: The ``session_usage`` document this flush wrote, or
-        ``None`` when it wrote none or another report may have written later.
+        ``None`` when it wrote none, another report may have written later, or
+        ``solo_session_usage_rollup`` is off.
     :returns: ``(usage, tree)``, as :func:`load_session_usage_and_tree_usage`
         returns them.
     """
