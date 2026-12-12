@@ -1041,13 +1041,19 @@ def test_the_detached_updater_keeps_only_the_allowlist_from_the_user_manager(
     assert "MANAGER_SECRET" not in os.environ
 
 
-def test_setup_refuses_a_remote_url_with_credentials(system, tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("command", [["setup"], ["update", "--foreground"]])
+def test_setup_and_update_refuse_a_remote_url_with_credentials(
+    system, tmp_path, monkeypatch, capsys, command
+) -> None:
     remote = "https://builder:tok-remote-secret@git.example.com/omnigent.git"
     use_environ(monkeypatch, system, tmp_path, OMNIGENT_DOGFOOD_REMOTE=remote)
 
-    assert dogfood.main(["setup"]) == 1
+    # An update clones too when there's no repo/ yet, e.g. after it was deleted.
+    assert dogfood.main(command) == 1
 
     message = capsys.readouterr().err
+    if command[0] == "update":
+        message = str(dogfood.read_state(system.config)["last_update"]["result"])
     assert "credential helper" in message and "tok-remote-secret" not in message
     assert not system.ran("git", "clone")
     assert not (system.config.home / "repo").exists()

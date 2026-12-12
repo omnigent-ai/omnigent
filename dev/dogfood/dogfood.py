@@ -554,9 +554,20 @@ def now_iso() -> str:
 # --- build ----------------------------------------------------------------------------
 
 
+def refuse_credential_remote(config: Config) -> None:
+    """git would keep such a URL in repo/.git/config, outside any file dogfood keeps private."""
+    if remote_has_credentials(config.remote):
+        raise DogfoodError(
+            "OMNIGENT_DOGFOOD_REMOTE contains credentials, which git would store in the\n"
+            "clone's config. Use the URL without them and a git credential helper instead."
+        )
+
+
 def fetch(config: Config, runner: Runner) -> str:
     """Clone or fetch the dedicated repo and return the tracked commit."""
     if not (config.repo / ".git").exists() and not (config.repo / "HEAD").exists():
+        # Setup checks this too, but an update also clones when repo/ is missing.
+        refuse_credential_remote(config)
         runner.run(
             ["git", "clone", "--filter=blob:none", "--no-checkout", config.remote, config.repo]
         )
@@ -1122,12 +1133,7 @@ def setup_preflight(config: Config, environ: Mapping[str, str]) -> None:
     """Check everything setup needs before it changes anything."""
     if not config.server:
         raise DogfoodError("Set OMNIGENT_DOGFOOD_SERVER to your Omnigent server URL.")
-    if remote_has_credentials(config.remote):
-        # git would keep it in repo/.git/config, outside any file dogfood keeps private.
-        raise DogfoodError(
-            "OMNIGENT_DOGFOOD_REMOTE contains credentials, which git would store in the\n"
-            "clone's config. Use the URL without them and a git credential helper instead."
-        )
+    refuse_credential_remote(config)
     if missing := check_tools():
         raise DogfoodError(f"Missing tools on PATH: {', '.join(missing)}")
     host = existing_host(config, environ)
