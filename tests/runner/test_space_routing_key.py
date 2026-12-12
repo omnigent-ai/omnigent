@@ -42,24 +42,6 @@ def _refusal(key: str) -> httpx.Response:
     )
 
 
-async def test_a_learned_routing_key_reaches_the_wire_for_later_calls_on_that_space() -> None:
-    seen: list[str | None] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        seen.append(request.headers.get(OMNIGENT_SLICE_KEY_HEADER))
-        return httpx.Response(
-            200, json={"id": SPACE, "routing_key": SPACE_KEY, "published_revision": None}
-        )
-
-    async with _client(handler) as client:
-        server = _Server(client, "conversation")
-        await server.call("GET", f"/{SPACE}")
-        await server.call("GET", f"/{SPACE}/describe")
-
-    # The first call has no learned key, so it carries the client's own routing key.
-    assert seen[1] == SPACE_KEY and seen[0] != SPACE_KEY
-
-
 async def test_a_learned_key_serves_a_later_tool_invocation_on_the_same_client() -> None:
     seen: list[str | None] = []
 
@@ -182,3 +164,24 @@ async def test_a_learned_key_stays_with_its_space_and_client() -> None:
 
     assert seen[0] != SPACE_KEY
     assert seen[1] != SPACE_KEY
+
+
+async def test_a_learned_key_applies_to_its_own_space_on_a_shared_client() -> None:
+    other_space = "d" * 32
+    seen: list[tuple[str, str | None]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        space = next(part for part in request.url.path.split("/") if len(part) == 32)
+        seen.append((space, request.headers.get(OMNIGENT_SLICE_KEY_HEADER)))
+        if space == SPACE:
+            return httpx.Response(200, json={"id": SPACE, "routing_key": SPACE_KEY})
+        return httpx.Response(200, json={"id": other_space})
+
+    async with _client(handler) as client:
+        server = _Server(client, "conversation")
+        await server.call("GET", f"/{SPACE}")
+        await server.call("GET", f"/{other_space}")
+        await server.call("GET", f"/{SPACE}")
+
+    assert seen[1] == (other_space, seen[0][1])  # the other space keeps the fallback
+    assert seen[2] == (SPACE, SPACE_KEY)
