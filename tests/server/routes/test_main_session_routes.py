@@ -133,11 +133,11 @@ async def test_each_user_has_one_main_session_until_they_archive_it(
         chosen = await client.put(ROUTE, headers=_as(ALICE), json={"session_id": first})
         assert chosen.status_code == 200, chosen.text
         assert chosen.json() == {"session_id": first}
-        # Reading it checks where the session sits, never its metadata or session state.
+        # Reading it checks where the session sits, never its session state.
         server.conversations.set_session_state(first, {"notes": ["x" * 1000] * 50})
         with recorded_statements(db_uri) as statements:
             assert (await _state(client, ALICE))["session_id"] == first
-        assert not [s for s in statements if "omnigent_conversation_metadata" in s], statements
+        assert not [s for s in statements if "session_state" in s], statements
         # Naming it again is a no-op; naming another is refused while it is open.
         again = await client.put(ROUTE, headers=_as(ALICE), json={"session_id": first})
         assert again.status_code == 200
@@ -182,8 +182,12 @@ async def test_only_the_callers_own_open_top_level_session_can_be_chosen(
         child = server.session(ALICE, parent=server.session(ALICE))
         archived = server.session(ALICE)
         server.conversations.update_conversation(archived, archived=True)
+        side_chat = server.conversations.create_conversation(
+            side_chat_parent_id=server.session(ALICE)
+        ).id
+        server.permissions.grant(ALICE, side_chat, LEVEL_OWNER)
 
-        for session_id in (bobs, shared, child, archived, uuid4().hex):
+        for session_id in (bobs, shared, child, archived, side_chat, uuid4().hex):
             response = await client.put(ROUTE, headers=_as(ALICE), json={"session_id": session_id})
             assert response.status_code == 400, (session_id, response.text)
         assert (await _state(client, ALICE))["session_id"] is None

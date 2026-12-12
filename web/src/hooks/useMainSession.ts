@@ -87,9 +87,14 @@ export function useMainSessionVisit(visit: string) {
     staleTime: 0,
     gcTime: 0,
     retry: retryUnlessUnsupported,
-    queryFn: async () => {
-      const state = await readJson(await authenticatedFetch("/v1/main-session"));
-      queryClient.setQueryData(sharedKey, state);
+    queryFn: async ({ signal }) => {
+      const startedAt = Date.now();
+      const state = await readJson(await authenticatedFetch("/v1/main-session", { signal }));
+      // A cancelled read, or one a newer write overtook (a Main just chosen), mustn't replace it.
+      const shared = queryClient.getQueryState(sharedKey);
+      if (!signal.aborted && (shared === undefined || shared.dataUpdatedAt <= startedAt)) {
+        queryClient.setQueryData(sharedKey, state);
+      }
       return state;
     },
   });

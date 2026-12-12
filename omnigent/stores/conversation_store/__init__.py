@@ -49,12 +49,14 @@ class ConversationPlacement:
     :param root_conversation_id: Its top-level session; its own id for a root.
     :param parent_conversation_id: The session that spawned it, or ``None``.
     :param archived: Whether it is archived.
+    :param side_chat: Whether it is a side chat, which the sidebar lists under its source.
     """
 
     id: str
     root_conversation_id: str
     parent_conversation_id: str | None
     archived: bool
+    side_chat: bool = False
 
 
 @dataclass(frozen=True)
@@ -1015,6 +1017,7 @@ class ConversationStore(ABC):
             root_conversation_id=conversation.root_conversation_id,
             parent_conversation_id=conversation.parent_conversation_id,
             archived=conversation.archived,
+            side_chat=conversation.side_chat_parent_id is not None,
         )
 
     @abstractmethod

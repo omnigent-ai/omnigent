@@ -1922,10 +1922,10 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
 
     def get_conversation_placement(self, conversation_id: str) -> ConversationPlacement | None:
-        """Read the session's root, parent and archived flag from its row alone.
+        """Read the session's root, parent, archived flag and side-chat parent alone.
 
-        Unlike :meth:`get_conversation`, this skips the metadata row and its
-        session state, which can grow, and the labels.
+        Unlike :meth:`get_conversation`, this skips the labels and every other
+        metadata column, including the session state, which can grow.
         """
         with self._conv_session("select_conversation_placement") as session:
             row = session.execute(
@@ -1941,11 +1941,20 @@ class SqlAlchemyConversationStore(ConversationStore):
             ).first()
         if row is None:
             return None
+        # The metadata can live on another engine, so its one column is a read of its own.
+        with self._session("select_conversation_side_chat_parent") as meta_session:
+            side_chat_parent_id = meta_session.scalar(
+                select(SqlConversationMetadata.side_chat_parent_id).where(
+                    SqlConversationMetadata.workspace_id == current_workspace_id(),
+                    SqlConversationMetadata.id == conversation_id,
+                )
+            )
         return ConversationPlacement(
             id=row.id,
             root_conversation_id=row.root_conversation_id,
             parent_conversation_id=row.parent_conversation_id,
             archived=bool(row.archived),
+            side_chat=side_chat_parent_id is not None,
         )
 
     def has_stored_conversation(self, conversation_id: str) -> bool:

@@ -238,6 +238,32 @@ describe("MainSessionPage", () => {
     expect(navigate).not.toHaveBeenCalledWith("/c/conv_archived", { replace: true });
   });
 
+  it("keeps a Main session just chosen when an older read of none finishes after", async () => {
+    const server = newServer();
+    const { client } = renderPage();
+    await screen.findByTestId("main-session-setup");
+    // The window regains focus and the page reads again; that read is slow to answer "none".
+    let releaseRead: (response: Response) => void = () => {};
+    server.getAnswers.push(
+      new Promise((resolve) => {
+        releaseRead = resolve;
+      }),
+    );
+    void client.refetchQueries({ queryKey: ["main-session"], type: "active" });
+    await waitFor(() => expect(authenticatedFetch).toHaveBeenCalledTimes(2));
+
+    fireEvent.click(startButton());
+    await waitFor(() => expect(navigate).toHaveBeenCalledWith("/c/conv_new"));
+    await act(async () => releaseRead(Response.json({ session_id: null })));
+    await act(async () => {});
+
+    // The shared Main state, which the logo's badge reads, still names the new session.
+    const shared = client
+      .getQueriesData<{ session_id: string | null }>({ queryKey: ["main-session"] })
+      .filter(([key]) => !key.includes("visit"));
+    expect(shared.map(([, state]) => state?.session_id)).toEqual(["conv_new"]);
+  });
+
   it("starts as New session would, with the agent and host it last used", async () => {
     const server = newServer();
     localStorage.setItem("omnigent:last-agent-id", CODEX.id);

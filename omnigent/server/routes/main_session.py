@@ -70,10 +70,16 @@ def create_main_session_router(
     def _usable(user_id: str | None, session_id: str) -> ConversationPlacement | None:
         """The caller's own, unarchived, top-level session *session_id*, or ``None``.
 
-        Reads only where the session sits, never its metadata or session state.
+        A side chat isn't one: the sidebar lists it under its source. Reads only where the
+        session sits, never its session state.
         """
         placement = conversation_store.get_conversation_placement(session_id)
-        if placement is None or placement.archived or placement.parent_conversation_id is not None:
+        if (
+            placement is None
+            or placement.archived
+            or placement.parent_conversation_id is not None
+            or placement.side_chat
+        ):
             return None
         owned = is_root_owner(
             user_id,
