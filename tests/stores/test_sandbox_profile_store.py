@@ -112,6 +112,29 @@ def test_host_recovery_has_a_fixed_work_bound_and_skips_ordinary_hosts(store, mo
     hydrate.assert_not_called()
 
 
+def test_profile_host_checks_reuse_the_host_row_the_caller_loaded(store, monkeypatch):
+    from unittest.mock import Mock
+    from uuid import uuid4
+
+    from omnigent.server.sandbox_profiles import SandboxProfileCatalog
+    from omnigent.stores.host_store import HostStore
+
+    host_id = uuid4().hex
+    hosts = HostStore(store.storage_location)
+    hosts.upsert_on_connect(host_id, "ordinary", "alice")
+    host = hosts.get_host(host_id)
+    catalog = SandboxProfileCatalog(store, None, hosts)
+    lookup = Mock(wraps=hosts.get_host)
+    monkeypatch.setattr(hosts, "get_host", lookup)
+
+    catalog.require_session_host("conv_" + "a" * 32, host_id, bind=False, host=host)
+    assert catalog.get_host_snapshot(host_id, host=host) is None
+    lookup.assert_not_called()
+
+    catalog.require_session_host("conv_" + "a" * 32, host_id, bind=False)
+    assert lookup.call_count == 1
+
+
 def test_host_recovery_reads_saved_profiles_past_the_first_page(store):
     from uuid import uuid4
 
