@@ -964,10 +964,14 @@ def switch_to(
             if restore(config, runner, environ, back, old_pid=failed_pid, start=start_host):
                 return "rolled back"
         except BaseException as exc:
-            # A second Ctrl-C: at least leave the links on the release that was running.
-            with contextlib.suppress(OSError):
-                switch_links(config, old, old_previous)
-            exc.dogfood_outcome = "rollback interrupted; the host may be down"  # type: ignore[attr-defined]
+            # A second Ctrl-C: put the links back on the release that was running, but only
+            # once the failed host has stopped; a live host runs from `current`'s files.
+            outcome = "rollback interrupted; the failed release may still run"
+            with contextlib.suppress(Exception):
+                if host_stopped(runner):
+                    switch_links(config, old, old_previous)
+                    outcome = "rollback interrupted; the host may be down"
+            exc.dogfood_outcome = outcome  # type: ignore[attr-defined]
             raise
         finally:
             # Whatever went wrong above, never leave the host stopped (start is idempotent).

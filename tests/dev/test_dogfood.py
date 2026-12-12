@@ -1107,6 +1107,31 @@ def test_a_stop_signal_during_an_automatic_rollback_lets_it_finish(system, tmp_p
     assert dogfood.read_state(system.config)["last_update"]["result"] == "rolled back"
 
 
+def test_a_ctrl_c_during_the_rollback_probe_leaves_the_links_under_a_running_host(
+    system, tmp_path
+) -> None:
+    install(system, tmp_path, "z")
+    install(system, tmp_path, "a")
+    system.broken.add("b" * 12)
+
+    def interrupt_the_rollback_probe() -> None:
+        # The rollback probes with the old release's interpreter, before it stops anything.
+        if system.events[-1:] == [("start", "b" * 12)] and "a" * 12 in system.commands[-1][0]:
+            system.on_status = None
+            raise KeyboardInterrupt
+
+    system.on_status = interrupt_the_rollback_probe
+
+    with pytest.raises(KeyboardInterrupt):
+        update(system, tmp_path, "b")
+
+    # The failed host still runs from `current`'s files, so the links stay on it.
+    assert (system.host_release, links(system.config)) == ("b" * 12, ("b", "a"))
+    assert system.host_pid is not None
+    result = dogfood.read_state(system.config)["last_update"]["result"]
+    assert result == "interrupted; rollback interrupted; the failed release may still run"
+
+
 def test_the_stop_timeout_covers_the_rollback_a_stop_signal_starts(
     system, tmp_path, monkeypatch
 ) -> None:

@@ -119,8 +119,10 @@ command finishes. Each update:
    appears, or any step after switching `current` fails (file and process errors
    included), it stops the host, puts `current` and `previous` back and starts the
    old release with `systemctl --user start`, even after setup: it never reruns
-   `host enable`, and it ends in that start even if the stop or the link change
-   fails, so the host isn't left stopped. It counts as `rolled back` only when both
+   `host enable`, and it ends in that start even if the link change fails, so the
+   host isn't left stopped. A live host runs from `current`'s files, so the links
+   move back only once systemd confirms the failed host stopped, even after a second
+   Ctrl-C; otherwise they stay on it and the rollback counts as failed. It counts as `rolled back` only when both
    links name the old releases again and the host comes online. `status` shows `rolling back` while it does, and a stop signal then
    waits for it to finish. If that fails too, `status` shows `rollback failed`: the
    host may be down.
