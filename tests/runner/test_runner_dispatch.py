@@ -8541,6 +8541,7 @@ async def test_session_peek_returns_chronological_projected_items() -> None:
     assert out["conversation_id"] == "conv_target"
     assert out["agent"] == "researcher"
     assert out["title"] == "auth"
+    assert "warning" not in out
     # Reversed to chronological (user ask first), and message text is
     # extracted from the content blocks — proves the projection ran.
     assert [(i["role"], i["text"]) for i in out["items"]] == [
@@ -8750,6 +8751,61 @@ async def test_session_peek_rest_maps_server_and_transport_failures(
         )
 
     assert expected_fragment in out["error"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("snapshot_response_or_error", "expected_reason"),
+    [
+        pytest.param(httpx.ReadTimeout("timed out"), "ReadTimeout", id="timeout"),
+        pytest.param(httpx.Response(503), "returned 503", id="server-error"),
+        pytest.param(httpx.Response(200, text="<html>"), "malformed", id="non-json"),
+    ],
+)
+async def test_session_peek_rest_warns_when_snapshot_is_unreadable(
+    snapshot_response_or_error: httpx.Response | Exception,
+    expected_reason: str,
+) -> None:
+    """A failed snapshot read keeps the items but warns that agent/title are unknown, not unset."""
+    from omnigent.runner.tool_dispatch import _execute_session_query_tool
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/sessions/conv_target/items":
+            return httpx.Response(
+                200,
+                json={
+                    "object": "list",
+                    "data": [
+                        {
+                            "id": "i1",
+                            "type": "message",
+                            "role": "user",
+                            "content": [{"type": "input_text", "text": "start"}],
+                        }
+                    ],
+                },
+            )
+        assert request.url.path == "/v1/sessions/conv_target"
+        if isinstance(snapshot_response_or_error, Exception):
+            raise snapshot_response_or_error
+        return snapshot_response_or_error
+
+    async with _session_query_client(handler) as client:
+        out = json.loads(
+            await _execute_session_query_tool(
+                "sys_session_get_history",
+                json.dumps({"conversation_id": "conv_target"}),
+                conversation_id="conv_caller",
+                server_client=client,
+            )
+        )
+
+    assert out["items"] == [{"type": "message", "role": "user", "text": "start"}]
+    assert out["agent"] is None
+    assert out["title"] is None
+    assert expected_reason in out["warning"]
+    assert "agent, title and pending prompts are unknown, not empty" in out["warning"]
+    assert "retry" in out["warning"]
 
 
 _REST_HISTORY_CONTENT_SCENARIOS = [

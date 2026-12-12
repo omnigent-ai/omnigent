@@ -8523,14 +8523,18 @@ async def _session_get_history_via_rest(
     items.extend(
         pending_elicitations.project_for_peek(event) for event in meta.pending_elicitations
     )
-    return json.dumps(
-        {
-            "conversation_id": target_id,
-            "agent": meta.agent,
-            "title": meta.title,
-            "items": items,
-        }
-    )
+    result: _JsonObject = {
+        "conversation_id": target_id,
+        "agent": meta.agent,
+        "title": meta.title,
+        "items": items,
+    }
+    if meta.unavailable_reason is not None:
+        result["warning"] = (
+            f"Session details could not be read ({meta.unavailable_reason}), so agent, "
+            "title and pending prompts are unknown, not empty; retry sys_session_get_history."
+        )
+    return json.dumps(result)
 
 
 async def _fetch_close_target(
@@ -8707,11 +8711,19 @@ class _PeekMeta:
         parked on, replayed on the snapshot from the Omnigent server's
         :mod:`omnigent.runtime.pending_elicitations` index. Empty list
         when the target has none (or the snapshot couldn't be read).
+    :param unavailable_reason: Why the snapshot couldn't be read, e.g.
+        ``"ReadTimeout"``; ``None`` when it was read.
     """
 
     agent: str | None
     title: str | None
     pending_elicitations: list[_JsonObject]
+    unavailable_reason: str | None = None
+
+    @classmethod
+    def unreadable(cls, reason: str) -> _PeekMeta:
+        """:returns: Empty metadata recording why the snapshot couldn't be read."""
+        return cls(agent=None, title=None, pending_elicitations=[], unavailable_reason=reason)
 
 
 async def _fetch_peek_meta(
@@ -8723,9 +8735,9 @@ async def _fetch_peek_meta(
 
     One snapshot read serves both peek's ``agent``/``title`` labels and
     the parked-elicitation items it appends. Best-effort: returns empty
-    fields when the snapshot can't be read, so a miss degrades
-    gracefully (peek still returns the stored item tail) rather than
-    failing the whole call.
+    fields plus an ``unavailable_reason`` when the snapshot can't be read,
+    so a miss degrades gracefully (peek still returns the stored item
+    tail) rather than failing the whole call.
 
     :param target_id: The session whose snapshot to read.
     :param server_client: HTTP client pointed at the Omnigent server.
@@ -8734,13 +8746,16 @@ async def _fetch_peek_meta(
     """
     try:
         snap = await _get_session_metadata(server_client, target_id, timeout=30.0)
-    except Exception:  # noqa: BLE001
-        return _PeekMeta(agent=None, title=None, pending_elicitations=[])
+    except Exception as exc:  # noqa: BLE001
+        return _PeekMeta.unreadable(type(exc).__name__)
     if snap.status_code != 200:
-        return _PeekMeta(agent=None, title=None, pending_elicitations=[])
-    body = _string_object_dict(snap.json())
+        return _PeekMeta.unreadable(f"snapshot returned {snap.status_code}")
+    try:
+        body = _string_object_dict(snap.json())
+    except ValueError:
+        body = None
     if body is None:
-        return _PeekMeta(agent=None, title=None, pending_elicitations=[])
+        return _PeekMeta.unreadable("malformed snapshot")
     parsed = _parse_session_title(_optional_string(body.get("title")))
     raw_pending = body.get("pending_elicitations")
     pending = _json_object_list(raw_pending)
