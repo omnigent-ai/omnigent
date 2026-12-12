@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import json
 import subprocess
+import threading
+import time
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -388,6 +390,41 @@ def test_a_zero_exit_rate_limited_account_check_is_never_a_sign_out(
     with pr_resource.github_read_budget_scope(True):
         assert github_resource._list_accounts("/root")[1][0]["state"] is None
     assert len(started) == 3
+
+
+def test_a_refresh_in_flight_across_a_flag_turn_is_never_served_to_the_other_state(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    limited = (0, _accounts("error", "API rate limit exceeded for user ID 1."), "")
+    entered, gate = threading.Event(), threading.Event()
+
+    def run(argv: list[str], **_: object) -> tuple[int | None, str, str]:
+        if not entered.is_set():
+            # Hold the first refresh's answer until the flag has turned.
+            entered.set()
+            assert gate.wait(10)
+        return limited
+
+    monkeypatch.setattr(github_resource, "_run", run)
+    seen: dict[str, str | None] = {}
+
+    def read(name: str, budget: bool) -> None:
+        with pr_resource.github_read_budget_scope(budget):
+            seen[name] = github_resource._list_accounts("/root")[1][0]["state"]
+
+    on = threading.Thread(target=read, args=("on", True))
+    on.start()
+    assert entered.wait(10)
+    # Turned off while the flag-on refresh is in flight; this read waits on it.
+    waiting = threading.Thread(target=read, args=("waiting", False))
+    waiting.start()
+    time.sleep(0.2)
+    gate.set()
+    on.join(10)
+    waiting.join(10)
+    read("after", False)
+
+    assert seen == {"on": None, "waiting": "error", "after": "error"}
 
 
 def _workspace_checkout(tmp_path: Path) -> Path:

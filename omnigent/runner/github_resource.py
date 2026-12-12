@@ -457,9 +457,9 @@ _accounts_clock = time.monotonic
 _accounts_lock = threading.Lock()
 # One listing runs at a time; the reads waiting on it take its answer.
 _accounts_refresh_lock = threading.Lock()
-# ``(listed_at, authenticated, accounts, listed_at_wall)``: logins, hosts and states only,
-# never a token.
-_accounts_listed: tuple[float, bool, list[dict[str, Any]], float] | None = None
+# ``(listed_at, authenticated, accounts, listed_at_wall, read_budget)``: logins, hosts and
+# states only, never a token, classified under that ``github_read_budget`` state.
+_accounts_listed: tuple[float, bool, list[dict[str, Any]], float, bool] | None = None
 
 
 class _AccountsAnswer(NamedTuple):
@@ -483,8 +483,8 @@ _accounts_refreshed = _NO_ACCOUNTS
 # When the last refresh finished, answered or not: one that gave no answer isn't retried
 # until the freshness window has passed again, so a rate-limited gh isn't asked on every read.
 _accounts_refreshed_at: float | None = None
-# The `github_read_budget` state the cached accounts were classified under; None when none are.
-_accounts_read_budget: bool | None = None
+# The `github_read_budget` state the last refresh classified its accounts under.
+_accounts_refreshed_budget: bool | None = None
 
 
 @dataclass
@@ -559,34 +559,26 @@ def _reporting_accounts_check(
 def _forget_gh_accounts() -> None:
     """Drop the cached listing, so the next read asks ``gh``; for tests."""
     global _accounts_listed, _accounts_refreshes, _accounts_refreshed, _accounts_refreshed_at
-    global _accounts_read_budget
+    global _accounts_refreshed_budget
     with _accounts_lock:
         _accounts_listed = None
         _accounts_refreshes = 0
         _accounts_refreshed = _NO_ACCOUNTS
         _accounts_refreshed_at = None
-        _accounts_read_budget = None
-
-
-def _drop_accounts_classified_otherwise() -> None:
-    """Drop cached accounts classified under the other ``github_read_budget`` state.
-
-    With the flag on, a rate-limited check is listed unchecked; off, it is a failing one. So
-    turning the flag over takes effect at the next read, not when the cache ages out.
-    """
-    global _accounts_listed, _accounts_refreshed_at, _accounts_read_budget
-    budget = pr_resource.github_read_budget_on()
-    with _accounts_lock:
-        if _accounts_read_budget is not None and _accounts_read_budget != budget:
-            _accounts_listed = None
-            _accounts_refreshed_at = None
-        _accounts_read_budget = budget
+        _accounts_refreshed_budget = None
 
 
 def _cached_accounts(max_age: float) -> _AccountsAnswer | None:
+    """The kept listing under *max_age* old, classified under the current flag, or ``None``.
+
+    With ``github_read_budget`` on, a rate-limited check is listed unchecked; off, it is a
+    failing one. So a listing kept under the other state is never reused.
+    """
     with _accounts_lock:
         listed = _accounts_listed
     if listed is None or _accounts_clock() - listed[0] > max_age:
+        return None
+    if listed[4] != pr_resource.github_read_budget_on():
         return None
     return _AccountsAnswer(listed[1], [dict(a) for a in listed[2]], listed_at=listed[3])
 
@@ -623,7 +615,10 @@ def _recent_accounts() -> _AccountsAnswer | None:
         return fresh
     with _accounts_lock:
         refreshed_at, refreshed = _accounts_refreshed_at, _accounts_refreshed
+        refreshed_budget = _accounts_refreshed_budget
     if refreshed_at is None or _accounts_clock() - refreshed_at > _ACCOUNTS_FRESH_SECONDS:
+        return None
+    if refreshed_budget != pr_resource.github_read_budget_on():
         return None
     if not refreshed.unanswered or refreshed.listed_at is None:
         return refreshed
@@ -632,7 +627,8 @@ def _recent_accounts() -> _AccountsAnswer | None:
 
 def _shared_accounts(root: str) -> _AccountsAnswer:
     global _accounts_refreshes, _accounts_refreshed, _accounts_refreshed_at
-    _drop_accounts_classified_otherwise()
+    global _accounts_refreshed_budget
+    budget = pr_resource.github_read_budget_on()
     if (recent := _recent_accounts()) is not None:
         return recent
     with _accounts_lock:
@@ -647,8 +643,9 @@ def _shared_accounts(root: str) -> _AccountsAnswer:
             return _last_good_unanswered() or _NO_ACCOUNTS
     try:
         with _accounts_lock:
-            if _accounts_refreshes != seen:
-                # A refresh finished while this read waited: its outcome, failed or not.
+            if _accounts_refreshes != seen and _accounts_refreshed_budget == budget:
+                # A refresh finished while this read waited: its outcome, failed or not, unless
+                # it classified its accounts under the other flag state.
                 return _accounts_refreshed
         # One may also have finished between the first look and taking the lock.
         if (recent := _recent_accounts()) is not None:
@@ -658,6 +655,7 @@ def _shared_accounts(root: str) -> _AccountsAnswer:
             _accounts_refreshes += 1
             _accounts_refreshed = answer
             _accounts_refreshed_at = _accounts_clock()
+            _accounts_refreshed_budget = budget
         return answer
     finally:
         _accounts_refresh_lock.release()
@@ -726,6 +724,7 @@ def _read_accounts(root: str) -> _AccountsAnswer:
                 authenticated,
                 [dict(a) for a in accounts],
                 listed_at,
+                pr_resource.github_read_budget_on(),
             )
         return _AccountsAnswer(authenticated, accounts, listed_at=listed_at)
     # No listing: keep the last one gh gave, if there is one young enough.
@@ -792,11 +791,11 @@ def _keep_answered_accounts(
     with _accounts_lock:
         if (previous := _accounts_listed) is None:
             return
-        kept_clock, _, previous_accounts, kept_at = previous
+        kept_clock, _, previous_accounts, kept_at, read_budget = previous
         kept = [a for a in previous_accounts if _account_key(a) in limited]
         accounts = [dict(a) for a in answered] + kept
         authenticated = any(a.get("state") == "success" for a in accounts)
-        _accounts_listed = (kept_clock, authenticated, accounts, kept_at)
+        _accounts_listed = (kept_clock, authenticated, accounts, kept_at, read_budget)
 
 
 def _last_good_unanswered() -> _AccountsAnswer | None:
