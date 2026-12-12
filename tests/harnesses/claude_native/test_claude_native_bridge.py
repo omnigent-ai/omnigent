@@ -13155,8 +13155,8 @@ def test_claude_pane_state_distinguishes_dead_pane_from_unanswered_probe(
 
     An affirmed ``#{pane_dead}`` ``0`` is alive; an affirmed ``1`` is dead
     and carries ``#{pane_dead_status}`` so a clean quit (``"0"``) is
-    distinguishable from a crash. A failed query (non-zero exit — unknown
-    target, dead server) is dead. A probe that gets no answer within its
+    distinguishable from a crash. A failed query only proves death when
+    tmux confirms the target is gone. A probe that gets no answer within its
     budget — a tmux server starved by the same load that makes a boot
     slow — is inconclusive (``None``), so it cannot cut a slow-boot wait
     short. The probe gets the shared tmux budget, not a bespoke 1s a
@@ -13179,7 +13179,7 @@ def test_claude_pane_state_distinguishes_dead_pane_from_unanswered_probe(
     monkeypatch.setattr("subprocess.run", fake_run)
 
     def state(**kwargs: Any) -> claude_native_bridge._ClaudePaneState:
-        responses["outcome"] = SimpleNamespace(stderr="", **kwargs)
+        responses["outcome"] = SimpleNamespace(**{"stderr": "", **kwargs})
         return claude_native_bridge._claude_pane_state("/tmp/sock", "claude:0.0")
 
     assert state(returncode=0, stdout="0 \n") == (True, False, None)
@@ -13187,8 +13187,14 @@ def test_claude_pane_state_distinguishes_dead_pane_from_unanswered_probe(
     assert state(returncode=0, stdout="1 137\n") == (False, True, "137")
     # Dead, but tmux has not recorded a wait-status yet.
     assert state(returncode=0, stdout="1 \n") == (False, True, None)
-    # A rejected query ends the wait without claiming the process exited.
-    assert state(returncode=1, stdout="") == (False, False, None)
+    for detail in (
+        "no server running on /tmp/sock",
+        "can't find pane: %123",
+        "error connecting to /tmp/sock (No such file or directory)",
+    ):
+        assert state(returncode=1, stdout="", stderr=detail) == (False, False, None)
+    for detail in ("", "failed to create socket: Too many open files", "server busy"):
+        assert state(returncode=1, stdout="", stderr=detail) == (None, False, None)
     assert state(returncode=0, stdout="missing\n") == (False, False, None)
     # Answered, but said nothing about the pane.
     assert state(returncode=0, stdout="\n") == (None, False, None)
@@ -13209,8 +13215,18 @@ def test_claude_pane_state_distinguishes_dead_pane_from_unanswered_probe(
     )
 
 
+@pytest.mark.parametrize(
+    "probe_failure",
+    [
+        subprocess.TimeoutExpired("tmux", timeout=10),
+        subprocess.CompletedProcess(
+            [], 1, stdout="", stderr="failed to create socket: Too many open files"
+        ),
+    ],
+)
 def test_wait_for_claude_prompt_ready_survives_unanswered_liveness_probe(
     monkeypatch: pytest.MonkeyPatch,
+    probe_failure: subprocess.TimeoutExpired | subprocess.CompletedProcess[str],
 ) -> None:
     """
     An unanswered liveness probe does not end the slow-boot extension.
@@ -13226,10 +13242,8 @@ def test_wait_for_claude_prompt_ready_survives_unanswered_liveness_probe(
         "omnigent.harnesses.claude_native.bridge._capture_pane",
         lambda socket_path, tmux_target: next(frames, _READY_PANE),
     )
-    monkeypatch.setattr(
-        "omnigent.harnesses.claude_native.bridge._claude_pane_state",
-        lambda socket_path, tmux_target: claude_native_bridge._ClaudePaneState(None),
-    )
+    monkeypatch.setattr(claude_native_bridge, "time", _VirtualClock())
+    monkeypatch.setattr("subprocess.run", Mock(side_effect=[probe_failure]))
     # timeout_s=0.0 exhausts the base budget on the first poll, so a
     # successful return proves the inconclusive probe kept the wait going.
     claude_native_bridge._wait_for_claude_prompt_ready(
