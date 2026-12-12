@@ -162,7 +162,7 @@ cockroachdb = [
 # `all` carries dependencies moved out of the default install that internal
 # CI / dev workflows still exercise.
 all = [
-    "databricks-sdk[sandbox]>=0.153,<1",
+    "databricks-sdk[sandbox]>=0.159,<1",
     "opentelemetry-sdk>=1.20,<2",
     "opentelemetry-exporter-otlp-proto-grpc>=1.20,<2",
     "opentelemetry-exporter-otlp-proto-http>=1.20,<2",
@@ -323,9 +323,9 @@ slack = [
 # when the URI is Postgres but this driver is absent.
 postgres = ["psycopg[binary]>=3.1,<4"]
 databricks = [
-    # 0.153 is the first SDK with streaming Sandbox command execution; the
+    # 0.159 is the first SDK with native Sandbox file upload/download; the
     # `sandbox` extra adds the grpcio it runs over.
-    "databricks-sdk[sandbox]>=0.153,<1",
+    "databricks-sdk[sandbox]>=0.159,<1",
     "opentelemetry-distro>=0,<1",
     # Databricks uses a Postgres control plane (Lakebase); reuse the single
     # psycopg pin from the `postgres` extra so the two never drift.

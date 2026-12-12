@@ -336,6 +336,7 @@ sandbox:
     proxy_bearer: true                 # only behind the Databricks Apps OAuth proxy
     inactivity_timeout_s: 3600         # optional idle stop; resumed on the next turn
     sandbox_id_prefix: omnigent        # optional
+    image_uri: containers.example_catalog.example_schema.host_image:7  # optional
 ```
 
 `workspace_host` is the workspace Sandboxes run in; a user connected to any other
@@ -343,6 +344,30 @@ workspace is refused, so their existing Sandboxes are never lost track of. With 
 the Sandbox's `omnigent` must include proxy-bearer support, so pin it with a
 `bootstrap_command` (e.g. `uv tool install omnigent==<server version>`) if the
 image's built-in copy is older than the server.
+
+**Custom images.** `image_uri` selects a versioned Unity Catalog container image.
+Bake the required Omnigent version and host dependencies into that image to avoid
+installing them at every start. Omit `bootstrap_command` to run its baked
+`omnigent`; an explicitly configured bootstrap command still runs on initial
+launch and resume. Omitting `image_uri` keeps the default sandbox image.
+
+**CLI bootstrap and files.** With `omnigent[databricks]` installed, run
+`omnigent sandbox create --provider databricks --server https://server.example.com`
+from an Omnigent checkout to build and upload its wheels through the native
+sandbox Files API, then install them with the image's `uv` into a user-owned
+tool environment. This requires `databricks-sdk[sandbox]>=0.159`. The CLI uses
+your local Databricks SDK authentication (including `DATABRICKS_CONFIG_PROFILE`);
+when the server identifies a Databricks workspace, calls are pinned to it.
+`--sandbox-id <id>` attaches to an existing sandbox and resumes it if stopped.
+Then run `omnigent sandbox connect --provider databricks --sandbox-id <id>
+--server https://server.example.com` to start its host.
+
+Local SDK authentication is restricted to the CLI launcher: server-managed
+sessions still require their owner's connected credential and never fall back
+to the server identity. Port forwarding and the CLI's in-sandbox App OAuth login
+remain unavailable, so the CLI automatically skips that login. Use a server
+that does not require it. Native sandbox OAuth credentials and Databricks Apps
+OBO integration are not enabled by this provider.
 
 **Databricks account connection.** The server needs an account-level [custom OAuth
 app integration](https://docs.databricks.com/aws/en/integrations/enable-disable-oauth)

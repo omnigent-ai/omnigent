@@ -147,7 +147,7 @@ def _builtin_contribution() -> SandboxProviderContribution:
             "databricks": SandboxProviderMetadata(
                 name="databricks",
                 launcher_class=(
-                    "omnigent.onboarding.sandboxes.databricks_sandbox:DatabricksSandboxLauncher"
+                    "omnigent.onboarding.sandboxes.databricks_sandbox:DatabricksSandboxCliLauncher"
                 ),
                 managed_token_ttl_s=7 * 24 * 3600,
             ),
@@ -345,7 +345,7 @@ def instantiate(
 
     :param name: Registered provider name.
     :param workspace_host: Optional Databricks workspace host passed
-        to the Lakebox launcher constructor.
+        to supported workspace-backed CLI launcher constructors.
     :param server_url: Optional CLI target passed to the microsandbox launcher
         so it can scope guest-to-host access before provisioning.
     :param config: The provider's ``sandbox.<name>`` block, or ``None``.
@@ -374,6 +374,9 @@ def instantiate(
             f"sandbox provider '{name}' resolved to {launcher_cls!r}, "
             f"which is not a SandboxHostLauncher subclass"
         )
+    if name == "databricks" and workspace_host is not None:
+        launcher_factory = cast(_WorkspaceHostLauncherFactory, launcher_cls)
+        return launcher_factory(workspace_host=workspace_host)
     if name == "lakebox" and workspace_host is not None:
         launcher_factory = cast(_WorkspaceHostLauncherFactory, launcher_cls)
         return launcher_factory(workspace_host=workspace_host)
