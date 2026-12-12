@@ -41,15 +41,36 @@ Python environment, and restart the server. Installation implies enablement for
 V1; there is no separate enable switch.
 
 ```bash
+omni extensions check path/to/project   # before installing: source tree only
 omni extensions list
 omni extensions doctor publisher.extension
 ```
+
+`check` loads the entry points a project's `pyproject.toml` declares from its
+own source files, as the server loads installed ones, and runs the server's
+per-extension manifest, metadata and bundle checks, so an author can validate
+a change without installing it or restarting. Collisions with other installed
+extensions are only visible to `doctor`.
 
 A broken extension does not stop healthy extensions or the server. Public
 catalog entries omit rejected extensions. Administrators can inspect concise
 load and asset errors through `doctor` or `/v1/extensions/diagnostics`.
 
 ![Hello Page reference extension](../demo/extensions-hello-page.png)
+
+## Building with an agent
+
+`omni extensions skill` prints an agent skill that covers the whole loop:
+starting from the reference extension, the manifest rules, the SDK and its
+permissions, building, `check`, and installing. Save it where your coding
+agent loads skills, for example:
+
+```bash
+mkdir -p ~/.claude/skills/omnigent-extension
+omni extensions skill > ~/.claude/skills/omnigent-extension/SKILL.md
+```
+
+Agents working in this repository load it from `.claude/skills/`.
 
 See [Extension manifest](extension_manifest.md),
 [Browser extensions](browser_extensions.md), and the

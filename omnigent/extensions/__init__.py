@@ -10,7 +10,11 @@ from omnigent.extensions.api import (
     PageContribution,
     PrimaryNavigationContribution,
 )
-from omnigent.extensions.conformance import check_extension_package
+from omnigent.extensions.conformance import (
+    ProjectEntryPointCheck,
+    check_extension_package,
+    check_extension_project,
+)
 from omnigent.extensions.registry import (
     ENTRY_POINT_GROUP,
     SUPPORTED_EXTENSION_API_VERSIONS,
@@ -33,7 +37,9 @@ __all__ = [
     "ExtensionValidationError",
     "PageContribution",
     "PrimaryNavigationContribution",
+    "ProjectEntryPointCheck",
     "check_extension_package",
+    "check_extension_project",
     "extension_manifest",
     "extension_manifests",
     "plugin_state",
