@@ -255,6 +255,15 @@ def _no_owner_gate(request: Request, space_id: str | None) -> _OwnerDecision:  #
     return _OwnerDecision()
 
 
+async def _settle_then_drop(
+    work: asyncio.Future[Any] | None, watched: SpaceCache | None, space_id: str | None
+) -> None:
+    if work is not None:
+        await asyncio.wait({work})
+    if watched is not None and space_id is not None and watched.holds_or_filling(space_id):
+        await asyncio.to_thread(watched.drop_space, space_id)
+
+
 def _ownership_unknown() -> SpaceError:
     return SpaceError(
         "UNAVAILABLE",
@@ -307,20 +316,17 @@ class _SpaceRoute(APIRoute):
                 try:
                     response = await original(request)
                 finally:
-                    # The request's worker may still be writing if this task was cancelled.
-                    # Wait for it, shielded from the cancellation, before the cache is cleaned.
+                    # The cleanup is a shielded task, so repeated cancellation cannot skip it. It
+                    # waits for the worker, which may still write, then drops what a read filled.
                     work = getattr(request.state, "space_work", None)
-                    if work is not None and not work.done():
-                        await asyncio.wait({work})
-                    # An uncached request may have changed the space under a cached read that
-                    # started meanwhile; drop what that read may fill once the write is done.
                     watched = decision.watched
-                    if (
+                    if (work is not None and not work.done()) or (
                         watched is not None
                         and space_id is not None
                         and watched.holds_or_filling(space_id)
                     ):
-                        await asyncio.to_thread(watched.drop_space, space_id)
+                        cleanup = asyncio.ensure_future(_settle_then_drop(work, watched, space_id))
+                        await asyncio.shield(cleanup)
             except _SPACE_ERRORS as exc:
                 return space_failure(exc, getattr(request.state, "space_request_id", None))
             except OmnigentError as exc:
