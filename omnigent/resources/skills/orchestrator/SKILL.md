@@ -27,8 +27,10 @@ Before creating anything, check whether this session already has an active
 2. Call `sys_scheduled_task_list` and look for an active task with
    `session_mode == "continue"`, `session_id == <this session's session_id>`, and
    `trigger_config.provider == "omnigent"`. If one already exists, reuse it
-   (adjusting its filters with `sys_trigger_subscription_update` if the user
-   asked for a narrower scope) rather than creating a second trigger.
+   (narrowing its filters with `sys_trigger_subscription_update` if the user
+   asked for a narrower scope; widening it, such as adding an event, goes
+   through `sys_scheduled_task_update`, which asks the user to approve) rather
+   than creating a second trigger.
 3. Otherwise, call `sys_scheduled_task_create` to create the trigger continuing
    this session:
    - `name`: e.g. `"Orchestrator watcher"`
