@@ -8925,12 +8925,15 @@ async def _preflight_auto_harness(
     Conversation,
     tuple[str | None, str | None, dict[str, Any] | None, str | None] | None,
     bool,
+    str | None,
 ]:
     """Validate an unresolved ``auto`` session's first message against *allowed_harnesses*.
 
     Runs before persisting input or claiming a startup input so a disallowed
     routing outcome or fallback fails cleanly without mutating history or
-    leaving a queued startup input stuck in ``incomplete``.
+    leaving a queued startup input stuck in ``incomplete``. Also returns the
+    declared fallback harness it resolved, so later checks in the same
+    dispatch don't resolve it again.
     """
     import dataclasses
 
@@ -8968,13 +8971,13 @@ async def _preflight_auto_harness(
             require_harness_in_allowlist(allowed_harnesses, chosen)
         else:
             require_harness_in_allowlist(allowed_harnesses, fallback_harness)
-        return conv, result, True
+        return conv, result, True, fallback_harness
 
     # Image-only or other textless first message skips routing and runs on the
     # agent's concrete declared harness; keep preflight read-only so an unclaimed
     # startup input never mutates persisted routing state before claim succeeds.
     require_harness_in_allowlist(allowed_harnesses, fallback_harness)
-    return conv, None, False
+    return conv, None, False, fallback_harness
 
 
 async def _forward_event_to_runner(
@@ -8997,6 +9000,7 @@ async def _forward_event_to_runner(
         tuple[str | None, str | None, dict[str, Any] | None, str | None] | None
     ) = None,
     prefetched_auto_ran: bool = False,
+    validated_declared_harness: str | None = None,
 ) -> str:
     """
     Persist a user event and forward it to the runner.
@@ -9062,13 +9066,22 @@ async def _forward_event_to_runner(
     # and image-only (no-text) messages cannot bypass an active allowlist.
     _prefetched_auto_result = prefetched_auto_result
     _prefetched_auto_ran = prefetched_auto_ran
+    # The session's declared harness (ignoring an ``auto`` override), as the
+    # dispatch already resolved and validated it; reused below instead of
+    # resolving the same conversation again.
+    _declared_harness = validated_declared_harness
     if (
         not _prefetched_auto_ran
         and conv.harness_override == "auto"
         and body.type == "message"
         and allowed_harnesses is not None
     ):
-        conv, _prefetched_auto_result, _prefetched_auto_ran = await _preflight_auto_harness(
+        (
+            conv,
+            _prefetched_auto_result,
+            _prefetched_auto_ran,
+            _declared_harness,
+        ) = await _preflight_auto_harness(
             session_id,
             conv,
             body,
@@ -9282,8 +9295,12 @@ async def _forward_event_to_runner(
                 if _auto_harness is not None:
                     require_harness_in_allowlist(allowed_harnesses, _auto_harness)
                 else:
-                    fallback_harness = await asyncio.to_thread(
-                        _resolve_harness, dataclasses.replace(conv, harness_override=None)
+                    fallback_harness = (
+                        _declared_harness
+                        if _declared_harness is not None
+                        else await asyncio.to_thread(
+                            _resolve_harness, dataclasses.replace(conv, harness_override=None)
+                        )
                     )
                     require_harness_in_allowlist(allowed_harnesses, fallback_harness)
             try:
@@ -9572,16 +9589,17 @@ async def _forward_event_to_runner(
 
         from omnigent.server.server_config import require_harness_in_allowlist
 
-        _final_harness = (
-            _effective_harness
-            if _effective_harness is not None and _effective_harness != "auto"
-            else await asyncio.to_thread(
+        if _effective_harness is not None and _effective_harness != "auto":
+            _final_harness: str | None = _effective_harness
+        elif _declared_harness is not None:
+            _final_harness = _declared_harness
+        else:
+            _final_harness = await asyncio.to_thread(
                 _resolve_harness,
                 dataclasses.replace(conv, harness_override=None)
                 if conv.harness_override == "auto"
                 else conv,
             )
-        )
         require_harness_in_allowlist(allowed_harnesses, _final_harness)
     if _effective_harness is not None and _effective_harness != "auto":
         runner_body["harness_override"] = _effective_harness
@@ -10159,11 +10177,13 @@ async def _dispatch_session_event_to_runner_impl(
         if allowed_harnesses is _UNSET_ALLOWED_HARNESSES
         else allowed_harnesses
     )
+    # Resolved once here and handed to _forward_event_to_runner's final check.
+    validated_declared_harness: str | None = None
     if effective_allowed_harnesses is not None:
         require_wrapper_label_allowed(effective_allowed_harnesses, conv.labels)
         if conv.harness_override != "auto":
-            resolved_dispatch_harness = await asyncio.to_thread(_resolve_harness, conv)
-            require_harness_in_allowlist(effective_allowed_harnesses, resolved_dispatch_harness)
+            validated_declared_harness = await asyncio.to_thread(_resolve_harness, conv)
+            require_harness_in_allowlist(effective_allowed_harnesses, validated_declared_harness)
 
     if runner_router is not None:
         await asyncio.to_thread(runner_router.require_runtime_support, conv)
@@ -10557,7 +10577,12 @@ async def _dispatch_session_event_to_runner_impl(
         and body.type == "message"
         and effective_allowed_harnesses is not None
     ):
-        conv, prefetched_auto_result, prefetched_auto_ran = await _preflight_auto_harness(
+        (
+            conv,
+            prefetched_auto_result,
+            prefetched_auto_ran,
+            validated_declared_harness,
+        ) = await _preflight_auto_harness(
             session_id,
             conv,
             body,
@@ -10587,6 +10612,7 @@ async def _dispatch_session_event_to_runner_impl(
         allowed_harnesses=effective_allowed_harnesses,
         prefetched_auto_result=prefetched_auto_result,
         prefetched_auto_ran=prefetched_auto_ran,
+        validated_declared_harness=validated_declared_harness,
     )
     return _SessionEventDispatchResult(item_id=item_id, pending_id=None)
 

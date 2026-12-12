@@ -1818,3 +1818,145 @@ async def test_allowed_override_cannot_admit_disallowed_native_wrapper_agent(
         fork_resp = await client.post(f"/v1/sessions/{src_id}/fork", json={})
         assert fork_resp.status_code == 400, fork_resp.text
         assert "cursor-native" in fork_resp.text
+
+
+async def test_dispatch_resolves_session_harness_once_per_message(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An active allowlist adds exactly one harness resolution to a message dispatch."""
+    from omnigent.server.routes._sessions import orchestration
+    from omnigent.server.schemas import SessionEventInput
+
+    db_uri = f"sqlite:///{tmp_path / 'chat.db'}"
+    agent_store = SqlAlchemyAgentStore(db_uri)
+    conversation_store = SqlAlchemyConversationStore(db_uri)
+    file_store = SqlAlchemyFileStore(db_uri)
+    artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
+    agent_cache = AgentCache(artifact_store=artifact_store, cache_dir=tmp_path / "cache")
+    _ensure_default_agents(agent_store, artifact_store, agent_cache)
+    init_runtime(
+        conversation_store=conversation_store,
+        agent_store=agent_store,
+        agent_cache=agent_cache,
+        file_store=file_store,
+    )
+    polly = agent_store.get_by_name("polly")
+    assert polly is not None
+
+    real_resolve = orchestration._resolve_harness
+    calls: list[str] = []
+
+    def _counting_resolve(conv: Any, *args: Any, **kwargs: Any) -> str | None:
+        calls.append(conv.id)
+        return real_resolve(conv, *args, **kwargs)
+
+    monkeypatch.setattr(orchestration, "_resolve_harness", _counting_resolve)
+
+    forwarded: list[bytes] = []
+    runner_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda req: (
+                forwarded.append(req.content) or httpx.Response(200, json={"status": "accepted"})
+            )
+        ),
+        base_url="http://runner",
+    )
+    event = SessionEventInput(
+        type="message",
+        data={"role": "user", "content": [{"type": "input_text", "text": "hello"}]},
+    )
+
+    async def _dispatch_count(allowed: frozenset[str] | None) -> int:
+        conv = conversation_store.create_conversation(title="concrete", agent_id=polly.id)
+        before = len(calls)
+        res = await orchestration._dispatch_session_event_to_runner(
+            conv.id,
+            conv,
+            event,
+            conversation_store,
+            runner_client,
+            agent_name=polly.name,
+            file_store=file_store,
+            artifact_store=artifact_store,
+            allowed_harnesses=allowed,
+        )
+        assert res.item_id is not None
+        return len(calls) - before
+
+    try:
+        probe = conversation_store.create_conversation(title="probe", agent_id=polly.id)
+        polly_harness = real_resolve(probe)
+        allowed = parse_allowed_harnesses([polly_harness])
+        assert allowed
+
+        unrestricted = await _dispatch_count(None)
+        restricted = await _dispatch_count(allowed)
+    finally:
+        await runner_client.aclose()
+
+    assert len(forwarded) == 2
+    assert restricted - unrestricted == 1, (unrestricted, restricted)
+
+
+async def test_scheduled_harness_check_reads_agent_only_when_allowlist_active(
+    tmp_path: Path,
+) -> None:
+    """The fire-time check does no agent-store read on an unrestricted server."""
+    from omnigent.server.scheduled.fire import (
+        FireDeps,
+        _CannotLaunchScheduledFire,
+        _require_scheduled_harness_allowed,
+    )
+
+    db_uri = f"sqlite:///{tmp_path / 'chat.db'}"
+    agent_store = SqlAlchemyAgentStore(db_uri)
+    conversation_store = SqlAlchemyConversationStore(db_uri)
+    file_store = SqlAlchemyFileStore(db_uri)
+    artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
+    agent_cache = AgentCache(artifact_store=artifact_store, cache_dir=tmp_path / "cache")
+    _ensure_default_agents(agent_store, artifact_store, agent_cache)
+
+    class _CountingAgentStore:
+        def __init__(self) -> None:
+            self.get_calls: list[str] = []
+
+        def get(self, agent_id: str) -> Any:
+            self.get_calls.append(agent_id)
+            return agent_store.get(agent_id)
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(agent_store, name)
+
+    counting_store = _CountingAgentStore()
+    policy: dict[str, Any] = {"value": None}
+    state = type("_State", (), {"allowed_harnesses": staticmethod(lambda: policy["value"])})()
+    fire_deps = FireDeps(
+        scheduled_task_store=None,  # type: ignore[arg-type]
+        agent_store=counting_store,  # type: ignore[arg-type]
+        conversation_store=conversation_store,
+        permission_store=None,
+        host_store=None,
+        host_registry=None,
+        agent_cache=agent_cache,
+        file_store=file_store,
+        artifact_store=artifact_store,
+        app_state=state,
+    )
+    cursor = agent_store.get_by_name("cursor-native-ui")
+    codex = agent_store.get_by_name("codex-native-ui")
+    assert cursor is not None and codex is not None
+
+    # Unrestricted: returns without touching the agent store.
+    await _require_scheduled_harness_allowed(fire_deps, None, agent_id=cursor.id)
+    assert counting_store.get_calls == []
+
+    # Restricted: loads the task's agent once and rejects a disallowed harness...
+    policy["value"] = ["claude-native", "codex-native"]
+    with pytest.raises(_CannotLaunchScheduledFire) as exc:
+        await _require_scheduled_harness_allowed(fire_deps, None, agent_id=cursor.id)
+    assert exc.value.error_code == "harness_not_allowed"
+    assert counting_store.get_calls == [cursor.id]
+
+    # ...and admits an allowed one.
+    await _require_scheduled_harness_allowed(fire_deps, None, agent_id=codex.id)
+    assert counting_store.get_calls == [cursor.id, codex.id]

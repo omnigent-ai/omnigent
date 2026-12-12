@@ -2547,8 +2547,14 @@ async def _require_scheduled_harness_allowed(
     *,
     harness_override: str | None = None,
     conversation: Any | None = None,
+    agent_id: str | None = None,
 ) -> None:
-    """Reject a scheduled fire when the deployment's ``allowed_harnesses`` denies it."""
+    """Reject a scheduled fire when the deployment's ``allowed_harnesses`` denies it.
+
+    With no *agent*, *agent_id* is loaded only when an allowlist is active and the
+    harness can't be read from *harness_override* or *conversation*, so an
+    unrestricted server does no extra store read.
+    """
     from omnigent.errors import OmnigentError
     from omnigent.server.routes._sessions.helpers import _resolve_harness
     from omnigent.server.routes._sessions.orchestration import _create_resolved_harness
@@ -2578,12 +2584,15 @@ async def _require_scheduled_harness_allowed(
     resolved: str | None = None
     if conversation is not None and getattr(conversation, "agent_id", None) is not None:
         resolved = await asyncio.to_thread(_resolve_harness, conversation)
+    if resolved is None and effective_override:
+        resolved = effective_override
     if resolved is None:
-        resolved = effective_override or (
-            await asyncio.to_thread(_create_resolved_harness, agent, None, deps.agent_cache)
-            if agent is not None
-            else None
-        )
+        if agent is None and agent_id is not None:
+            agent = await asyncio.to_thread(deps.agent_store.get, agent_id)
+        if agent is not None:
+            resolved = await asyncio.to_thread(
+                _create_resolved_harness, agent, None, deps.agent_cache
+            )
     try:
         require_harness_in_allowlist(allowed, resolved)
     except OmnigentError as exc:
@@ -2617,8 +2626,7 @@ async def _create_session_resources(
     # Source-session runs call copy_session(..., copy_model_settings=False), which
     # discards the source's harness_override, so every new run launches task.agent_id's
     # declared harness (harness_override=None).
-    task_agent = await asyncio.to_thread(deps.agent_store.get, task.agent_id)
-    await _require_scheduled_harness_allowed(deps, task_agent)
+    await _require_scheduled_harness_allowed(deps, None, agent_id=task.agent_id)
     launch_args, permission_labels = await _permission_mode_launch_options(deps, task)
     workspace = task.workspace
     labels = {**labels, **permission_labels}
