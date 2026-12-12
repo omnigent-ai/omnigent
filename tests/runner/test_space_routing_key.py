@@ -60,6 +60,20 @@ async def test_a_learned_routing_key_reaches_the_wire_for_later_calls_on_that_sp
     assert seen[1] == SPACE_KEY and seen[0] != SPACE_KEY
 
 
+async def test_a_learned_key_serves_a_later_tool_invocation_on_the_same_client() -> None:
+    seen: list[str | None] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.headers.get(OMNIGENT_SLICE_KEY_HEADER))
+        return httpx.Response(200, json={"id": SPACE, "routing_key": SPACE_KEY})
+
+    async with _client(handler) as client:
+        await _Server(client, "first invocation").call("GET", f"/{SPACE}")
+        await _Server(client, "second invocation").call("GET", f"/{SPACE}/describe")
+
+    assert seen == [HOST_KEY, SPACE_KEY]
+
+
 async def test_a_space_without_a_learned_key_keeps_the_host_key() -> None:
     seen: list[str | None] = []
 

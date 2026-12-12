@@ -13,6 +13,7 @@ import contextlib
 import hashlib
 import json
 import uuid
+import weakref
 from typing import Any
 from urllib.parse import quote
 
@@ -102,6 +103,19 @@ def _space_of(path: str) -> str | None:
     return segment if is_space_id(segment) else None
 
 
+# Learned keys live as long as the client they were learned on, across tool invocations.
+_ROUTING_KEYS_BY_CLIENT: weakref.WeakKeyDictionary[httpx.AsyncClient, dict[str, str]] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _routing_keys_of(client: httpx.AsyncClient) -> dict[str, str]:
+    keys = _ROUTING_KEYS_BY_CLIENT.get(client)
+    if keys is None:
+        keys = _ROUTING_KEYS_BY_CLIENT[client] = {}
+    return keys
+
+
 def _wrong_replica_key(error: Any) -> str | None:
     """The routing key a ``wrong_replica`` refusal names, or ``None`` for any other error."""
     if not isinstance(error, dict) or error.get("code") != "wrong_replica":
@@ -122,7 +136,7 @@ class _Server:
     def __init__(self, client: httpx.AsyncClient, conversation_id: str) -> None:
         self._client = client
         self._headers = {ORCHESTRATION_SOURCE_HEADER: conversation_id}
-        self._routing_keys: dict[str, str] = {}
+        self._routing_keys = _routing_keys_of(client)
 
     async def call(
         self,
