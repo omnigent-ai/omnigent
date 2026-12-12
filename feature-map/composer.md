@@ -450,8 +450,11 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   a queued message) stops the turn and sends that message first; the rest of
   the queue follows in order. This is the way to redirect harnesses, such as
   Claude Code (SDK), whose steered messages only reach the agent after the turn
-  ends. A refused stop leaves the message at the head of the queue. With no
-  turn running, Mod+Alt+Enter sends normally. Side chats do not offer it.
+  ends. A refused stop leaves the message at the head of the queue. While the
+  queue is held (waiting for a host, a rate limit or the first message's
+  startup) or a stop is already pending, the message only queues and the turn
+  keeps running; a failed send goes again by its Retry. With no turn running,
+  Mod+Alt+Enter sends normally. Side chats do not offer it.
 - `host-offline-hold`: a message sent to a native session whose host is offline
   waits in the queue as "Waiting for host", ahead of other queued messages, and
   sends once the host reconnects; no failed turn is recorded.

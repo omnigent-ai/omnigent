@@ -2693,6 +2693,8 @@ function ComposerImpl(
   const btwSidechat = useChatStore((s) => s.btwSidechat);
   // An Interrupt already on its way: pressing it again would send nothing new.
   const stopRequested = useChatStore((s) => s.stopRequested);
+  // A first message held for startup has no turn to interrupt yet.
+  const initialDraftHeld = useChatStore((s) => holdsInitialDraft(s));
   const dismissBtwSidechat = useChatStore((s) => s.dismissBtwSidechat);
   // While the /btw "Claude Quick Answer" overlay is open, lock the composer:
   // the side chat is modal (like the terminal overlay), so the next input is
@@ -5277,7 +5279,9 @@ function ComposerImpl(
           }}
           onSteer={(queueId) => steerMessage(queueId)}
           onInterruptAndSend={
-            turnRunning && !isReadOnly ? interruptAndSendQueuedMessage : undefined
+            turnRunning && !isReadOnly && !initialDraftHeld
+              ? interruptAndSendQueuedMessage
+              : undefined
           }
           interruptPending={stopRequested}
           onReorder={reorderQueuedMessage}

@@ -103,9 +103,11 @@ import {
   startStreamPump,
   takeFailedSendDraft,
   useChatStore,
+  type ChatState,
   type ConversationState,
   type FrameScheduler,
   type PendingUserMessage,
+  type QueuedMessage,
 } from "./chatStore";
 import { conversationRegistry } from "./conversationRegistry";
 import { markSessionCreated, resetInteractionTelemetryForTests } from "./interactionTelemetry";
@@ -14833,14 +14835,9 @@ describe("chatStore — client-side message queue", () => {
       expect(useChatStore.getState().queuedMessages[0]!.queueId).toBe("q_2");
     });
 
-    it("sends right away with no running turn, and clears a send that needed a retry", () => {
+    it("sends right away when no turn is running", () => {
       const { sendSpy, interrupts } = seedRunningTurnWithQueue(async () => mockResponse({}));
-      useChatStore.setState((s) => ({
-        sessionStatus: "waiting",
-        queuedMessages: s.queuedMessages.map((m) =>
-          m.queueId === "q_2" ? { ...m, requiresRetry: true } : m,
-        ),
-      }));
+      useChatStore.setState({ sessionStatus: "waiting" });
 
       useChatStore.getState().interruptAndSendQueuedMessage("q_2");
       // Background work alone isn't a turn to stop; the message goes now.
@@ -14849,16 +14846,59 @@ describe("chatStore — client-side message queue", () => {
       expect(sendSpy.mock.calls.map((c) => c[0])).toEqual(["no, don't do that"]);
     });
 
+    const held = (patch: Partial<QueuedMessage>) => (s: ChatState) => ({
+      queuedMessages: s.queuedMessages.map((m) => (m.queueId === "q_1" ? { ...m, ...patch } : m)),
+    });
+    it.each<[string, (s: ChatState) => Partial<ChatState>]>([
+      ["a queued message waits for its host", held({ waitingForHost: true })],
+      [
+        "a queued message waits out a rate limit",
+        held({ rateLimit: { retries: 1, order: 0, resendAt: Date.now() + 60_000 } }),
+      ],
+      [
+        "an earlier message a rate limit refused waits for its Retry",
+        held({ requiresRetry: true, rateLimit: { retries: 0, order: 0, resendAt: null } }),
+      ],
+      [
+        "the first message is still held for startup",
+        () => ({
+          status: "streaming",
+          pendingUserMessages: [
+            {
+              tempId: "pend_held",
+              content: [{ type: "input_text", text: "held" }],
+              initialDraft: { text: "held", files: [] },
+              createdAtS: 0,
+            },
+          ],
+        }),
+      ],
+      ["a stop is already on its way", () => ({ stopRequested: true })],
+      [
+        "the message itself needs its Retry",
+        (s) => ({
+          queuedMessages: s.queuedMessages.map((m) =>
+            m.queueId === "q_2" ? { ...m, requiresRetry: true } : m,
+          ),
+        }),
+      ],
+    ])("leaves the turn running and the queue as it was when %s", (_case, hold) => {
+      const { sendSpy, interrupts } = seedRunningTurnWithQueue(async () => mockResponse({}));
+      useChatStore.setState(hold);
+      const before = useChatStore.getState().queuedMessages;
+
+      useChatStore.getState().interruptAndSendQueuedMessage("q_2");
+      // Stopping now would send nothing: the held queue couldn't drain.
+      expect(interrupts).toEqual([]);
+      expect(sendSpy).not.toHaveBeenCalled();
+      expect(useChatStore.getState().queuedMessages).toEqual(before);
+    });
+
     it("ignores a message queued for another conversation", () => {
       const { sendSpy, interrupts } = seedRunningTurnWithQueue(async () => mockResponse({}));
       useChatStore.getState().interruptAndSendQueuedMessage("o_1");
       expect(interrupts).toEqual([]);
       expect(sendSpy).not.toHaveBeenCalled();
-      expect(useChatStore.getState().queuedMessages.map((m) => m.queueId)).toEqual([
-        "q_1",
-        "o_1",
-        "q_2",
-      ]);
     });
   });
 

@@ -74,7 +74,10 @@ interface QueuedMessagesStripProps {
    * in which case no steer button is shown.
    */
   onSteer?: (queueId: string) => void;
-  /** Stop the running turn and send this message first; pass only while a turn runs. */
+  /**
+   * Stop the running turn and send this message first; pass only while a turn runs.
+   * A row that needs its Retry uses that instead.
+   */
   onInterruptAndSend?: (queueId: string) => void;
   /** An interrupt is already on its way, so Interrupt and send can't stop anything more. */
   interruptPending?: boolean;
@@ -290,7 +293,7 @@ function QueuedRow({
                 size="icon-xs"
                 aria-label="Interrupt and send queued message"
                 className={ACTION_BUTTON_CLASS}
-                disabled={steerBlocked || interruptPending}
+                disabled={steerBlocked || interruptPending || message.requiresRetry === true}
                 onClick={() => onInterruptAndSend(message.queueId)}
               >
                 <ZapIcon className={ACTION_ICON_CLASS} aria-hidden="true" />

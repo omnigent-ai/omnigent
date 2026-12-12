@@ -5,6 +5,7 @@ The held reply takes minutes, so only a stopped turn explains the quick answers 
 from __future__ import annotations
 
 import contextlib
+import os
 import shutil
 import uuid
 
@@ -21,8 +22,12 @@ _USER = '[data-testid="message-bubble"][data-role="user"]'
 # Far longer than the answers below may take, so only a stopped turn explains them.
 _HELD_REPLY = {"text": "The long report, finally finished.", "delay": 300}
 _ANSWER_TIMEOUT_MS = 90_000
-# Lets a viewer of the recorded journey read each step.
-_PAUSE_MS = 1_500
+
+
+def _pause_ms(request: pytest.FixtureRequest) -> int:
+    """Hold each step long enough to read it, only when the journey is filmed."""
+    filmed = os.environ.get("OMNIGENT_E2E_RECORD_DIR") or request.config.getoption("video", "off")
+    return 1_500 if filmed not in (None, "", "off") else 0
 
 
 def _start_session(
@@ -56,7 +61,7 @@ def _start_session(
     return session_id, uid
 
 
-def _start_long_turn(page: Page, mock_llm_server_url: str, uid: str) -> None:
+def _start_long_turn(page: Page, mock_llm_server_url: str, uid: str, pause_ms: int) -> None:
     composer = page.get_by_label("Message the agent")
     expect(composer).to_be_editable(timeout=60_000)
     composer.fill(f"Write a long report on the whole codebase. {uid}long")
@@ -69,7 +74,7 @@ def _start_long_turn(page: Page, mock_llm_server_url: str, uid: str) -> None:
         return any(f"{uid}long" in str(body) for body in response.json()["requests"])
 
     poll_until(model_is_working, timeout_s=60)
-    page.wait_for_timeout(_PAUSE_MS)
+    page.wait_for_timeout(pause_ms)
 
 
 @pytest.mark.timeout(600)
@@ -88,12 +93,13 @@ def test_mod_alt_enter_stops_the_turn_and_sends_the_draft(
     )
     page: Page = request.getfixturevalue("page")
     page.goto(f"{live_server}/c/{session_id}")
-    _start_long_turn(page, mock_llm_server_url, uid)
+    pause_ms = _pause_ms(request)
+    _start_long_turn(page, mock_llm_server_url, uid, pause_ms)
 
     composer = page.get_by_label("Message the agent")
     redirect = f"Stop that, just give me a one-line summary. {uid}redirect"
     composer.fill(redirect)
-    page.wait_for_timeout(_PAUSE_MS)
+    page.wait_for_timeout(pause_ms)
     composer.press("Control+Alt+Enter")
 
     expect(page.get_by_role("button", name="Interrupt", exact=True)).to_be_hidden(timeout=15_000)
@@ -103,7 +109,7 @@ def test_mod_alt_enter_stops_the_turn_and_sends_the_draft(
     expect(page.locator(_ASSISTANT).filter(has_text="finally finished")).to_have_count(0)
     expect(page.get_by_test_id("composer-queued-strip")).to_be_hidden()
     answer.scroll_into_view_if_needed()
-    page.wait_for_timeout(3 * _PAUSE_MS)
+    page.wait_for_timeout(3 * pause_ms)
 
 
 @pytest.mark.timeout(600)
@@ -127,7 +133,8 @@ def test_queued_row_interrupts_and_sends_that_message_first(
     # Queue busy follow-ups instead of steering them (Always steer defaults on).
     page.add_init_script("localStorage.setItem('omnigent:always-steer', 'false')")
     page.goto(f"{live_server}/c/{session_id}")
-    _start_long_turn(page, mock_llm_server_url, uid)
+    pause_ms = _pause_ms(request)
+    _start_long_turn(page, mock_llm_server_url, uid, pause_ms)
 
     composer = page.get_by_label("Message the agent")
     send = page.get_by_role("button", name="Send", exact=True)
@@ -139,7 +146,7 @@ def test_queued_row_interrupts_and_sends_that_message_first(
     send.click()
     rows = strip.get_by_role("listitem")
     expect(rows).to_have_count(2)
-    page.wait_for_timeout(_PAUSE_MS)
+    page.wait_for_timeout(pause_ms)
 
     interrupt_and_send = rows.nth(1).get_by_role(
         "button", name="Interrupt and send queued message"
@@ -148,7 +155,7 @@ def test_queued_row_interrupts_and_sends_that_message_first(
     expect(
         page.locator("[data-slot=tooltip-content]", has_text="Interrupt and send")
     ).to_be_visible(timeout=5_000)
-    page.wait_for_timeout(_PAUSE_MS)
+    page.wait_for_timeout(pause_ms)
     interrupt_and_send.click()
 
     urgent_answer = page.locator(_ASSISTANT).filter(has_text="Build fixed first.")
@@ -161,4 +168,4 @@ def test_queued_row_interrupts_and_sends_that_message_first(
     expect(users.nth(-1)).to_contain_text(f"{uid}later")
     expect(page.locator(_ASSISTANT).filter(has_text="finally finished")).to_have_count(0)
     later_answer.scroll_into_view_if_needed()
-    page.wait_for_timeout(3 * _PAUSE_MS)
+    page.wait_for_timeout(3 * pause_ms)

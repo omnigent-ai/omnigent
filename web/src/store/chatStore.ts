@@ -1494,6 +1494,7 @@ export interface ChatActions {
   steerAllQueuedMessages: (conversationId: string) => void;
   /**
    * Stop the visible turn and send a queued message first, once the stop is taken (idle: now).
+   * Does nothing while its queue is held or a stop is already pending.
    */
   interruptAndSendQueuedMessage: (queueId: string) => void;
   /**
@@ -2975,17 +2976,18 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     const target = s.queuedMessages.find((m) => m.queueId === queueId);
     // Stop interrupts only the visible conversation's turn.
     if (target === undefined || target.conversationId !== s.conversationId) return;
+    if ((target.agentId ?? s.boundAgentId) === null) return;
+    // A send that needs its Retry goes by Retry, which starts its rate-limit budget afresh.
+    if (target.requiresRetry || s.stopRequested) return;
+    // Held queues leave the message queued and the turn running, since nothing could send.
+    if (sideChatSettingsPending(target.conversationId)) return;
+    if (holdsQueue(s.queuedMessages, target.conversationId)) return;
+    const others = s.queuedMessages.filter((m) => m.queueId !== queueId);
+    if (rateLimitHoldsQueue(others, target.conversationId, target.rateLimit?.order)) return;
+    if (holdsInitialDraft(s)) return;
     const head = s.queuedMessages.find((m) => m.conversationId === target.conversationId);
     if (head !== undefined && head.queueId !== queueId)
       s.reorderQueuedMessage(queueId, head.queueId);
-    // Asking to send it is its retry; left marked, it would hold up the queue it now heads.
-    if (target.requiresRetry) {
-      setActive((state) => ({
-        queuedMessages: state.queuedMessages.map((m) =>
-          m.queueId === queueId ? { ...m, requiresRetry: false } : m,
-        ),
-      }));
-    }
     // A finished turn with background work left takes the message now, like a flush.
     if (s.status !== "streaming" && s.sessionStatus !== "running") {
       get().maybeFlushQueuedHead();
