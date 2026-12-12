@@ -8,7 +8,10 @@ the SDK sends for the launcher and how it maps responses and errors.
 
 from __future__ import annotations
 
+import signal
+import subprocess
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -19,7 +22,11 @@ from databricks.sdk.service.sandbox import SandboxAPI
 
 from omnigent.host.identity import HOST_ID_ENV_VAR, HOST_NAME_ENV_VAR, HOST_TOKEN_ENV_VAR
 from omnigent.onboarding.sandboxes import databricks_sandbox as mod
-from omnigent.onboarding.sandboxes.base import SandboxCapabilityError, SandboxGoneError
+from omnigent.onboarding.sandboxes.base import (
+    SandboxCapabilityError,
+    SandboxGoneError,
+    render_host_config_write_command,
+)
 from omnigent.onboarding.sandboxes.databricks_sandbox import DatabricksSandboxLauncher
 from omnigent.onboarding.sandboxes.types import RepoWorkspace
 from omnigent.util.proxy_bearer import PROXY_BEARER_FILE_ENV_VAR, PROXY_BEARER_SERVER_URL_ENV_VAR
@@ -351,10 +358,8 @@ def _stdout(text: str) -> dict[str, Any]:
 def test_start_host_bootstraps_and_launches_with_secrets_in_envs() -> None:
     api = _FakeApi()
     api.exec_results = [
-        _stdout(""),  # pkill any previous host
-        _stdout("/home/u/.omnigent/proxy-bearer"),  # proxy bearer write
-        _stdout(""),  # bootstrap command
-        _stdout("/home/u"),  # host config write, $HOME probe + mkdir workspace
+        # One exec: stop any previous host, bearer, bootstrap, host config, $HOME.
+        _stdout("/home/u"),
         _stdout("launched\n"),  # detached host launch
     ]
     launcher = _launcher(api, proxy_bearer=True, bootstrap_command="echo bootstrap")
@@ -373,9 +378,20 @@ def test_start_host_bootstraps_and_launches_with_secrets_in_envs() -> None:
     assert workspace == "/home/u/workspace"
     calls = api.exec_calls()
     # A fresh sandbox has no host to stop, so the settle pause follows a kill only.
-    assert "pkill -f '[o]mnigent host' >/dev/null 2>&1 && sleep 1" in calls[0]["body"]["args"][1]
-    assert calls[2]["body"]["args"][1].endswith("echo bootstrap")
-    assert len(calls) == 5
+    prepare, _launch = calls
+    script = prepare["body"]["args"][1]
+    steps = [
+        "pgrep -f '[o]mnigent host'",
+        '[ -z "$stopped" ] || sleep 1',
+        'mv -f "$HOME/.omnigent/proxy-bearer.tmp" "$HOME/.omnigent/proxy-bearer"',
+        "unset OMNIGENT_PROXY_BEARER_VALUE; echo bootstrap",
+        render_host_config_write_command({}),
+        'printf %s "$HOME"',
+    ]
+    positions = [script.index(step) for step in steps]
+    assert positions == sorted(positions)
+    # The bearer rides in the request body, and only on the exec that writes it.
+    assert prepare["body"]["envs"] == {"OMNIGENT_PROXY_BEARER_VALUE": "launcher-token"}
     launch = calls[-1]["body"]
     assert "setsid nohup" in launch["args"][1] and "omnigent host --server" in launch["args"][1]
     assert launch["envs"] == {
@@ -395,8 +411,7 @@ def test_start_host_starts_a_waiting_host_before_cloning() -> None:
     """A host that can wait starts first, and is told to dial once the repos are cloned."""
     api = _FakeApi()
     api.exec_results = [
-        _stdout(""),  # pkill any previous host
-        _stdout("/home/u\nhost-waits-for-workspace"),  # config write, $HOME, host capability
+        _stdout("/home/u\nhost-waits-for-workspace"),  # prepare exec + host capability
         _stdout("launched\n"),  # detached host launch
         _stdout(""),  # git clone
         _stdout(""),  # open the dial gate
@@ -415,17 +430,77 @@ def test_start_host_starts_a_waiting_host_before_cloning() -> None:
 
     assert workspace == "/home/u/workspace/repo"
     commands = [call["body"]["args"][1] for call in api.exec_calls()]
-    gate = api.exec_calls()[2]["body"]["envs"]["OMNIGENT_HOST_DIAL_GATE"]
-    assert "omnigent host --server" in commands[2]
-    assert "git clone" in commands[3]
-    assert commands[4].endswith(f"touch {gate}")
-    assert len(commands) == 5
+    gate = api.exec_calls()[1]["body"]["envs"]["OMNIGENT_HOST_DIAL_GATE"]
+    assert "omnigent host --server" in commands[1]
+    assert "git clone" in commands[2]
+    assert commands[3].endswith(f"touch {gate}")
+    assert len(commands) == 4
     assert stages == ["cloning", "starting"]
+
+
+def test_prepare_exec_runs_its_steps_in_order_and_stops_at_a_failure(tmp_path: Path) -> None:
+    """In a real shell: each step runs alone, in order, and a failed one ends the exec.
+
+    The exec's script mentions a host, so a process search finds its own shells
+    beside the previous host; only the previous host may be stopped.
+    """
+    home = tmp_path / "home"
+    home.mkdir()
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    previous_host = subprocess.Popen(["sleep", "60"])
+    # Reports the step's own subshell, the wrapper around the exec, and the previous host.
+    (bin_dir / "pgrep").write_text(
+        '#!/bin/sh\nps -o ppid= -p "$PPID"; '
+        f"cat {tmp_path}/wrapper.pid; echo {previous_host.pid}\n"
+    )
+    (bin_dir / "python3").write_text(f"#!/bin/sh\necho config >> {home}/steps\n")
+    for stub in bin_dir.iterdir():
+        stub.chmod(0o755)
+
+    def _prepare(bootstrap: str) -> subprocess.CompletedProcess[str]:
+        api = _FakeApi()
+        api.exec_results = [_stdout(str(home)), _stdout("launched\n")]
+        _launcher(api, proxy_bearer=True, bootstrap_command=bootstrap).start_host(
+            "sb-1",
+            token="launch-token",
+            host_id="host-1",
+            host_name="managed-host-1",
+            server_url="https://omnigent.example.com",
+        )
+        body = api.exec_calls()[0]["body"]
+        wrapper = f'echo $$ > {tmp_path}/wrapper.pid; bash -c "$1"; exit $?'
+        return subprocess.run(
+            ["sh", "-c", wrapper, "sh", body["args"][1]],
+            capture_output=True,
+            text=True,
+            env={"HOME": str(home), "PATH": f"{bin_dir}:/usr/bin:/bin", **body["envs"]},
+            check=False,
+        )
+
+    # The bootstrap sees no bearer, and its own `cd`, output and `exit 0` stay its own.
+    try:
+        done = _prepare(
+            'echo "bootstrap:${OMNIGENT_PROXY_BEARER_VALUE:-unset}" >> "$HOME/steps"; '
+            "cd /; echo noise; : omnigent host; exit 0"
+        )
+        assert previous_host.wait(timeout=5) == -signal.SIGTERM
+    finally:
+        previous_host.kill()
+    assert (done.returncode, done.stdout) == (0, str(home))
+    assert (home / "steps").read_text() == "bootstrap:unset\nconfig\n"
+    assert (home / ".omnigent" / "proxy-bearer").read_text() == "launcher-token"
+    assert (home / "workspace").is_dir()
+
+    (home / "steps").unlink()
+    failed = _prepare("echo broken >&2; exit 3")
+    assert failed.returncode == 3 and "broken" in failed.stderr
+    assert not (home / "steps").exists()
 
 
 def test_start_host_without_proxy_bearer_sets_no_bearer_env() -> None:
     api = _FakeApi()
-    api.exec_results = [_stdout(""), _stdout("/home/u"), _stdout(""), _stdout(""), _stdout("")]
+    api.exec_results = [_stdout("/home/u"), _stdout("launched\n")]
     _launcher(api).start_host(
         "sb-1",
         token="launch-token",
@@ -442,7 +517,7 @@ def test_start_host_without_proxy_bearer_sets_no_bearer_env() -> None:
 def test_host_launch_logs_under_home_and_holds_a_lock() -> None:
     """$HOME survives a stop; the lock makes a replayed launch exit, not double-start."""
     api = _FakeApi()
-    api.exec_results = [_stdout(""), _stdout("/home/u")]  # pkill, $HOME probe
+    api.exec_results = [_stdout("/home/u")]  # the prepare exec's $HOME
     _launcher(api).start_host(
         "sb-1",
         token="launch-token",

@@ -1334,6 +1334,8 @@ class ExecModelHostLauncher(SandboxHostLauncher, SandboxExecTransport):
         repos: Sequence[RepoWorkspace],
         *,
         config_write: str | None = None,
+        before: Sequence[str] = (),
+        run: Callable[[str], RemoteCommandResult] | None = None,
     ) -> tuple[str, bool]:
         """
         Create ``<HOME>/workspace`` and say whether the host can start before the clones.
@@ -1342,6 +1344,11 @@ class ExecModelHostLauncher(SandboxHostLauncher, SandboxExecTransport):
         :param config_write: The host config write to run first in the same exec,
             from :func:`render_host_config_write_command`. With *repos* it also asks
             the installed host whether it can wait for the workspace.
+        :param before: Other commands for that exec, run in order ahead of the
+            config write, each in a subshell, e.g. ``["echo bootstrap"]``. One
+            that fails stops the exec there and fails it.
+        :param run: Runs the exec instead of :meth:`run`, for a launcher that
+            must pass it more than the command, such as an environment.
         :returns: The workspace root, e.g. ``"/home/agent/workspace"``, and whether
             the installed host waits for :data:`HOST_DIAL_GATE_ENV_VAR`'s file.
         """
@@ -1354,12 +1361,18 @@ class ExecModelHostLauncher(SandboxHostLauncher, SandboxExecTransport):
         # One round trip resolves $HOME and creates the workspace; an empty
         # $HOME creates nothing and is reported below.
         command = _PREPARE_WORKSPACE_COMMAND
+        # A subshell each, so a step's `exit`, `cd` or `||` stays its own; output
+        # goes to stderr, where a failure's detail is read from.
+        steps = [f"( {step}\n) >&2" for step in before]
         if config_write is not None:
-            command = f"{config_write} >/dev/null && {{ {command}; }}"
-            if repos:
+            steps.append(f"{config_write} >/dev/null")
+        if steps:
+            command = " && ".join([*steps, f"{{ {command}; }}"])
+            if config_write is not None and repos:
                 command += _DIAL_GATE_PROBE_COMMAND
+        result = run(command) if run is not None else self.run(sandbox_id, command)
         # Split before stripping: an empty $HOME leaves the first line empty.
-        home, _, mark = self.run(sandbox_id, command).stdout.partition("\n")
+        home, _, mark = result.stdout.partition("\n")
         home = home.strip()
         if not home:
             raise click.ClickException(

@@ -74,6 +74,29 @@ _SDK_TOO_OLD = (
 #: server again, to limit store reads while polling state.
 _OWNER_TOKEN_CACHE_S: float = 60.0
 
+# Stops a previous host supervisor; the pause, for it to exit, only follows a kill.
+# The exec's own script can mention a host too (e.g. in the operator's bootstrap),
+# so its shells are spared: its ancestors, and forks sharing its command line.
+_STOP_PREVIOUS_HOST_COMMAND = """\
+own=" $$ "; pid=$$
+while [ "${pid:-0}" -gt 1 ]; do
+  pid=$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' '); own="$own$pid "
+done
+stopped=
+for pid in $(pgrep -f '[o]mnigent host' 2>/dev/null); do
+  case "$own" in *" $pid "*) continue ;; esac
+  cmp -s "/proc/$pid/cmdline" "/proc/$$/cmdline" 2>/dev/null && continue
+  kill "$pid" 2>/dev/null && stopped=1
+done
+[ -z "$stopped" ] || sleep 1; true"""
+_PROXY_BEARER_VALUE_ENV_VAR = "OMNIGENT_PROXY_BEARER_VALUE"
+_PROXY_BEARER_HOME_PATH = ".omnigent/proxy-bearer"
+# Atomically (re)writes the bearer the exec carries in its environment.
+_PROXY_BEARER_WRITE_COMMAND = (
+    'umask 077; mkdir -p "$HOME/.omnigent" && '
+    f'printf %s "${_PROXY_BEARER_VALUE_ENV_VAR}" > "$HOME/{_PROXY_BEARER_HOME_PATH}.tmp" && '
+    f'mv -f "$HOME/{_PROXY_BEARER_HOME_PATH}.tmp" "$HOME/{_PROXY_BEARER_HOME_PATH}"'
+)
 # Run before every command: commands start outside $HOME, so begin there.
 _HOME_PRELUDE: str = (
     'cd "$HOME" || exit 1; '
@@ -602,11 +625,8 @@ class DatabricksSandboxLauncher(SandboxLauncher):
         """Atomically (re)write the proxy bearer file; return its absolute path."""
         result = self.run(
             sandbox_id,
-            'umask 077; mkdir -p "$HOME/.omnigent" && '
-            'printf %s "$OMNIGENT_PROXY_BEARER_VALUE" > "$HOME/.omnigent/proxy-bearer.tmp" && '
-            'mv -f "$HOME/.omnigent/proxy-bearer.tmp" "$HOME/.omnigent/proxy-bearer" && '
-            'printf %s "$HOME/.omnigent/proxy-bearer"',
-            envs={"OMNIGENT_PROXY_BEARER_VALUE": self._current_bearer()},
+            f'{_PROXY_BEARER_WRITE_COMMAND} && printf %s "$HOME/{_PROXY_BEARER_HOME_PATH}"',
+            envs={_PROXY_BEARER_VALUE_ENV_VAR: self._current_bearer()},
         )
         return result.stdout.strip()
 
@@ -653,27 +673,31 @@ class DatabricksSandboxLauncher(SandboxLauncher):
         workspace is prepared and the host is started detached under the
         standard restart supervisor.
         """
-        self.run(
-            sandbox_id,
-            # `[o]` keeps the pattern from matching this very bash -c argv.
-            # Wait for the old host to exit only when there was one to stop.
-            "pkill -f '[o]mnigent host' >/dev/null 2>&1 && sleep 1; true",
-            check=False,
-        )
-        launch_envs: dict[str, str] = {}
+        # Everything the host needs before it starts goes in one exec: each exec
+        # is a round trip to the sandbox API, and the host waits behind them all.
+        before = [_STOP_PREVIOUS_HOST_COMMAND]
+        prepare_envs: dict[str, str] = {}
         if self._proxy_bearer:
-            launch_envs[PROXY_BEARER_FILE_ENV_VAR] = self._write_proxy_bearer(sandbox_id)
-            launch_envs[PROXY_BEARER_SERVER_URL_ENV_VAR] = server_url
+            before.append(_PROXY_BEARER_WRITE_COMMAND)
+            prepare_envs[_PROXY_BEARER_VALUE_ENV_VAR] = self._current_bearer()
         if self._bootstrap_command:
             if on_stage is not None:
                 on_stage("starting")
-            self.run(sandbox_id, self._bootstrap_command)
-        # Resumable: always (re)write, so a removed host_config is cleaned up.
-        config_write = render_host_config_write_command(host_config or {})
-        # The write shares the workspace exec; with repos that pays for opening the gate.
+            # The operator's command gets the environment it had in its own exec.
+            before.append(f"unset {_PROXY_BEARER_VALUE_ENV_VAR}; {self._bootstrap_command}")
         workspace_root, host_waits = self._resolve_workspace_root(
-            sandbox_id, repos, config_write=config_write
+            sandbox_id,
+            repos,
+            # Resumable: always (re)write, so a removed host_config is cleaned up.
+            config_write=render_host_config_write_command(host_config or {}),
+            before=before,
+            run=lambda command: self.run(sandbox_id, command, envs=prepare_envs or None),
         )
+        launch_envs: dict[str, str] = {}
+        if self._proxy_bearer:
+            home = workspace_root.removesuffix("/workspace")
+            launch_envs[PROXY_BEARER_FILE_ENV_VAR] = f"{home}/{_PROXY_BEARER_HOME_PATH}"
+            launch_envs[PROXY_BEARER_SERVER_URL_ENV_VAR] = server_url
         workspace = workspace_root
         dial_gate = new_host_dial_gate_path() if host_waits else None
         if dial_gate is not None:
