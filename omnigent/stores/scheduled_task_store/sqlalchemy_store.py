@@ -1456,11 +1456,14 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         return removed
 
     def _purge_deleted_task_page(
-        self, task_id: str, *, after: tuple[int, str] | None = None
+        self, task_id: str, *, after: tuple[int, str] | None = None, skip_locked: bool = False
     ) -> tuple[int, str] | None:
         def write(session: Session) -> tuple[int, str] | None:
+            # The background sweep skips a task another replica holds; an explicit delete waits.
             task = session.get(
-                SqlScheduledTask, (current_workspace_id(), task_id), with_for_update=True
+                SqlScheduledTask,
+                (current_workspace_id(), task_id),
+                with_for_update={"skip_locked": True} if skip_locked else True,
             )
             if task is None or task.state != encode_scheduled_task_state("deleted"):
                 return None
@@ -1546,7 +1549,9 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                         if after is not None and after[:2] == (workspace_id, task_id)
                         else None
                     )
-                    next_run_cursor = self._purge_deleted_task_page(task_id, after=run_cursor)
+                    next_run_cursor = self._purge_deleted_task_page(
+                        task_id, after=run_cursor, skip_locked=True
+                    )
                 if next_run_cursor is not None:
                     return (workspace_id, task_id, next_run_cursor)
             except Exception:
