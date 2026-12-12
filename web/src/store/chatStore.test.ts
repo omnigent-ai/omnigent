@@ -5,7 +5,7 @@ import { journalEntry, journalPage } from "@/test/journalFixtures";
 import * as capabilities from "@/lib/capabilities";
 import type * as IdentityModule from "@/lib/identity";
 import { sideChatSettingsMutationKey } from "@/lib/sideChat";
-import { RATE_LIMITED_RETRIES_MAX } from "@/lib/rateLimitedRetry";
+import { RATE_LIMITED_WAIT_MAX_MS } from "@/lib/rateLimitedRetry";
 
 import { withUncommittedUserBubbles } from "@/components/chat/chatBubbleParts";
 import { childSessionsQueryKey, type ChildSessionInfo } from "@/hooks/useChildSessions";
@@ -15554,13 +15554,13 @@ describe("chatStore — background cross-session flush", () => {
     await tick();
     expect(posts).toBe(1);
 
-    // Out of retries, it waits for the user's Retry instead of retrying forever.
+    // Out of time, it waits for the user's Retry instead of retrying forever.
     useChatStore.setState((s) => ({
       queuedMessages: s.queuedMessages.map((m) => ({
         ...m,
         rateLimit: {
-          retries: RATE_LIMITED_RETRIES_MAX,
-          since: Date.now(),
+          retries: 4,
+          since: Date.now() - RATE_LIMITED_WAIT_MAX_MS + 1_000,
           resendAt: null,
           order: 1,
         },

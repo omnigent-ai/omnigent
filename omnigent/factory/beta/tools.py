@@ -22,6 +22,7 @@ from pydantic import ValidationError
 
 from omnigent.db.account_authority import current_account_user
 from omnigent.errors import OmnigentError
+from omnigent.factory.access import agent_caller
 from omnigent.factory.beta.kpi_models import SetProjectKpis
 from omnigent.factory.beta.kpi_values import (
     AttributionOptions,
@@ -56,7 +57,7 @@ from omnigent.factory.beta.store import BetaCapError, BetaRateLimitError, BetaSt
 from omnigent.factory.beta.usage import TelemetryOptions, telemetry
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
 from omnigent.factory.instructions import UNTRUSTED_INPUT_NOTICE, WRAPPER_TAGS, defuse_tags
-from omnigent.factory.notifications import tool_turn, turn_level
+from omnigent.factory.notifications import tool_turn
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 
@@ -153,8 +154,9 @@ TOOLS: dict[str, BetaTool] = {
         attribution_tool,
     ),
     "kpis_set": BetaTool(
-        "Replace KPI definitions with a new revision. Only the current Lead acting for "
-        "the owner may call, when the owner asked. Read first and pass base_revision. "
+        "Replace KPI definitions with a new revision. Only the current Lead may call, "
+        "under its own role's authority; the asker is recorded for audit. Read first "
+        "and pass base_revision. "
         "Needs Manager access. A role cannot set its own KPIs.",
         {
             **SetProjectKpis.model_json_schema(),
@@ -223,11 +225,11 @@ class BetaToolProvider:
         *,
         request: Request | None = None,
     ) -> dict[str, Any]:
-        del request  # Beta tools use the verified actor and do not issue session requests.
         tool = TOOLS.get(name)
         if tool is None:
             return _result(f"Unknown Factory tool {name!r}", error=True)
-        return await asyncio.to_thread(self._run, tool, conversation, arguments, actor)
+        owner = getattr(request.state, "factory_credential_owner", None) if request else None
+        return await asyncio.to_thread(self._run, tool, conversation, arguments, actor, owner)
 
     def _run(
         self,
@@ -235,6 +237,7 @@ class BetaToolProvider:
         conversation: Conversation,
         arguments: dict[str, Any],
         actor: dict[str, str] | None,
+        credential_owner: str | None = None,
     ) -> dict[str, Any]:
         runtime = self._runtime
         project_id = conversation.project_id
@@ -248,8 +251,19 @@ class BetaToolProvider:
             project = runtime.project(project_id)
         if project is None or not runtime.project_active(project):
             return _result("Factory is off for this session's project", error=True)
-        level = turn_level(runtime, project, turn)
-        if level is None or level < tool.min_level:
+        try:
+            caller = agent_caller(
+                runtime,
+                project,
+                conversation.id,
+                turn.user_id,
+                turn.level_cap,
+                conversation=conversation,
+                credential_owner=credential_owner,
+            )
+        except OmnigentError as exc:
+            return _result(exc.message, error=True)
+        if caller.level < tool.min_level:
             return _result("You need more access to the project for this tool", error=True)
         try:
             output = tool.run(BetaToolCall(runtime, conversation, project, arguments, actor))

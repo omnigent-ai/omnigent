@@ -74,7 +74,7 @@ import { FactoryStagesDialog } from "./FactoryStagesDialog";
 import { FactoryMandateDialog } from "./FactoryMandateDialog";
 import { FactoryHomeSpaceDialog } from "./FactoryHomeSpaceDialog";
 import { FactoryProjectHomeSpace } from "./FactoryProjectHomeSpace";
-import { FactoryProjectRules } from "./FactoryProjectRules";
+import { FactoryProjectRules, agentTeamsSearch } from "./FactoryProjectRules";
 import { FactoryProjectSummary } from "./FactoryProjectSummary";
 import { useSpacesEnabled } from "@/spaces/ui/spaceQueries";
 import { FactoryNewTicketTrigger, focusNewTicketTrigger } from "./FactoryProjectActions";
@@ -348,7 +348,7 @@ function FactoryProjectHome({
     searchParams.get("tab") === "rules" &&
     !composerOpen;
   const selectedView = homeOpen ? "home" : summaryOpen ? "summary" : rulesOpen ? "rules" : "board";
-  // The member the Team dialog is open on, or null while it's closed.
+  // Older Factory servers have no Rules view, so their Team editor keeps its modal shell.
   const [teamDialogMember, setTeamDialogMember] = useState<string | null>(null);
   const [homeSpaceDialogOpen, setHomeSpaceDialogOpen] = useState(false);
   if (
@@ -520,6 +520,20 @@ function FactoryProjectHome({
     },
     [closeTool, searchParams, replaceSearchParams],
   );
+  const openAgentTeams = useCallback(
+    (selection = LEAD_IDENTITY_ID) => {
+      useProjectComposerStore.getState().setOpen(false);
+      const next = agentTeamsSearch(searchParams, selection);
+      next.delete(PROJECT_PANEL_SESSION_PARAM);
+      next.delete(PROJECT_TOOL_PARAM);
+      if (phone || expanded) {
+        next.delete(PROJECT_PANEL_TICKET_PARAM);
+        next.delete(PROJECT_PANEL_CHAT_PARAM);
+      }
+      void navigate({ search: `?${next}` });
+    },
+    [expanded, navigate, phone, searchParams],
+  );
   const [previousComposerOpen, setPreviousComposerOpen] = useState(composerOpen);
   if (previousComposerOpen !== composerOpen) {
     setPreviousComposerOpen(composerOpen);
@@ -675,6 +689,7 @@ function FactoryProjectHome({
       coversTicket={toolCoversTicket}
       unavailableTools={unavailableTools}
       attention={reviewerSetupNeeded ? { team: reviewerEmptyStateText(true) } : undefined}
+      onLeadOpen={() => useProjectComposerStore.getState().setOpen(false)}
       renderTool={(tool) =>
         tool === "files" ? (
           <ProjectFilesView
@@ -699,7 +714,11 @@ function FactoryProjectHome({
             reviewerSetupNeeded={reviewerSetupNeeded}
             focusOnOpen={loadedTool !== "team"}
             onClose={closeTool}
-            onEditTeam={(memberId) => setTeamDialogMember(memberId ?? LEAD_IDENTITY_ID)}
+            onEditTeam={
+              settings.data.beta_available === true
+                ? openAgentTeams
+                : (memberId) => setTeamDialogMember(memberId ?? LEAD_IDENTITY_ID)
+            }
             onOpenSession={(identity) => {
               if (!identity.active_session_id) return;
               teamOpenedSession.current = identity.active_session_id;
@@ -802,10 +821,12 @@ function FactoryProjectHome({
                 settings.data.beta_available === true ? (
                   <FactoryProjectRules
                     projectId={projectId}
+                    projectName={projectName}
                     active={rulesOpen && mainAreaVisible}
+                    viewActive={rulesOpen}
                     settings={settings.data}
                     owner={owner}
-                    onTeam={() => setTeamDialogMember(LEAD_IDENTITY_ID)}
+                    reviewWorkflow={reviewWorkflow}
                     onMandate={() => setRulesDialog("mandate")}
                     onShare={() => setRulesDialog("share")}
                     onStages={canEditBoard(level) ? () => setRulesDialog("stages") : undefined}
@@ -894,6 +915,7 @@ function FactoryProjectHome({
               <FactoryNewTicketPanel
                 projectId={projectId}
                 canEdit={canEditBoard(level)}
+                level={level}
                 boardHref={boardHref}
                 onClose={closePanel}
                 expanded={expanded}
@@ -927,12 +949,11 @@ function FactoryProjectHome({
           </div>
         </aside>
       )}
-      {teamDialogMember !== null && (
+      {teamDialogMember !== null && settings.data.beta_available !== true && (
         <FactoryTeamDialog
           projectId={projectId}
           projectName={projectName}
           access={teamAccess(owner, level)}
-          betaAvailable={settings.data.beta_available === true}
           initialSelection={teamDialogMember}
           reviewWorkflow={reviewWorkflow}
           onClose={() => setTeamDialogMember(null)}

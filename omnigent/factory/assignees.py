@@ -48,6 +48,11 @@ def assigned_identity(value: object) -> str | None:
     return match[1] if match else None
 
 
+def assigned_person(value: object) -> str | None:
+    """The email a stored assignee *value* names, or ``None`` for a role or a legacy name."""
+    return value if isinstance(value, str) and _EMAIL.match(value) else None
+
+
 @dataclass(frozen=True)
 class Roles:
     """A project's identity names by id, the Lead included, and which are retired."""

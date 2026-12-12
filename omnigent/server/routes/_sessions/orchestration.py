@@ -56,6 +56,7 @@ from omnigent.entities.conversation import (
     TerminalCommandSubmission,
     external_item_id,
     parse_item_data,
+    without_runtime_origin,
 )
 from omnigent.entities.permission import SessionPermission
 from omnigent.errors import ElicitationDeclinedError, ErrorCode, OmnigentError, WrongReplicaError
@@ -80,6 +81,7 @@ from omnigent.host.frames import (
     workspace_missing_message as _workspace_missing_message,
 )
 from omnigent.inner._subprocess_lifecycle import await_joined, to_thread_joined
+from omnigent.inner.native_attachments import FRAMEWORK_NOTICE_BLOCK_TYPE
 from omnigent.mcp_selection import mcp_selection_revision, selected_mcp_spec
 from omnigent.models.model_metadata import concrete_reported_model
 from omnigent.native.failure_telemetry import (
@@ -184,6 +186,7 @@ from omnigent.server.managed_hosts import (
     read_managed_repo_workspaces,
     stop_archived_session_sandbox,
 )
+from omnigent.server.message_sender import session_sender_context
 from omnigent.server.permissions import check_session_access
 from omnigent.server.routes._auth_helpers import (
     SessionAccess,
@@ -285,6 +288,7 @@ from omnigent.server.routes._sessions.helpers import (
     SessionLiveness,
     _antigravity_subagent_labels_from_body,
     _antigravity_subagent_title,
+    _attention_for_runner,
     _await_settled_managed_launch,
     _blocked_on_for,
     _build_new_item,
@@ -320,6 +324,7 @@ from omnigent.server.routes._sessions.helpers import (
     _HostRunnerStopAttempt,
     _inherited_parent_permission_launch_args,
     _invalidate_runner_backed_snapshot_state,
+    _is_acp_executor_harness,
     _is_codex_native_subagent,
     _is_kiro_native_session,
     _is_native_interrupt_record,
@@ -394,6 +399,7 @@ from omnigent.server.routes._sessions.helpers import (
     _session_status_from_cache,
     _session_status_with_child_rollup,
     _SessionEventDispatchResult,
+    _set_usage_and_record_daily_cost,
     _signal_terminal_resolved_harness_elicitation,
     _spec_harness,
     _stable_id_reuse_is_exact_retry,
@@ -1870,6 +1876,12 @@ def _build_session_response(
         or native_coding_agent_for_harness(harness) is not None
     ):
         labels = {**labels, _CLAUDE_NATIVE_UI_LABEL_KEY: _CLAUDE_NATIVE_UI_LABEL_VALUE}
+    # As in the session list, a known-offline runner has no live shell or prompt.
+    background_work_running, blocked_on = _attention_for_runner(
+        runner_online is False,
+        conv.background_work_running is True,
+        _blocked_on_for(conv.id, conv.blocked_on),
+    )
     return SessionResponse(
         id=conv.id,
         agent_id=conv.agent_id,
@@ -1939,6 +1951,8 @@ def _build_session_response(
         archived=conv.archived,
         # Replay the last native Plan after a Server restart.
         todos=conv.session_todos,
+        background_work_running=background_work_running,
+        blocked_on=blocked_on,
         model_options=[
             NativeModelOption.model_validate(option) for option in (model_options or [])
         ],
@@ -2584,7 +2598,6 @@ def _persist_native_cumulative_usage(
                 merged[child_id] = max(float(merged.get(child_id, 0.0)), child_cost)
         current["subagent_costs_usd"] = merged
 
-    conversation_store.set_session_usage(session_id, current)
     # Per-user daily rollup. Native reports cumulative totals, so the turn's
     # delta is the increase in cumulative cost. Uses the authoritative
     # ``total_cost_usd`` (= statusLine S), NOT ``policy_cost_usd`` — the
@@ -2592,7 +2605,10 @@ def _persist_native_cumulative_usage(
     new_cost = float(current.get("total_cost_usd", 0.0) or 0.0)
     # Non-negative by the monotonic clamp above; ``max(0.0, ...)`` keeps the
     # daily rollup from ever being clawed back even if that invariant changes.
-    _record_daily_cost(conv, max(0.0, new_cost - old_cost), conversation_store)
+    # One transaction for the usage and the daily rollup: one commit per report.
+    _set_usage_and_record_daily_cost(
+        session_id, conv, current, max(0.0, new_cost - old_cost), conversation_store
+    )
     return _priced_cost_for_display(current)
 
 
@@ -4269,6 +4285,10 @@ def _undelivered_input_content(event: Mapping[str, Any]) -> list[dict[str, Any]]
     raw = event.get("input_content")
     if not isinstance(raw, list) or not raw or not all(isinstance(b, dict) for b in raw):
         return None
+    # Framework notices travel beside the message for this turn only; store what was typed.
+    raw = [block for block in raw if block.get("type") != FRAMEWORK_NOTICE_BLOCK_TYPE]
+    if not raw:
+        return None
     try:
         # UTF-8 bytes, as the session event request limit counts them.
         encoded = json.dumps(raw, separators=(",", ":"), ensure_ascii=False).encode()
@@ -5116,8 +5136,9 @@ async def _publish_runner_recovered_status_impl(
     :param require_disconnect_code: When ``True`` (passive-reconnect
         caller), only clear if the persisted ``last_task_error.code`` is
         ``runner_disconnected``; when ``False`` (default, explicit
-        rebind/handshake), clear any stale ``failed`` state. Labels are
-        cleared in both cases.
+        rebind/handshake), clear any stale ``failed`` state. Error labels are
+        cleared in both cases; a passive reconnect keeps the run-interruption
+        marker so the Inbox can still offer to resume the lost turn.
     :returns: None.
     """
     status_intake = _next_status_intake()
@@ -5162,7 +5183,9 @@ async def _publish_runner_recovered_status_impl(
         disconnect_outcome.note_disconnect_failure_cleared(
             session_id, failure_code="runner_disconnected"
         )
-    await _persist_session_status_error_labels(session_id, None, conversation_store)
+    await _persist_session_status_error_labels(
+        session_id, None, conversation_store, keep_run_interruption=require_disconnect_code
+    )
 
 
 _RUNNER_OFFLINE_RETRY_DELAYS_S = (0.5, 1.0)
@@ -8108,10 +8131,14 @@ async def _forward_native_subagent_terminal_failure(
     ``failed`` branch of ``external_session_status`` in
     :func:`post_event`): forward an ``external_session_status: failed``
     edge — carrying the boot error as ``output`` so it lands in the
-    parent's inbox — to the sub-agent's own runner, then require the
-    forward to land. The runner's ``external_session_status`` handler
-    maps ``failed`` to ``mark_subagent_work_terminal(status="failed")``,
-    which marks the parent's work entry terminal and wakes the parent.
+    parent's inbox — to the sub-agent's own runner. The runner's
+    ``external_session_status`` handler maps ``failed`` to
+    ``mark_subagent_work_terminal(status="failed")``, which marks the
+    parent's work entry terminal and wakes the parent.
+
+    Callers have already stored and published the failed turn, so a forward
+    that doesn't land is logged rather than raised: failing the request would
+    only invite the sender to resend a message that was already taken.
 
     No-ops for non-sub-agent sessions and for codex-internal sub-agents
     (tracked inside the same app-server thread tree, with no runner
@@ -8124,9 +8151,6 @@ async def _forward_native_subagent_terminal_failure(
     :param runner_router: Router used to resolve the sub-agent's runner,
         or ``None`` (then the global client is used).
     :returns: None.
-    :raises OmnigentError: If the parent's runner could not be reached
-        or rejected the forwarded failure status — dropping it would
-        strand the parent waiting forever.
     """
     if conv.kind != "sub_agent" or _is_codex_native_subagent(conv):
         return
@@ -8141,7 +8165,15 @@ async def _forward_native_subagent_terminal_failure(
         runner_router,
         forward_body,
     )
-    _require_external_status_forward(session_id, "failed", runner_result)
+    try:
+        _require_external_status_forward(session_id, "failed", runner_result)
+    except OmnigentError as exc:
+        _logger.warning(
+            "Sub-agent %s failed to start, and its parent's runner wasn't told: %s",
+            session_id,
+            exc,
+            extra={"session_id": session_id},
+        )
 
 
 def _build_native_terminal_message_event(
@@ -8194,6 +8226,10 @@ def _build_native_terminal_message_event(
     }
     if agent_revision is not None:
         event["agent_revision"] = agent_revision
+    from omnigent.tools.browser_agent_tools import host_chrome_turn_flag
+
+    # So the session's runner hears host Chrome turned on: an off answer isn't re-read.
+    event.update(host_chrome_turn_flag())
     # The web's stable id for this message rides along so the runner can name
     # it on a turn that fails before the harness receives it; the relay then
     # settles exactly that queued entry (see _settle_undelivered_native_input).
@@ -8227,6 +8263,8 @@ async def _forward_native_terminal_message(
     agent_revision: str | None = None,
     native_shell_authorized: bool = False,
     factory_capped_input: bool = False,
+    name_sender: bool = False,
+    sender: str | None = None,
 ) -> str | None:
     """
     Forward one Omnigent web-chat message to the native terminal harness.
@@ -8253,6 +8291,8 @@ async def _forward_native_terminal_message(
     :param input_delivery: Queued input identifiers and original enqueue time.
     :param agent_revision: Effective spec revision used to invalidate runner caches.
     :param native_shell_authorized: Owner authorization for this shell delivery.
+    :param name_sender: Add the sender beside the typed text, for Claude Code only.
+    :param sender: Stored author of the message, e.g. ``"alice@example.com"``.
     :returns: The original delivery attempt when the runner acknowledges a duplicate.
     :raises HTTPException: 502 when the runner or harness rejects
         the injection request.
@@ -8267,6 +8307,11 @@ async def _forward_native_terminal_message(
     )
     if factory_capped_input:
         event["factory_capped_input"] = True
+    if name_sender and isinstance(event.get("content"), list):
+        from omnigent.server.message_sender import claude_native_content_with_sender
+
+        # Claude Code types the content as sent; the sender rides beside it for one turn.
+        event["content"] = claude_native_content_with_sender(event["content"], sender)
     log_input_event(
         _logger,
         "native_input_forward_started",
@@ -8882,6 +8927,7 @@ async def _forward_event_to_runner(
     host_store: HostStore | None = None,
     agent_revision: str | None = None,
     startup_input_id: str | None = None,
+    sender_context: bool = False,
 ) -> str:
     """
     Persist a user event and forward it to the runner.
@@ -8999,7 +9045,10 @@ async def _forward_event_to_runner(
                     extra={"session_id": session_id},
                 )
 
-    from omnigent.tools.browser_agent_tools import browser_agent_tools_turn_flag
+    from omnigent.tools.browser_agent_tools import (
+        browser_agent_tools_turn_flag,
+        host_chrome_turn_flag,
+    )
 
     # Flatten SessionEventInput {type, data} into the runner's
     # discriminated-union shape {type, ...data_fields}. The runner's
@@ -9029,6 +9078,8 @@ async def _forward_event_to_runner(
         # — no worse than the pre-hint behavior.
         "browser_renderer_available": session_stream.has_subscribers(session_id),
         **browser_agent_tools_turn_flag(conv.labels),
+        # So a runner hears host Chrome turned on without asking the server.
+        **host_chrome_turn_flag(),
     }
     if agent_revision is not None:
         runner_body["agent_revision"] = agent_revision
@@ -9376,6 +9427,12 @@ async def _forward_event_to_runner(
     # The runner's sessions-native POST returns 202 immediately
     # and starts the turn as a background task. No streaming
     # response to drain — events flow through GET /stream.
+    if sender_context and body.type == "message" and isinstance(runner_body.get("content"), list):
+        from omnigent.server.message_sender import runner_message_content
+
+        runner_body["content"] = runner_message_content(
+            runner_body["content"], created_by, _effective_harness or _resolve_harness(conv)
+        )
     try:
         _forward_resp = await runner_client.post(
             f"/v1/sessions/{session_id}/events",
@@ -9832,6 +9889,7 @@ async def _dispatch_session_event_to_runner_impl(
     startup_input: StartupInputContext | None = None,
     native_terminal: _NativeTerminalCheck | None = None,
     factory: FactoryRuntime | None = None,
+    sender_context: bool = False,
 ) -> _SessionEventDispatchResult:
     """
     Forward an item-event to the runner with harness-aware dispatch.
@@ -10219,6 +10277,8 @@ async def _dispatch_session_event_to_runner_impl(
                 ),
                 input_delivery=input_delivery,
                 agent_revision=agent_revision,
+                name_sender=sender_context and native_harness == "claude-native",
+                sender=created_by,
                 native_shell_authorized=native_shell_authorized,
                 factory_capped_input=(
                     startup_input is not None
@@ -10315,6 +10375,7 @@ async def _dispatch_session_event_to_runner_impl(
         host_store=host_store,
         agent_revision=agent_revision,
         startup_input_id=startup_input.input_id if startup_input is not None else None,
+        sender_context=sender_context,
     )
     return _SessionEventDispatchResult(item_id=item_id, pending_id=None)
 
@@ -14998,6 +15059,19 @@ async def _create_session_from_existing_agent(
 
     async def deliver_initial_items(target: Conversation, items: list[Any]) -> None:
         """Send *items* to *target*'s runner, or seed its history when it has none."""
+        # Seeded items come from the client, which can't claim runner provenance
+        # where sender context is on.
+        if any(
+            getattr(item, "type", None) == "message"
+            and without_runtime_origin(item.data) is not item.data
+            for item in items
+        ) and await session_sender_context(request.app, target):
+            items = [
+                item.model_copy(update={"data": without_runtime_origin(item.data)})
+                if getattr(item, "type", None) == "message"
+                else item
+                for item in items
+            ]
         runner_client = await _get_runner_client(
             target.id,
             runner_router,
@@ -15028,6 +15102,7 @@ async def _create_session_from_existing_agent(
             )
             # Dispatch (not a plain forward) so native-terminal sessions take the
             # single-writer bypass — otherwise the forwarder's echo duplicates the kickoff.
+            sender_context = await session_sender_context(request.app, target)
             for item in items:
                 pending_background_title = prepare_background_session_title(
                     coordinator=background_title_coordinator,
@@ -15047,6 +15122,7 @@ async def _create_session_from_existing_agent(
                         file_store=file_store,
                         artifact_store=artifact_store,
                         created_by=_attribution_user(user_id),
+                        sender_context=sender_context,
                         runner_router=runner_router,
                         host_store=getattr(request.app.state, "host_store", None),
                         background_titles_enabled=background_session_titles_enabled(
@@ -15880,20 +15956,22 @@ async def _fetch_model_options(
         return []
     endpoint = _MODEL_OPTIONS_ENDPOINT_BY_WRAPPER.get(wrapper or "")
     if endpoint is None:
-        # Generic ACP sessions carry no native wrapper label; their picker
-        # serves the deployment's curated provider ``models:`` shortlist
-        # resolved from the spec instead of a runner-owned catalog.
-        from omnigent.harness_aliases import canonicalize_harness
-
+        # ACP sessions carry no native wrapper label. Their picker serves the
+        # deployment's curated provider ``models:`` shortlist resolved from the
+        # spec when there is one, else the models the agent itself advertised.
         is_acp = (
             _resolve_harness_impl_is_acp(conv, agent_store, agent=agent)
             if isinstance(harness, _UnresolvedHarness)
-            else canonicalize_harness(harness) == "acp"
+            else _is_acp_executor_harness(harness)
         )
         if is_acp:
-            return await _load_acp_model_options(
+            curated = await _load_acp_model_options(
                 session_id, conv, agent_store, agent=agent, agent_cache=agent_cache
             )
+            if curated:
+                # A curated list is authoritative; a single model shows no picker.
+                return curated if len(curated) > 1 else []
+            return _pushed_model_options_cache.get(session_id) or []
         return []
     cached = _model_options_cache.get(session_id)
     if runner_client is None:
@@ -15945,21 +16023,19 @@ async def _fetch_model_options(
 def _resolve_harness_impl_is_acp(
     conv: Conversation, agent_store: AgentStore | None, agent: Agent | None = None
 ) -> bool:
-    """Return whether *conv* runs a generic ``acp`` harness.
+    """Return whether *conv* runs on the ACP executor.
 
     ``canonicalize_harness`` folds ``acp:<slug>`` ids to ``"acp"``, so any
-    configured or embedded generic ACP agent matches.
+    configured or embedded generic ACP agent matches, as do builtin ACP rows.
 
     :param conv: Conversation row the session snapshot was built from.
     :param agent_store: Optional store for the harness lookup; ``None`` lets
         :func:`_resolve_harness` fall back to the runtime global.
     :param agent: The bound agent row when the caller already read it.
-    :returns: ``True`` when the session's resolved harness is ``"acp"``.
+    :returns: ``True`` when the session's resolved harness runs on the ACP executor.
     """
-    from omnigent.harness_aliases import canonicalize_harness
-
     harness = _resolve_harness(conv, agent_store=agent_store, agent=agent)
-    return canonicalize_harness(harness) == "acp"
+    return _is_acp_executor_harness(harness)
 
 
 def _validate_session_model_selection(
@@ -16033,7 +16109,8 @@ async def _load_acp_model_options(
     session sleeps without needing a runner round trip. Spec and provider
     configuration reads run off the event loop.
 
-    Fewer than two curated models returns ``[]`` so the picker does not render.
+    A single curated model is returned too, so the caller can tell an
+    authoritative one-model list from no curation; it shows no picker.
 
     :param session_id: Session/conversation identifier, e.g. ``"conv_abc"``.
     :param conv: Conversation row the options are resolved for.
@@ -16074,7 +16151,7 @@ async def _load_acp_model_options(
         if conv.sub_agent_name:
             resolved_spec = _find_spec_by_name(spec, conv.sub_agent_name) or spec
         curated = acp_curated_models(resolved_spec)
-        if len(curated) < 2:
+        if not curated:
             return []
         default_model = _acp_launch_model(resolved_spec)
         return [

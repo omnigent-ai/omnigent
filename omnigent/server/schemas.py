@@ -2602,6 +2602,11 @@ class SessionResponse(BaseModel):
     :param todos: Current native Plan items reported by a harness. Each has
         ``content``, ``status``, and ``activeForm``. Persisted in conversation
         metadata; empty before the first report or after an explicit clear.
+    :param background_work_running: Whether work outlives the session's turn,
+        as the session list reports it.
+    :param blocked_on: Why a ``running`` session's agent is parked on a terminal
+        prompt, e.g. ``"permission prompt"``, as the session list reports it.
+        ``None`` when it isn't parked.
     :param model_options: Runner-owned model-picker options for native
         sessions. Claude supplies launch-time gateway aliases; Codex includes
         each model's supported reasoning efforts. Empty while unavailable.
@@ -2692,6 +2697,8 @@ class SessionResponse(BaseModel):
     git_branch: str | None = None
     archived: bool = False
     todos: list[dict[str, Any]] = Field(default_factory=list)
+    background_work_running: bool = False
+    blocked_on: str | None = None
     model_options: list[NativeModelOption] = Field(default_factory=list)
     inference_configured: bool = False
     inference_error: str | None = None
@@ -5221,7 +5228,7 @@ class SessionCreatedEvent(_SSEEventBase):
 
 
 # Why a session's work moved to another session (``session.superseded``).
-SupersessionReason = Literal["clear", "rewind"]
+SupersessionReason = Literal["clear", "rewind", "role_restart"]
 
 
 class SessionSupersededEvent(_SSEEventBase):
@@ -5254,7 +5261,8 @@ class SessionSupersededEvent(_SSEEventBase):
     :param target_conversation_id: The conversation to follow to, e.g.
         ``"conv_new"``.
     :param reason: Why the session was superseded: ``"clear"`` (a
-        ``/clear``) or ``"rewind"`` (a ``/rewind`` onto a truncated fork).
+        ``/clear``), ``"rewind"`` (a ``/rewind`` onto a truncated fork),
+        or ``"role_restart"`` (a teammate replacement keeping its history).
     """
 
     type: Literal["session.superseded"]
@@ -6523,10 +6531,28 @@ class SubagentToolCallEvent(_SSEEventBase):
     arguments: str = ""
 
 
+class HarnessModelOptionsEvent(_SSEEventBase):
+    """
+    Runner-internal marker: the models the harness agent itself offers.
+
+    Emitted by the adapter from a
+    :class:`~omnigent.inner.executor.ModelOptionsReported`. The runner POSTs it to
+    the server as ``external_model_options`` so the session's model picker lists
+    them. **Never** relayed to external clients.
+
+    :param type: Always ``"harness.model_options"``.
+    :param models: Picker rows; ``isDefault`` marks the model a reset returns to.
+    """
+
+    type: Literal["harness.model_options"]
+    models: list[NativeModelOption]
+
+
 HarnessStreamEvent = (
     ServerStreamEvent
     | InjectionConsumedEvent
     | PolicyEvaluationRequestEvent
+    | HarnessModelOptionsEvent
     | SubagentStartedEvent
     | SubagentCompletedEvent
     | SubagentToolCallEvent

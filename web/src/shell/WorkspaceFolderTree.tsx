@@ -10,6 +10,8 @@ import { useDelayedFlag } from "@/hooks/useDelayedFlag";
 import {
   FOLDER_PICKER_ENTRY_LIMIT,
   type WorkspaceFile,
+  folderListingRefusal,
+  useFolderListingRetry,
   useWorkspaceServeable,
   workspaceFolderListingQuery,
 } from "@/hooks/useWorkspaceChangedFiles";
@@ -36,10 +38,12 @@ interface WorkspaceFolderTreeProps {
 export function WorkspaceFolderTree(props: WorkspaceFolderTreeProps) {
   const { conversationId, folder, revealPath } = props;
   const serveable = useWorkspaceServeable(conversationId);
+  const retry = useFolderListingRetry();
   const folders = useMemo(() => revealedFolders(revealPath), [revealPath]);
   const listings = useQueries({
     queries: folders.map((subfolder) => ({
       ...workspaceFolderListingQuery(conversationId, subfolder, folder),
+      retry,
       enabled: serveable !== false,
     })),
   });
@@ -53,7 +57,11 @@ export function WorkspaceFolderTree(props: WorkspaceFolderTreeProps) {
   if (failed.length > 0) {
     return (
       <TreeMessage>
-        <span>Couldn’t load this folder.</span>
+        <span>
+          {folderListingRefusal(failed[0]?.error)
+            ? `Couldn’t load this folder: ${folderListingRefusal(failed[0]?.error)}`
+            : "Couldn’t load this folder."}
+        </span>
         <Button
           type="button"
           variant="outline"
@@ -126,10 +134,12 @@ function LoadedFolderTree({
     () => [...folders, ...expandedFolders],
     [folders, expandedFolders],
   );
+  const retry = useFolderListingRetry();
   const watched = useQueries({
-    queries: watchedFolders.map((subfolder) =>
-      workspaceFolderListingQuery(conversationId, subfolder, folder),
-    ),
+    queries: watchedFolders.map((subfolder) => ({
+      ...workspaceFolderListingQuery(conversationId, subfolder, folder),
+      retry,
+    })),
   });
   // Changes whenever any watched listing receives data, refetches included.
   const listingVersion = watched.map((listing) => listing.dataUpdatedAt).join(",");
@@ -248,7 +258,9 @@ function LoadedFolderTree({
         >
           <span className="truncate">
             {failedLoad
-              ? `Couldn’t load ${baseName(failedLoad.folder)}.`
+              ? folderListingRefusal(failedLoad.listing.error)
+                ? `Couldn’t load ${baseName(failedLoad.folder)}: ${folderListingRefusal(failedLoad.listing.error)}`
+                : `Couldn’t load ${baseName(failedLoad.folder)}.`
               : `Loading ${baseName(pendingLoad?.folder ?? "")}…`}
           </span>
           {failedLoad && (

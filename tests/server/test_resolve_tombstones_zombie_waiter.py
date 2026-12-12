@@ -184,6 +184,41 @@ async def test_verdict_tombstone_without_a_fingerprint_fails_closed():
         S._harness_pre_resolved_elicitations.pop(eid, None)
 
 
+@pytest.mark.parametrize(
+    ("age_s", "fingerprint", "adopted"),
+    [
+        # The pod that held the prompt stopped, so the answering pod had no
+        # fingerprint; the hook's per-prompt id re-parks seconds later.
+        (2.0, None, True),
+        # Past the window the unproven verdict fails closed.
+        (31.0, None, False),
+        # A fingerprint that names another question still fails closed.
+        (2.0, "another-question", False),
+    ],
+)
+@pytest.mark.asyncio
+async def test_unfingerprinted_verdict_for_a_per_prompt_claude_id(
+    age_s: float, fingerprint: str | None, adopted: bool
+) -> None:
+    sid = "conv_per_prompt_id"
+    eid = "elicit_claude_0f3a" + "b" * 28
+    repark = S._harness_elicitation_request_fingerprint(_params("Run `date`?"))
+    S._harness_pre_resolved_elicitations[eid] = S._PreResolvedHarnessElicitation(
+        session_id=sid,
+        created_at=time.time() - age_s,
+        result=ElicitationResult(action="accept"),
+        request_fingerprint=fingerprint,
+    )
+    try:
+        tomb = S._consume_pre_resolved_harness_elicitation(sid, eid, repark)
+        assert (tomb is not None) is adopted
+        if adopted:
+            assert tomb.result == ElicitationResult(action="accept")
+        assert S._harness_pre_resolved_elicitations.get(eid) is None
+    finally:
+        S._harness_pre_resolved_elicitations.pop(eid, None)
+
+
 @pytest.mark.asyncio
 async def test_terminal_tombstone_without_a_fingerprint_still_adopts():
     # ``result is None`` marks a terminal-side resolution: adopting it

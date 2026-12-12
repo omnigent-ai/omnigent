@@ -3193,6 +3193,30 @@ def test_a_review_read_carries_the_servers_ask_for_the_accounts_rights() -> None
     assert decoded.account_rights is False
 
 
+@pytest.mark.parametrize("stamp", [True, False])
+def test_a_workspace_call_carries_the_servers_read_budget_stamp(stamp: bool) -> None:
+    from omnigent.host.frames import HostWorkspaceCallFrame
+
+    stamped = HostWorkspaceCallFrame(
+        "r", "~/p", "GetPullRequest", b"", "conv_1", None, github_read_budget=stamp
+    )
+    assert json.loads(encode_host_frame(stamped))["github_read_budget"] is stamp
+    assert decode_host_frame(encode_host_frame(stamped)) == stamped
+
+
+def test_an_unstamped_workspace_call_encodes_and_reads_as_an_older_servers() -> None:
+    from omnigent.host.frames import HostWorkspaceCallFrame
+
+    unstamped = HostWorkspaceCallFrame("r", "~/p", "GetPullRequest", b"", "conv_1")
+    assert "github_read_budget" not in json.loads(encode_host_frame(unstamped))
+    older = {"kind": "host.workspace_call", "request_id": "r", "workspace": "~/p", "method": "X"}
+    decoded = decode_host_frame(json.dumps(older))
+    assert isinstance(decoded, HostWorkspaceCallFrame)
+    assert decoded.github_read_budget is None
+    with pytest.raises(ValueError, match="github_read_budget"):
+        decode_host_frame(json.dumps({**older, "github_read_budget": "false"}))
+
+
 @pytest.mark.parametrize("account_rights", ["true", 1, ["yes"]])
 def test_a_workspace_call_whose_account_rights_are_mistyped_is_refused(
     account_rights: object,

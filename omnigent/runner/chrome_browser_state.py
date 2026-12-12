@@ -32,8 +32,9 @@ CHROME_BROWSER_STATE_FILE_ENV: Final[str] = "OMNIGENT_CHROME_BROWSER_STATE_FILE"
 
 CHROME_BROWSER_DIR_NAME: Final[str] = "chrome-browser"
 STATE_FILE_NAME: Final[str] = "state.json"
-# Beside the state file; present while the host's owner has turned host-owned Chrome off.
-# A file of its own, as runners rewrite the state file and an older one drops unknown fields.
+# Beside the state file, present while host-owned Chrome is turned off. A file of its own, as
+# runners rewrite the state file and older ones drop unknown fields. Like the state file it is
+# the profile's, so hosts sharing a data folder share it; see docs/chrome-browser.md.
 TURNED_OFF_FILE_NAME: Final[str] = "turned-off"
 
 # Values of ChromeBrowserSetup.state. Kept as plain strings so an older reader
