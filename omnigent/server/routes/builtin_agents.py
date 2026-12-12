@@ -34,6 +34,7 @@ from starlette.types import Message
 from omnigent.db.utils import builtin_agent_id, installed_agent_id
 from omnigent.entities import Agent
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.agent_config import agent_config_object, edit_agent_bundle
 from omnigent.server.auth import AuthProvider
@@ -437,7 +438,9 @@ def create_builtin_agents_router(
         if updated is None:
             # A concurrent identical edit may reference this same content-addressed artifact.
             return _config_error(412, "precondition_failed", "Agent changed; reload before saving")
-        agent_cache.evict(agent.id)
+        # Evicting deletes the extracted bundle from disk; keep it off the event loop,
+        # and finish it even if the request is cancelled, so the cache can't go stale.
+        await to_thread_joined(agent_cache.evict, agent.id)
         _config_headers(response, updated)
         return agent_config_object(updated, spec)
 
@@ -631,7 +634,7 @@ def create_builtin_agents_router(
                 )
         # Blobs stay: copies of this agent may share its bundle_location.
         await asyncio.to_thread(agent_store.delete, agent.id)
-        agent_cache.evict(agent.id)
+        await to_thread_joined(agent_cache.evict, agent.id)
         return {"id": agent.id, "deleted": True}
 
     return router

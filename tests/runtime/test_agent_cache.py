@@ -7,9 +7,11 @@ import errno
 import io
 import logging
 import os
+import shutil
 import tarfile
 import threading
 from pathlib import Path
+from typing import Any
 
 import pytest
 import yaml
@@ -432,6 +434,54 @@ def test_evict_clears_both_tiers(
     artifact_store.delete(loc)
     with pytest.raises(KeyError):
         agent_cache.load("agent-4", loc)
+
+
+def test_evict_tolerates_a_concurrent_eviction_of_the_same_agent(
+    agent_cache: AgentCache,
+    artifact_store: LocalArtifactStore,
+    cache_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Another eviction removing the entry between the existence check and the
+    removal must not fail this one, since both remove the same directory."""
+    loc = "agent-5/abc123"
+    _store_bundle(artifact_store, loc)
+    agent_cache.load("agent-5", loc)
+    assert (cache_dir / "agent-5").is_dir()
+
+    real_rmtree = shutil.rmtree
+
+    def rmtree_after_a_concurrent_eviction(path: Any, *args: Any, **kwargs: Any) -> None:
+        # The other eviction wins the race: it removes the directory first.
+        real_rmtree(path)
+        real_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(
+        "omnigent.runtime.agent_cache.shutil.rmtree", rmtree_after_a_concurrent_eviction
+    )
+    agent_cache.evict("agent-5")
+
+    assert not (cache_dir / "agent-5").exists()
+
+
+def test_evict_still_raises_genuine_removal_errors(
+    agent_cache: AgentCache,
+    artifact_store: LocalArtifactStore,
+    cache_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only already-removed entries are skipped; other errors propagate."""
+    loc = "agent-6/abc123"
+    _store_bundle(artifact_store, loc)
+    agent_cache.load("agent-6", loc)
+
+    def failing_rmtree(path: Any, *args: Any, onexc: Any = None, **kwargs: Any) -> None:
+        assert onexc is not None
+        onexc(os.unlink, str(path), PermissionError(13, "denied"))
+
+    monkeypatch.setattr("omnigent.runtime.agent_cache.shutil.rmtree", failing_rmtree)
+    with pytest.raises(PermissionError):
+        agent_cache.evict("agent-6")
 
 
 def test_evict_noop_for_uncached_agent(
