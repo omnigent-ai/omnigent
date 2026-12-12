@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
 
 from omnigent.factory.project_settings import factory_enabled
@@ -38,6 +39,10 @@ async def skip_disabled_manager_fire(
     return True
 
 
+# Whether this run's preflight read found the watcher marked as its link's first start.
+PREFLIGHT_MARKED: ContextVar[bool | None] = ContextVar("manager_preflight_marked", default=None)
+
+
 async def manager_fire_problem(
     app_state: Any,
     tasks: ScheduledTaskStore,
@@ -55,6 +60,7 @@ async def manager_fire_problem(
     MANAGER_CHECKPOINT.set(None)
     MANAGER_CHECKPOINT_CLAIM.set(None)
     MANAGER_RECOVERY.set(None)
+    PREFLIGHT_MARKED.set(None)
     target = factory_target(task.prompt)
     if target is None:
         return None
@@ -98,6 +104,7 @@ def publish_manager_checkpoint(app_state: Any, task: ScheduledTask, payload: Any
     del app_state
     if payload is None:
         return
+    PREFLIGHT_MARKED.set(payload.get(INITIALIZING_FIELD) == task.id)
     record = payload.get(RECOVERY_FIELD)
     if payload.get(INITIALIZING_FIELD) == task.id and isinstance(record, dict):
         # Carried until this start binds, so a retried start carries it too.
@@ -116,17 +123,17 @@ def publish_manager_checkpoint(app_state: Any, task: ScheduledTask, payload: Any
 
 async def clear_manager_checkpoint_after_send(app_state: Any) -> None:
     """Stop naming the checkpoint once this run's prompt was accepted; a skipped run keeps it."""
-    from omnigent.factory.beta.slack_manager import clear_manager_checkpoint
     from omnigent.server.scheduled.source_session import MANAGER_CHECKPOINT_CLAIM
 
     claim = MANAGER_CHECKPOINT_CLAIM.get()
     factory = getattr(app_state, "factory", None)
-    if claim is None or factory is None:
+    clear = factory.slack_manager_clear_checkpoint if factory is not None else None
+    if claim is None or clear is None:
         return
     MANAGER_CHECKPOINT_CLAIM.set(None)
     target, task_id = claim
     try:
-        await asyncio.to_thread(clear_manager_checkpoint, factory, target, task_id)
+        await asyncio.to_thread(clear, target, task_id)
     except Exception:
         # The note repeats on the next run, which the agent's own checkpoint then supersedes.
         _logger.warning(
@@ -151,13 +158,21 @@ def manager_factory(app_state: Any, task: ScheduledTask) -> Any | None:
     return factory
 
 
-async def initializing_first_start_retry(app_state: Any, task: ScheduledTask) -> bool:
-    """Whether a marked watcher's failed first start may be retried with a fresh session."""
+async def initializing_first_start_retry(
+    app_state: Any, task: ScheduledTask, *, preflight: bool = False
+) -> bool:
+    """Whether a marked watcher's failed first start may be retried with a fresh session.
+
+    *preflight* reuses this run's preflight read of the marker instead of reading it again.
+    """
     target = factory_target(task.prompt)
     factory = manager_factory(app_state, task)
     if target is None or factory is None or factory.slack_manager_first_start is None:
         return False
-    if not await asyncio.to_thread(factory.slack_manager_first_start, target, task.id):
+    marked = PREFLIGHT_MARKED.get() if preflight else None
+    if marked is None:
+        marked = await asyncio.to_thread(factory.slack_manager_first_start, target, task.id)
+    if not marked:
         return False
     # A marker can outlive a start that bound; a session that ever ran is never discarded.
     return task.session_id is None or not await asyncio.to_thread(_session_started, factory, task)

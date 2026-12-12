@@ -1462,7 +1462,7 @@ async def _release_replaceable_session(deps: FireDeps, task: ScheduledTask) -> S
     retry = (
         conv is not None
         and conv.host_id is None
-        and await initializing_first_start_retry(deps.app_state, task)
+        and await initializing_first_start_retry(deps.app_state, task, preflight=True)
     )
     if retry and await _give_up_first_start(deps, task, marked=True):
         # Attempts that ended in recovery or after binding count too; none launches past the cap.
