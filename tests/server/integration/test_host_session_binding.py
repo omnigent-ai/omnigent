@@ -80,6 +80,15 @@ pytestmark = pytest.mark.asyncio
 _HOST_ID = "3f866cafac81246fb60ae6ceb1a738da"
 
 
+def _config_writes(commands: list[str], config_write: str) -> int:
+    """Count launches whose workspace exec carried *config_write*.
+
+    :param commands: Commands the fake launcher ran, in order.
+    :param config_write: A rendered host config write command.
+    """
+    return sum(command.startswith(f"{config_write} ") for command in commands)
+
+
 def _make_hello(
     name: str = "test-laptop",
     runners: list[str] | None = None,
@@ -953,10 +962,10 @@ async def test_managed_create_without_host_id_keys_the_host_for_a_keyed_sharded_
         assert label == conv.host_id
         assert label != slice_key
         assert fake.host_starts[0].host_id == conv.host_id
-        assert fake.commands.count(slice_key_config) == 1
+        assert _config_writes(fake.commands, slice_key_config) == 1
     else:
         assert label is None
-        assert fake.commands.count(slice_key_config) == 0
+        assert _config_writes(fake.commands, slice_key_config) == 0
     del tunnels
 
 
@@ -3746,7 +3755,9 @@ async def test_message_relaunches_dead_managed_sandbox(
     # The launch keys the host only when the create named its id; the relaunched
     # generation is keyed as well when the waking request routes by the host's id.
     slice_key = render_host_config_write_command({"host": {"slice_key_enabled": True}})
-    assert fake.commands.count(slice_key) == (2 if requested_host_id else int(keyed_request))
+    assert _config_writes(fake.commands, slice_key) == (
+        2 if requested_host_id else int(keyed_request)
+    )
     assert env.host_store.is_online(conv.host_id) is True
     # The session row was re-bound to a fresh runner binding for the
     # new generation.
