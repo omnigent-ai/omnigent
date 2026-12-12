@@ -2767,8 +2767,17 @@ async def test_restart_rebuilds_receipts_in_the_order_inputs_were_sent(
         await restarted.shutdown()
 
 
+@pytest.mark.parametrize(
+    "released",
+    [
+        ["Released one", "Released two", "Released three"],
+        # No feature flags set, so this is the flag-off case; a single follower stays queued.
+        ["Released one"],
+    ],
+    ids=["three_followers", "flag_off_one_follower"],
+)
 async def test_release_past_an_unconfirmed_input_keeps_the_drain_backoff(
-    startup_env: _Env, monkeypatch: pytest.MonkeyPatch
+    startup_env: _Env, monkeypatch: pytest.MonkeyPatch, released: list[str]
 ) -> None:
     """Releases past one unconfirmed input share the drain's backoff, not a fresh one each."""
     env = startup_env
@@ -2780,7 +2789,6 @@ async def test_release_past_an_unconfirmed_input_keeps_the_drain_backoff(
     submitted: list[str] = []
     startup.dispatch = _withholding_dispatch(env, submitted)
     head_text = "Unconfirmed head"
-    released = ["Released one", "Released two", "Released three"]
     await startup.enqueue(
         session_id, _message_event(head_text), user_id=None, headers=Headers(), first=False
     )

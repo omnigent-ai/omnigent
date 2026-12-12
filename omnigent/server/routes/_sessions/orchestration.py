@@ -3905,9 +3905,16 @@ async def _persist_external_conversation_item_unlocked(
             held_older = [*matched.skipped, *matched.uncertain]
         elif item.stable_id is not None or _is_kiro_native_session(conv):
             # A saved input still awaiting its own echo is not lost yet; it stays queued.
-            awaiting_echo, missing = await _split_saved_echo_waits(
-                conversation_store, session_id, matched.skipped
-            )
+            try:
+                awaiting_echo, missing = await _split_saved_echo_waits(
+                    conversation_store, session_id, matched.skipped
+                )
+            except Exception:
+                # The match already held every entry it touched; unhold them so a retry can match.
+                _restore_drained_inputs(
+                    session_id, [*matched.skipped, *matched.uncertain], matched.matched
+                )
+                raise
             skipped_pending = [
                 pending_inputs.classify_missing_native_record(entry) for entry in missing
             ]
