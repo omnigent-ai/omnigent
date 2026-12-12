@@ -2960,7 +2960,9 @@ class TestHermeticLaunchConnectorOptOut(unittest.TestCase):
     opt-out itself, while other filters leave connectors to the host settings.
     """
 
-    def _capture_launch_options(self, skills_filter, *, system_cli=True):
+    def _capture_launch_options(
+        self, skills_filter, *, system_cli=True, messages=({"role": "user", "content": "hi"},)
+    ):
         from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
 
         captured = {}
@@ -2997,7 +2999,7 @@ class TestHermeticLaunchConnectorOptOut(unittest.TestCase):
         async def _t():
             executor = _construct()
             with patch("omnigent.inner.claude_sdk_executor._ensure_sdk", return_value=_FakeSDK):
-                async for _ in executor.run_turn([{"role": "user", "content": "hi"}], [], ""):
+                async for _ in executor.run_turn(list(messages), [], ""):
                     pass
 
         _run(_t())
@@ -3012,6 +3014,41 @@ class TestHermeticLaunchConnectorOptOut(unittest.TestCase):
     @staticmethod
     def _launch_env(options):
         return dict(getattr(options, "env", None) or {})
+
+    _SESSION_MESSAGES = ({"role": "user", "content": "hi", "session_id": "sess-1"},)
+
+    def _custom_headers(self, skills_filter="all", *, messages=_SESSION_MESSAGES):
+        options = self._capture_launch_options(skills_filter, messages=messages)
+        return self._launch_env(options).get("ANTHROPIC_CUSTOM_HEADERS")
+
+    def test_session_id_header_sent_when_session_known(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("ANTHROPIC_CUSTOM_HEADERS", None)
+            self.assertEqual(self._custom_headers(), "Omnigent-Session-Id: sess-1")
+
+    def test_session_id_header_omitted_for_default_session(self):
+        with patch.dict(os.environ, {"ANTHROPIC_CUSTOM_HEADERS": "X-Foo: bar"}):
+            headers = self._custom_headers(messages=({"role": "user", "content": "hi"},))
+        self.assertIsNone(headers)
+
+    def test_session_id_header_keeps_inherited_headers(self):
+        with patch.dict(os.environ, {"ANTHROPIC_CUSTOM_HEADERS": "X-Foo: bar"}):
+            self.assertEqual(
+                self._custom_headers(), "X-Foo: bar\nOmnigent-Session-Id: sess-1"
+            )
+
+    def test_session_id_header_keeps_user_settings_headers_when_hermetic(self):
+        with (
+            patch.dict(os.environ, {}, clear=False),
+            patch(
+                "omnigent.inner.claude_sdk_executor._claude_user_settings_env",
+                return_value={"ANTHROPIC_CUSTOM_HEADERS": "X-Foo: bar"},
+            ),
+        ):
+            os.environ.pop("ANTHROPIC_CUSTOM_HEADERS", None)
+            self.assertEqual(
+                self._custom_headers("none"), "X-Foo: bar\nOmnigent-Session-Id: sess-1"
+            )
 
     def test_skills_none_launch_disables_claude_ai_connectors(self):
         options = self._capture_launch_options("none")

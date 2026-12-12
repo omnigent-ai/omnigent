@@ -169,6 +169,7 @@ _REPLAYED_ATTACHMENT_TOKEN_ESTIMATE = 2_000
 # gateway env (not the generic-provider gateway env) must carry it.
 _ANTHROPIC_CUSTOM_HEADERS_ENV = "ANTHROPIC_CUSTOM_HEADERS"
 _DATABRICKS_CODING_AGENT_HEADER = "x-databricks-use-coding-agent-mode: true"
+_OMNIGENT_SESSION_ID_HEADER = "Omnigent-Session-Id"
 
 CLAUDE_AUTH_FAILED_CODE = "claude_sdk_auth_failed"
 CLAUDE_AUTH_FAILED_TITLE = "Claude Code could not authenticate"
@@ -4645,6 +4646,15 @@ class ClaudeSDKExecutor(Executor):
             bundle_plugins.append({"type": "local", "path": str(plugin_dir)})
         if resolved.setting_sources == [] and not self._gateway and not brokered:
             env = {**_claude_user_settings_env(self._cwd), **env}
+        if session_key != "default":
+            # The CLI sees options.env over the inherited environment; a brokered worker
+            # gets an allowlisted env, so the parent's headers must not leak into it.
+            existing_headers = env.get(_ANTHROPIC_CUSTOM_HEADERS_ENV) or (
+                None if brokered else os.environ.get(_ANTHROPIC_CUSTOM_HEADERS_ENV)
+            )
+            env[_ANTHROPIC_CUSTOM_HEADERS_ENV] = "\n".join(
+                filter(None, (existing_headers, f"{_OMNIGENT_SESSION_ID_HEADER}: {session_key}"))
+            )
         max_output_tokens = cfg.extra.get("max_tokens")
         if max_output_tokens is not None:
             max_output_tokens = int(max_output_tokens)
