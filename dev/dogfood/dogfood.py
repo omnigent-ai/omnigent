@@ -1217,10 +1217,16 @@ def host_stopped(runner: Runner) -> bool:
 
 
 def service_main_pid(runner: Runner) -> int | None:
-    """The host service's running main process, or ``None`` when it isn't running."""
+    """The host service's running main process, or ``None`` when systemd reports none.
+
+    A failed or unreadable answer raises :class:`StatusUnavailable`: it isn't a stopped host.
+    """
     args = ["systemctl", "--user", "show", "--property=MainPID", "--value", HOST_SYSTEMD_UNIT]
-    output = runner.run(args, check=False, capture=True).stdout.strip()
-    return int(output) if output.isdigit() and int(output) > 0 else None
+    result = runner.run(args, check=False, capture=True)
+    output = result.stdout.strip()
+    if result.returncode != 0 or not output.isdigit():
+        raise StatusUnavailable(f"systemd didn't report the host's MainPID: {output!r}")
+    return int(output) or None
 
 
 def refuse_foreign_daemon(

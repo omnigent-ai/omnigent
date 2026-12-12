@@ -247,6 +247,8 @@ class FakeSystem:
         self.stop_fails: set[str] = set()
         # The daemon registry the host registered in; `host status` elsewhere can't see it.
         self.host_data_dir: str | None = None
+        # `systemctl show --property=MainPID` answers this (exit code, output) instead.
+        self.main_pid_reply: tuple[int, str] | None = None
         # Hosts started by hand in other registries: data directory -> pid.
         self.other_hosts: dict[str, int] = {}
         # Seconds a command takes on the clock; past its timeout it is killed instead.
@@ -394,7 +396,7 @@ class FakeSystem:
                 self.host_pid = self.service_pid = self.new_pid()
                 self.host_release = self.running_release()
         elif argv[0] == "systemctl" and "--property=MainPID" in argv:
-            out = f"{self.service_pid or 0}\n"
+            code, out = self.main_pid_reply or (0, f"{self.service_pid or 0}\n")
         elif argv[0] == "systemctl" and "--property=FragmentPath" in argv:
             # systemd may load the unit from elsewhere, e.g. /etc/systemd/user, whether or
             # not the per-user file exists.
@@ -491,11 +493,20 @@ def test_update_moves_both_links_and_restarts_the_installed_unit(system, tmp_pat
     assert (last_update["result"], last_update["drain_timed_out"]) == ("ok", True)
 
 
-def test_a_rollback_leaves_the_links_while_the_failed_release_still_runs(system, tmp_path):
+@pytest.mark.parametrize(
+    "main_pid_reply",
+    # systemd names the live pid; the query fails, as on a lost user bus; or it's unreadable.
+    [None, (1, ""), (0, "[not set]\n")],
+    ids=["running", "query fails", "malformed"],
+)
+def test_a_rollback_leaves_the_links_while_the_failed_release_still_runs(
+    system, tmp_path, main_pid_reply
+):
     install(system, tmp_path, "z")
     install(system, tmp_path, "a")
     system.broken.add("b" * 12)
     system.stop_fails.add("b" * 12)
+    system.main_pid_reply = main_pid_reply
 
     assert update(system, tmp_path, "b") == 1
 
