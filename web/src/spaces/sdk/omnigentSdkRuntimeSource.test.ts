@@ -1724,6 +1724,86 @@ describe("omnigent SDK runtime", () => {
       expect(second.at(-1)?.pending).toEqual(first.at(-1)?.pending);
       expect(second.at(-1)?.items).toEqual(first.at(-1)?.items);
     });
+    it("keeps a settled create that a read sent before its answer does not reflect", async () => {
+      await pushEvent({ event: "space.push", live: true });
+      client.data.collection("cards").watch((snapshot) => snapshots.push(snapshot));
+      answerEveryList([]);
+      await vi.advanceTimersByTimeAsync(0);
+
+      const first = client.data.collection("cards").create({ title: "one" });
+      answerLast("data.v1.create", { ok: true, result: { id: "card-1", version: "1", value: {} } });
+      await first;
+      await vi.advanceTimersByTimeAsync(0);
+      // The read this create's answer started is still in flight when the second create answers.
+      const staleRead = listsOf("cards").at(-1);
+      const second = client.data.collection("cards").create({ title: "two" });
+      answerLast("data.v1.create", { ok: true, result: { id: "card-2", version: "1", value: {} } });
+      await second;
+      await vi.advanceTimersByTimeAsync(0);
+      expect(snapshots.at(-1)?.items.map((item) => item.id)).toEqual(["card-1", "card-2"]);
+
+      // The earlier read lands without the second record; the second answer is reapplied over it.
+      respond(hostPort, {
+        id: staleRead?.id,
+        ok: true,
+        result: { items: [{ id: "card-1", value: {}, version: "1" }], nextCursor: null },
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(snapshots.at(-1)?.items.map((item) => item.id)).toEqual(["card-1", "card-2"]);
+    });
+
+    it("keeps a queued delete off the pending list when the create's continuation writes before it settles", async () => {
+      await pushEvent({ event: "space.push", live: true });
+      client.data.collection("cards").watch((snapshot) => snapshots.push(snapshot));
+      answerEveryList([]);
+      await vi.advanceTimersByTimeAsync(0);
+
+      const created = client.data.collection("cards").create({ title: "New" });
+      const pendingId = snapshots.at(-1)?.pending?.[0]?.id ?? "";
+      void client.data
+        .collection("cards")
+        .delete(pendingId, { ifVersion: "pending" })
+        .catch(() => undefined);
+      const continued = created.then(() => {
+        // A write from the caller's continuation emits before the create has settled.
+        void client.data
+          .collection("cards")
+          .create({ title: "Other" })
+          .catch(() => undefined);
+      });
+      answerLast("data.v1.create", { ok: true, result: { id: "card-9", version: "1", value: {} } });
+      await continued;
+      expect(snapshots.at(-1)?.pending?.map((entry) => entry.value)).toEqual([{ title: "Other" }]);
+    });
+
+    it("publishes a delete to a watch that is reconnecting", async () => {
+      await pushEvent({ event: "space.push", live: true });
+      client.data.collection("cards").watch((snapshot) => snapshots.push(snapshot));
+      answerEveryList([{ id: "a", value: {}, version: "1" }]);
+      await vi.advanceTimersByTimeAsync(0);
+
+      // A pushed change starts a read, and that read fails: the watch is reconnecting, with its records.
+      await pushEvent({
+        event: "space.changes",
+        changed: ["cards"],
+        resync: false,
+        entries: { cards: [{ id: "a", version: "2", deleted: false }] },
+      });
+      const failing = listsOf("cards").at(-1);
+      respond(hostPort, {
+        id: failing?.id,
+        ok: false,
+        error: { code: "UNAVAILABLE", message: "down" },
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(snapshots.at(-1)?.status).toBe("reconnecting");
+
+      void client.data
+        .collection("cards")
+        .delete("a", { ifVersion: "1" })
+        .catch(() => undefined);
+      expect(snapshots.at(-1)?.items).toEqual([]);
+    });
   });
 
   describe("watch", () => {

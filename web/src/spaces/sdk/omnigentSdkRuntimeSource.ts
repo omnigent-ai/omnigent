@@ -927,11 +927,9 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
   }
 
   // A queued write goes out with the server's ID and version from the write it waits for.
+  // A queued write's transport target comes from the write it waits for; its logical ID stays until settlement.
   function retargetWrite(write, answer) {
-    write.id = answer.id;
-    if (write.item) {
-      write.item = Object.assign({}, write.item, { id: answer.id });
-    }
+    write.serverId = answer.id;
     if (write.kind !== 'create') {
       write.ifVersion = answer.version;
     }
@@ -971,13 +969,21 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
   }
 
   // Dependent writes queued behind this one take the record's settled identity, however deep they sit.
-  function propagateIdentity(write, id) {
+  function propagateServerId(write, id) {
     (write.followers || []).forEach(function (follower) {
-      follower.id = id;
+      follower.serverId = id;
+      propagateServerId(follower, id);
+    });
+  }
+
+  // At settlement, the projections of the queued writes move from the temporary ID to the server's.
+  function switchIdentity(write) {
+    (write.followers || []).forEach(function (follower) {
+      follower.id = follower.serverId || follower.id;
       if (follower.item) {
-        follower.item = Object.assign({}, follower.item, { id: id });
+        follower.item = Object.assign({}, follower.item, { id: follower.id });
       }
-      propagateIdentity(follower, id);
+      switchIdentity(follower);
     });
   }
 
@@ -1007,16 +1013,18 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
         retargetWrite(follower, result);
       });
       if (result && typeof result.id === 'string') {
-        propagateIdentity(write, result.id);
+        propagateServerId(write, result.id);
       }
       if (writeChains.get(key) === write) {
         writeChains.delete(key);
       }
       done.resolve(result);
-      var settled = write.kind === 'delete' ? { kind: 'delete', id: write.id } : { kind: write.kind, id: write.kind === 'create' ? result.id : write.id, item: result, settled: true };
+      var serverTargetId = write.serverId || write.id;
+      var settled = write.kind === 'delete' ? { kind: 'delete', id: serverTargetId } : { kind: write.kind, id: write.kind === 'create' ? result.id : serverTargetId, item: result, settled: true };
       var answeredAt = ++operationSeq;
       // Watches show the answer after the caller has it, so the caller can act on it before a watch does.
       setTimeout(function () {
+        switchIdentity(write);
         settleOptimistic(name, write, settled, answeredAt);
       }, 0);
       return afterOwnWrite(name)(result);
@@ -1173,7 +1181,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
           return sendOptimistic(name, write, function () {
             return call('data.v1.replace', {
               collection: name,
-              id: write.id,
+              id: write.serverId || write.id,
               value: value,
               ifVersion: write.ifVersion,
               operationId: operationId,
@@ -1192,7 +1200,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
           return sendOptimistic(name, write, function () {
             return call('data.v1.delete', {
               collection: name,
-              id: write.id,
+              id: write.serverId || write.id,
               ifVersion: write.ifVersion,
               operationId: operationId,
             }, options, operationId);
@@ -1235,6 +1243,8 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
         var baseItems = remembered !== null ? remembered.items : [];
         // Orders write answers against reads: a read sent after an answer reflects it.
         var completedReadSent = 0;
+        // Settled answers that the last completed read may not reflect, in order.
+        var unreconciled = [];
         var pendingWrites = [];
         if (remembered !== null) {
           snapshot = { status: 'live', items: remembered.items, nextCursor: remembered.nextCursor, updatedAt: remembered.readAt, error: null, cached: true };
@@ -1334,7 +1344,17 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
               lastReadAt = Date.now();
               // Under live push the stream reconciles the watch, so it sets no safety read.
               safetyAt = pushLive ? null : lastReadAt + jittered(CHANGE_SAFETY_MS);
-              baseItems = page.items;
+              // A read sent before an answer does not reflect it, so that answer is reapplied over the page.
+              var pageItems = page.items;
+              unreconciled.forEach(function (entry) {
+                if (entry.answeredAt > sentAt) {
+                  pageItems = applyWriteToItems(pageItems, entry.settled);
+                }
+              });
+              unreconciled = unreconciled.filter(function (entry) {
+                return entry.answeredAt > sentAt;
+              });
+              baseItems = pageItems;
               snapshot = {
                 status: 'live',
                 items: page.items,
@@ -1448,7 +1468,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
           },
           // Shows the current state to the listener, when the watch is live.
           publish: function () {
-            if (active && !stopped && snapshot.status === 'live') {
+            if (active && !stopped && snapshot.status !== 'loading') {
               emit();
             }
           },
@@ -1467,6 +1487,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
                 reread = true;
               } else {
                 baseItems = applyWriteToItems(baseItems, settled);
+                unreconciled.push({ settled: settled, answeredAt: answeredAt });
               }
             }
             return reread;
