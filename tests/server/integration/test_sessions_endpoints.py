@@ -2892,14 +2892,14 @@ _EXPLORE_SUBAGENT_START = {
 }
 
 
-async def test_new_subagent_start_lists_one_page_beside_archived_children(
+async def test_new_subagent_start_lists_no_children_beside_archived_children(
     client: httpx.AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """
     A new sub-agent's start under a parent with more than a page of archived
-    children reads one page of live children; archived rows are read only when
-    the insert collides.
+    children finds no existing child without listing the parent's children;
+    archived rows are read only when the insert collides.
     """
     from omnigent.server import session_live_state
 
@@ -2931,7 +2931,7 @@ async def test_new_subagent_start_lists_one_page_beside_archived_children(
     resp = await client.post(events_url, json=_EXPLORE_SUBAGENT_START)
 
     assert resp.status_code in (200, 202), f"unexpected status {resp.status_code}: {resp.text}"
-    assert listed_pages == [False], f"listed pages (include_archived per page): {listed_pages}"
+    assert listed_pages == [], f"listed pages (include_archived per page): {listed_pages}"
 
 
 async def test_external_subagent_start_conflicts_when_the_colliding_child_vanishes(
