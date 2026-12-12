@@ -1549,7 +1549,7 @@ describe("omnigent SDK runtime", () => {
         client.data.collection("cards").watch(() => undefined);
         await answerChangeCheck(hostPort);
         await answerListReads(hostPort);
-        const actionSnapshots: OmnigentWatchSnapshot<unknown>[] = [];
+        const actionSnapshots: { status: string }[] = [];
         const progress = client.agent.watch((snapshot) => actionSnapshots.push(snapshot), {
           actionIds: ["not-an-action"],
         });
