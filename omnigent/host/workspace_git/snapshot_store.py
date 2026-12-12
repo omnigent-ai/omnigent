@@ -21,7 +21,8 @@ import tempfile
 import threading
 import time
 import uuid
-from collections import OrderedDict
+from collections import Counter, OrderedDict
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -82,6 +83,10 @@ INDEX_NAME = "working-copy.index"
 
 class StoreUnavailable(Exception):
     """This host can't keep snapshot stores: the state directory is unsafe or locked."""
+
+
+class StoresBusy(StoreUnavailable):
+    """Every store this host may keep has a capture running; one is free again soon."""
 
 
 def stores_root() -> Path:
@@ -360,6 +365,8 @@ class SnapshotStore:
     path: Path
     config_digest: str
     exclude_digest: str | None
+    # A checkout can keep this record after eviction and a rebuild at the same path.
+    retired: bool = False
 
     @property
     def index(self) -> Path:
@@ -367,6 +374,8 @@ class SnapshotStore:
 
     def intact(self) -> bool:
         """Whether the store is as the host left it; see the module docstring."""
+        if self.retired:
+            return False
         if not _real_chain(self.path.parent, self.path):
             return False
         for name in ("objects", "refs", "info", "hooks"):
@@ -393,8 +402,42 @@ class SnapshotStores:
     def __init__(self, instance: SnapshotInstance) -> None:
         self._instance = instance
         self._stores: OrderedDict[Path, SnapshotStore] = OrderedDict()
+        # Checkouts with a capture running, whose stores are never evicted.
+        self._in_use: set[Path] = set()
         # Captures of different checkouts check and drop stores from their own threads.
         self._lock = threading.Lock()
+        # Store directories taken out of ``_stores`` and still being deleted; none is made
+        # again at such a path until its deletion has finished.
+        self._removing: Counter[Path] = Counter()
+        self._removed = threading.Condition(self._lock)
+
+    @contextlib.contextmanager
+    def in_use(self, top_level: Path) -> Iterator[None]:
+        """Keep ``top_level``'s store from eviction while its capture runs."""
+        with self._lock:
+            self._in_use.add(top_level)
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._in_use.discard(top_level)
+
+    def current(self, top_level: Path) -> SnapshotStore | None:
+        """The store kept for ``top_level`` now; evicting, forgetting or remaking replaces it."""
+        with self._lock:
+            return self._stores.get(top_level)
+
+    def serves(self, top_level: Path, store: SnapshotStore) -> bool:
+        """Whether ``store`` is still the one kept for ``top_level`` and passes its check.
+
+        A record taken out is never kept again, so one still kept after its files were checked
+        was kept throughout: they weren't a store made again at its path. Run it in a thread.
+        """
+        return (
+            self.current(top_level) is store
+            and store.intact()
+            and self.current(top_level) is store
+        )
 
     def path_for(self, top_level: Path) -> Path:
         """A checkout's store, keyed by its discovered top level."""
@@ -414,6 +457,8 @@ class SnapshotStores:
         store = await asyncio.to_thread(self._usable, checkout.top_level, path, workspace)
         if store is not None:
             return store
+        if not self._room_for(checkout.top_level):
+            raise StoresBusy("Every snapshot store has a capture running")
         store = await self._create(path, checkout, deadline)
         await asyncio.to_thread(self._keep, checkout.top_level, store)
         return store
@@ -438,12 +483,30 @@ class SnapshotStores:
         self._drop(top_level)
         return None
 
+    def _room_for(self, top_level: Path) -> bool:
+        """Whether a store for ``top_level`` fits: under the limit, or an idle one can go."""
+        with self._lock:
+            others = [kept for kept in self._stores if kept != top_level]
+            return len(others) < MAX_STORES or any(kept not in self._in_use for kept in others)
+
     def _keep(self, top_level: Path, store: SnapshotStore) -> None:
         with self._lock:
             self._stores[top_level] = store
-            oldest = list(self._stores)[: max(0, len(self._stores) - MAX_STORES)]
-        for dropped in oldest:
-            self._drop(dropped)
+            excess = max(0, len(self._stores) - MAX_STORES)
+            # The least recently used first, never one with a capture running. Each is taken
+            # out while the lock is held, so a capture starting next can't be handed it.
+            idle = [
+                kept for kept in self._stores if kept not in self._in_use and kept != top_level
+            ]
+            evicted = [self._claim(kept) for kept in idle[:excess]]
+            full = len(evicted) < excess
+            if full:
+                # Another checkout took the last place meanwhile: the limit holds.
+                evicted.append(self._claim(top_level))
+        for path in evicted:
+            self._remove_claimed(path)
+        if full:
+            raise StoresBusy("Every snapshot store has a capture running")
 
     async def forget(self, top_level: Path) -> None:
         """Delete a checkout's store, e.g. after it was found changed."""
@@ -451,13 +514,37 @@ class SnapshotStores:
 
     def _drop(self, top_level: Path) -> None:
         with self._lock:
-            store = self._stores.pop(top_level, None)
-        _remove_tree(store.path if store is not None else self.path_for(top_level))
+            path = self._claim(top_level)
+        self._remove_claimed(path)
+
+    def _claim(self, top_level: Path) -> Path:
+        """Take ``top_level``'s store out for deletion; the caller holds the lock."""
+        store = self._stores.pop(top_level, None)
+        if store is not None:
+            store.retired = True
+        path = store.path if store is not None else self.path_for(top_level)
+        self._removing[path] += 1
+        return path
+
+    def _remove_claimed(self, path: Path) -> None:
+        try:
+            _remove_tree(path)
+        finally:
+            with self._lock:
+                self._removing[path] -= 1
+                if not self._removing[path]:
+                    del self._removing[path]
+                self._removed.notify_all()
+
+    def _wait_until_removed(self, path: Path) -> None:
+        with self._lock:
+            self._removed.wait_for(lambda: path not in self._removing)
 
     async def _create(
         self, path: Path, checkout: GitRepository, deadline: Deadline
     ) -> SnapshotStore:
         object_format = await _object_format(checkout, deadline)
+        await asyncio.to_thread(self._wait_until_removed, path)
         await asyncio.to_thread(_remove_tree, path)
         await init_bare_store(path, deadline, object_format)
         settings = await _copied_settings(checkout, deadline)

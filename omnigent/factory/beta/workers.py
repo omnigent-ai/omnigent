@@ -19,7 +19,11 @@ from dataclasses import dataclass
 from functools import partial
 from typing import Any
 
+from sqlalchemy.exc import SQLAlchemyError
+
 from omnigent.db.db_models import DEFAULT_WORKSPACE_ID, workspace_scope
+from omnigent.db.envelope import EnvelopeCipherUnavailableError
+from omnigent.errors import OmnigentError
 from omnigent.factory.background import BackgroundScopeUnavailableError, background_scope
 from omnigent.factory.beta import store as beta_store
 from omnigent.factory.beta.cleanup import delete_project_batch
@@ -195,9 +199,14 @@ def run_purge(
 
 
 def _delete_project_in_scope(
-    store: SqlAlchemyBetaFactoryStore, workspace: int, project: str
+    store: SqlAlchemyBetaFactoryStore,
+    workspace: int,
+    project: str,
+    before_delete: Callable[[str], None] | None = None,
 ) -> int:
     with background_scope(workspace):
+        if before_delete is not None:
+            before_delete(project)
         return delete_project_batch(store, project)
 
 
@@ -205,6 +214,7 @@ def run_sweep(
     store: SqlAlchemyBetaFactoryStore,
     *,
     holder: str,
+    before_delete: Callable[[str], None] | None = None,
     pacing: Pacing = DEFAULT_PACING,
     monotonic: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
@@ -257,11 +267,36 @@ def run_sweep(
                 if workspace in unavailable_workspaces:
                     continue
                 try:
-                    while run.batch(partial(_delete_project_in_scope, store, workspace, project)):
-                        pass
+                    prepare = before_delete
+                    while run.batch(
+                        partial(_delete_project_in_scope, store, workspace, project, prepare)
+                    ):
+                        # Prepare only the first batch; later batches have the same managers.
+                        prepare = None
+                except OmnigentError as error:
+                    _logger.warning(
+                        "Skipping beta cleanup for project %s in workspace %d (%s)",
+                        project,
+                        workspace,
+                        error.code,
+                    )
+                except SQLAlchemyError as error:
+                    _logger.warning(
+                        "Skipping beta cleanup for project %s in workspace %d (%s)",
+                        project,
+                        workspace,
+                        type(error).__name__,
+                    )
                 except BackgroundScopeUnavailableError:
                     unavailable_workspaces.add(workspace)
                     _logger.warning("Background principal unavailable in workspace %d", workspace)
+                except EnvelopeCipherUnavailableError:
+                    _logger.warning(
+                        "Skipping beta cleanup for project %s in workspace %d "
+                        "while the cipher is unavailable",
+                        project,
+                        workspace,
+                    )
             if run.stopped:
                 break
             state["cursor"] = cursor

@@ -12,28 +12,34 @@ retain configuration, fault injection and behavioral assertions.
 | Trusted fixture with Python tools, custom policies, or host paths | `operator_agent_store`, `post_operator_session` in [operator_agents.py](operator_agents.py) | [Image result policies](../integration/test_mcp_image_http_round_trip.py) |
 | Browser-suite session for an explicit identity | `create_user_session` in [_multi_user_server.py](../e2e_ui/collaboration/_multi_user_server.py) | [Default-public sessions](../e2e_ui/collaboration/test_default_public_sessions.py) |
 | Isolated local server | `isolated_local_server` in [live_server.py](live_server.py) | [Multi-user server](../e2e_ui/collaboration/_multi_user_server.py) |
+| Server CPU per operation from `/proc` (process tree, net of idle), with budget asserts gated on `OMNIGENT_CPU_BUDGETS=1` | `measure_cpu`, `idle_cpu_rate`, `process_tree_cpu_s`, `server_pid`, `requires_cpu_budgets` in [cpu_budget.py](cpu_budget.py) | [Streaming GC CPU](../e2e/test_streaming_server_gc_cpu_e2e.py), [host startup scan CPU](../e2e/test_host_startup_scan_server_cpu_e2e.py) |
 | Read the spans a real process exports over OTLP/HTTP, per trace; `exporter_env` points a server at it and `traced_request` returns one request's spans | `OtlpTraceCollector` in [otlp.py](otlp.py) | [Session open query cost](../e2e/test_session_open_pending_prompt_queries_e2e.py), [policy check query cost](../e2e/test_policy_evaluate_spawn_tree_queries_e2e.py), [caller trace](../e2e/omnigent/test_run_omnigent_joins_callers_trace.py) |
 | Create sub-agent sessions under a parent over the sessions API | `create_sub_agent_sessions` in [session.py](session.py) | [Policy check query cost](../e2e/test_policy_evaluate_spawn_tree_queries_e2e.py) |
 | Frame a Connect streaming request and read its end-of-stream error code, over raw HTTP | `connect_frame`, `end_of_stream_code` in [connect_stream.py](connect_stream.py) | [Undeclared methods](../host/test_workspace_methods_not_served.py), [direct socket](../host/test_workspace_pull_requests.py) |
 | Trusted local HTTPS for a fake upstream | `enable_https` in [https_server.py](https_server.py) | [Native agy gateway](../e2e_ui/shells/test_antigravity_gateway_setup.py) |
+| github.com attachment images for a child process, redirected to GitHub's user-asset bucket, through a recording HTTPS proxy | `github_attachments`, `attachment_url` in [github_attachments.py](github_attachments.py) | [PR description image](../e2e_ui/github/test_new_pull_request_page.py) |
 | Isolated CA for egress relay tests | `prepare_isolated_egress_ca` in [egress_ca.py](egress_ca.py) | [Claude worker containment](../inner/test_claude_worker_containment.py) |
 | Stop a child: SIGTERM, then SIGKILL after a timeout, then reap it | `terminate_process` in [live_server.py](live_server.py) | [Server/runner lifecycle](server_runner.py), [bridge MCP tools](../harnesses/claude_native/test_claude_native_bridge.py) |
+| Isolate native bridge cleanup in-process or give bridge subprocesses a short private `TMPDIR` with automatic cleanup | `isolate_native_bridge_roots`, `isolated_subprocess_bridge_root` in [native_bridge.py](native_bridge.py) | [Session bridge cleanup](../runner/test_delete_session_bridge_cleanup.py), [bridge MCP tools](../harnesses/claude_native/test_claude_native_bridge.py) |
 | Port held until its process binds it | `reserve_port` in [live_server.py](live_server.py) | [Resilience lab](../e2e/resilience/lab/lab.py) |
 | A Factory-enabled project with coordinated file lifecycle, file store and local artifact store, and a pending upload | `file_lifecycle_project`, `register_file` in [factory_files.py](factory_files.py) | [File lifecycle](../factory/test_file_lifecycle.py), [cross-backend coordination](../stores/test_factory_file_coordination.py) |
 | Record SQL from a shared database or explicit independent engines, e.g. to prove a gated-off path runs none | `recorded_statements` in [statements.py](statements.py) | [Factory route gate](../server/routes/test_factory_routes.py), [Factory tools and hooks](../server/test_factory_tools_and_hooks.py) |
 | Receive a TestClient WebSocket JSON frame before an absolute deadline | `receive_json_before` in [websocket.py](websocket.py) | [Session updates](../server/routes/test_session_updates_ws.py) |
+| Fake viewer socket for the Chrome browser bridge, and its frames | `FakeChromeBrowserViewer`, `decode_viewer_frame` in [chrome_browser.py](chrome_browser.py) | [Runner bridge](../runner/test_chrome_browser.py) |
 | Poll a condition until it holds, sync or async | `poll_until`, `poll_until_async` in [polling.py](polling.py) | [Approval card](../e2e_ui/approvals/test_approval_card.py), [start session](../e2e_ui/start_session/test_start_session.py) |
 | Wait on a runner `TerminalInstance` screen, failing with the last screen | `wait_for_terminal_screen` in [polling.py](polling.py) | [Real Claude hidden prompt](../e2e/test_claude_native_hidden_prompt_e2e.py), [billing notice](../e2e/test_claude_native_billing_notice_e2e.py) |
 | Expand a `managed-mcp.json` entry's `${VAR}` / `${VAR:-default}` values as Claude Code does | `expand_entry_value` in [managed_mcp.py](managed_mcp.py) | [Managed relay entry](../inner/test_claude_sdk_executor.py), [native relay env](../harnesses/claude_native/test_claude_native.py) |
 | JSON-RPC lines with a stdio subprocess, each read bounded by a deadline even mid-line (POSIX) | `write_json_line`, `read_json_line` in [stdio_jsonrpc.py](stdio_jsonrpc.py) | [Bridge MCP tools](../harnesses/claude_native/test_claude_native_bridge.py), [managed relay entry](../inner/test_claude_sdk_executor.py) |
 | Wait on a pexpect child's rendered terminal screen, not raw PTY bytes | `TerminalScreen` in [terminal_screen.py](terminal_screen.py); attach right after spawning | [REPL Ctrl+R search](../e2e/omnigent/test_repl_ctrl_r_search.py) |
-| Server and runner lifecycle | `server_runner` in [server_runner.py](server_runner.py) | [Runner shutdown](../e2e/test_runner_shutdown_mcp_notify_hang_e2e.py) |
+| Server and runner lifecycle with a parent-owned listening socket | `server_runner` in [server_runner.py](server_runner.py) | [Runner shutdown](../e2e/test_runner_shutdown_mcp_notify_hang_e2e.py) |
+| Assert a real server keeps answering (REST GET or sessions-updates watch round trip) while a heavy operation runs, e.g. an event-loop regression; pair with a slow-database bootstrap fault | `ResponsivenessProbe`, `rest_probe`, `session_updates_probe`, `assert_responsive` in [loop_responsiveness.py](loop_responsiveness.py) | [Slow session delete](../e2e/test_session_delete_keeps_server_responsive_e2e.py) |
 | Real host with isolated identity/home | `isolated_host` in [host.py](host.py) | [Host reconnect](../e2e/test_host_transient_404_restart.py) |
 | Per-user page, sync or async | `user_page`, `async_user_page` in [browser.py](browser.py) | [Permissions](../e2e_ui/collaboration/test_permissions_modal.py), [async readiness](../e2e_ui/chat/test_credentialless_host_harness_readiness.py) |
 | Runner-bound Claude SDK session on the browser suite's mock model | `create_claude_sdk_session` in [_claude_sdk_session.py](../e2e_ui/_claude_sdk_session.py), with caller-owned runner id and agent-name prefix | [Title instructions setting](../e2e_ui/sessions/test_session_title_instructions_setting.py), [terminated CLI recovery](../e2e_ui/chat/test_claude_sdk_terminated_cli_recovery.py) |
 | Flagged QuickPick ⌘K palette: flag on, run a command | `enable_quick_pick_palette`, `run_palette_command` in [_quick_pick_palette.py](../e2e_ui/_quick_pick_palette.py), with caller-owned query and expected option | [QuickPick palette](../e2e_ui/sessions/test_quick_pick_palette.py), [automation commands](../e2e_ui/scheduled/test_quick_pick_automation_commands.py) |
 | Native-wrapper session | `create_native_session` in [native_session.py](native_session.py) | [Native workspace](../e2e_ui/messages/test_native_codex_workspace_cwd.py) |
 | Local Codex marketplace/plugin install | `install_codex_plugin` in [codex_plugins.py](codex_plugins.py), with caller-owned home/workspace and names | [Plugin catalog](../harnesses/codex_native/test_skill_discovery.py), [both composers](../e2e_ui/chat/test_codex_plugin_skills.py) |
+| Claude transcript records around a compaction that kept a request and tool pair outside its summary | `retained_compaction_transcript`, `claude_record` in [claude_compaction.py](claude_compaction.py) | [Compaction snapshot](../harnesses/claude_native/test_claude_native_compaction_snapshot.py), [session import](../test_session_import.py) |
 | Provider resolution without the developer's config, overlay or ambient credentials | `isolate_provider_resolution` in [providers.py](providers.py) | [Host model options](../host/test_connect.py) |
 | Whether the mock LLM server answers `/stats` yet, for a readiness loop | `mock_llm_answers` in [mock_llm.py](mock_llm.py) | [Process e2e fixture](../e2e/conftest.py), [browser e2e fixture](../e2e_ui/conftest.py) |
 | Tool names from captured mock-provider requests | `advertised_tool_names` in [mock_llm.py](mock_llm.py) | [MCP enablement](../e2e/test_mcp_disabled_servers.py), [sidecar allow-list](../e2e_ui/chat/test_sidecar_mcp_allowlist.py) |
@@ -41,6 +47,7 @@ retain configuration, fault injection and behavioral assertions.
 | A tool call's result text from captured mock-provider requests | `captured_tool_result` in [mock_llm.py](mock_llm.py) | [Nested-agent permission mode](../e2e/test_nested_agent_permission_mode_e2e.py) |
 | Hermetic stdio ACP agent process | `FAKE_ACP_AGENT_SCRIPT`, `FAKE_ACP_AGENT_REPLY` in [acp_agent.py](acp_agent.py) | [Files tab survives an ACP reply](../e2e_ui/files/test_files_tab_survives_acp_reply.py) |
 | Codex home with rollouts, `history_base` lineage and thread store | `CodexRollout`, `write_codex_thread_store` in [codex_rollout.py](codex_rollout.py) | [Codex import history](../e2e/test_host_import_codex_history_e2e.py) |
+| Instructions and cycles every thread of another process (e.g. a server) retires around a callable, via `perf_event_open`, with the reason when it can't count | `count_process`, `instruction_counting_unavailable` in [instruction_count.py](instruction_count.py) | [Host startup scan CPU](../e2e/test_host_startup_scan_server_cpu_e2e.py) |
 
 ## Session inputs stay explicit
 
@@ -122,6 +129,11 @@ Environment overrides accept `None` to remove inherited variables. Caller
 provider settings, faults, command entry points and compatibility requirements
 must survive migration. Do not start an extra stack when a nearby fixture already
 provides the required one. Inspect function contracts before extending an API.
+
+On POSIX, unpinned servers inherit a listening socket held by the parent through
+startup. Restarts reserve the same port again without keeping a parent listener
+open during server downtime. Pinned compatibility interpreters and Windows keep
+their existing bind-by-port launch path.
 
 ## Own user contexts, borrow the browser
 

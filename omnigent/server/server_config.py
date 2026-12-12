@@ -300,6 +300,18 @@ def image_compression_concurrency() -> int:
     return _config_positive_int("image_compression_concurrency", MAX_IMAGE_COMPRESSION_CONCURRENCY)
 
 
+def terminal_file_upload_concurrency() -> int:
+    """Max files sent to terminals that one server process holds in memory at once.
+
+    At the 10 MB per-file cap each holds about 61 MB at its peak: the file, its
+    base64 body, and the tunnel frame's JSON. At the default of 2 that is about
+    120 MB per process; multiply by workers and replicas. A session and a user
+    each hold at most one. Config key
+    ``terminal_file_upload_concurrency``; defaults to 2.
+    """
+    return _config_positive_int("terminal_file_upload_concurrency", 2)
+
+
 def filesystem_attachment_upload_limit() -> int:
     """Max byte size of a single filesystem attachment.
 

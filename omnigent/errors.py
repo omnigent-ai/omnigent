@@ -663,11 +663,13 @@ class WrongReplicaError(OmnigentError):
     :param host_id: The host whose tunnel serves the request, e.g.
         ``"a1b2c3d4..."``. Stored in the bare-hex form the host dials with,
         since ingress routes on the literal key.
+    :param replay_safe: Whether this refusal is certified to precede every write.
     """
 
-    def __init__(self, message: str, *, host_id: str) -> None:
+    def __init__(self, message: str, *, host_id: str, replay_safe: bool = False) -> None:
         super().__init__(message, code=ErrorCode.WRONG_REPLICA)
         self.host_id = normalize_uuid(host_id)
+        self.replay_safe = replay_safe
 
 
 # Full-enumeration attempts before a persistently stale cursor propagates.

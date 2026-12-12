@@ -2319,8 +2319,13 @@ def test_direct_and_background_switch_sites_share_one_invalidation_routine() -> 
     assert "_invalidate_session_agent_state(" in sync_body
 
 
-async def _resolves_after_each_turn(conv: str, revisions: tuple[str | None, ...]) -> list[int]:
-    """Send one turn per revision (``None`` sends none); return the resolve count after each."""
+async def _resolves_after_each_turn(
+    conv: str, revisions: tuple[str | dict[str, Any] | None, ...]
+) -> list[int]:
+    """Send one turn per revision (``None`` sends none); return the resolve count after each.
+
+    A dict is posted as a session initialization body instead of a turn.
+    """
     resolved: list[str] = []
 
     async def _spec_resolver(agent_id: str, session_id: str | None = None) -> AgentSpec:
@@ -2343,6 +2348,11 @@ async def _resolves_after_each_turn(conv: str, revisions: tuple[str | None, ...]
     calls_after: list[int] = []
     async with _runner_test_client(app) as http:
         for revision in revisions:
+            if isinstance(revision, dict):
+                response = await http.post("/v1/sessions", json=revision)
+                assert response.status_code in (200, 201), response.text
+                calls_after.append(len(resolved))
+                continue
             body: dict[str, Any] = {
                 "type": "message",
                 "role": "user",
@@ -2357,6 +2367,76 @@ async def _resolves_after_each_turn(conv: str, revisions: tuple[str | None, ...]
             await _await_bg_turn_task(conv)
             calls_after.append(len(resolved))
     return calls_after
+
+
+def _init_body(conv: str, agent_revision: str | None) -> dict[str, Any]:
+    """A session initialization body; ``None`` is a server that sends no revision."""
+    from omnigent.entities import Conversation
+    from omnigent.runner.session_init_protocol import build_runner_session_init_payload
+
+    return build_runner_session_init_payload(
+        Conversation(
+            id=conv, created_at=1, updated_at=1, root_conversation_id=conv, agent_id="ag_orion"
+        ),
+        server_version="t",
+        agent_revision=agent_revision,
+    )
+
+
+@pytest.mark.asyncio
+async def test_the_first_turn_keeps_the_spec_init_loaded_for_the_same_revision() -> None:
+    """Init records the revision its spec was loaded for, so only a change rebuilds it."""
+    conv = "conv_init_revision_kept"
+    init, same_revision, new_revision = await _resolves_after_each_turn(
+        conv, (_init_body(conv, "ag_orion/aaa"), "ag_orion/aaa", "ag_orion/bbb")
+    )
+    assert init > 0
+    assert same_revision == init, "the first turn must reuse the spec init loaded"
+    assert new_revision > same_revision, "a later change must still resolve the spec again"
+
+
+@pytest.mark.asyncio
+async def test_the_first_turn_rebuilds_the_init_spec_for_a_different_revision() -> None:
+    """A change between init and the first turn is not masked by init's revision."""
+    conv = "conv_init_revision_changed"
+    init, changed = await _resolves_after_each_turn(
+        conv, (_init_body(conv, "ag_orion/aaa"), "ag_orion/bbb")
+    )
+    assert changed > init
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("legacy_body", [False, True], ids=["envelope", "ids-only"])
+async def test_init_from_a_server_without_a_revision_rebuilds_on_the_first_turn(
+    legacy_body: bool,
+) -> None:
+    """An older server sends no revision at init, so the first stamped turn rebuilds."""
+    conv = f"conv_init_no_revision_{legacy_body}"
+    body = _init_body(conv, None)
+    assert "agent_revision" not in body["session_init"]
+    if legacy_body:
+        del body["session_init"]
+    init, stamped, same_revision = await _resolves_after_each_turn(
+        conv, (body, "ag_orion/aaa", "ag_orion/aaa")
+    )
+    assert stamped > init
+    assert same_revision == stamped
+
+
+@pytest.mark.asyncio
+async def test_a_later_init_does_not_adopt_a_revision_for_caches_a_turn_built() -> None:
+    """Re-initializing refreshes only the spec, so the turn's own check must still run."""
+    conv = "conv_reinit_revision"
+    unstamped, _reinit, stamped = await _resolves_after_each_turn(
+        conv, (None, _init_body(conv, "ag_orion/bbb"), "ag_orion/bbb")
+    )
+    assert unstamped > 0
+    assert stamped > _reinit, "a spec cached without a revision is still rebuilt"
+    conv = "conv_reinit_revision_recorded"
+    _recorded, _reinit, changed = await _resolves_after_each_turn(
+        conv, ("ag_orion/aaa", _init_body(conv, "ag_orion/bbb"), "ag_orion/bbb")
+    )
+    assert changed > _reinit, "a re-init must not hide a change from the next turn"
 
 
 @pytest.mark.asyncio
@@ -10852,6 +10932,12 @@ async def test_sys_session_get_info_projects_metadata_and_runner_connectivity(
                     "total_cost_usd": 1.25,
                     "usage_by_model": {"example-model": {"input_tokens": 12, "output_tokens": 4}},
                     "pending_elicitations": [{"id": "el_1"}, {"id": "el_2"}],
+                    "pending_inputs": [
+                        {"pending_id": "pending_handoff", "content": [{"text": "private task"}]}
+                    ],
+                    "failed_inputs": [
+                        {"pending_id": "pending_failed", "content": [{"text": "private failure"}]}
+                    ],
                 },
             )
         if request.method == "GET" and request.url.path == "/v1/runners/runner_1/status":
@@ -10907,10 +10993,51 @@ async def test_sys_session_get_info_projects_metadata_and_runner_connectivity(
     # blocked session is waiting on.
     assert info["pending_elicitation_count"] == 2
     assert info["pending_elicitations"] == [{"id": "el_1"}, {"id": "el_2"}]
+    # A running session can still have an unconsumed handoff. Expose its receipt,
+    # without copying pending or failed message content into metadata.
+    assert info["pending_input_ids"] == ["pending_handoff"]
+    assert info["failed_input_ids"] == ["pending_failed"]
+    assert info["pending_input_ids_truncated"] is False
+    assert info["failed_input_ids_truncated"] is False
+    assert "private task" not in output and "private failure" not in output
+    assert "pending_inputs" not in info and "failed_inputs" not in info
     # Metadata-only: the full transcript and usage totals are never embedded.
     assert "items" not in info
     assert "total_cost_usd" not in info
     assert "usage_by_model" not in info
+
+
+@pytest.mark.parametrize(
+    ("inputs", "expected"),
+    [
+        pytest.param(None, None, id="older-server"),
+        pytest.param([], [], id="no-pending-inputs"),
+        pytest.param({}, None, id="invalid-list"),
+        pytest.param([{"pending_id": "pending_valid"}, {}], None, id="incomplete-evidence"),
+        pytest.param([{"pending_id": 1}], None, id="invalid-id"),
+        pytest.param([{"pending_id": ""}], None, id="empty-id"),
+        pytest.param([None], None, id="invalid-entry"),
+        pytest.param([{"pending_id": "x" * 129}], None, id="oversized-id"),
+    ],
+)
+def test_session_input_ids_preserves_unknown_evidence(
+    inputs: object, expected: list[str] | None
+) -> None:
+    """Missing or malformed receipts must not look like a known empty pending queue."""
+    from omnigent.runner.tool_dispatch import _session_input_ids
+
+    assert _session_input_ids(inputs) == (expected, False)
+
+
+def test_session_input_ids_caps_receipts_and_reports_truncation() -> None:
+    """Long failure history stays bounded, with omitted evidence clearly marked."""
+    from omnigent.runner.tool_dispatch import _session_input_ids
+    from omnigent.stores.conversation_store import MAX_PENDING_INPUTS
+
+    inputs = [{"pending_id": f"pending_{index}"} for index in range(MAX_PENDING_INPUTS + 1)]
+    identifiers, truncated = _session_input_ids(inputs)
+    assert identifiers == [f"pending_{index}" for index in range(MAX_PENDING_INPUTS)]
+    assert truncated is True
 
 
 @pytest.mark.asyncio
@@ -16152,6 +16279,71 @@ async def test_shared_agent_selections_are_isolated_and_revision_recovers_missed
     first, second, first_again, updated, second_again = resolve_counts
     assert first > 0 and second > first
     assert first_again == second and updated > first_again and second_again == updated
+
+
+@pytest.mark.asyncio
+async def test_a_session_start_saying_host_chrome_is_off_stops_its_watches_then(monkeypatch):
+    """The envelope's off answer stops idle watches and an action setting up, at once."""
+    from omnigent.entities import Conversation
+    from omnigent.runner import chrome_browser_agent_watch
+    from omnigent.runner.session_init_protocol import build_runner_session_init_payload
+
+    closed: list[str] = []
+
+    class _IdleWatch:
+        ended = False
+        in_use = False
+
+        def retire(self) -> None:
+            self.ended = True
+
+        async def close(self) -> None:
+            closed.append("page-1")
+
+    monkeypatch.setattr(chrome_browser_agent_watch, "_watches", {"page-1": _IdleWatch()})
+    # Another session's first action was admitted and is still setting up.
+    admitted = chrome_browser_agent_watch.watch_generation()
+    sid = "conv_host_chrome_off"
+
+    async def resolver(agent_id, session_id=None):
+        return AgentSpec(spec_version=1, name="host-chrome-off")
+
+    app = create_runner_app(
+        process_manager=cast(
+            HarnessProcessManager, _FakeProcessManager(_RecordingHarnessClient([]))
+        ),
+        spec_resolver=resolver,
+        server_client=NullServerClient(),
+    )
+    conv = Conversation(
+        id=sid,
+        agent_id="ag_host_chrome_off",
+        runner_id="runner_test",
+        created_at=0,
+        updated_at=0,
+        root_conversation_id=sid,
+    )
+    payload = build_runner_session_init_payload(
+        conv, server_version="t", chrome_browser_agent_tools=False
+    )
+    async with _runner_test_client(app) as http:
+        response = await http.post("/v1/sessions", json=payload)
+        assert response.status_code in (200, 201), response.text
+
+    assert closed == ["page-1"]
+    assert not chrome_browser_agent_watch.has_tab_watches()
+
+    async def never_connect(url: str) -> Any:
+        raise AssertionError("the admitted action opened a watch")
+
+    with pytest.raises(chrome_browser_agent_watch.WatchesStopped):
+        await chrome_browser_agent_watch.ensure_tab_watch(
+            "page-2",
+            "ws://127.0.0.1:9/devtools/browser",
+            connect=never_connect,
+            on_end=lambda _target: None,
+            admitted=admitted,
+        )
 
 
 @pytest.mark.asyncio

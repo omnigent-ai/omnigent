@@ -57,7 +57,7 @@ function describe(state: SessionState, inSidebar: boolean): Visual {
               "border-transparent",
               inSidebar
                 ? "bg-[var(--sidebar-active)] text-[var(--sidebar-active-foreground)]"
-                : "bg-warning/15 text-warning",
+                : "bg-warning/15 text-[#8f5c0a] dark:text-warning",
             )}
           >
             {label}

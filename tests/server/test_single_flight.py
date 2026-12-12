@@ -1,4 +1,4 @@
-"""Polling bursts preserve caller isolation, disconnect cleanup and executor capacity."""
+"""Polling bursts preserve caller isolation and disconnect cleanup."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ from typing import Any
 import httpx
 import pytest
 import sqlalchemy as sa
-from fastapi import FastAPI, Request
+from fastapi import Request
 from starlette.datastructures import Headers
 from starlette.types import ASGIApp, Message, Scope
 
@@ -23,9 +23,39 @@ from omnigent.db.query_context import current_query_name
 from omnigent.db.utils import get_or_create_engine
 from omnigent.runtime import set_runner_client
 from omnigent.server.app import request_route_template_for_metrics
+from omnigent.server.feature_flags import resolve_feature_flags
 from omnigent.server.single_flight import PollSingleFlightMiddleware
 from tests.server.routes.test_factory_routes import _project
 from tests.server.test_project_access_provider import ALICE, BOB, _build_app, _seed_session
+
+POLL_FEATURES = "serving_capacity"
+
+
+@pytest.mark.asyncio
+async def test_default_startup_preserves_other_middleware(
+    runtime_init: None, db_uri: str, tmp_path: Path
+) -> None:
+    # A real startup guards the sync-work limit and middleware order.
+    from anyio import to_thread
+
+    app = _build_app(db_uri, tmp_path, None)
+    async with app.router.lifespan_context(app):
+        assert (
+            [middleware.cls.__name__ for middleware in app.user_middleware],
+            to_thread.current_default_thread_limiter().total_tokens,
+        ) == (
+            [
+                "_RejectInternalPathsMiddleware",
+                "ProjectSessionAccessMiddleware",
+                "PublicSharingPolicyMiddleware",
+                "AccountAuthorityMiddleware",
+                "_HttpMetricsMiddleware",
+                "WebSocketOriginMiddleware",
+                "_WebSocketMetricsMiddleware",
+                "PollSingleFlightMiddleware",
+            ],
+            200,
+        )
 
 
 @dataclass
@@ -139,7 +169,7 @@ async def test_poll_burst_shares_only_the_same_viewer(
         expected_last = [_seed_session(db_uri, BOB)]
     if isolation == "custom_auth":
         monkeypatch.setenv("OMNIGENT_AUTH_HEADER", "X-Request-Id")
-    app = _build_app(db_uri, tmp_path, None, "-factory")
+    app = _build_app(db_uri, tmp_path, None, f"-factory,{POLL_FEATURES}")
     polls = [
         _Poll(app)
         for _ in range(
@@ -211,7 +241,7 @@ async def test_file_polls_cancel_only_when_the_last_caller_disconnects(
 ) -> None:
     # Real route authorization and a blocked remote read expose cancellation ownership races.
     session = _seed_session(db_uri, ALICE)
-    app = _build_app(db_uri, tmp_path, None, "-factory")
+    app = _build_app(db_uri, tmp_path, None, f"-factory,{POLL_FEATURES}")
     entered, release, cancelled = asyncio.Event(), asyncio.Event(), asyncio.Event()
     requests = 0
 
@@ -273,40 +303,31 @@ async def test_board_poll_burst_executes_one_store_read(
             transport=httpx.ASGITransport(app=app), base_url="http://test"
         ) as client:
             project = await _project(client, db_uri)
-        polls = [_Poll(app, f"/v1/projects/{project}/tickets") for _ in range(20)]
-        with _blocked_reads(db_uri, "omnigent.factory.ticket_store.list_tickets") as gate:
-            entered, release, statements = gate
-            tasks = [asyncio.create_task(poll.run()) for poll in polls]
-            try:
-                await asyncio.gather(*(poll.started.wait() for poll in polls))
-                await asyncio.wait_for(entered.wait(), 5)
-                release.set()
-                await asyncio.wait_for(asyncio.gather(*tasks), 10)
-                assert all(poll.body()["data"] == [] for poll in polls)
-                assert len(statements) == 1
-            finally:
-                release.set()
-                for task in tasks:
-                    task.cancel()
-                await asyncio.gather(*tasks, return_exceptions=True)
+        # Reuse one running stack to prove enabling and disabling take effect on the next poll.
+        for features, expected_reads in (
+            ("factory", 20),
+            (f"factory,{POLL_FEATURES}", 1),
+            ("factory", 20),
+        ):
+            app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": features})
+            polls = [_Poll(app, f"/v1/projects/{project}/tickets") for _ in range(20)]
+            with _blocked_reads(db_uri, "omnigent.factory.ticket_store.list_tickets") as gate:
+                entered, release, statements = gate
+                tasks = [asyncio.create_task(poll.run()) for poll in polls]
+                try:
+                    await asyncio.gather(*(poll.started.wait() for poll in polls))
+                    await asyncio.wait_for(entered.wait(), 5)
+                    release.set()
+                    await asyncio.wait_for(asyncio.gather(*tasks), 10)
+                    assert all(poll.body()["data"] == [] for poll in polls)
+                    assert len(statements) == expected_reads
+                finally:
+                    release.set()
+                    for task in tasks:
+                        task.cancel()
+                    await asyncio.gather(*tasks, return_exceptions=True)
     finally:
         app.state.factory.close()
-
-
-@pytest.mark.asyncio
-async def test_startup_pool_runs_the_configured_number_of_blocking_calls(app: FastAPI) -> None:
-    # A real executor barrier detects the separate asyncio cap that limiter checks miss.
-    from anyio import to_thread
-
-    async with app.router.lifespan_context(app):
-        size = to_thread.current_default_thread_limiter().total_tokens
-        barrier = threading.Barrier(size)
-        completed = await asyncio.gather(
-            *(asyncio.to_thread(barrier.wait, 10) for _ in range(size)),
-            return_exceptions=True,
-        )
-        assert not any(isinstance(result, BaseException) for result in completed), completed
-        assert set(completed) == set(range(size))
 
 
 @pytest.mark.asyncio

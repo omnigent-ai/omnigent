@@ -21,6 +21,7 @@ import pytest
 from fastapi import FastAPI, Request
 from PIL import Image
 
+from omnigent.db.utils import get_or_create_engine
 from omnigent.native.native_coding_agents import (
     ANTIGRAVITY_NATIVE_AGENT_NAME,
     QWEN_NATIVE_AGENT_NAME,
@@ -32,6 +33,8 @@ from omnigent.server.seeded_agents import SEEDED_AGENTS_ENV
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from tests._helpers.statements import recorded_statements
+from tests.server.test_session_read_checkout_budget import meter_engine
 
 
 @pytest.mark.asyncio
@@ -247,6 +250,7 @@ def _build_liveness_app(
 async def test_health_batch_reports_strict_runner_and_host_liveness(
     db_uri: str,
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """
     ``GET /health?session_ids=`` reports the strict 4-state liveness
@@ -306,7 +310,16 @@ async def test_health_batch_reports_strict_runner_and_host_liveness(
     )
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
-        resp = await c.get(f"/health?session_ids={ids}")
+        # Guard pool round trips that response-only liveness checks cannot detect.
+        with (
+            meter_engine(get_or_create_engine(db_uri), monkeypatch) as meter,
+            recorded_statements(db_uri) as statements,
+        ):
+            resp = await c.get(f"/health?session_ids={ids}")
+        selects = [sql for sql in statements if sql.lstrip().upper().startswith("SELECT")]
+        print(f"health: {len(selects)} SELECTs, {meter.checkouts} checkouts")
+        assert meter.checkouts == 1, (len(selects), meter.checkouts)
+        assert len(selects) == 3
 
     assert resp.status_code == 200
     body = resp.json()
@@ -1115,6 +1128,116 @@ def test_generic_credentials_route_does_not_shadow_detected(
     # to the generic broker handler.
     assert endpoint_for("/v1/hosts/h1/credentials/detected") == "detect_host_credentials"
     assert endpoint_for("/v1/hosts/h1/credentials/github") == "host_credential"
+
+
+_PROFILE_SETUP_JSON = '{"setup_start_url": "https://sso.example.com/start"}'
+_EXPLICIT_START_URL = "https://explicit.example.com/start"
+
+
+@pytest.mark.parametrize(
+    ("features", "env_value", "explicit", "expected"),
+    [
+        ("chrome_browser", _PROFILE_SETUP_JSON, False, "https://sso.example.com/start"),
+        ("chrome_browser", None, False, None),
+        ("chrome_browser", "{not json", False, None),
+        ("", _PROFILE_SETUP_JSON, False, None),
+        ("chrome_browser", _PROFILE_SETUP_JSON, True, _EXPLICIT_START_URL),
+        ("", _PROFILE_SETUP_JSON, True, None),
+    ],
+    ids=[
+        "env-fallback",
+        "unset",
+        "invalid",
+        "feature-off",
+        "explicit-wins",
+        "explicit-feature-off",
+    ],
+)
+def test_create_app_sends_the_env_chrome_profile_setup_only_while_the_feature_is_on(
+    db_uri: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    features: str,
+    env_value: str | None,
+    explicit: bool,
+    expected: str | None,
+) -> None:
+    """An explicit setting wins over the server's env var; feature off sends nothing."""
+    from omnigent.runner.chrome_browser_profile import (
+        ChromeBrowserProfileSetup,
+        parse_profile_setup,
+    )
+    from omnigent.server.app import create_app
+    from omnigent.server.feature_flags import resolve_feature_flags
+    from omnigent.server.routes import host_tunnel
+    from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
+    from omnigent.stores.host_store import HostStore
+
+    parse_profile_setup.cache_clear()
+    if env_value is None:
+        monkeypatch.delenv("OMNIGENT_CHROME_BROWSER_PROFILE_SETUP", raising=False)
+    else:
+        monkeypatch.setenv("OMNIGENT_CHROME_BROWSER_PROFILE_SETUP", env_value)
+    sent: list[object] = []
+    build_router = host_tunnel.create_host_tunnel_router
+
+    def _capture(*args: Any, **kwargs: Any) -> Any:
+        sent.append(kwargs.get("chrome_profile_setup"))
+        return build_router(*args, **kwargs)
+
+    monkeypatch.setattr(host_tunnel, "create_host_tunnel_router", _capture)
+    artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
+    create_app(
+        agent_store=SqlAlchemyAgentStore(db_uri),
+        file_store=SqlAlchemyFileStore(db_uri),
+        conversation_store=SqlAlchemyConversationStore(db_uri),
+        artifact_store=artifact_store,
+        host_store=HostStore(db_uri),
+        agent_cache=AgentCache(artifact_store=artifact_store, cache_dir=tmp_path / "cache"),
+        feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": features}),
+        chrome_browser_profile_setup=(
+            ChromeBrowserProfileSetup(setup_start_url=_EXPLICIT_START_URL) if explicit else None
+        ),
+    )
+
+    assert len(sent) == 1
+    assert getattr(sent[0], "setup_start_url", None) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("features", ["", "chrome_browser"], ids=["off", "on"])
+async def test_create_app_mounts_the_chrome_browser_routes_and_says_when_theyre_off(
+    db_uri: str, tmp_path: Path, features: str
+) -> None:
+    """Always mounted, so a server with the feature off says so instead of a bare 404."""
+    from httpx import ASGITransport, AsyncClient
+
+    from omnigent.server.app import create_app
+    from omnigent.server.feature_flags import resolve_feature_flags
+    from omnigent.server.routes.chrome_browser_setup import CHROME_BROWSER_TURNED_OFF
+    from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
+    from omnigent.stores.host_store import HostStore
+
+    artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
+    app = create_app(
+        agent_store=SqlAlchemyAgentStore(db_uri),
+        file_store=SqlAlchemyFileStore(db_uri),
+        conversation_store=SqlAlchemyConversationStore(db_uri),
+        artifact_store=artifact_store,
+        host_store=HostStore(db_uri),
+        agent_cache=AgentCache(artifact_store=artifact_store, cache_dir=tmp_path / "cache"),
+        feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": features}),
+    )
+    path = "/v1/hosts/0123456789abcdef0123456789abcdef/chrome_browser/host_chrome"
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.get(path)
+
+    message = (response.json().get("error") or {}).get("message")
+    if features:
+        # On: the route runs, and answers for the unknown host itself.
+        assert (response.status_code, response.json()) == (404, {"detail": "host not found"})
+    else:
+        assert (response.status_code, message) == (404, CHROME_BROWSER_TURNED_OFF)
 
 
 @pytest.mark.asyncio
@@ -2679,6 +2802,9 @@ async def test_peer_cancelled_rpc_is_booked_upstream_while_real_faults_stay_unha
     assert json.loads(cancelled.body)["error"]["code"] == "upstream_cancelled"
     assert fault.status_code == 500
     assert json.loads(fault.body)["error"]["code"] == "internal_error"
+    # The server closes the socket after either answer, so both say so.
+    assert cancelled.headers["connection"] == "close"
+    assert fault.headers["connection"] == "close"
 
     records = [r for r in caplog.records if r.name == "omnigent.server.app"]
     assert len(records) == 2, f"expected one record per exception, got {records}"

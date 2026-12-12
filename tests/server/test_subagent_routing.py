@@ -48,6 +48,7 @@ from omnigent.runner.subagent_routing import (
     write_advertisement,
 )
 from omnigent.server.smart_routing import RoutingResult, RoutingSettings
+from omnigent.stores.conversation_store import DeliveryClaim
 from tests.server.helpers import FakeCaps, FakeRoutingClient
 
 CLAUDE_MODEL = "system.ai.claude-opus-4-8"
@@ -70,7 +71,9 @@ class _PersistedItem:
 class _FakeStore:
     appended: list[Any] = field(default_factory=list)  # type: ignore[explicit-any]
 
-    def append(self, session_id: str, items: list[Any]) -> list[_PersistedItem]:  # type: ignore[explicit-any]
+    def append(
+        self, session_id: str, items: list[Any], *, delivery_claim: DeliveryClaim | None = None
+    ) -> list[_PersistedItem]:  # type: ignore[explicit-any]
         del session_id
         self.appended.extend(items)
         return [_PersistedItem(id=f"item_{len(self.appended)}")]
@@ -882,7 +885,9 @@ async def test_persist_appends_routing_decision_item() -> None:
 
 async def test_persist_failure_does_not_break_the_decision() -> None:
     class _BoomStore:
-        def append(self, session_id: str, items: list[Any]) -> list[_PersistedItem]:
+        def append(
+            self, session_id: str, items: list[Any], *, delivery_claim: DeliveryClaim | None = None
+        ) -> list[_PersistedItem]:
             raise RuntimeError("db down")
 
     client = FakeRoutingClient(

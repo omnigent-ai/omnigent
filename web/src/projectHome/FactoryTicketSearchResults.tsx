@@ -11,10 +11,11 @@ import {
   type FactoryStage,
   type TicketSearchResult,
 } from "@/lib/factoryApi";
-import { Link } from "@/lib/routing";
+import { Link, useSearchParams } from "@/lib/routing";
 import { cn } from "@/lib/utils";
 import { SessionUpdatedLabel } from "@/shell/sessionRowMeta";
 import { StageBadge } from "./FactoryStageAppearance";
+import { FactoryTicketNumberLabel } from "./FactoryTicketNumber";
 import { factorySearchRanges } from "./factorySearchMatch";
 import { projectTicketPanelSearch } from "./projectHomeNavigation";
 
@@ -44,9 +45,10 @@ function SearchResult({
   stage: FactoryStage | undefined;
   selected: boolean;
 }) {
+  const [searchParams] = useSearchParams();
   return (
     <Link
-      to={projectTicketPanelSearch(ticket.id)}
+      to={projectTicketPanelSearch(ticket.id, searchParams)}
       aria-current={selected ? "true" : undefined}
       data-testid="factory-ticket-search-result"
       className={cn(
@@ -54,8 +56,11 @@ function SearchResult({
         selected && "ring-2 ring-primary",
       )}
     >
-      <span className="break-words font-medium">
-        <SearchMatch text={ticket.title} query={query} />
+      <span className="flex flex-col gap-0.5">
+        <FactoryTicketNumberLabel number={ticket.number} />
+        <span className="break-words font-medium">
+          <SearchMatch text={ticket.title} query={query} />
+        </span>
       </span>
       {ticket.match.field === "description" && ticket.match.snippet && (
         <span className="line-clamp-2 text-sm break-words text-muted-foreground">

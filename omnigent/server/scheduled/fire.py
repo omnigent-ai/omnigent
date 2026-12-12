@@ -86,6 +86,8 @@ from omnigent.debug_logging import set_current_session_id
 from omnigent.entities import Conversation, ScheduledTask, ScheduledTaskRun
 from omnigent.entities.workflow import Workflow
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory.slack_manager_fire import manager_fire_problem, skip_disabled_manager_fire
+from omnigent.factory.slack_trigger import factory_target, manager_marker_policy
 from omnigent.mcp_selection import mcp_selection_revision
 from omnigent.native.permission_modes import (
     APPROVAL_SKIPPING_PERMISSION_MODES,
@@ -100,6 +102,7 @@ from omnigent.server.auth import (
     RESERVED_USER_PUBLIC,
 )
 from omnigent.server.bundles import agent_for_user
+from omnigent.server.feature_flags import Feature, deployment_gate_enabled
 from omnigent.server.host_registry import host_owner_scope
 from omnigent.server.managed_hosts import (
     is_repo_workspace,
@@ -144,6 +147,7 @@ from omnigent.server.scheduled.run_sharing import (
     sync_continued_session,
 )
 from omnigent.server.scheduled.schedule import (
+    RATE_LIMITED_STARTUP_ERROR_CODE,
     RETRYABLE_STARTUP_ERROR_CODES,
     continued_sandbox_host_id,
     continued_task_sandbox_host_id,
@@ -204,6 +208,7 @@ from omnigent.util.session_lifecycle import is_session_closed
 
 if TYPE_CHECKING:
     from omnigent.server.managed_hosts import ManagedLaunch, ManagedLaunchTracker
+    from omnigent.stores.host_store import Host
 
 _logger = logging.getLogger(__name__)
 
@@ -984,11 +989,27 @@ async def _run_fire_for_task(
     the legacy caller logs them, and persistent dispatch leaves the claimed run
     for recovery.
     """
+    if await skip_disabled_manager_fire(deps.app_state, task, recorder.finish):
+        return
     # A deleted / rotated owner registration fires nothing — managed or
     # connected — and disables the task.
     start_fire_stage("owner_identity")
     if await _owner_is_deleted(deps, task):
         await _disable_for_deleted_owner(deps, task, recorder)
+        return
+    if _automations_off_for_owner(deps, task):
+        _logger.info("scheduled fire: task %s skipped: automations are off for its owner", task.id)
+        await recorder.finish(
+            "skipped",
+            error="Automations are off for this automation's owner; this run was skipped.",
+            error_code="automations_disabled",
+        )
+        return
+    manager_problem = await manager_fire_problem(
+        deps.app_state, deps.scheduled_task_store, task, recorder.check
+    )
+    if manager_problem is not None:
+        await recorder.finish("skipped", error=manager_problem[0], error_code=manager_problem[1])
         return
     if is_proactive_task(task):
         skip = await asyncio.to_thread(fire_skip_reason, deps.app_state, deps.agent_store, task)
@@ -1228,7 +1249,7 @@ async def _run_fire_for_task(
     try:
         start_fire_stage("sandbox_create" if managed else "runner_start", session_id=conv.id)
         await dispatch(conv, effective)
-    except Exception:
+    except Exception as exc:
         # The session + grant are already persisted and owner-visible, so a
         # launch/dispatch failure still records a run — just a failed one.
         _logger.exception(
@@ -1236,12 +1257,7 @@ async def _run_fire_for_task(
             task.id,
             conv.id,
         )
-        await recorder.finish(
-            "failed",
-            conversation_id=conv.id,
-            error="runner launch/dispatch failed",
-            error_code="launch_failed",
-        )
+        await recorder.finish("failed", conversation_id=conv.id, **_launch_failure(exc))
         return
 
     if hand_off:
@@ -1273,6 +1289,41 @@ async def _disable_for_deleted_owner(
         error=f"owner {task.user_id!r} registration is no longer active; task disabled",
         error_code="owner_deleted",
     )
+
+
+async def _pause_for_revoked_identity(deps: FireDeps, task: ScheduledTask) -> bool:
+    """Pause an active task whose owner can no longer be acted for; return whether it paused.
+
+    Unlike disabling a deleted owner's task, pausing keeps the task, its run history
+    and its grants. A task completed, paused or given another owner identity since
+    the claim is left as it is.
+    """
+    claimed_identity = (task.user_id, task.account_generation, task.delegation_ref)
+
+    def unchanged(current: ScheduledTask) -> None:
+        current_identity = (current.user_id, current.account_generation, current.delegation_ref)
+        if current.state != "active" or current_identity != claimed_identity:
+            raise OmnigentError(
+                "The automation changed after this run was claimed", code=ErrorCode.CONFLICT
+            )
+
+    try:
+        paused = await asyncio.to_thread(
+            deps.scheduled_task_store.update, task.id, state="paused", guard=unchanged
+        )
+    except Exception as exc:
+        if isinstance(exc, OmnigentError) and exc.code == ErrorCode.CONFLICT:
+            # The task changed since the claim, or its pause couldn't finish yet.
+            _logger.info("scheduled fire: did not pause task %s: %s", task.id, exc)
+        else:
+            # The next run fails the same way and tries to pause the task again.
+            _logger.warning("scheduled fire: could not pause task %s", task.id, exc_info=True)
+        return False
+    if paused is not None:
+        _logger.warning(
+            "scheduled fire: task %s owner can no longer be acted for; paused task", task.id
+        )
+    return paused is not None
 
 
 async def _source_session_problem(deps: FireDeps, task: ScheduledTask) -> tuple[str, str] | None:
@@ -1533,12 +1584,7 @@ async def _continue_session(
         )
         # A retry wakes the same session, which the server refuses while it backs off.
         progress.retry_would_repeat = _relaunch_backing_off(deps, session_id)
-        await recorder.finish(
-            "failed",
-            conversation_id=session_id,
-            error="runner launch/dispatch failed",
-            error_code="launch_failed",
-        )
+        await recorder.finish("failed", conversation_id=session_id, **_launch_failure(exc))
         return
     else:
         await _settle_run_label(deps, session_id, recorder.run_id, stamp, sent=True)
@@ -1694,11 +1740,28 @@ async def continued_session_problem(
     session and the task can both change in between. A session whose last turn
     overflowed its context window cannot take prompts until it is compacted.
     """
+    return await asyncio.to_thread(
+        check_continued_session,
+        task,
+        conv,
+        host_store=host_store,
+        permission_store=permission_store,
+    )
+
+
+def check_continued_session(
+    task: ScheduledTask,
+    conv: Conversation | None,
+    *,
+    host_store: Any | None,
+    permission_store: Any | None,
+) -> tuple[str, str] | None:
+    """Check a stored continuation from a worker, shared by firing and manager health."""
     if conv is None:
         return "the session no longer exists", "continued_session_missing"
     # Ownership first: nothing else about a session the owner cannot see is told.
-    if permission_store is not None and not await asyncio.to_thread(
-        permission_store.check_access, task.user_id or RESERVED_USER_LOCAL, conv.id, LEVEL_OWNER
+    if permission_store is not None and not permission_store.check_access(
+        task.user_id or RESERVED_USER_LOCAL, conv.id, LEVEL_OWNER
     ):
         return "the automation's owner does not own the session", "continued_session_forbidden"
     if conv.archived:
@@ -1716,6 +1779,27 @@ async def continued_session_problem(
             "to a mode that asks for approval, or clear the automation's mode",
             UNATTENDED_PERMISSION_ERROR_CODE,
         )
+    problem = continued_session_placement_problem(task, conv, host_store=host_store)
+    if problem is not None:
+        return problem
+    from omnigent.server.routes._sessions.helpers import _last_task_error_from_labels
+
+    # Classify the stored error as the session's snapshot does. Another prompt
+    # would fail the same way and only add to the full history.
+    last_error = _last_task_error_from_labels(conv.labels)
+    if last_error is not None and last_error["code"] == "context_length_exceeded":
+        return (
+            "the session's context window is full, so every prompt fails until /compact "
+            "runs in it",
+            CONTEXT_FULL_ERROR_CODE,
+        )
+    return None
+
+
+def continued_session_placement_problem(
+    task: ScheduledTask, conv: Conversation, *, host_store: Any | None
+) -> tuple[str, str] | None:
+    """Share continuation placement checks, including the task's own worktree exception."""
     # A pin the task changed since would otherwise be ignored silently: the
     # session keeps running where it was created.
     from omnigent.server.routes._host_worktree import (
@@ -1768,7 +1852,7 @@ async def continued_session_problem(
                 "continued_session_incompatible",
             )
     host = (
-        await asyncio.to_thread(host_store.get_host, conv.host_id)
+        host_store.get_host(conv.host_id)
         if host_store is not None and conv.host_id is not None
         else None
     )
@@ -1780,17 +1864,6 @@ async def continued_session_problem(
                 f"the session runs {where}, unlike the automation's execution target",
                 "continued_session_incompatible",
             )
-    from omnigent.server.routes._sessions.helpers import _last_task_error_from_labels
-
-    # Classify the stored error as the session's snapshot does. Another prompt
-    # would fail the same way and only add to the full history.
-    last_error = _last_task_error_from_labels(conv.labels)
-    if last_error is not None and last_error["code"] == "context_length_exceeded":
-        return (
-            "the session's context window is full, so every prompt fails until /compact "
-            "runs in it",
-            CONTEXT_FULL_ERROR_CODE,
-        )
     return None
 
 
@@ -1946,6 +2019,19 @@ def _session_cost_usd(deps: FireDeps, conversation_id: str) -> float:
     return float(spent) if isinstance(spent, (int, float)) else 0.0
 
 
+def _automations_off_for_owner(deps: FireDeps, task: ScheduledTask) -> bool:
+    """Whether the automations gate, read in the owner's fire scope, is off for *task*.
+
+    The gate also hides the routes that pause and delete a task, so a task its owner
+    can't stop doesn't run. Proactive tasks and Factory managers have their own gates.
+    """
+    if is_proactive_task(task) or factory_target(task.prompt) is not None:
+        return False
+    # The per-caller gate alone: a running scheduler already has automations on.
+    gate = getattr(deps.app_state, "automations", None)
+    return gate is not None and not deployment_gate_enabled(gate, "automations")
+
+
 async def _owner_is_deleted(deps: FireDeps, task: ScheduledTask) -> bool:
     """True when the task's captured owner registration is no longer active.
 
@@ -2007,7 +2093,7 @@ async def _resolve_effective_task(deps: FireDeps, task: ScheduledTask) -> Schedu
         # above (``task.host_id`` was None) is by construction the owner's own, so
         # only the pinned case needs this pre-RPC check.
         if task.host_id is not None:
-            await _authorize_pinned_host(deps, task, host_id)
+            await _authorize_pinned_host(deps, task.user_id, task.account_generation, host_id)
         # Canonicalize the host's home dir to an ABSOLUTE realpath rather than
         # persisting the literal ``~``. ``conv.workspace`` is contracted to be an
         # already-resolved absolute path (many consumers do plain ``Path`` math /
@@ -2044,6 +2130,9 @@ def _online_owner_hosts(deps: FireDeps, task: ScheduledTask) -> list[str]:
 
 async def _await_host_reconnect(deps: FireDeps, task: ScheduledTask) -> str | None:
     """Wait briefly for an eligible host and return its reusable selection."""
+    flags = getattr(deps.app_state, "feature_flags", None)
+    if flags is None or not flags.enabled(Feature.SERVING_CAPACITY):
+        return None
     registry, store = deps.host_registry, deps.host_store
     grace_s = deps.host_reconnect_grace_s
     if registry is None or store is None or grace_s <= 0:
@@ -2064,7 +2153,7 @@ async def _await_host_reconnect(deps: FireDeps, task: ScheduledTask) -> str | No
     if host_id is not None:
         return host_id
     if task.host_id is not None:
-        await _authorize_pinned_host(deps, task, task.host_id)
+        await _authorize_pinned_host(deps, task.user_id, task.account_generation, task.host_id)
     _logger.info("scheduled fire: task %s waiting up to %.0fs for its host", task.id, grace_s)
     before_wait = await asyncio.to_thread(deps.scheduled_task_store.get, task.id)
     deadline = time.monotonic() + grace_s
@@ -2123,7 +2212,7 @@ async def _resolve_owner_host(deps: FireDeps, task: ScheduledTask) -> str:
         )
     for host_id in _online_owner_hosts(deps, task):
         try:
-            await _authorize_pinned_host(deps, task, host_id)
+            await _authorize_pinned_host(deps, task.user_id, task.account_generation, host_id)
         except _CannotLaunchScheduledFire as exc:
             _logger.debug("scheduled fire: task %s skips host %s: %s", task.id, host_id, exc)
             continue
@@ -2811,6 +2900,8 @@ async def _grant_default_public(deps: FireDeps, task: ScheduledTask, conversatio
         return
     from omnigent.server.sharing_settings import new_session_starts_public
 
+    if manager_marker_policy(task.prompt, "private"):
+        return
     managed = is_managed_run_session(task, task.host_id, deps.host_registry)
     if not new_session_starts_public(deps.app_state, managed=managed, workspace=task.workspace):
         return
@@ -2941,7 +3032,14 @@ def _validate_connected_host_inputs(task: ScheduledTask) -> tuple[str, str] | No
     return None
 
 
-async def _authorize_pinned_host(deps: FireDeps, task: ScheduledTask, host_id: str) -> None:
+async def _authorize_pinned_host(
+    deps: FireDeps,
+    owner: str | None,
+    generation: str | None,
+    host_id: str,
+    *,
+    allow_sandbox: bool = False,
+) -> Host:
     """Verify a host belongs to the task owner (local store read, no host RPC).
 
     Shared by the preflight and by :func:`_resolve_effective_task`'s pre-stat
@@ -2956,26 +3054,40 @@ async def _authorize_pinned_host(deps: FireDeps, task: ScheduledTask, host_id: s
             error_code="host_registry_unavailable",
         )
     host = await asyncio.to_thread(deps.host_store.get_host, host_id)
+    return _require_pinned_host(host, owner, generation, host_id, allow_sandbox=allow_sandbox)
+
+
+def _require_pinned_host(
+    host: Host | None,
+    owner: str | None,
+    generation: str | None,
+    host_id: str,
+    *,
+    allow_sandbox: bool = False,
+) -> Host:
+    """Apply the same authorization to a host already read by its primary key."""
     if host is None:
         raise _CannotLaunchScheduledFire(
             f"connected host {host_id!r} was not found",
             error_code="host_not_found",
         )
-    if task.user_id is not None and host.user_id != task.user_id:
+    if owner is not None and host.user_id != owner:
         raise _CannotLaunchScheduledFire(
             f"connected host {host_id!r} is not owned by the scheduled task owner",
             error_code="host_not_owned",
         )
-    if task.user_id is not None and host.account_generation != task.account_generation:
+    if owner is not None and host.account_generation != generation:
         raise _CannotLaunchScheduledFire(
             f"connected host {host_id!r} belongs to a different account registration",
             error_code="host_authority_revoked",
         )
-    if host.sandbox_provider is not None:
+    if host.sandbox_provider is not None and not allow_sandbox:
         raise _CannotLaunchScheduledFire(
             "automations cannot use an existing sandbox; select a new sandbox for each run",
             error_code="existing_sandbox_not_allowed",
         )
+
+    return host
 
 
 def _make_connected_host_preflight(deps: FireDeps) -> ConnectedHostPreflight:
@@ -2991,7 +3103,7 @@ def _make_connected_host_preflight(deps: FireDeps) -> ConnectedHostPreflight:
         host_id = task.host_id
         assert host_id is not None  # guarded by _validate_connected_host_inputs
         # Existence + ownership (local store read; no RPC to the host).
-        await _authorize_pinned_host(deps, task, host_id)
+        await _authorize_pinned_host(deps, task.user_id, task.account_generation, host_id)
         if deps.host_registry.get(host_id) is None:
             raise _CannotLaunchScheduledFire(
                 f"connected host {host_id!r} is not online on this server",
@@ -3004,6 +3116,59 @@ def _make_connected_host_preflight(deps: FireDeps) -> ConnectedHostPreflight:
 def _new_id() -> str:
     """A bare 32-char hex UUID, matching the store's id convention."""
     return uuid.uuid4().hex
+
+
+class RunnerConnectRateLimited(RuntimeError):
+    """A launched runner that its host still reports alive never connected, as under a limit."""
+
+
+_RATE_LIMITED_START_ERROR = (
+    "the runner started but couldn't connect to the server (likely rate limited); "
+    "the run starts again once it can"
+)
+
+
+def _deferred_starts_enabled(deps: FireDeps) -> bool:
+    """Whether the database scheduler defers a startup a rate limit kept from connecting."""
+    flags = getattr(deps.app_state, "feature_flags", None)
+    return (
+        bool(getattr(deps.app_state, "scheduled_task_dispatch_enabled", False))
+        and flags is not None
+        and flags.enabled(Feature.AUTOMATION_DEFERRED_STARTS)
+    )
+
+
+async def _raise_if_runner_alive(deps: FireDeps, host_conn: Any, runner_id: str | None) -> None:
+    """Raise :class:`RunnerConnectRateLimited` when *runner_id* still runs on its host.
+
+    Off with ``automation_deferred_starts``: the launch fails as before, and the host
+    isn't asked.
+    """
+    from omnigent.server.routes.sessions import _query_host_runner_status
+
+    # A deployment's gate may read a remote flag service, so it's read off the event loop.
+    if not await asyncio.to_thread(_deferred_starts_enabled, deps):
+        return
+    if host_conn is None or runner_id is None or deps.host_registry is None:
+        return
+    if await _query_host_runner_status(host_conn, deps.host_registry, runner_id) == "alive":
+        raise RunnerConnectRateLimited(f"runner {runner_id} is running but couldn't connect")
+
+
+async def _stop_unused_runner(
+    deps: FireDeps, session_id: str, host_id: str, runner_id: str
+) -> None:
+    """Stop the runner a run launched for its own new session that never got the prompt."""
+    from omnigent.server.routes.sessions import _stop_session_host_runner
+
+    await _stop_session_host_runner(session_id, host_id, runner_id, deps.host_registry)
+
+
+def _launch_failure(exc: Exception) -> dict[str, str]:
+    """The error and code a failed launch or dispatch records; a rate-limited start is deferred."""
+    if isinstance(exc, RunnerConnectRateLimited):
+        return {"error": _RATE_LIMITED_START_ERROR, "error_code": RATE_LIMITED_STARTUP_ERROR_CODE}
+    return {"error": "runner launch/dispatch failed", "error_code": "launch_failed"}
 
 
 def _make_connected_host_dispatch(deps: FireDeps) -> LaunchDispatch:
@@ -3059,6 +3224,13 @@ def _make_connected_host_dispatch(deps: FireDeps) -> LaunchDispatch:
                 timeout_s=_RUNNER_CONNECT_TIMEOUT_S,
             )
             if runner_client is None:
+                try:
+                    await _raise_if_runner_alive(deps, target.conn, attempt.runner_id)
+                except RunnerConnectRateLimited:
+                    # A deferred try launches its own runner, so stop this one, which never
+                    # got the prompt, rather than leave it redialing through the limit.
+                    await _stop_unused_runner(deps, conv.id, host_id, attempt.runner_id)
+                    raise
                 raise RuntimeError("runner did not connect before timeout")
 
             # Re-read the row: the launch wrote runner_id, and the session-init
@@ -3151,6 +3323,12 @@ def _make_reuse_dispatch(deps: FireDeps) -> LaunchDispatch:
                 unattended=True,
             )
             if runner_client is None:
+                host_conn = (
+                    deps.host_registry.get(conv.host_id)
+                    if deps.host_registry is not None and conv.host_id is not None
+                    else None
+                )
+                await _raise_if_runner_alive(deps, host_conn, conv.runner_id)
                 raise RuntimeError(f"no runner can be reached or woken for session {conv.id}")
         await _send_prompt(deps, conv, runner_client, task)
 
@@ -3329,6 +3507,7 @@ def _make_managed_sandbox_start(deps: FireDeps) -> ManagedLaunchStart:
             conversation_store=deps.conversation_store,
             tracker=tracker,
             startup=deps.startup_inputs,
+            sandbox_profiles=getattr(deps.app_state, "sandbox_profiles", None),
         )
 
     return _start
@@ -3916,10 +4095,18 @@ class ClaimedRunExecutor:
         if deleted:
             await _disable_for_deleted_owner(self._deps, task, recorder)
             return
+        # Every later run would fail the same way. The check above can't always see
+        # a removed owner, such as one whose lookup needs the identity that just failed.
+        paused = await _pause_for_revoked_identity(self._deps, task)
         await recorder.finish(
             "failed",
-            error="Could not act as the automation's owner. "
-            "The owner must re-authorize the automation.",
+            error=(
+                "Could not act as the automation's owner, so the automation is paused. "
+                "The owner must re-authorize it."
+                if paused
+                else "Could not act as the automation's owner. "
+                "The owner must re-authorize the automation."
+            ),
             error_code="reauthorization_required",
         )
 

@@ -6,7 +6,7 @@ from collections.abc import Iterator
 
 import httpx
 import pytest
-from playwright.sync_api import Locator, Page, Route
+from playwright.sync_api import Locator, Page, Route, expect
 
 from tests.e2e_ui.conftest import _server_state
 
@@ -20,6 +20,23 @@ def wait_for_sidebar_collapse(page: Page) -> None:
     page.evaluate(
         "() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)))"
     )
+
+
+def wait_for_sidebar_peek(page: Page) -> Locator:
+    """Wait for the peeking sidebar to open and finish its slide-in animation."""
+    aside = page.locator("aside.conversations-sidebar")
+    expect(aside).to_have_class(re.compile(r"\bis-peek\b"))
+    expect(aside).to_have_css("pointer-events", "auto")
+    aside.evaluate(
+        """async (el) => {
+            await new Promise((done) => requestAnimationFrame(done));
+            await Promise.allSettled(el.getAnimations().map((animation) => animation.finished));
+            await new Promise((done) =>
+                requestAnimationFrame(() => requestAnimationFrame(done))
+            );
+        }"""
+    )
+    return aside
 
 
 def sidebar_row(page: Page, session_id: str) -> Locator:
@@ -122,12 +139,27 @@ def enable_grouping_ui(page: Page, enabled: bool = True) -> None:
 
 
 def open_session_filters(page: Page) -> None:
-    """Open the sidebar funnel's Display submenu, which lists the session filters."""
+    """Open the sidebar's Owner submenu."""
     page.get_by_test_id("session-filter").click()
     page.get_by_test_id("session-display-menu").click()
 
 
 def choose_session_filter(page: Page, value: str) -> None:
-    """Pick the ``all``/``mine``/``shared``/``archived`` filter from the sidebar funnel."""
-    open_session_filters(page)
-    page.get_by_test_id(f"session-filter-{value}").click()
+    """Choose owners and the separate archive toggle, then close the menu."""
+    page.get_by_test_id("session-filter").click()
+    archive = page.get_by_test_id("session-filter-archived")
+    if (archive.get_attribute("aria-checked") == "true") != (value == "archived"):
+        archive.click()
+    if value == "archived":
+        page.keyboard.press("Escape")
+        return
+    page.get_by_test_id("session-display-menu").click()
+    for owner in ("mine", "shared"):
+        option = page.get_by_test_id(f"session-owner-{owner}")
+        expect(option).to_be_visible()
+        checked = value == "all" or value == owner
+        if (option.get_attribute("aria-checked") == "true") != checked:
+            option.click()
+        expect(option).to_have_attribute("aria-checked", str(checked).lower())
+    page.keyboard.press("Escape")
+    page.keyboard.press("Escape")

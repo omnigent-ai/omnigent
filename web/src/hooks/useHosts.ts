@@ -45,6 +45,7 @@ export interface Host {
    * "nothing configured".
    */
   configured_harnesses?: Record<string, boolean | string> | null;
+  workspace_file_mentions?: Record<string, boolean> | null;
   /** Non-secret account metadata reported by newer hosts. */
   harness_accounts?: Record<string, HarnessAccount> | null;
   /** Whether this connected host supports on-demand account probes. */
@@ -112,6 +113,37 @@ export function withoutSandboxHosts(hosts: Host[], sourceHostId?: string | null)
 
 /** The one cache entry every `useHosts` consumer reads: the unfiltered host list. */
 const HOSTS_QUERY_KEY = ["hosts", { includeSandbox: true }] as const;
+
+export async function fetchHostDetail(hostId: string, signal: AbortSignal): Promise<Host> {
+  const response = await authenticatedFetch(`/v1/hosts/${encodeURIComponent(hostId)}`, { signal });
+  if (!response.ok) throw await apiErrorFromResponse(response);
+  return response.json();
+}
+
+export function useHostFileMentions(hostId: string | null) {
+  const query = useQuery({
+    queryKey: ["host-file-mentions", hostId, getOmnigentServerIdentity()],
+    queryFn: async ({ signal }) => {
+      const deadline = AbortSignal.timeout(5_000);
+      const host = await fetchHostDetail(
+        hostId!,
+        AbortSignal.any?.([signal, deadline]) ?? deadline,
+      );
+      return host.host_id === hostId && host.status === "online"
+        ? (host.workspace_file_mentions ?? null)
+        : null;
+    },
+    enabled: !!hostId,
+    staleTime: 60_000,
+    refetchInterval: ({ state }) =>
+      state.status === "success" && Object.values(state.data ?? {}).includes(true) ? 60_000 : false,
+    retry: false,
+    retryOnMount: false,
+    refetchOnWindowFocus: true,
+    refetchOnReconnect: true,
+  });
+  return hostId && query.isSuccess ? query.data : null;
+}
 
 /**
  * Fetch the host list now and store it where every `useHosts` consumer reads it,

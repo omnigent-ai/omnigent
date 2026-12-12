@@ -1,14 +1,13 @@
 """Validate an associated Slack manager before ordinary peer-message delivery.
 
 The target lives in the scheduled task's existing trigger header. Losing either
-side of the association stops delivery until the owner associates it again.
+side of the association stops delivery until the owner repairs the link.
 """
 
 from __future__ import annotations
 
-import json
-import re
-from typing import TYPE_CHECKING
+import logging
+from typing import TYPE_CHECKING, Any
 
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.identities import router_identity
@@ -17,8 +16,13 @@ from omnigent.factory.project_settings import factory_settings
 from omnigent.factory.session_messaging import (
     MANAGER_TARGET_LABEL,
     ForwardingDestination,
+    link_context,
 )
-from omnigent.factory.ticket_store import parse_id
+from omnigent.factory.slack_trigger import factory_target
+from omnigent.server.routes.scheduled_task_permissions import (
+    owns_scheduled_task,
+    scheduled_task_owner_id,
+)
 from omnigent.stores.conversation_store import SCHEDULED_TASK_ORIGIN_LABEL_KEY
 
 if TYPE_CHECKING:
@@ -26,29 +30,37 @@ if TYPE_CHECKING:
     from omnigent.factory.runtime import FactoryRuntime
     from omnigent.stores.scheduled_task_store import ScheduledTaskStore
 
-_HEADER = re.compile(r"^<!-- omnigent-trigger v1 ([^\n]*) -->\n")
+_logger = logging.getLogger(__name__)
 
 
-def factory_target(prompt: str) -> tuple[str, str] | None:
-    """Read the project and binding ids from the persisted trigger configuration."""
-    match = _HEADER.match(prompt)
-    if match is None:
-        return None
-    try:
-        config = json.loads(match[1])
-    except (ValueError, TypeError):
-        return None
-    if not isinstance(config, dict) or config.get("source") != "slack":
-        return None
-    target = config.get("factoryTarget")
-    if not isinstance(target, dict):
-        return None
-    project, binding = target.get("projectId"), target.get("bindingId")
-    if not isinstance(project, str) or not isinstance(binding, str):
-        return None
-    if parse_id(project) != project or parse_id(binding) != binding:
-        return None
-    return project, binding
+async def drop_queued_forwards(app: Any, project: Project, binding_id: str) -> int:
+    """Ask the session plane to drop the Lead's queued forwards through a removed link.
+
+    The Lead session is resolved here, on the project plane. Forwards that a claim has
+    taken, forwards through other links, forwards waiting in an earlier Lead session and
+    one saved after the session plane reads its queue still run.
+
+    :returns: How many forwards were dropped; ``0`` when the deployment's session plane
+        can't withdraw them, which is logged.
+    """
+    import asyncio
+
+    from omnigent.db.db_models import current_workspace_id
+
+    withdraw = getattr(getattr(app.state, "turn_delivery", None), "withdraw_forwards", None)
+    if withdraw is None:
+        _logger.warning("The session plane can't withdraw queued forwards; skipped")
+        return 0
+    factory = app.state.factory
+
+    def lead() -> Conversation | None:
+        identity = project_router(factory, project)
+        return factory.live_identity_session(project, identity) if identity is not None else None
+
+    router = await asyncio.to_thread(lead)
+    if router is None:
+        return 0
+    return await withdraw(router.id, current_workspace_id(), project.id, binding_id)
 
 
 def project_router(factory: FactoryRuntime, project: Project) -> ProjectIdentity | None:
@@ -105,7 +117,7 @@ def forwarding_destination(
         or task.project_id is not None
         or source.project_id is not None
         or task.session_id != source.id
-        or marked != ":".join(target)
+        or (marked is not None and marked != ":".join(target))
     ):
         refuse()
     assert task is not None and target is not None
@@ -113,7 +125,7 @@ def forwarding_destination(
     project = factory.project(project_id, refresh_gate=False)
     if (
         project is None
-        or project.user_id != task.user_id
+        or not owns_scheduled_task(task, scheduled_task_owner_id(project.user_id))
         or not factory.enabled_for(project.user_id)
         or factory_settings(project.config).get("enabled") is not True
     ):
@@ -124,6 +136,30 @@ def forwarding_destination(
     if binding is None:
         refuse()
     assert binding is not None
+    from omnigent.factory.beta.slack_manager import matches
+    from omnigent.server.auth import RESERVED_USER_LOCAL
+    from omnigent.server.routes.scheduled_task_permissions import has_scheduled_task_grants
+    from omnigent.server.session_orchestration import require_owned_session
+
+    if not matches(task, project.id, {**binding, "id": binding_id}):
+        refuse()
+    conversations = factory.conversation_store
+    if conversations is None:
+        refuse()
+    assert conversations is not None
+    permissions = factory.slack_manager_permissions
+    if has_scheduled_task_grants(permissions, task.id):
+        refuse()
+    if permissions is not None:
+        require_owned_session(
+            source.id,
+            task.user_id or RESERVED_USER_LOCAL,
+            conversations,
+            permissions,
+            private=True,
+        )
+    elif task.user_id is not None:
+        refuse()
     identity = project_router(factory, project)
     router = factory.live_identity_session(project, identity) if identity is not None else None
     if router is None or not input_available:
@@ -137,10 +173,17 @@ def forwarding_destination(
             "The project router cannot take input now; retry on a later poll",
             code=ErrorCode.FACTORY_ROUTER_UNAVAILABLE,
         )
+    if marked is None:
+        # The claimed binding above created this task, so its session may take the label.
+        conversations.set_labels(source.id, {MANAGER_TARGET_LABEL: ":".join(target)})
+        record(
+            factory.beta,
+            project.id,
+            "manager_associated",
+            actor=task.user_id,
+            binding_id=binding_id,
+            manager_task_id=task.id,
+        )
     # Only validated ids from the binding belong outside the untrusted fence.
-    context = (
-        f"Slack request for project {project.id}, binding {binding_id}, "
-        f"channel {binding['channel_id']}.\n"
-        "This request comes from a channel member, not the project owner."
-    )
+    context = link_context(project.id, binding_id, binding["channel_id"])
     return ForwardingDestination(router.id, context)

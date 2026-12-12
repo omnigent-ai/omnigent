@@ -466,7 +466,7 @@ class TestCodexExecutor(unittest.TestCase):
         )
         self.assertIn('model="databricks-gpt-5-4-mini"', overrides)
         self.assertIn('model_provider="omnigent_databricks"', overrides)
-        self.assertIn("model_supports_reasoning_summaries=true", overrides)
+        self.assertNotIn("model_supports_reasoning_summaries=true", overrides)
         self.assertTrue(any("/ai-gateway/codex/v1" in item for item in overrides))
         self.assertFalse(any("/serving-endpoints" in item for item in overrides))
         self.assertTrue(any('auth={command="sh"' in item for item in overrides))
@@ -4127,25 +4127,27 @@ def test_populate_codex_skills_copy_mode_keeps_skill_symlinks_as_links(
 
 
 @pytest.mark.skipif(not hasattr(os, "symlink"), reason="requires symlink support")
-@pytest.mark.parametrize("linked_entry", ["skill_dir", "skills_root"])
+@pytest.mark.parametrize("linked_entry", ["skill_dir", "skills_root", "nested_under_skills_root"])
 def test_populate_codex_skills_copy_mode_never_materializes_linked_skills(
     tmp_path: Path, linked_entry: str
 ) -> None:
     """A linked skill directory or skills root stays a link in copy mode.
 
     ``copytree`` follows a linked *source*, which would copy an external
-    directory's private files into the tree sandboxes are granted.
+    directory's private files into the tree sandboxes are granted. A skill
+    nested in a grouping directory under a linked root is covered too.
     """
     from omnigent.inner.codex_executor import _populate_codex_skills
 
     external = tmp_path / "external"
-    _make_skill_dir(external, "alpha")
+    skill_parent = external / "group" if linked_entry == "nested_under_skills_root" else external
+    _make_skill_dir(skill_parent, "alpha")
     canary = "external-canary-must-not-be-materialized"
-    (external / "alpha" / "private.txt").write_text(canary)
+    (skill_parent / "alpha" / "private.txt").write_text(canary)
     bundle_skills = tmp_path / "bundle" / "skills"
     if linked_entry == "skill_dir":
         bundle_skills.mkdir(parents=True)
-        (bundle_skills / "alpha").symlink_to(external / "alpha", target_is_directory=True)
+        (bundle_skills / "alpha").symlink_to(skill_parent / "alpha", target_is_directory=True)
     else:
         bundle_skills.parent.mkdir()
         bundle_skills.symlink_to(external, target_is_directory=True)
@@ -4155,7 +4157,7 @@ def test_populate_codex_skills_copy_mode_never_materializes_linked_skills(
 
     staged = target / "alpha"
     assert staged.is_symlink()
-    assert (staged / "SKILL.md").resolve() == (external / "alpha" / "SKILL.md").resolve()
+    assert (staged / "SKILL.md").resolve() == (skill_parent / "alpha" / "SKILL.md").resolve()
     regular_files = [
         Path(parent, name)
         for parent, _, names in os.walk(target)
@@ -6363,6 +6365,112 @@ def test_select_codex_skill_dirs_none_and_list(tmp_path: Path) -> None:
     _mk_codex_skill(a, "y")
     assert select_codex_skill_dirs("none", [a]) == {}
     assert set(select_codex_skill_dirs(["x"], [a])) == {"x"}
+
+
+def test_select_codex_skill_dirs_finds_skills_in_grouping_dirs(tmp_path: Path) -> None:
+    """A grouping directory without its own SKILL.md is scanned for skills."""
+    from omnigent.inner.codex_executor import select_codex_skill_dirs
+
+    root = tmp_path / "skills"
+    _mk_codex_skill(root, "flat-skill")
+    _mk_codex_skill(root / "shared", "example-skill")
+    _mk_codex_skill(root / "admin" / "team", "deep-skill")
+
+    out = select_codex_skill_dirs("all", [root])
+    assert out == {
+        "flat-skill": root / "flat-skill",
+        "example-skill": root / "shared" / "example-skill",
+        "deep-skill": root / "admin" / "team" / "deep-skill",
+    }
+    assert set(select_codex_skill_dirs(["example-skill"], [root])) == {"example-skill"}
+
+
+def test_select_codex_skill_dirs_shallowest_skill_wins_within_source(tmp_path: Path) -> None:
+    """A top-level skill shadows a nested skill with the same name, whatever the sort order."""
+    from omnigent.inner.codex_executor import select_codex_skill_dirs
+
+    root = tmp_path / "skills"
+    _mk_codex_skill(root / "aaa", "dup")
+    _mk_codex_skill(root, "dup")
+
+    assert select_codex_skill_dirs("all", [root])["dup"] == root / "dup"
+
+
+def test_select_codex_skill_dirs_does_not_descend_into_skill_dirs(tmp_path: Path) -> None:
+    """A skill directory's own subdirectories are its assets, not further skills."""
+    from omnigent.inner.codex_executor import select_codex_skill_dirs
+
+    root = tmp_path / "skills"
+    _mk_codex_skill(root, "outer")
+    _mk_codex_skill(root / "outer", "bundled")
+
+    assert set(select_codex_skill_dirs("all", [root])) == {"outer"}
+
+
+def test_select_codex_skill_dirs_depth_limit_matches_codex(tmp_path: Path) -> None:
+    """Skills are found at the depth Codex itself scans (six directory levels), not deeper."""
+    from omnigent.inner.codex_executor import select_codex_skill_dirs
+
+    root = tmp_path / "skills"
+    within = root.joinpath(*[f"g{i}" for i in range(5)])
+    _mk_codex_skill(within, "at-limit")
+    beyond = root.joinpath(*[f"g{i}" for i in range(6)])
+    _mk_codex_skill(beyond, "past-limit")
+
+    out = select_codex_skill_dirs("all", [root])
+    assert "at-limit" in out
+    assert "past-limit" not in out
+
+
+def test_select_codex_skill_dirs_skips_symlinked_grouping_dirs(tmp_path: Path) -> None:
+    """A symlinked grouping directory is not entered, so the scan stays inside the source."""
+    from omnigent.inner.codex_executor import select_codex_skill_dirs
+
+    root = tmp_path / "skills"
+    outside = tmp_path / "outside"
+    _mk_codex_skill(outside, "external")
+    root.mkdir()
+    (root / "linked-group").symlink_to(outside, target_is_directory=True)
+
+    assert "external" not in select_codex_skill_dirs("all", [root])
+
+
+def test_select_codex_skill_dirs_skips_hidden_grouping_dirs(tmp_path: Path) -> None:
+    """Codex's hidden ``.system`` directory is Codex-managed, so it is not scanned."""
+    from omnigent.inner.codex_executor import select_codex_skill_dirs
+
+    root = tmp_path / "skills"
+    _mk_codex_skill(root / ".system", "create-statusline")
+
+    assert select_codex_skill_dirs("all", [root]) == {}
+
+
+def test_select_codex_skill_dirs_nested_first_source_wins(tmp_path: Path) -> None:
+    """Across sources, the earlier source wins even when its copy is nested."""
+    from omnigent.inner.codex_executor import select_codex_skill_dirs
+
+    first, second = tmp_path / "first", tmp_path / "second"
+    _mk_codex_skill(first / "group", "shared")
+    _mk_codex_skill(second, "shared")
+
+    assert select_codex_skill_dirs("all", [first, second])["shared"] == first / "group" / "shared"
+
+
+def test_populate_codex_skills_links_nested_host_skills(tmp_path: Path) -> None:
+    """Skills grouped under a host directory are staged into the private CODEX_HOME."""
+    from omnigent.inner.codex_executor import _populate_codex_skills
+
+    host_skills = tmp_path / "host"
+    _mk_codex_skill(host_skills, "flat-skill")
+    _mk_codex_skill(host_skills / "shared", "example-skill")
+    target = tmp_path / "codex_home_skills"
+
+    _populate_codex_skills(target, "all", [host_skills])
+
+    assert sorted(p.name for p in target.iterdir()) == ["example-skill", "flat-skill"]
+    assert (target / "example-skill").resolve() == (
+        host_skills / "shared" / "example-skill"
+    ).resolve()
 
 
 def test_codex_skill_sources_order_bundle_then_host(tmp_path: Path) -> None:

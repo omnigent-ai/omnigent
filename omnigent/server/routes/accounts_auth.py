@@ -24,6 +24,7 @@ password hash, not an IdP authorization code exchange.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import logging
 import re
@@ -36,6 +37,7 @@ from pydantic import BaseModel, Field
 from starlette.responses import JSONResponse, RedirectResponse, Response
 
 from omnigent.db.account_authority import bind_account_authority, target_account_scope
+from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.server.accounts_store import SqlAlchemyAccountStore
 from omnigent.server.admin_list import AdminList, promote_if_listed
 from omnigent.server.auth import (
@@ -266,6 +268,14 @@ def create_accounts_auth_router(
     if config is None:
         raise RuntimeError("accounts auth provider has no accounts configuration")
     router = APIRouter()
+    # Keep first-admin claims and name checks/invite redemption single-flight.
+    registration_lock = asyncio.Lock()
+    # Password verification is deliberately expensive, so keep its admission
+    # single-flight: exactly one login worker runs at a time, the same
+    # concurrency the event loop itself ever gave it before the work moved
+    # off the loop. The lock is held until the worker settles, cancellation
+    # included.
+    login_lock = asyncio.Lock()
 
     _secure = config.secure_cookies
     _session_cookie = config.session_cookie_name
@@ -303,6 +313,10 @@ def create_accounts_auth_router(
         missing so timing comparison is constant). This matches
         OWASP authentication cheat-sheet guidance.
         """
+        async with login_lock:
+            return await to_thread_joined(_login, body)
+
+    def _login(body: LoginRequest) -> Response:
         username = body.username.strip().lower()
         password_hash, generation = account_store.login_snapshot(username)
         if generation is not None:
@@ -478,6 +492,10 @@ def create_accounts_auth_router(
         is consumed in that case — the user was genuinely racing
         another registrant for the same token, which is fine.
         """
+        async with registration_lock:
+            return await to_thread_joined(_register, body)
+
+    def _register(body: RegisterRequest) -> Response:
         err = _validate_username(body.username)
         if err is not None:
             return JSONResponse(status_code=400, content={"error": err})
@@ -562,6 +580,10 @@ def create_accounts_auth_router(
         that pre-seeds ``OMNIGENT_ACCOUNTS_INIT_ADMIN_PASSWORD`` also
         won't (the admin exists at boot, so this 409s).
         """
+        async with registration_lock:
+            return await to_thread_joined(_setup, body)
+
+    def _setup(body: SetupRequest) -> Response:
         # Gate: only while no account has been claimed yet. Checked
         # against the same "any password-having user" predicate the
         # bootstrap uses, so the two agree on what "set up" means.
@@ -779,7 +801,10 @@ def create_accounts_auth_router(
         persistent = getattr(request.app.state, "scheduled_task_dispatch_enabled", False)
         owned_task_ids: list[str] = []
         if scheduled_task_store is not None and scheduler is not None and not persistent:
-            owned_task_ids = [t.id for t in scheduled_task_store.list(owner_user_id=user_id)]
+            owned_task_ids = [
+                t.id
+                for t in await asyncio.to_thread(scheduled_task_store.list, owner_user_id=user_id)
+            ]
 
         result = account_store.delete_user(user_id)
         if result is None:

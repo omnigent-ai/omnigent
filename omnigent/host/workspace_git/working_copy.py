@@ -570,15 +570,28 @@ def _is_object_present(name: str) -> bool:
     return is_object_name(name) and any(character != "0" for character in name)
 
 
-def parse_raw_diff(output: bytes, *, committed_head: bool) -> tuple[list[ChangedFile], int]:
-    """Changed files from ``diff --raw -z``, and how many names weren't UTF-8.
+@dataclass(frozen=True)
+class UnlistedFile:
+    """A changed file the listing leaves out: its name isn't UTF-8, or leaves the folder."""
+
+    name: bytes
+    # Its blobs on each side that has one.
+    objects: tuple[str, ...]
+    # A crafted tree's name with a `..`, `.` or empty component, which Git won't check out.
+    leaves_folder: bool = False
+
+
+def parse_raw_diff(
+    output: bytes, *, committed_head: bool
+) -> tuple[list[ChangedFile], list[UnlistedFile]]:
+    """Changed files from ``diff --raw -z``, and the ones whose names weren't UTF-8.
 
     With ``committed_head``, each record's new object is the head's blob.
     :raises ComparisonUnavailableError: TOO_MANY_FILES past the listing's limit.
     """
     records = iter(output.split(b"\0"))
     entries: list[ChangedFile] = []
-    unrepresentable = 0
+    unlisted: list[UnlistedFile] = []
     for header in records:
         if not header:
             continue
@@ -589,12 +602,15 @@ def parse_raw_diff(output: bytes, *, committed_head: bool) -> tuple[list[Changed
         if len(parts) != 5:
             continue
         old_mode, new_mode, old_object, new_object, status_text = parts
+        present = (old_object, *([new_object] if committed_head else []))
+        objects = tuple(name for name in present if _is_object_present(name))
         try:
             path_text = path.decode("utf-8")
         except UnicodeDecodeError:
-            unrepresentable += 1
+            unlisted.append(UnlistedFile(name=path, objects=objects))
             continue
         if not is_inside(path_text):
+            unlisted.append(UnlistedFile(name=path, objects=objects, leaves_folder=True))
             continue
         entry = ChangedFile(
             path=path_text,
@@ -614,7 +630,12 @@ def parse_raw_diff(output: bytes, *, committed_head: bool) -> tuple[list[Changed
     for entry in entries:
         if not unique or unique[-1].path != entry.path:
             unique.append(entry)
-    return unique, unrepresentable
+    return unique, unlisted
+
+
+def unrepresentable_names(unlisted: Sequence[UnlistedFile]) -> int:
+    """How many of the files left out of a listing are so because their names aren't UTF-8."""
+    return sum(not file.leaves_folder for file in unlisted)
 
 
 async def object_sizes(
@@ -706,14 +727,14 @@ async def mark_filtered(
             entry.problem = CHANGED_FILE_PROBLEM_FILTERED
 
 
-def _argument_batches(paths: Sequence[str]) -> list[list[str]]:
-    """Split paths into lists of at most ``_ARGUMENT_BATCH_BYTES`` each."""
+def argument_batches(paths: Sequence[str], budget: int = _ARGUMENT_BATCH_BYTES) -> list[list[str]]:
+    """Split paths into lists of at most ``budget`` bytes of arguments each."""
     batches: list[list[str]] = []
     batch: list[str] = []
     size = 0
     for path in paths:
         length = len(path.encode()) + 1
-        if batch and size + length > _ARGUMENT_BATCH_BYTES:
+        if batch and size + length > budget:
             batches.append(batch)
             batch, size = [], 0
         batch.append(path)
@@ -743,7 +764,7 @@ async def count_lines(
     ]
     counts: dict[str, tuple[int, int] | None] = {}
     collected = 0
-    for batch in _argument_batches(countable):
+    for batch in argument_batches(countable):
         output = await repository.run(
             numstat_arguments(batch),
             deadline=deadline,
@@ -842,7 +863,8 @@ async def list_changes(
             stdout_bytes=LISTING_OUTPUT_BYTES,
         ),
     )
-    entries, unrepresentable = parse_raw_diff(diff_output, committed_head=False)
+    entries, unlisted = parse_raw_diff(diff_output, committed_head=False)
+    unrepresentable = unrepresentable_names(unlisted)
     listed_by_diff = list(entries)
     conflicted = _conflicted_paths(unmerged_output)
     for entry in entries:
@@ -995,7 +1017,13 @@ async def list_working_copy_changes(
         working_copy_head = base.kind != COMPARISON_KIND_REVISIONS or base.head_is_working_copy
         # Only a client that asks, since it must read the head side from the snapshot too.
         from_snapshot = (
-            await snapshot_changes(repository, base, workspace or root, deadline)
+            await snapshot_changes(
+                repository,
+                base,
+                workspace or root,
+                deadline,
+                nested_repositories=request.nested_repositories,
+            )
             if working_copy_head and request.from_snapshot
             else None
         )

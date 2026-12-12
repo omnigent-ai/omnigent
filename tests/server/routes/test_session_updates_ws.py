@@ -26,13 +26,16 @@ from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
 import omnigent.server.routes.sessions as sessions_routes
+from omnigent.db.utils import get_or_create_engine
 from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ, UnifiedAuthProvider
 from omnigent.server.routes.sessions import SessionLiveness, create_sessions_router
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.comment_store.sqlalchemy_store import SqlAlchemyCommentStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from tests._helpers.statements import recorded_statements
 from tests._helpers.websocket import receive_json_before
+from tests.server.test_session_read_checkout_budget import meter_engine
 
 ALICE = "alice@example.com"
 BOB = "bob@example.com"
@@ -199,17 +202,34 @@ def test_timed_receive_cancels_an_idle_read_without_losing_the_socket(
 
 
 def test_watch_returns_snapshot_of_accessible_sessions(
-    app: FastAPI, stores, debug_log_rows: list[dict[str, Any]]
+    app: FastAPI,
+    stores,
+    debug_log_rows: list[dict[str, Any]],
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A ``watch`` for owned ids returns a snapshot containing exactly
     those sessions, with their persisted titles."""
     s1 = _seed_session(stores, owner=ALICE, title="first")
     s2 = _seed_session(stores, owner=ALICE, title="second")
+    # Keep the 4s background rescan out of the single-tick checkout budget under CI load.
+    monkeypatch.setattr(sessions_routes, "_SESSION_UPDATES_RESCAN_INTERVAL_S", 60)
     with TestClient(app).websocket_connect(
         "/v1/sessions/updates", headers={"X-Forwarded-Email": ALICE}
     ) as ws:
-        ws.send_text(json.dumps({"type": "watch", "session_ids": [s1, s2]}))
-        snapshot = _recv_until(ws, {"snapshot"})
+        # Guard checkout fan-out that is invisible in an otherwise correct snapshot.
+        with (
+            meter_engine(get_or_create_engine(db_uri), monkeypatch) as meter,
+            recorded_statements(db_uri) as statements,
+        ):
+            ws.send_text(json.dumps({"type": "watch", "session_ids": [s1, s2]}))
+            snapshot = _recv_until(ws, {"snapshot"})
+        selects = [sql for sql in statements if sql.lstrip().upper().startswith("SELECT")]
+        print(f"updates tick: {len(selects)} SELECTs, {meter.checkouts} checkouts")
+        # Concurrent enrichments remain outside the serial read scope.
+        assert 1 <= meter.checkouts <= 7, (len(selects), meter.checkouts)
+        # Allow the optional initialization reads seen in a standalone run.
+        assert 1 <= len(selects) <= 15
         items = {item["id"]: item for item in snapshot["items"]}  # type: ignore[index]
         # Both watched, owned sessions are present — proves the snapshot
         # reads real conversation rows for exactly the watched ids.

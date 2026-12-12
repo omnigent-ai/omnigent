@@ -943,8 +943,8 @@ describe("the Commits and Changes tabs", () => {
       const toolbar = render(
         <TooltipProvider>{props.presentation!.toolbar!(toolbarProps)}</TooltipProvider>,
       );
-      fireEvent.pointerDown(screen.getByRole("button", { name: "Diff options" }), { button: 0 });
-      fireEvent.click(screen.getByRole("menuitemcheckbox", { name: "Wrap long lines" }));
+      fireEvent.click(screen.getByRole("button", { name: "Diff options" }));
+      fireEvent.click(screen.getByRole("switch", { name: "Wrap long lines" }));
       toolbar.unmount();
     };
     const lastBody = () => mocks.body.mock.lastCall![0] as WorkingCopyDiffReviewBodyProps;

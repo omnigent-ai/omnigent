@@ -17,6 +17,9 @@ from pydantic import BaseModel, Field
 
 from omnigent.process_logging import data_dir
 
+# Asks a link or unlink to answer with the session's associations, not a full panel read.
+ASSOCIATION_REPLY = "association"
+
 
 class PullRequestRef(BaseModel):
     """A PR belongs to its base repository, including for fork PRs."""

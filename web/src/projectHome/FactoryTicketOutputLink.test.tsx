@@ -1,9 +1,7 @@
 // Generic ticket links must open their destination without claiming pull-request status.
-import { cleanup, render, screen } from "@testing-library/react";
-import { afterEach, expect, it } from "vitest";
+import { render, screen } from "@testing-library/react";
+import { expect, it } from "vitest";
 import { FactoryTicketOutputLink } from "./FactoryTicketOutputLink";
-
-afterEach(cleanup);
 
 it("renders an external link without pull-request labels", () => {
   const url = "https://tracker.example.test/issues/7?view=full#discussion";
@@ -12,5 +10,7 @@ it("renders an external link without pull-request labels", () => {
   expect(link).toHaveAttribute("href", url);
   expect(link).toHaveAttribute("target", "_blank");
   expect(link).toHaveAttribute("rel", "noopener noreferrer");
+  expect(screen.queryByTestId("pr-status-pills")).toBeNull();
+  expect(screen.getByText("External link")).toBeInTheDocument();
   expect(screen.queryByText(/pull request/i)).toBeNull();
 });

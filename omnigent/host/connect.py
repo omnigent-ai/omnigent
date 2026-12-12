@@ -15,6 +15,7 @@ import contextlib
 import errno
 import functools
 import importlib
+import itertools
 import json
 import logging
 import os
@@ -36,6 +37,8 @@ import click
 import httpx
 import psutil
 import websockets.asyncio.client
+import yaml
+from pydantic import ValidationError
 from websockets.exceptions import ConnectionClosed, InvalidStatus, InvalidURI
 
 from omnigent._platform import (
@@ -80,6 +83,22 @@ from omnigent.host.frames import (
     SERVER_CAP_DISK_STATUS,
     SERVER_CAPABILITIES_HEADER,
     WORKSPACE_MISSING_ERROR_CODE,
+    HostChromeBrowserConfigFrame,
+    HostChromeBrowserConfigResultFrame,
+    HostChromeCopySignInsFrame,
+    HostChromeCopySignInsResultFrame,
+    HostChromeProfileResetFrame,
+    HostChromeProfileResetResultFrame,
+    HostChromeProfileSetupCancelFrame,
+    HostChromeProfileSetupCancelResultFrame,
+    HostChromeProfileSetupCompletedFrame,
+    HostChromeProfileSetupConfigFrame,
+    HostChromeProfileSetupConfigResultFrame,
+    HostChromeProfileSetupFrame,
+    HostChromeProfileSetupResultFrame,
+    HostChromeProfileSetupSettingsFrame,
+    HostChromeProfileSetupStatusFrame,
+    HostChromeProfileSetupStatusResultFrame,
     HostCloneRepositoryFrame,
     HostConnectionErrorFrame,
     HostCreateDirFrame,
@@ -210,6 +229,13 @@ from omnigent.process_logging import (
     should_log_to_stderr,
 )
 from omnigent.runner._zygote import ZYGOTE_ENABLED_ENV_VAR
+from omnigent.runner.chrome_browser_profile import (
+    CHROME_BROWSER_PROFILE_SETUP_ENV,
+    ChromeBrowserProfileSetup,
+    configured_profile_setup,
+    parse_profile_setup,
+    profile_setup_error,
+)
 from omnigent.runner.identity import (
     RUNNER_AUTH_REJECTED_EXIT_CODE,
     RUNNER_CONNECT_MARKER_ENV_VAR,
@@ -247,18 +273,24 @@ from omnigent.runtime.websocket_metrics import (
     record_websocket_disconnected,
     websocket_close_code,
     websocket_close_reason,
+    websocket_rate_limit_hint,
 )
 from omnigent.scheduled_context import current_scheduled_run, scheduled_run_scope
 from omnigent.util.env_credentials import env_names_with_omnigent_prefix
 from omnigent.util.suspend_watch import watch_for_resume
 from omnigent.util.tls import client_ssl_context
 from omnigent.util.tunnel_limits import (
+    TUNNEL_AUTH_RETRY_BASE_ENV_VAR,
     TUNNEL_KEEPALIVE_PING_INTERVAL_S,
     TUNNEL_KEEPALIVE_PING_TIMEOUT_S,
+    tunnel_auth_retry_delay_s,
 )
 from omnigent.version import VERSION
 
 if TYPE_CHECKING:
+    from omnigent.host.chrome_browser_host import ChromeBrowserHost
+    from omnigent.host.chrome_profile_setup import ChromeProfileSetup, SetupOutcome
+    from omnigent.host.chrome_sign_in_copy import SignInCopier
     from omnigent.host.mcp_tools import HostMcpTools
     from omnigent.host.workspace_binding import WorkspaceSocketBinding
     from omnigent.host.workspace_service import WorkspaceSocket
@@ -562,6 +594,17 @@ _FIRST_DIAL_WARMUP_MAX_WAIT_S = 0.5
 _RECONNECT_BASE_S = 0.5
 _RECONNECT_CAP_S = 3.0
 _RECONNECT_JITTER = 0.5
+# Server recycles spread over [base, base * factor] (0.5-3 s), like the runner
+# tunnel, so tunnels a rollout closes together don't all reconnect in one spike.
+_RECYCLE_SPREAD_FACTOR = 6.0
+# A rate-limited upgrade (HTTP 429) or close (1013) backs off from 1 s to a minute,
+# waiting at least the server's hint, and resets only once a tunnel works.
+_RATE_LIMIT_BACKOFF_BASE_S = 1.0
+_RATE_LIMIT_BACKOFF_CAP_S = 60.0
+# Hosts given the same hint spread over the following 20% instead of returning together.
+_RATE_LIMIT_HINT_JITTER = 0.2
+# Longest server hint honored, so a bad header can't park a host for hours.
+_RATE_LIMIT_MAX_HINT_S = 120.0
 # A refused connection means nothing is listening yet (a restarting server) and
 # costs neither side anything, so it is retried on a short cadence instead of
 # the backoff ladder. The window covers a restart; past it the ladder applies.
@@ -591,16 +634,16 @@ _OPEN_TIMEOUT_CAP_S = 30.0
 # outage and shouldn't hammer the endpoint twice a second.
 _RECYCLE_PROMPT_MAX_STREAK = 10
 # Fresh hosts get a short auth-retry window for Databricks OAuth refreshes.
-# Established hosts retry auth failures indefinitely to preserve sessions.
+# Established hosts retry auth failures indefinitely, on the slower auth backoff, to
+# preserve sessions.
 _MAX_CONSECUTIVE_AUTH_ERRORS = 3
 # Loopback refusals before exit (~5 min: prompt window, then backoff cap);
 # nothing listens on the port, so the local server is gone.
 _LOOPBACK_REFUSED_FATAL_ATTEMPTS = 160
 
-# Consecutive post-connect 401/403 (or 404) rejections (~90 s at the backoff
-# cap) before the retry loop escalates its operator message from a transient
-# hint to a "this may not self-heal" prompt. Operator-facing only — the host
-# keeps retrying and never exits.
+# Consecutive post-connect 404 rejections (~90 s at the backoff cap) before the
+# retry loop escalates its operator message from a transient hint to a "this may
+# not self-heal" prompt. Operator-facing only — the host keeps retrying.
 _AUTH_REJECT_ESCALATE_ATTEMPTS = 30
 
 # Consecutive accepted-then-silent connections (upgrade completed, then the
@@ -853,6 +896,11 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         "OMNIGENT_HARNESS_IDLE_TIMEOUT_S",
         "OMNIGENT_NATIVE_PANE_IDLE_TIMEOUT_S",
         "OMNIGENT_RUNNER_HUMAN_WAIT_HOLD_S",
+        # Policy-server outage fallback the native policy hook reads in the
+        # runner (``deny`` fails closed). Governance knob, not a secret.
+        "OMNIGENT_POLICY_UNAVAILABLE_ACTION",
+        # The refused-tunnel backoff base, so the host's runners follow the same schedule.
+        TUNNEL_AUTH_RETRY_BASE_ENV_VAR,
         # Opaque request-routing headers (dev/test): a JSON header map folded by
         # cli_auth.databricks_request_headers into every client→server connection
         # so a request pins to a specific server instance/replica. Must reach the
@@ -892,6 +940,15 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         # Keep the native-terminal idle-poll backoff kill switch (a non-secret
         # boolean) readable by spawned runners, where the watcher reads it.
         "OMNIGENT_TERMINAL_IDLE_POLL_BACKOFF",
+        # Loopback DevTools address (not a secret) of the Chrome the Chrome
+        # browser tab shows; runners need it to attach.
+        "OMNIGENT_CHROME_BROWSER_CDP_URL",
+        # Path of the host-owned Chrome's state file, where runners record
+        # which session owns which tab.
+        "OMNIGENT_CHROME_BROWSER_STATE_FILE",
+        # Which pages mean the Chrome profile needs a managed sign-in (JSON, no
+        # secrets); a self-hosted fallback when the server sends no setting.
+        "OMNIGENT_CHROME_BROWSER_PROFILE_SETUP",
     }
     # Windows system / profile constants (SYSTEMROOT is mandatory for Winsock,
     # USERPROFILE for Path.home(), etc.); a no-op on POSIX. See _platform.
@@ -1272,6 +1329,10 @@ def _with_model_configuration_source(
     return [{**model, "source": source} for model in models]
 
 
+# Orders runner handles by launch; see _RunnerHandle.launch_order.
+_RUNNER_LAUNCH_ORDER = itertools.count()
+
+
 @dataclass
 class _RunnerHandle:
     """A spawned runner subprocess and where its output lands.
@@ -1292,6 +1353,8 @@ class _RunnerHandle:
         or superseded launches, even after the exit watcher pops them.
     :param create_time: Process start time recorded while the runner was
         alive, used to reject a reused PID before signalling a forked runner.
+    :param launch_order: Increases with each handle, so the latest launch for
+        a session can be told from an older runner that still names it.
     """
 
     proc: subprocess.Popen[bytes] | ZygoteRunnerProc
@@ -1300,6 +1363,7 @@ class _RunnerHandle:
     connect_marker: Path | None = None
     stop_requested: bool = False
     create_time: float | None = None
+    launch_order: int = dataclass_field(default_factory=lambda: next(_RUNNER_LAUNCH_ORDER))
 
 
 @dataclass(frozen=True)
@@ -1355,6 +1419,14 @@ class HostRetryableConnectionError(Exception):
     """Server-reported channel failure that should use reconnect backoff."""
 
 
+# How long the Settings switch waits for Chrome's first launch; within the server's 30 s.
+_CHROME_BROWSER_FIRST_LAUNCH_S = 15.0
+_CHROME_BROWSER_EXTERNAL = (
+    "This host uses the Chrome that OMNIGENT_CHROME_BROWSER_CDP_URL names, so it doesn't "
+    "start its own."
+)
+
+
 class HostProcess:
     """Manages the host daemon lifecycle.
 
@@ -1373,6 +1445,10 @@ class HostProcess:
         lifecycle_lock: DaemonLifecycleLock | None = None,
         interactive_shells: list[str] | None = None,
         server_still_ours: Callable[[], bool] | None = None,
+        chrome_browser: ChromeBrowserHost | None = None,
+        chrome_browser_requested: bool = False,
+        config_path: Path | None = None,
+        zygote: ZygoteManager | None = None,
     ) -> None:
         """Initialize the host process.
 
@@ -1386,7 +1462,23 @@ class HostProcess:
         :param server_still_ours: For a local-mode host, reports whether the
             local server it started is still the one on ``server_url``; while
             it is ``False`` each attempt is treated as refused instead of dialing.
+        :param chrome_browser: The Chrome this host owns for the Chrome browser
+            tab, or ``None`` when host-owned Chrome is off.
+        :param chrome_browser_requested: Whether ``--chrome-browser`` was passed.
+        :param config_path: The host's ``config.yaml``, where Settings turns
+            host-owned Chrome on or off; the global config when ``None``.
+        :param zygote: A runner zygote the caller already began starting (see
+            :func:`_prestart_runner_zygote`); the host builds its own when ``None``.
         """
+        self._chrome_browser: ChromeBrowserHost | None = None
+        self._chrome_profile_setup: ChromeProfileSetup | None = None
+        self._chrome_sign_in_copier: SignInCopier | None = None
+        if chrome_browser is not None:
+            self._attach_chrome_browser(chrome_browser)
+        self._chrome_browser_requested = chrome_browser_requested
+        self._config_path = config_path
+        # One switch at a time, so Chrome's state and config.yaml always agree.
+        self._chrome_browser_switch_lock = asyncio.Lock()
         self._identity = identity
         self._server_url = server_url.rstrip("/")
         self._server_still_ours = server_still_ours
@@ -1405,9 +1497,28 @@ class HostProcess:
         self._harness_tmp_parent = resolve_harness_tmp_parent()
         self._runners: dict[str, _RunnerHandle] = {}
         self._disk_paths: set[Path] = set()
+        # The server's Chrome browser profile setup (JSON) for this connection;
+        # it replaces the host's own values for new runners.
+        self._chrome_profile_setup_json: str | None = None
+        # The host's own setting, saved from Settings; it beats the host's environment.
+        from omnigent.config import global_config_path
+        from omnigent.host.chrome_browser_host import saved_profile_setup
+
+        self._saved_chrome_profile_setup = saved_profile_setup(global_config_path())
+        # One rewrite of config.yaml's host: section at a time; both Chrome settings live there.
+        self._host_config_save_lock = asyncio.Lock()
         from omnigent.onboarding.provider_config import load_config
 
-        host_config = load_config().get("host", {})
+        config = load_config()
+        host_config = config.get("host", {})
+        self._workspace_file_mentions: dict[str, bool] = {}
+        if config.get("acp"):
+            try:
+                from omnigent.onboarding.acp_auth import acp_file_mentions_map
+
+                self._workspace_file_mentions = acp_file_mentions_map(config)
+            except Exception:
+                _logger.debug("ACP file mention metadata unavailable", exc_info=True)
         self._recover_interrupted_sessions = (
             isinstance(host_config, dict)
             and host_config.get("recover_interrupted_sessions") is True
@@ -1467,7 +1578,8 @@ class HostProcess:
         self._active_harness_logins: dict[str, _ActiveHarnessLogin] = {}
         # Consecutive login-page redirects; reset by a successful upgrade.
         self._login_redirect_streak = 0
-        # Reset by a successful upgrade or non-auth error; bounds fresh-host refresh retries.
+        # 401/403 refusals: bounds a fresh host's refresh retries (any other error starts
+        # it over) and paces a connected host's backoff (only a successful upgrade does).
         self._auth_retry_streak = 0
         # Consecutive connection-refused connect failures; reset by an accepted
         # upgrade or any non-refused error. Fatal past a bounded streak only
@@ -1531,11 +1643,10 @@ class HostProcess:
         # latches so future launches take the direct Popen path, while
         # ``_zygote`` is retained so a still-running zygote is reaped on daemon
         # shutdown. The zygote is an optimization, never required.
-        _zygote_optout = os.environ.get(ZYGOTE_ENABLED_ENV_VAR)
-        self._zygote_enabled = IS_POSIX and not (
-            _zygote_optout is not None and not env_truthy(_zygote_optout)
-        )
-        self._zygote: ZygoteManager | None = ZygoteManager() if self._zygote_enabled else None
+        self._zygote_enabled = _runner_zygote_enabled()
+        self._zygote: ZygoteManager | None = zygote if self._zygote_enabled else None
+        if self._zygote is None and self._zygote_enabled:
+            self._zygote = ZygoteManager()
         self._zygote_disabled = False
         # Warms the zygote at daemon start so the first launch doesn't pay
         # its one-time import; see run().
@@ -1578,6 +1689,7 @@ class HostProcess:
         self._workspace_socket_task: asyncio.Task[None] | None = None
         # Set once the first registration is sent or the first dial fails.
         self._first_dial_settled = asyncio.Event()
+        self._hello_sent = False
         self._deferred_warmup_task: asyncio.Task[None] | None = None
         # Set by _on_resume_from_suspend when it aborts a live tunnel after a
         # detected resume; read+cleared in run()'s reconnect handler to force a
@@ -1609,6 +1721,14 @@ class HostProcess:
         zygote_pid = self._zygote.unreaped_pid if self._zygote is not None else None
         if zygote_pid is not None:
             pids.add(zygote_pid)
+        # asyncio collects the host-owned Chrome's exit; the supervisor reads its code.
+        chrome_pid = self._chrome_browser.child_pid if self._chrome_browser is not None else None
+        if chrome_pid is not None:
+            pids.add(chrome_pid)
+        # Likewise the visible setup Chrome; setup waits on its exit.
+        setup = self._chrome_profile_setup
+        if setup is not None and (setup_pid := setup.child_pid) is not None:
+            pids.add(setup_pid)
         pids.update(
             pid
             for active in self._active_harness_logins.values()
@@ -1776,6 +1896,23 @@ class HostProcess:
 
         return display_server_url(self._server_url)
 
+    def _print_sign_in_required(self, status: int, wait_s: float) -> None:
+        """Say that the server keeps refusing this connected host's tunnel, and when it retries.
+
+        :param status: The refusal's HTTP status, e.g. ``401``.
+        :param wait_s: Seconds until the next attempt, e.g. ``42.0``.
+        :returns: None.
+        """
+        notice = (
+            f"Sign-in required: the server has refused the host tunnel "
+            f"{self._auth_retry_streak} times in a row (HTTP {status}). Run "
+            f"`{cli_invocation()} login {self._login_hint_url()}`, or reconnect your VPN "
+            f"if this network is blocked. Retrying in {wait_s:.0f}s, backing off to about "
+            "every 5 minutes; the host reconnects on its own once the server accepts it."
+        )
+        _logger.warning("%s", notice)
+        _print_host_status(f"⚠ {notice}", stderr=True)
+
     def _credentials_fix_hint(self) -> str:
         """Build the remedy for a credential failure.
 
@@ -1912,36 +2049,17 @@ class HostProcess:
                 self._auth_retry_streak < _MAX_CONSECUTIVE_AUTH_ERRORS
             )
             if should_retry:
-                # A sustained streak (vs. a brief VPN blip) means the credential
-                # is very likely permanently rejected: escalate the operator
-                # signal and name re-auth, but keep retrying so a real outage
-                # self-heals.
-                if (
-                    self._auth_retry_streak >= _AUTH_REJECT_ESCALATE_ATTEMPTS
-                    and self._auth_retry_streak % _AUTH_REJECT_ESCALATE_ATTEMPTS == 0
-                ):
-                    escalated = (
-                        f"{cause} The server has rejected it "
-                        f"{self._auth_retry_streak} times in a row — this is no "
-                        "longer a transient network blip. If it persists, the "
-                        "stored credential is likely no longer valid: run "
-                        f"`{cli_invocation()} login {self._login_hint_url()}` and restart the "
-                        "host. Still retrying."
+                _logger.warning("%s Retrying — check your VPN/network.", cause)
+                if self._auth_retry_streak == 1:
+                    # The warning above lands only in the CLI log file;
+                    # print once per outage so a foreground `omnigent host`
+                    # isn't silent.
+                    _print_host_status(
+                        f"⚠ {cause} Retrying — this usually means the VPN or "
+                        "network dropped. It will reconnect automatically "
+                        "once connectivity returns.",
+                        stderr=True,
                     )
-                    _logger.warning("%s", escalated)
-                    _print_host_status(f"⚠ {escalated}", stderr=True)
-                else:
-                    _logger.warning("%s Retrying — check your VPN/network.", cause)
-                    if self._auth_retry_streak == 1:
-                        # The warning above lands only in the CLI log file;
-                        # print once per outage so a foreground `omnigent host`
-                        # isn't silent.
-                        _print_host_status(
-                            f"⚠ {cause} Retrying — this usually means the VPN or "
-                            "network dropped. It will reconnect automatically "
-                            "once connectivity returns.",
-                            stderr=True,
-                        )
                 return None
         if status == 401:
             return HostConnectError(
@@ -2302,6 +2420,22 @@ class HostProcess:
             inference_config=frame.inference_config,
             session_env=session_env,
         )
+        # Only a setting with a sign-in start page guides the runner; one that just
+        # lists sites to copy never replaces the next one down.
+        server_setting = (
+            parse_profile_setup(self._chrome_profile_setup_json)
+            if self._chrome_profile_setup_json is not None
+            else None
+        )
+        if self._chrome_browser is not None:
+            env.update(self._chrome_browser.runner_env())
+        saved_setting = self._saved_chrome_profile_setup
+        if self._chrome_profile_setup_json is not None and (
+            server_setting is None or server_setting.guides_sign_in
+        ):
+            env[CHROME_BROWSER_PROFILE_SETUP_ENV] = self._chrome_profile_setup_json
+        elif saved_setting is not None and saved_setting.guides_sign_in:
+            env[CHROME_BROWSER_PROFILE_SETUP_ENV] = json.dumps(saved_setting.to_json_object())
         if frame.inference_config is not None:
             try:
                 inference_path = await asyncio.to_thread(
@@ -2682,6 +2816,22 @@ class HostProcess:
         # freeze the daemon's control handler.
         await self._stop_runner_and_trigger(handle.proc, "runner_stopped")
         _logger.info("Stopped runner %s", frame.runner_id)
+        if self._chrome_browser is not None:
+            # Sessions whose current runner this was end; their tabs go with them. A
+            # session's latest launch decides, so a relaunch keeps its session's tabs.
+            launches = sorted(
+                [*self._runners.items(), (frame.runner_id, handle)],
+                key=lambda item: item[1].launch_order,
+            )
+            latest_launches = {
+                launched.session_id: launched_id
+                for launched_id, launched in launches
+                if launched.session_id
+            }
+            try:
+                await self._chrome_browser.close_runner_tabs(frame.runner_id, latest_launches)
+            except Exception:
+                _logger.warning("Could not close the session's Chrome tabs", exc_info=True)
         _print_host_status(
             f"  ↓ Runner stopped: {frame.runner_id}",
             runner_id=frame.runner_id,
@@ -3892,6 +4042,385 @@ class HostProcess:
             harness_accounts=accounts,
         )
 
+    def _attach_chrome_browser(self, chrome_browser: ChromeBrowserHost) -> None:
+        """Make *chrome_browser* the host's Chrome, with its profile setup and sign-in copy."""
+        from omnigent.host.chrome_profile_setup import ChromeProfileSetup
+        from omnigent.host.chrome_sign_in_copy import SignInCopier
+
+        setup = ChromeProfileSetup(
+            chrome_browser,
+            setting=self._current_chrome_profile_setup,
+            on_completed=self._report_chrome_profile_setup,
+            copying=lambda: (
+                self._chrome_sign_in_copier is not None and self._chrome_sign_in_copier.copying
+            ),
+        )
+        self._chrome_sign_in_copier = SignInCopier(
+            chrome_browser,
+            setting=self._current_copy_sign_in_domains,
+            busy=lambda: setup.busy,
+        )
+        self._chrome_profile_setup = setup
+        self._chrome_browser = chrome_browser
+
+    def _new_chrome_browser(self, data_dir: Path) -> ChromeBrowserHost:
+        """The Chrome the Settings switch starts, unprepared; tests swap in a fake."""
+        from omnigent.host.chrome_browser_host import ChromeBrowserHost
+
+        return ChromeBrowserHost(data_dir)
+
+    def _chrome_browser_config_file(self) -> Path:
+        from omnigent.config import global_config_path
+
+        return self._config_path if self._config_path is not None else global_config_path()
+
+    async def _run_chrome_browser(self) -> None:
+        """Start the attached host-owned Chrome, at host start or from the Settings switch."""
+        from omnigent.host import crash_reporting
+        from omnigent.runner.chrome_browser_state import record_host_chrome_turned_off
+
+        chrome_browser, setup = self._chrome_browser, self._chrome_profile_setup
+        if chrome_browser is None:
+            return
+        # A stop signal ends the host without its async teardown; stop Chrome then too.
+        crash_reporting.set_signal_exit_callback(chrome_browser.stop_for_signal_exit)
+        # Runners given its address while it was off may use it again.
+        await asyncio.to_thread(record_host_chrome_turned_off, chrome_browser.state_file, False)
+        if setup is not None:
+            await asyncio.to_thread(setup.recover_interrupted)
+        await chrome_browser.start()
+
+    async def _turn_chrome_browser_on(self) -> str | None:
+        """Start a host-owned Chrome now; returns why it can't, or ``None`` once it runs."""
+        from omnigent.host.chrome_browser_host import (
+            CHROME_NOT_INSTALLED,
+            ChromeProfileInUseError,
+            find_chrome_binary,
+            uses_own_chrome,
+        )
+        from omnigent.process_logging import data_dir
+
+        if uses_own_chrome():
+            return _CHROME_BROWSER_EXTERNAL
+        if await asyncio.to_thread(find_chrome_binary) is None:
+            return CHROME_NOT_INSTALLED
+        chrome_browser = self._new_chrome_browser(data_dir())
+        try:
+            await asyncio.to_thread(chrome_browser.prepare)
+        except ChromeProfileInUseError as exc:
+            return str(exc)
+        except OSError as exc:
+            _logger.exception("Could not prepare the host-owned Chrome")
+            return f"The host couldn't start its Chrome: {exc}"
+        self._attach_chrome_browser(chrome_browser)
+        try:
+            await self._run_chrome_browser()
+            # Chrome starts in the background; a first launch that fails is a failed turn-on.
+            # A slower one keeps going, and the tab shows how it ends.
+            launch_error = await chrome_browser.first_launch_error(_CHROME_BROWSER_FIRST_LAUNCH_S)
+        except Exception as exc:
+            _logger.exception("Could not start the host-owned Chrome")
+            launch_error = f"The host couldn't start its Chrome: {exc}"
+        if launch_error is not None:
+            # The start's own failure is what the owner needs to see, whatever the rollback does.
+            with contextlib.suppress(Exception):
+                await self._turn_chrome_browser_off()
+            return launch_error
+        _print_host_status(f"Chrome browser: host-owned Chrome on {chrome_browser.cdp_url}")
+        return None
+
+    async def _turn_chrome_browser_off(self, *, must_record: bool = False) -> str | None:
+        """Stop the host-owned Chrome; every runner then shows no Chrome browser.
+
+        :param must_record: Leave Chrome running, and say why, when the off marker
+            runners check can't be written; otherwise stop it anyway.
+        :returns: Why Chrome was left running, or ``None`` once it's stopped.
+        """
+        from omnigent.host import crash_reporting
+        from omnigent.runner.chrome_browser_state import record_host_chrome_turned_off
+
+        chrome_browser = self._chrome_browser
+        setup, copier = self._chrome_profile_setup, self._chrome_sign_in_copier
+        if chrome_browser is None:
+            return None
+        # Before the first await, so no setup, reset or copy starts while Chrome stops.
+        self._chrome_profile_setup = None
+        self._chrome_sign_in_copier = None
+        # First: runners launched while Chrome ran keep its address, and only this marker
+        # tells them it's gone.
+        try:
+            await asyncio.to_thread(record_host_chrome_turned_off, chrome_browser.state_file, True)
+        except OSError as exc:
+            _logger.warning("Could not record that the host's Chrome is off", exc_info=True)
+            if must_record:
+                self._chrome_profile_setup, self._chrome_sign_in_copier = setup, copier
+                return (
+                    "The host couldn't record that its Chrome is off for running sessions, "
+                    f"so it left Chrome on: {exc}"
+                )
+        if setup is not None:
+            with contextlib.suppress(Exception):
+                await setup.close()
+        await chrome_browser.stop()
+        # Only once Chrome has stopped: a cancelled or failed stop leaves it attached, so the
+        # host's shutdown, its stop signal and the orphan reaper still see it.
+        crash_reporting.set_signal_exit_callback(None)
+        self._chrome_browser = None
+        _print_host_status("Chrome browser: host-owned Chrome turned off")
+        return None
+
+    async def _handle_chrome_browser_config(
+        self, frame: HostChromeBrowserConfigFrame
+    ) -> HostChromeBrowserConfigResultFrame:
+        """Read whether the host runs its own Chrome, or turn it on or off and save that."""
+        from omnigent.host.chrome_browser_host import (
+            chrome_browser_enabled,
+            save_chrome_browser_enabled,
+        )
+        from omnigent.runner.chrome_browser import configured_cdp_url
+
+        config_file = self._chrome_browser_config_file()
+
+        async def result(
+            status: str, error: str | None = None
+        ) -> HostChromeBrowserConfigResultFrame:
+            # Only the config.yaml read blocks; the rest is the host's own state.
+            saved = await asyncio.to_thread(chrome_browser_enabled, config_file)
+            chrome_browser = self._chrome_browser
+            return HostChromeBrowserConfigResultFrame(
+                request_id=frame.request_id,
+                status=status,
+                enabled=chrome_browser is not None,
+                saved=saved,
+                requested_by_flag=self._chrome_browser_requested,
+                external=chrome_browser is None and configured_cdp_url() is not None,
+                error=error,
+            )
+
+        # A read doesn't wait for a switch in progress, which may take a while to start Chrome.
+        if not frame.save:
+            return await result("ok")
+        async with self._chrome_browser_switch_lock:
+            if frame.enabled and self._chrome_browser is None:
+                error = await self._turn_chrome_browser_on()
+                if error is not None:
+                    return await result("unavailable", error)
+            elif not frame.enabled and self._chrome_browser is not None:
+                setup, copier = self._chrome_profile_setup, self._chrome_sign_in_copier
+                if (setup is not None and setup.busy) or (copier is not None and copier.copying):
+                    return await result(
+                        "busy",
+                        "Browser setup, a reset or a sign-in copy is running. Try again when "
+                        "it finishes.",
+                    )
+                error = await self._turn_chrome_browser_off(must_record=True)
+                if error is not None:
+                    return await result("failed", error)
+            async with self._host_config_save_lock:
+                try:
+                    await asyncio.to_thread(
+                        save_chrome_browser_enabled, config_file, frame.enabled
+                    )
+                except (OSError, yaml.YAMLError, ValueError):
+                    _logger.warning("Could not save the Chrome browser setting")
+                    return await result(
+                        "failed",
+                        "The Chrome browser changed, but the host couldn't save it to its "
+                        "config.yaml, so it won't last a restart.",
+                    )
+            return await result("ok")
+
+    def _chrome_profile_setups(self) -> list[ChromeBrowserProfileSetup]:
+        """The server's profile setup setting, the host's saved one, then its env's."""
+        candidates = [
+            parse_profile_setup(self._chrome_profile_setup_json)
+            if self._chrome_profile_setup_json is not None
+            else None,
+            self._saved_chrome_profile_setup,
+            configured_profile_setup(),
+        ]
+        return [setting for setting in candidates if setting is not None]
+
+    def _current_chrome_profile_setup(self) -> ChromeBrowserProfileSetup | None:
+        """The first profile setup setting with a sign-in start page.
+
+        A setting that only lists sites to copy doesn't replace a guided one below it.
+        """
+        return next(
+            (setting for setting in self._chrome_profile_setups() if setting.guides_sign_in),
+            None,
+        )
+
+    def _current_copy_sign_in_domains(self) -> tuple[str, ...]:
+        """The copy sites of the first profile setup setting that lists any."""
+        return next(
+            (
+                tuple(setting.copy_sign_in_domains)
+                for setting in self._chrome_profile_setups()
+                if setting.copy_sign_in_domains
+            ),
+            (),
+        )
+
+    async def _handle_chrome_profile_setup_config(
+        self, frame: HostChromeProfileSetupConfigFrame
+    ) -> HostChromeProfileSetupConfigResultFrame:
+        """Read or save the host's own profile setup setting, for runners started afterwards."""
+        from omnigent.config import global_config_path
+        from omnigent.host.chrome_browser_host import save_profile_setup
+
+        if frame.save:
+            try:
+                setting = (
+                    None
+                    if frame.profile_setup is None
+                    else ChromeBrowserProfileSetup.model_validate(frame.profile_setup)
+                )
+            except ValidationError as exc:
+                return HostChromeProfileSetupConfigResultFrame(
+                    request_id=frame.request_id,
+                    status="invalid",
+                    error=profile_setup_error(exc),
+                )
+            # One save at a time, so the file and the value runners get always agree.
+            async with self._host_config_save_lock:
+                try:
+                    await asyncio.to_thread(save_profile_setup, global_config_path(), setting)
+                except (OSError, yaml.YAMLError, ValueError):
+                    _logger.warning("Could not save the Chrome browser profile setup setting")
+                    return HostChromeProfileSetupConfigResultFrame(
+                        request_id=frame.request_id,
+                        status="failed",
+                        error="The host couldn't read or save its config.yaml.",
+                    )
+                self._saved_chrome_profile_setup = setting
+        saved = self._saved_chrome_profile_setup
+        environment = configured_profile_setup()
+        return HostChromeProfileSetupConfigResultFrame(
+            request_id=frame.request_id,
+            status="ok",
+            profile_setup=saved.to_json_object() if saved is not None else None,
+            environment=environment.to_json_object() if environment is not None else None,
+        )
+
+    async def _report_chrome_profile_setup(self, outcome: SetupOutcome) -> None:
+        """Tell the connected server how a Chrome browser setup ended."""
+        ws = self._ws
+        if ws is None:
+            return
+        await self._send_text(
+            ws,
+            self._encode_frame(
+                HostChromeProfileSetupCompletedFrame(
+                    setup_id=outcome.setup_id,
+                    success=outcome.success,
+                    reason=outcome.reason,
+                    message=outcome.message,
+                )
+            ),
+        )
+
+    async def _handle_chrome_profile_frame(
+        self,
+        frame: HostChromeProfileSetupFrame
+        | HostChromeProfileSetupCancelFrame
+        | HostChromeProfileSetupStatusFrame
+        | HostChromeProfileResetFrame,
+    ) -> (
+        HostChromeProfileSetupResultFrame
+        | HostChromeProfileSetupCancelResultFrame
+        | HostChromeProfileSetupStatusResultFrame
+        | HostChromeProfileResetResultFrame
+    ):
+        """Start, cancel, report or reset the host-owned Chrome's profile setup."""
+        setup = self._chrome_profile_setup
+        unavailable = (
+            "This host doesn't own its Chrome, so it can't set the browser up. Turn on "
+            "Run a Chrome browser on this host in Settings > General > Chrome browser (or "
+            "start the host with `omnigent host --chrome-browser`), or sign your own Chrome "
+            "in by hand."
+        )
+        if isinstance(frame, HostChromeProfileSetupFrame):
+            if setup is None:
+                return HostChromeProfileSetupResultFrame(
+                    request_id=frame.request_id, status="unavailable", error=unavailable
+                )
+            started = await setup.start(
+                frame.setup_id, frame.session_id, start_url=frame.start_url
+            )
+            return HostChromeProfileSetupResultFrame(
+                request_id=frame.request_id,
+                status=started.status,
+                setup_id=started.setup_id,
+                error=started.error,
+                close_when_done=started.close_when_done,
+            )
+        if isinstance(frame, HostChromeProfileSetupStatusFrame):
+            if setup is None:
+                return HostChromeProfileSetupStatusResultFrame(
+                    request_id=frame.request_id, status="unavailable", error=unavailable
+                )
+            running_id, state = await asyncio.to_thread(setup.status)
+            return HostChromeProfileSetupStatusResultFrame(
+                request_id=frame.request_id,
+                status="ok",
+                setup_id=running_id,
+                state=state.setup.state,
+                started_by_session=state.setup.started_by_session,
+                message=state.setup.message,
+                setup_completed_at=state.setup_completed_at,
+                sign_in_available=await asyncio.to_thread(setup.sign_in_available),
+            )
+        if isinstance(frame, HostChromeProfileSetupCancelFrame):
+            if setup is None or not await setup.cancel(frame.setup_id):
+                return HostChromeProfileSetupCancelResultFrame(
+                    request_id=frame.request_id,
+                    status="not_found",
+                    error="No browser setup is running.",
+                )
+            return HostChromeProfileSetupCancelResultFrame(
+                request_id=frame.request_id, status="ok"
+            )
+        if setup is None:
+            return HostChromeProfileResetResultFrame(
+                request_id=frame.request_id, status="unavailable", error=unavailable
+            )
+        status, error = await setup.reset(frame.session_id)
+        return HostChromeProfileResetResultFrame(
+            request_id=frame.request_id, status=status, error=error
+        )
+
+    async def _handle_chrome_copy_sign_ins(
+        self, frame: HostChromeCopySignInsFrame
+    ) -> HostChromeCopySignInsResultFrame:
+        """Copy the owner's cookies from their everyday Chrome, or preview the copy."""
+        copier = self._chrome_sign_in_copier
+        if copier is None:
+            return HostChromeCopySignInsResultFrame(
+                request_id=frame.request_id,
+                status="unavailable",
+                error=(
+                    "This host doesn't own its Chrome, so it can't copy cookies into it. Turn "
+                    "host-owned Chrome on with `omnigent host --chrome-browser`."
+                ),
+            )
+        result = await (
+            copier.preview() if frame.preview else copier.copy(frame.session_id, frame.domains)
+        )
+        return HostChromeCopySignInsResultFrame(
+            request_id=frame.request_id,
+            status=result.status,
+            error=result.error,
+            reason=result.reason,
+            copied=result.copied,
+            domains=list(result.domains),
+            domains_copied=list(result.domains_copied),
+            domains_without_cookies=list(result.domains_without_cookies),
+            domains_rejected=list(result.domains_rejected),
+            skipped=result.skipped,
+            source_profile=result.source_profile,
+        )
+
     async def _cancel_all_harness_logins(self) -> None:
         """Terminate device-login processes when their owning tunnel ends."""
         active_logins = list(self._active_harness_logins.values())
@@ -4170,8 +4699,11 @@ class HostProcess:
                 )
             else:
                 reader = self._workspace_reader(expanded)
-                with pr_resource.server_tracking(
-                    params.get("server_tracked"), params.get("default_pr_url")
+                with (
+                    pr_resource.server_tracking(
+                        params.get("server_tracked"), params.get("default_pr_url")
+                    ),
+                    pr_resource.github_read_budget_scope(params.get("github_read_budget")),
                 ):
                     payload = self._dispatch_fs_op(reader, frame.op, frame.session_id, params)
         except WorkspaceReaderError as exc:
@@ -4816,8 +5348,11 @@ class HostProcess:
         from omnigent.runner import pr_resource
 
         try:
-            with pr_resource.server_tracking(
-                params.get("server_tracked"), params.get("default_pr_url")
+            with (
+                pr_resource.server_tracking(
+                    params.get("server_tracked"), params.get("default_pr_url")
+                ),
+                pr_resource.github_read_budget_scope(params.get("github_read_budget")),
             ):
                 payload = self._dispatch_fs_write_op(expanded, frame.op, params)
         except ValueError as exc:
@@ -4868,6 +5403,7 @@ class HostProcess:
                 str(params["session_id"]),
                 str(params["url"]),
                 str(params.get("action", "attach")),
+                reply=cast("str | None", params.get("reply")),
             )
         if op == "github_labels_update":
             return pr_resource.update_pr_labels(
@@ -5376,6 +5912,12 @@ class HostProcess:
             watch_for_resume(self._on_resume_from_suspend), name="host-suspend-watch"
         )
         self._workspace_binding = self._bind_workspace_socket()
+        try:
+            await self._run_chrome_browser()
+        except Exception:
+            _logger.exception("Could not start the host-owned Chrome")
+            with contextlib.suppress(Exception):
+                await self._turn_chrome_browser_off()
         # Warm the runner zygote now: start() blocks on its one-time import
         # of the runner graph (~1-2s), which otherwise lands inside the first
         # session launch of the daemon's life. Best-effort — a failure
@@ -5386,6 +5928,7 @@ class HostProcess:
                 name="host-zygote-prestart",
             )
         backoff = _RECONNECT_BASE_S
+        rate_limit_backoff = 0.0
         try:
             self._deferred_warmup_task = asyncio.create_task(
                 self._warm_up_after_first_dial(), name="host-deferred-warmup"
@@ -5397,6 +5940,7 @@ class HostProcess:
                 try:
                     await self._connect_and_serve()
                     backoff = _RECONNECT_BASE_S
+                    rate_limit_backoff = 0.0
                 except (KeyboardInterrupt, asyncio.CancelledError):
                     break
                 except HostConnectError:
@@ -5419,10 +5963,10 @@ class HostProcess:
                         # riding out a messy restart isn't killed by
                         # redirects accumulated across unrelated errors.
                         self._login_redirect_streak = 0
-                    if not (
+                    if not self._ever_connected and not (
                         isinstance(exc, InvalidStatus) and exc.response.status_code in (401, 403)
                     ):
-                        # Keep the refresh window limited to consecutive auth rejections.
+                        # Keep a fresh host's refresh window to consecutive auth rejections.
                         self._auth_retry_streak = 0
                     if not (isinstance(exc, InvalidStatus) and exc.response.status_code == 404):
                         # The 404 streak counts CONSECUTIVE restart-window
@@ -5536,7 +6080,42 @@ class HostProcess:
                             # gently instead of twice a second forever.
                             classified_recycle = False
                     recycle = woke or classified_recycle
-                    wait_s = _RECONNECT_BASE_S if recycle else backoff
+                    rate_limited, hint_s = websocket_rate_limit_hint(exc)
+                    if self._conn_frame_received:
+                        # A tunnel that carried frames worked, so a later limit starts over.
+                        rate_limit_backoff = 0.0
+                    if rate_limited:
+                        rate_limit_backoff = min(
+                            max(rate_limit_backoff * 2, _RATE_LIMIT_BACKOFF_BASE_S),
+                            _RATE_LIMIT_BACKOFF_CAP_S,
+                        )
+                        wait_s = rate_limit_backoff * (1 + random.random()) / 2
+                        if hint_s is not None:
+                            # The hint is a floor: a repeated short hint still backs off.
+                            wait_s = max(
+                                wait_s,
+                                min(hint_s, _RATE_LIMIT_MAX_HINT_S)
+                                * (1 + random.random() * _RATE_LIMIT_HINT_JITTER),
+                            )
+                    elif woke:
+                        wait_s = _RECONNECT_BASE_S
+                    elif recycle:
+                        wait_s = random.uniform(
+                            _RECONNECT_BASE_S, _RECONNECT_BASE_S * _RECYCLE_SPREAD_FACTOR
+                        )
+                    else:
+                        wait_s = backoff * (1 + random.random() * _RECONNECT_JITTER)
+                    if (
+                        self._ever_connected
+                        and isinstance(exc, InvalidStatus)
+                        and exc.response.status_code in (401, 403)
+                    ):
+                        # Retry the first refusal promptly, then back off for as long as the
+                        # refusals last. A fresh host keeps its quick failure after a few.
+                        auth_wait_s = tunnel_auth_retry_delay_s(self._auth_retry_streak)
+                        if auth_wait_s is not None:
+                            wait_s = auth_wait_s
+                            self._print_sign_in_required(exc.response.status_code, wait_s)
                     log_level = logging.WARNING
                     if not recycle and self._refused_since is not None:
                         refused_window_s = (
@@ -5553,14 +6132,25 @@ class HostProcess:
                             if not first_refusal:
                                 # One warning per outage; the prompt retries would flood the log.
                                 log_level = logging.DEBUG
+                    if rate_limited:
+                        suffix = " (rate limited by the server)"
+                        if rate_limit_backoff == _RATE_LIMIT_BACKOFF_BASE_S:
+                            # Once per limit, so a foreground `omnigent host` isn't silent.
+                            _print_host_status(
+                                "⚠ The server is rate limiting this host's connection. "
+                                f"Retrying in {wait_s:.1f}s; this recovers automatically.",
+                                stderr=True,
+                            )
+                    elif woke:
+                        suffix = " (resumed from suspend — prompt reconnect)"
+                    else:
+                        suffix = " (recycle — prompt reconnect)" if recycle else ""
                     _logger.log(
                         log_level,
                         "Host tunnel disconnected: %s. Reconnecting in %.1fs%s",
                         exc,
                         wait_s,
-                        " (resumed from suspend — prompt reconnect)"
-                        if woke
-                        else (" (recycle — prompt reconnect)" if recycle else ""),
+                        suffix,
                     )
                     # Interruptible backoff: wake early if the lifecycle
                     # monitor loses ownership mid-backoff so the top-of-loop
@@ -5569,11 +6159,8 @@ class HostProcess:
                         await asyncio.wait_for(self._lifecycle_lost.wait(), timeout=wait_s)
                     if recycle:
                         backoff = _RECONNECT_BASE_S
-                    else:
-                        backoff = min(
-                            backoff * 2 * (1 + random.random() * _RECONNECT_JITTER),
-                            _RECONNECT_CAP_S,
-                        )
+                    elif not rate_limited:
+                        backoff = min(backoff * 2, _RECONNECT_CAP_S)
         except (KeyboardInterrupt, asyncio.CancelledError):
             pass
         finally:
@@ -5653,6 +6240,12 @@ class HostProcess:
                 with contextlib.suppress(asyncio.CancelledError, Exception):
                     await watcher
             self._cleanup_runners()
+            if self._chrome_profile_setup is not None:
+                with contextlib.suppress(Exception):
+                    await self._chrome_profile_setup.close()
+            if self._chrome_browser is not None:
+                with contextlib.suppress(Exception):
+                    await self._chrome_browser.stop()
             # Final drain: _cleanup_runners has just reaped the tracked
             # runners via Popen, so any of their still-orphaned tool
             # grandchildren are now reapable and no tracked pid can be stolen.
@@ -6085,6 +6678,8 @@ class HostProcess:
                 _tel_install_id = _get_install_id()
         except Exception:  # noqa: BLE001
             pass
+        # A server that no longer sends the setting must not inherit the last one's.
+        self._chrome_profile_setup_json = None
         hello = HostHelloFrame(
             version=VERSION,
             frame_protocol_version=1,
@@ -6101,12 +6696,22 @@ class HostProcess:
             workspace_socket=str(binding.path) if (binding := self._workspace_binding) else None,
             workspace_token_key=binding.token_key if binding else None,
             recover_interrupted_sessions=self._recover_interrupted_sessions,
+            workspace_file_mentions=self._workspace_file_mentions,
+            # First hello only: a reconnect's age says nothing about startup.
+            process_age_ms=None if self._hello_sent else _proc.process_age_ms(),
         )
         try:
             encoded_hello = self._encode_frame(hello)
         except Exception as exc:
             raise HostConnectError(f"Could not encode host.hello: {exc}") from exc
-        await self._send_text(ws, encoded_hello)
+        try:
+            await self._send_text(ws, encoded_hello)
+        except ConnectionClosed:
+            # A server refusing this host can close before reading the hello; its reason
+            # is still queued, and the receive loop below would never run to read it.
+            await self._raise_queued_connection_error(ws)
+            raise
+        self._hello_sent = True
         self._first_dial_settled.set()
         self._start_capability_discovery()
         # A completed failed boot probe gets another best-effort chance only
@@ -6321,6 +6926,16 @@ class HostProcess:
             return
         if isinstance(frame, HostConnectionErrorFrame):
             self._raise_connection_error(frame)
+
+    async def _raise_queued_connection_error(
+        self, ws: websockets.asyncio.client.ClientConnection
+    ) -> None:
+        """Raise for a connection-error frame the server sent before closing *ws*, if any."""
+        with contextlib.suppress(ConnectionClosed):
+            while True:
+                raw = await ws.recv()
+                if isinstance(raw, str):
+                    self._raise_connection_error_from_raw(raw)
 
     async def _serve_workspace_call(
         self, ws: websockets.asyncio.client.ClientConnection, frame: HostWorkspaceCallFrame
@@ -6579,6 +7194,30 @@ class HostProcess:
                 ws,
                 self._encode_frame(await self._handle_probe_harness_accounts(frame)),
             )
+        elif isinstance(frame, HostChromeProfileSetupSettingsFrame):
+            self._chrome_profile_setup_json = json.dumps(frame.profile_setup)
+        elif isinstance(frame, HostChromeProfileSetupConfigFrame):
+            await self._send_text(
+                ws, self._encode_frame(await self._handle_chrome_profile_setup_config(frame))
+            )
+        elif isinstance(frame, HostChromeCopySignInsFrame):
+            await self._send_text(
+                ws, self._encode_frame(await self._handle_chrome_copy_sign_ins(frame))
+            )
+        elif isinstance(frame, HostChromeBrowserConfigFrame):
+            await self._send_text(
+                ws, self._encode_frame(await self._handle_chrome_browser_config(frame))
+            )
+        elif isinstance(
+            frame,
+            HostChromeProfileSetupFrame
+            | HostChromeProfileSetupCancelFrame
+            | HostChromeProfileSetupStatusFrame
+            | HostChromeProfileResetFrame,
+        ):
+            await self._send_text(
+                ws, self._encode_frame(await self._handle_chrome_profile_frame(frame))
+            )
         elif isinstance(frame, HostRefreshHarnessesFrame):
             refresh_result = await self._handle_refresh_harnesses(frame)
             if refresh_result.status == "ok":
@@ -6763,6 +7402,34 @@ def _generate_ucode_configs() -> None:
     )
 
 
+def _runner_zygote_enabled() -> bool:
+    """Whether runners fork from the zygote: POSIX, unless the opt-out env var is falsy."""
+    optout = os.environ.get(ZYGOTE_ENABLED_ENV_VAR)
+    return IS_POSIX and not (optout is not None and not env_truthy(optout))
+
+
+def _prestart_runner_zygote() -> ZygoteManager | None:
+    """Begin starting the runner zygote on a background thread.
+
+    Lets the zygote's import overlap startup work that waits on the network.
+    A failed start is left for :meth:`HostProcess._ensure_zygote_started` to
+    retry and, if it fails again, to latch the direct-spawn fallback.
+
+    :returns: The manager to hand to :class:`HostProcess`, or ``None`` when the
+        zygote is disabled.
+    """
+    if not _runner_zygote_enabled():
+        return None
+    zygote = ZygoteManager()
+
+    def start() -> None:
+        with contextlib.suppress(ZygoteUnavailable):
+            zygote.start()
+
+    threading.Thread(target=start, name="host-zygote-prestart", daemon=True).start()
+    return zygote
+
+
 def run_host_process(
     server_url: str,
     config_path: Path | None = None,
@@ -6771,6 +7438,7 @@ def run_host_process(
     lifecycle_lock: DaemonLifecycleLock | None = None,
     interactive_shells: list[str] | None = None,
     server_still_ours: Callable[[], bool] | None = None,
+    chrome_browser: bool = False,
 ) -> None:
     """Entry point for ``omnigent host``.
 
@@ -6791,6 +7459,8 @@ def run_host_process(
     :param interactive_shells: Optional shell inventory override for tests.
         By default the host discovers its installed shells once at startup.
     :param server_still_ours: Local-mode ownership check; see :class:`HostProcess`.
+    :param chrome_browser: Run a host-owned Chrome for the Chrome browser tab
+        (``--chrome-browser``), as the ``host.chrome_browser: host`` setting does.
     :raises SystemExit: With :data:`HOST_FATAL_EXIT_CODE` when the tunnel
         fails permanently (auth / authorization / outdated server, or a
         loopback server that is gone). The actionable cause is printed
@@ -6836,6 +7506,7 @@ def run_host_process(
             lifecycle_lock=lifecycle_lock,
             interactive_shells=interactive_shells,
             server_still_ours=server_still_ours,
+            chrome_browser=chrome_browser,
         )
     except BaseException as exc:
         # A stop signal already being handled owns the exit: never returns then.
@@ -6886,6 +7557,7 @@ def _serve_host_until_exit(
     lifecycle_lock: DaemonLifecycleLock | None,
     interactive_shells: list[str] | None,
     server_still_ours: Callable[[], bool] | None = None,
+    chrome_browser: bool = False,
 ) -> bool:
     """Run the host until it exits; see :func:`run_host_process`.
 
@@ -6940,35 +7612,45 @@ def _serve_host_until_exit(
     if _cli_log is not None and _cli_log != host_log_path:
         _print_host_status(f"CLI diagnostics: {display_log_path(_cli_log)}")
 
-    # Executor-agnostic GitHub setup: point git at the server's credential
-    # broker and attribute commits to the owner. Best-effort; the host runs in
-    # every executor and holds the launch token, so no launcher needs to inject
-    # anything GitHub-specific.
-    from omnigent.git_credential_github import (
-        configure_host_gh,
-        configure_host_git,
-        start_host_gh_refresh,
-    )
-
-    configure_host_git(server_url, identity.host_id)
-    # gh CLI ignores git's credential.helper for its own API calls, so also
-    # materialize the owner's brokered token into gh's hosts.yml, then keep it
-    # fresh: git re-fetches per op via the broker, but gh reads a static
-    # hosts.yml, so a background thread re-writes it before the GitHub token
-    # expires (~8h). All three are no-ops outside a managed sandbox; the refresher
-    # runs regardless of the startup write (its ticks re-fetch, so a transient
-    # broker blip at startup can't strand a connected owner for the whole session).
-    configure_host_gh(server_url, identity.host_id)
-    start_host_gh_refresh(server_url, identity.host_id)
-
-    # Executor-agnostic Databricks setup: when the owner has linked a workspace,
-    # materialize their per-user token as a ``~/.databrickscfg`` profile so the
-    # agent's model serving + MCP route through their Databricks Unity Gateway.
-    # Best-effort; a no-op when Databricks isn't connected/configured.
+    # Executor-agnostic owner credentials: the host runs in every executor and
+    # holds the launch token, so no launcher injects anything provider-specific.
+    # All of it is best-effort and a no-op outside a managed sandbox.
+    from omnigent.git_credential_github import begin_host_github_setup, start_host_gh_refresh
     from omnigent.host.databricks_credential import configure_host_databricks
 
+    # Overlaps the zygote's runner-graph import with the broker round trips below.
+    zygote = _prestart_runner_zygote()
+    # The host cannot dial until both brokers answer, so the GitHub request is in
+    # flight while the Databricks one runs here.
+    finish_github_setup = begin_host_github_setup(server_url, identity.host_id)
+    # Databricks: write the owner's workspace as a ``~/.databrickscfg`` profile so
+    # model serving and MCP route through their Databricks Unity Gateway.
     configure_host_databricks(server_url, identity.host_id)
+    # GitHub: make the broker git's credential helper, attribute commits to the
+    # owner, and write their token into gh's hosts.yml (gh ignores git's helper).
+    finish_github_setup()
+    # gh reads a static hosts.yml, so a thread re-writes it before the token
+    # expires (~8h). It runs even when the startup write failed.
+    start_host_gh_refresh(server_url, identity.host_id)
+
     _generate_ucode_configs()
+
+    from omnigent.host.chrome_browser_host import (
+        ChromeProfileInUseError,
+        configure_chrome_browser_host,
+    )
+    from omnigent.process_logging import data_dir
+
+    chrome_browser_host: ChromeBrowserHost | None = None
+    try:
+        chrome_browser_host = configure_chrome_browser_host(
+            data_dir(), config_path=path, requested=chrome_browser
+        )
+    except ChromeProfileInUseError as exc:
+        # Launching would kill the other host's Chrome and wipe its tab records.
+        _print_host_status(f"✗ Chrome browser: {exc}", stderr=True)
+    if chrome_browser_host is not None:
+        _print_host_status(f"Chrome browser: host-owned Chrome on {chrome_browser_host.cdp_url}")
 
     if lifecycle_lock is None and daemon_target is not None:
         lifecycle_lock = DaemonLifecycleLock.for_target(daemon_target)
@@ -6978,6 +7660,10 @@ def _serve_host_until_exit(
         lifecycle_lock=lifecycle_lock,
         interactive_shells=interactive_shells,
         server_still_ours=server_still_ours,
+        chrome_browser=chrome_browser_host,
+        chrome_browser_requested=chrome_browser,
+        config_path=path,
+        zygote=zygote,
     )
     crash_reporting.set_hangup_callback(host.signal_runners_finish_work)
     try:
@@ -7000,4 +7686,5 @@ def _serve_host_until_exit(
         # Serving is over: drop the callback so a hangup during the exit-drain
         # window cannot signal runners through a torn-down host.
         crash_reporting.set_hangup_callback(None)
+        crash_reporting.set_signal_exit_callback(None)
     return host.lifecycle_lost

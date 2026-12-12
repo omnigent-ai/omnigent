@@ -49,7 +49,7 @@ function isTicketWatchArray(value: unknown): value is TicketWatch[] {
   );
 }
 
-type FrameListener = (frame: SessionUpdatesFrame) => void;
+type FrameListener = (frame: SessionUpdatesFrame, discovered?: readonly string[]) => void;
 
 export interface WatchOptions {
   force?: boolean;
@@ -183,21 +183,27 @@ function parseTabMessage(data: unknown): TabMessage | null {
  * just created or shared, in `discovered`) go to every tab, as they would on a
  * tab's own socket.
  *
- * @returns The frame to deliver, or null when nothing in it is for this tab.
+ * @param snapshotCoversWatched - The server acknowledged this tab's current watch ids.
+ * @returns A projected frame, including acknowledged empty snapshots, or null for unrelated frames.
  */
 export function frameForTab(
   frame: SessionUpdatesFrame,
   watched: ReadonlySet<string>,
   discovered: ReadonlySet<string>,
+  snapshotCoversWatched = false,
 ): SessionUpdatesFrame | null {
   switch (frame.type) {
     case "snapshot":
     case "changed": {
       const items = frame.items.filter((item) => watched.has(item.id) || discovered.has(item.id));
+      // An acknowledged snapshot may omit every row after deletion or access loss.
+      // Before acknowledgement, an empty projection may belong to an older watch-set.
+      if (
+        items.length === 0 &&
+        (frame.type === "changed" || (watched.size > 0 && !snapshotCoversWatched))
+      )
+        return null;
       if (items.length === frame.items.length) return frame;
-      // A snapshot restates a watch-set. One with none of this tab's ids was
-      // taken before the leader knew them, and would read as "all removed".
-      if (items.length === 0 && (frame.type === "changed" || watched.size > 0)) return null;
       return { ...frame, items };
     }
     case "removed": {
@@ -488,8 +494,8 @@ export class SharedSessionUpdates implements Omit<UpdatesTransport, "isWatching"
     });
   }
 
-  private deliver(frame: SessionUpdatesFrame): void {
-    for (const listener of this.listeners) listener(frame);
+  private deliver(frame: SessionUpdatesFrame, discovered?: readonly string[]): void {
+    for (const listener of this.listeners) listener(frame, discovered);
   }
 
   private syncConnected(): void {
@@ -514,11 +520,6 @@ export class SharedSessionUpdates implements Omit<UpdatesTransport, "isWatching"
   // ── This tab's socket ──────────────────────────────────────────────────
 
   private onTransportFrame(frame: SessionUpdatesFrame): void {
-    if (this.mode === "direct" || this.mode === "detached" || this.handingOff) {
-      this.deliver(frame);
-      return;
-    }
-    if (this.mode !== "leader" || this.environment === null) return;
     // The server announces a session on its own only in a delta, and only one
     // it wasn't watching when it sent the delta. What this tab last asked for
     // doesn't say: the server may be behind it, in either direction.
@@ -526,6 +527,11 @@ export class SharedSessionUpdates implements Omit<UpdatesTransport, "isWatching"
       frame.type === "changed"
         ? frame.items.map((item) => item.id).filter((id) => !this.transport.isWatching(id))
         : [];
+    if (this.mode === "direct" || this.mode === "detached" || this.handingOff) {
+      this.deliver(frame, discovered);
+      return;
+    }
+    if (this.mode !== "leader" || this.environment === null) return;
     // A snapshot restates what the server was watching; tell tabs waiting on
     // one whether it had all of their ids.
     const covers =
@@ -535,8 +541,13 @@ export class SharedSessionUpdates implements Omit<UpdatesTransport, "isWatching"
             .map(([member]) => member)
         : undefined;
     this.post({ type: "frame", leader: this.environment.tabId, frame, discovered, covers });
-    const own = frameForTab(frame, this.watchedSet, new Set(discovered));
-    if (own !== null) this.deliver(own);
+    const own = frameForTab(
+      frame,
+      this.watchedSet,
+      new Set(discovered),
+      frame.type === "snapshot" && this.watched.every((id) => this.transport.isWatching(id)),
+    );
+    if (own !== null) this.deliver(own, discovered);
   }
 
   private onTransportStatus(): void {
@@ -642,6 +653,17 @@ export class SharedSessionUpdates implements Omit<UpdatesTransport, "isWatching"
       this.tryRejoin(message.leader);
       return;
     }
+    if (this.mode === "pending" && message.type !== "leader") {
+      // Already asked to join, so asking again would only make the leader restate
+      // every tab's rows. The leader isn't watching this tab's rows yet, so rows are
+      // none of its business; what isn't about a watched row is for every tab.
+      if (message.type !== "frame") return;
+      const { frame } = message;
+      if (frame.type === "snapshot" || frame.type === "removed") return;
+      const announced = frameForTab(frame, new Set(), new Set(message.discovered));
+      if (announced !== null) this.deliver(announced);
+      return;
+    }
     // A leader this tab hasn't joined: a new one took over, so join it.
     if (message.type === "leader" || message.leader !== this.leaderId) {
       this.leaderId = null;
@@ -656,9 +678,10 @@ export class SharedSessionUpdates implements Omit<UpdatesTransport, "isWatching"
       return;
     }
     // Only a snapshot taken with all of this tab's ids replaces its own socket.
-    if (tabId !== undefined && message.covers?.includes(tabId)) this.endHandoff();
-    const own = frameForTab(message.frame, this.watchedSet, new Set(message.discovered));
-    if (own !== null) this.deliver(own);
+    const covered = tabId !== undefined && message.covers?.includes(tabId) === true;
+    if (covered) this.endHandoff();
+    const own = frameForTab(message.frame, this.watchedSet, new Set(message.discovered), covered);
+    if (own !== null) this.deliver(own, message.discovered);
   }
 
   // ── Leader ─────────────────────────────────────────────────────────────

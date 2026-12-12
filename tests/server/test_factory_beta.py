@@ -34,6 +34,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConver
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from tests.budgets import budget
 from tests.server.helpers import create_test_session
 from tests.server.test_factory_tools_and_hooks import TOKEN, _rpc
 
@@ -48,7 +49,15 @@ KPI_DEFINITION = {
 ROLE_KPI_DEFINITION = {**KPI_DEFINITION, "name": "Builder deliveries", "target": 5}
 
 
-def beta_app(db_uri: str, tmp_path: Path, features: str, *, people: bool = False) -> FastAPI:
+def beta_app(
+    db_uri: str,
+    tmp_path: Path,
+    features: str,
+    *,
+    people: bool = False,
+    local_owner: bool = False,
+    plane: str = "all",
+) -> FastAPI:
     """A server with Factory's stores; *people* signs callers in by header, with permissions."""
     artifacts = LocalArtifactStore(str(tmp_path / "artifacts"))
     accounts: dict[str, Any] = (
@@ -57,6 +66,8 @@ def beta_app(db_uri: str, tmp_path: Path, features: str, *, people: bool = False
             "auth_provider": UnifiedAuthProvider(source="header"),
         }
         if people
+        else {"auth_provider": UnifiedAuthProvider(source="header")}
+        if local_owner
         else {}
     )
     return create_app(
@@ -68,6 +79,7 @@ def beta_app(db_uri: str, tmp_path: Path, features: str, *, people: bool = False
         project_store=SqlAlchemyProjectStore(db_uri),
         feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": features}),
         project_access_provider=SqlProjectShareProvider(db_uri),
+        plane=plane,
         **accounts,
     )
 
@@ -79,9 +91,16 @@ async def make(runtime_init: None, db_uri: str, tmp_path: Path) -> AsyncIterator
     opened: list[tuple[FastAPI, httpx.AsyncClient]] = []
 
     async def build(
-        features: str, *, opted_in: bool, people: bool = False
+        features: str,
+        *,
+        opted_in: bool,
+        people: bool = False,
+        local_owner: bool = False,
+        plane: str = "all",
     ) -> tuple[FastAPI, httpx.AsyncClient, str, str]:
-        app = beta_app(db_uri, tmp_path, features, people=people)
+        app = beta_app(
+            db_uri, tmp_path, features, people=people, local_owner=local_owner, plane=plane
+        )
         client = httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app),
             base_url="http://test",
@@ -91,7 +110,7 @@ async def make(runtime_init: None, db_uri: str, tmp_path: Path) -> AsyncIterator
         project = (await client.post("/v1/projects", json={"name": "Board"})).json()["id"]
         if opted_in:
             settings = SqlAlchemyFactorySettingsStore(db_uri)
-            owner = ALICE if people else None
+            owner = ALICE if people else "local" if local_owner else None
             settings.update(project, actor_user_id=owner, changes={"enabled": True})
         if people:
             return app, client, project, ""
@@ -237,7 +256,7 @@ async def _turn_end(session_id: str, db_uri: str) -> None:
     await session_hooks.notify_stored_turn_end(
         session_id, "completed", conversations, before_position=conversation.next_position
     )
-    assert session_hooks.flush_session_hooks()
+    assert session_hooks.flush_session_hooks(timeout=budget(5.0))
 
 
 @pytest.mark.asyncio
@@ -409,7 +428,7 @@ async def test_turn_end_usage_follows_the_background_gate_after_startup(
             )
             session_hooks.notify_turn_end(conversation, owner, "completed")
             runtime.stored_turn_end(conversation, owner, "completed", conversations)
-            assert session_hooks.flush_session_hooks()
+            assert session_hooks.flush_session_hooks(timeout=budget(5.0))
         assert statements == []
     assert usage.telemetry(runtime.beta, project)["counts"].get("turn.ended", 0) == 0
 
@@ -421,7 +440,7 @@ async def test_turn_end_usage_follows_the_background_gate_after_startup(
             await session_hooks.notify_stored_turn_end(
                 session_id, "completed", conversations, owner_id=owner
             )
-        assert session_hooks.flush_session_hooks()
+        assert session_hooks.flush_session_hooks(timeout=budget(5.0))
     assert usage.telemetry(runtime.beta, project)["counts"].get("turn.ended") == 1
 
     # Closing only the background gate must stop usage even with Factory still on.
@@ -432,13 +451,13 @@ async def test_turn_end_usage_follows_the_background_gate_after_startup(
             await session_hooks.notify_stored_turn_end(
                 session_id, "completed", conversations, owner_id=owner
             )
-            assert session_hooks.flush_session_hooks()
+            assert session_hooks.flush_session_hooks(timeout=budget(5.0))
         assert statements == []
     assert usage.telemetry(runtime.beta, project)["counts"].get("turn.ended") == 1
     app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": ""})
     with recorded_statements(engines=[sa.Engine]) as statements:
         session_hooks.notify_turn_end(conversation, None, "completed")
-        assert session_hooks.flush_session_hooks()
+        assert session_hooks.flush_session_hooks(timeout=budget(5.0))
     assert statements == []
 
 

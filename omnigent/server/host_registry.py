@@ -244,6 +244,20 @@ def _fail_pending_harness_rpcs(conn: HostConnection) -> None:
         _fail_pending_inventory(pending, conn.host_id)
 
 
+def _fail_pending_chrome_profile_rpcs(conn: HostConnection) -> None:
+    """Wake Chrome browser setup and reset route waiters when their tunnel disappears."""
+    for pending in (
+        conn.pending_chrome_profile_setup_starts,
+        conn.pending_chrome_profile_setup_cancels,
+        conn.pending_chrome_profile_setup_statuses,
+        conn.pending_chrome_profile_resets,
+        conn.pending_chrome_profile_setup_configs,
+        conn.pending_chrome_copy_sign_ins,
+        conn.pending_chrome_browser_configs,
+    ):
+        _fail_pending_inventory(pending, conn.host_id)
+
+
 def update_harness_accounts(conn: HostConnection, accounts: HarnessAccounts) -> None:
     """Apply a successful account probe and record its per-connection age."""
     conn.hello.harness_accounts = dict(accounts)
@@ -595,6 +609,27 @@ class HostConnection:
     )
     harness_logins: dict[str, HarnessLoginState] = field(default_factory=dict)
     active_harness_logins: dict[str, str] = field(default_factory=dict)
+    pending_chrome_profile_setup_starts: dict[str, asyncio.Future[dict[str, Any]]] = field(
+        default_factory=dict,
+    )
+    pending_chrome_profile_setup_cancels: dict[str, asyncio.Future[dict[str, Any]]] = field(
+        default_factory=dict,
+    )
+    pending_chrome_profile_setup_statuses: dict[str, asyncio.Future[dict[str, Any]]] = field(
+        default_factory=dict,
+    )
+    pending_chrome_profile_resets: dict[str, asyncio.Future[dict[str, Any]]] = field(
+        default_factory=dict,
+    )
+    pending_chrome_profile_setup_configs: dict[str, asyncio.Future[dict[str, Any]]] = field(
+        default_factory=dict,
+    )
+    pending_chrome_copy_sign_ins: dict[str, asyncio.Future[dict[str, Any]]] = field(
+        default_factory=dict,
+    )
+    pending_chrome_browser_configs: dict[str, asyncio.Future[dict[str, Any]]] = field(
+        default_factory=dict,
+    )
     inflight_installs: dict[str, asyncio.Task[dict[str, Any]]] = field(
         default_factory=dict,
     )
@@ -814,6 +849,7 @@ class HostRegistry:
                 _fail_pending_worktrees(old)
                 _fail_pending_clones(old)
                 _fail_pending_harness_rpcs(old)
+                _fail_pending_chrome_profile_rpcs(old)
             self._hosts[key] = conn
             if hello.interactive_shells is not None:
                 self._interactive_shells[host_id] = normalize_interactive_shells(
@@ -900,6 +936,7 @@ class HostRegistry:
         _fail_pending_worktrees(removed)
         _fail_pending_clones(removed)
         _fail_pending_harness_rpcs(removed)
+        _fail_pending_chrome_profile_rpcs(removed)
         return True
 
     def mark_frame_seen(self, conn: HostConnection) -> bool:

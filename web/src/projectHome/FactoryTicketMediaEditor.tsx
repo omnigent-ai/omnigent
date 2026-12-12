@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button";
 import { FileDropOverlay } from "@/components/FileDropOverlay";
 import { useFileDropTarget } from "@/hooks/useFileDropTarget";
 import { clipboardFiles } from "@/lib/attachments";
+import { cn } from "@/lib/utils";
 import { factoryKeys, uploadProjectFile, writeErrorMessage } from "@/lib/factoryApi";
 import { useWorkspaceDraftOwner } from "@/lib/workspaceDraftOwner";
 import { subscribeIdentity } from "@/lib/identity";
@@ -20,7 +21,9 @@ import {
   ticketMediaMarkdown,
   ticketMediaReferences,
   removeTicketMedia,
+  isTicketTextType,
 } from "./factoryTicketMediaFormat";
+import { FactoryTicketFileLink } from "./FactoryTicketFileLink";
 import { FactoryTicketMedia } from "./FactoryTicketMedia";
 import { refreshProjectFileLists } from "./ProjectFiles";
 
@@ -76,7 +79,11 @@ export function useFactoryTicketMedia(
       );
     },
     onSuccess: (file, selection) => {
-      selection.completed = ticketMediaMarkdown(file.filename, file.url);
+      selection.completed = ticketMediaMarkdown(
+        file.filename,
+        file.url,
+        isTicketTextType(file.content_type),
+      );
       if (
         !selection.controller.signal.aborted &&
         selection.sender.owner === factoryDraftSender().owner
@@ -188,6 +195,9 @@ export function FactoryTicketMediaEditor({
   updateText,
   media,
   disabled = false,
+  toolbarStart,
+  toolbarEnd,
+  mediaClassName,
   children,
 }: {
   projectId: string;
@@ -195,6 +205,9 @@ export function FactoryTicketMediaEditor({
   updateText: UpdateText;
   media: ReturnType<typeof useFactoryTicketMedia>;
   disabled?: boolean;
+  toolbarStart?: ReactNode;
+  toolbarEnd?: ReactNode;
+  mediaClassName?: string;
   children: ReactNode;
 }) {
   const input = useRef<HTMLInputElement>(null);
@@ -212,7 +225,12 @@ export function FactoryTicketMediaEditor({
       ref={setTarget}
       className="relative flex min-w-0 flex-col gap-2"
       onPasteCapture={(event) => {
-        if (disabled) return;
+        if (
+          disabled ||
+          !(event.target instanceof Node) ||
+          !event.currentTarget.contains(event.target)
+        )
+          return;
         const files = clipboardFiles(event.clipboardData);
         if (files.length) {
           event.preventDefault();
@@ -221,11 +239,11 @@ export function FactoryTicketMediaEditor({
       }}
     >
       {children}
-      <div className="flex items-center gap-2">
+      <div className="flex flex-wrap items-center gap-1">
         <input
           ref={input}
           type="file"
-          aria-label="Attach images or videos"
+          aria-label="Attach images, videos or text files"
           hidden
           multiple
           accept={FACTORY_MEDIA_ACCEPT}
@@ -235,91 +253,105 @@ export function FactoryTicketMediaEditor({
             event.target.value = "";
           }}
         />
+        {toolbarStart}
         <Button
           type="button"
           variant="ghost"
           size="sm"
           disabled={disabled}
+          title="Pick, paste or drop images, videos or text files · up to 50 MB each"
           onClick={() => input.current?.click()}
         >
           <PaperclipIcon aria-hidden /> Attach media
         </Button>
-        <span className="text-xs text-muted-foreground">Paste or drop · up to 50 MB each</span>
+        {toolbarEnd ? (
+          <div className="ml-auto">{toolbarEnd}</div>
+        ) : (
+          <span className="text-xs text-muted-foreground">Paste or drop · up to 50 MB each</span>
+        )}
       </div>
       {media.error && (
         <p role="alert" className="text-sm text-destructive">
           {media.error}
         </p>
       )}
-      {media.entries.map((entry) => (
-        <div
-          key={entry.mutation.mutationId}
-          className="flex flex-wrap items-center gap-2 rounded-lg border p-2 text-sm"
-        >
-          <span>
-            {entry.file.name} ·{" "}
-            {entry.status === "pending" ? "Uploading…" : writeErrorMessage(entry.error)}
-          </span>
-          {entry.status === "error" && (
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              disabled={disabled}
-              onClick={() => media.retry(entry)}
-            >
-              Retry upload
-            </Button>
-          )}
-          <Button type="button" variant="ghost" size="sm" onClick={() => media.remove(entry)}>
-            Remove
-          </Button>
-        </div>
-      ))}
-      {references.length > 0 && (
-        <div
-          aria-label="Attached media"
-          className="grid grid-cols-2 gap-3 rounded-xl border bg-muted/20 p-3 [&_img]:max-h-28 [&_video]:max-h-28"
-        >
-          {references.map((reference, index) => {
-            const occurrence = references
-              .slice(0, index)
-              .filter((item) => item.fileId === reference.fileId).length;
-            return (
-              <div
-                key={`${reference.fileId}-${occurrence}`}
-                className="flex min-w-0 items-start gap-2"
+      <div className={cn("flex min-w-0 flex-col gap-2 empty:hidden", mediaClassName)}>
+        {media.entries.map((entry) => (
+          <div
+            key={entry.mutation.mutationId}
+            className="flex flex-wrap items-center gap-2 rounded-lg border p-2 text-sm"
+          >
+            <span>
+              {entry.file.name} ·{" "}
+              {entry.status === "pending" ? "Uploading…" : writeErrorMessage(entry.error)}
+            </span>
+            {entry.status === "error" && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={disabled}
+                onClick={() => media.retry(entry)}
               >
-                <div className="min-w-0 flex-1">
-                  <FactoryTicketMedia
-                    projectId={projectId}
-                    fileId={reference.fileId}
-                    alt={reference.alt}
-                  />
-                </div>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon-sm"
-                  disabled={disabled}
-                  aria-label={`Remove ${reference.alt}`}
-                  onClick={() => {
-                    updateText((current) =>
-                      removeTicketMedia(current, projectId, reference.fileId, occurrence),
-                    );
-                  }}
+                Retry upload
+              </Button>
+            )}
+            <Button type="button" variant="ghost" size="sm" onClick={() => media.remove(entry)}>
+              Remove
+            </Button>
+          </div>
+        ))}
+        {references.length > 0 && (
+          <div
+            aria-label="Attached media"
+            className="grid grid-cols-2 gap-3 rounded-xl border bg-muted/20 p-3 [&_img]:max-h-28 [&_video]:max-h-28"
+          >
+            {references.map((reference, index) => {
+              const occurrence = references
+                .slice(0, index)
+                .filter((item) => item.fileId === reference.fileId).length;
+              return (
+                <div
+                  key={`${reference.fileId}-${occurrence}`}
+                  className="flex min-w-0 items-start gap-2"
                 >
-                  <XIcon aria-hidden />
-                </Button>
-              </div>
-            );
-          })}
-        </div>
-      )}
+                  <div className="min-w-0 flex-1">
+                    {reference.kind === "file" ? (
+                      <FactoryTicketFileLink projectId={projectId} fileId={reference.fileId}>
+                        {reference.alt}
+                      </FactoryTicketFileLink>
+                    ) : (
+                      <FactoryTicketMedia
+                        projectId={projectId}
+                        fileId={reference.fileId}
+                        alt={reference.alt}
+                      />
+                    )}
+                  </div>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon-sm"
+                    disabled={disabled}
+                    aria-label={`Remove ${reference.alt}`}
+                    onClick={() => {
+                      updateText((current) =>
+                        removeTicketMedia(current, projectId, reference.fileId, occurrence),
+                      );
+                    }}
+                  >
+                    <XIcon aria-hidden />
+                  </Button>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
       {dragging && target && (
         <FileDropOverlay
           container={target}
-          label={disabled ? "Upload unavailable" : "Drop images or videos"}
+          label={disabled ? "Upload unavailable" : "Drop images, videos or text files"}
         />
       )}
     </div>

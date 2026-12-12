@@ -1,6 +1,7 @@
 // The workspace API methods the workspace sidebar reads through, with the signatures of
 // the workspace API client. Each answers null when no route serves it for the session.
 
+import type { NestedRepositoryHandling } from "@/gen/omnigent/api/workspace/v1alpha1/workspace_pb";
 import type { FileContentResponse } from "@/hooks/useFileContent";
 import type { ContentSearchResult } from "@/lib/contentSearch";
 import type { RevisionSpec } from "@/lib/customComparison";
@@ -14,6 +15,8 @@ import {
   listWorkingCopyChangesViaWorkspaceApi,
   servesWorkingCopySnapshotsViaWorkspaceApi,
   readBaseFileViaWorkspaceApi,
+  readComparisonPatchViaWorkspaceApi,
+  type ComparisonPatchPage,
   readFileViaWorkspaceApi,
   readLinkTextViaWorkspaceApi,
   resolveRepositoryContextViaWorkspaceApi,
@@ -298,6 +301,8 @@ export interface WorkspaceSidebarApi {
     signal?: AbortSignal,
     /** A folder relative to the workspace, such as a worktree; empty for the workspace. */
     repository?: string,
+    /** How a snapshot holding a nested repository answers; as one entry by default. */
+    nestedRepositories?: NestedRepositoryHandling,
   ) => Promise<ListWorkingCopyChangesResponse | null>;
   /** Whether the host lists the working copy from snapshot commits. */
   servesWorkingCopySnapshots: (sessionId: string, signal?: AbortSignal) => Promise<boolean>;
@@ -308,6 +313,14 @@ export interface WorkspaceSidebarApi {
     /** A folder relative to the workspace, such as a worktree; empty for the workspace. */
     repository?: string,
   ) => Promise<FileContentResponse | null>;
+  /** One page of a comparison's patch; null when no route serves it or the host refused it. */
+  readComparisonPatch: (
+    sessionId: string,
+    request: { base: string; head: string; startAfter: string; ignoreWhitespace: boolean },
+    signal?: AbortSignal,
+    /** A folder relative to the workspace, such as a worktree; empty for the workspace. */
+    repository?: string,
+  ) => Promise<ComparisonPatchPage | null>;
   readLinkText: (
     sessionId: string,
     path: string,
@@ -345,6 +358,7 @@ export const DEFAULT_WORKSPACE_SIDEBAR_API: WorkspaceSidebarApi = {
   listWorkingCopyChanges: listWorkingCopyChangesViaWorkspaceApi,
   servesWorkingCopySnapshots: servesWorkingCopySnapshotsViaWorkspaceApi,
   readBaseFile: readBaseFileViaWorkspaceApi,
+  readComparisonPatch: readComparisonPatchViaWorkspaceApi,
   readLinkText: readLinkTextViaWorkspaceApi,
   listRepositoryRefs: listRepositoryRefsViaWorkspaceApi,
   listBranchCommits: listBranchCommitsViaWorkspaceApi,

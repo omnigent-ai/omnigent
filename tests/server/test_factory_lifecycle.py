@@ -150,9 +150,45 @@ async def _create_project(client: httpx.AsyncClient, headers: dict[str, str] | N
 
 
 @pytest.mark.asyncio
+async def test_factory_off_server_construction_defers_number_schema_detection(
+    client_for: Any, db_uri: str
+) -> None:
+    engine = get_or_create_engine(db_uri)
+    with recorded_statements(engines=[engine]) as statements:
+        client_for("")
+    assert not any(
+        marker in sql
+        for sql in statements
+        for marker in ("project_tickets", "project_ticket_counters", "pg_index")
+    )
+
+
+@pytest.mark.asyncio
+async def test_deletion_scope_shares_number_readiness_across_worker_threads(db_uri: str) -> None:
+    reads: list[bool] = []
+    now = [0.0]
+
+    def numbers_ready() -> bool:
+        ready = bool(reads)
+        reads.append(ready)
+        return ready
+
+    projects = SqlAlchemyProjectStore(db_uri, ticket_numbers_ready=numbers_ready)
+    projects._monotonic = lambda: now[0]
+    with projects.project_deletion_scope():
+        assert not await asyncio.to_thread(projects.ticket_numbers_ready)
+        now[0] = 60.0
+        assert not await asyncio.to_thread(projects.ticket_numbers_ready)
+    assert await asyncio.to_thread(projects.ticket_numbers_ready)
+    assert reads == [False, True]
+
+
+@pytest.mark.asyncio
 async def test_default_project_delete_keeps_its_statements(client_for: Any, db_uri: str) -> None:
-    _app, client = client_for("")
+    projects = SqlAlchemyProjectStore(db_uri)
+    _app, client = client_for("", project_store=projects)
     project_id = await _create_project(client)
+    assert projects.ticket_numbers_ready()
     engine = get_or_create_engine(db_uri)
     with engine.begin() as connection:
         connection.execute(
@@ -184,6 +220,7 @@ async def test_project_delete_reads_table_readiness_once(
 ) -> None:
     reads: list[bool] = []
     sql_reads: list[bool] = []
+    number_reads: list[bool] = []
 
     def ready() -> bool:
         value = initially_ready if not reads else not initially_ready
@@ -195,8 +232,16 @@ async def test_project_delete_reads_table_readiness_once(
         sql_reads.append(value)
         return value
 
+    def numbers_ready() -> bool:
+        value = not number_reads
+        number_reads.append(value)
+        return value
+
     projects = SqlAlchemyProjectStore(
-        db_uri, factory_tables_ready=ready, sql_grants_ready=sql_ready
+        db_uri,
+        factory_tables_ready=ready,
+        sql_grants_ready=sql_ready,
+        ticket_numbers_ready=numbers_ready,
     )
     provider = DefaultProjectAccessProvider()
     notified: list[str] = []
@@ -227,6 +272,7 @@ async def test_project_delete_reads_table_readiness_once(
     assert notified == [project_id]
     assert reads == [initially_ready]
     assert sql_reads == [initially_sql_ready]
+    assert number_reads == ([True] if initially_ready else [])
     assert cleaned == ([project_id] if initially_ready else [])
     assert statements
     tables = {
@@ -530,8 +576,10 @@ async def test_the_server_starts_and_stops_beta_retention_with_the_flag(
 async def test_retention_asks_the_gate_before_each_run(
     db_uri: str, beta_doc_kind: str, opens_later: bool
 ) -> None:
-    # Real worker effects catch a startup-only gate that looks safe in loop-only tests.
+    # Real retention must gate every pass and retire managers before their bindings vanish.
     from omnigent.db.beta_factory_models import SqlBetaFactoryDoc
+    from omnigent.factory.beta.slack_manager import manager_configuration
+    from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
 
     expired, orphan = uuid.uuid4().hex, uuid.uuid4().hex
     # Only purge can remove the live project's expired document; sweep owns the orphan.
@@ -539,6 +587,29 @@ async def test_retention_asks_the_gate_before_each_run(
     store = SqlAlchemyBetaFactoryStore(db_uri, gate=lambda _project: True)
     for project in (expired, orphan):
         assert store.put_doc(project, beta_doc_kind, "k", {"v": 1})
+    tasks = SqlAlchemyScheduledTaskStore(db_uri)
+    binding, manager = uuid.uuid4().hex, uuid.uuid4().hex
+    tasks.create(
+        manager,
+        "Slack manager",
+        **manager_configuration(orphan, binding, "C0RETENTION"),
+        user_id=OWNER,
+        agent_id=uuid.uuid4().hex,
+        timezone="UTC",
+    )
+    store.put_with_claim(
+        orphan,
+        "slack_binding",
+        binding,
+        {
+            "v": 1,
+            "channel_id": "C0RETENTION",
+            "manager_task_id": manager,
+            "created_manager_task_id": manager,
+            "linked_by": OWNER,
+        },
+        claim_kind="slack_channel",
+    )
     with get_or_create_engine(db_uri).begin() as connection:
         connection.execute(
             sa.update(SqlBetaFactoryDoc)
@@ -546,9 +617,12 @@ async def test_retention_asks_the_gate_before_each_run(
             .values(expires_day=0)
         )
     store.close()
+
     runtime = FactoryRuntime(
         db_uri, enabled_for=lambda _owner: True, access_provider=DefaultProjectAccessProvider()
     )
+    runtime.slack_manager_tasks = lambda: tasks
+    runtime.slack_manager_permissions = SqlAlchemyPermissionStore(db_uri)
     closed_ticks, pass_finished = asyncio.Event(), asyncio.Event()
     gate_open, ran, checks = False, False, 0
 
@@ -586,10 +660,17 @@ async def test_retention_asks_the_gate_before_each_run(
             .select_from(SqlBetaFactoryDoc)
             .where(
                 SqlBetaFactoryDoc.project_id.in_([expired, orphan]),
-                SqlBetaFactoryDoc.kind == kinds.DOC_KINDS[beta_doc_kind].code,
+                SqlBetaFactoryDoc.kind.in_(
+                    [kinds.DOC_KINDS[beta_doc_kind].code, kinds.DOC_KINDS["slack_binding"].code]
+                ),
             )
         )
-    assert remaining == (0 if opens_later else 2)
+    assert remaining == (0 if opens_later else 3)
+    saved = tasks.get(manager)
+    if opens_later:
+        assert saved is None
+    else:
+        assert saved is not None and saved.state == "active"
     assert task is not None and task.cancelled()
 
 

@@ -86,15 +86,11 @@ the header menu), and each place is a separate entry point.
   panes and terminal-styled shell output the active theme's colors, custom themes
   included, following theme changes without reconnecting; Off keeps the fixed
   terminal palette.
-  **Files in terminals** (`terminal_file_upload`) has terminals take files pasted
-  or dropped on them instead of losing them or typing a bare name; see
-  `terminals.md`'s `file-input`. Off leaves every paste and drop as before.
 - `palette-session-commands`: ⌘K lists the open session's header-menu actions
   under **Session**: Add nested agent, Pin or Unpin, Share, Fork, Export,
   Rename, Mark as unread, Create automation, Archive or Unarchive, and Delete.
   The QuickPick palette (`quick_pick_palette`) always lists them; the default
-  palette lists them where `workspace_sidebar_v2` shows feature commands (with the
-  `spaces` feature on, sessions keep the classic sidebar, so it doesn't). They're
+  palette lists them where `workspace_sidebar_v2` shows feature commands. They're
   offered to the session's owner, as the header menu is; one that can't run
   stays listed with the reason, and a dialog such as Rename opens with focus in
   it. With `quick_pick_palette`, **Go to Session…** turns the open palette into
@@ -136,7 +132,8 @@ the header menu), and each place is a separate entry point.
   On the Inbox, ⌘K lists under **Inbox** the **Inbox filter** setting (the tabs)
   and, for each card, what the card itself offers: Open, Open to respond, Mark
   as read, Reply…, which expands the card and focuses its reply field where the
-  viewer can reply, and an automation's Open or Mark failed as read. Under
+  viewer can reply, an automation's Open or Mark failed as read, and an
+  interrupted run's Open or Dismiss. Under
   **Sessions**, Mark all as read clears every loaded unread session, and the
   open session's **Conversation** group adds Resume sandbox while its sandbox
   sleeps or failed to wake (`web/src/pages/InboxPage.test.tsx`,
@@ -162,7 +159,7 @@ the header menu), and each place is a separate entry point.
   workspace tab** for the selected tab. It closes the tab as Close does and shows
   a New tab in its spot; **Reopen closed tab** brings the tab back at its old
   index, as after any close, with the New tab beside it. Pinned tabs, tabs bound
-  to a shell, web page, side chat or agent, New tabs, and every tab of a sidebar
+  to a shell, web page, side chat, agent or space, New tabs, and every tab of a sidebar
   that holds as many tabs as it can have no menu row; ⌘K shows them disabled with
   why (`web/src/shell/workspaceCommands/model.test.ts`,
   `web/src/shell/workspaceTabs/workspaceTabsStore.test.ts`,
@@ -213,7 +210,10 @@ the header menu), and each place is a separate entry point.
   Resizing retains mounted drafts and scroll; phones keep the full-width ticket.
   Activity names each entry's role or person, says what changed, tags
   final and work updates, renders comments as Markdown with **Show more** for
-  long ones, and folds runs of agent notes until opened or linked to. The comment
+  long ones, and folds runs of agent notes until opened or linked to. A long
+  question on the ask card folds behind **Show more** and **Show less**, and
+  expands to the whole comment that raised it once that has loaded; **See the
+  full ask** links to, scrolls to and highlights that comment. The comment
   box suggests the project's roles after "@" (a mention sends the comment to that
   role) and follows the normal composer send-key setting: Enter posts by default,
   Shift+Enter adds a line, and the alternate setting uses Ctrl/Cmd+Enter to post.
@@ -225,45 +225,63 @@ the header menu), and each place is a separate entry point.
   edit, label, assign and move tickets, and the server still refuses protected
   labels. On servers with ticket filters, **Group** splits the stage columns into
   the lanes the server lists: Owner lanes, where the database compares owner ids
-  exactly. Each cell pages on its own with **Load more**, and **Load more lanes**
-  fetches the next lanes. Lanes past the eighth start collapsed and load when
+  exactly, or configured Kind lanes, with **No kind** for tickets without an indexed
+  kind. **None** returns to the stage board. Each cell pages on its own with
+  **Load more**, and **Load more lanes** fetches the next lanes. Lanes past the
+  eighth start collapsed and load when
   expanded; folded end stages show as one Finished column there too, reading none
   of their cells. Older servers without ticket-service availability retain the
   sessions board (`web/src/projectHome/FactoryTicketBoard.test.tsx`,
   `web/src/projectHome/FactorySmokeJourneys.test.tsx` for the main board,
   detail, activity and mention flows).
-  When beta is available, the board's spend control is marked **Beta** and shows
-  the last seven UTC days of approximate spend. Its daily breakdown identifies
+  When beta is available, the spend control in the project title row on desktop
+  and the board controls row on phones is marked **Beta** and shows the last seven
+  UTC days of approximate spend. Its daily breakdown identifies
   unreadable totals and offers retry after service errors. Shared Viewers can
   read it. Disabled beta and older servers without beta availability show no
   spend control.
   **Connections** opens a menu over the owner's Jira, Linear, GitHub and PagerDuty
   automations for this project. It reads the existing automation list only while
   open, keeps cached rows after a failed refresh, and shows task state separately
-  from the last run. Setup opens the existing template with this project selected;
-  existing rows open settings and runs. Shared project members see an explanation
+  from the last run. Setup opens an intake preset with this project, its initial
+  stage, a provider-specific title and best-effort ticket lookup/create instructions.
+  Source status is unchanged and source comments start off until explicitly enabled.
+  A project without stages cannot start an intake preset; existing rows still open
+  settings and runs. Shared project members see an explanation
   rather than private automation rows. Account links open existing personal settings,
   and verified access and confirmed ticket intake read **Not available yet**.
-  Slack opens the existing channel settings; no lifecycle controls are duplicated.
-  Factory or automation capabilities off hide the menu and make no menu requests.
-  The board’s **Team** button opens the roles and role-session controls, starting
-  on the Lead, whose instructions are its **Charter**. Its list runs **New team
-  member** (Managers and the owner), the Lead, the roles, a **Retired** group
-  whose **Restore** brings a role back, and **Routing**. A new member can start
-  from a role template (**Blank**, **Reviewer**, **Designer**, **PM**,
-  **Engineer**) that fills in its name and instructions, then **Add member**.
+  Slack’s **Manage channel links** opens the channel controls inside Connections.
+  Factory off hides the menu. Source automation capabilities gate only source reads;
+  the owner can manage Slack links whenever Factory and beta storage are available.
+  The board’s **Team** tool, on the rail beside it (`?tool=team`), lists the
+  Lead and the active roles. Selecting any member with an active session opens
+  its chat beside the board; the row remains a normal full-session link for new-tab
+  and modified-click actions. A role with no session says **No session** and opens
+  in the Team dialog, where it starts. On desktop the
+  rail and its open tool run the window's full height, beside the project header.
+  **Edit team**, in the tool's header beside close, opens the roles and role-session controls,
+  starting on the Lead, whose instructions are its **Charter**. Its list runs
+  **New team member** (Managers and the owner), the Lead, the roles, a
+  **Retired** group whose **Restore** brings a role back, and **Routing**. A new
+  member can start from a role template (**Blank**, **Reviewer**, **Designer**,
+  **PM**, **Engineer**) that fills in its name and instructions, then **Add member**.
   A member's name is edited in its header, and its agent and session settings
-  fold under **Agent & model**, marked **Project defaults** or **Custom**. With
-  beta available, a selected role other than the Lead also shows its own KPI
+  fold under **Agent & model**, marked **Project defaults** or **Custom**. Human
+  Managers can also use that section for owner-authorized placement and
+  agent repair; see [Factory rules](factory-rules.md#sub-features). The same path
+  is available from the phone's project tool picker → Team → Edit team or No session.
+  With beta available, a selected role other than the Lead also shows its own KPI
   values over the last seven completed days, or says it has none yet.
   Under **Routing**, **Receives routed events** picks the router, and under
   **Reviews changes**, the project owner can use **Add reviewer** and each
   role's **Remove** button to keep an ordered list of up to five reviewers.
   Any selected reviewer can approve changes; tickets entering review go to the
   first listed role. Additional reviewers must be roles created by a person.
-  Removing one preserves the remaining order; removing all leaves review to the
-  project owner. Shared callers can read the selection but cannot change it.
-  Older servers offer a single-reviewer selector instead.
+  Removing one preserves the remaining order. With an automatic review stage,
+  removing all shows **No reviewer set** because automatic handoffs need an
+  explicit role; a project without that stage shows **Project owner only**.
+  Shared callers can read the selection but cannot change it. Older servers
+  show the same empty states beside their single-reviewer selector.
   A beta-enabled project also offers **Summary → Insights**: a read-only view of
   recorded ticket, session, message, role and board activity over seven UTC days.
   It identifies incomplete collections and read limits. Opening it loads the
@@ -274,24 +292,60 @@ the header menu), and each place is a separate entry point.
   default. The owner can also enable or disable the board in Project settings
   (`web/src/shell/NewProjectButton.test.tsx`,
   `web/src/projectHome/FactoryTeamDialog.test.tsx`).
+  For every automatic review project, Project settings shows **Reviewer setup**
+  with the configured reviewers or **No reviewer set**. When one is missing, it
+  offers **Choose an existing role**; selecting one writes immediately through
+  the existing reviewer setting.
+  While a review project has no reviewer, the owner, who alone sets reviewers,
+  sees a dot on the rail's **Team** tab (on phones, on the header's ⋯ menu and
+  its **Team** item). For that, Board opening reads the project's roles, for the
+  owner only. The Team tool then starts with a **No reviewer set** notice whose
+  **Choose reviewer** opens the Team dialog on **Routing**, at the reviewer picker.
+  Both clear once a reviewer is set (`web/src/projectHome/FactoryTicketBoard.test.tsx`).
   When Factory and beta storage are available, the owner also gets **Slack
-  channels · Beta** in Project settings to link or unlink a channel immediately.
+  channels · Beta** in Connections to link or unlink a channel immediately.
   Paste a Slack channel link or enter its ID; client links also fill the workspace
   ID, while Copy-link URLs need no workspace ID.
   A client link replaces the workspace ID, including a manually entered value;
   archive links and raw channel IDs preserve a manually entered workspace ID.
-  `web/src/projectHome/FactorySmokeJourneys.test.tsx` covers that main flow and
-  keeps the section unmounted without Slack requests when project Factory or
-  beta storage is off. The server's ownership, channel uniqueness and route
-  gating contracts are covered by `tests/server/test_factory_beta_slack_link.py`.
-  Managers, the owner included, also get **Share** to list, grant and revoke
-  Viewer, Editor and Manager access. The smoke journey covers an owner granting
+  Linking also creates one private continuing Slack manager automation for the channel.
+  Scheduling runs on the session plane today; moving per-project Factory automation scheduling
+  to the project service is planned for a later change.
+  Connections offers Pause, Resume, Repair and Unlink for the watcher’s desired state.
+  Repair rebuilds the generated watcher from its binding and preserves an accepted Pause.
+  Open watcher shows status and history in a read-only Automations view; the server
+  refuses changes and deletion there, also for a replaced watcher awaiting cleanup.
+  Only the current active private watcher polls.
+  Sessions stay private even when new sessions are public by default. A failed Unlink
+  keeps the link and channel claim for a retry until cleanup succeeds. Repair and Unlink
+  delete only watchers the link created.
+  While the project is opted out, its watcher stays managed and inert: Automations refuses
+  edits, deletion and Run. With Factory off, the owner can edit and delete the automation
+  normally; turning Factory back on after it was deleted, or its prompt, schedule or
+  session changed, shows Needs repair.
+  Start the Lead to receive requests.
+  `web/src/projectHome/FactorySmokeJourneys.test.tsx` covers pasted links, the link lifecycle,
+  manager status and repair, and keeps the section unmounted without Slack requests
+  when project Factory or beta storage is off. The server's ownership, channel
+  uniqueness and route gating contracts are covered by
+  `tests/server/test_factory_beta_slack_link.py`.
+  Managers, the owner included, also get **Share** in the project's ⋯ menu to
+  list, grant and revoke Viewer, Editor and Manager access. The smoke journey covers an owner granting
   and revoking Editor access. The server refuses levels its sharing mode
   disallows (`tests/server/routes/test_factory_routes.py`).
-  **Files**, immediately after **Team** (`?view=files`), opens a closable panel
-  beside the board, with a loaded-file count, Upload, a New menu (Folder… and Link…) and folder
-  navigation. Narrow screens cover the board while keeping it mounted; closing
-  Files restores the same board context. Ticket detail
+  **Lead chat**, above Files on the board's rail, toggles the Lead's existing
+  in-page chat panel and shows its pressed state, reusing the panel's URL state.
+  It's hidden without an active Lead session.
+  `web/src/projectHome/FactoryProjectToolsRail.test.tsx` covers it.
+  **Files**, on the same rail (`?tool=files`), opens a closable panel beside the
+  board, with a loaded-file count, Upload, a New menu (Folder… and Link…) and
+  folder navigation. Old `?view=files` links open it in place, keeping their
+  folder. Files hides behind an open ticket and returns when the ticket closes.
+  Where a window is too narrow for the board, an open ticket and Team or Automations side
+  by side, the tool takes the ticket's place until it closes; opening another ticket
+  closes the tool.
+  On phones, the project’s ⋯ menu opens Files, Team or Automations full-screen, keeping the
+  board mounted; closing it restores the same board context. Ticket detail
   lists its attachment history, including unavailable deleted files. Viewers
   preview raster images, PDFs, Markdown and text or download files; Editors
   upload, move, delete and review them. HTML and SVG offer download only.
@@ -321,6 +375,19 @@ the header menu), and each place is a separate entry point.
   two surfaces; Folder… and uploads remain available. The same component suite
   covers these states; destination safety is covered by
   `web/src/lib/projectLinkUrl.test.ts`.
+- `factory-project-automations`: the board's **Automations** tool, on the rail
+  (`?tool=automations`) and in the phone ⋯ menu, lists the automations filed under
+  this project. It appears only when automations are on and the server files them
+  under projects (`scheduled_task_projects`). The caller's own rows come first, then
+  the automations shared with them (`scheduled_task_shared_with_me`), read through
+  every page. Each row is the Automations page's row: with `automations_v2` the whole
+  card opens the automation's page, and a Paused pill shows only when paused. An
+  owner's ⋯ menu runs, pauses or resumes, or edits it; Edit opens that page (the
+  Automations list without `automations_v2`), and deleting stays there. A shared row
+  reads **Shared by** the owner and has no menu. A failed last run shows a red ⚠.
+  Loading, empty and error states apply, the owner's empty state offers
+  **New automation**, and no cost or spend is shown
+  (`web/src/projectHome/FactoryProjectAutomations.test.tsx`).
 - `factory-ticket-pull-requests`: a ticket lists the pull requests its comments
   and edits added as outputs. Editors can choose **Attach PR** in this section's
   header, even when it is empty, enter a URL, then **Attach** or **Cancel**.
@@ -394,7 +461,13 @@ the header menu), and each place is a separate entry point.
 - `project`: **Move session → Projects** in the sidebar (Add to project in the header) puts a session in a
   project folder from the row menu, the header menu, or the header's folder tag.
   Agents file sessions the same way with `sys_session_update` (see
-  [session orchestration](session-orchestration.md)).
+  [session orchestration](session-orchestration.md)). With live Factory availability,
+  canonical Factory role rows show their project as information and hide direct
+  project/nest reassignment in the header, sidebar, drag actions, bulk filing and
+  session palette. Rename, pin and reorder remain available. Factory off restores
+  the normal actions. This is a UI convenience: an ordinary nest representative
+  can still file its whole family, including a hidden role member; API and CLI
+  filing rules are unchanged.
 - `project-create-run-on`: New project's **Run on** picks a connected host or a
   sandbox provider (behind the `project_repository_creation` release feature, on by
   default; append `-project_repository_creation` to keep the folder-only dialog).
@@ -482,6 +555,16 @@ the header menu), and each place is a separate entry point.
   a hidden system-tagged prompt; Stop, newer input, approvals, and archive win.
   Completed turns stay stopped. Automatic launch retries are bounded and survive
   a server restart. Embedded deployments stay off until their deployment gate allows it.
+- `interrupted-run-inbox`: when a host or runner disconnect stops a top-level
+  session's turn (or automatic recovery fails), the Inbox lists a red **Run
+  interrupted** card in place of its unread card, counted in the badge. It stays
+  after the host reconnects, until the agent produces output, a new turn starts,
+  the user stops it, or the viewer dismisses it. **Resume** (editors only) sends the
+  same system-tagged continue prompt host recovery uses; an offline host keeps the
+  card with a retry note. **Dismiss**, Mark all as read and ⌘K hide that one
+  interruption for this browser; a later one shows again
+  (`web/src/pages/InboxPage.test.tsx`,
+  `tests/server/routes/test_disconnect_outcome_recovery.py`).
 - `workspace-recovery`: a missing-workspace error offers **Continue in another
   directory…**. Choose an existing host directory, optionally with a new git
   worktree of it, to fork the conversation into a new session; the original
@@ -529,16 +612,19 @@ the header menu), and each place is a separate entry point.
 - `canvas-session-health`: an opened Canvas session receives host health and
   live updates even before it appears in the loaded sidebar pages.
 - `view-options`: the one filter menu, on the Projects header, with Grouping
-  (Default / Status / Harness / Created / Updated), Display (All / My / Shared with me / Archived), Ordering
-  (Updated / Created / Custom) and Show (Harness / Project / Updated / Environment / Repo /
-  Branch) submenus, saved per device. Show → Project names a row's project (its emoji, else a
+  (Default / Status / Harness / Created / Updated), Owner (Me / Others checkboxes), Archived as a separate on/off row, Ordering
+  (Updated / Created / Custom) and Property visibility (Harness / Project / Updated / Environment / Repo /
+  Branch) submenus, saved per device. Property visibility → Project names a row's project (its emoji, else a
   folder glyph) under the title wherever the row isn't inside that project's folder: pins,
   Shared with me, and every grouping but Default. On phone layouts a submenu replaces the menu's list under a
   back row with its name, and reopening the menu starts at the main list.
   With `quick_pick_palette` on, ⌘K offers each submenu as a setting showing its
-  choice ("Session List: Group by", "Session List: Display", "Session List: Sort
-  by", and "Session List: Show …" for each field), running the menu's handlers;
-  without the grouping flag only Display is offered
+  choice ("Session List: Group by", "Sidebar: Owner", "Session List: Sort
+  by", "Session List: Archived", and "Session List: Property visibility: …" for each field), running the menu's handlers.
+  Shared projects have **Show more projects** for another page and **Retry shared
+  projects** after a failed request. Owner choices follow the backend's sharing
+  configuration, including when the frontend runs on localhost.
+  Without the grouping flag only Owner and Archived are offered
   (`web/src/shell/Sidebar.paletteCommands.test.tsx`,
   `tests/e2e_ui/sessions/test_quick_pick_palette.py::test_quick_pick_switches_the_session_lists_display`).
   Created ordering keeps sessions newest-created first as messages
@@ -568,13 +654,13 @@ the header menu), and each place is a separate entry point.
   Projects, Shared and Sessions with titled groups; the first group's header takes
   the Projects header's place. Select sessions sits beside the filter and selects every list below it at once. Behind
   the `sidebar_grouping_ui` release flag, on by default; with
-  `OMNIGENT_FEATURES=-sidebar_grouping_ui`, the Sessions header keeps a flat
-  Display filter and the tooltip keeps its plain layout.
+  `OMNIGENT_FEATURES=-sidebar_grouping_ui`, the Sessions header keeps Owner and Archived controls and the tooltip keeps its plain layout.
 - `mobile-drawer-swipe`: on phone layouts, swiping left on the open sidebar
-  drawer or the dimmed chat strip beside it drags the drawer shut. Lifting past
-  a third of its width, or after a quick flick, closes it; a shorter drag springs
-  back. List scrolling, row taps, long-press reordering and horizontal scrollers
-  keep their own touch handling.
+  drawer or the dimmed chat strip beside it drags the drawer shut. In docked
+  wide-mobile layouts, the gesture can also start within 24px on the content
+  side of the divider. Lifting past a third of its width, or after a quick flick,
+  closes it; a shorter drag springs back. List scrolling, row taps, long-press
+  reordering and horizontal scrollers keep their own touch handling.
 - `session-overview`: behind the `session_overview` release flag (off by
   default), the desktop chat header shows the session cost as a `$x.xx` chip
   beside the right-panel toggle, styled as selected while the card shows.
@@ -602,9 +688,11 @@ the header menu), and each place is a separate entry point.
   linked to the space and gets the action. On a phone, the session header's menu
   lists each linked space by name; choosing one opens it in a drawer over the
   session, and **Close** shows the session again. New spaces start on the
-  Spaces page's **New** button (also at `/space/new`): describe one and press
-  **Build**, or open a template's **Preview** and press **Use template**; Blank
-  is made in one click. Hill climber starts with a target chosen from scanned
+  Spaces page's **New** button (also at `/space/new`): describe one, choose the
+  host or sandbox, directory and agent its session runs with, and press
+  **Build**, which starts that session and opens it with the space beside it;
+  or open a template's **Preview** and press **Use template**. Blank is made in
+  one click and opens New session, where it is described. Hill climber starts with a target chosen from scanned
   sessions or entered directly, evaluates feasibility and proposes a plan. The
   plan step lists the proposed hypotheses, and the person can add an idea with
   **Add** there. The person can revise the plan or approve it with **Go**, then follow the climb,
@@ -640,10 +728,11 @@ the header menu), and each place is a separate entry point.
   offers **Resume** to adopt it locally without controlling the original; a
   finished queue offers **Resume queue** to continue work.
   `web/src/spaces/templates/bugBurndownTemplate.test.ts` covers these controls.
-  With spaces on,
-  sessions keep this side panel even when
-  `workspace_sidebar_v2` is on, because space tabs and full screen live only in
-  it. A space's toolbar renames it in place from its name, and has **Comments**
+  With `workspace_sidebar_v2` on (desktop, not a touch client), each space shown
+  beside the session is a tab of the tabs sidebar: a space link, a pinned space or
+  a request opens or selects its tab and fills the window as here, closing the tab
+  hides the space from the session, and the New tab page lists **Space** (New
+  space) and the spaces the session can show. A space's toolbar renames it in place from its name, and has **Comments**
   (where **Address all** sends the open comments to its session; below the `md`
   breakpoint the comments stack under the space, with a **Close comments** control
   that returns focus to **Comments**), **Share** (only where
@@ -671,8 +760,9 @@ the header menu), and each place is a separate entry point.
   lands on the Spaces list) and **Preview**. The
   original's data never comes with it. The link's viewers find the template under New space's
   **Shared with you**; the owner finds their own under **Your templates**. A space that asks to
-  read the viewer's sessions waits for **Allow** / **Don’t allow** first; a space
-  that navigated itself stops with **Reload space**, after which it asks again.
+  read the viewer's sessions waits for **Allow** / **Don’t allow** first. Allow is remembered in this browser
+  for that space: across new versions of a space the viewer owns, and for the current version of anyone else's;
+  **Space details** lists **Ask again** to forget it. A space that navigated itself stops with **Reload space**.
   With that allowed, a space can show which of the viewer's sessions wait for an answer
   (the ones the Inbox lists under Awaiting response). Its **Answer** button opens the
   session's own question or approval card in a popover beside it (a sheet along the bottom
@@ -694,8 +784,18 @@ the header menu), and each place is a separate entry point.
 
 - For an opted-in Factory project on a ticket-capable server, open
   `/projects/<project-name>`. An owned project takes precedence; otherwise the
-  name must identify exactly one shared project. Select a ticket card to open
-  `?ticket=<ticket-id>`, search tickets from the header, or choose **New ticket**.
+  name must identify exactly one shared project. Shared sidebar links include
+  `?projectId=<project-id>` so projects with the same name open the selected
+  shared project rather than an owned namesake. Ticket links preserve that id.
+  Shared boards remain accessible when personal session boards are disabled;
+  the server still checks access to the selected project on every request.
+  Select a ticket card to open `?ticket=<ticket-id>`, search tickets from the
+  board controls row, or choose **New ticket**. The same row holds view navigation
+  and, beside **Group**, the **Filter tickets** funnel. Its menu filters by
+  up to 100 **Owner** selections (**Yours**, other owners, or **No owner**) and
+  **Ticket action** (**Needs you** or **Needs input**);
+  with nothing checked the board shows every ticket, and **Clear filters** unchecks
+  them all. In the phone layout the menu lists both categories in place.
   In the ungrouped board, Editors can also choose **New ticket** from the empty
   first lane on desktop or a phone; Viewers do not see that lane action.
   When available, select the spend control marked **Beta** to open its seven-day
@@ -728,10 +828,11 @@ the header menu), and each place is a separate entry point.
   On an owned project, its chevron menu offers **New session**. Shared projects
   allow ticket creation for Editors but do not offer personal session creation.
   Edit the title in place, change the stage from its picker, and follow linked
-  sessions from ticket detail. A role card's **Open chat** or **Respond** opens
-  that session's chat over the ticket (`?chat=<session-id>`; full session on
-  phones); Escape or **Close** returns to the ticket. The link button copies the
-  ticket's URL. Editors use **Edit labels** to add, replace or remove labels and
+  sessions from ticket detail. Role and linked-session cards open the full session
+  page at every screen size through **Open chat** or **Respond**; browser Back
+  returns to the selected ticket. A `?ticket=<ticket-id>&chat=<session-id>` URL opens
+  the project side pane; Escape or **Close** returns to the ticket. The link button
+  copies the ticket's URL. Editors use **Edit labels** to add, replace or remove labels and
   pick the role from **Assignee**. The person an open question waits on answers it
   with one of its choice buttons. Related tickets open in the panel, and file paths
   in the description open in the Lead's session when the viewer can read it.
@@ -750,28 +851,35 @@ the header menu), and each place is a separate entry point.
   entered its end stages, and reopening clears that. Several end stages fold
   into one **Finished** strip that opens them together, cards in a cancelled
   stage are muted, and Editors change stages, end stages and their Done or
-  Cancelled outcomes from the project menu's **Edit stages**, which also sets
-  each stage's color and icon and, for the owner, the **Review stage**. The same
+  Cancelled outcomes from **Edit stages** at the right of the board controls row
+  or in the project menu. Both entry points also set each stage's color and icon
+  and, for the owner, the **Review stage**. The project
   menu's **Edit mandate** (owner and Managers) opens the project's mandate on
   **Write**, beside a rendered **Preview**, and **Save** stores it; a long
   mandate shows its size against the 32,000-byte limit. Everyone else who can
   read the project gets **View mandate**, a read-only rendered view, so a shared
-  Viewer's ⋯ menu holds only that item. With beta available, agents' proposed
+  Viewer's ⋯ menu holds only that item, plus **Files** and **Team** on phones.
+  With beta available, agents' proposed
   replacements show above it under **Proposed changes**, each as a line diff
   against the current mandate with hidden characters spelled out as ⟨U+…⟩ and
   counted in a warning; the owner and Managers **Accept** one to make it the
   mandate (not while edits are unsaved) or **Dismiss** it, and others only read
   them. If the proposals fail to load, the alert's **Try again** reads them again
   and lists them. Proposals still listed after an Accept are marked as predating
-  it and can't be accepted (`web/src/projectHome/FactoryMandateDialog.test.tsx`). Lane
-  headers show each stage's color, icon and, on hover, its instructions. Editors
+  it and can't be accepted (`web/src/projectHome/FactoryMandateDialog.test.tsx`).
+  While proposals wait, the owner and Managers see their count on the menu's
+  **Edit mandate** and on Rules → Mandate's **Edit mandate**, and a dot on ⋯; the
+  count re-reads every minute and clears as each one is accepted or dismissed.
+  Lane headers show each stage's color, icon and, on hover, its instructions. Editors
   drag a card to another lane to move it (the ticket's Stage picker stays the
   keyboard way). **Collapse** shrinks a lane to a strip, remembered per project;
   lanes that don't fit collapse from the right. Phones show one stage at a time
   from tabs that remember the last one. Dragging, collapsing and phone tabs apply
   to the ungrouped stage columns; the Owner-grouped view keeps its stage grid.
-  Managers, the owner included, choose **Share** beside **Team** in the board
-  header to see who has access and grant, change or remove it.
+  Managers, the owner included, choose **Share** in the project's ⋯ menu, or
+  **Edit access** in Rules, to see who has access and grant, change or remove
+  it. Losing Manager closes the dialog for good
+  (`web/src/projectHome/FactoryTicketBoard.test.tsx`).
   Choose **Files** to create folders, upload and open a document, download it,
   move it by folder path, or confirm permanent deletion. Select text or PDF
   text to comment; resolve, reopen or reply beside the preview. Removing a
@@ -791,6 +899,17 @@ the header menu), and each place is a separate entry point.
   floating new-session composer with its toolbar **Close** control or Escape;
   dismissal returns to the board without starting a session. Phones use the
   existing full-screen composer.
+
+- For an opted-in Factory project with automations on, choose **Automations** in the
+  board's tool rail (`?tool=automations`), or on a phone open the project's ⋯ menu and
+  choose **Automations**. The panel opens beside the board on desktop and full-screen
+  on a phone, and the board stays mounted. With `automations_v2` on, choose a row to
+  open its automation's page. An owner's row opens its ⋯ menu for **Run now**,
+  **Pause** or **Resume**, and **Edit**, which opens that page (the Automations list
+  without `automations_v2`); delete from the page. A shared
+  row has no menu. With no automations, the owner sees
+  **New automation**, which opens setup with this project chosen. The entry is
+  absent when automations are off or the server does not file them under projects.
 
 - For answering a session's waiting prompt from a space, with the `spaces` feature on, make a
   space from the **Where was I** template, run a scan, and press **Show live status**; choose
@@ -828,7 +947,11 @@ the header menu), and each place is a separate entry point.
   Omnigent desktop app?**; **Open in app** opens it there and makes later links
   move on their own. Turn it on or off under Settings → General → Conversation
   links → **Open conversations in the desktop app**. Links to a file or to
-  Canvas stay in the browser.
+  Canvas stay in the browser. On a Databricks account's shared host, which
+  serves several workspaces, the address's `?o=<workspace id>` picks the
+  workspace: the app opens the conversation there if it is connected to that
+  workspace, and otherwise (or when the address names none) the conversation
+  stays in the browser.
 
 **Pop out a session (desktop layouts):** open a session's header ⋯ menu, or a
 sidebar row's menu or right-click menu, and choose **Open in new window**. A
@@ -903,14 +1026,21 @@ On phones, the progress link opens the Import panel directly; its header arrow
 returns to the Settings menu.
 For a local Pi session, the CLI also accepts
 `omnigent import --harness pi --session <id> --server <url>`.
+For a long Claude Code session, `omnigent import --harness claude --session <id>
+--full-history` keeps the turns before each compaction, and a resume starts from
+the latest summary and the turns it kept. Past the import caps it keeps the last
+compaction onward and says so.
 Open the imported session and choose a host and working directory to resume it,
 then continue from Chat or Terminal.
 
 **Sidebar row:** hover a row and open its menu, or right-click the row. Both
-offer pin, fork, rename, mark as unread or read, create automation (when
+offer pin, copy link, fork, rename, mark as unread or read, create automation (when
 automations are on), Move session, archive or unarchive,
-and delete. Create automation opens the New automation dialog for the session;
-saving files its copy in the automation's project and opens the automation. The
+and delete. Copy link copies the session's full link and confirms with a "Link
+copied" toast; if the clipboard refuses, an error toast shows the link to copy by
+hand. With `quick_pick_palette` on, ⌘K's actions for a session (⌘↵ on its row)
+offer it too. Create automation opens the New automation dialog for
+the session; saving files its copy in the automation's project and opens the automation. The
 dialog and the automation's page link the session it starts from under Starts
 from. Deleting a session an automation runs from asks to Delete both, and leaves
 the automation's page for the automations list. With automations off for the
@@ -920,7 +1050,12 @@ caller, the session is deleted alone and its automation pauses at its next run.
 Nests also offers **Remove from nest**. Drag onto a nest row's center to join;
 drop a nested session into the session list above or below a nest to remove it.
 Other rows retain pin/custom ordering. Removal targets appear over the sidebar
-footer, keeping session rows in place and available as drop targets.
+footer, keeping session rows in place and available as drop targets. While Factory
+is available, canonical role rows offer no project/nest reassignment or nest drop
+target, and selecting a role row disables bulk filing. Their project display has
+no picker; rename and pin/custom ordering still work. Factory off uses the normal
+controls. This does not enforce family-wide restrictions on ordinary representative
+rows or change server/API authority.
 
 **Mute a session:** in the sidebar row menu (three-dot or right-click) or the
 project Kanban card menu, choose Mute. In the sidebar, the title dims;
@@ -967,7 +1102,9 @@ notify or show as before. Turning the setting off releases held notifications.
 **Project folder:** right-click its header or open its three-dot menu, then
 choose Rename project. Start typing as soon as the dialog opens. Or double-click
 the folder's name (not its chevron) to edit it in place: Enter or blur saves,
-Escape cancels, and the dialog remains the place to change its emoji. Delete project
+Escape cancels, and the dialog remains the place to change its emoji. Copy link
+in the same menus copies the project's full link, which carries its ID, with the
+same toasts. Delete project
 archives every session in the folder; when any of them has an agent working,
 awaiting approval, or running background work, the dialog says how many and
 that deleting stops them, then asks again with Delete anyway.
@@ -1090,23 +1227,24 @@ control from Settings search. Search by title or message text, optionally narrow
 by project, then choose Unarchive to open a restored session. A direct link to
 the search control focuses it. The page is also available in mobile browsers.
 
-**Archived view:** choose Display → Archived sessions in the sidebar filter
-menu to show archived sessions in the sidebar. This is separate from the
+**Archived view:** turn on Archived in the sidebar filter menu to show archived sessions in the sidebar. This is separate from the
 searchable list in Settings.
 
 **Sidebar filter menu:** with `sidebar_grouping_ui` on (the default), the funnel on the
-Projects header holds Grouping, Display, Ordering and Show. In
+Projects header holds Grouping, Owner, Ordering, Property visibility and a separate Archived switch. In
 Status, Harness, Created or Updated grouping, Projects is hidden and the funnel sits in the same spot on the
 first group's header. The Select sessions button sits beside it and selects
 project, Shared and Sessions rows together; the Sessions header keeps only New
-session. On Display → Shared with me, Projects is hidden (folders hold only the
-viewer's own sessions) and the Shared with me header carries the funnel, New
-session and Select sessions. Hovering a row opens
+session. Owner defaults to Me; Others shows shared projects and sessions, and selecting both lists all accessible work. Owned folders keep their own management actions; shared projects are read-only links. Hovering a row opens
 its tooltip; the repo and PR rows load from the session's GitHub info only once
 the tooltip opens, and fall back to the PR the server stored for the session
 when the live lookup has none, with its age once that state is over five
-minutes old. With the flag off, the funnel sits on the Sessions header and
-offers Display only.
+minutes old. Its repo, PR number and branch link to their pages on the code host:
+the branch only as an open PR's head in the source repository its host names (a fork
+PR's fork), and a button beside it copies its name; see
+`sidebar-flyout-link-click` in `pull-request-conversations.md` for the PR link's
+click. With the flag off, the funnel sits on the Sessions header and
+offers Owner and Archived only.
 
 **Offline pull requests:** link PRs to a session, then stop its host. Open the
 Pull Requests tab from the Workspace rail or composer (desktop and mobile).
@@ -1185,20 +1323,22 @@ toast while the dot keeps spinning on the server's stage.
 Reloading during the wake keeps it spinning, with the stage (for example
 "Provisioning sandbox") in the chip's tooltip and in the chat. Reconnect host
 stays in the menu then, in case that stage never finishes.
-Opening such a session presses Reconnect host for the user once the session
-has stayed open for a second in a visible tab, and so does picking Files,
-Changes or Pull Requests in the Workspace rail. This only happens for editors,
-on an idle session whose launch isn't already running, and does exactly what
-pressing Reconnect host does. Each opening checks once, so a session that sleeps again
-while it stays open waits for Reconnect host, a Files, Changes or Pull
-Requests pick, or a message. Reconnect host, opening the session, a Files,
-Changes or Pull Requests pick, the terminal's Resume and a tabs-sidebar shell
-tab's Resume session join one wake per session, including after switching to
-another session and back. The Resume sandbox notices (the Changes view, the
-tabs sidebar's panels and shell tabs, with their Retry, and ⌘K) share a resume
-of their own, so the two groups show their own progress until the server
-reports the launch, which every surface then shows. The Files and Pull Requests
-views say the sandbox is starting while it runs or the server reports its launch.
+Merely opening such a session leaves the sandbox asleep; picking Files,
+Changes, or Pull Requests (in the Workspace rail or the mobile session menu)
+presses Reconnect host for the user. This only happens for editors, on an idle
+session whose launch isn't already running, and does exactly what pressing
+Reconnect host does (a pick made while session liveness is still loading wakes
+once eligibility resolves for that session). Typing a new prompt past five
+characters presses Reconnect host the same way, once per draft, so the sandbox
+warms while the prompt is written; a restored draft, a prompt recalled with ↑,
+or a slash command leaves it asleep until it is edited or sent. Reconnect host, a Files, Changes,
+or Pull Requests pick, the terminal's Resume, and a tabs-sidebar shell tab's
+Resume session join one wake per session, including after switching to another
+session and back. The Resume sandbox notices (the Changes view, the tabs
+sidebar's panels and shell tabs, with their Retry, and ⌘K) share a resume of
+their own, so the two groups show their own progress until the server reports
+the launch, which every surface then shows. The Files and Pull Requests views
+say the sandbox is starting while it runs or the server reports its launch.
 
 **Message recovery:** send the first prompt while a runner is starting, or send
 another message after its runner restarts. Also open a sub-agent's conversation
@@ -1283,7 +1423,7 @@ from the composer's add tray. Selecting assistant text also offers **Ask in side
 chat** unless the composer is read-only. Viewers and editors of a shared session
 see none of these. On mobile,
 side chats open in a drawer; the header's **Conversation actions → Side
-chats** reopens it. With `workspace_sidebar_v2` on and the `spaces` feature off, in a desktop app or desktop browser (not a touch client), side chats open as
+chats** reopens it. With `workspace_sidebar_v2` on, in a desktop app or desktop browser (not a touch client), side chats open as
 tabs in the workspace sidebar, and **Side chats** shows the session's side chat
 tab, or a New tab to start one. A generic hosted parent can start a new side chat
 after stopping; this relaunches the parent and both use one runner. Sending to
@@ -1398,6 +1538,16 @@ This command needs no running server. The board requires runtime
 `factory_available` and an opted-in project. UI-only
 feature overrides cannot enable unavailable ticket routes.
 
+- **`factory-project-automations` (component contract):**
+  `pnpm --dir web exec vitest run src/projectHome/FactoryProjectAutomations.test.tsx src/projectHome/FactoryTicketBoard.test.tsx`
+  covers the project filter, own and shared rows, the ⋯ menu actions, the Paused pill
+  and ⚠, whole-card navigation, every shared page, the owner's New automation, the
+  rail and phone-menu gate, and the absence of cost. It needs no server or browser.
+  Manual check, with a server that reports `scheduled_task_projects` and automations
+  on: open a Factory project, choose the rail's **Automations** tab, and expect the
+  project's rows as cards. Open a row's ⋯ menu on your own row to run it, and expect
+  "Run triggered". A shared row reads **Shared by** and has no ⋯ menu.
+
 - **`session-grid` (browser contract):**
   `tests/browser_ui/chat/test_session_grid.py` drives sidebar drops, previews,
   the four-pane limit, independent sends, rejected-send recovery and live updates, reloads, pane closure,
@@ -1468,6 +1618,10 @@ feature overrides cannot enable unavailable ticket routes.
   These touch-drive the built SPA in desktop Chromium at a phone viewport with
   mocked APIs and a stubbed iOS bridge. Thresholds, multi-touch and long-press
   hand-off are covered in `web/src/hooks/useSidebarSwipeToClose.test.tsx`.
+  In landscape and other wide mobile viewports, the same gestures resize the
+  docked sidebar under the finger before settling it open or closed, and a close
+  swipe may begin within 24px on the content side of its divider. Component
+  coverage lives in `web/src/shell/Sidebar.mobileDrawer.test.tsx`.
 - **`archive`:**
   `tests/e2e_ui/sessions/test_sidebar_bulk_actions.py::test_bulk_archive_moves_session_to_archived`,
   `tests/e2e_ui/sessions/test_archived_project_filter.py::test_archived_project_filter_narrows_and_resets`,
@@ -1762,8 +1916,8 @@ feature overrides cannot enable unavailable ticket routes.
   runner; a child bound to a runner of its own still tears it down.
 - **`stop`, `side-chat-lifecycle`, hosted side chats (own environment):**
   `tests/e2e_ui/sessions/test_stop_side_chats.py::test_stop_session_stops_hosted_side_chats`
-  drives both desktop sidebar menus and the mobile long-press menu with a real
-  host. Side chats share their parent's runner. Closing one leaves its parent
+  drives the desktop row's actions menu and the mobile long-press menu with a
+  real host. Side chats share their parent's runner. Closing one leaves its parent
   and sibling working; stopping the parent stops that shared runner and keeps
   all histories. An unrelated session stays online, and a new side chat
   relaunches its parent before both share the replacement runner.
@@ -1851,17 +2005,26 @@ feature overrides cannot enable unavailable ticket routes.
   and a message that waits for the host, not live SSH or the desktop's consent
   console.
 - **`reconnect`, asleep sandbox:**
-  `tests/e2e_ui/sessions/test_host_asleep_composer.py::test_opening_asleep_session_wakes_sandbox_in_status_dot`
+  `tests/e2e_ui/sessions/test_host_asleep_composer.py::test_reconnect_host_wakes_asleep_sandbox_in_status_dot`
   drives the real SPA and server with the session patched to an asleep Arclet
-  host. It checks that opening the session sends `retry_session` on its own,
-  spins the chip and menu dots with no toast, and turns them green once
-  `/health` reports the host online. Sibling tests cover a failed wake's error
-  toast and Reconnect host retry, a session opened mid-wake, and a wake whose
-  stage outlasts its limit. The open dwell, Files/Changes/Pull Requests picks, and the
-  one-wake-per-session sharing are covered by
+  host. It checks that opening the session leaves the sandbox asleep (does not
+  send `retry_session` on its own), and clicking Reconnect host sends
+  `retry_session`, spins the chip and menu dots with no toast, and turns them
+  green once `/health` reports the host online. Sibling tests cover a failed
+  wake's error toast and Reconnect host retry, a session opened mid-wake, and a
+  wake whose stage outlasts its limit. Recalling an old prompt with ↑ leaves
+  it asleep and typing a prompt past five characters wakes it, in
+  `test_typing_a_prompt_prewarms_asleep_sandbox` of the same file; the
+  threshold, once-per-draft and slash-command rules are in
   `web/src/hooks/useSandboxAutoWake.test.ts` and
-  `web/src/hooks/useSessionReconnect.test.ts`. None
-  of them resume a live sandbox.
+  `web/src/pages/ChatPage.composer.test.tsx`. No passive open wake, Files/Changes/Pull
+  Requests picks (including loading-time deferred picks and mobile menu
+  drawers), and the one-wake-per-session sharing are covered by
+  `web/src/hooks/useSandboxAutoWake.test.ts`,
+  `web/src/hooks/useSessionReconnect.test.ts`,
+  `web/src/shell/WorkspacePanel.test.tsx`, and
+  `web/src/shell/AppShell.test.tsx`. None of them resume a live
+  sandbox.
 - **`host-recovery`, host request, store ordering, and runner initialization:**
   `tests/server/test_host_session_recovery.py`,
   `tests/server/integration/test_host_tunnel_route.py::test_host_requests_recovery_without_blocking_tunnel`,
@@ -1950,8 +2113,9 @@ feature overrides cannot enable unavailable ticket routes.
   in. Another session should be signed out. Log out and refresh the same-session
   tabs; all should be signed out. Chrome cookie import needs a real Keychain and
   Chrome profile, so it is manual: sign into two sites in Chrome, open one in
-  the pane, click the cookie button, confirm the native prompt for all websites,
-  and check both sites are signed in. In another session pick the current site
+  the pane, click the cookie button (in a narrow pane, More tools > Import
+  cookies from Chrome), confirm the native prompt for all websites, and check
+  both sites are signed in. In another session pick the current site
   as Site scope instead, and check the page is signed in while the unrelated
   site is not.
 - **`canvas-workspace` (sidebar entry, project cards, chat, focus, and history):**
@@ -2095,7 +2259,8 @@ its discoverability.
   then answer another from the session and check **Answer** goes from the space.
 - **Stopped evaluations in the space templates:** `hillClimberTemplate.test.ts`, `bugBurndownTemplate.test.ts` and `kpiKeeperTemplate.test.ts` (recovery shown only after a finished evaluation) and `templateKit.test.ts` (`latest action`). By hand: with `OMNIGENT_FEATURES=spaces`, make a Hill climber and name a target; reload while its evaluation runs, and **Evaluate again** and **Pick a different target** stay unavailable. Then end the evaluation before its verdict and reload: its failure text and **Evaluate again** appear.
 - **`spaces`:** `tests/e2e_ui/spaces/` drives Where was I, pending input, and unbuilt
-  drafts (Build, leave, reload, Discard). `web/src/shell/AppShell.test.tsx`
+  drafts (Resume building, leave, reload, Discard) and the direct Build
+  (`test_space_build_direct.py`: Build starts the session and opens it). `web/src/shell/AppShell.test.tsx`
   ("space full screen contract") renders the real shell: an in-app open keeps the
   sidebar as it was, a fresh link collapses it. `web/src/spaces/host/spaceSession.test.ts`
   (same name) covers actions staying full screen and the Create session menu;
@@ -2103,7 +2268,10 @@ its discoverability.
   full screen, and `web/src/spaces/ui/SpaceOpenSessionButton.test.tsx` the menu.
   By hand: start a local server with `OMNIGENT_FEATURES=spaces`, create a space
   from the Spaces page, open it from the sidebar pin (sidebar stays) and from its
-  copied link in a new tab (sidebar collapses). The templates' own buttons send
+  copied link in a new tab (sidebar collapses). With
+  `OMNIGENT_FEATURES=spaces,workspace_sidebar_v2` the same steps show the space as a
+  tab of the tabs sidebar (`WorkspaceTabsPanel.spaces.test.tsx`,
+  `tests/e2e_ui/spaces/test_space_tabs_sidebar.py`). The templates' own buttons send
   actions to the space's session the same way: Data story's **Find stories in my
   work** (before a story exists) and **Refresh data**; `web/src/spaces/templates/*.test.ts`
   drive them. Hill climber's preview shows an example with controls off; **Use
@@ -2232,3 +2400,14 @@ its discoverability.
 - Grouping and ordering apply to the loaded pages only: an older session joins
   its group once it is paged in. Grouped views hide Projects, so dragging a
   session onto the list never removes it from its project there.
+- The rail's **Automations** tool lists every automation filed under the project,
+  including ones shared with you. It is not the **Connections** menu, which lists
+  only your own Jira, Linear, GitHub and PagerDuty automations for the project.
+- Without `scheduled_task_shared_with_me` the panel lists only your own automations
+  and shows no notice that shared ones are missing.
+- A trigger automation (continue-session, with a trigger prompt) reads "Runs when
+  new items match" and its ⋯ menu has no **Run now**. A paused automation keeps
+  **Run now** in its menu, as on the Automations page.
+- Rows carry no cost, spend, latest output or failure streak. A failed last run
+  shows a red ⚠ and nothing more; the Paused pill shows only for a paused automation.
+- An automation that appears in both lists shows once, as the caller's own row.
