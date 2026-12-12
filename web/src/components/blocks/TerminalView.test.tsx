@@ -21,7 +21,9 @@ import { resetTerminalLocalPathsForTests } from "@/lib/terminalLocalPaths";
 import { FileViewerContext, type OpenFileOptions } from "@/shell/FileViewerContext";
 import { ShellCommandDraftContext } from "@/shell/ShellCommandContext";
 import { toast } from "sonner";
+import { setSessionHostResolver } from "@/lib/identity";
 import * as host from "@/lib/host";
+import { clientRoutingKey } from "@/lib/routingKey";
 import { isHostKeyless, setSessionHost } from "@/lib/sessionHost";
 import { lastTerminalInputAt, resetTerminalInputTimes } from "@/lib/terminalInputTimes";
 import { resolveInitialAttachUrl, setTerminalLaunching, watchDirectUpgrade } from "@/lib/terminals";
@@ -2282,6 +2284,120 @@ describe("automatic reconnect", () => {
     await act(async () => {});
     expect(terminalSessionMock.instances).toHaveLength(1);
     expect(screen.getByText("Bridge closed: code 4405")).toBeInTheDocument();
+  });
+});
+
+describe("first dial on a host-routed attach", () => {
+  afterEach(() => {
+    setSessionHostResolver(null);
+    for (const sessionId of [
+      "conv_host_first_dial",
+      "conv_host_off",
+      "conv_host_warm",
+      "conv_host_superseded",
+      "conv_host_hostless",
+    ]) {
+      setSessionHost(sessionId, null);
+    }
+  });
+
+  it("waits for the session host before the first dial when host routing is on", async () => {
+    vi.stubEnv("VITE_OMNIGENT_HOST_ROUTING", "true");
+    // The host is unknown at mount. The first dial must wait for the lookup so
+    // it carries the key; an unkeyed dial to the wrong replica costs a handshake.
+    let finishLookup: () => void = () => {};
+    setSessionHostResolver(
+      (sessionId) =>
+        new Promise<void>((resolve) => {
+          finishLookup = () => {
+            setSessionHost(sessionId, "host_oss");
+            resolve();
+          };
+        }),
+    );
+
+    render(<TerminalView sessionId="conv_host_first_dial" terminalId="terminal_bash_s1" />);
+    await act(async () => {});
+    expect(terminalSessionMock.instances).toHaveLength(0);
+
+    await act(async () => {
+      finishLookup();
+    });
+    expect(terminalSessionMock.instances).toHaveLength(1);
+    expect(
+      new URL(terminalSessionMock.instances[0].url).searchParams.get("omnigent_slice_key"),
+    ).toBe("host_oss");
+  });
+
+  it("does not consult the host resolver when host routing is off", async () => {
+    vi.stubEnv("VITE_OMNIGENT_HOST_ROUTING", "false");
+    const resolver = vi.fn(() => Promise.resolve());
+    setSessionHostResolver(resolver);
+
+    render(<TerminalView sessionId="conv_host_off" terminalId="terminal_bash_s1" />);
+    await act(async () => {});
+
+    expect(resolver).not.toHaveBeenCalled();
+    expect(terminalSessionMock.instances).toHaveLength(1);
+    expect(
+      new URL(terminalSessionMock.instances[0].url).searchParams.has("omnigent_slice_key"),
+    ).toBe(false);
+  });
+
+  it("dials keyed at once, without a lookup, when the host is already known", async () => {
+    vi.stubEnv("VITE_OMNIGENT_HOST_ROUTING", "true");
+    setSessionHost("conv_host_warm", "host_warm");
+    // A lookup that never settles would hold the dial, so any call shows up as a missing dial.
+    const resolver = vi.fn(() => new Promise<void>(() => {}));
+    setSessionHostResolver(resolver);
+
+    render(<TerminalView sessionId="conv_host_warm" terminalId="terminal_bash_s1" />);
+    await act(async () => {});
+
+    expect(resolver).not.toHaveBeenCalled();
+    expect(terminalSessionMock.instances).toHaveLength(1);
+    expect(
+      new URL(terminalSessionMock.instances[0].url).searchParams.get("omnigent_slice_key"),
+    ).toBe("host_warm");
+  });
+
+  it("does not dial when the view unmounts while the host lookup is pending", async () => {
+    vi.stubEnv("VITE_OMNIGENT_HOST_ROUTING", "true");
+    let finishLookup: () => void = () => {};
+    const resolver = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          finishLookup = resolve;
+        }),
+    );
+    setSessionHostResolver(resolver);
+
+    const { unmount } = render(
+      <TerminalView sessionId="conv_host_superseded" terminalId="terminal_bash_s1" />,
+    );
+    await act(async () => {});
+    expect(resolver).toHaveBeenCalledTimes(1);
+
+    unmount();
+    await act(async () => {
+      finishLookup();
+    });
+    expect(terminalSessionMock.instances).toHaveLength(0);
+  });
+
+  it("falls back to the client's own key when the lookup settles without finding a host", async () => {
+    vi.stubEnv("VITE_OMNIGENT_HOST_ROUTING", "true");
+    const resolver = vi.fn(() => Promise.resolve());
+    setSessionHostResolver(resolver);
+
+    render(<TerminalView sessionId="conv_host_hostless" terminalId="terminal_bash_s1" />);
+    await act(async () => {});
+
+    expect(resolver).toHaveBeenCalledTimes(1);
+    expect(terminalSessionMock.instances).toHaveLength(1);
+    expect(
+      new URL(terminalSessionMock.instances[0].url).searchParams.get("omnigent_slice_key"),
+    ).toBe(clientRoutingKey());
   });
 });
 

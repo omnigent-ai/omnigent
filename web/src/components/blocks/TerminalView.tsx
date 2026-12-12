@@ -39,6 +39,7 @@ import {
   type TerminalClipboardPreference,
 } from "@/lib/terminalClipboardPreferences";
 import { subscribeCodeFont } from "@/lib/codeFontPreferences";
+import { resolveSessionHost } from "@/lib/identity";
 import { isFeatureEnabled } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { useDesktopHostId, useDesktopHostIdRead } from "@/lib/desktopHostId";
@@ -686,6 +687,14 @@ export function TerminalView({
         // every await.
         await Promise.resolve();
         if (superseded()) return;
+        // Wait for the session's host before the first dial, so a keyed dial does
+        // not reach the wrong replica and cost a 4400 round-trip. A keyless dial
+        // sends no key, so there is nothing to wait for.
+        if (!(isDatabricksWorkspace() && keylessRef.current)) {
+          const hostResolve = resolveSessionHost(sessionId);
+          if (hostResolve !== null) await hostResolve;
+          if (superseded()) return;
+        }
         // Browser WebSockets carry the host ID in the query string so they
         // reach the replica holding the runner tunnel. A host proven keyless
         // dials unkeyed; a hostless session carries the client's own key.
