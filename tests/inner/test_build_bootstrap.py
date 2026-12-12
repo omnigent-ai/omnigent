@@ -1,0 +1,411 @@
+"""Guard the dormant bootstrap's trust, identity, network and failure-cleanup contracts."""
+
+from __future__ import annotations
+
+import ctypes
+import json
+import os
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import sysconfig
+import tempfile
+import threading
+import time
+import tomllib
+from collections.abc import Iterator
+from pathlib import Path
+
+import pytest
+
+from omnigent.inner.sandbox import SandboxPolicy
+from omnigent.sandbox import build_launch
+from omnigent.sandbox.build_bootstrap import (
+    _configuration,
+    _connect_when_listening,
+    builder_mapping,
+    mapping_count,
+    publish_endpoint,
+    require_network,
+    rootless_launch,
+    send_descriptor,
+)
+from omnigent.sandbox.build_launch import (
+    PreparedBuilder,
+    builder_directories,
+    builder_view,
+    interpreter_locations,
+    mapping_helper,
+    prepare_builder,
+    proxy_environment,
+    refuse_write_grants,
+    trusted_path,
+)
+from omnigent.sandbox.build_policy import daemon_configuration
+from omnigent.sandbox.build_tool_download import FilteredReleaseSource
+
+pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Bootstrap targets Linux")
+
+# Ignores both the cooperative exit (closed control FD) and SIGTERM, so only SIGKILL stops it.
+_STUCK_HELPER = """
+import os, signal, sys, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+os.close(int(sys.argv[1]))
+time.sleep(600)
+"""
+
+
+# These security contracts catch unsafe launch inputs without creating namespaces locally.
+@pytest.mark.parametrize(
+    "case",
+    [
+        "trusted-bootstrap",
+        "existing-helpers",
+        "shared-library",
+        "mapping-failure",
+        "filtered-view",
+        "builtin-frontend",
+        "private-instance",
+        "stuck-helper",
+        "unremovable-state",
+        "separate-uid",
+        "net-mismatch",
+    ],
+)
+def test_bootstrap_security(case: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    config = {
+        "tools": {"rootlesskit": "/verified/rootlesskit"},
+        "python": "/usr/bin/python3",
+        "rootless_state": "/private/rootless",
+    }
+    command, environment = rootless_launch(config, Path("/private/bootstrap.json"))
+    daemon = tomllib.loads(
+        daemon_configuration(
+            Path("/private/state"),
+            Path("/private/ipc/buildkitd.sock"),
+            Path("/private/guard"),
+            "native",
+        )
+    )
+    if case == "trusted-bootstrap":
+        monkeypatch.setenv("PYTHONPATH", str(tmp_path))
+        monkeypatch.setenv("LD_PRELOAD", str(tmp_path / "evil.so"))
+        monkeypatch.setenv("PATH", str(tmp_path))
+        assert rootless_launch(config, Path("/private/bootstrap.json")) == (command, environment)
+        assert command[0] == "/verified/rootlesskit"
+        assert command[command.index("--") + 1 :][:3] == ["/usr/bin/python3", "-I", "-S"]
+        assert set(environment) == {"PATH", "HOME", "LISTEN_PID", "LISTEN_FDS"}
+        assert environment["PATH"] == "/usr/bin:/bin"
+    elif case.startswith("existing-helpers"):
+        assert "--subid-source=static" in command
+        assert not any("setuid" in arg or "sudo" in arg for arg in command)
+        with pytest.raises(ValueError, match="existing setuid"):
+            mapping_helper(Path("/bin/false"), ())
+    elif case == "shared-library":
+        # The loader maps libpython before Python's own checks run, so its file must be refused.
+        if not sysconfig.get_config_var("Py_ENABLE_SHARED"):
+            pytest.skip("Interpreter is statically linked; there is no shared libpython file")
+        libpython = Path(
+            sysconfig.get_config_var("LIBDIR"), sysconfig.get_config_var("INSTSONAME")
+        ).resolve(strict=True)
+        matching = [
+            location
+            for location in interpreter_locations()
+            if Path(location).resolve() == libpython
+        ]
+        assert matching
+        for location in matching:
+            with pytest.raises(ValueError, match="write grant"):
+                refuse_write_grants(Path(location), (libpython,))
+        refuse_write_grants(libpython, (tmp_path / "workspace",))
+    elif case == "mapping-failure":
+        for mapping in ["0 1000 1\n", "1 1000 10\n", "0 1000 0\n"]:
+            with pytest.raises(ValueError):
+                mapping_count(mapping)
+        with pytest.raises(ValueError):
+            builder_mapping(1)
+        assert daemon["worker"]["oci"]["noProcessSandbox"] is False
+    elif case == "filtered-view":
+        assert "--net=none" in command and "--port-driver=none" in command
+        assert not any("slirp" in arg or "cni" in arg or "docker.sock" in arg for arg in command)
+        policy = SandboxPolicy("linux_bwrap", True, None, [], [], False, bind_host_proc=True)
+        view = builder_view(
+            policy,
+            tmp_path,
+            tmp_path / "builder",
+            tmp_path / "tools",
+            Path(sys.executable),
+            Path("/usr/bin/bwrap"),
+        )
+        assert "--unshare-net" in view and "--unshare-pid" in view
+        help_text = subprocess.run(
+            ["/usr/bin/bwrap", "--help"], check=True, capture_output=True, text=True
+        ).stdout
+        assert all(arg in help_text for arg in view[: view.index("--")] if arg.startswith("--"))
+        assert view[view.index("--proc") + 1] == "/proc"
+        assert "--unshare-user" not in view
+        assert all(
+            view[index + 1 : index + 3] != ["/proc", "/proc"]
+            for index, arg in enumerate(view[:-2])
+            if arg == "--bind"
+        )
+        require_network([4, 5], [4, 5], [1, 2])
+        assert proxy_environment({"HTTPS_PROXY": "http://127.0.0.1:8080"}) == {
+            "HTTPS_PROXY": "http://127.0.0.1:8080"
+        }
+        with pytest.raises(ValueError):
+            proxy_environment({"LD_PRELOAD": "/workspace/evil.so"})
+    elif case == "builtin-frontend":
+        assert daemon["frontend"] == {
+            "dockerfile.v0": {"enabled": True},
+            "gateway.v0": {"enabled": False},
+        }
+        assert daemon["insecure-entitlements"] == []
+        assert daemon["worker"]["containerd"]["enabled"] is False
+    elif case == "private-instance":
+        # A real external helper failure must refuse admission and remove both roots.
+        root, state = tmp_path / "builder", tmp_path / "rootless"
+        root.mkdir(mode=0o700)
+        state.mkdir(mode=0o700)
+        templates = builder_directories(root)
+        endpoint = root / "ipc" / "buildkitd.sock"
+        with socket.socket(socket.AF_UNIX) as listener:
+            listener.bind(str(endpoint))
+            publish_endpoint(root)
+            assert endpoint.stat().st_mode & 0o777 == 0o600
+            assert root.stat().st_mode & 0o777 == 0o700
+            assert (root / "ipc").stat().st_mode & 0o777 == 0o700
+            assert templates.stat().st_mode & 0o777 == 0o700
+            assert (root / "state").stat().st_mode & 0o777 == 0o700
+        (root / "state" / "partial").write_text("partial")
+        parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        launch = PreparedBuilder(root, state, ("/bin/false",), parent, child)
+        with pytest.raises(RuntimeError):
+            launch.start()
+        assert not root.exists() and not state.exists()
+        assert parent.fileno() == child.fileno() == -1
+        assert launch._process is not None and launch._process.stderr.closed
+        with pytest.raises(RuntimeError, match="repeated or shared"):
+            launch.start()
+    elif case == "stuck-helper":
+        # A helper that ignores its exit request must still be killed, reaped and cleaned up.
+        monkeypatch.setattr(build_launch, "_HELPER_EXIT_TIMEOUT_SECONDS", 0.5)
+        monkeypatch.setattr(build_launch, "_HELPER_TERMINATE_TIMEOUT_SECONDS", 0.5)
+        root, state = tmp_path / "builder", tmp_path / "rootless"
+        root.mkdir(mode=0o700)
+        state.mkdir(mode=0o700)
+        parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        parent.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+        command = (sys.executable, "-I", "-S", "-c", _STUCK_HELPER, str(child.fileno()))
+        launch = PreparedBuilder(root, state, command, parent, child)
+        with pytest.raises(RuntimeError, match="startup failed"):
+            launch.start()
+        assert not root.exists() and not state.exists()
+        assert launch._process is not None and launch._process.stderr.closed
+        # SIGTERM is ignored, so a reaped return code of -SIGKILL proves the kill path ran.
+        assert launch._process.returncode == -signal.SIGKILL
+    elif case == "unremovable-state":
+        # Subordinate-owned state the runner cannot traverse must not hide the startup error,
+        # and the other state directory must still be removed.
+        if os.geteuid() == 0:
+            pytest.skip("Root can traverse a directory with mode 000")
+        root, state = tmp_path / "builder", tmp_path / "rootless"
+        root.mkdir(mode=0o700)
+        state.mkdir(mode=0o700)
+        locked = root / "state"
+        locked.mkdir(mode=0o700)
+        (locked / "partial").write_text("partial")
+        parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        parent.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+        launch = PreparedBuilder(root, state, ("/bin/false",), parent, child)
+        locked.chmod(0)
+        try:
+            with pytest.raises(RuntimeError, match="startup failed") as failure:
+                launch.start()
+            assert any("cleanup also failed" in note for note in failure.value.__notes__)
+            assert not state.exists()
+            assert root.exists()
+        finally:
+            locked.chmod(0o700)
+    elif case == "separate-uid":
+        # Distinct physical IDs plus capability removal are required; UID 0 stays the agent.
+        for count in [2, 65537]:
+            rows = [list(map(int, line.split())) for line in builder_mapping(count).splitlines()]
+            assert rows == [[0, 1, count - 1]]
+            assert all(outer > 0 for _, outer, _ in rows)
+            assert mapping_count(f"0 1000 1\n1 100000 {count - 1}\n") == count
+        path = tmp_path / "policy.json"
+        path.write_text("{}")
+        with pytest.raises(ValueError):
+            _configuration(path, os.getuid() + 1)
+    else:
+        for actual, agent, runner in [([1, 2], [3, 4], [5, 6]), ([1, 2], [1, 2], [1, 2])]:
+            with pytest.raises(ValueError, match="isolated agent network"):
+                require_network(actual, agent, runner)
+        parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        parent.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+        launch = PreparedBuilder(tmp_path / "builder", tmp_path / "rootless", (), parent, child)
+        try:
+            with (tmp_path / "not-a-namespace").open("wb") as fake_namespace:
+                send_descriptor(child, {"network": [4, 5]}, fake_namespace.fileno())
+            with pytest.raises(OSError):
+                launch._ready()
+        finally:
+            launch.close()
+
+
+@pytest.fixture
+def copied_interpreter(monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
+    """Run preparation from a copy of this interpreter whose ancestry is ours.
+
+    pytest's tmp_path can sit under a group-writable directory on some runners, and
+    trusted_path rejects that ancestry. /tmp is root-owned and sticky, so it is trusted.
+    """
+    root = Path(tempfile.mkdtemp(prefix="builder-interpreter-", dir="/tmp"))
+    try:
+        executable = root / "venv" / "bin" / "python"
+        # Explicit 0700 keeps the ancestry trusted under any umask, such as CI's 002.
+        (root / "venv").mkdir(mode=0o700)
+        executable.parent.mkdir(mode=0o700)
+        shutil.copy2(sys.executable, executable)
+        (root / "venv" / "pyvenv.cfg").write_text("home = /usr/bin\n")
+        monkeypatch.setattr(sys, "executable", str(executable))
+        yield executable
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+# Preparation must refuse each runtime input before it provisions any builder tool.
+@pytest.mark.parametrize(
+    "case",
+    [
+        "executable-directory",
+        "executable-file",
+        "import-directory",
+        "import-module",
+        "hardlink-write-root",
+        "hardlink-write-file",
+        "pyvenv-config",
+        "pth-config",
+    ],
+)
+def test_preparation_refuses_runtime_inputs(
+    case: str, copied_interpreter: Path, tmp_path: Path
+) -> None:
+    executable = copied_interpreter
+    venv = executable.parent.parent
+    # Hard links need the copy and the alias on one filesystem, so share its /tmp root.
+    workspace = executable.parents[2] / "workspace"
+    workspace.mkdir()
+    roots: list[Path] = []
+    files: list[Path] = []
+    error: type[Exception] = ValueError
+    message = "write grant"
+    if case == "executable-directory":
+        roots = [executable.parent]
+    elif case == "executable-file":
+        files = [executable]
+    elif case == "import-directory":
+        roots = [Path(sysconfig.get_path("stdlib"))]
+    elif case == "import-module":
+        files = [Path(os.__file__)]
+    elif case == "hardlink-write-root":
+        os.link(venv / "pyvenv.cfg", workspace / "alias.cfg")
+        roots = [workspace]
+        error, message = OSError, "hard-link alias"
+    elif case == "hardlink-write-file":
+        os.link(venv / "pyvenv.cfg", workspace / "alias.cfg")
+        files = [workspace / "alias.cfg"]
+        error, message = OSError, "hard-link alias"
+    elif case == "pyvenv-config":
+        files = [venv / "pyvenv.cfg"]
+    else:
+        (executable.parent / "python._pth").write_text("\n")
+        files = [executable.parent / "python._pth"]
+    policy = SandboxPolicy("linux_bwrap", True, None, roots, files, False)
+    with pytest.raises(error, match=message):
+        prepare_builder(
+            tmp_path / "cache",
+            FilteredReleaseSource(tmp_path / "no-proxy", tmp_path / "no-ca"),
+            policy,
+            tmp_path,
+            egress_environment={},
+            snapshotter="native",
+        )
+    assert not (tmp_path / "cache").exists()
+
+
+def _pidfd_open(pid: int) -> int:
+    """Open a pidfd, calling the syscall directly where this interpreter lacks the wrapper."""
+    if hasattr(os, "pidfd_open"):
+        return os.pidfd_open(pid)
+    result = ctypes.CDLL(None, use_errno=True).syscall(434, pid, 0)  # SYS_pidfd_open
+    if result < 0:
+        raise OSError(ctypes.get_errno(), "pidfd_open failed")
+    return result
+
+
+# The socket path exists after bind() but refuses connections until listen(); startup must wait.
+@pytest.mark.parametrize("case", ["listens-late", "daemon-exits"])
+def test_supervisor_connects_once_daemon_listens(case: str, tmp_path: Path) -> None:
+    endpoint = tmp_path / "buildkitd.sock"
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    listener.bind(str(endpoint))
+    if case == "listens-late":
+        process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        timer = threading.Timer(0.3, listener.listen, args=(4,))
+        timer.start()
+        try:
+            pidfd = _pidfd_open(process.pid)
+            try:
+                connection = _connect_when_listening(endpoint, pidfd)
+                connection.close()
+            finally:
+                os.close(pidfd)
+        finally:
+            timer.join()
+            process.kill()
+            process.wait()
+            listener.close()
+    else:
+        process = subprocess.Popen([sys.executable, "-c", "pass"])
+        time.sleep(0.5)  # Exit before connecting, but leave the zombie for pidfd_open.
+        pidfd = _pidfd_open(process.pid)
+        started = time.monotonic()
+        try:
+            with pytest.raises(RuntimeError, match="exited during startup"):
+                _connect_when_listening(endpoint, pidfd)
+            assert time.monotonic() - started < 5
+        finally:
+            os.close(pidfd)
+            process.wait()
+            listener.close()
+
+
+# Refuse redirected or writable runner configuration before parsing any of its contents.
+@pytest.mark.parametrize("case", ["safe", "symlink", "hardlink", "fifo", "writable", "grant"])
+def test_bootstrap_input_files(case: str, tmp_path: Path) -> None:
+    path = tmp_path / "bootstrap.json"
+    path.write_text(json.dumps({"fixed": True}))
+    if case == "symlink":
+        original = path.with_suffix(".original")
+        path.rename(original)
+        path.symlink_to(original)
+    elif case == "hardlink":
+        os.link(path, path.with_suffix(".link"))
+    elif case == "fifo":
+        path.unlink()
+        os.mkfifo(path)
+    elif case == "writable":
+        path.chmod(0o666)
+    elif case == "grant":
+        with pytest.raises(ValueError, match="write grant"):
+            trusted_path(path, (tmp_path,))
+        return
+    if case == "safe":
+        assert _configuration(path, os.getuid()) == {"fixed": True}
+    else:
+        with pytest.raises((ValueError, OSError)):
+            _configuration(path, os.getuid())

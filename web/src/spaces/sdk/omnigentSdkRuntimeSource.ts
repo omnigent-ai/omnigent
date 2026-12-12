@@ -209,6 +209,18 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
       setHostHidden(data.hidden);
       return;
     }
+    if (data.kind === 'event' && data.event === 'space.push' && typeof data.live === 'boolean') {
+      setPushLive(data.live);
+      return;
+    }
+    if (data.kind === 'event' && data.event === 'space.snapshot' && data.collections && typeof data.collections === 'object') {
+      deliverSnapshot(data.collections);
+      return;
+    }
+    if (data.kind === 'event' && data.event === 'space.changes' && Array.isArray(data.changed)) {
+      deliverChanges(data.changed, data.resync === true, false, data.entries && typeof data.entries === 'object' ? data.entries : null);
+      return;
+    }
     if (data.kind === 'event' && data.event === 'sessions.pendingInput' && Array.isArray(data.items)) {
       deliverPendingInput(data.items, data.answered);
       return;
@@ -696,6 +708,8 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
   var changeFeed = { state: 'idle', cursor: null, timer: null, dueAt: 0, controller: null, failures: 0, generation: 0, periodic: true };
   var changeFastUntil = 0;
   var feedWatchers = new Set();
+  // Whether the host's push stream is live; while it is, the periodic change checks stay off.
+  var pushLive = false;
 
   // Spreads a delay by CADENCE_JITTER either way, so many frames do not check at the same moment.
   function jittered(delayMs) {
@@ -744,6 +758,49 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     changeFeed.timer = null;
   }
 
+  function startPeriodicChangeChecks() {
+    changeFeed.periodic = true;
+    if (feedWatchers.size === 0 || changeFeed.state === 'unsupported') {
+      return;
+    }
+    if (changeFeed.state === 'idle') {
+      changeFeed.state = 'unknown';
+      checkChanges();
+      return;
+    }
+    scheduleChangeCheck(changeCheckDelay());
+  }
+
+  // The host reports whether push delivers this frame's changes. Live push replaces the periodic checks.
+  // While push is live, the stream's snapshots reconcile the watches, so no watch keeps a safety read.
+  function setPushLive(live) {
+    if (live === pushLive) {
+      return;
+    }
+    pushLive = live;
+    if (live) {
+      stopPeriodicChangeChecks();
+      // A watch deferred for a bootstrap check that never started would wait forever; the stream now covers it.
+      if (changeFeed.controller === null) {
+        feedWatchers.forEach(function (record) {
+          if (record.deferred) {
+            record.deferred = false;
+            record.poll();
+          }
+        });
+      }
+      feedWatchers.forEach(function (record) {
+        record.pauseSafety();
+      });
+    } else {
+      startPeriodicChangeChecks();
+      feedWatchers.forEach(function (record) {
+        record.resumeSafety();
+      });
+    }
+  }
+
+
   // Re-reads the watches that are waiting for their first read, and those whose collection moved.
   function rearmWatches() {
     feedWatchers.forEach(function (record) {
@@ -762,7 +819,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
 
   // Every change report, from the periodic check or a later push source, comes through here. The
   // first answer only sets the cursor, so it does not count as a change.
-  function deliverChanges(changed, resync, firstAnswer) {
+  function deliverChanges(changed, resync, firstAnswer, entries) {
     var moved = resync || (changed || []).some(function (name) {
       return Array.from(feedWatchers).some(function (record) {
         return record.collection === name;
@@ -771,9 +828,31 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     if (moved && !firstAnswer) {
       changeFastUntil = Date.now() + CHANGE_FAST_WINDOW_MS;
     }
-    releaseWatches(changed, resync);
+    if (!entries) {
+      releaseWatches(changed, resync);
+    } else {
+      // A push frame names each changed record: a watch whose held records already match needs no read.
+      feedWatchers.forEach(function (record) {
+        var listed = (changed || []).indexOf(record.collection) !== -1;
+        if (resync || record.deferred || record.pendingWhileHidden || (listed && record.differs(entries[record.collection]))) {
+          record.deferred = false;
+          record.poll();
+        }
+      });
+    }
     feedWatchers.forEach(function (record) {
       record.safetyDue();
+    });
+  }
+
+  // A push snapshot names each subscribed collection's first records. A watch re-reads only when its
+  // own first page differs; until then it keeps showing what it has.
+  function deliverSnapshot(collections) {
+    feedWatchers.forEach(function (record) {
+      if (record.deferred || record.pendingWhileHidden || record.differsFromSnapshot(collections[record.collection])) {
+        record.deferred = false;
+        record.poll();
+      }
     });
   }
 
@@ -798,7 +877,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
 
   function checkChanges() {
     changeFeed.timer = null;
-    if (changeFeed.controller !== null || feedWatchers.size === 0 || changeFeed.state === 'unsupported' || pageHidden()) {
+    if (changeFeed.controller !== null || feedWatchers.size === 0 || changeFeed.state === 'unsupported' || pageHidden() || pushLive) {
       return;
     }
     var generation = changeFeed.generation;
@@ -844,11 +923,12 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
 
   function startWatchRead(record) {
     feedWatchers.add(record);
-    if (changeFeed.state === 'idle') {
+    if (changeFeed.state === 'idle' && !pushLive) {
       changeFeed.state = 'unknown';
       checkChanges();
     }
-    if (changeFeed.state === 'unknown') {
+    // Wait only for a check that is in flight; a bootstrap that never started must not hold the watch.
+    if (changeFeed.state === 'unknown' && (!pushLive || changeFeed.controller !== null)) {
       record.deferred = true;
     } else {
       record.poll();
@@ -959,10 +1039,13 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
         // A page an earlier frame of this app read with the same arguments shows at once, live
         // and marked cached, until this watch's own first read replaces or discards it.
         var remembered = takeSeed(name, limit);
+        // The records as the last read saw them, and this page's writes the server has not answered yet.
+        var baseItems = remembered !== null ? remembered.items : [];
         if (remembered !== null) {
           snapshot = { status: 'live', items: remembered.items, nextCursor: remembered.nextCursor, updatedAt: remembered.readAt, error: null, cached: true };
         }
         function emit() {
+          snapshot = Object.assign({}, snapshot, { items: baseItems });
           var frozen = Object.freeze(Object.assign({}, snapshot));
           try {
             listener(frozen);
@@ -999,7 +1082,9 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
         // While the change feed answers, a watch reads on a change, and at least every CHANGE_SAFETY_MS
         // of its last read, whatever its interval.
         function scheduleSafetyRead() {
-          armAt(safetyAt);
+          if (safetyAt !== null) {
+            armAt(safetyAt);
+          }
         }
         function poll() {
           timer = null;
@@ -1026,7 +1111,9 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
               }
               failures = 0;
               lastReadAt = Date.now();
-              safetyAt = lastReadAt + jittered(CHANGE_SAFETY_MS);
+              // Under live push the stream reconciles the watch, so it sets no safety read.
+              safetyAt = pushLive ? null : lastReadAt + jittered(CHANGE_SAFETY_MS);
+              baseItems = page.items;
               snapshot = {
                 status: 'live',
                 items: page.items,
@@ -1038,7 +1125,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
               if (dirty) {
                 dirty = false;
                 poll();
-              } else if (changeFeed.state === 'unsupported') {
+              } else if (changeFeed.state === 'unsupported' && !pushLive) {
                 // A peer without the feed polls at the watch's own interval.
                 schedule(intervalMs);
               } else {
@@ -1055,6 +1142,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
               var terminal = !error || TERMINAL_WATCH_CODES.indexOf(error.code) !== -1;
               if (snapshot.cached) {
                 // Cached items are not shown as valid once the read they stood in for failed.
+                baseItems = [];
                 snapshot = { status: 'loading', items: [], nextCursor: null, updatedAt: null, error: null };
               }
               snapshot = {
@@ -1084,6 +1172,56 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
         var record = {
           collection: name,
           deferred: false,
+          // Whether a snapshot's records for this collection differ from the first page this watch holds.
+          // The snapshot is the collection's first records for the largest limit any watch asks for, so
+          // this watch compares only the prefix its own limit covers.
+          differsFromSnapshot: function (entries) {
+            // A read under way replaces the held page, so it is compared as out of date.
+            if (inFlight || lastReadAt === null || failures > 0 || !Array.isArray(entries)) {
+              return true;
+            }
+            var own = entries.slice(0, limit);
+            if (own.length !== baseItems.length) {
+              return true;
+            }
+            return own.some(function (entry, index) {
+              return baseItems[index].id !== entry.id || baseItems[index].version !== entry.version;
+            });
+          },
+          // Whether a push frame's entries leave this record's held read out of date.
+          differs: function (entries) {
+            if (inFlight || lastReadAt === null || failures > 0 || !Array.isArray(entries) || entries.length === 0) {
+              return true;
+            }
+            return entries.some(function (entry) {
+              var held = baseItems.find(function (item) {
+                return item.id === entry.id;
+              });
+              return entry.deleted ? held !== undefined : held === undefined || held.version !== entry.version;
+            });
+          },
+          // Push is live: periodic reads stop. A read already retrying keeps its backoff.
+          pauseSafety: function () {
+            if (timer !== null && failures === 0) {
+              clearTimeout(timer);
+              timer = null;
+              dueAt = null;
+            }
+            safetyAt = null;
+          },
+          // Push went down: periodic reads resume, on the watch's interval or its five-minute safety read.
+          resumeSafety: function () {
+            // A failing watch keeps its retry backoff, as rearm does.
+            if (!active || stopped || lastReadAt === null || failures > 0) {
+              return;
+            }
+            if (changeFeed.state === 'unsupported') {
+              armAtOrEarlier(lastReadAt + intervalMs);
+              return;
+            }
+            safetyAt = lastReadAt + jittered(CHANGE_SAFETY_MS);
+            armAtOrEarlier(safetyAt);
+          },
           poll: function () {
             // A read the feed or a write asks for waits for the first answer, which releases it.
             if (stopped || record.deferred) {
@@ -1103,7 +1241,8 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
             if (!active || stopped || record.deferred || inFlight) {
               return;
             }
-            if (pendingWhileHidden || failures > 0 || changeFeed.state === 'unsupported' || changeFeed.state === 'failing') {
+            // Under live push the stream covers the watch, so only a read that is actually pending or retrying polls.
+            if (pendingWhileHidden || failures > 0 || (!pushLive && (changeFeed.state === 'unsupported' || changeFeed.state === 'failing'))) {
               clearTimeout(timer);
               timer = null;
               poll();
@@ -1131,7 +1270,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
           // The watch's own interval, counted from its last read, once the feed stops answering.
           rearm: function () {
             // A watch whose own reads are failing keeps its retry backoff.
-            if (record.deferred || failures > 0) {
+            if (record.deferred || failures > 0 || pushLive) {
               return;
             }
             if (changeFeed.state === 'unsupported') {
@@ -1142,7 +1281,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
           },
           // The safety deadline, counted from the last read, once the feed answers again.
           safetyDue: function () {
-            if (record.deferred || lastReadAt === null || failures > 0) {
+            if (record.deferred || lastReadAt === null || failures > 0 || safetyAt === null) {
               return;
             }
             armAtOrEarlier(safetyAt);

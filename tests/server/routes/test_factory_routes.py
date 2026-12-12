@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import os
+import random
 import re
+import string
 import threading
 import uuid
 from collections.abc import AsyncIterator, Iterator
@@ -1114,6 +1116,33 @@ async def test_plain_settings_written_before_encryption_read_back_and_seal_on_th
     stored = _stored_config(db_uri, project_id)["factory"]
     assert set(stored) == {"enabled", SEALED_SETTINGS_KEY, "sealed_length"}
     assert (await _view(client, project_id))["mandate"] == "Sealed on the next write."
+
+
+@pytest.mark.asyncio
+async def test_a_mandate_over_the_sealed_limit_is_refused_with_its_plain_bytes(
+    server: Any, db_uri: str, key_service: _CountingKeyService
+) -> None:
+    """A mandate whose plain text fits but whose seal is over the limit says its plain size."""
+    client, _provider, _ = await server("factory")
+    project_id = await _project(client, db_uri)
+    # Plain settings the seal does not cover, so only the mandate's seal pushes the total over.
+    plain_settings = {"host_type": "managed", "model": "m" * 33_000}
+    await client.patch(
+        f"/v1/projects/{project_id}", json={"config": plain_settings}, headers=AS_ALICE
+    )
+    rng = random.Random(3)
+    alphabet = string.ascii_letters + string.digits + string.punctuation
+    # Random text does not compress, so its seal is larger than the plain text.
+    mandate = "".join(rng.choice(alphabet) for _ in range(31_000))
+    refused = await client.patch(
+        f"/v1/projects/{project_id}/factory/settings", json={"mandate": mandate}, headers=AS_ALICE
+    )
+    assert refused.status_code == 400, refused.text
+    named = re.search(r"the settings are ([\d,]+) bytes as plain text", refused.text)
+    assert named is not None, refused.text
+    assert len(mandate) + 33_000 <= int(named.group(1).replace(",", "")) < 65_536
+    assert "over the 65,536-byte limit once encrypted. Shorten it or the stages" in refused.text
+    assert (await _view(client, project_id)).get("mandate") != mandate
 
 
 @pytest.mark.asyncio
