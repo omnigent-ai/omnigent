@@ -3504,11 +3504,12 @@ def test_archive_if_idle_rolls_back_when_an_unlocking_pin_lands_mid_write(
     its flag and its timestamp label, back.
     """
     engine = conversation_store._conv_engine
-    if engine.dialect.name == "sqlite":
+    if engine.dialect.name in ("sqlite", "cockroachdb"):
         pytest.skip("needs a commit inside another open transaction")
     from sqlalchemy import event, insert
 
-    from omnigent.db.db_models import current_workspace_id
+    from omnigent.db.db_models import SqlConversationLabel, current_workspace_id
+    from omnigent.stores.conversation_store import pinned_label_key
 
     session = conversation_store.create_conversation(title="raced")
     pin_key = pinned_label_key("owner@example.test")
@@ -3593,19 +3594,22 @@ def test_archive_if_idle_serializes_with_family_pin_publication(
     archive's pin read refuses the write.
     """
     engine = conversation_store._conv_engine
-    if engine.dialect.name == "sqlite":
+    if engine.dialect.name in ("sqlite", "cockroachdb"):
         pytest.skip("needs row locks across two open transactions")
     import concurrent.futures
 
     from sqlalchemy import event
 
+    from omnigent.stores.conversation_store import (
+        SCHEDULED_TASK_ORIGIN_LABEL_KEY,
+        family_pinned_label_key,
+    )
+
     representative = conversation_store.create_conversation(title="representative")
     member = conversation_store.create_conversation(
         labels={SCHEDULED_TASK_ORIGIN_LABEL_KEY: "task-1"}, title="automation member"
     )
-    conversation_store.add_new_sibling(
-        representative.id, member.id, user_id="owner@example.test"
-    )
+    conversation_store.add_new_sibling(representative.id, member.id, user_id="owner@example.test")
     far_future = 4_000_000_000
     archive_at_probe = threading.Event()
     resume_archive = threading.Event()
@@ -3659,9 +3663,7 @@ def test_archive_if_idle_serializes_with_family_pin_publication(
         )
         conversation_store.set_family_pin(representative.id, "1", user_id="owner@example.test")
         assert (
-            conversation_store.archive_conversation_if_idle(
-                other.id, idle_before=far_future
-            )
+            conversation_store.archive_conversation_if_idle(other.id, idle_before=far_future)
             is None
         )
         assert conversation_store.get_conversation(other.id).archived is False
