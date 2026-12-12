@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import socket
 import subprocess
@@ -14,6 +15,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from omnigent.inner import seatbelt_sandbox
 from omnigent.inner.codex_executor import _CodexAppServerSession
 from omnigent.inner.codex_worker import (
     _BROKERED_AUTH_SECRET_ENV,
@@ -309,6 +311,116 @@ def test_brokered_catalog_probe_is_network_denied(
 
     probe.close()
     assert not launcher.exists()
+
+
+@pytest.mark.parametrize(
+    "install_layout",
+    ["npm_nested", "npm_hoisted", "standalone_binary", "standalone_in_unrelated_package"],
+)
+@pytest.mark.parametrize("prepare", ["worker", "catalog_probe"])
+def test_seatbelt_accepts_symlinked_codex_launcher_under_home(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    install_layout: str,
+    prepare: str,
+) -> None:
+    """A home-directory PATH symlink is a launch target, not the helper interpreter."""
+    home = tmp_path / "home"
+    workspace = tmp_path / "workspace"
+    codex_home = tmp_path / "codex-home"
+    private = home / ".ssh"
+    for directory in (workspace, codex_home, private):
+        directory.mkdir(parents=True)
+    prefix = home / ".local" / "share" / "tool" / "codex"
+    node_modules = prefix / "lib" / "node_modules"
+    unrelated_package = node_modules / "other-tool"
+    unrelated_package.mkdir(parents=True)
+    (unrelated_package / "package.json").write_text(json.dumps({"name": "other-tool"}))
+    if install_layout == "standalone_binary":
+        install_root = prefix / "bin"
+        entry_point = native = install_root / "codex-native"
+        # A Codex manifest that does not declare this executable must not widen the grant.
+        (prefix / "package.json").write_text(json.dumps({"name": "@openai/codex"}))
+    elif install_layout == "standalone_in_unrelated_package":
+        install_root = unrelated_package / "bin"
+        entry_point = native = install_root / "codex"
+    else:
+        install_root = node_modules / "@openai" / "codex"
+        entry_point = install_root / "bin" / "codex.js"
+        platform_parent = (
+            install_root / "node_modules" if install_layout == "npm_nested" else node_modules
+        )
+        platform_package = platform_parent / "@openai" / "codex-darwin-arm64"
+        native = platform_package / "vendor" / "aarch64-apple-darwin" / "bin" / "codex"
+        platform_package.mkdir(parents=True)
+        install_root.mkdir(parents=True, exist_ok=True)
+        platform_packages = dict.fromkeys(
+            ("@openai/codex-darwin-arm64", "@openai/codex-darwin-x64", "@openai/codex-linux-x64"),
+            "1",
+        )
+        for package_root, manifest in (
+            (
+                install_root,
+                {
+                    "name": "@openai/codex",
+                    "bin": {"codex": "bin/codex.js"},
+                    "optionalDependencies": platform_packages,
+                },
+            ),
+            (platform_package, {"name": "@openai/codex"}),
+        ):
+            (package_root / "package.json").write_text(json.dumps(manifest))
+        # Declared packages with a missing or foreign manifest and undeclared siblings stay hidden.
+        for decoy, target in (
+            ("codex-linux-x64", private),
+            ("codex-darwin-x64", unrelated_package),
+            ("codex-backup", private),
+        ):
+            (node_modules / "@openai" / decoy).symlink_to(target, target_is_directory=True)
+    for executable in (entry_point, native):
+        executable.parent.mkdir(parents=True, exist_ok=True)
+        executable.touch()
+    prefix_link = prefix / "bin" / "codex"
+    prefix_link.parent.mkdir(parents=True, exist_ok=True)
+    prefix_link.symlink_to(entry_point)
+    codex = home / ".local" / "bin" / "codex"
+    codex.parent.mkdir(parents=True)
+    codex.symlink_to(prefix_link)
+    monkeypatch.setattr(
+        seatbelt_sandbox,
+        "_UNSAFE_WIDEN_ANCESTORS",
+        seatbelt_sandbox._UNSAFE_WIDEN_ANCESTORS | {str(Path(*tmp_path.parts[:2]))},
+    )
+    monkeypatch.setattr(
+        "omnigent.inner.codex_worker.resolve_sandbox",
+        Mock(return_value=_active_policy(workspace)),
+    )
+    captured: dict[str, SandboxPolicy] = {}
+
+    def _create_launcher(target: str, policy: SandboxPolicy, **_kwargs: object) -> str:
+        assert target == str(codex)
+        captured["policy"] = policy
+        launcher = tmp_path / "launcher"
+        launcher.touch()
+        return str(launcher)
+
+    monkeypatch.setattr("omnigent.inner.codex_worker.create_exec_launcher", _create_launcher)
+    prepare_launch = prepare_codex_worker if prepare == "worker" else prepare_codex_catalog_probe
+    launch = prepare_launch(
+        codex_path=str(codex),
+        cwd=workspace,
+        codex_home=codex_home,
+        os_env=OSEnvSpec(sandbox=OSEnvSandboxSpec(type="darwin_seatbelt")),
+        spawn_env_names=["PATH", "HOME", "CODEX_HOME"],
+    )
+    launch.close()
+
+    read_roots = captured["policy"].read_roots
+    assert read_roots is not None
+    assert install_root.resolve() in read_roots
+    assert any(native.resolve().is_relative_to(root) for root in read_roots)
+    for hidden in (private, unrelated_package / "package.json"):
+        assert not any(hidden.resolve().is_relative_to(root) for root in read_roots)
 
 
 def test_non_signer_egress_rules_route_only_through_owned_proxy(
