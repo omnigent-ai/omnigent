@@ -6478,8 +6478,13 @@ def create_app(
                             is not None
                         )
                         # A restarted runner resumes its history, so pin the input it re-runs.
-                        await repin_recovered_turn_actor(
-                            conv, conversation_store, suppress_recovery_turn=suppress_recovery_turn
+                        suppress_recovery_turn = (
+                            suppress_recovery_turn
+                            or await repin_recovered_turn_actor(
+                                conv,
+                                conversation_store,
+                                suppress_recovery_turn=suppress_recovery_turn,
+                            )
                         )
                         response = await runner_session_initializer.initialize(
                             conv,

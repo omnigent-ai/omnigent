@@ -12,6 +12,7 @@ import pytest
 from omnigent._wrapper_labels import WRAPPER_LABEL_KEY
 from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
+from omnigent.runner.session_init_protocol import SESSION_INIT_PAYLOAD_KEY
 from omnigent.runner.tool_dispatch import execute_tool
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_OWNER, LEVEL_READ
 from omnigent.server.feature_flags import (
@@ -496,15 +497,19 @@ class _RestartedRunnerClient:
 
     def __init__(self) -> None:
         self.posted_paths: list[str] = []
+        self.posted_bodies: list[dict[str, Any]] = []
 
     async def post(self, url: str, **kwargs: Any) -> httpx.Response:
-        del kwargs
         self.posted_paths.append(url)
+        self.posted_bodies.append(kwargs["json"])
         return httpx.Response(200, json={}, request=httpx.Request("POST", url))
 
 
-async def _restart_runner_session_init(store, session_id: str) -> None:
-    """Run the server's session-init handshake for a runner that just restarted."""
+async def _restart_runner_session_init(store, session_id: str) -> dict[str, Any]:
+    """Run the server's session-init handshake for a runner that just restarted.
+
+    Returns the init body the runner received.
+    """
     from omnigent.server.routes import sessions as sessions_mod
 
     runner = _RestartedRunnerClient()
@@ -512,6 +517,7 @@ async def _restart_runner_session_init(store, session_id: str) -> None:
         session_id, store.get_conversation(session_id), runner, store
     )
     assert runner.posted_paths == ["/v1/sessions"]
+    return runner.posted_bodies[0]
 
 
 async def test_a_restarted_runner_recovers_a_queued_turn_as_its_sender(
@@ -596,13 +602,13 @@ async def test_a_restart_with_factory_off_adds_no_item_reads_at_init(
 
 
 @pytest.mark.parametrize("tail", ["compaction", "long-skipped-run"])
-async def test_a_restart_past_a_compaction_or_a_long_skipped_run_clears_the_turn_actor(
+async def test_a_restart_past_a_compaction_or_a_long_skipped_run_suppresses_recovery(
     factory_client_for,  # noqa: F811
     db_uri,
     monkeypatch,
     tail,
 ) -> None:
-    """Where the resumed input is unknown, init clears the sender so no previous one runs it."""
+    """Where the resumed input is unknown, init suppresses recovery and writes no actor."""
     from omnigent.entities.conversation import (
         CompactionData,
         NewConversationItem,
@@ -647,8 +653,10 @@ async def test_a_restart_past_a_compaction_or_a_long_skipped_run_clears_the_turn
         ]
     store.append(lead_id, tail_items)
     store.set_session_live_status(lead_id, "idle")
-    await _restart_runner_session_init(store, lead_id)
-    assert _TURN_ACTOR_LABEL not in store.get_conversation(lead_id).labels
+    init_body = await _restart_runner_session_init(store, lead_id)
+    # The stored input is not re-run here; the runner is told not to resume a turn.
+    assert init_body[SESSION_INIT_PAYLOAD_KEY]["suppress_recovery_turn"] is True
+    assert store.get_conversation(lead_id).labels[_TURN_ACTOR_LABEL] == "bob@example.com"
 
 
 async def test_a_scheduled_init_during_a_running_turn_keeps_its_actor(

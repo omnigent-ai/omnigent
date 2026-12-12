@@ -7627,7 +7627,7 @@ async def _ensure_runner_session_initialized(
     :returns: ``True`` when a current runner explicitly confirmed its native
         terminal is ready; ``False`` for legacy or non-native responses.
     """
-    await repin_recovered_turn_actor(
+    suppress_recovery_turn_on_init = suppress_recovery_turn or await repin_recovered_turn_actor(
         conv, conversation_store, suppress_recovery_turn=suppress_recovery_turn
     )
     try:
@@ -7636,7 +7636,7 @@ async def _ensure_runner_session_initialized(
                 conv,
                 runner_client,
                 timeout=_RUNNER_SESSION_INIT_TIMEOUT_S,
-                suppress_recovery_turn=suppress_recovery_turn,
+                suppress_recovery_turn=suppress_recovery_turn_on_init,
                 trigger=trigger,
             )
         else:
@@ -7649,7 +7649,7 @@ async def _ensure_runner_session_initialized(
                         build_runner_session_init_payload(
                             conv,
                             server_version=VERSION,
-                            suppress_recovery_turn=suppress_recovery_turn,
+                            suppress_recovery_turn=suppress_recovery_turn_on_init,
                         ),
                         conv,
                     ),
@@ -8946,13 +8946,17 @@ async def repin_recovered_turn_actor(
     conversation_store: ConversationStore,
     *,
     suppress_recovery_turn: bool,
-) -> None:
+) -> bool:
     """Point the turn actor at the input a runner recovery turn is about to re-run.
 
     A runner that restarted mid-turn resumes from its history, and catch-up re-runs the
     newest kept user message. Neither names the input, so the label would keep the
-    previous sender. Where the resumed input is unknown the label is cleared, so the turn
-    never runs as the previous sender. Writes nothing where the runner resumes its own tail.
+    previous sender. Where the resumed input is unknown, the runner must not run a
+    recovery turn, so the caller suppresses it and no sender is written. Writes nothing
+    where the runner resumes its own tail.
+
+    :returns: ``True`` when the input is unresolved and the caller must set
+        ``suppress_recovery_turn`` on the init; ``False`` otherwise.
     """
     from omnigent.runner.session_history import CANCELLATION_MARKER_TEXT
 
@@ -8961,10 +8965,10 @@ async def repin_recovered_turn_actor(
         suppress_recovery_turn
         or _session_status_from_cache(conv.id, conv.live_status) == "running"
     ):
-        return
+        return False
     factory = get_server_factory_runtime()
     if not await _pins_queued_turns(conv, factory, get_server_runner_router()):
-        return
+        return False
     page = await asyncio.to_thread(
         conversation_store.list_items,
         conv.id,
@@ -8980,19 +8984,19 @@ async def repin_recovered_turn_actor(
             newest_kept = item
             break
     if newest_kept is None:
-        # The resumed input is unknown here, so no previous sender may run it.
-        await asyncio.to_thread(conversation_store.delete_label, conv.id, _TURN_ACTOR_LABEL)
-        return
+        # The resumed input is unknown here, so the runner must not run a recovery turn.
+        return True
     if not isinstance(newest_kept.data, MessageData):
-        return
+        return False
     message = newest_kept.data
     if message.role != "user":
-        return
+        return False
     if len(message.content) == 1 and message.content[0].get("text") == CANCELLATION_MARKER_TEXT:
-        return
+        return False
     await asyncio.to_thread(
         conversation_store.set_label_from_input, conv.id, _TURN_ACTOR_LABEL, newest_kept.id
     )
+    return False
 
 
 async def _forward_event_to_runner(
