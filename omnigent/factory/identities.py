@@ -231,7 +231,7 @@ def create_identity(
         require_identity_agent(factory, caller.project, agent_id, name)
     identity = factory.identities.create_identity(
         caller.project.id,
-        actor_user_id=caller.user_id,
+        actor_user_id=caller.principal_id,
         name=name,
         instructions=instructions,
         session_overrides=session_overrides,
@@ -284,7 +284,7 @@ def update_identity(
     identity = factory.identities.update_identity(
         caller.project.id,
         identity_id,
-        actor_user_id=caller.user_id,
+        actor_user_id=caller.principal_id,
         by_agent=caller.source_session_id is not None,
         agent_id=agent_id,
         name=name,
