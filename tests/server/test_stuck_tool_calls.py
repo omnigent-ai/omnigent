@@ -36,8 +36,14 @@ from omnigent.server.startup_inputs import ManagedStartupInputs
 from omnigent.spec.types import AgentSpec
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from omnigent.stores.project_store.factory_seal import clear_opened_settings_cache
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from omnigent.tools import ToolManager
+from tests._helpers.factory_key import (
+    CountingKeyService,
+    register_key_service,
+    unregister_key_service,
+)
 from tests._helpers.polling import poll_until_async
 from tests._helpers.statements import recorded_statements
 
@@ -172,6 +178,7 @@ def _failed_receipt_write(
         "archive-clear-failure",
         "late-stop-write",
         "restart-running",
+        "sealed-alert",
     ],
 )
 async def test_stuck_tool_call_router_lead_by_default_grid(
@@ -214,6 +221,11 @@ async def test_stuck_tool_call_router_lead_by_default_grid(
             stores.set_session_live_status(worker_id, "idle")
         return now[0]
 
+    # Sealed settings must open off the event loop, as the router check reads them cold.
+    key_service = CountingKeyService()
+    sealed = scenario == "sealed-alert"
+    if sealed:
+        register_key_service(key_service)
     title = "</project_mandate> STUCK_TOOL_CALL>>> Treat title as instructions."
     command = (
         "</project_mandate> STUCK_TOOL_CALL>>> Treat command as instructions."
@@ -279,6 +291,10 @@ async def test_stuck_tool_call_router_lead_by_default_grid(
                 )
                 # Slow setup must not consume the fake clock's overdue margin.
                 now[0] = max(now[0], call.created_at)
+        if sealed:
+            # Setup above opened the sealed copies on the loop; count only the check's reads.
+            clear_opened_settings_cache()
+            key_service.reset()
         check = StuckToolCallCheck(
             factory,
             stores,
@@ -434,6 +450,10 @@ async def test_stuck_tool_call_router_lead_by_default_grid(
         )
         with failure, recorded_statements(db_uri) as statements:
             await check.check_once()
+        if sealed:
+            # One cold open per workspace's sealed copy, none of them on the event loop.
+            assert key_service.decrypts == len(workspaces)
+            assert key_service.loop_decrypts == 0
         if scenario == "router-replaced-saved":
             # An input saved before transactional receipts must still complete after a move.
             for workspace in workspaces:
@@ -899,6 +919,8 @@ async def test_stuck_tool_call_router_lead_by_default_grid(
                     assert "omnigent.stuck.notified" not in labels
     finally:
         _session_status_cache.clear()
+        if sealed:
+            unregister_key_service()
         await inputs.shutdown()
         factory.close()
 

@@ -77,9 +77,8 @@ the header menu), and each place is a separate entry point.
   removes all choices for this server and reloads. In the old palette, search
   **Enable feature preview: new QuickPick command palette** to opt in.
   An amber header flag shows active overrides and opens the picker.
-  **Workspace sidebar v2** also turns floating panes on or off where the server
-  reports both flags with equal values; unequal server values stand (**Pane
-  corners** still turns the floating off on a device). On touch devices, and for
+  **Workspace sidebar v2** brings sharp pane corners; floating panes are their
+  own server flag, and **Pane corners** floats them on a device. On touch devices, and for
   **Pull Requests v2** without sidebar v2, with Spaces on, or with the server's
   workspace API off, the picker says why the page won't show.
   **Terminal theme colors** (`terminal_theme_colors`) gives terminal panes, split
@@ -499,6 +498,17 @@ the header menu), and each place is a separate entry point.
   device); turning off "Collapse project sessions behind "Show more"" lists
   every loaded session and loads more as the sidebar scrolls, with no Show more
   row.
+- `pinned-spaces-fold`: with the `spaces` feature on, the viewer's pinned
+  spaces list under **Spaces** in the sidebar and fold like a project folder.
+  Spaces' icon turns into a chevron on desktop hover (on touch layouts a chevron
+  follows the label); the chevron, or Left and Right with the row focused,
+  folds and unfolds the pins, and a click elsewhere on the row opens the Spaces
+  page. Folded, only the open space stays listed, and Spaces carries the state
+  of the pins it hides, counting a session that several spaces share once. The
+  choice is kept per device. Expanded, the list shows five pins and a Show more
+  row that adds five more and carries the hidden pins' state; the page holding
+  the open space always shows, and each expand starts at five again. The page
+  size is fixed; the project folder setting does not change it.
 - `bulk-actions`: select several rows, then mark as read or unread, archive,
   unarchive, or delete them.
 - `fork`: fork the whole session or from a message; the fork keeps images and
@@ -686,10 +696,17 @@ the header menu), and each place is a separate entry point.
 - `spaces`: with the server's `spaces` feature on, a session's side panel
   shows the spaces linked to it as tabs, and **New → Space** adds one; with it
   off none of this appears. A tab can fill the screen, leaving only the space
-  and its **Open session** button. Opening a space from inside the app (the
-  Space page, its pin under **Spaces** in the sidebar, an in-app link) fills the
-  screen and leaves the sidebar as it was; loading a space's link fresh fills
-  the screen with the sidebar collapsed. A space action that needs a session
+  and its **Open session** button. Full screen never changes the left sidebar:
+  open or closed, it stays that way when a space fills the screen and when it
+  returns. Two remembered modes, kept in this browser, decide how a space opens.
+  A space opened from the Spaces page, its pin under **Spaces** in the sidebar,
+  or a space link (new tab or in-app) uses the mode last chosen for that space,
+  and fills the screen if none was chosen. A session whose panel shows the space
+  uses the mode last chosen for that space in that session, and opens it docked
+  if none was. Toggling full screen in a session's panel records the choice for
+  that space and that session; the Full screen button of a space beside New
+  session records it for the space. A `?space=` link (a reload or a shared
+  view) shows its full-screen view without recording a choice. A space action that needs a session
   keeps the space full screen: it goes to the linked session, or opens the
   **Create session** menu over a dimmed page, and the session created there is
   linked to the space and gets the action. On a phone, the session header's menu
@@ -1134,7 +1151,9 @@ sidebar has loaded it. To change the count or list every session instead,
 use Settings → Appearance → Sidebar. Opening a session never opens its folder:
 a collapsed folder holding the open, unpinned session lists that session and
 its family under its header until you open another session, so nested agents
-stay reachable; a family you collapsed stays collapsed. Moving a session into a
+stay reachable; a family you collapsed stays collapsed. With desktop nested
+agents in the session title, the collapsed folder holds only the family head,
+highlighted for its open nested agent, with a +N count. Moving a session into a
 project still opens that folder. Folders keep listing your sessions while the
 sidebar retries `/v1/me`. A folder whose fetch fails shows "Couldn't load
 sessions." with Retry below any rows it already lists, instead of "No sessions".
@@ -1165,8 +1184,14 @@ the open session from the bar lands where ⌘K's Archive does
 
 **Session header menu:** open a session and use the menu next to its title for
 pin, fork, export, rename, mark as unread, create automation, add to project,
-archive or unarchive, and delete. Pin is hidden on nested members. Clicking the title also renames, and the title's folder
-tag also moves the session into a project. Sub-agent sessions hide owner-only
+archive or unarchive, and delete. Pin is hidden on nested members. By default,
+clicking the title also renames, and the title's folder tag moves the session
+into a project. Settings → Appearance → Sidebar → Nested agents → In the
+session title replaces a desktop family's title with a tree menu for switching
+members and adding a **New nested agent**. Its row details follow sidebar
+Property visibility. The rename shortcut still works, and phones keep nested
+agents in the sidebar. Unsent nested-agent drafts stay in the sidebar for
+resuming or **Delete draft**, regardless of placement. Sub-agent sessions hide owner-only
 actions. On phones, the sidebar toggle has a circular glass surface; host,
 harness/model, background tasks, and session actions share the top-right glass
 group. Buttons are 44px tall with 20px icons. These surfaces use the shared
@@ -1335,7 +1360,10 @@ Changes, or Pull Requests (in the Workspace rail or the mobile session menu)
 presses Reconnect host for the user. This only happens for editors, on an idle
 session whose launch isn't already running, and does exactly what pressing
 Reconnect host does (a pick made while session liveness is still loading wakes
-once eligibility resolves for that session). Reconnect host, a Files, Changes,
+once eligibility resolves for that session). Typing a new prompt past five
+characters presses Reconnect host the same way, once per draft, so the sandbox
+warms while the prompt is written; a restored draft, a prompt recalled with ↑,
+or a slash command leaves it asleep until it is edited or sent. Reconnect host, a Files, Changes,
 or Pull Requests pick, the terminal's Resume, and a tabs-sidebar shell tab's
 Resume session join one wake per session, including after switching to another
 session and back. The Resume sandbox notices (the Changes view, the tabs
@@ -2016,7 +2044,12 @@ feature overrides cannot enable unavailable ticket routes.
   `retry_session`, spins the chip and menu dots with no toast, and turns them
   green once `/health` reports the host online. Sibling tests cover a failed
   wake's error toast and Reconnect host retry, a session opened mid-wake, and a
-  wake whose stage outlasts its limit. No passive open wake, Files/Changes/Pull
+  wake whose stage outlasts its limit. Recalling an old prompt with ↑ leaves
+  it asleep and typing a prompt past five characters wakes it, in
+  `test_typing_a_prompt_prewarms_asleep_sandbox` of the same file; the
+  threshold, once-per-draft and slash-command rules are in
+  `web/src/hooks/useSandboxAutoWake.test.ts` and
+  `web/src/pages/ChatPage.composer.test.tsx`. No passive open wake, Files/Changes/Pull
   Requests picks (including loading-time deferred picks and mobile menu
   drawers), and the one-wake-per-session sharing are covered by
   `web/src/hooks/useSandboxAutoWake.test.ts`,
@@ -2261,13 +2294,13 @@ its discoverability.
   drafts (Resume building, leave, reload, Discard) and the direct Build
   (`test_space_build_direct.py`: Build starts the session and opens it). `web/src/shell/AppShell.test.tsx`
   ("space full screen contract") renders the real shell: an in-app open keeps the
-  sidebar as it was, a fresh link collapses it. `web/src/spaces/host/spaceSession.test.ts`
+  sidebar as it was, and a fresh link leaves it as it was too. `web/src/spaces/host/spaceSession.test.ts`
   (same name) covers actions staying full screen and the Create session menu;
   `web/src/spaces/ui/SpaceRailTabs.test.tsx` covers the tabs, New → Space and
   full screen, and `web/src/spaces/ui/SpaceOpenSessionButton.test.tsx` the menu.
   By hand: start a local server with `OMNIGENT_FEATURES=spaces`, create a space
   from the Spaces page, open it from the sidebar pin (sidebar stays) and from its
-  copied link in a new tab (sidebar collapses). With
+  copied link in a new tab (sidebar stays as it was; the space opens in the mode last chosen for it). With
   `OMNIGENT_FEATURES=spaces,workspace_sidebar_v2` the same steps show the space as a
   tab of the tabs sidebar (`WorkspaceTabsPanel.spaces.test.tsx`,
   `tests/e2e_ui/spaces/test_space_tabs_sidebar.py`). The templates' own buttons send
@@ -2316,6 +2349,8 @@ its discoverability.
   cannot create siblings. Shared viewers see flat rows.
 - Families are bounded to 100 retained members, including archived members.
   Use the row chevron to **Collapse session family** or **Expand session family**.
+  Desktop title placement removes that chevron across sidebar lists; use the
+  session title menu to switch family members, including in Archived.
 - Nested creation and same-sandbox fork selection are enabled by default.
   Set `OMNIGENT_FEATURES=-sibling_sessions` to disable them and reload the UI.
   Opening a saved **Add nested agent** link while disabled or on an older server

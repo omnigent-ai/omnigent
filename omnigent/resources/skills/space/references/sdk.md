@@ -377,12 +377,23 @@ export type SpaceWireErrorCode = SpaceErrorCode | (string & Record<never, never>
 
 ## Behaviour
 
-- **Watching a collection.** `watch` re-reads the first page when its collection changes (checked every few
-  seconds) and at least every 60 s. `intervalMs` (default 2000, at least 1000) is the polling cadence on hosts
-  without change checks. It calls the listener with `loading`, then `live`. A `live` snapshot marked `cached: true` is the page an earlier
+- **Watching a collection.** `watch` re-reads the first page when its collection changes. Outside changes show
+  within about 30 s while the page is idle and within about 3 s while an agent action the page watches is open or
+  for two minutes after a change, and each watch re-reads about every five minutes (with jitter) while visible. Your own writes re-read an initialized watch's
+  collection at once; a watch still on its first read picks the write up with that read. While the page is off screen or its tab is hidden, nothing is read; it catches up when shown again.
+  `intervalMs` (default 2000, at least 1000) is the polling cadence on hosts without change checks. It calls the
+  listener with `loading`, then `live`. A `live` snapshot marked `cached: true` is the page an earlier
   load read: show it at once, and let the fresh read replace it. Do not create or change records because
   something is missing from it. After failed reads `status` is `reconnecting` or `stale`, and the last items stay.
   `watch` is not an async iterator.
+- **Live push.** When the server's push stream covers the space, changes arrive as they happen and the periodic
+  change checks stop. On each (re)connect the stream sends a snapshot of every watched collection's first records,
+  by ID and version. A watch re-reads only when its own first page differs from that snapshot, and it keeps
+  showing its current records while it waits. A change notice names the records that moved, and a watch re-reads
+  only when one of them differs from what it shows. While push is live, no watch runs a periodic safety read; the
+  snapshot on each reconnect is what reconciles a change whose notice was lost. If push drops or is not
+  supported, the checks resume at their usual cadence and each watch re-reads at least every 5 minutes. Nothing
+  changes for your code.
 - **Writes.** `replace` replaces the whole value, it does not merge. `ifVersion` is the record's `version`; a
   stale one fails with `CONFLICT`. Mutations are never `retryable`. To retry a write whose outcome is unknown
   (`DEADLINE_EXCEEDED`, or `UNAVAILABLE`), pass `idempotencyKey: error.operationId`: the server returns the
@@ -393,8 +404,9 @@ export type SpaceWireErrorCode = SpaceErrorCode | (string & Record<never, never>
   `merged` (the same action with the same params was still open, and `actionId` is that one). Retry an unknown
   outcome with `idempotencyKey: error.operationId`; the first receipt comes back even after the action finished.
 - **Following actions.** `agent.progress(actionIds?)` reads up to 20 actions, or the viewer's 10 most recent when
-  none are named. `agent.watch` polls progress (default `intervalMs` 3000) and calls its listener with each
-  snapshot, starting with `loading`. Name the actions to follow in options (`{ actionIds: [...] }` or
+  none are named. `agent.watch` polls progress (default `intervalMs` 3000, and at least 30 s apart while no action
+  is open) and calls its listener with each snapshot, starting with `loading`. It does not poll while the page is off
+  screen. Name the actions to follow in options (`{ actionIds: [...] }` or
   `{ actionId }`), or as an argument: `watch(actionId, listener)`, `watch(listener, actionId)` or
   `watch(receipt, listener)`. Without any, it follows the viewer's recent actions, so a reloaded space shows them
   again. Find an action by `id` in `items`; `action` is that item when exactly one action is watched.

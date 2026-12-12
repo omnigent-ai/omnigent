@@ -211,11 +211,15 @@ from omnigent.server.runner_session_init import (
     is_session_agent_removed,
     runner_response_error_body,
 )
-from omnigent.server.scheduled import ScheduledTaskScheduler
+from omnigent.server.scheduled import ScheduledTaskScheduler, session_triggers
 from omnigent.server.scheduled.config import ScheduledTaskSchedulerConfig
 from omnigent.server.scheduled.dispatch_scheduler import (
     PersistentTaskScheduler,
     ScheduledTaskDispatchHooks,
+)
+from omnigent.server.scheduled.idle_archive import (
+    AutomationIdleArchiver,
+    sweep_interval_seconds,
 )
 from omnigent.server.seeded_agents import (
     SEEDED_AGENTS_ENV,
@@ -533,6 +537,9 @@ class ServerInfoResponse(BaseModel):
     scheduled_task_projects: bool = False
     # Bounded latest-failure feed for the Inbox.
     scheduled_task_inbox: bool = False
+    # Scheduled tasks accept an ``omnigent`` ``trigger_config`` that runs them on
+    # Omnigent session/project events (``session_triggers``); older servers reject it.
+    scheduled_task_session_triggers: bool = False
     # Grants can be added through ``/v1/scheduled-tasks/{id}/permissions``: needs
     # ``automations_v2`` and a store that keeps them. Listing and removing need only the
     # store, through the API; the automation pages need the flag.
@@ -2706,6 +2713,15 @@ def create_app(
     )
     automations_enabled = resolved_feature_flags.enabled(Feature.AUTOMATIONS)
     automations_v2_enabled = resolved_feature_flags.enabled(Feature.AUTOMATIONS_V2)
+    # Only the database scheduler claims event runs. A server without this code runs an
+    # event-triggered task on its placeholder rule and can claim its event runs, so the
+    # flag goes on only once every server on the database has this code.
+    session_triggers_enabled = (
+        automations_enabled
+        and automations_v2_enabled
+        and scheduled_task_store is not None
+        and resolved_feature_flags.enabled(Feature.SESSION_TRIGGERS)
+    )
     # Without a store there are no automations, so neither mode starts a scheduler.
     if automations_enabled and automations_v2_enabled and scheduled_task_store is not None:
         if not isinstance(scheduled_task_store, ScheduledTaskDispatchStore):
@@ -3045,9 +3061,48 @@ def create_app(
         # which would run context-free (default workspace) over a
         # workspace-blind registry and never stamp a multi-tenant row.
 
+        # Opt-in retention: archive automation-created sessions idle past the
+        # configured window. The archiver keeps no timer of its own — the
+        # database scheduler's poll loop triggers it below, and the live flag
+        # gates every sweep and every page, so a closed flag adds no load and
+        # an opened one starts retention at the next poll.
+        automation_idle_archiver: AutomationIdleArchiver | None = None
+        if (
+            dispatch_config.automation_idle_archive_seconds > 0
+            and automations_v2_enabled
+            and automations_enabled
+            and scheduled_task_store is not None
+            and conversation_store is not None
+        ):
+            automation_idle_archiver = AutomationIdleArchiver(
+                conversations=conversation_store,
+                scheduled_tasks=scheduled_task_store,
+                idle_seconds=dispatch_config.automation_idle_archive_seconds,
+                sweep_interval_s=sweep_interval_seconds(
+                    dispatch_config.automation_idle_archive_seconds,
+                    dispatch_config.poll_seconds,
+                ),
+                enabled=lambda: app.state.feature_flags.enabled(Feature.AUTOMATION_IDLE_ARCHIVE),
+            )
+            # Pin writes and continuation saves take their coordination
+            # locks only while retention actually runs: the gate is evaluated
+            # live against the flag, the same check every sweep makes, and
+            # the block only exists when the window is set.
+            conversation_store.idle_archive_gate = lambda: app.state.feature_flags.enabled(
+                Feature.AUTOMATION_IDLE_ARCHIVE
+            )
+            app_inst.state.automation_idle_archiver = automation_idle_archiver
+
         # The release flag selects one scheduler for the lifetime of this server.
         scheduler_start_retry: asyncio.Task[None] | None = None
         scheduled_task_scheduler: ScheduledTaskScheduler | PersistentTaskScheduler | None = None
+        session_triggers.configure(
+            scheduled_task_store if automations_enabled and automations_v2_enabled else None,
+            conversation_store,
+            permission_store,
+            factory_runtime=app_inst.state.factory,
+            is_enabled=lambda: app_inst.state.feature_flags.enabled(Feature.SESSION_TRIGGERS),
+        )
         if automations_enabled and scheduled_task_store is not None:
             from omnigent.server.scheduled.fire import (
                 ClaimedRunExecutor,
@@ -3112,6 +3167,9 @@ def create_app(
                         build_busy_until(fire_deps) if dispatch_hooks.on_fire is None else None
                     ),
                     session_busy=build_session_busy(fire_deps),
+                    on_poll=None
+                    if automation_idle_archiver is None
+                    else automation_idle_archiver.poll_due,
                     poll_seconds=dispatch_config.poll_seconds,
                     renewal_seconds=dispatch_config.renewal_seconds,
                     lease_seconds=dispatch_config.lease_seconds,
@@ -3281,6 +3339,8 @@ def create_app(
                 unregister_factory_tools()
             install_background_title_coordinator(None)
             session_pull_requests.install_refresher(None)
+            # Another app in this process must not record into this one's stores.
+            session_triggers.configure(None)
             await pull_request_refresher.aclose()
             if app.state.factory_retention_task is not None:
                 app.state.factory_retention_task.cancel()
@@ -3303,6 +3363,8 @@ def create_app(
                 scheduled_task_scheduler.stop()
             if managed_sandbox_reaper is not None:
                 await managed_sandbox_reaper.shutdown()
+            if automation_idle_archiver is not None:
+                await automation_idle_archiver.shutdown()
             metrics_publish_task.cancel()
             with suppress(asyncio.CancelledError):
                 await metrics_publish_task
@@ -3517,6 +3579,16 @@ def create_app(
         )
 
     app.state.automations_available = automations_available
+
+    def session_triggers_available() -> bool:
+        """Whether event triggers are on now: automations, the database scheduler, the flag."""
+        return (
+            automations_available()
+            and automations_v2_enabled
+            and app.state.feature_flags.enabled(Feature.SESSION_TRIGGERS)
+        )
+
+    app.state.session_triggers_available = session_triggers_available
     user_inbox_gate: DeploymentGate = (
         resolved_feature_flags.enabled(Feature.USER_INBOX) if user_inbox is None else user_inbox
     )
@@ -3655,6 +3727,7 @@ def create_app(
         app.state.memory_available() and memory_store is not None and memory_store.supports_search
     )
     app.state.scheduled_task_dispatch_enabled = automations_v2_enabled
+    app.state.scheduled_task_session_triggers_enabled = session_triggers_enabled
     # Agent timers are scheduled tasks only the database scheduler fires. Creating them
     # waits for the release feature, until every server on the database reads them.
     app.state.session_timers_enabled = (
@@ -3770,6 +3843,8 @@ def create_app(
             sandbox_config=sandbox_config,
             deployment_gate=host_session_recovery,
             recovery_prompt=(server_config or {}).get("recovery_prompt"),
+            startup_inputs=factory_inputs,
+            app=app,
         )
         if host_store is not None and host_session_recovery is not False
         else None
@@ -4255,7 +4330,6 @@ def create_app(
             },
         )
 
-    @app.exception_handler(Exception)
     async def _handle_unhandled_exception(
         request: Request,
         exc: Exception,
@@ -4350,6 +4424,23 @@ def create_app(
                 },
             },
         )
+
+    @app.exception_handler(Exception)
+    async def _answer_unhandled_exception(request: Request, exc: Exception) -> JSONResponse:
+        """
+        Answer an unhandled exception and close its connection.
+
+        The framework re-raises the exception after this response and the server
+        then closes the socket, so say so: a keep-alive client or proxy must not
+        send its next request on a connection that is about to close.
+
+        :param request: The incoming request.
+        :param exc: The unhandled exception.
+        :returns: The catch-all's response, marked ``Connection: close``.
+        """
+        response = await _handle_unhandled_exception(request, exc)
+        response.headers["Connection"] = "close"
+        return response
 
     def _host_is_online(host_id: str) -> bool:
         """
@@ -4879,6 +4970,9 @@ def create_app(
         dictation_available, _ = await asyncio.to_thread(engine_availability)
         filesystem_attachment_policy = app.state.filesystem_attachment_policy()
         automations_enabled = app.state.automations_available()
+        # Runners read this to offer the orchestrator skill.
+        session_triggers_on = app.state.session_triggers_available()
+        frontend_features[Feature.SESSION_TRIGGERS.value] = session_triggers_on
         automation_sharing = automations_enabled and scheduled_task_sharing_supported(
             app.state, permission_store
         )
@@ -4986,6 +5080,7 @@ def create_app(
                 },
                 "scheduled_task_projects": automations_enabled and project_store is not None,
                 "scheduled_task_inbox": automations_enabled,
+                "scheduled_task_session_triggers": session_triggers_on,
                 "scheduled_task_one_time": automations_enabled
                 and bool(app.state.one_time_automations_enabled),
                 "scheduled_task_sharing": automation_sharing,
@@ -5093,7 +5188,9 @@ def create_app(
         if user_id is None:
             return {"user_id": None, "is_admin": False}
         listed = admin_list.is_admin(user_id)
-        flagged = permission_store is not None and permission_store.is_admin(user_id)
+        flagged = permission_store is not None and await asyncio.to_thread(
+            permission_store.is_admin, user_id
+        )
         if listed and not flagged and permission_store is not None:
             # Same promotion OIDC runs at login (see routes/auth.py). Best-effort:
             # a failed write must not break identity resolution.

@@ -491,6 +491,7 @@ class PersistentTaskScheduler:
         fire_stagger: FireStagger | None = None,
         busy_until: BusyUntil | None = None,
         session_busy: SessionBusy | None = None,
+        on_poll: Callable[[], Awaitable[None]] | None = None,
         now: Callable[[], float] = time.time,
         poll_seconds: float = DEFAULT_SCHEDULER_CONFIG.poll_seconds,
         renewal_seconds: float = DEFAULT_SCHEDULER_CONFIG.renewal_seconds,
@@ -519,6 +520,9 @@ class PersistentTaskScheduler:
         self._fire_stagger = fire_stagger
         self._busy_until = busy_until
         self._session_busy = session_busy
+        # Work the poll loop runs after its own tasks, like idle retention;
+        # the callback must return promptly so it cannot stall the next poll.
+        self._on_poll = on_poll
         self._now = now
         self._poll_seconds = config.poll_seconds
         self._renewal_seconds = config.renewal_seconds
@@ -577,6 +581,8 @@ class PersistentTaskScheduler:
         while True:
             try:
                 await self.poll_once()
+                if self._on_poll is not None:
+                    await self._on_poll()
             except Exception:
                 _logger.exception(
                     "Could not check scheduled tasks for work; will check again on the next poll",
@@ -1207,6 +1213,17 @@ class PersistentTaskScheduler:
                     next_run = await self._next_occurrence(task, now)
                     if self._stopped:
                         return
+                    if task.trigger_config is not None and next_run is not None:
+                        # An event-triggered task's rule is for servers that can't read its
+                        # trigger; this one runs it on events only.
+                        with workspace_scope(task.workspace_id):
+                            await asyncio.to_thread(
+                                self._store.skip_scheduled_occurrence,
+                                task,
+                                now=now,
+                                next_run_at=next_run,
+                            )
+                        continue
                     ready_at = self._stagger_ready_at(
                         task, next_run=next_run, stagger_seconds=stagger_seconds
                     )

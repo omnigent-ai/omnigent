@@ -53,8 +53,8 @@ from omnigent.factory.identity_store import (
 )
 from omnigent.factory.project_settings import (
     SqlAlchemyFactorySettingsStore,
+    factory_enabled,
     factory_settings,
-    factory_turned_on,
 )
 from omnigent.factory.role_launch import role_requires_approval
 from omnigent.factory.seen import SqlAlchemyFactorySeenStore
@@ -604,8 +604,8 @@ class FactoryRuntime:
         """Whether Factory is enabled for the owner and project, with a Lead witness."""
         return (
             self._enabled_for(project.user_id)
-            and factory_settings(project.config).get("enabled") is True
-            and factory_turned_on(self.settings.snapshot(project))
+            and factory_enabled(project.config)
+            and self.settings.lead_exists(project.id)
         )
 
     def session_active(self, conversation: Conversation, owner_id: str | None) -> bool:
@@ -758,7 +758,7 @@ class FactoryRuntime:
             )
             reading = params["name"] == "project_board_read"
             if reading:
-                require_reader(own, project)
+                await asyncio.to_thread(require_reader, own, project)
             if not reading:
                 from omnigent.factory.intake import authorize_person
 
@@ -1172,7 +1172,17 @@ class FactoryRuntime:
             ):
                 break
             if PROJECT_IDENTITY_PENDING_LABEL_KEY not in session.labels:
-                return session
+                # A delete committed between the row and label reads leaves the row without
+                # labels, so a missing pending label is trusted only once a re-read agrees.
+                session = await asyncio.to_thread(self._sessions.get_conversation, session_id)
+                if (
+                    session is None
+                    or session.archived
+                    or is_session_closed(session.labels, session.title)
+                ):
+                    break
+                if PROJECT_IDENTITY_PENDING_LABEL_KEY not in session.labels:
+                    return session
             if asyncio.get_running_loop().time() >= deadline:
                 break
             await asyncio.sleep(0.05)
