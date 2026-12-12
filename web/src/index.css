@@ -1828,8 +1828,8 @@ html[data-electron-mac] .electron-sidebar-header-actions {
   display: flex;
   align-items: center;
 }
-/* Keep Collapse beside the traffic lights while the sidebar is open, and dock
- * the Back/Forward pair at its right edge. */
+/* While the sidebar is open, dock Collapse with Back/Forward at its right edge, as
+ * the browser's sidebar header groups them. The left inset still clears the lights. */
 html[data-electron-mac] .app-shell[data-sidebar-open] .electron-sidebar-header-actions {
   right: calc(100% - var(--app-sidebar-width) + 0.75rem);
 }
@@ -1837,12 +1837,6 @@ html[data-electron-mac]
   .app-shell[data-sidebar-open]
   .electron-sidebar-header-actions
   > [data-testid="sidebar-header-actions"] {
-  width: 100%;
-}
-html[data-electron-mac]
-  .app-shell[data-sidebar-open]
-  .electron-sidebar-header-actions
-  [data-testid="history-navigation-buttons"] {
   margin-left: auto;
 }
 /* Clear the fixed native-control area plus the font-relative action cluster

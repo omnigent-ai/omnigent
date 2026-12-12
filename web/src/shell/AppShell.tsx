@@ -3725,8 +3725,9 @@ function AppShellImpl() {
           canvas for the traffic lights, and the strip is the window's one
           drag surface — content below and right stays fully clickable. */}
             {isMacElectronShell() && <div className="electron-drag-strip" aria-hidden="true" />}
-            {/* macOS shell: the toggle and Back/Forward stay fixed beside the traffic
-          lights. Search joins them when collapsed; Settings is in the profile footer. */}
+            {/* macOS shell: the toggle and Back/Forward dock at the open sidebar's right
+          edge, and beside the traffic lights with Search when it collapses. Settings
+          is in the profile footer. */}
             {/* Hidden on /settings: the settings nav replaces the session list
           INSIDE the sidebar, and its "Back" row is the only way out. Leaving a
           collapse toggle up here would let the user hide the one exit and strand
