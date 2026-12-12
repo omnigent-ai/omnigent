@@ -29,6 +29,7 @@ import {
 } from "@/lib/factoryApi";
 import { teamAccess } from "./FactoryTeamDialog";
 import { countHiddenCharacters } from "@/lib/hiddenCharacters";
+import { isRetryableRequestError } from "@/lib/queryRetry";
 import { relativeTime } from "@/lib/relativeTime";
 import { TextLineDiff } from "./TextLineDiff";
 import { readFactorySettings } from "./useFactoryProject";
@@ -106,6 +107,8 @@ export function FactoryMandateDialog({
     queryFn: () => listMandateProposals(projectId),
     enabled: loaded?.betaAvailable === true,
     staleTime: 0,
+    // Like the menu's count, which shares this query: a lasting refusal isn't retried.
+    retry: (failures, error) => failures < 3 && isRetryableRequestError(error),
   });
   // Proposals show only with beta on, never from a cache an earlier visit filled, and not at
   // all on a server without their routes, which answers with a generic unmatched route.

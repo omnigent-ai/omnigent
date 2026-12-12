@@ -64,6 +64,7 @@ import {
   type ProjectIdentity,
 } from "@/lib/factoryApi";
 import { activeStages, endStages, isEndStage } from "@/lib/factoryStages";
+import { isLastingRefusal } from "@/lib/queryRetry";
 import { ApiError } from "@/lib/sessionsApi";
 import { factoryUpdatesSocket } from "@/lib/sessionUpdatesSocket";
 import { useSearchParams } from "@/lib/routing";
@@ -301,8 +302,7 @@ function FactoryTicketPanelBody({
     "description",
     updateDescriptionMedia,
   );
-  const accessLost =
-    ticketQuery.error instanceof ApiError && [401, 403, 404].includes(ticketQuery.error.status);
+  const accessLost = isLastingRefusal(ticketQuery.error);
   useEffect(() => {
     if (accessLost) setEditing(false);
   }, [accessLost, setEditing]);
