@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -193,3 +194,31 @@ def test_an_unreadable_main_session_id_reads_as_none(
     # It can be replaced from there.
     assert store.replace_main_session("conv_new", expected=None, user_id=ALICE) is None
     assert store.read_main_session(user_id=ALICE) == "conv_new"
+
+
+def test_concurrent_first_choices_leave_exactly_one_main_session(db_uri: str) -> None:
+    """Two requests that both saw no Main session race to set one; one wins."""
+    stores = [UserSettingsStore(db_uri), UserSettingsStore(db_uri)]
+    barrier = threading.Barrier(2)
+    results: dict[str, str | None] = {}
+
+    def choose(store: UserSettingsStore, session_id: str) -> None:
+        barrier.wait()
+        results[session_id] = store.replace_main_session(session_id, expected=None, user_id=ALICE)
+
+    threads = [
+        threading.Thread(target=choose, args=(store, session_id))
+        for store, session_id in zip(stores, ("conv_tab_one", "conv_tab_two"), strict=True)
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=30)
+
+    winners = [session_id for session_id, moved in results.items() if moved is None]
+    assert len(winners) == 1, results
+    (winner,) = winners
+    (loser,) = set(results) - {winner}
+    # The loser is told what won, and the stored id is the winner's.
+    assert results[loser] == winner
+    assert stores[0].read_main_session(user_id=ALICE) == winner

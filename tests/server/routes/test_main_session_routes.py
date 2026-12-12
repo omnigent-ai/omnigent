@@ -154,6 +154,14 @@ async def test_each_user_has_one_main_session_until_they_archive_it(
         replaced = await client.put(ROUTE, headers=_as(ALICE), json={"session_id": second})
         assert replaced.status_code == 200
         assert (await _state(client, ALICE))["session_id"] == second
+        # Deleting it frees the slot too.
+        deleted = await client.delete(f"/v1/sessions/{second}", headers=_as(ALICE))
+        assert deleted.status_code in (200, 204), deleted.text
+        assert (await _state(client, ALICE))["session_id"] is None
+        third = server.session(ALICE)
+        again = await client.put(ROUTE, headers=_as(ALICE), json={"session_id": third})
+        assert again.status_code == 200, again.text
+        second = third
         # Bob's Main session is his own.
         assert (await _state(client, BOB))["session_id"] is None
         # A Main session whose owner grant is gone is no longer reported.

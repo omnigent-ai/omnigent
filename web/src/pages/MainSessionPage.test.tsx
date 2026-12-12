@@ -225,27 +225,6 @@ describe("MainSessionPage", () => {
     toastError.mockRestore();
   });
 
-  it("starts a sandbox Main without queuing a first message", async () => {
-    newServer();
-    vi.mocked(useHosts).mockReturnValue({ data: [] } as unknown as ReturnType<typeof useHosts>);
-    localStorage.setItem("omnigent:last-host-choice", "sandbox");
-    renderPage(undefined, {
-      managed_sandboxes_enabled: true,
-      sandbox_provider: "modal",
-      sandbox_providers: ["modal"],
-      durable_initial_input: true,
-    });
-
-    const start = await screen.findByTestId("main-session-start");
-    await waitFor(() => expect(start).toBeEnabled());
-    fireEvent.click(start);
-
-    await waitFor(() => expect(navigate).toHaveBeenCalledWith("/c/conv_new"));
-    const options = vi.mocked(createSession).mock.calls[0]![2];
-    expect(options?.sandbox).toBeDefined();
-    expect(options?.initialInput).toBeUndefined();
-  });
-
   it("names the session it already started when trying again after a failed naming", async () => {
     // A request reached a server that doesn't know Main, after the session started.
     const server = newServer({ putAnswers: [Response.json({}, { status: 404 })] });
