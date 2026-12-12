@@ -2420,6 +2420,38 @@ describe("omnigent SDK runtime", () => {
         watch.dispose();
       });
 
+      it("delivers an action read that was outstanding across a hide and show, without sending another", async () => {
+        const visibleDocument = {
+          visibilityState: "visible",
+          listeners: [] as (() => void)[],
+          addEventListener(type: string, listener: () => void) {
+            if (type === "visibilitychange") this.listeners.push(listener);
+          },
+        };
+        const runtime = await connected(
+          loadRuntime({ document: visibleDocument as unknown as Document }),
+        );
+        const readSnapshots: { status: string; items: unknown[] }[] = [];
+        const watch = runtime.client.agent.watch((snapshot) => readSnapshots.push(snapshot), {
+          actionIds: ["a1"],
+        });
+        const readId = requestIdOf(runtime.hostPort, "agent.v1.progress");
+        const sentBefore = requestsWithMethod(runtime.hostPort, "agent.v1.progress").length;
+
+        visibleDocument.visibilityState = "hidden";
+        visibleDocument.listeners.forEach((listener) => listener());
+        visibleDocument.visibilityState = "visible";
+        visibleDocument.listeners.forEach((listener) => listener());
+        await vi.advanceTimersByTimeAsync(0);
+        expect(requestsWithMethod(runtime.hostPort, "agent.v1.progress")).toHaveLength(sentBefore);
+
+        respond(runtime.hostPort, { id: readId, ok: true, result: { items: [ITEM] } });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(readSnapshots.at(-1)).toMatchObject({ status: "live" });
+        expect(readSnapshots.at(-1)?.items).toEqual([ITEM]);
+        watch.dispose();
+      });
+
       it("sends no action read while the tab is hidden, and reads at once when it shows", async () => {
         const hiddenDocument = {
           visibilityState: "hidden",

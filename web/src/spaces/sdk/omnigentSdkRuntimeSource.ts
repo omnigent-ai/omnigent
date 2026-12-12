@@ -470,8 +470,8 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
       record.shown();
     });
     watches.forEach(function (handle) {
-      if (typeof handle.refresh === 'function') {
-        handle.refresh();
+      if (typeof handle.resume === 'function') {
+        handle.resume();
       }
     });
   }
@@ -1331,6 +1331,8 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     // Each poll's number; only the latest may emit and schedule the next, so a listener that
     // calls refresh() leaves one poll running.
     var generation = 0;
+    // Whether a progress read is outstanding; a visibility resume leaves that read to deliver.
+    var readInFlight = false;
     function poll() {
       // Off screen, nothing is read; the page showing again refreshes every action watch.
       if (!active || pageHidden()) {
@@ -1338,9 +1340,13 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
       }
       generation += 1;
       var mine = generation;
+      readInFlight = true;
       controller = new AbortController();
       pollCall('agent.v1.progress', { actionIds: actionIds }, { signal: controller.signal }).then(
         function (result) {
+          if (mine === generation) {
+            readInFlight = false;
+          }
           if (!active || mine !== generation) {
             return;
           }
@@ -1359,6 +1365,9 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
           }
         },
         function (error) {
+          if (mine === generation) {
+            readInFlight = false;
+          }
           if (!active || mine !== generation || (error && (error.code === 'DISPOSED' || error.code === 'CANCELLED'))) {
             return;
           }
@@ -1392,6 +1401,14 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
         if (controller) {
           controller.abort();
         }
+        poll();
+      },
+      // The page shows again: reads now, unless one is already outstanding and will deliver.
+      resume: function () {
+        if (!active || readInFlight) {
+          return;
+        }
+        clearTimeout(timer);
         poll();
       },
       dispose: function () {
