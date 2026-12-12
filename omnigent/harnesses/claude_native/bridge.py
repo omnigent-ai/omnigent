@@ -12448,6 +12448,8 @@ _OUTPUT_TOKEN_LIMIT_REPLACEMENT = (
 # delete the only instruction that fixes them, stranding the user with
 # advice for a different problem.
 #
+# Gateway budget and IP access list 403s also say "Please run /login"; they get their real cause.
+#
 # Matching the bare token anywhere in the message is only safe because
 # it is paired with :func:`_is_api_error_entry`: a flagged record is not
 # model output, so there is no prose to mislabel. An UNFLAGGED record is
@@ -12602,7 +12604,10 @@ def _display_text(text: str, *, is_api_error: bool) -> str:
         if is_model_endpoint_disabled_error(stripped):
             return f"{text.rstrip()}\n\n{_MODEL_ENDPOINT_DISABLED_GUIDANCE}"
     if is_api_error and _LOGIN_COMMAND_RE.search(stripped):
-        return f"{text.rstrip()}\n\n{_login_guidance()}"
+        from omnigent.runner.launch_failure import describe_gateway_policy_refusal
+
+        guidance = describe_gateway_policy_refusal(stripped) or _login_guidance()
+        return f"{text.rstrip()}\n\n{guidance}"
     return text
 
 
