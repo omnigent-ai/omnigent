@@ -268,6 +268,56 @@ describe("QueuedMessagesStrip", () => {
     expect(onSteer).toHaveBeenCalledWith("q_2");
   });
 
+  it("offers Interrupt and send only while a turn runs, for the row it's on", () => {
+    const onInterruptAndSend = vi.fn();
+    const messages = [
+      msg("q_1", "first"),
+      msg("q_2", "second"),
+      { ...msg("q_3", "failed"), requiresRetry: true },
+    ];
+    const { rerender } = render(
+      <TooltipProvider>
+        <QueuedMessagesStrip messages={messages} onDelete={vi.fn()} onEdit={vi.fn()} />
+      </TooltipProvider>,
+    );
+    expect(screen.queryByRole("button", { name: "Interrupt and send queued message" })).toBeNull();
+
+    rerender(
+      <TooltipProvider>
+        <QueuedMessagesStrip
+          messages={messages}
+          onDelete={vi.fn()}
+          onEdit={vi.fn()}
+          onInterruptAndSend={onInterruptAndSend}
+        />
+      </TooltipProvider>,
+    );
+    const buttons = screen.getAllByRole("button", { name: "Interrupt and send queued message" });
+    expect(buttons).toHaveLength(3);
+    // A send that failed goes again by its Retry.
+    expect(buttons[2]).toBeDisabled();
+    fireEvent.click(buttons[1]!);
+    expect(onInterruptAndSend).toHaveBeenCalledExactlyOnceWith("q_2");
+
+    // An interrupt already on its way can't stop anything more.
+    rerender(
+      <TooltipProvider>
+        <QueuedMessagesStrip
+          messages={messages}
+          onDelete={vi.fn()}
+          onEdit={vi.fn()}
+          onInterruptAndSend={onInterruptAndSend}
+          interruptPending
+        />
+      </TooltipProvider>,
+    );
+    for (const button of screen.getAllByRole("button", {
+      name: "Interrupt and send queued message",
+    })) {
+      expect(button).toBeDisabled();
+    }
+  });
+
   it("disables send-now on every row while a message waits for its host", () => {
     const onSteer = vi.fn();
     render(
@@ -281,6 +331,7 @@ describe("QueuedMessagesStrip", () => {
           onDelete={vi.fn()}
           onEdit={vi.fn()}
           onSteer={onSteer}
+          onInterruptAndSend={vi.fn()}
         />
       </TooltipProvider>,
     );
@@ -292,6 +343,11 @@ describe("QueuedMessagesStrip", () => {
     expect(after).toBeDisabled();
     fireEvent.click(before!);
     expect(onSteer).not.toHaveBeenCalled();
+    for (const button of screen.getAllByRole("button", {
+      name: "Interrupt and send queued message",
+    })) {
+      expect(button).toBeDisabled();
+    }
   });
 
   it("leaves a rate-limited send to the transcript and holds the queue behind it", () => {

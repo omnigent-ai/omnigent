@@ -317,18 +317,21 @@ describe("ChatComposer", () => {
       shouldSubmitFromKeyboard: false,
       shouldPreferSendOverCompletion: false,
       shouldSteerAllFromKeyboard: false,
+      shouldInterruptAndSendFromKeyboard: false,
     });
     fireEvent.keyDown(input, { key: "Enter", ctrlKey: true });
     expect(onKeyDown).toHaveBeenLastCalledWith(expect.anything(), {
       shouldSubmitFromKeyboard: true,
       shouldPreferSendOverCompletion: true,
       shouldSteerAllFromKeyboard: false,
+      shouldInterruptAndSendFromKeyboard: false,
     });
     fireEvent.keyDown(input, { key: "Enter", ctrlKey: true, shiftKey: true });
     expect(onKeyDown).toHaveBeenLastCalledWith(expect.anything(), {
       shouldSubmitFromKeyboard: false,
       shouldPreferSendOverCompletion: false,
       shouldSteerAllFromKeyboard: true,
+      shouldInterruptAndSendFromKeyboard: false,
     });
     onKeyDown.mockClear();
     rerender(
@@ -342,6 +345,15 @@ describe("ChatComposer", () => {
       shouldSubmitFromKeyboard: true,
       shouldPreferSendOverCompletion: false,
       shouldSteerAllFromKeyboard: true,
+      shouldInterruptAndSendFromKeyboard: false,
+    });
+    // Mod+Alt+Enter interrupts and sends in either mode; no other intent claims it.
+    fireEvent.keyDown(input, { key: "Enter", metaKey: true, altKey: true });
+    expect(onKeyDown).toHaveBeenLastCalledWith(expect.anything(), {
+      shouldSubmitFromKeyboard: false,
+      shouldPreferSendOverCompletion: false,
+      shouldSteerAllFromKeyboard: false,
+      shouldInterruptAndSendFromKeyboard: true,
     });
     onKeyDown.mockClear();
     rerender(
