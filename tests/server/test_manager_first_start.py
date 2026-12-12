@@ -1286,3 +1286,45 @@ async def test_a_swap_that_fails_for_a_reason_other_than_a_conflict_keeps_the_re
     stored = _binding_payload(app, project, binding["id"])
     assert stored["manager_candidate_task_id"] == candidate.id
     assert stored["manager_task_id"] == watcher.id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ended_by", ["startup_expired", "runner_start_failed"])
+async def test_a_third_failure_outside_the_launch_path_still_stops_a_fourth_start(
+    make: Any,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+    ended_by: str,
+) -> None:
+    """A third attempt ended by recovery or after binding still caps the next poll."""
+    from omnigent.factory.beta.slack_manager import manager_state
+    from omnigent.server.routes import sessions
+
+    fake = _fake_launcher()
+    app, project, task, binding_id = await _sandbox_first_start_watcher(make)
+    _features(app, LAZY_FEATURES)
+    monkeypatch.setattr(sessions, "_run_managed_launch", _Launches(app, fake, failures=2))
+    for _ in range(2):
+        await _fire_on_sandbox(app, task, fake=fake, startup=FakeStartupInputs())
+    tasks = app.state.scheduled_task_store
+    task = tasks.get(task.id)
+    # The third attempt fails where no give-up runs: recovery, or the post-bind runner launch.
+    tasks.create_run(
+        uuid.uuid4().hex,
+        task.id,
+        "failed",
+        int(time.time()),
+        conversation_id=task.session_id,
+        finished_at=int(time.time()),
+        error="the third start did not finish",
+        error_code=ended_by,
+    )
+    fourth = _Launches(app, fake)
+    monkeypatch.setattr(sessions, "_run_managed_launch", fourth)
+    await _poll_sandbox(app, task, fake=fake, startup=FakeStartupInputs())
+    await _drain_managed_launches()
+    assert fourth.provisioned == []
+    assert tasks.get(task.id).state == "paused"
+    binding = {"id": binding_id, "manager_task_id": task.id, "channel_id": "C0FIRSTSTART"}
+    assert manager_state(app.state.factory, app.state.factory.project(project), binding) == (
+        "needs_repair"
+    )

@@ -1058,7 +1058,8 @@ async def _run_fire_for_task(
             task = await _release_replaceable_session(deps, task, loaded)
         except _CannotLaunchScheduledFire as exc:
             # A poll that lands mid-start is not an attempt, so it does not count toward the cap.
-            status = "skipped" if exc.error_code == "first_start_in_progress" else "failed"
+            not_an_attempt = ("first_start_in_progress", "first_start_attempts_exhausted")
+            status = "skipped" if exc.error_code in not_an_attempt else "failed"
             await recorder.finish(
                 status,
                 conversation_id=task.session_id,
@@ -1467,6 +1468,12 @@ async def _release_replaceable_session(
         and conv.host_id is None
         and await initializing_first_start_retry(deps.app_state, task)
     )
+    if retry and await _give_up_first_start(deps, task):
+        # Attempts that ended in recovery or after binding count too; none launches past the cap.
+        raise _CannotLaunchScheduledFire(
+            "The Slack manager's sandbox did not start; use Repair",
+            error_code="first_start_attempts_exhausted",
+        )
     if conv is not None and not retry and not await _sandbox_never_started(deps, task, conv):
         return task
     if factory_target(task.prompt) is not None and not retry:
@@ -3612,23 +3619,27 @@ async def _end_failed_first_start(
         await _give_up_first_start(deps, task)
 
 
-async def _give_up_first_start(deps: FireDeps, task: ScheduledTask) -> None:
-    """Once a marked first start is out of attempts, remove it or pause it, keeping why."""
+async def _give_up_first_start(deps: FireDeps, task: ScheduledTask) -> bool:
+    """Once a marked first start is out of attempts, remove it or pause it, keeping why.
+
+    Returns whether it gave up.
+    """
     if not await initializing_first_start_retry(deps.app_state, task):
-        return
+        return False
     failed = await asyncio.to_thread(
         deps.scheduled_task_store.list_failed_runs,
         task.id,
         limit=MAX_FIRST_START_ATTEMPTS + 1,
     )
     if len(failed) < MAX_FIRST_START_ATTEMPTS:
-        return
+        return False
     reason = failed[0].error or "the sandbox did not start"
     if await retire_failed_candidate(deps.app_state, task, reason):
-        return
+        return True
     # The last attempt has failed: the watcher waits for Repair instead of retrying.
     await asyncio.to_thread(deps.scheduled_task_store.update, task.id, state="paused")
     await record_first_start_failure(deps.app_state, task, reason)
+    return True
 
 
 async def _succeed_running_run(deps: FireDeps, conversation_id: str) -> None:
