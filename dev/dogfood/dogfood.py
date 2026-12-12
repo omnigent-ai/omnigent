@@ -939,6 +939,12 @@ def setup_preflight(config: Config, environ: Mapping[str, str]) -> None:
     """Check everything setup needs before it changes anything."""
     if not config.server:
         raise DogfoodError("Set OMNIGENT_DOGFOOD_SERVER to your Omnigent server URL.")
+    if CREDENTIAL_IN_URL.search(config.remote):
+        # git would keep it in repo/.git/config, outside any file dogfood keeps private.
+        raise DogfoodError(
+            "OMNIGENT_DOGFOOD_REMOTE contains credentials, which git would store in the\n"
+            "clone's config. Use the URL without them and a git credential helper instead."
+        )
     if missing := check_tools():
         raise DogfoodError(f"Missing tools on PATH: {', '.join(missing)}")
     host = existing_host(config, environ)

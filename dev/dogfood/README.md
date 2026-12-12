@@ -179,7 +179,7 @@ stopped), setup refuses too. Stop it once its sessions are idle, e.g.
 |---|---|---|
 | `OMNIGENT_DOGFOOD_SERVER` | (required) | Server URL, e.g. `https://omnigent.example.com`. Fixed once setup has saved it. |
 | `OMNIGENT_DOGFOOD_HOME` | `~/.omnigent/dogfood` | State root. |
-| `OMNIGENT_DOGFOOD_REMOTE` | `https://github.com/omnigent-ai/omnigent.git` | Git remote to clone. |
+| `OMNIGENT_DOGFOOD_REMOTE` | `https://github.com/omnigent-ai/omnigent.git` | Git remote to clone. No `user:token@` in the URL; use a git credential helper. |
 | `OMNIGENT_DOGFOOD_REF` | `main` | Branch to track. |
 | `OMNIGENT_DOGFOOD_KEEP` | `2` | Releases kept on disk (at least 2). |
 | `OMNIGENT_DOGFOOD_UV_SYNC_ARGS` | `--frozen --extra all` | `uv sync` arguments. With a package mirror, drop `--frozen` and set `UV_INDEX_URL`. |

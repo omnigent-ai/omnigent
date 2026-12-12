@@ -939,3 +939,15 @@ def test_the_detached_updater_keeps_only_the_allowlist_from_the_user_manager(
     leaked = [{"MANAGER_SECRET", "PYTHONPATH"} & set(env) for env in system.effective_envs]
     assert not any(leaked), leaked
     assert "MANAGER_SECRET" not in os.environ
+
+
+def test_setup_refuses_a_remote_url_with_credentials(system, tmp_path, monkeypatch, capsys):
+    remote = "https://builder:tok-remote-secret@git.example.com/omnigent.git"
+    use_environ(monkeypatch, system, tmp_path, OMNIGENT_DOGFOOD_REMOTE=remote)
+
+    assert dogfood.main(["setup"]) == 1
+
+    message = capsys.readouterr().err
+    assert "credential helper" in message and "tok-remote-secret" not in message
+    assert not system.ran("git", "clone")
+    assert not (system.config.home / "repo").exists()
