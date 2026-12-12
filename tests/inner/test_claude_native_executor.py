@@ -823,14 +823,23 @@ async def test_resize_notice_uses_hidden_hook_context(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "error", [RuntimeError("injection failed"), ClaudePromptTimeout("timeout")]
+    "error",
+    [
+        RuntimeError("injection failed"),
+        RuntimeError("can't start new thread"),
+        ClaudePromptTimeout("timeout"),
+    ],
 )
 async def test_failed_injection_clears_framework_context(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, error: Exception
 ) -> None:
     from omnigent.inner.native_attachments import framework_notice_block
 
+    injections = 0
+
     def fail_inject(*args: Any, **kwargs: Any) -> None:
+        nonlocal injections
+        injections += 1
         assert (tmp_path / "pending_framework_context.txt").exists()
         raise error
 
@@ -853,6 +862,7 @@ async def test_failed_injection_clears_framework_context(
             "",
         )
     ]
+    assert injections == 1
     assert isinstance(events[0], ExecutorError)
     assert not (tmp_path / "pending_framework_context.txt").exists()
     assert not await executor.enqueue_session_message(
@@ -2173,8 +2183,9 @@ async def test_run_turn_logs_a_closed_terminal_below_error(
 
 
 @pytest.mark.asyncio
-async def test_failed_worker_submission_cannot_deliver_after_reporting_failure(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+@pytest.mark.parametrize("failed_submissions", [1, 3, None])
+async def test_failed_worker_submission_is_fenced_before_retry_or_failure(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, failed_submissions: int | None
 ) -> None:
     pool = ThreadPoolExecutor(max_workers=2)
     asyncio.get_running_loop().set_default_executor(pool)
@@ -2189,22 +2200,68 @@ async def test_failed_worker_submission_cannot_deliver_after_reporting_failure(
     existing = pool.submit(occupy_worker)
     assert occupied.wait(budget(2))
     executor = ClaudeNativeExecutor(tmp_path / "bridge")
+    adjust_thread_count = pool._adjust_thread_count
+    attempts = 0
+
+    def start_worker() -> None:
+        nonlocal attempts
+        attempts += 1
+        if failed_submissions is None or attempts <= failed_submissions:
+            raise RuntimeError("can't start new thread")
+        adjust_thread_count()
+
+    monkeypatch.setattr(claude_native_executor, "_INJECTION_WORKER_RETRY_DELAYS_S", (0.0,) * 4)
     try:
         with monkeypatch.context() as patch:
             # submit queues the callback before attempting to grow the pool.
-            patch.setattr(
-                pool,
-                "_adjust_thread_count",
-                Mock(side_effect=RuntimeError("can't start new thread")),
-            )
-            with pytest.raises(RuntimeError, match="can't start new thread"):
-                await executor._inject(lambda: delivered.append("rejected message"))
+            patch.setattr(pool, "_adjust_thread_count", start_worker)
+            if failed_submissions is None:
+                with pytest.raises(RuntimeError, match="can't start new thread"):
+                    await executor._inject(lambda: delivered.append("message"))
+            else:
+                await executor._inject(lambda: delivered.append("message"))
     finally:
         release.set()
         existing.result(timeout=budget(2))
         pool.shutdown(wait=True)
 
-    assert delivered == [], "a failed submission must not type into the pane later"
+    assert attempts == (5 if failed_submissions is None else failed_submissions + 1)
+    assert delivered == ([] if failed_submissions is None else ["message"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_during_backoff", [False, True])
+async def test_worker_submission_stops_without_delivery_on_shutdown_or_cancellation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, cancel_during_backoff: bool
+) -> None:
+    loop = asyncio.get_running_loop()
+    submitted = asyncio.Event()
+    failure = RuntimeError(
+        "can't start new thread" if cancel_during_backoff else "cannot schedule after shutdown"
+    )
+    delivered: list[str] = []
+
+    def reject_submission(*args: object) -> None:
+        submitted.set()
+        raise failure
+
+    submit = Mock(side_effect=reject_submission)
+    monkeypatch.setattr(loop, "run_in_executor", submit)
+    monkeypatch.setattr(claude_native_executor, "_INJECTION_WORKER_RETRY_DELAYS_S", (60.0,))
+    injection = asyncio.create_task(
+        ClaudeNativeExecutor(tmp_path)._inject(lambda: delivered.append("message"))
+    )
+    await asyncio.wait_for(submitted.wait(), budget(2))
+    if cancel_during_backoff:
+        injection.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await injection
+    else:
+        with pytest.raises(RuntimeError) as caught:
+            await injection
+        assert caught.value is failure
+    assert submit.call_count == 1
+    assert delivered == []
 
 
 @pytest.mark.asyncio
