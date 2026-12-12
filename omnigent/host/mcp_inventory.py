@@ -140,8 +140,19 @@ def managed_claude_mcp_config() -> tuple[bool, Mapping[str, object]]:
     return any(os.path.exists(path) for path in paths), {}
 
 
-def _claude_servers(home: Path, env: Mapping[str, str]) -> list[ConfiguredMcpServer]:
-    """Claude Code's managed ``mcpServers``, or else its user-scope and enabled-plugin ones."""
+def _claude_servers(
+    home: Path,
+    env: Mapping[str, str],
+    cwd: Path | None = None,
+    unreadable: list[Path] | None = None,
+) -> list[ConfiguredMcpServer]:
+    """Claude Code's managed ``mcpServers``, or else its user-scope and enabled-plugin ones.
+
+    With ``cwd``, the layers a session working there also loads are included: the project
+    ``.mcp.json`` files and the per-project entries of the user ``.claude.json``. An
+    existing-but-unreadable layer is collected into ``unreadable`` when given; the
+    session resolver turns that into a refusal rather than a silently thinner listing.
+    """
     managed_present, managed_table = managed_claude_mcp_config()
     out = [
         ConfiguredMcpServer(summary, config)
@@ -154,15 +165,24 @@ def _claude_servers(home: Path, env: Mapping[str, str]) -> list[ConfiguredMcpSer
         return out
     configured = env.get("CLAUDE_CONFIG_DIR")
     config_dir = Path(configured).expanduser() if configured else None
-    data = _read_config((config_dir or home) / ".claude.json", "claude")
+    config_home = config_dir or home
+    user_config = config_home / ".claude.json"
+    data = _read_config(user_config, "claude")
+    if data is None and unreadable is not None and user_config.exists():
+        unreadable.append(user_config)
     out += [
         ConfiguredMcpServer(summary, config)
         for name, config in _servers_in(data).items()
         if isinstance(config, Mapping)
         and (summary := _summary(name, config, "claude")) is not None
     ]
+    if cwd is not None:
+        out += _claude_project_config_servers(data, cwd, unreadable)
     ctx = SkillSourceContext(
-        roots=(),
+        # A session resolves its plugins with the project's settings tiers in scope:
+        # roots carry <workspace>/.claude/settings(.local).json, whose enabledPlugins
+        # overrides the user's, exactly as the launch's discovery does.
+        roots=(cwd,) if cwd is not None else (),
         home=home,
         skills_filter="all",
         bundle_dir=None,
@@ -188,18 +208,45 @@ def _claude_servers(home: Path, env: Mapping[str, str]) -> list[ConfiguredMcpSer
     return out
 
 
-def _codex_servers() -> list[ConfiguredMcpServer]:
-    """``[mcp_servers.*]`` tables from the user's Codex ``config.toml``."""
-    from omnigent.inner.codex_executor import _codex_home_config_source_from_env
+def _claude_project_config_servers(
+    data: Mapping[str, object] | None, cwd: Path, unreadable: list[Path] | None = None
+) -> list[ConfiguredMcpServer]:
+    """Claude Code's session-directory layers: project ``.mcp.json`` files and per-project
+    entries of the user ``.claude.json``, keyed by absolute directory."""
+    from omnigent.mcp_disabled_servers import claude_project_directories
 
-    path = _codex_home_config_source_from_env() / "config.toml"
-    try:
-        config = tomllib.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return []
-    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
-        _logger.warning("Skipping unreadable codex MCP config at %s", path)
-        return []
+    directories = claude_project_directories(cwd)
+    out = []
+    for directory in directories:
+        project_config = directory / ".mcp.json"
+        project_data = _read_config(project_config, "claude project")
+        if project_data is None and unreadable is not None and project_config.exists():
+            unreadable.append(project_config)
+        out += [
+            ConfiguredMcpServer(summary, config)
+            for name, config in _servers_in(project_data).items()
+            if isinstance(config, Mapping)
+            and (summary := _summary(name, config, "claude")) is not None
+        ]
+    projects = data.get("projects") if data is not None else None
+    if not isinstance(projects, Mapping):
+        return out
+    wanted = {str(directory) for directory in directories}
+    for project_path, project in projects.items():
+        if not isinstance(project_path, str) or project_path not in wanted:
+            continue
+        project_data = project if isinstance(project, Mapping) else None
+        out += [
+            ConfiguredMcpServer(summary, config)
+            for name, config in _servers_in(project_data).items()
+            if isinstance(config, Mapping)
+            and (summary := _summary(name, config, "claude")) is not None
+        ]
+    return out
+
+
+def _codex_servers_in(config: Mapping[str, object]) -> list[ConfiguredMcpServer]:
+    """The configured entries of one parsed Codex config's ``[mcp_servers]`` table."""
     servers = config.get("mcp_servers")
     if not isinstance(servers, Mapping):
         return []
@@ -208,6 +255,56 @@ def _codex_servers() -> list[ConfiguredMcpServer]:
         for name, table in servers.items()
         if isinstance(table, Mapping) and (summary := _summary(name, table, "codex")) is not None
     ]
+
+
+def _read_codex_home_config(path: Path, label: str) -> Mapping[str, object] | None:
+    """One Codex ``config.toml``; ``None`` when missing, unreadable, or unparsable."""
+    try:
+        config = tomllib.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+        _logger.warning("Skipping unreadable %s MCP config at %s", label, path)
+        return None
+    return config if isinstance(config, Mapping) else None
+
+
+def _codex_servers() -> list[ConfiguredMcpServer]:
+    """``[mcp_servers.*]`` tables from the user's Codex ``config.toml``."""
+    from omnigent.inner.codex_executor import _codex_home_config_source_from_env
+
+    config = _read_codex_home_config(_codex_home_config_source_from_env() / "config.toml", "codex")
+    return _codex_servers_in(config) if config is not None else []
+
+
+def session_codex_servers(codex_home: Path, cwd: Path) -> list[ConfiguredMcpServer]:
+    """The MCP servers one Codex-native session's private ``CODEX_HOME`` loads.
+
+    The session's launch materializes its effective user-level and profile servers into
+    this home's ``config.toml`` (minus the Omnigent relay, which is excluded here), so
+    the table read here is the session's own set. Launch-time disable overrides are the
+    caller's to apply, as they are derived from the shared saved-disable decisions.
+
+    :raises ValueError: When the home's configuration cannot be resolved: no private
+        home yet, an unreadable or unparsable config, or any other applicable layer
+        (system, trusted project, managed) also defining MCP entries — such a layer can
+        override or disable an entry the private table names, so the private reading
+        alone cannot stand in for the session's effective set.
+    """
+    from omnigent.mcp_disabled_servers import codex_foreign_layer_servers
+
+    config = _read_codex_home_config(codex_home / "config.toml", "codex session")
+    if config is None:
+        raise ValueError(f"the session's Codex home has no readable config: {codex_home}")
+    unreadable: list[Path] = []
+    foreign = codex_foreign_layer_servers(codex_home, cwd, unreadable) - {OMNIGENT_RELAY_SERVER}
+    if unreadable:
+        raise ValueError(f"an unreadable Codex layer: {unreadable[0]}")
+    if foreign:
+        raise ValueError(
+            f"Codex layers beyond the session home also define servers: {sorted(foreign)[0]}"
+        )
+    return _codex_servers_in(config)
 
 
 def _cursor_servers(home: Path) -> list[ConfiguredMcpServer]:
@@ -257,6 +354,61 @@ def configured_mcp_servers() -> list[ConfiguredMcpServer]:
         except Exception:
             _logger.exception("MCP inventory failed for %s", harness)
     return out
+
+
+#: Canonical executor ids whose sessions this inventory resolves, by the inventory key
+#: that holds them. Claude reads its user and project layers; a native Codex session
+#: reads its private per-session home. Other harnesses (Cursor, Pi) keep their session
+#: configuration in merged or session-owned state this host inventory cannot see, so
+#: their sessions decline rather than read a partial set.
+SESSION_MCP_HARNESSES: dict[str, str] = {
+    "claude-native": "claude",
+    "claude-sdk": "claude",
+    "codex-native": "codex",
+    "codex": "codex",
+}
+
+
+def session_configured_mcp_servers(
+    executor: str | None, cwd: Path | None, *, codex_home: Path | None = None
+) -> list[ConfiguredMcpServer]:
+    """The harness-configured servers one session of ``executor`` working in ``cwd`` loads.
+
+    The user-level layers of :func:`configured_mcp_servers` plus the project layers
+    Claude itself reads at ``cwd`` (project ``.mcp.json``, per-project user entries and
+    the project settings that gate plugins). A Codex-native session reads the servers
+    its private ``CODEX_HOME`` materialized instead; pass it as ``codex_home``. Managed
+    Claude config keeps exclusive control, and ``enabled: false`` entries stay out, as
+    in the user-level inventory. The same server named in two layers appears twice, so
+    a caller that needs one authoritative entry per name treats the duplication as
+    unusable rather than picking one.
+
+    :raises ValueError: When the session's own configuration cannot be resolved: an
+        executor whose harness this inventory does not read (it may still configure
+        servers), a Codex executor whose private home is missing or not resolvable, or
+        a project-layer harness whose ``cwd`` is unknown.
+    """
+    key = SESSION_MCP_HARNESSES.get(executor or "")
+    if key is None:
+        raise ValueError(f"no harness MCP configuration for executor {executor!r}")
+    if key == "codex":
+        if executor != "codex-native" or codex_home is None:
+            # A plain Codex session keeps its home in unmanaged per-run state, and a
+            # native session without a home has not launched yet.
+            raise ValueError(f"no resolvable private CODEX_HOME for executor {executor!r}")
+        if cwd is None:
+            raise ValueError("the session's working directory is unknown for harness 'codex'")
+        return session_codex_servers(codex_home, cwd)
+    if cwd is None:
+        raise ValueError(f"the session's working directory is unknown for harness {key!r}")
+    home = Path.home()
+    unreadable: list[Path] = []
+    servers = _claude_servers(home, os.environ, cwd, unreadable=unreadable)
+    if unreadable:
+        # A layer that exists but cannot be read could hold any server, so the listing
+        # refuses rather than silently omitting it.
+        raise ValueError(f"an unreadable harness MCP layer: {unreadable[0]}")
+    return servers
 
 
 def find_configured_server(

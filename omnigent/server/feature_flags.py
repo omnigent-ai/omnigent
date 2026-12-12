@@ -55,6 +55,7 @@ class Feature(StrEnum):
     AUTOMATION_OVERLAP_MODE = "automation_overlap_mode"
     AUTOMATION_OVERLAP_QUEUE = "automation_overlap_queue"
     AUTOMATION_RUN_HISTORY_CHART = "automation_run_history_chart"
+    TRIGGER_MCP_CHECK = "trigger_mcp_check"
     AUTOMATION_IDLE_ARCHIVE = "automation_idle_archive"
     SESSION_TIMERS = "session_timers"
     SESSION_LOOPS = "session_loops"
@@ -302,6 +303,18 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         ),
         owner="web",
         review_by_release="0.27.0",
+    ),
+    FeatureDefinition(
+        feature=Feature.TRIGGER_MCP_CHECK,
+        description=(
+            "Before a trigger automation's poll, ask its session's runner for one cheap MCP "
+            "check of its source, and skip the poll when nothing is new. The built-in GitHub "
+            "and Jira adapters, and any the deployment registers, take part; a source without "
+            "an adapter, or a check that declines, polls as before"
+        ),
+        owner="server",
+        review_by_release="0.27.0",
+        frontend_visible=False,
     ),
     FeatureDefinition(
         feature=Feature.AUTOMATION_IDLE_ARCHIVE,

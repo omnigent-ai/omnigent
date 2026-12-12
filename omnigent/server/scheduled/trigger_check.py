@@ -1,0 +1,574 @@
+"""Pure helpers for the trigger check, a no-model pre-check before a trigger automation's poll.
+
+The check asks a deployment-registered adapter for one coarse MCP call that answers "is
+anything new in this trigger's scope since the last check?". It over-approximates: it never
+evaluates the trigger's conditions, and it never moves the agent's own cursor.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import re
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from typing import TYPE_CHECKING, Any, Literal, Protocol
+
+if TYPE_CHECKING:
+    from omnigent.entities import ScheduledTask
+
+# Prefixes of the per-trigger labels on the manager session. Each label name ends with a digest of
+# the trigger's task ID, so triggers that share one manager keep separate state.
+TRIGGER_CHECK_SINCE_LABEL_PREFIX = "omnigent.trigger_check.since."
+TRIGGER_CHECK_SEEN_LABEL_PREFIX = "omnigent.trigger_check.seen."
+# Hex characters of the task ID's SHA-256 that name its two labels.
+TRIGGER_CHECK_TASK_DIGEST_CHARS = 16
+# Label values are stored with this cap.
+TRIGGER_CHECK_LABEL_MAX_LENGTH = 256
+# Each reported key is kept as this many hex characters of its SHA-256.
+TRIGGER_CHECK_HASH_CHARS = 10
+# Characters of the trigger configuration's digest that prefix each stored label value.
+TRIGGER_CHECK_FINGERPRINT_CHARS = 8
+# Calls one check may make: one per scope entry for a source with no cross-scope search.
+TRIGGER_CHECK_MAX_CALLS = 5
+# Keys a check can record in the seen label, the most its 256-character cap holds.
+TRIGGER_CHECK_MAX_RECORDED_KEYS = 20
+# Items requested per check; a result short of this page is complete without a count.
+TRIGGER_CHECK_PAGE_SIZE = 20
+# Queries start this long before the later of the stored check times. It matches the manager
+# template's search overlap, so an item indexed a few minutes late is still in the next window.
+TRIGGER_CHECK_OVERLAP = timedelta(seconds=300)
+# The manager handles at most this many unseen items in one run. A check with more than this
+# many unseen items does not record them, so the next check still answers "new".
+TRIGGER_CHECK_MAX_HANDLED_PER_POLL = 10
+# The window with no valid check time, matching the lookback the trigger prompt names.
+TRIGGER_CHECK_LOOKBACK = timedelta(hours=1)
+# A poll is sent when the last recorded poll is at least this old, so a quiet source never stalls.
+# These are the defaults; a deployment can change them, within the bounds below.
+TRIGGER_CHECK_MAX_SKIP_SECONDS = 60 * 60
+TRIGGER_POLL_DEFAULT_SECONDS = 120
+TRIGGER_POLL_MIN_SECONDS = 30
+TRIGGER_POLL_MAX_SECONDS = 3600
+TRIGGER_CHECK_MAX_SKIP_MIN_SECONDS = 300
+TRIGGER_CHECK_MAX_SKIP_MAX_SECONDS = 86400
+# Bounds the whole check: identity entry, its runner calls and the adapter, and identity exit.
+TRIGGER_CHECK_TIMEOUT_SECONDS = 20.0
+# A runner reply larger than this is never parsed; the check takes it as no answer.
+TRIGGER_CHECK_RESPONSE_MAX_BYTES = 2 * 1024 * 1024
+# A reply with more records than this, or with keys beyond this many bytes, is refused
+# rather than read: certifying completeness over part of a larger page would hide the rest.
+TRIGGER_CHECK_MAX_RECORDS = 200
+TRIGGER_CHECK_MAX_RESULT_BYTES = 16 * 1024
+# The most keys one check's combined answer may hold, bounding the on-loop work that
+# follows (combination, hashing and label arithmetic) whatever one reply claimed.
+TRIGGER_CHECK_MAX_COMBINED_KEYS = TRIGGER_CHECK_MAX_CALLS * TRIGGER_CHECK_PAGE_SIZE
+# A tool listing longer than this is no answer either, so one listing stays bounded.
+TRIGGER_CHECK_MAX_TOOLS = 500
+# Seconds past that deadline before the scheduler gives up a pending check on its own.
+TRIGGER_CHECK_BACKSTOP_MARGIN_SECONDS = 10
+# Checks that may run at once in one server process. A poll beyond that is sent without a check.
+TRIGGER_CHECK_MAX_IN_FLIGHT = 8
+# Fields of a trigger header that decide what is searched; a change to any restarts the check.
+TRIGGER_CONFIG_FINGERPRINT_FIELDS = ("source", "event", "scope", "scopeOperator")
+_TRIGGER_HEADER = re.compile(r"^<!-- omnigent-trigger v\d+ ([^\n]*) -->\n")
+_HASH = re.compile(rf"[0-9a-f]{{{TRIGGER_CHECK_HASH_CHARS}}}")
+_FINGERPRINT = re.compile(rf"[0-9a-f]{{{TRIGGER_CHECK_FINGERPRINT_CHARS}}}")
+
+
+@dataclass(frozen=True)
+class PlannedCall:
+    """One MCP tool call that answers a trigger check, by its namespaced tool name.
+
+    ``page_size`` is the number of items the call asked for, or ``None`` when the schema
+    offered no page-size argument. ``versioned`` is true when items must be keyed by their
+    update time, since the search finds objects by an update rather than a creation.
+    """
+
+    tool_name: str
+    arguments: dict[str, Any]
+    page_size: int | None = None
+    versioned: bool = False
+
+
+@dataclass(frozen=True)
+class CheckResult:
+    """The items a check's search returned.
+
+    ``keys`` identify every returned item. ``complete`` is true only when the result is
+    known to hold every match.
+    """
+
+    keys: tuple[str, ...]
+    complete: bool
+
+
+# A plan is one call, several calls (one per scope entry), or nothing.
+PlanResult = PlannedCall | Sequence[PlannedCall] | None
+
+
+def plan_calls(plan: PlanResult) -> tuple[PlannedCall, ...]:
+    """The calls a plan makes, in order: none for ``None``, one for a bare call."""
+    if plan is None:
+        return ()
+    if isinstance(plan, PlannedCall):
+        return (plan,)
+    return tuple(plan)
+
+
+def combine_results(results: Sequence[CheckResult]) -> CheckResult:
+    """One result for a check's calls: the union of their keys, complete only if every call is.
+
+    An adapter gives keys unique across its calls (for example by including the scope entry in
+    a key); a key that still repeats is counted once.
+    """
+    keys = tuple(dict.fromkeys(key for result in results for key in result.keys))
+    return CheckResult(keys, all(result.complete for result in results))
+
+
+class TriggerCheckAdapter(Protocol):
+    """Plans and interprets a trigger check for one trigger source.
+
+    ``search_tool_names`` is optional: it names the bare tools the adapter may search
+    with for a configuration, so a caller can tell a session that lacks the source's
+    tool from one whose listing the adapter declined for another reason (ambiguity, an
+    unusable schema, an unsupported configuration). An adapter without it never
+    authorizes the harness fallback.
+    """
+
+    def search_tool_names(self, config: Mapping[str, Any], /) -> tuple[str, ...]:
+        """The bare tool names this adapter may search with, or empty for none."""
+        ...
+
+    def plan(
+        self,
+        config: Mapping[str, Any],
+        tools: Sequence[Mapping[str, Any]],
+        since: datetime,
+        now: datetime,
+        /,
+    ) -> PlanResult:
+        """Return the calls that check for items after ``since``, or ``None`` to poll normally.
+
+        A source with no cross-scope search returns one call per scope entry, at most
+        ``TRIGGER_CHECK_MAX_CALLS``. ``config`` is the parsed trigger header and ``tools`` the
+        session's tool schemas, whose ``name`` is namespaced as ``<server>__<tool>``. ``now`` is
+        the check's start.
+        """
+        ...
+
+    def items(self, output: Any, since: datetime, call: PlannedCall, /) -> CheckResult | None:
+        """The items in ``output``, or ``None`` when it cannot tell.
+
+        ``call`` is the planned call that produced ``output``: its ``page_size`` says what
+        page was requested, and its ``versioned`` flag says whether keys must carry the
+        item's update time. Keys must be unique across a plan's calls, so a key that names
+        a scope entry includes it.
+        """
+        ...
+
+
+# custom-lint: disable-next=workspace-scoped-cache -- deployment code keyed by source name
+_ADAPTERS: dict[str, TriggerCheckAdapter] = {}
+
+
+def register_trigger_check_adapter(
+    source: str, adapter: TriggerCheckAdapter, *, replace: bool = False
+) -> None:
+    """Register the adapter for a trigger ``source`` such as ``"jira"``.
+
+    Raises ``ValueError`` when the source already has an adapter, unless ``replace`` is true.
+    """
+    if source in _ADAPTERS and not replace:
+        raise ValueError(f"a trigger check adapter is already registered for {source!r}")
+    _ADAPTERS[source] = adapter
+
+
+def trigger_check_adapter(source: object) -> TriggerCheckAdapter | None:
+    """The adapter registered for ``source``, if any."""
+    return _ADAPTERS.get(source) if isinstance(source, str) else None
+
+
+def _names_ending_with(tools: Sequence[Mapping[str, Any]], bare_name: str) -> list[str]:
+    """Every listed tool name whose part after ``__`` is ``bare_name``."""
+    names = [tool.get("name") for tool in tools]
+    return [
+        name for name in names if isinstance(name, str) and name.rpartition("__")[2] == bare_name
+    ]
+
+
+def find_tool_name(tools: Sequence[Mapping[str, Any]], bare_name: str) -> str | None:
+    """The namespaced name of the one tool whose part after ``__`` is ``bare_name``.
+
+    ``None`` when no tool has that name, or when several do: the server behind the name
+    would then be a guess, so the check is declined instead.
+    """
+    names = _names_ending_with(tools, bare_name)
+    return names[0] if len(names) == 1 else None
+
+
+def is_ambiguous_tool_name(tools: Sequence[Mapping[str, Any]], bare_name: str) -> bool:
+    """Whether more than one listed tool has the bare name ``bare_name``."""
+    return len(_names_ending_with(tools, bare_name)) > 1
+
+
+def declared_search_tools(
+    adapter: TriggerCheckAdapter, config: Mapping[str, Any]
+) -> tuple[str, ...] | None:
+    """The bare tool names the adapter may search with, or ``None`` when it does not say.
+
+    An adapter without the optional hook, or one naming no tool for a configuration,
+    never authorizes the harness fallback, so a deployment adapter that declines keeps
+    polling as before.
+    """
+    declare = getattr(adapter, "search_tool_names", None)
+    if declare is None:
+        return None
+    names = declare(config)
+    if not isinstance(names, tuple) or not all(isinstance(name, str) for name in names):
+        return None
+    return names
+
+
+def result_within_bounds(keys: Sequence[str], call: PlannedCall) -> bool:
+    """Whether one reply's keys fit the bounds a check may read.
+
+    Every adapter keys one item per record, so the key count is the record count.
+    Pagination metadata is not trusted to say so: a page longer than the requested size
+    is refused even when the reply claims no more pages, and key sizes are counted in
+    UTF-8 bytes.
+    """
+    if len(keys) > TRIGGER_CHECK_MAX_RECORDS:
+        return False
+    if call.page_size is not None and len(keys) > call.page_size:
+        return False
+    return sum(len(key.encode("utf-8")) for key in keys) <= TRIGGER_CHECK_MAX_RESULT_BYTES
+
+
+@dataclass(frozen=True)
+class ToolShape:
+    """The argument names a tool's schema declares, and which ones it requires."""
+
+    name: str
+    properties: frozenset[str]
+    required: frozenset[str]
+
+
+def tool_shape(tools: Sequence[Mapping[str, Any]], bare_name: str) -> ToolShape | None:
+    """The shape of the tool named ``bare_name``, or ``None`` if it is absent or malformed.
+
+    The runner's internal listing names each input schema ``parameters``; the public proxy
+    uses ``inputSchema``. Both are read.
+    """
+    name = find_tool_name(tools, bare_name)
+    if name is None:
+        return None
+    tool = next(tool for tool in tools if tool.get("name") == name)
+    schema = tool.get("parameters") or tool.get("inputSchema") or {}
+    if not isinstance(schema, Mapping):
+        return None
+    properties = schema.get("properties") or {}
+    required = schema.get("required") or []
+    if not isinstance(properties, Mapping) or not isinstance(required, list):
+        return None
+    if not all(isinstance(item, str) for item in required):
+        return None
+    return ToolShape(name, frozenset(properties), frozenset(required))
+
+
+def parse_trigger_config(prompt: str) -> dict[str, Any] | None:
+    """The trigger header's JSON object in ``prompt``, or ``None`` if missing or malformed."""
+    match = _TRIGGER_HEADER.match(prompt)
+    if match is None:
+        return None
+    try:
+        config = json.loads(match[1])
+    except ValueError:
+        return None
+    return config if isinstance(config, dict) else None
+
+
+def trigger_config_fingerprint(config: Mapping[str, Any]) -> str:
+    """A short digest of the header fields that define what a check searches.
+
+    Stored state is bound to it: state written for one configuration is ignored under another.
+    """
+    fields = {name: config.get(name) for name in TRIGGER_CONFIG_FINGERPRINT_FIELDS}
+    canonical = json.dumps(fields, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:TRIGGER_CHECK_FINGERPRINT_CHARS]
+
+
+def _check_time(value: str) -> datetime | None:
+    """A stored ISO 8601 check time with a time zone, or ``None`` when it is invalid."""
+    try:
+        moment = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return moment if moment.tzinfo is not None else None
+
+
+def format_check_time(now: int) -> str:
+    """The stored form of a check's start time, ISO 8601 in UTC."""
+    return datetime.fromtimestamp(now, tz=UTC).isoformat()
+
+
+def trigger_check_label_keys(task_id: str) -> tuple[str, str]:
+    """The (since, seen) label keys that hold the check state of the task ``task_id``."""
+    digest = hashlib.sha256(task_id.encode()).hexdigest()[:TRIGGER_CHECK_TASK_DIGEST_CHARS]
+    return (
+        f"{TRIGGER_CHECK_SINCE_LABEL_PREFIX}{digest}",
+        f"{TRIGGER_CHECK_SEEN_LABEL_PREFIX}{digest}",
+    )
+
+
+def format_since(now: int, fingerprint: str) -> str:
+    """The ``since`` label: the configuration's fingerprint, then the check's start time."""
+    return f"{fingerprint} {format_check_time(now)}"
+
+
+def parse_since(value: str | None, fingerprint: str) -> datetime | None:
+    """The check time of a ``since`` label written under ``fingerprint``, else ``None``."""
+    if not value or len(value) > TRIGGER_CHECK_LABEL_MAX_LENGTH:
+        return None
+    label_fingerprint, _, stamp = value.partition(" ")
+    if label_fingerprint != fingerprint:
+        return None
+    return _check_time(stamp)
+
+
+def query_since(
+    since_label: str | None,
+    seen_label: str | None,
+    last_run_at: int | None,
+    now: int,
+    fingerprint: str,
+) -> datetime:
+    """The window start: the later of the since time and a valid seen check time, less overlap.
+
+    Labels written under another configuration are ignored, and so are anchors in the
+    future: malformed or edited state must not narrow a window to one that has not
+    happened yet. ``last_run_at`` is not an anchor: a run stamps it when it ends, so it
+    can be long after the search it follows. It only validates the seen time. With no
+    valid time, the window starts an hour back.
+    """
+    limit = datetime.fromtimestamp(now, tz=UTC)
+    starts: list[datetime] = []
+    since = parse_since(since_label, fingerprint)
+    if since is not None and since <= limit:
+        starts.append(since)
+    seen = valid_seen(seen_label, last_run_at, fingerprint)
+    if seen is not None and seen[0] <= limit:
+        starts.append(seen[0])
+    if not starts:
+        return limit - TRIGGER_CHECK_LOOKBACK
+    return max(starts) - TRIGGER_CHECK_OVERLAP
+
+
+def trigger_check_wanted(
+    task: ScheduledTask, now: int, max_skip_seconds: int = TRIGGER_CHECK_MAX_SKIP_SECONDS
+) -> bool:
+    """Whether a due poll of ``task`` may be checked, without any I/O.
+
+    The source needs a registered adapter, the task needs a session, and a poll must
+    have been recorded within the safety-net window, ``max_skip_seconds`` long.
+    """
+    config = parse_trigger_config(task.prompt)
+    if config is None or trigger_check_adapter(config.get("source")) is None:
+        return False
+    if task.session_id is None or task.last_run_at is None:
+        return False
+    return now - task.last_run_at < max_skip_seconds
+
+
+def item_key_hash(key: str) -> str:
+    """The stored form of an item key: the first hex characters of its SHA-256."""
+    return hashlib.sha256(key.encode("utf-8")).hexdigest()[:TRIGGER_CHECK_HASH_CHARS]
+
+
+def format_seen(now: int, keys: Sequence[str], fingerprint: str) -> str:
+    """The ``seen`` label for a sent check: fingerprint, check time, then the keys' hashes.
+
+    The hash list is cut so the value stays within the label cap, keeping the first keys.
+    """
+    prefix = f"{fingerprint} {format_check_time(now)}"
+    room = (TRIGGER_CHECK_LABEL_MAX_LENGTH - len(prefix)) // (TRIGGER_CHECK_HASH_CHARS + 1)
+    hashes = list(dict.fromkeys(item_key_hash(key) for key in keys))[:room]
+    return " ".join([prefix, *hashes])
+
+
+def parse_seen(value: str | None, fingerprint: str) -> tuple[datetime, frozenset[str]] | None:
+    """Read a ``seen`` label written under ``fingerprint``, or ``None`` when it is not usable."""
+    if not value or len(value) > TRIGGER_CHECK_LABEL_MAX_LENGTH:
+        return None
+    tokens = value.split(" ")
+    if len(tokens) < 2 or tokens[0] != fingerprint:
+        return None
+    stamp, hashes = tokens[1], tokens[2:]
+    moment = _check_time(stamp)
+    if moment is None or not all(_HASH.fullmatch(item) for item in hashes):
+        return None
+    return moment, frozenset(hashes)
+
+
+def valid_seen(
+    value: str | None, last_run_at: int | None, fingerprint: str
+) -> tuple[datetime, frozenset[str]] | None:
+    """The check time and hashes of a ``seen`` label, if a poll was recorded after that check.
+
+    A label whose check had no poll recorded after it, such as a busy-deferred one, is not
+    valid: nothing it lists counts as handled, and it does not move the window.
+    """
+    parsed = parse_seen(value, fingerprint)
+    if parsed is None or last_run_at is None:
+        return None
+    checked_at, hashes = parsed
+    if last_run_at < checked_at.timestamp():
+        return None
+    return checked_at, hashes
+
+
+def seen_keys(value: str | None, last_run_at: int | None, fingerprint: str) -> frozenset[str]:
+    """The hashes a ``seen`` label counts as handled, or none when the label is not valid."""
+    seen = valid_seen(value, last_run_at, fingerprint)
+    return frozenset() if seen is None else seen[1]
+
+
+def decide_check(
+    result: CheckResult | None, seen: frozenset[str]
+) -> Literal["nothing_new", "new", "unknown"]:
+    """Whether a check found nothing new, found something, or could not tell.
+
+    Nothing is new only when the result is complete and every key was already handled.
+    """
+    if result is None:
+        return "unknown"
+    unseen = [key for key in result.keys if item_key_hash(key) not in seen]
+    if result.complete and not unseen:
+        return "nothing_new"
+    return "new"
+
+
+def clamp_poll_seconds(value: int) -> int:
+    """A trigger poll interval within the allowed bounds."""
+    return min(max(value, TRIGGER_POLL_MIN_SECONDS), TRIGGER_POLL_MAX_SECONDS)
+
+
+def clamp_check_max_skip_seconds(value: int) -> int:
+    """A safety-net window within its bounds."""
+    return min(max(value, TRIGGER_CHECK_MAX_SKIP_MIN_SECONDS), TRIGGER_CHECK_MAX_SKIP_MAX_SECONDS)
+
+
+@dataclass(frozen=True)
+class TriggerPollSettings:
+    """Polling overrides for one trigger. ``None`` leaves a field to the next source.
+
+    The sources, in order, are the deployment's hook, the server configuration, and then the
+    built-in defaults. ``check_enabled`` only restricts: the ``trigger_mcp_check`` feature flag
+    must be on, and then ``False`` opts a trigger out. ``True`` or ``None`` never enables a check
+    while the feature is off. A deployment rolls out per trigger by turning the feature on and
+    answering ``False`` for triggers not yet included.
+    """
+
+    poll_seconds: int | None = None
+    check_enabled: bool | None = None
+    check_max_skip_seconds: int | None = None
+
+
+@dataclass(frozen=True)
+class ResolvedTriggerPoll:
+    """The clamped polling settings in force for one trigger at one time."""
+
+    poll_seconds: int
+    check_enabled: bool
+    check_max_skip_seconds: int
+
+
+# A deployment's per-trigger settings. Called on every due trigger poll and on each
+# schedule computation, so it must be cheap and must not raise.
+TriggerPollHook = Callable[["ScheduledTask"], TriggerPollSettings]
+
+_trigger_poll_logger = logging.getLogger(__name__)
+
+
+def _first(*values: int | bool | None) -> int | bool | None:
+    return next((value for value in values if value is not None), None)
+
+
+def _as_int(value: object) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _as_bool(value: object) -> bool | None:
+    return value if isinstance(value, bool) else None
+
+
+class TriggerPollResolver:
+    """Resolves each trigger's polling in force: hook, then server defaults, then the feature flag.
+
+    A hook that raises or returns something other than :class:`TriggerPollSettings` is
+    treated as unset for that call, and logged once per poll pass.
+    """
+
+    def __init__(
+        self,
+        *,
+        feature_enabled: Callable[[], bool],
+        defaults: TriggerPollSettings | None = None,
+        hook: TriggerPollHook | None = None,
+    ) -> None:
+        self._feature_enabled = feature_enabled
+        self._defaults = defaults if defaults is not None else TriggerPollSettings()
+        self._hook = hook
+        self._failure_logged_at: int | None = None
+
+    def default_poll_seconds(self) -> int:
+        """The poll interval a trigger gets without a hook value, after clamping."""
+        configured = _as_int(self._defaults.poll_seconds)
+        return clamp_poll_seconds(
+            configured if configured is not None else TRIGGER_POLL_DEFAULT_SECONDS
+        )
+
+    def resolve(self, task: ScheduledTask, now: int) -> ResolvedTriggerPoll:
+        """The polling in force for ``task`` at ``now``; cheap, with no I/O."""
+        supplied = self._supplied(task, now)
+        poll = _as_int(supplied.poll_seconds)
+        if poll is None:
+            poll = _as_int(self._defaults.poll_seconds)
+        poll_seconds = clamp_poll_seconds(
+            poll if poll is not None else TRIGGER_POLL_DEFAULT_SECONDS
+        )
+        # The feature flag is a prerequisite: a setting can opt a trigger out, never in.
+        restriction = _as_bool(supplied.check_enabled)
+        if restriction is None:
+            restriction = _as_bool(self._defaults.check_enabled)
+        check_enabled = self._feature_enabled() and restriction is not False
+        max_skip = _as_int(supplied.check_max_skip_seconds)
+        if max_skip is None:
+            max_skip = _as_int(self._defaults.check_max_skip_seconds)
+        max_skip_seconds = clamp_check_max_skip_seconds(
+            max_skip if max_skip is not None else TRIGGER_CHECK_MAX_SKIP_SECONDS
+        )
+        # A safety net shorter than the poll interval would never be reached as a skip.
+        return ResolvedTriggerPoll(
+            poll_seconds=poll_seconds,
+            check_enabled=check_enabled,
+            check_max_skip_seconds=max(max_skip_seconds, poll_seconds),
+        )
+
+    def _supplied(self, task: ScheduledTask, now: int) -> TriggerPollSettings:
+        if self._hook is None:
+            return TriggerPollSettings()
+        try:
+            supplied = self._hook(task)
+        except Exception:  # noqa: BLE001
+            supplied = None
+        if isinstance(supplied, TriggerPollSettings):
+            return supplied
+        if self._failure_logged_at != now:
+            self._failure_logged_at = now
+            _trigger_poll_logger.warning(
+                "The trigger poll settings hook failed or returned no settings; "
+                "using the defaults for this poll pass"
+            )
+        return TriggerPollSettings()

@@ -119,6 +119,38 @@ def automation_trigger_poll_minutes(config: Mapping[str, Any]) -> int:
     return value
 
 
+def automation_trigger_server_poll_seconds(config: Mapping[str, Any]) -> int:
+    """Read the server-wide poll interval for trigger automations, in seconds.
+
+    The value must be an integer; out-of-range integers are clamped to 30 through 3600.
+    """
+    from omnigent.server.scheduled.trigger_check import (
+        TRIGGER_POLL_DEFAULT_SECONDS,
+        clamp_poll_seconds,
+    )
+
+    value = config.get("automation_trigger_server_poll_seconds", TRIGGER_POLL_DEFAULT_SECONDS)
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError("automation_trigger_server_poll_seconds must be an integer")
+    return clamp_poll_seconds(value)
+
+
+def automation_trigger_check_max_skip_seconds(config: Mapping[str, Any]) -> int:
+    """Read the server-wide safety-net window for trigger checks, in seconds.
+
+    The value must be an integer; out-of-range integers are clamped to 300 through 86400.
+    """
+    from omnigent.server.scheduled.trigger_check import (
+        TRIGGER_CHECK_MAX_SKIP_SECONDS,
+        clamp_check_max_skip_seconds,
+    )
+
+    value = config.get("automation_trigger_check_max_skip_seconds", TRIGGER_CHECK_MAX_SKIP_SECONDS)
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError("automation_trigger_check_max_skip_seconds must be an integer")
+    return clamp_check_max_skip_seconds(value)
+
+
 def normalize_session_title_instructions(raw: object, *, source: str) -> str | None:
     """Validate custom title guidance from the server config or a user setting.
 

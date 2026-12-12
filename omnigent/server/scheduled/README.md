@@ -422,8 +422,8 @@ It records `succeeded` once the prompt is delivered, without waiting for the tur
 Trigger automations are the exception. A trigger automation is such a task whose
 prompt starts with the opening sentence of a Jira, Slack, GitHub, Linear, PagerDuty or
 Google Calendar trigger template, the same check the web form uses. The database scheduler
-checks a trigger again two minutes after each poll (`TRIGGER_POLL_SECONDS`)
-instead of on its saved schedule, though never past the schedule's next
+checks a trigger again after each poll's interval (`TRIGGER_POLL_SECONDS`, two minutes by
+default; see [Trigger polling settings](#trigger-polling-settings)) instead of on its saved schedule, though never past the schedule's next
 occurrence: a schedule that ends (`COUNT` or `UNTIL`) still ends the trigger,
 and its last occurrence is sent even while the session is busy. It also
 configures the store so that a trigger
@@ -443,6 +443,157 @@ poll does not act as the owner. A failed check sends the prompt. Other continued
 tasks, legacy timers and a scheduler with a custom `on_fire` hook (it has no busy
 check) follow the saved schedule, and so does Run now. Of these, only an
 automation whose [overlap mode](#overlap-mode) is `skip` skips an occurrence.
+
+With the `trigger_mcp_check` feature on (default off), a due trigger poll of an eligible
+source (a registered adapter, a session, and a poll recorded within the last hour) first
+asks the session's runner for one coarse search. Checks run each time a trigger's poll
+comes due — after a skip or a normal poll that is every `TRIGGER_POLL_SECONDS` (two
+minutes by default), on the saved schedule otherwise. Per eligible poll the cost is two
+bounded conversation reads (one projected read of the routing labels and the two trigger
+labels while claiming the occurrence, and one admission read of the same conversation
+before the search), one `tools/list` to the runner for the session's own tools and, only
+when that listing serves no usable search tool, a second `tools/list` for the MCP servers
+the session's harness itself is configured with; then at most five `tools/call`s (one per
+scope entry, when a source has no cross-scope search), and at most one label write per
+check. The runner is read, never woken, and every reply is size-bounded: a listing over
+`TRIGGER_CHECK_MAX_TOOLS` tools or a reply over `TRIGGER_CHECK_RESPONSE_MAX_BYTES` is
+treated as no answer and the poll is sent. A check runs in the background and defers its
+poll, so a slow runner holds up no other task; at most 8 checks are awaited at once per
+server process, and a poll beyond that is sent without a check. A check that times out is
+abandoned rather than awaited, so a search it already sent may still run on the runner
+after the poll goes out; the bound counts only awaited checks. Checks run only for the
+built-in GitHub, Jira, Slack and Linear adapters (`trigger_check_adapters.py`) and for
+adapters a deployment registers with `register_trigger_check_adapter`. The search-based
+adapters search the trigger's scope and a time window and ignore its conditions. A Slack
+or Linear check makes one call per scope entry, up to five. Sources with no check: Slack
+events other than `posted` (direct and group messages), Slack scope entries that are
+neither a channel ID nor a channel name (user and DM IDs, names with uppercase letters or
+spaces), and PagerDuty and Google Calendar, which have no adapter yet.
+
+The harness listing reaches only the session's own harness and its layers: the runner
+resolves the session's effective harness (a routed session runs the harness the server
+pinned) and its working directory, reads that harness's user-level and project
+configuration, and applies the same MCP inheritance and saved-disable decisions its
+launches apply — against the same canonical `plugin:<plugin>:<server>` identities for
+plugin servers. A server excluded by those settings is never started; a server of another
+harness never is either, and the session's project settings gate its plugins the same
+way its launches do. A native Codex session reads the servers its launch materialized
+into its private per-session `CODEX_HOME` (user and profile entries, minus the relay); a
+Codex session declines whenever that home cannot be resolved — no home yet, an unreadable
+config, any other applicable Codex layer (system, trusted project, managed) defining MCP
+entries at all, even one the private table also names, or a non-native Codex executor
+whose home the runner cannot attribute. Cursor and Pi sessions always decline: their
+session configuration is merged or session-owned state this inventory cannot see, and so
+does any harness whose configuration the runner cannot resolve, so those polls are sent
+as before rather than skipped on partial knowledge.
+
+The harness listing is only asked for when the session's own listing genuinely lacks the
+source's tool: an adapter declares the bare tool names it may search with, and a session
+listing that holds one of them — even ambiguously, twice — or an adapter that declares
+none never triggers the harness fallback, so its poll is sent instead.
+
+A check makes its calls one after another, and the answer is the union of its calls'
+keys: it is complete only if every call is, and a failed or unreadable call makes the
+whole check inconclusive with nothing recorded. Every adapter validates its reply with
+one shared bound — no more keys than the page its call asked for, than
+`TRIGGER_CHECK_MAX_RECORDS` records, or than `TRIGGER_CHECK_MAX_RESULT_BYTES` of UTF-8
+key bytes — so a count claiming completeness cannot certify a truncated view of a
+larger page, and the on-loop work that follows (combination, hashing, label
+arithmetic) stays bounded by `TRIGGER_CHECK_MAX_COMBINED_KEYS` whatever the replies
+claimed. Calls beyond five, or a combined result with more keys than the label holds,
+send the poll without recording state.
+
+Only a complete result whose every item was already reported skips the poll. Items are keyed by
+their URL or key. For update-based events (GitHub `review`, Jira `assigned`) the key also carries
+the item's update time, so a second request or reassignment is new. Any other outcome sends the
+poll, and so does each of these: an incomplete result, an item without a usable key, a count
+that contradicts its items, no adapter, no live runner, a missing tool, an error, or no answer
+within 20 seconds. The GitHub adapter checks the issue, pull request and review-request events.
+The `any` event is polled normally, because one search cannot cover issues and pull requests.
+A tool name that the session lists more than once (for example two servers offering `search_issues`) declines the check, and a pull request event whose pull request tool is listed twice declines rather than falling back to issue search. A check runs in its task's workspace, and a pending check is discarded when the trigger's manager session changes.
+
+Every stored value starts with a fingerprint of the trigger's source, event, scope and scope
+operator. A value written for another configuration is ignored, and a pending check started for
+one is discarded when the trigger is edited. Two labels on the manager session hold each trigger's
+state. Their names end with the first 16 hex characters of the SHA-256 of the trigger's task ID
+(`omnigent.trigger_check.since.<digest>`, `omnigent.trigger_check.seen.<digest>`), so triggers that
+share one manager and scope keep separate windows and do not skip on each other's answers. Each
+trigger adds two labels to the manager, and a label keeps its name when the trigger is edited:
+
+- `omnigent.trigger_check.since.<digest>`: `<fingerprint> <ISO 8601 UTC>`, the time of the last
+  "nothing new" answer.
+- `omnigent.trigger_check.seen.<digest>`: `<fingerprint> <ISO 8601 UTC> <hash>...`, the time of the
+  last check that sent a poll, then the first 10 hex characters of the SHA-256 of each key it
+  reported.
+  At most 20 hashes fit the 256-character cap, so a scope with more than 20 items in one window is
+  polled every time.
+
+The search window starts at the later of the since time and a valid seen time, less a 5-minute
+overlap, the same overlap the manager's own search uses, so an item indexed a few minutes late is
+still inside the next window. A seen time is valid only when a poll was recorded after it, so a deferred or busy-skipped
+poll never hides an item. `last_run_at` is not a window anchor, since a run stamps it when it ends.
+Without a valid time the window starts an hour back. A poll is sent once the safety-net window
+(one hour by default, configurable up to 24 hours) has passed since `last_run_at`, whatever the
+check says. A failed send still stamps `last_run_at`, so the items it reported count as handled
+until that safety net sends a poll: up to the configured window. This gap is accepted.
+An incomplete result writes neither label: the poll is sent and the window does not move, so older
+items the search did not return stay inside the next window. The manager handles at most 10
+sessions per run, so a complete check with more than 10 unseen items sends its poll and records
+nothing; the next check still answers "new", and the manager's own cursor
+carries the rest. A poll that handles fewer items than it was sent (for example, after a refused
+call) is retried at the hourly safety net.
+
+The check loads the manager with the labels the continued-session rules read (a fixed set, listed
+beside `check_continued_session` in `fire.py`; repository labels up to 64, and more is refused),
+so it refuses exactly what a fire would refuse. The check acts with the owner's identity, under the same rules a continued fire applies. Before
+any runner or source access, it refuses an owner whose registration is gone, a fire identity that
+has been revoked, a factory-managed trigger (whose gate prepares the manager and so only a fire
+runs), and a manager session the owner may no longer continue. A refusal is inconclusive with
+reason `not_authorized`: the poll is sent normally, which records the failure a fire would record.
+The owner's authority is entered from the same helper the claimed fire uses.
+
+Provider compatibility: the GitHub adapter was verified against the official GitHub MCP server
+v2.3.0. Its `search_issues` and `search_pull_requests` tools take `query` and `perPage`; their
+results carry `total_count`, `incomplete_results`, and `items[].html_url`, `node_id`, and
+`updated_at`; and `search_issues` with `is:pr` returns pull requests. The Jira adapter uses the
+vendor MCP server's published tool name, `searchJiraIssuesUsingJql`. It has not been verified
+against a live server. It declines whenever the listed schema has a required argument it cannot
+fill, or the result is not the expected shape.
+
+Slack: verified against Slack's MCP server. The adapter uses `slack_search_public_and_private` once
+per channel, with `filters` set to `in:<#ID>` (or `in:#name` for a channel name, one leading `#`
+allowed), `after` (the window start as whole Unix seconds, rounded down), and `sort` `timestamp`,
+`sort_dir` `desc`, `limit` 20, `response_format` `detailed`, `include_context` false, `include_bots`
+true and `natural_language_query` `""`. Each optional argument is sent only when the schema declares
+it. Search covers channel messages and thread replies, so a reply in a followed thread is an ordinary
+new item. The result is one JSON text block with `results` and `pagination_info`. With no matches,
+`results` is `No results found.` under the `# Search Results for:` header. Otherwise a
+`## Messages (N results)` line is followed by N `### Result i of N` blocks, each with a
+`Channel: #<name> (ID: <id>)` line and a `Message_ts: <seconds>.<micros>` line, with quoted content
+on `> ` lines that never count as fields. A block's channel must match the planned channel (ID
+scopes) or name (name scopes), and a result that does not account for every block is unknown.
+`pagination_info` of "End of results - No more pages available." is complete; "For the next page of
+results use cursor `<cursor>`" is not. Any other wording is unknown. Search indexing measured within
+about 15 to 30 seconds in two samples, well under the 5-minute overlap; the hourly safety net bounds a
+slower index. `include_bots` is on, so the automation's own replies can cause one extra poll. A
+channel with more than 20 messages (replies included) in one window is polled normally.
+
+Linear: verified against Linear's hosted MCP server. The adapter uses `list_issues` with `team`
+(a team key such as `ENG`), `createdAt` (the window start in ISO 8601 UTC), and, when the schema
+declares them, `orderBy`, `limit` and `fields`. The result is JSON with `issues` and `hasNextPage`.
+An empty window is `{"issues": [], "hasNextPage": false}`. An unknown team key is not an error: it
+reads as an empty result, the same as the manager's own search would see it.
+
+The check has one 20-second deadline that covers identity entry, the check itself, and identity exit. A
+stall at any of those ends as `timeout` and the poll is sent on that pass. An identity exit that
+ignores cancellation is abandoned, cancelled again when the scheduler stops. As a backstop, a
+scheduler cancels any check still pending 30 seconds after it started, and sends the poll.
+
+Each check that ends without a definite answer logs `scheduled_trigger_check_inconclusive` with a
+`reason`: `disabled`, `no_runner`, `tools_unavailable`, `adapter_declined`, `call_failed`,
+`result_unknown`, `timeout`, `error`, `not_authorized` or `concurrency_limit`. The poll is sent in each case. A
+skipped check logs `scheduled_run_skipped_trigger_check` and records no run. With the feature off,
+or with no adapter, polls are unchanged.
 If the replica stops before recording, recovery finds no session on the run and
 records `failed`; it never resends. A first run of such a task records its
 session on the task once the session exists and its owner is granted, so a run
@@ -869,6 +1020,7 @@ it leaves out use the defaults:
 | `dispatch_enabled()` | Whether this replica may dispatch. Checked at the start of each poll. See [Pausing dispatch](#pausing-dispatch). | Always on |
 | `poll_interval()` | Seconds to wait before the next poll, read before each wait. Overrides `poll_seconds` without a restart. | `poll_seconds` |
 | `fire_stagger()` | Seconds past its scheduled time over which a task's fire is spread, read at each poll. See [Fire stagger](#fire-stagger). | No stagger |
+| `trigger_poll_settings(task)` | A trigger's poll interval, whether its trigger check is enabled, and its safety-net window. Read on every due trigger poll and each schedule computation. See [Trigger polling settings](#trigger-polling-settings). | The server configuration, then the feature flag |
 
 Replace `on_fire` and `on_expired` together or not at all. `fire_identity` only
 works with the built-in executor; a replacement executor acts as the owner itself.
@@ -877,6 +1029,30 @@ Give each app its own scheduled-task store object. `create_app()` sets that
 object's scheduling mode, so a shared object lets one app overwrite another's
 mode. Separate objects can share a database, as long as every replica uses the
 same mode.
+
+### Trigger polling settings
+
+A trigger's poll interval, its trigger check, and the check's safety-net window come from
+three sources, in order: the deployment's `trigger_poll_settings(task)` hook, the server
+configuration, and built-in defaults. The `trigger_mcp_check` feature flag is a prerequisite:
+the check runs only while it is on, and `check_enabled` can only restrict it, so `False` opts a
+trigger out while `True` never enables a check the flag has turned off. A deployment rolls out per
+trigger by turning the feature on and answering `False` for the triggers not yet included. The server configuration keys are
+`automation_trigger_server_poll_seconds` (default 120, clamped to 30 through 3600) and
+`automation_trigger_check_max_skip_seconds` (default 3600, clamped to 300 through 86400, and
+never below the poll interval). Both must be integers; any other value fails at startup. The hook
+returns a `TriggerPollSettings`, whose fields are each optional: `None` leaves a field to the next
+source. Its values are clamped the same way.
+
+The hook runs on every due trigger poll and on each schedule computation, so it must be cheap:
+serve it from a cached snapshot. It must not raise. A raising hook, or one that returns anything
+other than `TriggerPollSettings`, is treated as unset for that call and logged once per poll
+pass. Turning a trigger's check off through the hook, or turning the feature off, stops its pending check at the next poll,
+and before its next runner call or label write.
+
+A changed poll interval affects triggers whether or not their check is enabled. It does not change
+the busy-check timings. The safety-net window is read when each due poll is decided, so a change
+applies to the next poll.
 
 ### Host ownership
 

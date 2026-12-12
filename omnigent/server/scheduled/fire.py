@@ -82,7 +82,7 @@ from starlette.datastructures import Headers
 
 from omnigent.db.account_authority import account_authority_scope, account_checks_enabled
 from omnigent.db.db_models import workspace_scope
-from omnigent.debug_logging import set_current_session_id
+from omnigent.debug_logging import debug_event, set_current_session_id
 from omnigent.entities import Conversation, ScheduledTask, ScheduledTaskRun
 from omnigent.entities.workflow import Workflow
 from omnigent.errors import ErrorCode, OmnigentError
@@ -93,6 +93,7 @@ from omnigent.native.permission_modes import (
     APPROVAL_SKIPPING_PERMISSION_MODES,
     PERMISSION_LAUNCH_ARGS,
 )
+from omnigent.runner.routing import ROUTING_LABEL_KEYS
 from omnigent.scheduled_context import current_scheduled_run
 from omnigent.server.auth import (
     LEVEL_EDIT,
@@ -105,6 +106,7 @@ from omnigent.server.bundles import agent_for_user
 from omnigent.server.feature_flags import Feature, deployment_gate_enabled
 from omnigent.server.host_registry import host_owner_scope
 from omnigent.server.managed_hosts import (
+    MANAGED_REPO_LABEL_KEY,
     is_repo_workspace,
     managed_repo_labels,
     parse_repo_workspace,
@@ -113,12 +115,22 @@ from omnigent.server.managed_hosts import (
 )
 from omnigent.server.permissions import check_session_access
 from omnigent.server.proactive_agent import fire_skip_reason, is_proactive_task
+from omnigent.server.routes._host_worktree import WORKTREE_ROOT_LABEL_KEY
 from omnigent.server.routes._session_create_validation import (
     validate_existing_host_workspace,
     validate_session_agent,
     validate_session_model_metadata,
 )
-from omnigent.server.routes._sessions.common import _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY
+from omnigent.server.routes._sessions.common import (
+    _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY,
+    _LAST_TASK_ERROR_AGENT_NAME_LABEL_KEY,
+    _LAST_TASK_ERROR_CAUSE_LABEL_KEY,
+    _LAST_TASK_ERROR_CODE_LABEL_KEY,
+    _LAST_TASK_ERROR_ITEM_ID_LABEL_KEY,
+    _LAST_TASK_ERROR_MESSAGE_LABEL_KEY,
+    _LAST_TASK_ERROR_REMEDIATION_LABEL_KEY,
+    _LAST_TASK_ERROR_TITLE_LABEL_KEY,
+)
 from omnigent.server.routes._sessions.helpers import (
     _announce_session_added,
     _session_status_from_cache,
@@ -180,6 +192,32 @@ from omnigent.server.scheduled.telemetry import (
     scheduled_run_scope,
     start_fire_stage,
     startup_failure_stage,
+)
+from omnigent.server.scheduled.trigger_check import (
+    TRIGGER_CHECK_MAX_CALLS,
+    TRIGGER_CHECK_MAX_COMBINED_KEYS,
+    TRIGGER_CHECK_MAX_HANDLED_PER_POLL,
+    TRIGGER_CHECK_MAX_RECORDED_KEYS,
+    TRIGGER_CHECK_MAX_TOOLS,
+    TRIGGER_CHECK_RESPONSE_MAX_BYTES,
+    TRIGGER_CHECK_TIMEOUT_SECONDS,
+    CheckResult,
+    PlannedCall,
+    TriggerPollResolver,
+    combine_results,
+    decide_check,
+    declared_search_tools,
+    format_seen,
+    format_since,
+    item_key_hash,
+    parse_trigger_config,
+    plan_calls,
+    query_since,
+    seen_keys,
+    trigger_check_adapter,
+    trigger_check_label_keys,
+    trigger_check_wanted,
+    trigger_config_fingerprint,
 )
 from omnigent.server.scheduled.workflow_automations import task_workflow_id
 from omnigent.server.schemas import SessionEventInput
@@ -796,6 +834,359 @@ def build_busy_until(deps: FireDeps) -> Callable[[ScheduledTask, int], Awaitable
         return min(until, backstop) if backstop > now else None
 
     return busy_until
+
+
+async def enter_owner_identity(
+    stack: contextlib.AsyncExitStack, task: ScheduledTask, fire_identity: FireIdentity | None
+) -> None:
+    """Act as the task's owner until *stack* closes: the identity hook, then the authority scopes.
+
+    A fire and a trigger check both enter this, so both act with the same owner authority.
+    Raises :class:`FireIdentityRevoked` when the owner can no longer be acted for.
+    """
+    if fire_identity is not None:
+        await stack.enter_async_context(fire_identity(task))
+    stack.enter_context(account_authority_scope(task.user_id, task.account_generation))
+    stack.enter_context(host_owner_scope(task.user_id, task.account_generation))
+
+
+class TriggerCheckRunner:
+    """Runs one trigger check under a single deadline, from identity entry through identity exit.
+
+    A stalled identity hook, on entry or exit, cannot hold the scheduler's pending check past the
+    deadline: the check returns ``timeout`` and the poll is sent. A lifecycle task that does not
+    finish when cancelled is kept until it does, so it is not garbage-collected, and
+    :meth:`cancel_abandoned` cancels it again when the scheduler stops.
+    """
+
+    def __init__(
+        self,
+        deps: FireDeps,
+        settings: TriggerPollResolver,
+        fire_identity: FireIdentity | None,
+    ) -> None:
+        self._deps = deps
+        self._settings = settings
+        self._fire_identity = fire_identity
+        self._abandoned: set[asyncio.Task[bool]] = set()
+
+    async def __call__(self, task: ScheduledTask, now: int) -> bool:
+        lifecycle = asyncio.create_task(self._lifecycle(task, now))
+        try:
+            done, _ = await asyncio.wait({lifecycle}, timeout=TRIGGER_CHECK_TIMEOUT_SECONDS)
+        except asyncio.CancelledError:
+            # The caller is going away; the child is kept until it finishes, as on a timeout.
+            self._abandon(lifecycle)
+            raise
+        if lifecycle not in done:
+            self._abandon(lifecycle)
+            return _inconclusive(task, "timeout")
+        if lifecycle.cancelled():
+            # Cancelled by something other than this call, so the check did not answer.
+            return _inconclusive(task, "error")
+        try:
+            return lifecycle.result()
+        except Exception:  # noqa: BLE001
+            return _inconclusive(task, "error")
+
+    async def _lifecycle(self, task: ScheduledTask, now: int) -> bool:
+        # Bound here, so the conversation read, runner routing and label writes all act in the
+        # task's workspace. The owner's identity is entered first, as a fire enters it.
+        with workspace_scope(task.workspace_id):
+            async with contextlib.AsyncExitStack() as stack:
+                try:
+                    await enter_owner_identity(stack, task, self._fire_identity)
+                except FireIdentityRevoked:
+                    return _inconclusive(task, "not_authorized")
+                return await _run_trigger_check(self._deps, task, now, self._settings)
+
+    def _abandon(self, lifecycle: asyncio.Task[bool]) -> None:
+        """Cancel a lifecycle task that has not answered, and keep it until it finishes."""
+        lifecycle.cancel()
+        self._abandoned.add(lifecycle)
+        lifecycle.add_done_callback(self._abandoned.discard)
+
+    def cancel_abandoned(self) -> None:
+        """Cancel the lifecycle tasks that timed out and have not finished yet."""
+        for lifecycle in list(self._abandoned):
+            lifecycle.cancel()
+
+
+def build_trigger_check(
+    deps: FireDeps,
+    resolver: TriggerPollResolver | None = None,
+    fire_identity: FireIdentity | None = None,
+) -> TriggerCheckRunner:
+    """Build the check that tells the scheduler a trigger's poll can be skipped.
+
+    ``resolver`` supplies each trigger's enablement and safety-net window, and is consulted
+    again during each check, so disabling a trigger stops its check before its next runner
+    call or label write. Any failure, timeout or unknown answer means "not unchanged", so
+    the poll is sent as it would be without the check.
+    """
+    settings = (
+        resolver if resolver is not None else TriggerPollResolver(feature_enabled=lambda: True)
+    )
+    return TriggerCheckRunner(deps, settings, fire_identity)
+
+
+# The conversation labels a check reads, in one projected read with the routing keys.
+
+
+def _inconclusive(task: ScheduledTask, reason: str) -> bool:
+    """Log why a check gave no definite answer, so its poll is sent. Always returns False."""
+    _logger.info(
+        "Trigger check for task %s was inconclusive (%s); sending its prompt",
+        task.id,
+        reason,
+        extra=debug_event(
+            "scheduled_trigger_check_inconclusive",
+            task_id=task.id,
+            task_workspace_id=task.workspace_id,
+            reason=reason,
+        ),
+    )
+    return False
+
+
+async def _runner_result(response: Any) -> dict[str, Any] | None:
+    """The ``result`` of a runner MCP reply, or ``None`` for an error or an input request.
+
+    A reply larger than ``TRIGGER_CHECK_RESPONSE_MAX_BYTES`` is never parsed: a bound
+    that turns the reply into an unusable answer keeps a hostile or broken runner from
+    putting unbounded parsing work on the loop. What is parsed is parsed off the loop.
+    """
+    if response.status_code != 200:
+        return None
+    if len(response.content) > TRIGGER_CHECK_RESPONSE_MAX_BYTES:
+        return None
+    body = await asyncio.to_thread(response.json)
+    if not isinstance(body, dict) or body.get("error") is not None:
+        return None
+    result = body.get("result")
+    if not isinstance(result, dict) or "input_required" in result:
+        return None
+    return result
+
+
+# The two runner calls of a check go straight to the runner's MCP route, which bypasses the
+# server's tool policy. These helpers are the only place to route checks through policy.
+
+
+async def _runner_tools(
+    runner_client: Any, session_id: str, *, harness_source: str | None = None
+) -> list[Any] | None:
+    """The session's tool schemas, or ``None`` when the runner did not list all of them.
+
+    A reply that reports discovery ``failures`` (a server whose tools were not listed) is
+    unavailable too: a search over the surviving tools can come back empty while the failed
+    server holds new items. With ``harness_source``, the runner instead lists the MCP
+    servers the harness itself is configured with for that trigger source, and any server
+    of them that cannot be listed makes the whole listing unavailable.
+    """
+    body: dict[str, Any] = {"method": "tools/list"}
+    if harness_source is not None:
+        body["harness_tools"] = {"source": harness_source}
+    listed = await _runner_result(
+        await runner_client.post(
+            f"/v1/sessions/{session_id}/mcp/execute",
+            json=body,
+            timeout=TRIGGER_CHECK_TIMEOUT_SECONDS,
+        )
+    )
+    if listed is None or listed.get("failures"):
+        return None
+    tools = listed.get("schemas")
+    if not isinstance(tools, list) or len(tools) > TRIGGER_CHECK_MAX_TOOLS:
+        return None
+    return tools
+
+
+async def _runner_call(
+    runner_client: Any, session_id: str, planned: PlannedCall, *, harness_source: str | None = None
+) -> Any | None:
+    """The output of the planned tool call, or ``None`` when the runner gave no result."""
+    body: dict[str, Any] = {
+        "method": "tools/call",
+        "params": {"name": planned.tool_name, "arguments": planned.arguments},
+    }
+    if harness_source is not None:
+        body["harness_tools"] = {"source": harness_source}
+    called = await _runner_result(
+        await runner_client.post(
+            f"/v1/sessions/{session_id}/mcp/execute",
+            json=body,
+            timeout=TRIGGER_CHECK_TIMEOUT_SECONDS,
+        )
+    )
+    return None if called is None else called.get("output")
+
+
+def _live_check_enabled(resolver: TriggerPollResolver, task: ScheduledTask, now: int) -> bool:
+    """Whether checks are still enabled for ``task``, read at each use."""
+    return resolver.resolve(task, now).check_enabled
+
+
+async def _run_trigger_check(
+    deps: FireDeps, task: ScheduledTask, now: int, resolver: TriggerPollResolver
+) -> bool:
+    """Whether a trigger automation's source has nothing new since its last check.
+
+    Returns ``True`` only for a definite "nothing new", and then stores the check time. A
+    "new" answer stores its keys as seen when the poll goes out, so the next check does
+    not report them again. Labels written under another trigger configuration are ignored.
+    The runner is read without being woken; with no live runner the poll is sent as usual.
+    """
+    from omnigent.server.routes.sessions import _get_runner_client
+
+    if not _live_check_enabled(resolver, task, now):
+        return _inconclusive(task, "disabled")
+    settings = resolver.resolve(task, now)
+    if not trigger_check_wanted(task, now, settings.check_max_skip_seconds):
+        return False
+    config = parse_trigger_config(task.prompt)
+    adapter = trigger_check_adapter(config.get("source")) if config is not None else None
+    if config is None or adapter is None or task.session_id is None:
+        return False
+    # The owner registration is checked first, as a fire checks it before anything else.
+    if await _owner_is_deleted(deps, task):
+        return _inconclusive(task, "not_authorized")
+    # The owner's automations gate comes next, as in a fire: with it off, the check never
+    # reaches the conversation, the runner or the source, and the fire records its refusal.
+    if _automations_off_for_owner(deps, task):
+        return _inconclusive(task, "not_authorized")
+    # Fire steps the check does not take: a proactive task has its own skip, and only the two
+    # supported targets reach the continued-session path.
+    if is_proactive_task(task) or task.execution_target not in (
+        "managed_sandbox",
+        "connected_host",
+    ):
+        return _inconclusive(task, "not_authorized")
+    # The cost cap is written by the fire, and its conflict refusal needs a read the fire avoids.
+    if deps.policy_store is not None and task.max_cost_usd is not None:
+        return _inconclusive(task, "not_authorized")
+    # A factory-managed trigger's gate prepares the manager, so only a fire runs it.
+    if factory_target(task.prompt) is not None:
+        return _inconclusive(task, "not_authorized")
+    fingerprint = trigger_config_fingerprint(config)
+    since_key, seen_key = trigger_check_label_keys(task.id)
+    conversation = await asyncio.to_thread(
+        deps.conversation_store.get_conversation,
+        task.session_id,
+        label_keys=_trigger_check_label_keys_for(task.id),
+    )
+    if conversation is None:
+        return _inconclusive(task, "no_runner")
+    # The projection lists a bounded number of repositories; more than that is not admitted.
+    if f"{MANAGED_REPO_LABEL_KEY}.{CONTINUED_SESSION_MAX_REPOSITORIES - 1}" in conversation.labels:
+        return _inconclusive(task, "not_authorized")
+    # The same admission a continued fire applies before it sends a prompt.
+    if await continued_fire_admission_problem(deps, task, conversation) is not None:
+        return _inconclusive(task, "not_authorized")
+    if task.execution_target == "managed_sandbox" and conversation.host_id != (
+        continued_task_sandbox_host_id(task)
+    ):
+        return _inconclusive(task, "no_runner")
+    labels = conversation.labels
+    since = query_since(
+        labels.get(since_key),
+        labels.get(seen_key),
+        task.last_run_at,
+        now,
+        fingerprint,
+    )
+    runner_client = await _get_runner_client(
+        conversation.id, deps.runner_router, conversation=conversation
+    )
+    if runner_client is None:
+        return _inconclusive(task, "no_runner")
+    # Enablement may have changed while the runner was being looked up.
+    if not _live_check_enabled(resolver, task, now):
+        return _inconclusive(task, "disabled")
+    source = config.get("source")
+    check_now = datetime.fromtimestamp(now, tz=UTC)
+    tools = await _runner_tools(runner_client, conversation.id)
+    if tools is None:
+        return _inconclusive(task, "tools_unavailable")
+    # A plan walks the whole schema list, and a result walk grows with the reply, so both
+    # run off the loop; the reply itself was bounded before parsing.
+    calls = plan_calls(await asyncio.to_thread(adapter.plan, config, tools, since, check_now))
+    harness_source: str | None = None
+    if not calls:
+        # Only a session whose own listing genuinely lacks the source's tool falls back to
+        # the harness's MCP servers. An ambiguous or unusable listing, or an adapter that
+        # declares no tool names, stays inconclusive: the harness's answer could not say
+        # which of the session's sources the check asked about.
+        declared = declared_search_tools(adapter, config)
+        session_lacks_tool = (
+            declared is not None
+            and len(declared) > 0
+            and not any(
+                isinstance(tool.get("name"), str) and tool["name"].rpartition("__")[2] in declared
+                for tool in tools
+            )
+        )
+        if not session_lacks_tool or not isinstance(source, str):
+            return _inconclusive(task, "adapter_declined")
+        if not _live_check_enabled(resolver, task, now):
+            return _inconclusive(task, "disabled")
+        harness_source = source
+        tools = await _runner_tools(runner_client, conversation.id, harness_source=harness_source)
+        if tools is None:
+            return _inconclusive(task, "harness_tools_unavailable")
+        calls = plan_calls(await asyncio.to_thread(adapter.plan, config, tools, since, check_now))
+    if not 0 < len(calls) <= TRIGGER_CHECK_MAX_CALLS:
+        return _inconclusive(task, "adapter_declined")
+    parts: list[CheckResult] = []
+    for call in calls:
+        # Each call is made only while checks are still enabled. No partial answer is kept: a
+        # failure in any call makes the whole check inconclusive, and nothing is recorded.
+        if not _live_check_enabled(resolver, task, now):
+            return _inconclusive(task, "disabled")
+        output = await _runner_call(
+            runner_client, conversation.id, call, harness_source=harness_source
+        )
+        if output is None:
+            return _inconclusive(task, "call_failed")
+        part = await asyncio.to_thread(adapter.items, output, since, call)
+        if part is None:
+            return _inconclusive(task, "result_unknown")
+        parts.append(part)
+    result = combine_results(parts)
+    if len(result.keys) > TRIGGER_CHECK_MAX_COMBINED_KEYS:
+        # The combined answer is larger than one check may read, so its later on-loop
+        # work stays bounded and this poll is sent without recording anything.
+        return _inconclusive(task, "result_unknown")
+    handled = seen_keys(labels.get(seen_key), task.last_run_at, fingerprint)
+    if decide_check(result, handled) == "nothing_new":
+        if not _live_check_enabled(resolver, task, now):
+            return _inconclusive(task, "disabled")
+        await asyncio.to_thread(
+            deps.conversation_store.set_labels,
+            conversation.id,
+            {since_key: format_since(now, fingerprint)},
+        )
+        return True
+    if not result.complete:
+        # A partial result may hide older, unreturned items, so it must not move the window.
+        return False
+    unseen = {key for key in result.keys if item_key_hash(key) not in handled}
+    if len(unseen) > TRIGGER_CHECK_MAX_HANDLED_PER_POLL:
+        # The manager handles a bounded number per run, so this poll would leave some unhandled.
+        # Leaving the state unchanged keeps the next check answering "new".
+        return False
+    if len({item_key_hash(key) for key in result.keys}) > TRIGGER_CHECK_MAX_RECORDED_KEYS:
+        # The label cannot hold every key, so a partial record would hide some of them later.
+        return False
+    if not _live_check_enabled(resolver, task, now):
+        return _inconclusive(task, "disabled")
+    # The poll is sent with these items, so the next check must not report them again.
+    await asyncio.to_thread(
+        deps.conversation_store.set_labels,
+        conversation.id,
+        {seen_key: format_seen(now, result.keys, fingerprint)},
+    )
+    return False
 
 
 def build_run_now(
@@ -1495,25 +1886,28 @@ async def _continue_session(
     assert session_id is not None  # guarded by the caller
     start_fire_stage("session_validation", session_id=session_id)
     conv = await asyncio.to_thread(deps.conversation_store.get_conversation, session_id)
-    problem = await continued_session_problem(
-        task, conv, host_store=deps.host_store, permission_store=deps.permission_store
-    )
-    if problem is not None:
-        reason, error_code = problem
-        _logger.warning("scheduled fire: task %s cannot continue its session: %s", task.id, reason)
-        await recorder.finish(
-            "failed", error=f"{reason}; {_recovery_hint(task)}", error_code=error_code
-        )
+    refusal = await continued_fire_admission_problem(deps, task, conv)
+    if refusal is not None:
+        if refusal.stage == "session":
+            _logger.warning(
+                "scheduled fire: task %s cannot continue its session: %s",
+                task.id,
+                refusal.reason,
+            )
+            await recorder.finish(
+                "failed",
+                error=f"{refusal.reason}; {_recovery_hint(task)}",
+                error_code=refusal.error_code,
+            )
+        else:
+            await recorder.finish(
+                "failed",
+                conversation_id=session_id,
+                error=refusal.reason,
+                error_code=refusal.error_code,
+            )
         return
     assert conv is not None
-    agent = await asyncio.to_thread(deps.agent_store.get, task.agent_id)
-    inherited = await _inherited_permission_problem(deps, task, agent, continued=True)
-    if inherited is not None:
-        reason, error_code = inherited
-        await recorder.finish(
-            "failed", conversation_id=session_id, error=reason, error_code=error_code
-        )
-        return
 
     await recorder.check()
     start_fire_stage("budget_validation", session_id=session_id)
@@ -1753,6 +2147,62 @@ async def continued_session_problem(
         host_store=host_store,
         permission_store=permission_store,
     )
+
+
+@dataclass(frozen=True)
+class ContinuedAdmissionProblem:
+    """A decision that refuses a continued fire before its prompt is sent."""
+
+    stage: Literal["session", "permission"]
+    reason: str
+    error_code: str
+
+
+async def continued_fire_admission_problem(
+    deps: FireDeps, task: ScheduledTask, conv: Conversation | None
+) -> ContinuedAdmissionProblem | None:
+    """Return why this session cannot be continued, or None.
+
+    Reads only; nothing is written. The continued fire and the trigger check both call it.
+    """
+    problem = await continued_session_problem(
+        task, conv, host_store=deps.host_store, permission_store=deps.permission_store
+    )
+    if problem is not None:
+        return ContinuedAdmissionProblem("session", *problem)
+    assert conv is not None  # a missing session is refused by continued_session_problem
+    agent = await asyncio.to_thread(deps.agent_store.get, task.agent_id)
+    inherited = await _inherited_permission_problem(deps, task, agent, continued=True)
+    if inherited is not None:
+        return ContinuedAdmissionProblem("permission", *inherited)
+    return None
+
+
+# Project admission labels with bounded repository keys; decline the pre-check at the cap
+# rather than admit from a partial list.
+CONTINUED_SESSION_MAX_REPOSITORIES = 64
+CONTINUED_SESSION_LABEL_KEYS: tuple[str, ...] = (
+    _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY,
+    CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
+    WORKTREE_ROOT_LABEL_KEY,
+    SCHEDULED_TASK_ORIGIN_LABEL_KEY,
+    SCHEDULED_TASK_WORKTREE_SOURCE_LABEL_KEY,
+    MANAGED_REPO_LABEL_KEY,
+    *(f"{MANAGED_REPO_LABEL_KEY}.{index}" for index in range(CONTINUED_SESSION_MAX_REPOSITORIES)),
+    _LAST_TASK_ERROR_CODE_LABEL_KEY,
+    _LAST_TASK_ERROR_MESSAGE_LABEL_KEY,
+    _LAST_TASK_ERROR_AGENT_NAME_LABEL_KEY,
+    _LAST_TASK_ERROR_TITLE_LABEL_KEY,
+    _LAST_TASK_ERROR_CAUSE_LABEL_KEY,
+    _LAST_TASK_ERROR_REMEDIATION_LABEL_KEY,
+    _LAST_TASK_ERROR_ITEM_ID_LABEL_KEY,
+)
+
+
+def _trigger_check_label_keys_for(task_id: str) -> tuple[str, ...]:
+    """The exact label keys one check reads: its routing, admission, and own state labels."""
+    since_key, seen_key = trigger_check_label_keys(task_id)
+    return (*ROUTING_LABEL_KEYS, since_key, seen_key, *CONTINUED_SESSION_LABEL_KEYS)
 
 
 def check_continued_session(
@@ -4196,10 +4646,7 @@ class ClaimedRunExecutor:
     async def _enter_owner_identity(
         self, stack: contextlib.AsyncExitStack, task: ScheduledTask
     ) -> None:
-        if self._fire_identity is not None:
-            await stack.enter_async_context(self._fire_identity(task))
-        stack.enter_context(account_authority_scope(task.user_id, task.account_generation))
-        stack.enter_context(host_owner_scope(task.user_id, task.account_generation))
+        await enter_owner_identity(stack, task, self._fire_identity)
 
     async def _inspect_startup(self, run: ScheduledTaskRun) -> RecoveryResult | None:
         from omnigent.server.scheduled.schedule import sandbox_host_id

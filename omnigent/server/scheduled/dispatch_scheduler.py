@@ -7,10 +7,10 @@ import contextlib
 import logging
 import math
 import time
-from collections.abc import Awaitable, Callable, Collection, Sequence
+from collections.abc import Awaitable, Callable, Collection, Coroutine, Sequence
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Literal
 
 from cachetools import LRUCache
 
@@ -36,6 +36,16 @@ from omnigent.server.scheduled.telemetry import (
     run_log_context,
     scheduled_run_scope,
     startup_failure_stage,
+)
+from omnigent.server.scheduled.trigger_check import (
+    TRIGGER_CHECK_BACKSTOP_MARGIN_SECONDS,
+    TRIGGER_CHECK_MAX_IN_FLIGHT,
+    TRIGGER_CHECK_TIMEOUT_SECONDS,
+    TriggerPollHook,
+    TriggerPollResolver,
+    parse_trigger_config,
+    trigger_check_wanted,
+    trigger_config_fingerprint,
 )
 from omnigent.stores.scheduled_task_store.dispatch import (
     DeletedTaskCursor,
@@ -418,6 +428,9 @@ FireStagger = Callable[[], float]
 # Given the current time, when a trigger automation's busy session should next be checked,
 # skipping this poll unrecorded; ``None`` polls now. Asked only for trigger automations.
 BusyUntil = Callable[[ScheduledTask, int], Awaitable[int | None]]
+# Given a due trigger automation and the time, whether nothing new arrived since its last check,
+# so the poll can be skipped. Asked only for trigger automations whose check is enabled.
+TriggerCheck = Callable[[ScheduledTask, int], Coroutine[Any, Any, bool]]
 # Whether the session an automation continues is still busy with an earlier prompt. Asked
 # only for automations whose ``overlap_mode`` isn't ``allow`` and that have no unfinished run.
 SessionBusy = Callable[[ScheduledTask], Awaitable[bool]]
@@ -425,6 +438,18 @@ SessionBusy = Callable[[ScheduledTask], Awaitable[bool]]
 # With a busy check, the server tries to poll a trigger automation this often instead of
 # following the trigger's saved schedule.
 TRIGGER_POLL_SECONDS = 2 * 60
+
+
+@dataclass(frozen=True)
+class _TriggerCheckRun:
+    """A trigger check started for one occurrence of one configuration, and its answer."""
+
+    occurrence: int
+    fingerprint: str
+    session_id: str | None
+    check: asyncio.Task[bool]
+    task: ScheduledTask
+    started_at: int
 
 
 class FireIdentityRevoked(Exception):
@@ -462,6 +487,8 @@ class ScheduledTaskDispatchHooks:
     dispatch_enabled: DispatchEnabled = _always_enabled
     poll_interval: PollInterval | None = None
     fire_stagger: FireStagger | None = None
+    # Per-trigger polling settings, read on every due trigger poll: see TriggerPollSettings.
+    trigger_poll_settings: TriggerPollHook | None = None
 
     def __post_init__(self) -> None:
         if (self.on_fire is None) != (self.on_expired is None):
@@ -491,6 +518,8 @@ class PersistentTaskScheduler:
         fire_stagger: FireStagger | None = None,
         busy_until: BusyUntil | None = None,
         session_busy: SessionBusy | None = None,
+        trigger_check: TriggerCheck | None = None,
+        trigger_poll: TriggerPollResolver | None = None,
         on_poll: Callable[[], Awaitable[None]] | None = None,
         now: Callable[[], float] = time.time,
         poll_seconds: float = DEFAULT_SCHEDULER_CONFIG.poll_seconds,
@@ -510,7 +539,15 @@ class PersistentTaskScheduler:
         )
         store.check_dispatch_support()
         store.configure_dispatch(True)
-        store.configure_trigger_polling(TRIGGER_POLL_SECONDS if busy_until is not None else None)
+        # Without a resolver, the trigger check stays off, as it does when no feature is on.
+        resolver = (
+            trigger_poll
+            if trigger_poll is not None
+            else TriggerPollResolver(feature_enabled=lambda: False)
+        )
+        store.configure_trigger_polling(
+            resolver.default_poll_seconds() if busy_until is not None else None
+        )
         self._store = store
         self._on_fire = on_fire
         self._on_expired = on_expired
@@ -520,6 +557,9 @@ class PersistentTaskScheduler:
         self._fire_stagger = fire_stagger
         self._busy_until = busy_until
         self._session_busy = session_busy
+        self._trigger_check = trigger_check
+        self._trigger_poll = resolver
+        self._trigger_checks: LRUCache[tuple[int, str], _TriggerCheckRun] = LRUCache(maxsize=4096)
         # Work the poll loop runs after its own tasks, like idle retention;
         # the callback must return promptly so it cannot stall the next poll.
         self._on_poll = on_poll
@@ -564,13 +604,19 @@ class PersistentTaskScheduler:
         if loop is not None:
             loop.cancel()
             await asyncio.gather(loop, return_exceptions=True)
-        startups = list(self._startups.values())
+        startups: list[asyncio.Task[Any]] = list(self._startups.values())
+        startups.extend(run.check for run in self._trigger_checks.values())
+        # Looked up on the type, so a test double's auto-created attributes are not called.
+        cancel_abandoned = getattr(type(self._trigger_check), "cancel_abandoned", None)
+        if cancel_abandoned is not None:
+            cancel_abandoned(self._trigger_check)
         if self._recovery is not None:
             startups.append(self._recovery)
         for task in startups:
             task.cancel()
         await asyncio.gather(*startups, return_exceptions=True)
         self._startups.clear()
+        self._trigger_checks.clear()
         self._loop = None
         self._recovery = None
         self._recovery_cursor = None
@@ -766,8 +812,136 @@ class PersistentTaskScheduler:
         """
         occurrence = await asyncio.to_thread(next_scheduled_time, task, now)
         if occurrence is not None and self._busy_until is not None and is_trigger_automation(task):
-            return min(occurrence, now + TRIGGER_POLL_SECONDS)
+            return min(occurrence, now + self._trigger_poll.resolve(task, now).poll_seconds)
         return occurrence
+
+    def _sweep_trigger_checks(self, now: int) -> None:
+        """Cancel and forget every pending check whose trigger no longer has checks enabled."""
+        for key, run in list(self._trigger_checks.items()):
+            if not self._trigger_poll.resolve(run.task, now).check_enabled:
+                run.check.cancel()
+                self._trigger_checks.pop(key, None)
+
+    def _forget_trigger_check(self, task: ScheduledTask) -> None:
+        """Cancel and forget a task's pending check, if it has one."""
+        run = self._trigger_checks.pop((task.workspace_id, task.id), None)
+        if run is not None:
+            run.check.cancel()
+
+    async def _trigger_check_outcome(
+        self, task: ScheduledTask, *, now: int, next_run: int
+    ) -> Literal["send", "skip", "defer"]:
+        """Whether a due trigger poll is sent, skipped as unchanged, or deferred for its check.
+
+        The check runs in the background, so a slow runner never holds up other tasks. The
+        first poll due for an occurrence starts it and defers; a later poll reads the answer.
+        A check for an earlier occurrence or another configuration is discarded, never read.
+        """
+        assert self._trigger_check is not None and task.next_run_at is not None
+        config = parse_trigger_config(task.prompt)
+        fingerprint = trigger_config_fingerprint(config or {})
+        key = (task.workspace_id, task.id)
+        run = self._trigger_checks.get(key)
+        if (
+            run is None
+            or run.occurrence != task.next_run_at
+            or run.fingerprint != fingerprint
+            or run.session_id != task.session_id
+        ):
+            if run is not None:
+                run.check.cancel()
+                self._trigger_checks.pop(key, None)
+            in_flight = sum(not pending.check.done() for pending in self._trigger_checks.values())
+            if in_flight >= TRIGGER_CHECK_MAX_IN_FLIGHT:
+                _log_event(
+                    _logger.info,
+                    "Trigger check for task %s was inconclusive (%s); sending its prompt",
+                    task.id,
+                    "concurrency_limit",
+                    extra=debug_event(
+                        "scheduled_trigger_check_inconclusive",
+                        task_id=task.id,
+                        task_workspace_id=task.workspace_id,
+                        reason="concurrency_limit",
+                    ),
+                )
+                return "send"
+            check = asyncio.create_task(self._trigger_check(task, now))
+            self._trigger_checks[key] = _TriggerCheckRun(
+                occurrence=task.next_run_at,
+                fingerprint=fingerprint,
+                session_id=task.session_id,
+                check=check,
+                task=task,
+                started_at=now,
+            )
+            return "defer"
+        if not run.check.done():
+            if (
+                now - run.started_at
+                < TRIGGER_CHECK_TIMEOUT_SECONDS + TRIGGER_CHECK_BACKSTOP_MARGIN_SECONDS
+            ):
+                return "defer"
+            run.check.cancel()
+            self._trigger_checks.pop(key, None)
+            _log_event(
+                _logger.info,
+                "Trigger check for task %s was inconclusive (%s); sending its prompt",
+                task.id,
+                "timeout",
+                extra=debug_event(
+                    "scheduled_trigger_check_inconclusive",
+                    task_id=task.id,
+                    task_workspace_id=task.workspace_id,
+                    reason="timeout",
+                ),
+            )
+            return "send"
+        self._trigger_checks.pop(key, None)
+        if run.check.cancelled():
+            # Cancelled from outside the scheduler's own handling, so the check did not answer.
+            _log_event(
+                _logger.info,
+                "Trigger check for task %s was inconclusive (%s); sending its prompt",
+                task.id,
+                "error",
+                extra=debug_event(
+                    "scheduled_trigger_check_inconclusive",
+                    task_id=task.id,
+                    task_workspace_id=task.workspace_id,
+                    reason="error",
+                ),
+            )
+            return "send"
+        try:
+            unchanged = run.check.result()
+        except Exception:
+            _logger.exception("Trigger check for task %s failed; sending its prompt", task.id)
+            return "send"
+        if not unchanged:
+            return "send"
+        with workspace_scope(task.workspace_id):
+            advanced = await asyncio.to_thread(
+                self._store.skip_scheduled_occurrence, task, now=now, next_run_at=next_run
+            )
+        _log_event(
+            _logger.info,
+            "Skipped occurrence %s of task %s: its source has nothing new",
+            task.next_run_at,
+            task.id,
+            extra=debug_event(
+                "scheduled_run_skipped_trigger_check",
+                task_id=task.id,
+                task_workspace_id=task.workspace_id,
+                scheduled_at=task.next_run_at,
+                trigger_key=scheduled_trigger_key(task.next_run_at),
+                target=task.execution_target,
+                next_check_at=next_run,
+                advanced=advanced,
+            ),
+        )
+        # A task that changed since it was listed is re-read on the next poll.
+        return "skip"
 
     async def _skip_busy_occurrence(self, task: ScheduledTask, *, now: int, next_run: int) -> bool:
         """Move a busy trigger automation's due poll to its next check, recording no run.
@@ -1198,6 +1372,9 @@ class PersistentTaskScheduler:
                     _logger.exception(
                         _CLAIM_FAILURE_MESSAGE, task.id, extra=_claim_failure_event(task)
                     )
+            if self._trigger_check is not None and self._trigger_checks:
+                # A check started while its trigger was enabled is never reused after disabling.
+                self._sweep_trigger_checks(int(self._now()))
             owned = await self._owned_host_keys(
                 [host_ownership_key(task.workspace_id, host_id) for task, host_id in candidates],
                 operation="claim",
@@ -1254,6 +1431,23 @@ class PersistentTaskScheduler:
                     if next_run is not None and await self._skip_busy_occurrence(
                         task, now=now, next_run=next_run
                     ):
+                        continue
+                    wants_check = False
+                    if self._trigger_check is not None and is_trigger_automation(task):
+                        settings = self._trigger_poll.resolve(task, now)
+                        wants_check = settings.check_enabled and trigger_check_wanted(
+                            task, now, settings.check_max_skip_seconds
+                        )
+                    if self._trigger_checks and not wants_check:
+                        # A task that no longer wants a check must not keep a pending one.
+                        self._forget_trigger_check(task)
+                    if (
+                        next_run is not None
+                        and wants_check
+                        and await self._trigger_check_outcome(task, now=now, next_run=next_run)
+                        != "send"
+                    ):
+                        # A skipped poll is recorded; a deferred one waits for its check.
                         continue
                     overlap = await self._defer_overlapping_occurrence(
                         task, now=now, next_run=next_run, host_id=host_id
