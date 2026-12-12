@@ -97,7 +97,8 @@ class _PreResolvedHarnessElicitation:
         ``None`` when the producer had no params to fingerprint; a
         verdict-carrying tombstone without a fingerprint fails closed at
         consume time (dropped, prompt re-published) rather than falling
-        back to adopt-by-id.
+        back to adopt-by-id, except for a per-prompt Claude hook id
+        re-parked within a short window.
     """
 
     session_id: str

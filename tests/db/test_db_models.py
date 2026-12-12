@@ -33,6 +33,7 @@ from omnigent.db.db_models import (
     SqlUser,
     SqlUserDailyCost,
     SqlWorkflow,
+    Uuid16,
 )
 from omnigent.db.enum_codecs import (
     encode_account_token_kind,
@@ -123,6 +124,24 @@ def _make_item(
         data='{"content": [{"type": "text", "text": "hello"}]}',
         search_text="hello",
     )
+
+
+# ── Uuid16 ──────────────────────────────────────────
+
+
+def test_uuid16_result_processor_returns_bare_hex_for_every_driver_shape() -> None:
+    """Rows are converted by the processor SQLAlchemy calls per value, not by
+    process_result_value, so it must accept every shape a driver returns."""
+    column = Uuid16()
+    convert = column.result_processor(mysql.dialect(), None)
+    raw = bytes(range(16))
+
+    assert convert(raw) == "000102030405060708090a0b0c0d0e0f"
+    assert convert(memoryview(raw)) == "000102030405060708090a0b0c0d0e0f"
+    assert convert("000102030405060708090a0b0c0d0e0f") == "000102030405060708090a0b0c0d0e0f"
+    assert convert(None) is None
+    for stored in (raw, memoryview(raw), raw.hex(), None):
+        assert convert(stored) == column.process_result_value(stored, None)
 
 
 # ── SqlAgent ──────────────────────────────────────────

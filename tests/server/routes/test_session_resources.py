@@ -61,7 +61,11 @@ from omnigent.stores.host_store import HostStore
 from tests._helpers.polling import poll_until_async
 from tests.budgets import budget
 from tests.debug_log_helpers import capture_debug_rows
-from tests.server.helpers import SessionStreamCollector, start_session_stream_collector
+from tests.server.helpers import (
+    SessionStreamCollector,
+    record_calling_threads,
+    start_session_stream_collector,
+)
 from tests.server.routes.test_shell_permission_gate import _StubPermissionStore
 
 
@@ -1068,21 +1072,18 @@ async def test_native_subagent_terminal_boot_failure_wakes_parent(
 
 
 @pytest.mark.asyncio
-async def test_native_subagent_terminal_boot_failure_surfaces_unreachable_runner(
+async def test_native_subagent_terminal_boot_failure_answers_rejected_when_the_wake_cannot_land(
     client: httpx.AsyncClient,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """
-    The parent-wake forward must fail loud if the runner is unreachable.
+    A boot failure answers with its rejected turn even when the parent-wake forward can't land.
 
-    The forward reuses ``_require_external_status_forward``: dropping
-    the failed edge silently would strand the parent waiting forever,
-    so a forward that does not land surfaces a 503 to the caller
-    instead of a misleading 202. Here the terminal-ensure POST fails
-    definitively (so the failure branch runs), and the subsequent
-    status-forward POST raises a transport error (no runner reachable).
-
-    This fails if the forward is best-effort (swallowed) rather than
-    required: the route would return 202 with the parent never woken.
+    The message is already stored as a failed turn when the forward runs, so a 503 would only
+    invite the sender to resend it, and each resend would store it again. Here the
+    terminal-ensure POST fails definitively (so the failure branch runs), and the
+    status-forward POST raises a transport error (no runner reachable). The forward is still
+    attempted, and its failure is logged.
     """
     fake_runner = _FakeRunnerClient(
         responses={
@@ -1134,9 +1135,10 @@ async def test_native_subagent_terminal_boot_failure_surfaces_unreachable_runner
         },
     )
 
-    # 503 RUNNER_UNAVAILABLE: the required parent-wake forward could not
-    # be delivered, so the route must not pretend the message landed.
-    assert resp.status_code == 503, resp.text
+    # The message was consumed into a failed turn, and the answer says so.
+    assert resp.status_code == 202, resp.text
+    assert resp.json()["rejected"] is True
+    assert "wasn't told" in caplog.text
     # The forward was attempted on the child's events endpoint.
     assert (
         fake_runner.post_json_calls[-1][0]
@@ -1603,6 +1605,25 @@ async def test_get_resource_by_id_rejects_non_mapping_runner_json(
 
     assert resp.status_code == 502
     assert resp.json()["detail"] == "runner resource endpoint returned non-object JSON"
+
+
+@pytest.mark.asyncio
+async def test_workspace_git_status_failure_reaches_client_as_detail(
+    client: httpx.AsyncClient,
+) -> None:
+    """The web Changes and diff views read this 502 ``detail`` to explain the failure."""
+    reason = "git status timed out after 30.0s"
+    fake_runner = _FakeRunnerClient(
+        payload={"error": {"code": "git_status_failed", "message": reason}}, status_code=500
+    )
+    set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
+
+    resp = await client.get(
+        "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/environments/default/changes"
+    )
+
+    assert resp.status_code == 502, resp.text
+    assert resp.json() == {"detail": reason}
 
 
 @pytest.fixture
@@ -2561,6 +2582,8 @@ async def file_client(
 @pytest.mark.asyncio
 async def test_upload_and_list_session_files(
     file_client: httpx.AsyncClient,
+    file_store: Any,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """POST + GET /resources/files round-trips through server."""
     resp = await file_client.post(
@@ -2575,24 +2598,42 @@ async def test_upload_and_list_session_files(
     assert body["name"] == "report.txt"
     file_id = body["id"]
 
-    list_resp = await file_client.get(
-        "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/files",
-    )
+    with monkeypatch.context() as mp:
+        calling_threads = record_calling_threads(mp, file_store, "list")
+        list_resp = await file_client.get(
+            "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/files",
+        )
     assert list_resp.status_code == 200
     ids = [f["id"] for f in list_resp.json()["data"]]
     assert file_id in ids
+    assert calling_threads
+    assert threading.get_ident() not in calling_threads
 
 
 @pytest.mark.asyncio
 async def test_get_session_file_validates_ownership(
     file_client: httpx.AsyncClient,
+    file_store: Any,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """GET /resources/files/{id} 404s for wrong session."""
+    """GET /resources/files/{id} returns metadata for the owner and 404s for another session."""
     upload = await file_client.post(
         "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/files",
         files={"file": ("owned.txt", b"data", "text/plain")},
     )
     file_id = upload.json()["id"]
+
+    with monkeypatch.context() as mp:
+        calling_threads = record_calling_threads(mp, file_store, "get")
+        owner_resp = await file_client.get(
+            f"/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/files/{file_id}",
+        )
+    assert owner_resp.status_code == 200, owner_resp.text
+    owner_body = owner_resp.json()
+    assert owner_body["id"] == file_id
+    assert owner_body["name"] == "owned.txt"
+    assert calling_threads
+    assert threading.get_ident() not in calling_threads
 
     resp = await file_client.get(
         f"/v1/sessions/5d29bee4350489d66feafecfebd94a97/resources/files/{file_id}",
@@ -2779,17 +2820,29 @@ def test_ancestor_session_ids_stops_on_parent_cycle(
 async def test_copy_files_from_direct_parent(
     file_client: httpx.AsyncClient,
     file_store: Any,
+    artifact_store: _InMemoryArtifactStore,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A child copies one parent-owned file into its own namespace."""
     parent_file = await _upload_file(
         file_client, "b460374fc8e697b296708f52dc9d8179", "doc.txt", b"parent bytes"
     )
 
-    resp = await file_client.post(
-        "/v1/sessions/405bfe154d5c0e795a2b87021bc897bf/resources/files:copy",
-        json={"source_session_id": "b460374fc8e697b296708f52dc9d8179", "file_ids": [parent_file]},
-    )
+    with monkeypatch.context() as mp:
+        file_store_threads = record_calling_threads(mp, file_store, "get", "create")
+        artifact_store_threads = record_calling_threads(mp, artifact_store, "exists", "get", "put")
+        resp = await file_client.post(
+            "/v1/sessions/405bfe154d5c0e795a2b87021bc897bf/resources/files:copy",
+            json={
+                "source_session_id": "b460374fc8e697b296708f52dc9d8179",
+                "file_ids": [parent_file],
+            },
+        )
     assert resp.status_code == 200, resp.text
+    loop_thread = threading.get_ident()
+    for calling_threads in (file_store_threads, artifact_store_threads):
+        assert calling_threads
+        assert loop_thread not in calling_threads
     body = resp.json()
     assert body["object"] == "session.files.copied"
     assert body["session_id"] == "405bfe154d5c0e795a2b87021bc897bf"
@@ -3254,6 +3307,91 @@ async def test_copy_files_midbatch_write_failure_persists_no_resource_events(
     # No phantom resource event persisted for the rolled-back first file.
     events = [i for i in file_conv_store.appended_items if i.type == "resource_event"]
     assert events == [], f"rolled-back copy must persist no resource events, got {events}"
+
+
+@pytest.mark.asyncio
+async def test_copy_files_cancelled_mid_write_still_publishes_and_persists_events(
+    file_client: httpx.AsyncClient,
+    file_store: Any,
+    artifact_store: _InMemoryArtifactStore,
+    file_conv_store: _ConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A copy cancelled mid-write still finishes its blobs and emits/persists resource events."""
+    from omnigent.entities.conversation import ResourceEventData
+    from omnigent.runtime import session_stream
+
+    parent_id = "b460374fc8e697b296708f52dc9d8179"
+    child_id = "405bfe154d5c0e795a2b87021bc897bf"
+    f1 = await _upload_file(file_client, parent_id, "a.txt", b"aa")
+    f2 = await _upload_file(file_client, parent_id, "b.txt", b"bb")
+    file_conv_store.appended_items.clear()
+
+    writing, release = threading.Event(), threading.Event()
+    published: list[dict[str, Any]] = []
+    real_publish = session_stream.publish
+
+    def recording_publish(session: str, payload: dict[str, Any]) -> None:
+        if session == child_id:
+            published.append(payload)
+        real_publish(session, payload)
+
+    monkeypatch.setattr(session_stream, "publish", recording_publish)
+
+    real_put = artifact_store.put
+    blocked_once = False
+
+    def blocked_put(key: str, data: bytes) -> None:
+        nonlocal blocked_once
+        if not blocked_once:
+            blocked_once = True
+            writing.set()
+            assert release.wait(10), "test never released the destination blob write"
+        real_put(key, data)
+
+    monkeypatch.setattr(artifact_store, "put", blocked_put)
+
+    try:
+        copy_task = asyncio.create_task(
+            file_client.post(
+                f"/v1/sessions/{child_id}/resources/files:copy",
+                json={"source_session_id": parent_id, "file_ids": [f1, f2]},
+            )
+        )
+        assert await asyncio.to_thread(writing.wait, 10)
+        copy_task.cancel()
+        await asyncio.sleep(0.05)
+        # Joined cancellation waits for the copy and its event publication.
+        assert not copy_task.done()
+    finally:
+        release.set()
+
+    with pytest.raises(asyncio.CancelledError):
+        await copy_task
+
+    copied = file_store.list(session_id=child_id).data
+    assert {f.filename for f in copied} == {"a.txt", "b.txt"}
+    copied_ids = {f.id for f in copied}
+    for file_id in copied_ids:
+        assert artifact_store.exists(file_id)
+
+    published_ids = {
+        event["resource"]["id"]
+        for event in published
+        if event.get("type") == "session.resource.created"
+    }
+    assert published_ids == copied_ids
+
+    persisted_events = [
+        item.data
+        for item in file_conv_store.appended_items
+        if item.type == "resource_event" and isinstance(item.data, ResourceEventData)
+    ]
+    assert {
+        event.resource_id
+        for event in persisted_events
+        if event.event_type == "session.resource.created"
+    } == copied_ids
 
 
 @pytest.mark.asyncio
@@ -3880,6 +4018,39 @@ async def test_the_server_vouches_for_its_prs_and_owns_unlinks(
     # Online, an unlink also reaches the runner, so its own list stops reporting the PR.
     await pr_client.delete(f"/v1/sessions/{_PR_SESSION}/pull-requests", params={"url": _FIRST_PR})
     assert runner.post_json_calls[-1][1]["action"] == "remove"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("features", "stamp"),
+    [(None, None), ("", True), ("-github_read_budget", False)],
+    ids=["outside-a-server", "default-on", "off"],
+)
+async def test_the_server_stamps_its_read_budget_on_every_github_request(
+    pr_client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    features: str | None,
+    stamp: bool | None,
+) -> None:
+    from omnigent.server import feature_flags
+
+    if features is not None:
+        flags = feature_flags.resolve_feature_flags({feature_flags.FEATURES_ENV_VAR: features})
+        monkeypatch.setattr(feature_flags, "_serving_feature_flags", lambda: flags)
+    runner = _FakeRunnerClient(payload=_pr_info())
+    set_runner_router(_FakeRunnerRouter(runner))  # type: ignore[arg-type]
+    path = f"/v1/sessions/{_PR_SESSION}/resources/github"
+
+    for read in (path, f"{path}/changes"):
+        assert (await pr_client.get(read)).status_code == 200
+        assert (runner.get_params[-1] or {}).get("github_read_budget") is stamp
+
+    # A write's stamp also goes in the runner's query, where the runner reads it.
+    labels = {"pr_url": _FIRST_PR, "add": ["bug"], "remove": []}
+    await pr_client.post(f"{path}/prs", json={"url": _FIRST_PR, "action": "attach"})
+    assert (await pr_client.post(f"{path}/labels", json=labels)).status_code == 200
+    expected = "" if stamp is None else f"?github_read_budget={str(stamp).lower()}"
+    assert runner.post_json_calls[-1][0] == f"{path}/labels{expected}"
 
 
 def _association_reply(selected: str | None = None) -> dict[str, object]:
@@ -5854,6 +6025,50 @@ async def test_filesystem_edit_proxies_to_runner(
             "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/environments/default/filesystem/hello.txt",
         ),
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["PUT", "PATCH"])
+@pytest.mark.parametrize(
+    ("body", "detail"),
+    [
+        (b"", "Request body must be a JSON object: Expecting value"),
+        (b"not json", "Request body must be a JSON object: Expecting value"),
+        (b"\xc3\x28", "Request body must be a JSON object: 'utf-8' codec can't decode"),
+        (b"[" * 100_000 + b"]" * 100_000, "Request body must be a JSON object: maximum"),
+        (b"null", "Request body must be a JSON object."),
+        (b"[]", "Request body must be a JSON object."),
+        (b'"text"', "Request body must be a JSON object."),
+        (b"123", "Request body must be a JSON object."),
+    ],
+    ids=[
+        "empty",
+        "not_json",
+        "invalid_utf8",
+        "too_deep",
+        "null",
+        "empty_list",
+        "string",
+        "number",
+    ],
+)
+async def test_file_write_and_edit_refuse_a_body_that_is_not_a_json_object(
+    client: httpx.AsyncClient, method: str, body: bytes, detail: str
+) -> None:
+    """A write or edit whose body isn't a JSON object gets a 400 and never reaches the runner."""
+    fake_runner = _FakeRunnerClient(payload=_fs_edit_payload())
+    set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
+
+    resp = await client.request(
+        method,
+        "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/environments/default/filesystem/hello.txt",
+        content=body,
+        headers={"content-type": "application/json"},
+    )
+
+    assert resp.status_code == 400, resp.text
+    assert resp.json()["detail"].startswith(detail), resp.text
+    assert fake_runner.calls == []
 
 
 @pytest.mark.asyncio
@@ -12892,9 +13107,18 @@ _SHELL_PATH = f"/v1/sessions/{_SHELL_SESSION}/resources/terminals/terminal_bash_
 _TERMINAL_NOT_FOUND = {"error": {"code": "not_found", "message": "Terminal not found"}}
 
 
+@pytest.fixture
+def _generous_shell_proxy_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep a CI pause from turning a non-timeout shell test into a timeout 502."""
+    from omnigent.server.routes.sessions import routes_resources
+
+    monkeypatch.setattr(routes_resources, "_SHELL_PROXY_TIMEOUT_S", 30.0)
+
+
 @pytest.mark.asyncio
 async def test_terminal_shell_rebuilds_the_runners_answer_from_expected_fields(
     client: httpx.AsyncClient,
+    _generous_shell_proxy_timeout: None,
 ) -> None:
     """Extra fields are dropped and the name is cleaned again before it reaches the client."""
     fake_runner = _FakeRunnerClient(
@@ -12957,7 +13181,10 @@ async def test_terminal_shell_validates_the_terminal_id_before_calling_the_runne
     ids=["runner miss with detail", "runner miss", "unknown session"],
 )
 async def test_terminal_shell_answers_every_miss_with_the_same_404(
-    client: httpx.AsyncClient, path: str, runner_body: dict[str, Any] | None
+    client: httpx.AsyncClient,
+    path: str,
+    runner_body: dict[str, Any] | None,
+    _generous_shell_proxy_timeout: None,
 ) -> None:
     responses = {path: (404, runner_body)} if runner_body is not None else None
     fake_runner = _FakeRunnerClient(responses=responses)
@@ -13003,12 +13230,8 @@ async def test_terminal_shell_turns_runner_failures_into_fixed_messages(
     runner: _FakeRunnerClient,
     status: int,
     body: str,
-    monkeypatch: pytest.MonkeyPatch,
+    _generous_shell_proxy_timeout: None,
 ) -> None:
-    from omnigent.server.routes.sessions import routes_resources
-
-    # A CI pause must not turn a mapped error into a timeout 502; that path has its own test.
-    monkeypatch.setattr(routes_resources, "_SHELL_PROXY_TIMEOUT_S", 30.0)
     set_runner_router(_FakeRunnerRouter(runner))  # type: ignore[arg-type]
 
     resp = await client.get(_SHELL_PATH)
@@ -13063,7 +13286,9 @@ class _UnroutableRunnerRouter(_FakeRunnerRouter):
 
 @pytest.mark.asyncio
 async def test_terminal_shell_keeps_the_wrong_replica_signal_for_the_client_to_resend(
-    app: FastAPI, client: httpx.AsyncClient
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    _generous_shell_proxy_timeout: None,
 ) -> None:
     from omnigent.errors import WrongReplicaError
 
@@ -13091,6 +13316,7 @@ async def test_terminal_shell_keeps_the_wrong_replica_signal_for_the_client_to_r
 @pytest.mark.asyncio
 async def test_terminal_shell_tells_an_offline_runner_from_an_older_one(
     client: httpx.AsyncClient,
+    _generous_shell_proxy_timeout: None,
 ) -> None:
     offline = OmnigentError("runner 'laptop' is offline", code=ErrorCode.RUNNER_UNAVAILABLE)
     set_runner_router(_UnroutableRunnerRouter(offline))  # type: ignore[arg-type]
@@ -13109,6 +13335,7 @@ async def test_terminal_shell_tells_an_offline_runner_from_an_older_one(
 @pytest.mark.asyncio
 async def test_terminal_shell_answers_a_malformed_runner_error_with_the_fixed_502(
     client: httpx.AsyncClient,
+    _generous_shell_proxy_timeout: None,
 ) -> None:
     runner = _FakeRunnerClient(status_code=500, payload={"error": "ps failed at pid 900"})
     set_runner_router(_FakeRunnerRouter(runner))  # type: ignore[arg-type]
@@ -13126,7 +13353,10 @@ async def test_terminal_shell_answers_a_malformed_runner_error_with_the_fixed_50
     ids=["no access", "read only", "edit", "owner"],
 )
 async def test_terminal_shell_needs_the_access_that_closing_the_terminal_needs(
-    runner_globals_reset: None, level: int | None, status: int
+    runner_globals_reset: None,
+    level: int | None,
+    status: int,
+    _generous_shell_proxy_timeout: None,
 ) -> None:
     del runner_globals_reset
     permissions = _StubPermissionStore()
@@ -13147,3 +13377,184 @@ async def test_terminal_shell_needs_the_access_that_closing_the_terminal_needs(
     assert resp.status_code == status, resp.text
     # A caller who can't close the terminal never reaches the runner.
     assert bool(runner.calls) == (status == 200)
+
+
+_RUNNER_REFUSAL = "Path '/srv/cache/execroot' is outside this session's reach"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("runner_status", "runner_code", "level", "status", "detail"),
+    [
+        # The owner sees the runner's own reason, naming the owner's paths.
+        (403, "path_unreachable", LEVEL_OWNER, 403, _RUNNER_REFUSAL),
+        # Anyone else sees the refusal, not where the folder leads.
+        (
+            403,
+            "path_unreachable",
+            LEVEL_EDIT,
+            403,
+            "This folder is outside what this session can open.",
+        ),
+        (400, "invalid_path", LEVEL_EDIT, 400, "This path leads outside the session's workspace."),
+        (403, "permission_denied", LEVEL_EDIT, 403, "This path can't be opened in this session."),
+        # Only the exact status and code pair is relayed; anything else is still a gateway failure.
+        (403, "unrecognized_refusal", LEVEL_OWNER, 502, _RUNNER_REFUSAL),
+        (500, "path_unreachable", LEVEL_OWNER, 502, _RUNNER_REFUSAL),
+    ],
+)
+async def test_folder_listing_relays_the_runners_filesystem_refusals(
+    runner_globals_reset: None,
+    caplog: pytest.LogCaptureFixture,
+    runner_status: int,
+    runner_code: str,
+    level: int,
+    status: int,
+    detail: str,
+) -> None:
+    del runner_globals_reset
+    session_id = "79b22ebd2309e48fdeb450c65611d51b"
+    permissions = _StubPermissionStore()
+    permissions.add_grant("alice@example.com", session_id, level)
+    listing = f"/v1/sessions/{session_id}/resources/environments/default/filesystem/bazel-out"
+    refusal = (runner_status, {"error": {"code": runner_code, "message": _RUNNER_REFUSAL}})
+    # The owner's listing may follow outward links; the runner answers either form the same way.
+    fake_runner = _FakeRunnerClient(
+        responses={
+            f"{listing}?limit=1000&order=asc": refusal,
+            f"{listing}?limit=1000&order=asc&scope=reach": refusal,
+        }
+    )
+    set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
+    app = _sessions_app(
+        _ConversationStore(),
+        auth_provider=UnifiedAuthProvider(source="header", local_single_user=False),
+        permission_store=permissions,
+    )
+    with caplog.at_level(logging.WARNING):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://server"
+        ) as client:
+            resp = await client.get(
+                listing,
+                params={"limit": "1000", "order": "asc"},
+                headers={"X-Forwarded-Email": "alice@example.com"},
+            )
+
+    assert resp.status_code == status, resp.text
+    assert resp.json() == {"detail": detail}
+    # Only an answer reported as 502 is recorded; a relayed refusal isn't a failure.
+    logged = [
+        record
+        for record in caplog.records
+        if getattr(record, "event_name", None) == "runner_resource_read_failed"
+    ]
+    assert len(logged) == (1 if status == 502 else 0)
+
+
+@pytest.mark.asyncio
+async def test_routes_that_do_not_opt_in_still_report_a_runner_refusal_as_502(
+    runner_globals_reset: None,
+) -> None:
+    """Only the folder listing relays the runner's refusals; other proxied reads keep their 502."""
+    del runner_globals_reset
+    session_id = "79b22ebd2309e48fdeb450c65611d51b"
+    permissions = _StubPermissionStore()
+    permissions.add_grant("alice@example.com", session_id, LEVEL_OWNER)
+    refusal = {"error": {"code": "path_unreachable", "message": _RUNNER_REFUSAL}}
+    set_runner_router(_FakeRunnerRouter(_FakeRunnerClient(payload=refusal, status_code=403)))  # type: ignore[arg-type]
+    app = _sessions_app(
+        _ConversationStore(),
+        auth_provider=UnifiedAuthProvider(source="header", local_single_user=False),
+        permission_store=permissions,
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://server"
+    ) as client:
+        resp = await client.get(
+            f"/v1/sessions/{session_id}/resources/environments/default/changes",
+            headers={"X-Forwarded-Email": "alice@example.com"},
+        )
+
+    assert resp.status_code == 502, resp.text
+    assert resp.json() == {"detail": _RUNNER_REFUSAL}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("runner_status", "runner_body", "logged_code"),
+    [
+        (
+            500,
+            {"error": {"code": "git_status_failed", "message": _RUNNER_REFUSAL}},
+            "git_status_failed",
+        ),
+        (500, "Internal Server Error", "non-JSON"),
+        (422, {"detail": [{"loc": ["query", "limit"], "msg": _RUNNER_REFUSAL}]}, "untyped"),
+        (500, {"error": {"code": "Path /srv/cache", "message": _RUNNER_REFUSAL}}, "unrecognized"),
+        # No runner answered: none was found, or the request to it failed.
+        (0, None, "no_runner"),
+        (0, httpx.ConnectError(f"runner at {_RUNNER_REFUSAL} is offline"), "transport"),
+    ],
+)
+async def test_folder_listing_logs_each_runner_answer_it_turns_into_502(
+    runner_globals_reset: None,
+    caplog: pytest.LogCaptureFixture,
+    runner_status: int,
+    runner_body: dict[str, Any] | str | Exception | None,
+    logged_code: str,
+) -> None:
+    """Each 502 records the runner's status and error code, and nothing naming the path."""
+    del runner_globals_reset
+    session_id = "79b22ebd2309e48fdeb450c65611d51b"
+    permissions = _StubPermissionStore()
+    permissions.add_grant("alice@example.com", session_id, LEVEL_OWNER)
+    listing = f"/v1/sessions/{session_id}/resources/environments/default/filesystem/bazel-out"
+    runner_url = f"{listing}?limit=1000&order=asc&scope=reach"
+    fake_runner: _FakeRunnerClient | None
+    if isinstance(runner_body, str):
+        fake_runner = _FakeRunnerClient(
+            text_responses={
+                runner_url: (runner_status, runner_body, {"content-type": "text/plain"})
+            }
+        )
+    elif isinstance(runner_body, Exception):
+        fake_runner = _FakeRunnerClient(exc=runner_body)
+    elif runner_body is None:
+        fake_runner = None  # the router finds no runner client
+    else:
+        fake_runner = _FakeRunnerClient(responses={runner_url: (runner_status, runner_body)})
+    set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
+    app = _sessions_app(
+        _ConversationStore(),
+        auth_provider=UnifiedAuthProvider(source="header", local_single_user=False),
+        permission_store=permissions,
+    )
+    with caplog.at_level(logging.WARNING):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://server"
+        ) as client:
+            resp = await client.get(
+                listing,
+                params={"limit": "1000", "order": "asc"},
+                headers={"X-Forwarded-Email": "alice@example.com"},
+            )
+
+    assert resp.status_code == 502, resp.text
+    if fake_runner is not None:
+        assert fake_runner.calls, "the listing must reach the runner"
+    logged = [
+        record
+        for record in caplog.records
+        if getattr(record, "event_name", None) == "runner_resource_read_failed"
+    ]
+    assert len(logged) == 1
+    record = logged[0]
+    expected: dict[str, object] = {"http_status": runner_status, "runner_error_code": logged_code}
+    if logged_code == "transport":
+        expected["transport_error"] = "ConnectError"
+    assert record.attributes == expected
+    assert getattr(record, "session_id", None) == session_id
+    for private in ("bazel-out", "/srv/cache", _RUNNER_REFUSAL):
+        assert private not in record.getMessage()
+        assert private not in str(record.attributes)

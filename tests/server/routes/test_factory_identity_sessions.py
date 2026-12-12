@@ -3161,6 +3161,7 @@ async def test_session_create_never_replaces_an_identitys_live_session(
         (False, "history"),
         (True, "history"),
         (False, "input"),
+        (False, "input-after-connect"),
         (False, "winner-failure"),
         (False, "identity"),
         (False, "identity-success"),
@@ -3174,6 +3175,7 @@ async def test_session_create_never_replaces_an_identitys_live_session(
         "deleted",
         "archived",
         "durable-input",
+        "durable-input-after-pass",
         "winner-failure",
         "identity-result",
         "identity-committed",
@@ -3484,7 +3486,7 @@ async def test_two_servers_racing_to_start_an_identity_keep_one_session(
         monkeypatch.setattr(SqlAlchemyConversationStore, "delete_conversation", refuse_delete)
     common = {"project_id": project_id, "project_identity_id": identity_id}
     losing_body = {**common, "initial_items": [_message("From the second")]}
-    if race_kind == "input":
+    if race_kind in {"input", "input-after-connect"}:
         from omnigent.server.startup_inputs import ManagedStartupInputs
 
         app = second._transport.app
@@ -3559,7 +3561,8 @@ async def test_two_servers_racing_to_start_an_identity_keep_one_session(
         if race_kind == "history"
         else ["From the first server"]
     )
-    if race_kind == "input":
+    if race_kind in {"input", "input-after-connect"}:
+        from omnigent.db.query_context import current_query_name
         from omnigent.server.startup_inputs import initial_input_id
         from tests._helpers.polling import poll_until_async
 
@@ -3581,18 +3584,39 @@ async def test_two_servers_racing_to_start_an_identity_keep_one_session(
         inputs.dispatch = dispatch
         monkeypatch.setattr(app.state, "tunnel_registry", {"race-runner": object()})
         scanned = threading.Event()
-        list_bound = conversations.list_conversations_by_runner_id
 
-        def observe_scan(*args, **kwargs):
-            rows = list_bound(*args, **kwargs)
-            scanned.set()
-            return rows
+        def observe_scan(_connection, _cursor, statement, *_args):
+            if (current_query_name() or "").rsplit(".", 1)[
+                -1
+            ] == "list_runner_session_statuses" and statement.lstrip().upper().startswith(
+                "SELECT"
+            ):
+                scanned.set()
 
-        monkeypatch.setattr(conversations, "list_conversations_by_runner_id", observe_scan)
+        sa.event.listen(conversations._engine, "after_cursor_execute", observe_scan)
         try:
+            late_bind = race_kind == "input-after-connect"
+            if not late_bind:
+                # Recovery makes one pass per runner connection, so the session is bound
+                # before its runner connects, as a launch does.
+                conversations.set_runner_id(winner, "race-runner")
             inputs.runner_changed(app, "race-runner")
             assert await asyncio.to_thread(scanned.wait, 5)
-            conversations.set_runner_id(winner, "race-runner")
+            if late_bind:
+                # Binding an already-connected runner does not wake the saved-input queue.
+                await poll_until_async(lambda: not inputs._runner_workers, timeout_s=5)
+                conversations.set_runner_id(winner, "race-runner")
+                with pytest.raises(TimeoutError):
+                    async with asyncio.timeout(6):
+                        await poll_until_async(lambda: bool(sent), timeout_s=10)
+                assert sent == []
+                assert [item.id for item in conversations.list_pending_inputs(winner)] == [
+                    pending.id
+                ]
+                app.state.tunnel_registry["race-runner"] = object()
+                scanned.clear()
+                inputs.runner_changed(app, "race-runner")
+                assert await asyncio.to_thread(scanned.wait, 5)
             await poll_until_async(
                 lambda: sent == ["From the second"] and not inputs._drains,
                 timeout_s=10,
@@ -3600,6 +3624,7 @@ async def test_two_servers_racing_to_start_an_identity_keep_one_session(
             )
         finally:
             await inputs.shutdown()
+            sa.event.remove(conversations._engine, "after_cursor_execute", observe_scan)
         assert sent == ["From the second"]
         assert conversations.list_pending_inputs(winner) == []
 
@@ -4676,7 +4701,7 @@ async def test_role_sessions_stay_in_their_project_on_single_family_and_bulk_mov
         moved = await move(off, solo_role, other_id)
     assert moved.status_code == 200, moved.text
     # An exact real-route SQL budget: the off path reads no session owner.
-    assert len(statements) == 87, statements
+    assert len(statements) == 72, statements
     unfiled = await move(off, plain, "")
     assert unfiled.status_code == 200, unfiled.text
     assert {m.project_id for m in conversations.get_session_family(plain)} == {None}

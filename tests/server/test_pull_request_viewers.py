@@ -196,3 +196,12 @@ def test_anyone_else_reads_the_overviews_comments_without_the_accounts_rights(
 def test_an_overview_without_comments_keeps_its_pr_as_it_was(pr: object) -> None:
     shown = info_for_viewer({"object": "session.github.info", "pr": pr}, PullRequestViewer.VIEWER)
     assert shown["pr"] == pr
+
+
+@pytest.mark.parametrize("viewer", list(PullRequestViewer))
+def test_every_reader_gets_the_hosts_pr_read_outcome_as_sent(viewer: PullRequestViewer) -> None:
+    info = {**_info(), "pr": None, "pr_read": "failed", "pr_read_reason": "not_found"}
+
+    shown = info_for_viewer(info, viewer)
+
+    assert (shown["pr_read"], shown["pr_read_reason"]) == ("failed", "not_found")
