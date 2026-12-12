@@ -532,3 +532,34 @@ def test_an_entry_filled_after_a_subtree_drop_is_served() -> None:
     assert cache.get((SPACE, "shared", "cards", "f", "a.json")) is _MISS
     cache.put((SPACE, "shared", "cards", "f", "a.json"), {"v": 2}, cache.epoch(SPACE))
     assert cache.get((SPACE, "shared", "cards", "f", "a.json")) == {"v": 2}
+
+
+def test_a_submission_failure_settles_every_caller_and_runs_the_submitted_ones() -> None:
+    import concurrent.futures
+
+    from omnigent.stores.space_store.group_commit import _Slot
+
+    commit = GroupCommit(workers=2)
+
+    class FailingAfterOne:
+        def __init__(self) -> None:
+            self.submitted = 0
+
+        def submit(self, function, slot):  # type: ignore[no-untyped-def]
+            if self.submitted == 1:
+                raise RuntimeError("no thread could be started")
+            self.submitted += 1
+            function(slot)
+            done: concurrent.futures.Future[None] = concurrent.futures.Future()
+            done.set_result(None)
+            return done
+
+    failing = FailingAfterOne()
+    commit._executor = lambda: failing  # type: ignore[method-assign]
+    slots = [_Slot(lambda: 1), _Slot(lambda: 2), _Slot(lambda: 3)]
+
+    commit._execute(slots)
+
+    assert all(slot.done.is_set() for slot in slots)
+    assert slots[0].result == 1
+    assert isinstance(slots[1].error, RuntimeError) and isinstance(slots[2].error, RuntimeError)

@@ -835,3 +835,45 @@ async def test_a_multi_process_owner_without_an_epoch_never_serves_a_cached_valu
         fetched = await a.post(base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE))
 
     assert fetched.json()["result"]["value"] == {"title": "v2"}
+
+
+async def test_a_repair_by_another_replica_does_not_leave_the_owner_on_a_stale_settings_head(
+    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The owner's rename commits the record and fails its settings write. Another replica's
+    # list repairs the settings; the owner's next rename must then succeed, not conflict on a
+    # stale cached head.
+    from omnigent.stores.space_store import local as local_module
+
+    original_create = local_module.LocalSpaceFiles.create_json
+    armed = {"on": False}
+
+    def fail_one_settings_write(self, path, value):  # type: ignore[no-untyped-def]
+        if armed["on"] and "settings" in path:
+            armed["on"] = False
+            raise OSError("settings write failed")
+        return original_create(self, path, value)
+
+    monkeypatch.setattr(local_module.LocalSpaceFiles, "create_json", fail_one_settings_write)
+    owner_app = _app(stores, tmp_path / "owner", features="spaces,space_owner_cache")
+    other_app = _app(stores, tmp_path / "other", features="spaces")
+    async with (
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=owner_app), base_url="http://test"
+        ) as owner,
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=other_app), base_url="http://test"
+        ) as other,
+    ):
+        space = await _published(owner)
+        base = f"/v1/spaces/{space['id']}"
+        assert (await owner.get(base, headers=_as(ALICE))).status_code == 200
+
+        armed["on"] = True
+        with pytest.raises(OSError):
+            await owner.patch(base, json={"name": "Beta"}, headers=_as(ALICE))
+        assert (await other.get("/v1/spaces", headers=_as(ALICE))).status_code == 200
+
+        renamed = await owner.patch(base, json={"name": "Gamma"}, headers=_as(ALICE))
+        assert renamed.status_code == 200, renamed.text
+        assert renamed.json()["name"] == "Gamma"

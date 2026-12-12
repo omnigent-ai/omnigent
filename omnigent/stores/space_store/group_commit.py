@@ -14,7 +14,7 @@ from __future__ import annotations
 import threading
 import time
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from typing import Any, TypeVar
 
 __all__ = ["GroupCommit"]
@@ -94,7 +94,18 @@ class GroupCommit:
         if len(batch) == 1:
             _run_slot(batch[0])
             return
-        list(self._executor().map(_run_slot, batch))
+        futures = []
+        try:
+            executor = self._executor()
+            for slot in batch:
+                futures.append(executor.submit(_run_slot, slot))
+        except Exception as error:  # noqa: BLE001 - every caller in the batch hears of it
+            # Submission failed part way: the callers never submitted get this error, and the
+            # submitted ones are waited for below, so no caller is left waiting.
+            for slot in batch[len(futures) :]:
+                slot.error = error
+                slot.done.set()
+        wait(futures)
 
     def _executor(self) -> ThreadPoolExecutor:
         with self._pool_lock:
