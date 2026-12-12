@@ -12167,19 +12167,24 @@ _SPEC_PERMISSION_KEYS = ("permission_mode", "exec_mode", "yolo")
 
 def _session_live_permission_mode(conv: Conversation) -> tuple[str, str] | None:
     """
-    The harness and permission mode a Claude Code session is running in now.
+    The harness and permission mode a Claude Code or Codex session is running in now.
 
-    The mode label tracks switches made after launch, so it wins over the launch
-    flags it may have replaced. Other harnesses, Codex included, report nothing:
-    their recorded mode can go stale or be left to config, so it isn't passed on.
+    Claude Code's mode label tracks switches made after launch, so it wins over the
+    launch flags it may have replaced. Codex's reported preset counts only while its
+    launch settings agree with it. Other harnesses report nothing: their recorded
+    mode can go stale or be left to config, so it isn't passed on.
 
     :param conv: The session row, e.g. a sub-agent's parent.
     :returns: ``(harness, mode)``, e.g. ``("claude-native", "auto")``, or ``None``
-        when the session isn't a Claude Code session with a known mode.
+        when the session isn't a Claude Code or Codex session with a known mode.
     """
     from omnigent.harnesses.claude_native.bridge import claude_launch_permission_mode
+    from omnigent.server.scheduled.harness_settings import codex_confirmed_permission_mode
 
     native_agent = _native_coding_agent_for_session(conv)
+    if native_agent is not None and native_agent.harness == _CODEX_NATIVE_HARNESS:
+        codex_mode = codex_confirmed_permission_mode(conv)
+        return (_CODEX_NATIVE_HARNESS, codex_mode) if codex_mode else None
     if native_agent is None or native_agent.harness != _CLAUDE_NATIVE_HARNESS:
         return None
     mode = conv.labels.get(_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY)

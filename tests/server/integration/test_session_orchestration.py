@@ -3035,6 +3035,12 @@ async def test_a_worker_whose_spec_cannot_be_read_keeps_its_agent_default(
 
 
 _CLAUDE_AUTO_PARENT = ("claude-native", {"omnigent.claude_native.permission_mode": "auto"}, None)
+# Approve for me as the Codex forwarder records it: the reported preset, plus its reviewer.
+_CODEX_APPROVE_PARENT = (
+    "codex-native",
+    {"omnigent.codex_native.approval_mode": "approve-for-me"},
+    ["-c", 'approvals_reviewer="auto_review"'],
+)
 
 
 def _set_native_parent(db_uri, session_id, parent) -> None:
@@ -3066,6 +3072,14 @@ def _set_native_parent(db_uri, session_id, parent) -> None:
             {},
             ["--permission-mode", "auto"],
             id="claude-auto-to-claude",
+        ),
+        pytest.param(
+            _CODEX_APPROVE_PARENT,
+            "codex-native",
+            {},
+            {},
+            PERMISSION_LAUNCH_ARGS["codex-native"]["approve-for-me"],
+            id="codex-approve-to-codex",
         ),
         pytest.param(
             _CLAUDE_AUTO_PARENT,

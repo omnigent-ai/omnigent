@@ -35,6 +35,7 @@ from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
 from omnigent.server.routes._sessions.helpers import _inherited_parent_permission_launch_args
 from omnigent.server.routes.sessions import _derive_terminal_launch_args_from_spec
 from omnigent.spec.types import AgentSpec, ExecutorSpec
+from omnigent.stores.conversation_store import CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY
 
 
 def _spec_with_config(config: dict[str, object]) -> AgentSpec:
@@ -442,19 +443,126 @@ def test_codex_native_unsupported_permission_mode_keeps_existing_behavior(
 
 
 _CLAUDE_MODE_LABEL = "omnigent.claude_native.permission_mode"
+_CODEX_APPROVE_FOR_ME = {"omnigent.codex_native.approval_mode": "approve-for-me"}
+_CODEX_ASK_FOR_APPROVAL = {"omnigent.codex_native.approval_mode": "ask-for-approval"}
+_CODEX_APPROVE_ARGS = PERMISSION_LAUNCH_ARGS["codex-native"]["approve-for-me"]
 
 
 @pytest.mark.parametrize(
     ("parent_harness", "parent_labels", "parent_launch_args", "child_harness", "expected"),
     [
-        # A Codex parent's recorded mode can go stale, so it passes nothing on.
         pytest.param(
             "codex-native",
-            {"omnigent.codex_native.approval_mode": "approve-for-me"},
-            PERMISSION_LAUNCH_ARGS["codex-native"]["approve-for-me"],
+            _CODEX_APPROVE_FOR_ME,
+            _CODEX_APPROVE_ARGS,
+            "claude-native",
+            ["--permission-mode", "auto"],
+            id="codex-approve-for-me-to-claude",
+        ),
+        # Codex reports workspace-write with on-request as the reviewer alone.
+        # A picker switch is reported before Codex rewrites any launch settings.
+        pytest.param(
+            "codex-native",
+            _CODEX_APPROVE_FOR_ME,
+            None,
+            "codex-native",
+            _CODEX_APPROVE_ARGS,
+            id="codex-switch-from-default-launch",
+        ),
+        pytest.param(
+            "codex-native",
+            _CODEX_APPROVE_FOR_ME,
+            ["-c", 'approvals_reviewer="auto_review"'],
+            "codex-native",
+            _CODEX_APPROVE_ARGS,
+            id="codex-reviewer-only-settings",
+        ),
+        pytest.param(
+            "codex-native",
+            _CODEX_APPROVE_FOR_ME,
+            [
+                "-c",
+                'default_permissions=":workspace"',
+                "-c",
+                'approval_policy="on-request"',
+                "-c",
+                'approvals_reviewer="auto_review"',
+            ],
+            "codex-native",
+            _CODEX_APPROVE_ARGS,
+            id="codex-workspace-profile",
+        ),
+        pytest.param(
+            "codex-native",
+            _CODEX_ASK_FOR_APPROVAL,
+            ["-c", 'approvals_reviewer="user"'],
+            "codex-native",
+            PERMISSION_LAUNCH_ARGS["codex-native"]["ask-for-approval"],
+            id="codex-ask-for-approval",
+        ),
+        pytest.param(
+            "codex-native",
+            {},
+            _CODEX_APPROVE_ARGS,
+            "codex-native",
+            _CODEX_APPROVE_ARGS,
+            id="codex-launch-args-before-report",
+        ),
+        # The reported preset stays put when Codex switches to settings matching none.
+        pytest.param(
+            "codex-native",
+            _CODEX_APPROVE_FOR_ME,
+            [
+                "-c",
+                'default_permissions="locked-down"',
+                "-c",
+                'approval_policy="on-request"',
+                "-c",
+                'approvals_reviewer="auto_review"',
+            ],
             "claude-native",
             None,
-            id="codex-parent-passes-nothing",
+            id="codex-stale-report-after-custom-profile",
+        ),
+        pytest.param(
+            "codex-native",
+            _CODEX_APPROVE_FOR_ME,
+            ["--sandbox", "workspace-write", "--ask-for-approval", "untrusted"],
+            "codex-native",
+            None,
+            id="codex-stale-report-after-policy-switch",
+        ),
+        pytest.param(
+            "codex-native",
+            _CODEX_ASK_FOR_APPROVAL,
+            _CODEX_APPROVE_ARGS,
+            "codex-native",
+            None,
+            id="codex-report-disagrees-with-launch-args",
+        ),
+        pytest.param(
+            "codex-native",
+            _CODEX_APPROVE_FOR_ME,
+            ["--profile", "strict"],
+            "codex-native",
+            None,
+            id="codex-file-profile",
+        ),
+        pytest.param(
+            "codex-native",
+            {**_CODEX_APPROVE_FOR_ME, CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY: "1"},
+            [],
+            "claude-native",
+            None,
+            id="codex-bypass-sandbox",
+        ),
+        pytest.param(
+            "codex-native",
+            _CODEX_APPROVE_FOR_ME,
+            ["-c", 'approvals_reviewer="user"', "--", "--approve-for-me"],
+            "codex-native",
+            None,
+            id="codex-prompt-text-is-not-a-setting",
         ),
         # The launch flags stand in until the parent's runtime reports its mode.
         pytest.param(
@@ -491,7 +599,7 @@ def test_sub_agent_inherits_its_parents_current_permission_mode(
     child_harness: str,
     expected: list[str] | None,
 ) -> None:
-    """A child with no mode of its own starts in its Claude Code parent's current mode."""
+    """A child with no mode of its own starts in its Claude Code or Codex parent's current mode."""
     wrapper = native_coding_agent_for_harness(parent_harness).wrapper_label
     parent = Conversation(
         id="parent",
