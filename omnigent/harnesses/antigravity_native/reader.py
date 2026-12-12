@@ -196,6 +196,7 @@ _STATUS_IDLE = "idle"
 # while working AND for the whole time a permission gate is parked (75s observed),
 # so IDLE never means "waiting for the human".
 _CASCADE_RUN_STATUS_IDLE = "CASCADE_RUN_STATUS_IDLE"
+_EXECUTOR_USER_CANCELED = "EXECUTOR_TERMINATION_REASON_USER_CANCELED"
 # Consecutive idle observations required before the backstop closes a turn. One
 # reading can catch the gap between delivering a turn and agy starting it.
 _QUIESCENT_TICKS_TO_CLOSE = 2
@@ -1060,6 +1061,7 @@ async def _watch_for_rotation(
     skip_cascade_ids: frozenset[str],
     on_rotation: Callable[[str], None],
     on_quiescent: Callable[[], Awaitable[None]] | None = None,
+    retry_quiescence: Callable[[], bool] | None = None,
 ) -> None:
     """
     Poll ``GetAllCascadeTrajectories`` for a ``/clear`` rotation, then signal once.
@@ -1096,12 +1098,13 @@ async def _watch_for_rotation(
     :param skip_cascade_ids: Cascade ids a prior rotation attempt failed to bind;
         never re-signalled.
     :param on_rotation: Called once with the detected new cascade id.
-    :param on_quiescent: Optional turn-close BACKSTOP, awaited once the bound
+    :param on_quiescent: Optional turn-close BACKSTOP, awaited after the bound
         cascade has reported idle on :data:`_QUIESCENT_TICKS_TO_CLOSE`
         consecutive ticks. Unlike ``on_rotation`` this does NOT end the detector:
         a session can go idle and busy again many times over its life. It exists
         so a turn the step-based close missed cannot strand the session forever —
         the cost of a miss becomes one interval, not a permanent hang.
+    :param retry_quiescence: Whether to retry the backstop on subsequent idle ticks.
     :returns: None.
     """
     idle_ticks = 0
@@ -1122,6 +1125,7 @@ async def _watch_for_rotation(
                 port,
                 exc,
             )
+            idle_ticks = 0
             continue
         except (httpx.HTTPError, ValueError) as exc:
             _logger.warning(
@@ -1131,14 +1135,20 @@ async def _watch_for_rotation(
                 port,
                 exc,
             )
+            idle_ticks = 0
             continue
         summaries = body.get("trajectorySummaries")
         if not isinstance(summaries, dict):
+            idle_ticks = 0
             continue
         if on_quiescent is not None:
             if _cascade_is_idle(summaries, bound_cascade_id):
                 idle_ticks += 1
-                if idle_ticks == _QUIESCENT_TICKS_TO_CLOSE:
+                if idle_ticks == _QUIESCENT_TICKS_TO_CLOSE or (
+                    idle_ticks > _QUIESCENT_TICKS_TO_CLOSE
+                    and retry_quiescence is not None
+                    and retry_quiescence()
+                ):
                     await on_quiescent()
             else:
                 idle_ticks = 0
@@ -1267,6 +1277,7 @@ async def supervise_reader(
     # cooperative ``stop`` re-check cannot. One-shot per supervise_reader run; the
     # caller rebinds with a fresh detector.
     rotation_holder: list[str] = []
+    polling = False
 
     # The reader body runs as a cancellable task (created below) so a detected
     # rotation can interrupt a stream blocked inside ``aiter_bytes`` — a plain
@@ -1292,8 +1303,30 @@ async def supervise_reader(
         # and Omnigent still believes a turn is open — i.e. the close was missed.
         # Reconciliation rather than edge detection, so a missed/unknown/reordered
         # step costs one detector interval instead of stranding the session.
-        # Goal closure belongs to the body, which drains the final snapshot.
-        if not state.turn_active or state.goal_turn is not None:
+        if not state.turn_active:
+            return
+        if (goal_turn := state.goal_turn) is not None:
+            # A connected stream can miss its idle frame. Recheck after taking
+            # the lock so an observation from an earlier turn cannot close it.
+            async with state.steps_lock:
+                if polling or not state.turn_active or state.goal_turn != goal_turn:
+                    return
+                try:
+                    await _drain_idle_goal(
+                        port=port,
+                        cascade_id=cascade_id,
+                        client=client,
+                        session_id=session_id,
+                        state=state,
+                        on_pending_interaction=on_pending_interaction,
+                    )
+                except (
+                    httpx.HTTPError,
+                    ValueError,
+                    AntigravityRpcError,
+                    _GoalDeliveryError,
+                ) as exc:
+                    _logger.warning("agy goal reconciliation failed; retrying: %r", exc)
             return
         state.turn_active = False
         _logger.info(
@@ -1312,6 +1345,7 @@ async def supervise_reader(
         return should_stop() or bool(rotation_holder)
 
     async def _run_body() -> None:
+        nonlocal polling
         # STREAM-primary (Task T-D): consume the connect server-stream for live
         # ``output_text_delta`` typing parity. On a stream error (transport
         # ``httpx.HTTPError`` or a connect-trailer ``AntigravityRpcError``) fall
@@ -1332,6 +1366,8 @@ async def supervise_reader(
                 stop=_body_should_stop,
             )
         except (httpx.HTTPError, ValueError, AntigravityRpcError, _GoalDeliveryError) as exc:
+            async with state.steps_lock:
+                polling = True
             _logger.warning(
                 "agy RPC reader stream failed; falling back to poll (committed-only, "
                 "no live deltas): cascade=%s port=%s error=%r",
@@ -1363,6 +1399,9 @@ async def supervise_reader(
             skip_cascade_ids=skip_cascade_ids,
             on_rotation=_on_rotation,
             on_quiescent=_close_turn_if_stranded,
+            retry_quiescence=lambda: (
+                not polling and state.turn_active and state.goal_turn is not None
+            ),
         ),
         name="antigravity-rotation-detector",
     )
@@ -1512,6 +1551,8 @@ class _ReaderState:
     reasoning_prefixes: dict[int, str] = field(default_factory=dict)
     turn_active: bool = False
     goal_turn: _StepKey | None = None
+    goal_has_planner_step: bool = False
+    steps_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     posted_model_enum: str | None = None
     model_catalog: dict[str, object] | None = None
     port: int = 0
@@ -1535,6 +1576,67 @@ async def _close_goal_turn(
     if response is None or not response.is_success:
         raise _GoalDeliveryError("could not deliver agy goal completion")
     state.turn_active = False
+
+
+def _goal_snapshot_matches(
+    steps: list[dict[str, object]], goal_turn: _StepKey, idle_summary: dict[str, object]
+) -> bool:
+    # A nonempty prefix can omit the final reply, and a longer snapshot can
+    # already contain work that started after this idle observation.
+    step_count = idle_summary.get("stepCount")
+    if isinstance(step_count, int) and step_count != len(steps):
+        return False
+    for step in reversed(steps):
+        if _is_user_turn_step(step):
+            return _step_key(step) == goal_turn
+    return False
+
+
+def _goal_started_or_cancelled(state: _ReaderState, idle_summary: dict[str, object]) -> bool:
+    return (
+        state.goal_has_planner_step
+        or idle_summary.get("latestExecutorTerminationReason") == _EXECUTOR_USER_CANCELED
+    )
+
+
+async def _drain_idle_goal(
+    *,
+    port: int,
+    cascade_id: str,
+    client: httpx.AsyncClient,
+    session_id: str,
+    state: _ReaderState,
+    on_pending_interaction: OnPendingInteraction,
+) -> None:
+    # An idle update can carry no steps. Drain the committed trajectory before
+    # the server looks up the reply for the parent's wake.
+    goal_turn = state.goal_turn
+    if goal_turn is None:
+        return
+    idle_summary = await _idle_cascade_summary(port, cascade_id)
+    if idle_summary is None:
+        return
+    # A summary that predates model work can be the idle gap before startup.
+    can_close = _goal_started_or_cancelled(state, idle_summary)
+    steps = await asyncio.to_thread(get_trajectory_steps, port, cascade_id)
+    if not steps:
+        raise AntigravityRpcError("empty trajectory at agy goal completion")
+    for step in steps:
+        await _process_committed_step(
+            step,
+            client=client,
+            session_id=session_id,
+            cascade_id=cascade_id,
+            state=state,
+            on_pending_interaction=on_pending_interaction,
+        )
+    if (
+        can_close
+        and state.turn_active
+        and state.goal_turn == goal_turn
+        and _goal_snapshot_matches(steps, goal_turn, idle_summary)
+    ):
+        await _close_goal_turn(client, session_id, state)
 
 
 async def _poll_loop(
@@ -1575,7 +1677,10 @@ async def _poll_loop(
     while not stop():
         goal_turn = state.goal_turn if state.turn_active else None
         # Read status first so this poll can drain output committed before idle.
-        if goal_turn is not None and await _cascade_reports_idle(port, cascade_id):
+        idle_summary = (
+            await _idle_cascade_summary(port, cascade_id) if goal_turn is not None else None
+        )
+        if idle_summary is not None and _goal_started_or_cancelled(state, idle_summary):
             idle_ticks += 1
         else:
             idle_ticks = 0
@@ -1616,7 +1721,13 @@ async def _poll_loop(
                 )
             if state.goal_turn != goal_turn:
                 idle_ticks = 0
-            if steps and state.turn_active and idle_ticks >= _QUIESCENT_TICKS_TO_CLOSE:
+            if (
+                goal_turn is not None
+                and idle_summary is not None
+                and state.turn_active
+                and idle_ticks >= _QUIESCENT_TICKS_TO_CLOSE
+                and _goal_snapshot_matches(steps, goal_turn, idle_summary)
+            ):
                 await _close_goal_turn(client, session_id, state)
         except _GoalDeliveryError as exc:
             _logger.warning(
@@ -1688,28 +1799,9 @@ async def _stream_loop(
             # which lists every live root cascade); on detection ``supervise_reader``
             # flips this loop's ``stop`` and returns the new cascade id so
             # :func:`run_reader_with_bridge` rotates the Omnigent session + rebinds.
-            for step in _frame_steps(frame):
-                await _process_stream_step(
-                    step,
-                    client=client,
-                    session_id=session_id,
-                    cascade_id=cascade_id,
-                    state=state,
-                    on_pending_interaction=on_pending_interaction,
-                )
-            if (
-                state.turn_active
-                and (goal_turn := state.goal_turn) is not None
-                and frame.get("status") == _CASCADE_RUN_STATUS_IDLE
-                and frame.get("fullyIdle") is True
-            ):
-                # An idle update can carry no steps. Drain the committed trajectory
-                # before the server looks up the reply for the parent's wake.
-                steps = await asyncio.to_thread(get_trajectory_steps, port, cascade_id)
-                if not steps:
-                    raise AntigravityRpcError("empty trajectory at agy goal completion")
-                for step in steps:
-                    await _process_committed_step(
+            async with state.steps_lock:
+                for step in _frame_steps(frame):
+                    await _process_stream_step(
                         step,
                         client=client,
                         session_id=session_id,
@@ -1717,8 +1809,20 @@ async def _stream_loop(
                         state=state,
                         on_pending_interaction=on_pending_interaction,
                     )
-                if state.turn_active and state.goal_turn == goal_turn:
-                    await _close_goal_turn(client, session_id, state)
+                if (
+                    state.turn_active
+                    and state.goal_turn is not None
+                    and frame.get("status") == _CASCADE_RUN_STATUS_IDLE
+                    and frame.get("fullyIdle") is True
+                ):
+                    await _drain_idle_goal(
+                        port=port,
+                        cascade_id=cascade_id,
+                        client=client,
+                        session_id=session_id,
+                        state=state,
+                        on_pending_interaction=on_pending_interaction,
+                    )
         # Backoff before re-opening the stream so an immediate clean trailer
         # (no frames) cannot busy-spin re-POSTing at zero delay. Skipped when
         # asked to stop so a shutdown is not delayed by the settle backoff.
@@ -1789,7 +1893,16 @@ async def _process_committed_step(
     key = _step_key(step)
     if key not in state.seen:
         if _is_user_turn_step(step):
-            state.goal_turn = key if _is_goal_input(step) else None
+            if _is_goal_input(step):
+                state.goal_turn = key
+                state.goal_has_planner_step = False
+            elif state.turn_active and state.goal_turn is not None:
+                # Steering is another USER_INPUT inside the same native goal loop.
+                state.goal_turn = key
+            else:
+                state.goal_turn = None
+        elif state.goal_turn is not None and step.get("type") == _TYPE_PLANNER_RESPONSE:
+            state.goal_has_planner_step = True
         # Close any live block for this step BEFORE its committed item. Done
         # here rather than in the stream handler because the poll loop commits
         # through this same function: closing in only one path leaves every
@@ -1947,7 +2060,7 @@ async def _register_subagent_child(
     return child_session_id
 
 
-async def _cascade_reports_idle(port: int, cascade_id: str) -> bool:
+async def _idle_cascade_summary(port: int, cascade_id: str) -> dict[str, object] | None:
     """
     Ask agy whether a cascade has stopped running.
 
@@ -1955,7 +2068,7 @@ async def _cascade_reports_idle(port: int, cascade_id: str) -> bool:
 
     :param port: agy connect-RPC port.
     :param cascade_id: The agy conversation id.
-    :returns: ``True`` only on an explicit idle status for that cascade.
+    :returns: The cascade summary when it reports idle.
     """
     try:
         body = await asyncio.to_thread(get_all_cascade_trajectories, port)
@@ -1965,11 +2078,11 @@ async def _cascade_reports_idle(port: int, cascade_id: str) -> bool:
             cascade_id,
             exc,
         )
-        return False
+        return None
     summaries = body.get("trajectorySummaries")
-    if not isinstance(summaries, dict):
-        return False
-    return _cascade_is_idle(summaries, cascade_id)
+    if isinstance(summaries, dict) and _cascade_is_idle(summaries, cascade_id):
+        return summaries[cascade_id]
+    return None
 
 
 def _subagent_turn_step(step: dict[str, object], parent_cascade_id: str) -> dict[str, object]:
@@ -2063,7 +2176,7 @@ async def _mirror_subagent_cascade(
     try:
         while True:
             # Read status before the snapshot so any final output is drained first.
-            idle = check_idle and await _cascade_reports_idle(port, child_cascade_id)
+            idle = check_idle and await _idle_cascade_summary(port, child_cascade_id) is not None
             try:
                 steps = await asyncio.to_thread(get_trajectory_steps, port, child_cascade_id)
             except (httpx.HTTPError, ValueError) as exc:
