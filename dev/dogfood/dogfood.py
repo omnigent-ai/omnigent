@@ -16,6 +16,7 @@ import datetime
 import fcntl
 import hashlib
 import json
+import math
 import os
 import platform
 import re
@@ -88,9 +89,13 @@ DETACH_ENV_NAMES = frozenset(
     }
 )
 DETACH_ENV_PREFIXES = ("XDG_", "LC_", "OMNIGENT_DOGFOOD_")
-# Time a rollback needs for the host's own stop (systemd's default 90 s) and start, on top
-# of the health wait, before systemd may SIGKILL the updater.
-ROLLBACK_RESTART_ALLOWANCE_S = 120
+# Bounds on each wait in a rollback, so the updater's TimeoutStopSec can cover them all:
+# its probe of the failed host, the host's own stop (systemd's default 90 s) and its start.
+ROLLBACK_PROBE_TIMEOUT_S = 15.0
+HOST_STOP_TIMEOUT_S = 100.0
+HOST_START_TIMEOUT_S = 30.0
+# Link renames, logging and the last health probe's overrun.
+ROLLBACK_SLACK_S = 15
 
 
 class DogfoodError(RuntimeError):
@@ -736,7 +741,8 @@ def enable_host(config: Config, runner: Runner, environ: Mapping[str, str]) -> N
 
 
 def host_service(runner: Runner, action: str) -> None:
-    runner.run(["systemctl", "--user", action, HOST_SYSTEMD_UNIT])
+    timeout = HOST_STOP_TIMEOUT_S if action == "stop" else HOST_START_TIMEOUT_S
+    runner.run(["systemctl", "--user", action, HOST_SYSTEMD_UNIT], timeout=timeout)
 
 
 def wait_for_health(
@@ -897,7 +903,9 @@ def switch_to(
             runner.say(f"rolling back to {old.name}")
             try:
                 # Probe with the old release: the failed one's interpreter may be what broke.
-                failed_pid = host_pid(host_status(config, runner, environ, old))
+                failed_pid = host_pid(
+                    host_status(config, runner, environ, old, timeout=ROLLBACK_PROBE_TIMEOUT_S)
+                )
             except SWITCH_ERRORS:
                 failed_pid = None
             back = (old, old_previous)
@@ -1270,8 +1278,12 @@ def detach_command(
 
 
 def rollback_stop_timeout(config: Config) -> int:
-    """A stop's SIGTERM ends a drain at once; only the rollback it starts needs time."""
-    return int(config.health_timeout) + ROLLBACK_RESTART_ALLOWANCE_S
+    """A stop's SIGTERM ends a drain at once; only the rollback it starts needs time.
+
+    That rollback's waits run one after another, and each is bounded: the sum covers them.
+    """
+    waits = ROLLBACK_PROBE_TIMEOUT_S + HOST_STOP_TIMEOUT_S + HOST_START_TIMEOUT_S
+    return math.ceil(waits + config.health_timeout) + ROLLBACK_SLACK_S
 
 
 # Set in the transient unit, where the updater trims its own environment on start.

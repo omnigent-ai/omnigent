@@ -243,6 +243,8 @@ class FakeSystem:
         self.on_build: Callable[[], None] | None = None
         # Host lifecycle steps in order, with the release `current` named at each.
         self.events: list[tuple[str, str | None]] = []
+        # Seconds a command takes on the clock; past its timeout it is killed instead.
+        self.duration: Callable[[list[str]], float] | None = None
 
     def new_pid(self) -> int:
         """Like the kernel, never hand a stopped host's pid to the next one."""
@@ -326,6 +328,12 @@ class FakeSystem:
         self.envs.append(env)
         self.effective_envs.append(dict(env if env is not None else os.environ))
         self.started_at.append(self.now)
+        seconds = self.duration(argv) if self.duration is not None else 0.0
+        timeout = kwargs.get("timeout")
+        if timeout is not None and seconds > timeout:
+            self.now += timeout
+            raise dogfood.subprocess.TimeoutExpired(argv, timeout)
+        self.now += seconds
         launched = str(Path(argv[0]).resolve())
         if "status" in argv and any(name in launched for name in self.missing_python):
             raise FileNotFoundError(argv[0])
@@ -1037,6 +1045,43 @@ def test_a_stop_signal_during_an_automatic_rollback_lets_it_finish(system, tmp_p
     assert links(system.config) == ("a", "z")
     assert system.host_release == "a" * 12
     assert dogfood.read_state(system.config)["last_update"]["result"] == "rolled back"
+
+
+def test_the_stop_timeout_covers_the_rollback_a_stop_signal_starts(
+    system, tmp_path, monkeypatch
+) -> None:
+    install(system, tmp_path, "z")
+    install(system, tmp_path, "a")
+    use_environ(monkeypatch, system, tmp_path, OMNIGENT_DOGFOOD_HEALTH_TIMEOUT="10")
+    # systemd SIGKILLs the updater this long after the stop's SIGTERM.
+    budget = dogfood.rollback_stop_timeout(dogfood.load_config(os.environ))
+    system.latest = "b" * 40
+    signalled_at: list[float] = []
+    stopped: list[float] = []
+
+    def duration(argv: list[str]) -> float:
+        if "stop" in argv and dogfood.HOST_SYSTEMD_UNIT in argv:
+            stopped.append(system.now)
+            return 90.0  # the host's own stop: systemd's default TimeoutStopSec
+        # The failed host's status hangs until the rollback stops it.
+        return 600.0 if "status" in argv and not stopped else 0.0
+
+    def stop_mid_switch() -> None:
+        system.on_start = None
+        system.duration = duration
+        signalled_at.append(system.now)
+        os.kill(os.getpid(), signal.SIGTERM)
+
+    system.on_start = stop_mid_switch
+
+    with pytest.raises(SystemExit):
+        dogfood.main(["update", "--foreground"])
+
+    assert links(system.config) == ("a", "z")
+    assert system.host_release == "a" * 12
+    assert dogfood.read_state(system.config)["last_update"]["result"] == "interrupted; rolled back"
+    # The rollback's start and health check finished before systemd would have killed it.
+    assert system.now - signalled_at[0] <= budget
 
 
 def test_the_detached_updater_keeps_only_the_allowlist_from_the_user_manager(
