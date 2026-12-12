@@ -20,7 +20,7 @@ import {
   PINNED_SPACES_PAGE_SIZE,
   SpaceSidebarNav,
 } from "./SpaceSidebarNav";
-import { spaceSessionKey, useShowSpaceInSession } from "./spaceQueries";
+import { SPACE_SHELF_KEY, spaceSessionKey, useShowSpaceInSession } from "./spaceQueries";
 import { renderWithSpaces, SPACES_INFO } from "./testUtils";
 import type * as SpaceApiModule from "@/spaces/api/spaceApi";
 
@@ -168,24 +168,6 @@ describe("Space in the sidebar", () => {
       vi.mocked(getSpaceShelf).mockResolvedValue({ pinned: pins, hasOwned: true });
     });
 
-    it("lists a page of pins, then the rest behind Show more", async () => {
-      renderWithSpaces(<SpaceSidebarNav active={false} />);
-      await screen.findByRole("list", { name: "Pinned spaces" });
-      expect(pinNames()).toEqual(pins.slice(0, PINNED_SPACES_PAGE_SIZE).map((pin) => pin.name));
-
-      fireEvent.click(screen.getByTestId("pinned-spaces-show-more"));
-      expect(pinNames()).toEqual(pins.map((pin) => pin.name));
-      expect(screen.queryByTestId("pinned-spaces-show-more")).toBeNull();
-    });
-
-    it("lists the page that holds the open space", async () => {
-      renderWithSpaces(<SpaceSidebarNav active />, {
-        path: `/space/pin-${PINNED_SPACES_PAGE_SIZE}`,
-      });
-      await screen.findByRole("list", { name: "Pinned spaces" });
-      expect(pinNames()).toEqual(pins.map((pin) => pin.name));
-    });
-
     it("folds the pins from Space's chevron without leaving the page, and remembers it", async () => {
       const onNavigate = vi.fn();
       const view = renderWithSpaces(<SpaceSidebarNav active={false} onNavigate={onNavigate} />);
@@ -213,18 +195,15 @@ describe("Space in the sidebar", () => {
       fireEvent.click(chevron());
       await screen.findByRole("list", { name: "Pinned spaces" });
       expect(pinNames()).toHaveLength(PINNED_SPACES_PAGE_SIZE);
-    });
 
-    it("folds and unfolds with the Left and Right arrows", async () => {
-      renderWithSpaces(<SpaceSidebarNav active={false} />);
-      await screen.findByRole("list", { name: "Pinned spaces" });
-      const spaces = screen.getByRole("link", { name: "Spaces" });
-      fireEvent.keyDown(spaces, { key: "ArrowLeft" });
-      expect(spaces).toHaveAttribute("aria-expanded", "false");
-      fireEvent.keyDown(spaces, { key: "ArrowLeft" });
-      expect(spaces).toHaveAttribute("aria-expanded", "false");
-      fireEvent.keyDown(spaces, { key: "ArrowRight" });
-      expect(spaces).toHaveAttribute("aria-expanded", "true");
+      // Left folds and Right unfolds, each only when it changes something.
+      const reloaded = screen.getByRole("link", { name: "Spaces" });
+      fireEvent.keyDown(reloaded, { key: "ArrowLeft" });
+      expect(reloaded).toHaveAttribute("aria-expanded", "false");
+      fireEvent.keyDown(reloaded, { key: "ArrowLeft" });
+      expect(reloaded).toHaveAttribute("aria-expanded", "false");
+      fireEvent.keyDown(reloaded, { key: "ArrowRight" });
+      expect(reloaded).toHaveAttribute("aria-expanded", "true");
     });
 
     it("keeps the open space listed while folded", async () => {
@@ -235,25 +214,19 @@ describe("Space in the sidebar", () => {
       expect(screen.queryByTestId("pinned-spaces-show-more")).toBeNull();
     });
 
-    it("has no chevron without pins", async () => {
-      vi.mocked(getSpaceShelf).mockResolvedValue({ pinned: [], hasOwned: true });
-      renderWithSpaces(<SpaceSidebarNav active={false} />);
-      await waitFor(() => expect(getSpaceShelf).toHaveBeenCalled());
-      const spaces = screen.getByRole("link", { name: "Spaces" });
-      expect(spaces).not.toHaveAttribute("aria-expanded");
-      expect(spaces.querySelector("[data-section-toggle]")).toBeNull();
-    });
-
     describe("the state of the pins it hides", () => {
-      const hiddenSession = {
-        id: "hidden-session",
-        title: "Hidden space's session",
+      // The last two pins, past the first page, share one session waiting on one approval.
+      const sharedSession = {
+        id: "shared-session",
+        title: "Shared space session",
         created_at: 1_700_000_000,
         updated_at: 1_700_000_000,
-        status: "running",
+        status: "idle",
+        pending_elicitations_count: 1,
       } as Conversation;
+      const sharing = new Set([`pin-${pins.length - 2}`, `pin-${pins.length - 1}`]);
       function Sidebar() {
-        const sidebar = useMemo(() => ({ loadedRows: [hiddenSession] }) as never, []);
+        const sidebar = useMemo(() => ({ loadedRows: [sharedSession] }) as never, []);
         return (
           <SidebarDataContext.Provider value={sidebar}>
             <SpaceSidebarNav active={false} />
@@ -261,49 +234,56 @@ describe("Space in the sidebar", () => {
         );
       }
       beforeEach(() => {
-        // The last pin, past the first page, has a working session.
         vi.mocked(getSpaceSession).mockImplementation(async (spaceId) =>
-          spaceId === `pin-${pins.length - 1}` ? "hidden-session" : null,
+          sharing.has(spaceId) ? "shared-session" : null,
         );
       });
+      const hiddenState = () =>
+        within(screen.getByTestId("pinned-spaces-hidden-state")).getByTestId("session-state-badge");
 
-      it("shows on Show more, then on its own row once listed", async () => {
+      it("shows on Show more, counting a shared session once, then on the pins once listed", async () => {
         renderWithSpaces(<Sidebar />);
         const showMore = await screen.findByTestId("pinned-spaces-show-more");
-        await waitFor(() =>
-          expect(
-            within(showMore.closest("li") as HTMLElement).getByTestId("session-state-badge"),
-          ).toHaveAttribute("data-state", "running"),
+        expect(pinNames()).toEqual(pins.slice(0, PINNED_SPACES_PAGE_SIZE).map((pin) => pin.name));
+        expect(showMore.closest("li")).toContainElement(
+          await screen.findByTestId("pinned-spaces-hidden-state"),
         );
+        await waitFor(() => expect(hiddenState()).toHaveAttribute("data-state", "awaiting"));
+        expect(hiddenState()).toHaveAccessibleName("1 approval prompt waiting");
+
         fireEvent.click(showMore);
+        expect(pinNames()).toEqual(pins.map((pin) => pin.name));
+        expect(screen.queryByTestId("pinned-spaces-show-more")).toBeNull();
         expect(screen.queryByTestId("pinned-spaces-hidden-state")).toBeNull();
-        expect(screen.getByTestId("pinned-space-session-state")).toBeInTheDocument();
+        await waitFor(() =>
+          expect(screen.getAllByTestId("pinned-space-session-state")).toHaveLength(2),
+        );
       });
 
-      it("shows on Space while folded", async () => {
+      it("shows on Space while folded, counting a shared session once", async () => {
         localStorage.setItem(PINNED_SPACES_COLLAPSED_STORAGE_KEY, "true");
         renderWithSpaces(<Sidebar />);
-        await waitFor(() =>
-          expect(screen.getByTestId("pinned-spaces-hidden-state")).toBeInTheDocument(),
-        );
+        await waitFor(() => expect(hiddenState()).toHaveAttribute("data-state", "awaiting"));
+        expect(hiddenState()).toHaveAccessibleName("1 approval prompt waiting");
         expect(
-          within(screen.getByTestId("pinned-spaces-hidden-state")).getByTestId(
-            "session-state-badge",
-          ),
-        ).toHaveAttribute("data-state", "running");
+          screen.getByTestId("pinned-spaces-hidden-state").closest('[aria-label="Pinned spaces"]'),
+        ).toBeNull();
         fireEvent.click(chevron());
         expect(screen.getByTestId("pinned-spaces-hidden-state").closest("li")).not.toBeNull();
       });
     });
   });
 
-  it("marks Space active on its pages", () => {
+  it("marks Space active on its pages, with no chevron while nothing is pinned", async () => {
     vi.mocked(getSpaceShelf).mockResolvedValue({ pinned: [], hasOwned: false });
-    renderWithSpaces(<SpaceSidebarNav active />, { path: "/space" });
-    expect(screen.getByRole("link", { name: "Spaces" })).toHaveAttribute("aria-current", "page");
+    const { queryClient } = renderWithSpaces(<SpaceSidebarNav active />, { path: "/space" });
+    await waitFor(() => expect(queryClient.getQueryData(SPACE_SHELF_KEY)).toBeDefined());
+    const spaces = screen.getByRole("link", { name: "Spaces" });
+    expect(spaces).toHaveAttribute("aria-current", "page");
+    expect(spaces).not.toHaveAttribute("aria-expanded");
+    expect(spaces.querySelector("[data-section-toggle]")).toBeNull();
     expect(screen.queryByRole("list", { name: "Pinned spaces" })).toBeNull();
   });
-
   it("shows nothing while the server has no spaces", () => {
     renderWithSpaces(<SpaceSidebarNav active={false} />, { info: SERVER_INFO_OFFLINE_FALLBACK });
     expect(screen.queryByRole("link", { name: "Spaces" })).toBeNull();

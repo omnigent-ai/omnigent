@@ -199,11 +199,12 @@ function PinnedSpaceRow({
 function useHiddenPinsMarker(pins: readonly PinnedSpace[]): SessionState | null {
   const sessionIds = useSpaceSessionIds(pins.map((pin) => pin.id));
   const rows = useContext(SidebarDataContext)?.loadedRows;
-  const sessionKey = sessionIds.join(",");
+  // Spaces can share a session: count it once, or its approvals would add up per pin.
+  const sessionKey = [...new Set(sessionIds.filter((id) => id !== null))].join(",");
   const conversations = useMemo(() => {
     const byId = new Map((rows ?? []).map((row) => [row.id, row]));
     return sessionKey.split(",").flatMap((id) => {
-      const row = id === "" ? undefined : byId.get(id);
+      const row = byId.get(id);
       return row ? [row] : [];
     });
   }, [rows, sessionKey]);
@@ -233,7 +234,7 @@ function PinnedSpacesShowMoreRow({
           SIDEBAR_ROW,
           "flex w-full cursor-pointer items-center pl-8 text-left text-muted-foreground transition-colors mobile-touch-target",
           "focus-visible:ring-inset",
-          "group-has-[[data-marker=dot]]/pin:pr-10.5 group-has-[[data-marker=tag]]/pin:pr-31.5",
+          "group-has-[[data-marker=dot]]/pin:pr-8 group-has-[[data-marker=tag]]/pin:pr-29",
           SIDEBAR_HOVER_HIGHLIGHT,
         )}
       >
@@ -258,7 +259,7 @@ function SpacesNavRow({
 }) {
   const state = useHiddenPinsMarker(hiddenPins);
   return (
-    <div className="group/pin relative">
+    <div className="relative">
       <PrimaryNavLink
         to="/space"
         label="Spaces"
@@ -269,7 +270,15 @@ function SpacesNavRow({
         testId="spaces-nav"
         disclosure={disclosure && { ...disclosure, label: "pinned spaces" }}
       />
-      <PinStateMarker state={state} testId="pinned-spaces-hidden-state" />
+      {/* Reserves the pinned list's scrollbar gutter, so the marker lines up with its rows'. */}
+      <div
+        className={cn(
+          "pointer-events-none absolute inset-0 overflow-hidden",
+          PINNED_LIST_SCROLLBAR,
+        )}
+      >
+        <PinStateMarker state={state} testId="pinned-spaces-hidden-state" />
+      </div>
     </div>
   );
 }
