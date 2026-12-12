@@ -831,6 +831,10 @@ class SqlMemory(OmnigentBase):
     )
 
 
+# Largest stored pull request summary; a larger one is left NULL so readers use the document.
+PULL_REQUEST_SUMMARY_MAX_STORED_BYTES = 2_048
+
+
 class SqlConversationMetadata(OmnigentBase):
     """
     SQLAlchemy model for the ``omnigent_conversation_metadata`` table.
@@ -898,6 +902,15 @@ class SqlConversationMetadata(OmnigentBase):
     # kept under 16,384 stored bytes by SessionPullRequestStore; NULL = none
     # reported. Deferred so whole-row reads (e.g. the session list) skip it.
     pull_requests: Mapped[str | None] = mapped_column(CompressedText, nullable=True, deferred=True)
+    # Compact JSON of the first linked PR and the sync flag, written with
+    # ``pull_requests`` so list surfaces can skip the document; NULL = read the document.
+    pull_request_summary: Mapped[str | None] = mapped_column(
+        CompressedText(
+            max_stored_bytes=PULL_REQUEST_SUMMARY_MAX_STORED_BYTES, bounded_binary=True
+        ),
+        nullable=True,
+        deferred=True,
+    )
     # The session whose Workspace rail lists this side chat; NULL = not a side chat.
     # No DB FK (Rule R032).
     side_chat_parent_id: Mapped[str | None] = mapped_column(Uuid16(), nullable=True)
