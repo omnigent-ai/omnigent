@@ -7366,23 +7366,6 @@ def _move_in_progress_attempt(claim: str) -> _HostLaunchAttempt:
     )
 
 
-async def _launch_still_admitted(
-    store: ConversationStore,
-    session_id: str,
-    recovery: SessionRecovery | None,
-    recovery_allowed: Callable[[], bool] | None,
-) -> bool:
-    """Recheck a launch after an await: its recovery claim, or the caller's own check."""
-    if recovery_allowed is None:
-        return recovery is None
-    if not await asyncio.to_thread(recovery_allowed):
-        return False
-    return (
-        recovery is None
-        or await asyncio.to_thread(store.get_session_recovery, session_id) == recovery
-    )
-
-
 async def _launch_runner_on_host_locked(
     conv: Conversation,
     conversation_store: ConversationStore,
@@ -7405,7 +7388,11 @@ async def _launch_runner_on_host_locked(
         # The session is moving onto a new sandbox; that launch starts its runner.
         return _move_in_progress_attempt(conv.runner_id or "")
     await host_registry.admit_launch(host_conn, conv.id)
-    if not await _launch_still_admitted(conversation_store, conv.id, recovery, recovery_allowed):
+    if recovery is not None and (
+        recovery_allowed is None
+        or not await asyncio.to_thread(recovery_allowed)
+        or await asyncio.to_thread(conversation_store.get_session_recovery, conv.id) != recovery
+    ):
         return _HostLaunchAttempt(
             runner_id=conv.runner_id or "",
             error_code="recovery_cancelled",
@@ -7523,8 +7510,11 @@ async def _launch_runner_on_host_locked(
                 recovery=recovery is not None,
             )
         )
-        if not await _launch_still_admitted(
-            conversation_store, conv.id, recovery, recovery_allowed
+        if recovery is not None and (
+            recovery_allowed is None
+            or not await asyncio.to_thread(recovery_allowed)
+            or await asyncio.to_thread(conversation_store.get_session_recovery, conv.id)
+            != recovery
         ):
             return _HostLaunchAttempt(
                 runner_id=new_runner_id,
