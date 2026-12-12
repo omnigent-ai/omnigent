@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
 import threading
@@ -29,8 +30,9 @@ from tests.harnesses.claude_native.forwarder._support import (
 )
 
 
+@pytest.mark.parametrize(("image_count", "mirrored"), [(0, True), (4, True), (4, False)])
 async def test_subagent_watcher_forwards_transcript_items_to_child_session(
-    tmp_path: Path,
+    tmp_path: Path, image_count: int, mirrored: bool
 ) -> None:
     """
     After registering a sub-agent, the forwarder tails its
@@ -40,6 +42,19 @@ async def test_subagent_watcher_forwards_transcript_items_to_child_session(
     bridge_dir = tmp_path / "bridge"
     transcript_path = tmp_path / "session.jsonl"
     transcript_path.write_text("", encoding="utf-8")
+    user_content: Any = "go"
+    if image_count:
+        image_data = base64.b64encode(b"image" * 300_000).decode("ascii")
+        user_content = [
+            {"type": "text", "text": "go"},
+            *[
+                {
+                    "type": "image",
+                    "source": {"type": "base64", "media_type": "image/png", "data": image_data},
+                }
+                for _ in range(image_count)
+            ],
+        ]
     _seed_subagent_on_disk(
         transcript_path=transcript_path,
         subagent_id="b6d8fff",
@@ -57,7 +72,7 @@ async def test_subagent_watcher_forwards_transcript_items_to_child_session(
                 "isSidechain": True,
                 "type": "user",
                 "uuid": "sa-user-1",
-                "message": {"role": "user", "content": "go"},
+                "message": {"role": "user", "content": user_content},
             },
             {
                 "isSidechain": True,
@@ -68,6 +83,18 @@ async def test_subagent_watcher_forwards_transcript_items_to_child_session(
                     "content": [{"type": "text", "text": "looking now"}],
                 },
             },
+            *(
+                [
+                    {
+                        "isSidechain": True,
+                        "type": "user",
+                        "uuid": "sa-user-2",
+                        "message": {"role": "user", "content": user_content[1:]},
+                    }
+                ]
+                if image_count
+                else []
+            ),
         ],
     )
     record_hook_event(
@@ -93,7 +120,20 @@ async def test_subagent_watcher_forwards_transcript_items_to_child_session(
             return {"queued": False, "child_session_id": "conv_child_beta"}
         return {}
 
-    server, _thread, base_url = _start_recording_server_with_responses(response_for)
+    info_reads = 0
+
+    def get_response_for(path: str) -> object | None:
+        nonlocal info_reads
+        if path == "/v1/info":
+            info_reads += 1
+            return {"features": {"claude_native_images": mirrored}}
+        if "/resources/files/" in path:
+            return {"id": "stored-image", "name": "image.png"}
+        return None
+
+    server, _thread, base_url = _start_recording_server_with_responses(
+        response_for, get_response_for=get_response_for
+    )
     task = asyncio.create_task(
         forwarder.forward_claude_transcript_to_session(
             base_url=base_url,
@@ -115,8 +155,22 @@ async def test_subagent_watcher_forwards_transcript_items_to_child_session(
                 batch = req["body"]
                 break
         assert batch is not None
-        assert len(batch) == 2
         assert all(event["type"] == "external_conversation_item" for event in batch)
+        user_contents = [
+            event["data"]["item_data"]["content"]
+            for event in batch
+            if event["data"]["item_data"].get("role") == "user"
+        ]
+        text = [{"type": "input_text", "text": "go"}]
+        stored = [{"type": "input_image", "file_id": "stored-image", "filename": "image.png"}]
+        if not image_count:
+            assert user_contents == [text]
+        elif mirrored:
+            assert user_contents == [text + stored * image_count, stored * image_count]
+        else:
+            # The image-only message is left out, as single-item delivery leaves it out.
+            assert user_contents == [text]
+        assert info_reads == (0 if not image_count else 2 if mirrored else 1)
     finally:
         task.cancel()
         with pytest.raises(asyncio.CancelledError):

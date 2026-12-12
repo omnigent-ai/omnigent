@@ -32,6 +32,7 @@ from fastapi import (
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
+from omnigent.db.utils import generate_file_id
 from omnigent.debug_logging import StageTimings, debug_event
 from omnigent.entities import (
     Conversation,
@@ -45,6 +46,7 @@ from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
 from omnigent.host.frames import PullRequestVouch
 from omnigent.host.workspace_tokens import mint_token
 from omnigent.inner._subprocess_lifecycle import await_joined, to_thread_joined
+from omnigent.native.image_content import image_file_id
 from omnigent.native.native_coding_agents import (
     native_coding_agent_for_agent_name,
     native_coding_agent_for_terminal_name,
@@ -121,6 +123,7 @@ from omnigent.server.routes._sessions.helpers import (
     _get_runner_client_for_resource_access,
     _if_none_match_matches,
     _load_agent_spec_for_session,
+    _native_coding_agent_for_session,
     _persist_resource_event,
     _proxy_get_session_resources_to_runner,
     _publish_and_persist_resource_event,
@@ -2590,8 +2593,10 @@ def register_resources_routes(
                 code=ErrorCode.INVALID_INPUT,
             )
         from omnigent.inner.native_attachments import (
+            CLAUDE_IMAGE_MEDIA_TYPES,
             DELIVERY_KEY,
             FILESYSTEM_DELIVERY,
+            NATIVE_IMAGE_DELIVERY,
             filesystem_attachment_capability,
             requires_filesystem,
         )
@@ -2633,6 +2638,16 @@ def register_resources_routes(
                     file.filename,
                     filesystem_attachment_capability([file.filename]),
                 )
+        native_image = False
+        if (
+            not filesystem_required
+            and content_type in CLAUDE_IMAGE_MEDIA_TYPES
+            and getattr(request.app.state, "feature_flags", FeatureFlags()).enabled(
+                Feature.CLAUDE_NATIVE_IMAGES
+            )
+        ):
+            native_agent = await asyncio.to_thread(_native_coding_agent_for_session, conv)
+            native_image = native_agent is not None and native_agent.harness == "claude-native"
         # Hold the quota check through the store below, so parallel uploads can't
         # all spend the same remaining allowance.
         attachment_lock = (
@@ -2707,8 +2722,41 @@ def register_resources_routes(
             # Record the decision so delivery doesn't change if the policy does.
             if filesystem_required:
                 source_metadata = {DELIVERY_KEY: FILESYSTEM_DELIVERY}
+            elif native_image:
+                source_metadata = {**(source_metadata or {}), DELIVERY_KEY: NATIVE_IMAGE_DELIVERY}
+
+            def _write_native_image(files: FileStore, blobs: ArtifactStore) -> StoredFile:
+                # The host finds the image by its hash id from Claude Code's transcript, so
+                # its bytes are stored before the row that names them.
+                blob_key = generate_file_id()
+                try:
+                    blobs.put(blob_key, content)
+                    return files.create_with_preferred_id(
+                        session_id=session_id,
+                        filename=filename,
+                        bytes=len(content),
+                        content_type=content_type,
+                        source_metadata=source_metadata,
+                        file_id=image_file_id(session_id, content),
+                        blob_key=blob_key,
+                    )
+                except Exception as exc:
+                    try:
+                        blobs.delete(blob_key)
+                    except Exception:
+                        _logger.warning(
+                            "Failed to delete uploaded image blob during rollback: session=%s",
+                            session_id,
+                            exc_info=True,
+                        )
+                    raise OmnigentError(
+                        "Failed to upload file. Please try again.",
+                        code=ErrorCode.INTERNAL_ERROR,
+                    ) from exc
 
             def _write_upload(files: FileStore, blobs: ArtifactStore) -> StoredFile:
+                if native_image:
+                    return _write_native_image(files, blobs)
                 stored = files.create(
                     session_id=session_id,
                     filename=filename,
@@ -2903,7 +2951,10 @@ def register_resources_routes(
                 code=ErrorCode.NOT_FOUND,
             )
         blob_key = stored.blob_key or stored.id
-        if not await asyncio.to_thread(file_store.delete, file_id, session_id=session_id):
+        # A first image upload's id comes back once its row is gone; keep a re-upload's row.
+        if not await asyncio.to_thread(
+            file_store.delete, file_id, session_id=session_id, expected_blob_key=blob_key
+        ):
             raise OmnigentError(
                 "File not found",
                 code=ErrorCode.NOT_FOUND,

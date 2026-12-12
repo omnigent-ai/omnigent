@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import builtins
+import functools
 import json
-from typing import Any
+from typing import Any, cast
 
-from sqlalchemy import Engine, asc, desc, func, or_, select
+from sqlalchemy import Engine, asc, delete, desc, func, or_, select
+from sqlalchemy.engine import CursorResult
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from omnigent.db.db_models import SqlFile, Uuid16, current_workspace_id, normalize_uuid
@@ -195,6 +198,31 @@ class SqlAlchemyFileStore(FileStore):
 
         return run_write_transaction(self._session_immediate, "insert_file", write)
 
+    def create_with_preferred_id(
+        self,
+        filename: str,
+        bytes: int,
+        content_type: str,
+        session_id: str,
+        file_id: str,
+        blob_key: str,
+        source_metadata: dict[str, Any] | None = None,
+    ) -> StoredFile:
+        create = functools.partial(
+            self.create,
+            filename,
+            bytes,
+            content_type,
+            session_id,
+            blob_key=blob_key,
+            source_metadata=source_metadata,
+        )
+        try:
+            return create(file_id=file_id)
+        except IntegrityError:
+            # The id is taken, possibly by a concurrent insert.
+            return create()
+
     def is_blob_key_orphaned(self, blob_key: str) -> bool:
         """
         Whether no file row references *blob_key* any more.
@@ -314,6 +342,8 @@ class SqlAlchemyFileStore(FileStore):
         self,
         file_id: str,
         session_id: str | None = None,
+        *,
+        expected_blob_key: str | None = None,
     ) -> bool:
         """
         Delete file metadata by ID.
@@ -323,10 +353,27 @@ class SqlAlchemyFileStore(FileStore):
 
         :param file_id: Unique file identifier.
         :param session_id: If set, verify ownership.
+        :param expected_blob_key: If set, only deletes while the row still
+            names these bytes.
         :returns: ``True`` if deleted, ``False`` otherwise.
         """
 
         def write(session: Session) -> bool:
+            if expected_blob_key is not None:
+                # One statement, so a row re-created under the id since its read is kept.
+                conditions = [
+                    SqlFile.workspace_id == current_workspace_id(),
+                    SqlFile.id == file_id,
+                    func.coalesce(SqlFile.blob_key, SqlFile.id, type_=Uuid16())
+                    == normalize_uuid(expected_blob_key),
+                ]
+                if session_id is not None:
+                    conditions.append(SqlFile.session_id == normalize_uuid(session_id))
+                result = cast(
+                    CursorResult[tuple[object]],
+                    session.execute(delete(SqlFile).where(*conditions)),
+                )
+                return result.rowcount > 0
             with query_name_scope("omnigent.file_store.select_file_by_id"):
                 row = session.get(SqlFile, (current_workspace_id(), file_id))
             if not row:

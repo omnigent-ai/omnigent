@@ -19,11 +19,13 @@ from typing import TYPE_CHECKING, NoReturn, TextIO
 
 from omnigent.harnesses.claude_native.bridge import (
     _CLAUDE_POLICY_HOOK_TIMEOUT_S,
+    _IMAGE_LABEL_PREFIX,
     BRIDGE_ID_LABEL_KEY,
     CLAUDE_FRAMEWORK_CONTEXT_FILE,
     CLAUDE_FRAMEWORK_CONTEXT_PROMPT_FILE,
     CLAUDE_STARTUP_CONTEXT_FILE,
     _offset_after_last_main_reply,
+    _strip_leading_image_labels,
     approval_wait_marker_path,
     hold_approval_wait_marker,
     read_active_session_id,
@@ -1321,7 +1323,15 @@ def _context_matches_prompt(prompt_path: Path, payload: str) -> bool:
         prompt = json.loads(payload).get("prompt")
     except (ValueError, AttributeError):
         return False
-    return isinstance(prompt, str) and " ".join(prompt.split()) == " ".join(expected.split())
+    return isinstance(prompt, str) and _without_image_labels(prompt) == _without_image_labels(
+        expected
+    )
+
+
+def _without_image_labels(prompt: str) -> str:
+    """Normalize *prompt*'s whitespace and drop the labels of images pasted before it."""
+    unlabelled = _strip_leading_image_labels(prompt, prompt.count(_IMAGE_LABEL_PREFIX))
+    return " ".join(unlabelled.split())
 
 
 def _parse_evaluate_policy_args(argv: list[str]) -> argparse.Namespace:

@@ -18,6 +18,7 @@ from typing import Any, Literal
 from omnigent.entities import ConversationItem, MessageData
 from omnigent.inner.native_attachments import (
     DELIVERY_KEY,
+    NATIVE_IMAGE_DELIVERY,
     FilesystemAttachmentPolicy,
     framework_notice_block,
     requires_filesystem,
@@ -971,6 +972,9 @@ def _resolve_file_id_block(
     resolved: dict[str, Any] = {
         k: v for k, v in block.items() if k not in ("file_id", DELIVERY_KEY)
     }
+    metadata = file_meta.source_metadata
+    if isinstance(metadata, dict) and metadata.get(DELIVERY_KEY) == NATIVE_IMAGE_DELIVERY:
+        resolved[DELIVERY_KEY] = NATIVE_IMAGE_DELIVERY
     if file_meta.filename:
         # The stored name decides delivery; the block's own filename is
         # client-supplied and must not be able to relabel the file.

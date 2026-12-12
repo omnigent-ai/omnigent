@@ -339,7 +339,10 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
 - `attachments`: attach button, paste, and drop onto the transcript; chips can
   be removed. With the CodeMirror editor, pasted files and large text also get a
   chip at the caret (see `codemirror-input`). Supported native coding agents receive binary attachments, including
-  MP4, MOV, and WebM uploads up to 50 MiB, as local files.
+  MP4, MOV, and WebM uploads up to 50 MiB, as local files. Behind the
+  `claude_native_images` release flag (off by default), Claude Code gets PNG, JPEG,
+  GIF and WebP images as image attachments, and the chat shows each image Claude
+  Code attached as a thumbnail, including ones pasted or dropped on its terminal.
   State: unsupported file type rejected without losing the message.
 - `at-mentions`: a bare `@` in the in-session or new-session composer shows a
   "Sessions" row. Opening it (click, Enter, Tab or →) shows a "Subagents" row

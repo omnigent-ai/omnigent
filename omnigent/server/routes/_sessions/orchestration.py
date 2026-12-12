@@ -3860,14 +3860,6 @@ async def _persist_external_conversation_item_unlocked(
             return existing.id
     if drains_pending_inputs and STARTUP_LABEL in conv.labels:
         await restore_pending_inputs(conversation_store, session_id)
-    # A native user message round-tripping back from the transcript:
-    # drain its optimistic pending-input entry and fold the entry's file
-    # blocks (image / file) into the item BEFORE persisting. The transcript
-    # is text-only, so without this the image is dropped from durable
-    # history and disappears on every reload / navigation.
-    # The vendor CLI's own interrupt record is exempt: it is synthesized by
-    # Claude (not a queued web message) and has no pending entry, so
-    # draining for it would hand the queued message's uploads to the marker.
     cleared_pending_id: str | None = None
     drained: pending_inputs.DrainedInput | None = None
     match_method: str | None = None
@@ -3889,11 +3881,33 @@ async def _persist_external_conversation_item_unlocked(
         text = _message_text(item.data.content) or ""
         agent_message_candidate = body.data.get("agent_message_candidate") is True
         native_agent = _native_coding_agent_for_session(conv)
+        is_claude = native_agent is not None and native_agent.harness == "claude-native"
+        echo = pending_inputs.InputEcho(text)
+        unlabelled_content: list[dict[str, Any]] | None = None
+        if is_claude:
+            from omnigent.harnesses.claude_native.bridge import strip_image_labels
+
+            attached = sum(
+                block.get("type") == "input_image"
+                for block in item.data.content
+                if isinstance(block, dict)
+            )
+            reported = body.data.get("native_image_count")
+            native_images = (
+                max(attached, reported)
+                if isinstance(reported, int) and not isinstance(reported, bool)
+                else attached
+            )
+            if native_images and not attached:
+                # The host left these images out of the mirror and kept their labels.
+                unlabelled_content = strip_image_labels(item.data.content, native_images)
+                echo = pending_inputs.InputEcho(_message_text(unlabelled_content) or "")
+            echo = echo.with_native_images(native_images)
         matched = pending_inputs.resolve_matching_text(
             session_id,
-            text,
+            echo,
             hold=True,
-            claude_commands=native_agent is not None and native_agent.harness == "claude-native",
+            claude_commands=is_claude,
             **({"report_ambiguity": True} if on_input_receipt is not None else {}),
         )
         drained = matched.matched
@@ -3924,21 +3938,23 @@ async def _persist_external_conversation_item_unlocked(
                 pending_inputs.mark_uncertain(session_id)
         if drained is not None:
             cleared_pending_id = drained.pending_id
-            item = _merge_pending_file_blocks(item, drained.content)
+            text_matched = match_method != "fifo_fallback"
+            if text_matched and unlabelled_content is not None:
+                # The matched entry brings the images back, so their labels go.
+                item = item.model_copy(
+                    update={"data": item.data.model_copy(update={"content": unlabelled_content})}
+                )
+            item = _merge_pending_file_blocks(item, drained.content, text_matched=text_matched)
             # A text match preserves the sender recorded at POST time. FIFO
             # settlement alone does not establish authorship of the mirror.
-            if (
-                drained.created_by is not None
-                and item.created_by is None
-                and match_method != "fifo_fallback"
-            ):
+            if drained.created_by is not None and item.created_by is None and text_matched:
                 item = item.model_copy(update={"created_by": drained.created_by})
             # A text match also keeps what sent the message, e.g. a /loop run's origin.
             if (
                 drained.origin is not None
                 and isinstance(item.data, MessageData)
                 and item.data.origin is None
-                and match_method != "fifo_fallback"
+                and text_matched
             ):
                 item = item.model_copy(
                     update={"data": item.data.model_copy(update={"origin": drained.origin})}

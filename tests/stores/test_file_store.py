@@ -7,7 +7,7 @@ from typing import Any
 import pytest
 from sqlalchemy import event
 
-from omnigent.db.utils import run_write_transaction
+from omnigent.db.utils import generate_file_id, run_write_transaction
 from omnigent.entities import StoredFile
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore, merge_file_metadata
 
@@ -60,6 +60,58 @@ def test_create_with_caller_chosen_id(file_store: SqlAlchemyFileStore) -> None:
     fetched = file_store.get(chosen, session_id=_SID)
     assert fetched is not None
     assert fetched.filename == "copy.png"
+
+
+def test_a_free_preferred_id_is_taken_and_each_file_keeps_its_blob_key(
+    file_store: SqlAlchemyFileStore,
+) -> None:
+    preferred = "5b2f8f0f36cd08e10b2f3a89ab6a41d7"
+    blob_keys = [generate_file_id() for _ in range(3)]
+
+    def create(blob_key: str) -> StoredFile:
+        return file_store.create_with_preferred_id(
+            filename="image.png",
+            bytes=32,
+            content_type="image/png",
+            session_id=_SID,
+            file_id=preferred,
+            blob_key=blob_key,
+        )
+
+    first, second = create(blob_keys[0]), create(blob_keys[1])
+    assert file_store.delete(first.id, session_id=_SID)
+    third = create(blob_keys[2])
+
+    assert [first.id, third.id] == [preferred, preferred]
+    assert second.id != preferred
+    assert [first.blob_key, second.blob_key, third.blob_key] == blob_keys
+
+
+def test_a_delete_expecting_earlier_bytes_keeps_a_re_created_row(
+    file_store: SqlAlchemyFileStore,
+) -> None:
+    preferred = "5b2f8f0f36cd08e10b2f3a89ab6a41d7"
+    earlier, current = generate_file_id(), generate_file_id()
+
+    def create(blob_key: str) -> StoredFile:
+        return file_store.create_with_preferred_id(
+            filename="image.png",
+            bytes=32,
+            content_type="image/png",
+            session_id=_SID,
+            file_id=preferred,
+            blob_key=blob_key,
+        )
+
+    create(earlier)
+    assert file_store.delete(preferred, session_id=_SID)
+    create(current)
+
+    assert not file_store.delete(preferred, session_id=_SID, expected_blob_key=earlier)
+    kept = file_store.get(preferred, session_id=_SID)
+    assert kept is not None and kept.blob_key == current
+    assert file_store.delete(preferred, session_id=_SID, expected_blob_key=current)
+    assert file_store.get(preferred, session_id=_SID) is None
 
 
 def test_source_metadata_round_trips(file_store: SqlAlchemyFileStore) -> None:

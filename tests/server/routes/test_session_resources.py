@@ -3,17 +3,20 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import copy
 import dataclasses
 import json
 import logging
 import ntpath
+import random
 import re
 import threading
 import time
 import uuid
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator, Sequence
+from io import BytesIO
 from pathlib import Path
 from typing import Any, cast
 from unittest.mock import Mock
@@ -23,12 +26,16 @@ import httpx
 import pytest
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
+from PIL import Image
 from starlette.types import Message, Receive, Scope, Send
 
 from omnigent.entities import DEFAULT_ENVIRONMENT_ID, Conversation, ConversationItem, PagedList
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.harnesses.claude_native.bridge import ClaudeTranscriptItem
+from omnigent.harnesses.claude_native.forwarder import _post_external_conversation_item
 from omnigent.host.frames import HOST_CAPABILITIES, HostHelloFrame
 from omnigent.host.workspace_tokens import TOKEN_TTL_S, WorkspaceGrant, verify_token
+from omnigent.native.image_content import image_file_id
 from omnigent.native.native_coding_agents import CLAUDE_NATIVE_AGENT_NAME
 from omnigent.runtime import (
     _globals,
@@ -2609,6 +2616,300 @@ async def test_upload_and_list_session_files(
     assert file_id in ids
     assert calling_threads
     assert threading.get_ident() not in calling_threads
+
+
+_IMAGE_SESSION = "79b22ebd2309e48fdeb450c65611d51b"
+_OTHER_IMAGE_SESSION = "5d29bee4350489d66feafecfebd94a97"
+
+
+def _attach_claude_images(
+    app: FastAPI, conv_store: _ConversationStore, *, flag: bool, claude_sessions: Sequence[str]
+) -> None:
+    """Set the image flag, serve ``/v1/info`` and label the given sessions as Claude Code ones."""
+    app.state.feature_flags = FeatureFlags(
+        frozenset({Feature.CLAUDE_NATIVE_IMAGES}) if flag else frozenset()
+    )
+    app.add_api_route("/v1/info", lambda: {"features": app.state.feature_flags.frontend_dict()})
+    for session_id in claude_sessions:
+        conv_store._conversations[session_id].labels["omnigent.wrapper"] = "claude-code-native-ui"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("flag", "claude"), [(True, True), (False, True), (True, False)])
+async def test_claude_session_images_are_native_while_the_flag_is_on(
+    file_app: FastAPI,
+    file_conv_store: _ConversationStore,
+    file_client: httpx.AsyncClient,
+    file_store: Any,
+    flag: bool,
+    claude: bool,
+) -> None:
+    _attach_claude_images(
+        file_app, file_conv_store, flag=flag, claude_sessions=[_IMAGE_SESSION] if claude else []
+    )
+    path = f"/v1/sessions/{_IMAGE_SESSION}/resources/files"
+    files = {"file": ("image.png", b"image-bytes", "image/png")}
+
+    first = await file_client.post(path, files=files)
+    second = await file_client.post(path, files=files)
+
+    assert first.status_code == second.status_code == 201
+    first_file = file_store.get(first.json()["id"])
+    native = flag and claude
+    assert (first_file.id == image_file_id(_IMAGE_SESSION, b"image-bytes")) is native
+    assert first_file.source_metadata == ({"delivery": "native_image"} if native else None)
+    listed = await file_client.get(path)
+    assert len(listed.json()["data"]) == 2
+    content = await file_client.get(f"{path}/{second.json()['id']}/content")
+    assert content.content == b"image-bytes"
+
+
+@pytest.mark.asyncio
+async def test_native_image_ids_stay_in_their_session(
+    file_app: FastAPI, file_conv_store: _ConversationStore, file_client: httpx.AsyncClient
+) -> None:
+    sessions = (_IMAGE_SESSION, _OTHER_IMAGE_SESSION)
+    _attach_claude_images(file_app, file_conv_store, flag=True, claude_sessions=sessions)
+
+    responses = [
+        await file_client.post(
+            f"/v1/sessions/{session_id}/resources/files",
+            files={"file": ("image.png", b"same-image", "image/png")},
+        )
+        for session_id in sessions
+    ]
+
+    ids = [response.json()["id"] for response in responses]
+    assert ids == [image_file_id(session_id, b"same-image") for session_id in sessions]
+    assert ids[0] != ids[1]
+    foreign = await file_client.get(
+        f"/v1/sessions/{_OTHER_IMAGE_SESSION}/resources/files/{ids[0]}/content"
+    )
+    assert foreign.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_a_reupload_keeps_its_bytes_when_a_delete_of_the_same_image_finishes_late(
+    file_app: FastAPI,
+    file_conv_store: _ConversationStore,
+    file_client: httpx.AsyncClient,
+    file_store: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _attach_claude_images(file_app, file_conv_store, flag=True, claude_sessions=[_IMAGE_SESSION])
+    path = f"/v1/sessions/{_IMAGE_SESSION}/resources/files"
+    files = {"file": ("image.png", b"image-bytes", "image/png")}
+    first = await file_client.post(path, files=files)
+    checked, release = threading.Event(), threading.Event()
+    is_blob_key_orphaned = file_store.is_blob_key_orphaned
+
+    def pause_after_the_check(blob_key: str) -> bool:
+        orphaned = is_blob_key_orphaned(blob_key)
+        checked.set()
+        release.wait(5)
+        return orphaned
+
+    monkeypatch.setattr(file_store, "is_blob_key_orphaned", pause_after_the_check)
+    deleting = asyncio.create_task(file_client.delete(f"{path}/{first.json()['id']}"))
+    assert await asyncio.to_thread(checked.wait, 5)
+    # The delete found its bytes unused and has not removed them yet.
+    reuploaded = await file_client.post(path, files=files)
+    release.set()
+    deleted = await deleting
+
+    assert deleted.status_code == 200
+    assert reuploaded.json()["id"] == first.json()["id"]
+    content = await file_client.get(f"{path}/{reuploaded.json()['id']}/content")
+    assert content.content == b"image-bytes"
+
+
+@pytest.mark.asyncio
+async def test_a_late_second_delete_keeps_the_images_reupload(
+    file_app: FastAPI,
+    file_conv_store: _ConversationStore,
+    file_client: httpx.AsyncClient,
+    file_store: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _attach_claude_images(file_app, file_conv_store, flag=True, claude_sessions=[_IMAGE_SESSION])
+    path = f"/v1/sessions/{_IMAGE_SESSION}/resources/files"
+    files = {"file": ("image.png", b"image-bytes", "image/png")}
+    first = (await file_client.post(path, files=files)).json()["id"]
+    read, release = threading.Event(), threading.Event()
+    get = file_store.get
+    reads = 0
+
+    def pause_the_first_read(*args: Any, **kwargs: Any) -> Any:
+        nonlocal reads
+        stored = get(*args, **kwargs)
+        reads += 1
+        if reads == 1:
+            read.set()
+            release.wait(5)
+        return stored
+
+    monkeypatch.setattr(file_store, "get", pause_the_first_read)
+    late_delete = asyncio.create_task(file_client.delete(f"{path}/{first}"))
+    assert await asyncio.to_thread(read.wait, 5)
+    # Another delete of the file finishes, and the image is uploaded again under its id.
+    assert (await file_client.delete(f"{path}/{first}")).status_code == 200
+    reuploaded = (await file_client.post(path, files=files)).json()["id"]
+    release.set()
+
+    assert (await late_delete).status_code == 404
+    assert reuploaded == first
+    content = await file_client.get(f"{path}/{reuploaded}/content")
+    assert content.content == b"image-bytes"
+
+
+@pytest.mark.asyncio
+async def test_a_failed_image_upload_keeps_an_earlier_upload_of_the_image(
+    file_app: FastAPI,
+    file_conv_store: _ConversationStore,
+    file_client: httpx.AsyncClient,
+    artifact_store: _InMemoryArtifactStore,
+) -> None:
+    _attach_claude_images(file_app, file_conv_store, flag=True, claude_sessions=[_IMAGE_SESSION])
+    path = f"/v1/sessions/{_IMAGE_SESSION}/resources/files"
+    files = {"file": ("image.png", b"image-bytes", "image/png")}
+    first = await file_client.post(path, files=files)
+
+    def put_fails(key: str, data: bytes) -> None:
+        raise RuntimeError("blob backend down")
+
+    artifact_store.put = put_fails  # type: ignore[assignment]
+    failed = await file_client.post(path, files=files)
+
+    assert failed.status_code == 500
+    listed = await file_client.get(path)
+    assert [file["id"] for file in listed.json()["data"]] == [first.json()["id"]]
+    content = await file_client.get(f"{path}/{first.json()['id']}/content")
+    assert content.content == b"image-bytes"
+
+
+@pytest.mark.asyncio
+async def test_an_image_upload_is_not_found_by_hash_until_its_bytes_are_stored(
+    file_app: FastAPI,
+    file_conv_store: _ConversationStore,
+    file_client: httpx.AsyncClient,
+    artifact_store: _InMemoryArtifactStore,
+) -> None:
+    _attach_claude_images(file_app, file_conv_store, flag=True, claude_sessions=[_IMAGE_SESSION])
+    path = f"/v1/sessions/{_IMAGE_SESSION}/resources/files"
+    writing, release = threading.Event(), threading.Event()
+
+    def put_then_fail(key: str, data: bytes) -> None:
+        writing.set()
+        release.wait(5)
+        raise RuntimeError("blob backend down")
+
+    artifact_store.put = put_then_fail  # type: ignore[assignment]
+    upload = asyncio.create_task(
+        file_client.post(path, files={"file": ("image.png", b"image-bytes", "image/png")})
+    )
+    assert await asyncio.to_thread(writing.wait, 5)
+    # A host retry looks the image up while the first upload still writes its bytes.
+    lookup = await file_client.get(f"{path}/{image_file_id(_IMAGE_SESSION, b'image-bytes')}")
+    release.set()
+
+    assert lookup.status_code == 404
+    assert (await upload).status_code == 500
+
+
+@pytest.mark.asyncio
+async def test_a_mirrored_message_keeps_its_own_upload_when_an_earlier_copy_is_deleted(
+    file_app: FastAPI, file_conv_store: _ConversationStore, file_client: httpx.AsyncClient
+) -> None:
+    from omnigent.runtime import pending_inputs
+
+    _attach_claude_images(file_app, file_conv_store, flag=True, claude_sessions=[_IMAGE_SESSION])
+    path = f"/v1/sessions/{_IMAGE_SESSION}/resources/files"
+    files = {"file": ("image.png", b"image-bytes", "image/png")}
+    # A failed send's upload takes the hash id; the resend uploads the same image again.
+    earlier = (await file_client.post(path, files=files)).json()["id"]
+    own = (await file_client.post(path, files=files)).json()["id"]
+    pending_inputs.reset_for_tests()
+    image = {"type": "input_image", "file_id": own, "filename": "image.png"}
+    pending_inputs.record(_IMAGE_SESSION, [image, {"type": "input_text", "text": "describe"}])
+    image_url = "data:image/png;base64," + base64.b64encode(b"image-bytes").decode("ascii")
+    item = ClaudeTranscriptItem(
+        source_id="resent-image",
+        item_type="message",
+        response_id="image-turn",
+        data={
+            "role": "user",
+            "content": [
+                {"type": "input_text", "text": "[Image #1] describe"},
+                {"type": "input_image", "image_url": image_url},
+            ],
+        },
+    )
+    try:
+        await _post_external_conversation_item(file_client, session_id=_IMAGE_SESSION, item=item)
+        assert (await file_client.delete(f"{path}/{earlier}")).status_code == 200
+
+        history = await file_client.get(f"/v1/sessions/{_IMAGE_SESSION}/items")
+        [message] = [row for row in history.json()["data"] if row["type"] == "message"]
+        images = [block for block in message["content"] if block["type"] == "input_image"]
+        assert [block["file_id"] for block in images] == [own]
+        content = await file_client.get(f"{path}/{own}/content")
+        assert content.content == b"image-bytes"
+    finally:
+        pending_inputs.reset_for_tests()
+
+
+@pytest.mark.asyncio
+async def test_large_native_image_message_reuses_uploaded_bytes(
+    file_app: FastAPI, file_conv_store: _ConversationStore, file_client: httpx.AsyncClient
+) -> None:
+    session_id = _IMAGE_SESSION
+    _attach_claude_images(file_app, file_conv_store, flag=True, claude_sessions=[session_id])
+    image = Image.frombytes("RGB", (700, 700), random.Random(0).randbytes(700 * 700 * 3))
+    encoded = BytesIO()
+    image.save(encoded, format="PNG")
+    image_bytes = encoded.getvalue()
+    requests: list[tuple[str, int]] = []
+
+    async def capture(request: httpx.Request) -> None:
+        body = await request.aread()
+        requests.append((request.url.path, len(body)))
+
+    file_client.event_hooks["request"].append(capture)
+    uploaded = await file_client.post(
+        f"/v1/sessions/{session_id}/resources/files",
+        files={"file": ("image.png", image_bytes, "image/png")},
+    )
+    assert uploaded.status_code == 201
+    image_url = "data:image/png;base64," + base64.b64encode(image_bytes).decode("ascii")
+    item = ClaudeTranscriptItem(
+        source_id="large-image-message",
+        item_type="message",
+        response_id="image-turn",
+        data={
+            "role": "user",
+            "content": [
+                {"type": "input_text", "text": "compare these images"},
+                *[{"type": "input_image", "image_url": image_url} for _ in range(6)],
+            ],
+        },
+    )
+
+    await _post_external_conversation_item(file_client, session_id=session_id, item=item)
+
+    assert sum(path.endswith("/resources/files") for path, _size in requests) == 1
+    event_sizes = [size for path, size in requests if path.endswith("/events")]
+    assert len(event_sizes) == 1
+    assert event_sizes[0] < 2048
+    history = await file_client.get(f"/v1/sessions/{session_id}/items")
+    messages = [row for row in history.json()["data"] if row["type"] == "message"]
+    content = messages[-1]["content"]
+    assert content[0] == {"type": "input_text", "text": "compare these images"}
+    assert len(content) == 7
+    assert all("file_id" in block and "image_url" not in block for block in content[1:])
+    persisted = await file_client.get(
+        f"/v1/sessions/{session_id}/resources/files/{content[1]['file_id']}/content"
+    )
+    assert persisted.content == image_bytes
 
 
 @pytest.mark.asyncio
@@ -7653,6 +7954,208 @@ async def test_claude_native_mirror_matches_text_behind_attachment_markers() -> 
         assert lost_user.data.user_authored is True
         assert image in matched_user.data.content
         assert {"type": "input_text", "text": mirrored_text} in matched_user.data.content
+        assert pending_inputs.snapshot_for(sid) == []
+    finally:
+        pending_inputs.reset_for_tests()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_text", [False, True])
+@pytest.mark.parametrize("with_document", [False, True])
+async def test_native_image_echo_matches_its_pending_attachments(
+    with_text: bool, with_document: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.runtime import pending_inputs
+    from omnigent.server.routes.sessions import _persist_external_conversation_item
+
+    published: list[dict[str, Any]] = []
+    monkeypatch.setattr(session_stream, "publish", lambda _sid, event: published.append(event))
+    pending_inputs.reset_for_tests()
+    store = _ConversationStore()
+    sid = "64a784c3aa907d1774f44313546947c6"
+    conv = store.get_conversation(sid)
+    assert conv is not None
+    png = {"type": "input_image", "file_id": "uploaded_png", "filename": "image.png"}
+    svg = {"type": "input_image", "file_id": "uploaded_svg", "filename": "diagram.svg"}
+    document = {"type": "input_file", "file_id": "uploaded_pdf", "filename": "document.pdf"}
+    text = [{"type": "input_text", "text": "check this"}] if with_text else []
+    files = [png] if with_text else [png, svg]
+    markers = [] if with_text else ["[Attached: /tmp/diagram.svg]"]
+    if with_document:
+        files.append(document)
+        markers.append("[Attached: /tmp/document.pdf]")
+    if with_text:
+        pending_inputs.record(
+            sid,
+            ([document] if with_document else []) + text,
+            created_by="older@example.test",
+        )
+    current = pending_inputs.record(sid, [*files, *text], created_by="sender@example.test")
+    mirror_text = "\n\n".join([*markers, *(["check this"] if with_text else [])])
+    native = {"type": "input_image", "file_id": "native_png"}
+    content = [native, {"type": "input_text", "text": mirror_text}]
+    body = SessionEventInput(
+        type="external_conversation_item",
+        data={
+            "item_type": "message",
+            "item_data": {"role": "user", "content": content},
+            "response_id": "resp_native_images",
+            "source_id": "claude:native_images:0",
+        },
+    )
+    try:
+        await _persist_external_conversation_item(sid, conv, body, store)  # type: ignore[arg-type]
+        assert [item.type for item in store.appended_items] == (
+            ["message", "error", "message"] if with_text else ["message"]
+        )
+        saved = store.appended_items[-1]
+        assert saved.created_by == "sender@example.test"
+        assert [block for block in saved.data.content if block["type"] == "input_image"] == (
+            [png] if with_text else [png, svg]
+        )
+        assert [block for block in saved.data.content if block["type"] == "input_file"] == (
+            [document] if with_document else []
+        )
+        receipts = [
+            event["data"] for event in published if event["type"] == "session.input.consumed"
+        ]
+        assert len(receipts) == (2 if with_text else 1)
+        assert receipts[-1]["item_id"] == saved.id
+        assert receipts[-1]["cleared_pending_id"] == current
+        assert receipts[-1]["data"]["content"] == saved.data.content
+        assert pending_inputs.snapshot_for(sid) == []
+    finally:
+        pending_inputs.reset_for_tests()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_older", [False, True])
+@pytest.mark.parametrize("with_text", [False, True])
+async def test_an_echo_that_left_its_images_out_matches_by_their_count(
+    with_older: bool, with_text: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.runtime import pending_inputs
+    from omnigent.server.routes.sessions import _persist_external_conversation_item
+
+    published: list[dict[str, Any]] = []
+    monkeypatch.setattr(session_stream, "publish", lambda _sid, event: published.append(event))
+    pending_inputs.reset_for_tests()
+    store = _ConversationStore()
+    sid = "64a784c3aa907d1774f44313546947c6"
+    conv = store.get_conversation(sid)
+    assert conv is not None
+    text = [{"type": "input_text", "text": "describe"}] if with_text else []
+    png = {"type": "input_image", "file_id": "uploaded_png", "filename": "image.png"}
+    if with_older:
+        document = {"type": "input_file", "file_id": "uploaded_pdf", "filename": "document.pdf"}
+        pending_inputs.record(sid, [document, *text], created_by="older@example.test")
+    current = pending_inputs.record(sid, [png, *text], created_by="sender@example.test")
+    label = "[Image #1] describe" if with_text else "[Image #1]"
+    body = SessionEventInput(
+        type="external_conversation_item",
+        data={
+            "item_type": "message",
+            "item_data": {"role": "user", "content": [{"type": "input_text", "text": label}]},
+            "response_id": "resp_left_out",
+            "source_id": "claude:left_out:0",
+            "native_image_count": 1,
+        },
+    )
+    try:
+        await _persist_external_conversation_item(sid, conv, body, store)  # type: ignore[arg-type]
+        assert [item.type for item in store.appended_items] == (
+            ["message", "error", "message"] if with_older else ["message"]
+        )
+        saved = store.appended_items[-1]
+        assert saved.created_by == "sender@example.test"
+        assert saved.data.content == [png, *text]
+        receipts = [
+            event["data"] for event in published if event["type"] == "session.input.consumed"
+        ]
+        assert receipts[-1]["item_id"] == saved.id
+        assert receipts[-1]["cleared_pending_id"] == current
+        assert pending_inputs.snapshot_for(sid) == []
+    finally:
+        pending_inputs.reset_for_tests()
+
+
+@pytest.mark.asyncio
+async def test_an_unmatched_echo_keeps_the_labels_of_its_left_out_images() -> None:
+    from omnigent.runtime import pending_inputs
+    from omnigent.server.routes.sessions import _persist_external_conversation_item
+
+    pending_inputs.reset_for_tests()
+    store = _ConversationStore()
+    sid = "64a784c3aa907d1774f44313546947c6"
+    conv = store.get_conversation(sid)
+    assert conv is not None
+    content = [{"type": "input_text", "text": "[Image #1] pasted in the terminal"}]
+    body = SessionEventInput(
+        type="external_conversation_item",
+        data={
+            "item_type": "message",
+            "item_data": {"role": "user", "content": content},
+            "response_id": "resp_terminal_paste",
+            "source_id": "claude:terminal_paste:0",
+            "native_image_count": 1,
+        },
+    )
+    try:
+        await _persist_external_conversation_item(sid, conv, body, store)  # type: ignore[arg-type]
+        assert [item.data.content for item in store.appended_items] == [content]
+    finally:
+        pending_inputs.reset_for_tests()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("harness", ["opencode-native", "codex-native"])
+async def test_other_native_harnesses_keep_their_existing_echo_matching(
+    harness: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.native.native_coding_agents import native_coding_agent_for_harness
+    from omnigent.runtime import pending_inputs
+    from omnigent.server.routes._sessions import orchestration
+    from omnigent.server.routes.sessions import _persist_external_conversation_item
+
+    native_agent = native_coding_agent_for_harness(harness)
+    assert native_agent is not None
+    monkeypatch.setattr(
+        orchestration, "_native_coding_agent_for_session", lambda _conv: native_agent
+    )
+    pending_inputs.reset_for_tests()
+    store = _ConversationStore()
+    sid = "64a784c3aa907d1774f44313546947c6"
+    conv = store.get_conversation(sid)
+    assert conv is not None
+    pending_inputs.record(sid, [{"type": "input_text", "text": "lost"}])
+    pending_inputs.record(
+        sid,
+        [
+            {"type": "input_image", "file_id": "png"},
+            {"type": "input_file", "file_id": "pdf", "filename": "document.pdf"},
+            {"type": "input_text", "text": "check this"},
+        ],
+        created_by="sender@example.test",
+    )
+    body = SessionEventInput(
+        type="external_conversation_item",
+        data={
+            "item_type": "message",
+            "response_id": "resp_other_native",
+            "source_id": f"{harness}:image_file:0",
+            "item_data": {
+                "role": "user",
+                "content": [
+                    {"type": "input_image", "file_id": "native_png"},
+                    {"type": "input_text", "text": "check this"},
+                ],
+            },
+        },
+    )
+    try:
+        await _persist_external_conversation_item(sid, conv, body, store)  # type: ignore[arg-type]
+        assert [item.type for item in store.appended_items] == ["message", "error", "message"]
+        assert store.appended_items[-1].created_by == "sender@example.test"
         assert pending_inputs.snapshot_for(sid) == []
     finally:
         pending_inputs.reset_for_tests()

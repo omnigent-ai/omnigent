@@ -35,7 +35,8 @@ from omnigent.inner.executor import (
     TextChunk,
     TurnComplete,
 )
-from omnigent.inner.native_attachments import attachment_cache_dir
+from omnigent.inner.native_attachments import attachment_cache_dir, terminal_attachment_cache_dir
+from omnigent.native.image_content import NativeUserInput
 from tests.budgets import budget
 
 # Minimal valid 1x1 white PNG used for multimodal attachment tests.
@@ -521,11 +522,11 @@ async def test_enqueue_session_message_rejects_stale_session_after_clear(
         (tmp_path / "bridge.json").write_text('{"active_session_id": "conv_old"}')
         ready_for_lock = asyncio.Event()
 
-        def content_to_text(_content: object, _bridge_dir: Path) -> str:
+        def content_to_input(_content: object, _bridge_dir: Path) -> NativeUserInput:
             ready_for_lock.set()
-            return "old steering"
+            return NativeUserInput(text="old steering")
 
-        monkeypatch.setattr(claude_native_executor, "_content_to_text", content_to_text)
+        monkeypatch.setattr(claude_native_executor, "_content_to_input", content_to_input)
         async with executor._inject_lock:
             pending = asyncio.create_task(executor.enqueue_session_message("main", "old steering"))
             await ready_for_lock.wait()
@@ -717,15 +718,10 @@ def _stub_inject(
 
 
 @pytest.mark.asyncio
-async def test_run_turn_materializes_image_to_bridge_dir(
+async def test_run_turn_stages_images_for_native_input(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """
-    An ``input_image`` block with a resolved data URI is decoded to a
-    file in the bridge directory and referenced by path in the text
-    injected into Claude's terminal.
-    """
     sent: list[dict[str, Any]] = []
     monkeypatch.setattr(
         claude_native_executor,
@@ -733,6 +729,7 @@ async def test_run_turn_materializes_image_to_bridge_dir(
         _stub_inject(sent),
     )
 
+    monkeypatch.setenv(REQUEST_SESSION_ID_ENV_VAR, "conv_images")
     executor = ClaudeNativeExecutor(tmp_path)
     events = [
         event
@@ -744,6 +741,7 @@ async def test_run_turn_materializes_image_to_bridge_dir(
                         {
                             "type": "input_image",
                             "image_url": _TINY_PNG_DATA_URI,
+                            "delivery": "native_image",
                             "filename": "screenshot.png",
                         },
                         {"type": "input_text", "text": "what is this?"},
@@ -760,32 +758,13 @@ async def test_run_turn_materializes_image_to_bridge_dir(
     assert len(sent) == 1
     injected = sent[0]["content"]
 
-    # Attachment reference line appears before the user's text.
-    # If the image block was silently dropped (pre-fix behavior),
-    # the injected text would be just "what is this?" with no path.
-    assert "[Attached:" in injected, (
-        "Image block was dropped — _content_to_text did not materialize it"
-    )
-    assert "screenshot.png" in injected
-    assert "what is this?" in injected
-    # Attachment line must come before user text.
-    attach_pos = injected.index("[Attached:")
-    text_pos = injected.index("what is this?")
-    assert attach_pos < text_pos, (
-        "Attachment reference should precede user text so Claude sees the "
-        "file path before the question"
-    )
-
-    # The file was written to disk with the correct content.
-    uploads = attachment_cache_dir(tmp_path)
-    written = list(uploads.iterdir())
-    # Exactly 1 file — the materialized PNG.
-    assert len(written) == 1, (
-        f"Expected 1 written file, got {len(written)}. If 0, the attachment was not materialized."
-    )
-    assert written[0].name == "screenshot.png"
-    # Byte-level check: decoded content matches the original PNG.
-    assert written[0].read_bytes() == _TINY_PNG_BYTES
+    assert not isinstance(injected, str)
+    assert injected.text == "what is this?"
+    assert len(injected.image_paths) == 1
+    path = Path(injected.image_paths[0])
+    assert path.name == "image.png"
+    assert path.parent == terminal_attachment_cache_dir("conv_images")
+    assert path.read_bytes() == _TINY_PNG_BYTES
 
 
 @pytest.mark.asyncio
@@ -870,10 +849,6 @@ async def test_run_turn_image_only_no_text_still_injects(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """
-    A message with only an image (no text) materializes the file and
-    injects the path reference. The executor must not yield an error.
-    """
     sent: list[dict[str, Any]] = []
     monkeypatch.setattr(
         claude_native_executor,
@@ -892,6 +867,7 @@ async def test_run_turn_image_only_no_text_still_injects(
                         {
                             "type": "input_image",
                             "image_url": _TINY_PNG_DATA_URI,
+                            "delivery": "native_image",
                             "filename": "photo.png",
                         },
                     ],
@@ -902,12 +878,11 @@ async def test_run_turn_image_only_no_text_still_injects(
         )
     ]
 
-    # Must complete, not error — an image-only message is valid input.
-    # If _content_to_text returned "" (dropping the image), the
-    # executor would yield ExecutorError instead of TurnComplete.
     assert events == [TurnComplete(response=None)]
     assert len(sent) == 1
-    assert "photo.png" in sent[0]["content"]
+    assert sent[0]["content"].text == ""
+    assert len(sent[0]["content"].image_paths) == 1
+    assert Path(sent[0]["content"].image_paths[0]).read_bytes() == _TINY_PNG_BYTES
 
 
 @pytest.mark.asyncio
@@ -1041,6 +1016,46 @@ async def test_run_turn_materializes_zip_without_workspace(
     )
 
 
+@pytest.mark.parametrize(
+    "mime,filename,data",
+    [
+        ("image/svg+xml", "diagram.svg", b'<svg xmlns="http://www.w3.org/2000/svg"/>'),
+        ("image/bmp", "diagram.bmp", b"BM image bytes"),
+    ],
+)
+@pytest.mark.parametrize("with_png", [False, True])
+def test_non_native_images_keep_file_delivery(
+    mime: str, filename: str, data: bytes, with_png: bool, tmp_path: Path
+) -> None:
+    block = {
+        "type": "input_image",
+        "filename": filename,
+        "image_url": f"data:{mime};base64," + base64.b64encode(data).decode(),
+        "delivery": "native_image",
+    }
+    png = {"type": "input_image", "image_url": _TINY_PNG_DATA_URI, "delivery": "native_image"}
+    content = [png] if with_png else []
+    content += [block, {"type": "input_text", "text": "explain this"}]
+    prompt = claude_native_executor._content_to_input(content, tmp_path)
+    assert len(prompt.image_paths) == int(with_png)
+    assert (
+        prompt.text == f"[Attached: {attachment_cache_dir(tmp_path) / filename}]\n\nexplain this"
+    )
+    assert (attachment_cache_dir(tmp_path) / filename).read_bytes() == data
+
+
+def test_images_without_native_delivery_stay_file_references(tmp_path: Path) -> None:
+    content = [
+        {"type": "input_image", "image_url": _TINY_PNG_DATA_URI, "filename": "shot.png"},
+        {"type": "input_text", "text": "explain this"},
+    ]
+    prompt = claude_native_executor._content_to_input(content, tmp_path)
+    assert prompt.image_paths == ()
+    assert (
+        prompt.text == f"[Attached: {attachment_cache_dir(tmp_path) / 'shot.png'}]\n\nexplain this"
+    )
+
+
 @pytest.mark.asyncio
 async def test_run_turn_dedup_same_filename(
     monkeypatch: pytest.MonkeyPatch,
@@ -1063,11 +1078,13 @@ async def test_run_turn_dedup_same_filename(
         "type": "input_image",
         "image_url": _TINY_PNG_DATA_URI,
         "filename": "dup.png",
+        "delivery": "native_image",
     }
     other_block = {
         "type": "input_image",
         "image_url": "data:image/png;base64," + base64.b64encode(other_bytes).decode(),
         "filename": "dup.png",
+        "delivery": "native_image",
     }
     executor = ClaudeNativeExecutor(tmp_path)
     events = [
@@ -1085,7 +1102,7 @@ async def test_run_turn_dedup_same_filename(
     ]
 
     assert events == [TurnComplete(response=None)]
-    uploads = attachment_cache_dir(tmp_path)
+    uploads = Path(sent[0]["content"].image_paths[0]).parent
     written = sorted(uploads.iterdir())
     # Two distinct files, not one overwritten file.
     assert len(written) == 2, (
@@ -1094,6 +1111,10 @@ async def test_run_turn_dedup_same_filename(
     )
     # Both payloads survive, each in its own file.
     assert {f.read_bytes() for f in written} == {_TINY_PNG_BYTES, other_bytes}
+    assert [Path(path).read_bytes() for path in sent[0]["content"].image_paths] == [
+        _TINY_PNG_BYTES,
+        other_bytes,
+    ]
 
 
 @pytest.mark.asyncio
@@ -1120,7 +1141,11 @@ async def test_run_turn_image_without_filename_gets_generated_name(
                 {
                     "role": "user",
                     "content": [
-                        {"type": "input_image", "image_url": _TINY_PNG_DATA_URI},
+                        {
+                            "type": "input_image",
+                            "image_url": _TINY_PNG_DATA_URI,
+                            "delivery": "native_image",
+                        },
                     ],
                 }
             ],
@@ -1130,7 +1155,7 @@ async def test_run_turn_image_without_filename_gets_generated_name(
     ]
 
     assert events == [TurnComplete(response=None)]
-    uploads = attachment_cache_dir(tmp_path)
+    uploads = Path(sent[0]["content"].image_paths[0]).parent
     written = list(uploads.iterdir())
     assert len(written) == 1
     # Generated name should have .png extension from the data URI MIME.
@@ -1167,6 +1192,7 @@ async def test_enqueue_session_message_materializes_image(
             {
                 "type": "input_image",
                 "image_url": _TINY_PNG_DATA_URI,
+                "delivery": "native_image",
                 "filename": "steering_img.png",
             },
             framework_notice_block(dimensions),
@@ -1177,14 +1203,13 @@ async def test_enqueue_session_message_materializes_image(
     assert accepted is True
     assert len(sent) == 1
     injected = sent[0]["content"]
-    assert "steering_img.png" in injected
-    assert "look at this" in injected
-    assert "downscaled" not in injected
+    assert injected.text == "look at this"
+    assert len(injected.image_paths) == 1
+    assert Path(injected.image_paths[0]).name == "image.png"
     assert (tmp_path / CLAUDE_FRAMEWORK_CONTEXT_FILE).read_text() == resize_notice(dimensions)
-    # File was written to the bridge directory.
-    written = list((attachment_cache_dir(tmp_path)).iterdir())
+    written = list(Path(injected.image_paths[0]).parent.iterdir())
     assert len(written) == 1
-    assert written[0].name == "steering_img.png"
+    assert written[0].read_bytes() == _TINY_PNG_BYTES
     assert await executor.enqueue_session_message("session-key", "follow-up")
     assert not (tmp_path / CLAUDE_FRAMEWORK_CONTEXT_FILE).exists()
 
@@ -1260,6 +1285,7 @@ async def test_run_turn_path_traversal_filename_sanitized(
                         {
                             "type": "input_image",
                             "image_url": _TINY_PNG_DATA_URI,
+                            "delivery": "native_image",
                             "filename": "../../.bashrc",
                         },
                     ],
@@ -1271,10 +1297,10 @@ async def test_run_turn_path_traversal_filename_sanitized(
     ]
 
     assert events == [TurnComplete(response=None)]
-    uploads = attachment_cache_dir(tmp_path)
+    uploads = Path(sent[0]["content"].image_paths[0]).parent
     written = list(uploads.iterdir())
     assert len(written) == 1
-    assert written[0].name == ".bashrc"
+    assert written[0].name == "image.png"
     assert written[0].parent == uploads
 
 

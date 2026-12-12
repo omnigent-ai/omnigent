@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import pytest
 
 from omnigent.harnesses.claude_native import bridge, delivery_diagnostics
+from omnigent.native.image_content import NativeUserInput
 from omnigent.native.input_diagnostics import input_delivery_scope
 from omnigent.util.json_types import JsonObject
 from tests.harnesses.claude_native.test_claude_native_bridge import _composer_pane
@@ -37,6 +38,7 @@ def _blocked_prompt_entry(reason: str, prompt: str, *, native_session_id: str) -
     "scenario,stops",
     [
         ("fresh", True),
+        ("image", True),
         ("legacy", True),
         ("stale", False),
         ("different-prompt", False),
@@ -71,7 +73,11 @@ def test_hook_refusal_stops_only_the_matching_fresh_submit_retry(
         },
     )
     block = _blocked_prompt_entry("Refused.", content, native_session_id=native_session_id)
-    if scenario == "legacy":
+    if scenario == "image":
+        block = _blocked_prompt_entry(
+            "Refused.", "[Image #1]" + content, native_session_id=native_session_id
+        )
+    elif scenario == "legacy":
         del block["promptSubmitEnding"]
     elif scenario == "different-prompt":
         block = _blocked_prompt_entry(
@@ -100,6 +106,13 @@ def test_hook_refusal_stops_only_the_matching_fresh_submit_retry(
     elapsed = 0.0
     pane = _composer_pane()
     enters = 0
+    if scenario == "image":
+
+        def paste_images(*_args: object) -> None:
+            nonlocal pane
+            pane = _composer_pane("[Image #1]")
+
+        monkeypatch.setattr(bridge.terminal_paste, "paste_image_paths", paste_images)
 
     def sleep(seconds: float) -> None:
         nonlocal elapsed
@@ -155,7 +168,14 @@ def test_hook_refusal_stops_only_the_matching_fresh_submit_retry(
         input_delivery_scope({"input_stable_id": "a" * 32, "pending_id": "pending_" + "b" * 32}),
         pytest.raises(RuntimeError) as caught,
     ):
-        bridge.inject_user_message(tmp_path, content=content)
+        bridge.inject_user_message(
+            tmp_path,
+            content=(
+                NativeUserInput(text=content, image_paths=("/cache/image.png",))
+                if scenario == "image"
+                else content
+            ),
+        )
 
     assert enters == (1 if stops else 5)
     if stops:

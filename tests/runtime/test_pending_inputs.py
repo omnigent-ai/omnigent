@@ -28,6 +28,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Iterator
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -957,6 +958,129 @@ def test_resolve_matching_text_keeps_a_typed_marker_distinct_from_a_generated_on
 
     assert drained.matched is not None and drained.matched.pending_id == with_image
     assert [entry.pending_id for entry in drained.skipped] == [typed]
+
+
+@pytest.mark.parametrize("older_documents", [0, 1, 2])
+def test_native_image_echo_skips_lost_messages_with_different_attachments(
+    older_documents: int,
+) -> None:
+    old_files = [
+        {"type": "input_file", "file_id": f"old_pdf_{index}"} for index in range(older_documents)
+    ]
+    old = pending_inputs.record("conv_a", [*old_files, _text_block("check this")])
+    image = {"type": "input_image", "file_id": "new_png"}
+    files = [image, {"type": "input_file", "file_id": "new_pdf"}] if older_documents else [image]
+    current = pending_inputs.record("conv_a", [*files, _text_block("check this")])
+    mirror = "[Attached: /tmp/new.pdf]\n\ncheck this" if older_documents else "check this"
+    echo = pending_inputs.InputEcho(mirror).with_native_images(1)
+
+    matched = pending_inputs.resolve_matching_text("conv_a", echo)
+
+    assert matched.matched is not None and matched.matched.pending_id == current
+    assert [entry.pending_id for entry in matched.skipped] == [old]
+    assert matched.uncertain == []
+    assert pending_inputs.pending_ids("conv_a") == []
+
+
+@pytest.mark.parametrize("with_file_marker", [False, True])
+@pytest.mark.parametrize("ambiguous", [False, True])
+def test_native_attachment_only_echo_requires_one_candidate(
+    with_file_marker: bool,
+    ambiguous: bool,
+) -> None:
+    content = [{"type": "input_image", "file_id": "png"}]
+    if with_file_marker:
+        content.append({"type": "input_image", "file_id": "svg"})
+    first = pending_inputs.record("conv_a", content)
+    expected_pending = [first]
+    if ambiguous:
+        expected_pending.append(pending_inputs.record("conv_a", content))
+    text = "[Attached: /tmp/diagram.svg]" if with_file_marker else ""
+    echo = pending_inputs.InputEcho(text).with_native_images(1)
+
+    matched = pending_inputs.resolve_matching_text("conv_a", echo)
+
+    if ambiguous:
+        assert matched.matched is None
+        assert pending_inputs.pending_ids("conv_a") == expected_pending
+    else:
+        assert matched.matched is not None and matched.matched.pending_id == first
+        assert pending_inputs.pending_ids("conv_a") == []
+    assert matched.skipped == [] and matched.uncertain == []
+
+
+def test_native_image_echo_keeps_identical_resends_in_queue_order() -> None:
+    content = [{"type": "input_image", "file_id": "png"}, _text_block("same")]
+    ids = [pending_inputs.record("conv_a", content) for _ in range(2)]
+    echo = pending_inputs.InputEcho("same").with_native_images(1)
+    for index, pending_id in enumerate(ids):
+        matched = pending_inputs.resolve_matching_text("conv_a", echo)
+        assert matched.matched is not None and matched.matched.pending_id == pending_id
+        assert matched.skipped == []
+        assert pending_inputs.pending_ids("conv_a") == ids[index + 1 :]
+
+
+def test_native_image_echo_keeps_literal_marker_text_distinct() -> None:
+    image = {"type": "input_image", "file_id": "png"}
+    plain = pending_inputs.record("conv_a", [image, _text_block("same")])
+    typed = pending_inputs.record("conv_a", [image, _text_block("[Attached: literal] same")])
+    echo = pending_inputs.InputEcho("[Attached: literal] same").with_native_images(1)
+    matched = pending_inputs.resolve_matching_text("conv_a", echo)
+    assert matched.matched is not None and matched.matched.pending_id == typed
+    assert [entry.pending_id for entry in matched.skipped] == [plain]
+    assert pending_inputs.pending_ids("conv_a") == []
+
+
+def test_native_image_echo_requires_every_file_marker() -> None:
+    content = [
+        {"type": "input_image", "file_id": "png"},
+        {"type": "input_file", "file_id": "pdf"},
+        _text_block("same"),
+    ]
+    pending_id = pending_inputs.record("conv_a", content)
+    echo = pending_inputs.InputEcho("same").with_native_images(1)
+    matched = pending_inputs.resolve_matching_text("conv_a", echo)
+    assert matched.matched is None
+    assert pending_inputs.pending_ids("conv_a") == [pending_id]
+
+
+@pytest.mark.parametrize(
+    ("content", "mirror", "native_images", "method"),
+    [
+        ([_text_block("same")], "same", 0, "ambiguous_normalized_text"),
+        (
+            [{"type": "input_image", "file_id": "png"}, {"type": "input_file", "file_id": "pdf"}],
+            "[Attached: /tmp/x.pdf]",
+            1,
+            "ambiguous_attachment_normalized_text",
+        ),
+    ],
+)
+def test_report_ambiguity_counts_a_held_copy(
+    content: list[dict[str, Any]], mirror: str, native_images: int, method: str
+) -> None:
+    echo = pending_inputs.InputEcho(mirror).with_native_images(native_images)
+    pending_inputs.record("conv_a", content)
+    assert pending_inputs.resolve_matching_text("conv_a", echo, hold=True).matched is not None
+    copy = pending_inputs.record("conv_a", content)
+
+    matched = pending_inputs.resolve_matching_text("conv_a", echo, report_ambiguity=True)
+
+    assert matched.matched is not None and matched.matched.pending_id == copy
+    assert matched.match_method == method
+
+
+def test_report_ambiguity_ignores_a_text_only_message_beside_a_native_image() -> None:
+    image = pending_inputs.record(
+        "conv_a", [{"type": "input_image", "file_id": "png"}, _text_block("same")]
+    )
+    pending_inputs.record("conv_a", [_text_block("same")])
+    echo = pending_inputs.InputEcho("same").with_native_images(1)
+
+    matched = pending_inputs.resolve_matching_text("conv_a", echo, report_ambiguity=True)
+
+    assert matched.matched is not None and matched.matched.pending_id == image
+    assert matched.match_method == "normalized_text"
 
 
 def test_resolve_matching_text_identical_texts_drain_in_queue_order() -> None:

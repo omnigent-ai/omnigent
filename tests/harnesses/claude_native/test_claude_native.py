@@ -3960,8 +3960,12 @@ def _resume_rebuild_handler(
     *,
     fail_file_fetch: bool = False,
     malformed_meta: bool = False,
+    delivery: str | None = None,
 ) -> Any:
     """Mock server for resume-rebuild tests: history with a file_id image."""
+    metadata = {"id": "file_img", "filename": "photo.png", "content_type": "image/png"}
+    if delivery is not None:
+        metadata["metadata"] = {"source_metadata": {"delivery": delivery}}
 
     def handler(request: httpx.Request) -> httpx.Response:
         path = request.url.path
@@ -3979,10 +3983,7 @@ def _resume_rebuild_handler(
                     content=b"<html>gateway error</html>",
                     headers={"content-type": "text/html"},
                 )
-            return httpx.Response(
-                200,
-                json={"id": "file_img", "filename": "photo.png", "content_type": "image/png"},
-            )
+            return httpx.Response(200, json=metadata)
         return httpx.Response(
             200,
             json={
@@ -4061,6 +4062,62 @@ async def test_ensure_local_claude_resume_transcript_rematerializes_image_blocks
     assert "file_id" not in written.read_text(encoding="utf-8")
 
 
+@pytest.mark.asyncio
+async def test_resume_rebuild_keeps_images_recorded_for_native_delivery(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.harnesses.claude_native import bridge as claude_native_bridge
+
+    monkeypatch.setattr(claude_native, "_CLAUDE_PROJECTS_DIR", tmp_path / "projects")
+    monkeypatch.setattr(
+        claude_native_bridge, "bridge_dir_for_conversation_id", lambda _conv: tmp_path / "bridge"
+    )
+
+    transport = httpx.MockTransport(_resume_rebuild_handler(delivery="native_image"))
+    async with httpx.AsyncClient(transport=transport, base_url="https://example.com") as client:
+        written = await claude_native._ensure_local_claude_resume_transcript(
+            client,
+            session_id="conv_abc",
+            external_session_id="sid123",
+            workspace=Path("/work/some-repo"),
+        )
+
+    assert written is not None
+    records = [json.loads(line) for line in written.read_text(encoding="utf-8").splitlines()]
+    assert records[0]["message"]["content"] == [
+        {
+            "type": "image",
+            "source": {
+                "type": "base64",
+                "media_type": "image/png",
+                "data": base64.b64encode(b"png-bytes").decode(),
+            },
+        },
+        {"type": "text", "text": "look at this image"},
+    ]
+
+
+def test_resume_keeps_an_image_only_user_message(tmp_path: Path) -> None:
+    content = [
+        {
+            "type": "input_image",
+            "image_url": f"data:image/png;base64,{_TINY_PNG_BASE64}",
+            "delivery": "native_image",
+        }
+    ]
+    assert claude_native._claude_user_content_from_api_blocks(content, tmp_path) == [
+        {
+            "type": "image",
+            "source": {
+                "type": "base64",
+                "media_type": "image/png",
+                "data": _TINY_PNG_BASE64,
+            },
+        }
+    ]
+
+
 def test_resume_rebuild_delivers_a_zip_to_the_attachment_cache(tmp_path: Path) -> None:
     """A resumed ZIP is cached without requiring workspace configuration."""
     from omnigent.harnesses.claude_native.bridge import _CONFIG_FILE
@@ -4080,7 +4137,7 @@ def test_resume_rebuild_delivers_a_zip_to_the_attachment_cache(tmp_path: Path) -
         }
     ]
 
-    blocks = claude_native._claude_attachment_text_blocks_from_api_content(content, bridge_dir)
+    blocks = claude_native._claude_attachment_blocks_from_api_content(content, bridge_dir)
 
     expected = attachment_cache_dir(bridge_dir) / "bundle.zip"
     assert blocks == [{"type": "text", "text": f"[Attached: {expected}]"}]
@@ -4212,7 +4269,7 @@ def test_resume_rebuild_ignores_a_stale_bridge_workspace(tmp_path: Path) -> None
         }
     ]
 
-    blocks = claude_native._claude_attachment_text_blocks_from_api_content(content, bridge_dir)
+    blocks = claude_native._claude_attachment_blocks_from_api_content(content, bridge_dir)
 
     expected = attachment_cache_dir(bridge_dir) / "bundle.zip"
     assert blocks == [{"type": "text", "text": f"[Attached: {expected}]"}]

@@ -17,6 +17,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from stat import S_ISDIR, S_ISREG
 from typing import NotRequired, TypedDict
+from weakref import WeakKeyDictionary
 
 import httpx
 
@@ -54,6 +55,7 @@ from omnigent.harnesses.claude_native.bridge import (
     read_transcript_items_from_offset,
     read_transcript_items_since_with_position,
     read_transcript_path,
+    strip_image_labels,
     transcript_has_forked_from_marker,
     transcript_has_recent_local_command,
     url_component,
@@ -71,6 +73,7 @@ from omnigent.harnesses.claude_native.input_completion import ClaudeInputBoundar
 from omnigent.harnesses.claude_native.message_display_hook import MESSAGE_DELTAS_FILE
 from omnigent.harnesses.claude_native.status import sync_raw_status_context
 from omnigent.inner.hook_scripts.subagent_router import AGENT_TOOL_NAMES
+from omnigent.inner.native_attachments import reference_inline_images
 from omnigent.models.model_metadata import concrete_reported_model
 from omnigent.native._native_post_delivery import (
     append_dead_letter,
@@ -94,6 +97,7 @@ from omnigent.native.input_completion import armed, observe
 from omnigent.process_logging import harness_stderr_capture_enabled
 from omnigent.runner.transports.ws_tunnel.event_delivery import RunnerEventDispatcher
 from omnigent.runtime.tool_output import cap_tool_output
+from omnigent.server.feature_flags import Feature
 from omnigent.session_event_batch import (
     MAX_SESSION_EVENT_BATCH_EVENTS,
     encode_session_event_batch,
@@ -2304,6 +2308,8 @@ def _truncated_batch_field(
 
 def _fit_subagent_item(entry: _PendingSubagentItem) -> _PendingSubagentItem:
     """Truncate a pathological item, or mark it for local dead-lettering."""
+    if entry.drop_reason is not None:
+        return entry
     if len(_encoded_subagent_batch([entry])) <= MAX_SUBAGENT_EVENT_BATCH_BYTES:
         return entry
 
@@ -2561,6 +2567,39 @@ async def _forward_one_subagent(
         new_entry = replace(new_entry, observed_model=result.latest_model)
     if safe_offset != entry.byte_offset:
         new_entry = replace(new_entry, byte_offset=safe_offset)
+        await checkpoint.put(new_entry)
+
+    for index, pending_item in enumerate(pending):
+        retry_key = f"subagent_item:{entry.child_conversation_id}:{pending_item.item.source_id}"
+        try:
+            referenced = await _reference_user_images(
+                client, session_id=entry.child_conversation_id, item=pending_item.item
+            )
+        except httpx.HTTPError as exc:
+            decision = item_retry_tracker.record_failure(
+                retry_key, exc, session_id=entry.child_conversation_id
+            )
+            if not decision.exhausted:
+                return
+            pending[index] = replace(pending_item, drop_reason="image reference request rejected")
+        else:
+            pending[index] = replace(pending_item, item=referenced)
+    # It held only images the server refused or the chat leaves out, as in single-item delivery.
+    left_out = [
+        pending_item.item.source_id
+        for pending_item in pending
+        if pending_item.drop_reason is None
+        and pending_item.item.item_type == "message"
+        and pending_item.item.data.get("content") == []
+    ]
+    if left_out:
+        skipped = set(left_out)
+        seen.update(skipped)
+        seen_source_ids.extend(left_out)
+        pending = [
+            pending_item for pending_item in pending if pending_item.item.source_id not in skipped
+        ]
+        new_entry = replace(new_entry, seen_source_ids=_bounded_seen_source_ids(seen_source_ids))
         await checkpoint.put(new_entry)
 
     batches = await asyncio.to_thread(_partition_subagent_batches, pending)
@@ -6460,6 +6499,84 @@ def _validated_transcript_state(
     )
 
 
+def _is_inline_image(block: object) -> bool:
+    return (
+        isinstance(block, dict)
+        and block.get("type") == "input_image"
+        and isinstance(block.get("image_url"), str)
+    )
+
+
+def _inline_image_count(item: ClaudeTranscriptItem) -> int:
+    content = item.data.get("content")
+    return sum(map(_is_inline_image, content)) if isinstance(content, list) else 0
+
+
+# How long an off answer stands; the off path reads the flag no more often.
+_SERVER_IMAGE_FLAG_OFF_TTL_S = 60.0
+_server_image_flag_off_at: WeakKeyDictionary[httpx.AsyncClient, float] = WeakKeyDictionary()
+
+
+async def _server_attaches_claude_images(client: httpx.AsyncClient) -> bool:
+    """
+    Read the server's ``claude_native_images`` flag for a message with images.
+
+    An on answer is read again for each message, so turning the flag off stops the
+    mirror at the next one. An off answer stands for a minute. Servers that predate
+    the flag omit it, and an unreadable ``/v1/info`` counts as off.
+    """
+    off_at = _server_image_flag_off_at.get(client)
+    if off_at is not None and time.monotonic() - off_at < _SERVER_IMAGE_FLAG_OFF_TTL_S:
+        return False
+    try:
+        response = await client.get("/v1/info", timeout=5.0)
+        response.raise_for_status()
+        info = response.json()
+    except (httpx.HTTPError, ValueError):
+        _logger.warning(
+            "Claude forwarder could not read server info; images stay out of the mirror",
+            exc_info=True,
+        )
+        info = None
+    features = info.get("features") if isinstance(info, dict) else None
+    enabled = (
+        isinstance(features, dict) and features.get(Feature.CLAUDE_NATIVE_IMAGES.value) is True
+    )
+    if enabled:
+        _server_image_flag_off_at.pop(client, None)
+    else:
+        _server_image_flag_off_at[client] = time.monotonic()
+    return enabled
+
+
+async def _reference_user_images(
+    client: httpx.AsyncClient, *, session_id: str, item: ClaudeTranscriptItem
+) -> ClaudeTranscriptItem:
+    """
+    Mirror a user message's images as session files while the server's flag is on.
+
+    Off, the images are dropped and their labels stay in the text, as hosts without
+    this mirroring sent them.
+    """
+    content = item.data.get("content")
+    if (
+        item.item_type != "message"
+        or item.data.get("role") != "user"
+        or not isinstance(content, list)
+        or not any(_is_inline_image(block) for block in content)
+    ):
+        return item
+    if await _server_attaches_claude_images(client):
+        content = await reference_inline_images(
+            client,
+            session_id=session_id,
+            content=strip_image_labels(content, _inline_image_count(item)),
+        )
+    else:
+        content = [block for block in content if not _is_inline_image(block)]
+    return replace(item, data={**item.data, "content": content})
+
+
 async def _post_external_conversation_item(
     client: httpx.AsyncClient,
     *,
@@ -6479,6 +6596,11 @@ async def _post_external_conversation_item(
     from omnigent.runtime import telemetry
 
     _log_transcript_failure(session_id, item)
+    native_images = _inline_image_count(item)
+    item = await _reference_user_images(client, session_id=session_id, item=item)
+    if item.item_type == "message" and item.data.get("content") == []:
+        # It held only images the server refused or the chat leaves out.
+        return
     item_data = item.data
     receipt = None
     if (
@@ -6531,6 +6653,8 @@ async def _post_external_conversation_item(
                         else {}
                     ),
                     **({"agent_message_candidate": True} if item.agent_message_candidate else {}),
+                    # Counted before the mirror leaves any image out.
+                    **({"native_image_count": native_images} if native_images else {}),
                 },
             },
         )
