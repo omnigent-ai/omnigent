@@ -30,7 +30,8 @@ def trigger_config(prompt: str) -> dict | None:
     end = prompt.find("\n", 0, _MAX_HEADER_CHARS)
     if end < 0:
         if len(prompt) >= _MAX_HEADER_CHARS:
-            _logger.warning(
+            # Debug only: an ordinary trigger with long instructions is read on every poll.
+            _logger.debug(
                 "Ignoring a Slack trigger header longer than %d characters", _MAX_HEADER_CHARS
             )
         return None
