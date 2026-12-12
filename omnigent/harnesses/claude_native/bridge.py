@@ -11026,7 +11026,7 @@ def _transcript_items_from_entry(
         )
     if (blocked := hook_blocked_prompt(entry)) is not None:
         # A blocked prompt neither starts nor ends a turn.
-        return current_response_id, _blocked_agent_message_items(
+        return current_response_id, _hook_blocked_prompt_items(
             entry, *blocked, line_number=line_number, record_offset=record_offset
         )
     # Only ``user``/``assistant`` records are conversation turns. Other typed
@@ -11150,7 +11150,10 @@ _AGENT_MESSAGE_SENDER_RE = re.compile(
 _AGENT_MESSAGE_TAG_RES = {
     name: re.compile(rf"<(/?){name}[\s>]") for name in ("agent-message", "teammate-message")
 }
+# Claude-written agent context, including framing too malformed to parse as a delivery.
+_AGENT_CONTEXT_PREFIX_RE = re.compile(r"</?(?:agent-message|teammate-message|task-notification)\b")
 AGENT_MESSAGE_BLOCKED_BY_HOOK_CODE = "native_agent_message_blocked_by_hook"
+PROMPT_BLOCKED_BY_HOOK_CODE = "native_prompt_blocked_by_hook"
 
 
 def _leading_agent_message(text: str, *, outermost: bool) -> tuple[str, str, str] | None:
@@ -11207,7 +11210,7 @@ def _agent_message_deliveries(prompt: str) -> list[tuple[str, str]]:
     return [(outer[0], outer[1])] if outer is not None and is_end(outer[2]) else []
 
 
-def _blocked_agent_message_items(
+def _hook_blocked_prompt_items(
     entry: _JsonObject,
     reason: str,
     prompt: str,
@@ -11216,11 +11219,12 @@ def _blocked_agent_message_items(
     record_offset: int | None,
 ) -> list[ClaudeTranscriptItem]:
     """
-    Report another agent's message that a ``UserPromptSubmit`` hook blocked.
+    Report a prompt that a ``UserPromptSubmit`` hook blocked.
 
     Claude Code records the block only as a ``system`` notice, and tells a
     handing-back subagent its report was delivered, so nothing else shows the
-    loss. The blocked text is not repeated: the hook flagged it.
+    loss. Another agent's blocked text is not repeated: the hook flagged it. A
+    person's prompt stays their message, which settles the web send it echoes.
 
     :param entry: Claude ``system`` record of the blocked prompt.
     :param reason: The hook's reason, e.g. ``"Secret detected"``.
@@ -11228,11 +11232,15 @@ def _blocked_agent_message_items(
     :param line_number: One-based transcript line number.
     :param record_offset: Byte offset where the transcript record
         starts, or ``None`` for legacy line-cursor reads.
-    :returns: One error item per blocked delivery; none for any other prompt.
+    :returns: One error item per blocked delivery, or a person's message and its
+        error item; none for other agent context.
     """
     source_key = _transcript_source_key(entry, line_number, record_offset)
+    deliveries = _agent_message_deliveries(prompt)
+    if not deliveries:
+        return _blocked_person_prompt_items(source_key, reason, prompt)
     items: list[ClaudeTranscriptItem] = []
-    for index, (sender, text) in enumerate(_agent_message_deliveries(prompt)):
+    for index, (sender, text) in enumerate(deliveries):
         if _SUBAGENT_HANDBACK_HEADER_RE.search(text) is not None:
             title = "A hook blocked a subagent's report"
             message = (
@@ -11261,6 +11269,39 @@ def _blocked_agent_message_items(
             )
         )
     return items
+
+
+def _blocked_person_prompt_items(
+    source_key: str, reason: str, prompt: str
+) -> list[ClaudeTranscriptItem]:
+    """Keep a person's blocked prompt as their message, followed by the hook's refusal."""
+    text = _unwrap_pasted_content_markers(prompt)
+    body, wrapped = _strip_teammate_message_prefix(text)
+    if not body or wrapped or _AGENT_CONTEXT_PREFIX_RE.match(body):
+        return []
+    message = "A UserPromptSubmit hook blocked this message, so the agent never received it."
+    if reason.strip():
+        message = f"{message}\n\nHook reason: {reason.strip()}"
+    response_id = _response_id_from_source(source_key)
+    return [
+        ClaudeTranscriptItem(
+            source_id=_source_id(source_key, 0, "message"),
+            item_type="message",
+            data={"role": "user", "content": [{"type": "input_text", "text": text}]},
+            response_id=response_id,
+        ),
+        ClaudeTranscriptItem(
+            source_id=_source_id(source_key, 0, "error"),
+            item_type="error",
+            data={
+                "source": "harness",
+                "code": PROMPT_BLOCKED_BY_HOOK_CODE,
+                "title": "A hook blocked your message",
+                "message": message,
+            },
+            response_id=response_id,
+        ),
+    ]
 
 
 # Slash-command marker handling. Claude Code's embedded TUI emits
