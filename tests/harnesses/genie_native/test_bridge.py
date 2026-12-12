@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import subprocess
 import time
@@ -31,10 +32,8 @@ def _fake_proc(rc: int = 0, stdout: str = "", stderr: str = "") -> subprocess.Co
 
 
 def test_bridge_dir_and_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    assert (
-        bridge.bridge_dir_for_session_id("s-1")
-        == bridge.bridge_root() / (__import__("hashlib").sha256(b"s-1").hexdigest()[:32])
-    )
+    expected = bridge.bridge_root() / hashlib.sha256(b"s-1").hexdigest()[:32]
+    assert bridge.bridge_dir_for_session_id("s-1") == expected
     monkeypatch.setenv("GENIE_HOME", str(tmp_path / "gh"))
     assert bridge.genie_home() == tmp_path / "gh"
     monkeypatch.delenv("GENIE_HOME")
