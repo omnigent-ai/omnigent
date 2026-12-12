@@ -2532,6 +2532,7 @@ async def _run_tunnel_from_env() -> None:
             report_keep_warm=lambda: sandbox_busy.keep_warm(keep_warm_grace_s),
             shutdown_event=tunnel_shutdown_event,
             on_graceful_shutdown=getattr(app.state, "drain_session_streams", None),
+            turn_in_flight=getattr(app.state, "turn_in_flight", None),
             direct_attach_port=(
                 direct_attach_listener.port if direct_attach_listener is not None else None
             ),
