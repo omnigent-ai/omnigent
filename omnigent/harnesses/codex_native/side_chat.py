@@ -253,11 +253,7 @@ async def _rebuild_side_chat_rollout(
     boundary = {
         "timestamp": records[0]["timestamp"],
         "type": "response_item",
-        "payload": {
-            "type": "message",
-            "role": "developer",
-            "content": [{"type": "input_text", "text": reference_instructions}],
-        },
+        "payload": _side_boundary_message(reference_instructions),
     }
     if any(record.get("payload") == boundary["payload"] for record in records):
         return path
@@ -406,8 +402,8 @@ async def fork_ephemeral_side_thread(
 
     :param codex_client: Connected Codex app-server client.
     :param parent_thread_id: Codex thread id to fork from, e.g. ``"thread_abc"``.
-    :param developer_instructions: Reference-only boundary instructions for the
-        fork; ``None`` omits them.
+    :param developer_instructions: Reference-only boundary instructions, also
+        placed after the inherited history; ``None`` omits them.
     :param settings: Optional fork ``model`` and ``effort``, e.g. from
         :func:`parent_side_chat_settings`; ``None`` keeps the fork's defaults.
     :returns: The new child Codex thread id, or ``None`` if the response carried
@@ -435,9 +431,43 @@ async def fork_ephemeral_side_thread(
     result = response.get("result")
     thread = result.get("thread") if isinstance(result, dict) else None
     child_thread_id = thread.get("id") if isinstance(thread, dict) else None
-    if isinstance(child_thread_id, str) and child_thread_id:
-        return child_thread_id
-    return None
+    if not isinstance(child_thread_id, str) or not child_thread_id:
+        return None
+    if developer_instructions is not None:
+        await _inject_side_boundary(codex_client, child_thread_id, developer_instructions)
+    return child_thread_id
+
+
+def _side_boundary_message(instructions: str) -> _JsonObject:
+    return {
+        "type": "message",
+        "role": "developer",
+        "content": [{"type": "input_text", "text": instructions}],
+    }
+
+
+async def _inject_side_boundary(
+    codex_client: CodexAppServerClient, child_thread_id: str, instructions: str
+) -> None:
+    """Separate a fork's inherited history, including a running parent turn, from its question."""
+    from omnigent.harnesses.codex_native.app_server import (
+        CodexAppServerResponseError,
+        codex_rejects_request_method,
+    )
+
+    # Codex keeps a fork's developerInstructions out of the model-visible history.
+    try:
+        await codex_client.request(
+            "thread/inject_items",
+            {"threadId": child_thread_id, "items": [_side_boundary_message(instructions)]},
+        )
+    except CodexAppServerResponseError as exc:
+        if not codex_rejects_request_method(exc, "thread/inject_items"):
+            raise
+        _logger.warning(
+            "Codex cannot mark side chat %s's inherited history as reference only",
+            child_thread_id,
+        )
 
 
 class SideChatEffortUnavailable(ValueError):

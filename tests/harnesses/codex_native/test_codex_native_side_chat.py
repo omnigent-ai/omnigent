@@ -31,6 +31,7 @@ from omnigent.harnesses.codex_native.bridge import (
     write_bridge_state,
     write_unmirrored_codex_settings,
 )
+from omnigent.runtime.prompt import SIDE_REFERENCE_ONLY_INSTRUCTIONS
 
 _JsonObject = dict[str, Any]
 
@@ -49,13 +50,16 @@ async def side_chat_api_client() -> AsyncIterator[httpx.AsyncClient]:
 class _FakeCodexClient:
     """Records app-server ``request`` calls and returns canned envelopes."""
 
-    def __init__(self, responses: dict[str, _JsonObject]) -> None:
+    def __init__(self, responses: dict[str, _JsonObject | Exception]) -> None:
         self.responses = responses
         self.calls: list[tuple[str, _JsonObject]] = []
 
     async def request(self, method: str, params: _JsonObject) -> _JsonObject:
         self.calls.append((method, params))
-        return self.responses.get(method, {"result": {}})
+        response = self.responses.get(method, {"result": {}})
+        if isinstance(response, Exception):
+            raise response
+        return response
 
 
 _CATALOG: _JsonObject = {
@@ -164,6 +168,7 @@ async def test_fork_sends_ephemeral_fork_rpc_and_returns_child_id() -> None:
     child = await side_chat.fork_ephemeral_side_thread(client, "thread_parent")
 
     assert child == "thread_side"
+    assert [method for method, _ in client.calls] == ["thread/fork", "thread/inject_items"]
     method, params = client.calls[0]
     assert method == "thread/fork"
     assert params["threadId"] == "thread_parent"
@@ -173,6 +178,46 @@ async def test_fork_sends_ephemeral_fork_rpc_and_returns_child_id() -> None:
     assert "side conversation" in params["developerInstructions"]
     assert "model" not in params
     assert "config" not in params
+    # The model never sees fork developerInstructions, so the boundary must follow
+    # the inherited history, including any parent turn that is still running.
+    assert client.calls[1][1] == {
+        "threadId": "thread_side",
+        "items": [
+            {
+                "type": "message",
+                "role": "developer",
+                "content": [{"type": "input_text", "text": SIDE_REFERENCE_ONLY_INSTRUCTIONS}],
+            }
+        ],
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("message", "code", "opens"),
+    [
+        ("Method not found", -32601, True),
+        ("unknown variant `thread/inject_items`, expected one of `thread/fork`", -32600, True),
+        ("thread not found", -32600, False),
+    ],
+)
+async def test_fork_boundary_injection_tolerates_only_a_codex_without_it(
+    message: str, code: int, opens: bool
+) -> None:
+    error = CodexAppServerResponseError({"code": code, "message": message})
+    client = _FakeCodexClient(
+        {
+            "thread/fork": {"result": {"thread": {"id": "thread_side"}}},
+            "thread/inject_items": error,
+        }
+    )
+
+    if opens:
+        assert await side_chat.fork_ephemeral_side_thread(client, "thread_parent") == "thread_side"
+    else:
+        with pytest.raises(CodexAppServerResponseError) as caught:
+            await side_chat.fork_ephemeral_side_thread(client, "thread_parent")
+        assert caught.value is error
 
 
 @pytest.mark.parametrize(
@@ -354,7 +399,7 @@ async def test_open_side_chat_forks_then_submits_first_turn(parent_item_id: str)
             return httpx.Response(
                 200, json={"data": [{"id": parent_item_id}] if parent_item_id else []}
             )
-        assert [method for method, _ in client.calls] == ["thread/fork"]
+        assert [method for method, _ in client.calls] == ["thread/fork", "thread/inject_items"]
         event = json.loads(request.content)
         assert event["data"]["parent_item_id"] == parent_item_id
         assert event["data"]["agent_nickname"] == "Side chat"
@@ -372,9 +417,10 @@ async def test_open_side_chat_forks_then_submits_first_turn(parent_item_id: str)
         )
 
     assert child == "thread_side"
-    # order: fork first, then the first turn on the CHILD (not the main thread)
-    assert [m for m, _ in client.calls] == ["thread/fork", "turn/start"]
+    # order: fork, boundary, then the first turn on the CHILD (not the main thread)
+    assert [m for m, _ in client.calls] == ["thread/fork", "thread/inject_items", "turn/start"]
     assert client.calls[1][1]["threadId"] == "thread_side"
+    assert client.calls[2][1]["threadId"] == "thread_side"
 
 
 @pytest.mark.asyncio
@@ -419,9 +465,10 @@ async def test_open_side_chat_aborts_when_context_or_fork_fails(failure: str) ->
                     parent_thread_id="thread_parent",
                     question="q",
                 )
-    assert [m for m, _ in client.calls] == (
-        ["thread/fork"] if failure in {"fork", "registration"} else []
-    )
+    assert [m for m, _ in client.calls] == {
+        "fork": ["thread/fork"],
+        "registration": ["thread/fork", "thread/inject_items"],
+    }.get(failure, [])
 
 
 # --------------------------------------------------------------------------- #
@@ -723,10 +770,10 @@ async def test_drive_side_chat_requests_forks_on_the_forwarder_client(
             await asyncio.wait_for(drain, timeout=10)
         await asyncio.wait_for(finished.wait(), timeout=10)
 
-    assert [m for m, _ in client.calls] == ["thread/fork", "turn/start"]
+    assert [m for m, _ in client.calls] == ["thread/fork", "thread/inject_items", "turn/start"]
     assert client.calls[0][1]["threadId"] == "thread_parent"
     assert client.calls[0][1]["ephemeral"] is True
-    assert client.calls[1][1]["threadId"] == "thread_side"  # first turn on the fork
+    assert client.calls[2][1]["threadId"] == "thread_side"  # first turn on the fork
     assert side_chat.peek_side_chat_requests(tmp_path) == []  # request consumed after forking
 
 
