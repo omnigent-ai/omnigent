@@ -18731,6 +18731,7 @@ def test_hold_approval_wait_marker_refreshes_until_released(
     assert len(touches) == settled, "the refresher must stop when the block exits"
 
 
+@pytest.mark.parametrize("minimum_height", [24, 45])
 @pytest.mark.parametrize(
     ("policy", "local_override", "failure", "cleanup_fails"),
     [
@@ -18742,6 +18743,7 @@ def test_hold_approval_wait_marker_refreshes_until_released(
 )
 def test_usable_composer_height_restores_size_after_delivery(
     monkeypatch: pytest.MonkeyPatch,
+    minimum_height: int,
     policy: str,
     local_override: bool,
     failure: RuntimeError | None,
@@ -18760,7 +18762,9 @@ def test_usable_composer_height_restores_size_after_delivery(
     cancelled = threading.Event()
     with claude_native_bridge.cancellable_injection(cancelled):
         try:
-            with claude_native_bridge._usable_composer_height("/tmp/sock", "main") as grew:
+            with claude_native_bridge._usable_composer_height(
+                "/tmp/sock", "main", minimum_height=minimum_height
+            ) as grew:
                 assert grew
                 if isinstance(failure, claude_native_bridge.ClaudeInjectionCancelled):
                     cancelled.set()
@@ -18772,7 +18776,13 @@ def test_usable_composer_height_restores_size_after_delivery(
             assert failure is None
         assert claude_native_bridge._INJECTION_CANCEL_EVENT.get() is cancelled
 
-    assert run.call_args_list[1].args[0][3:] == ["resize-window", "-t", "main", "-y", "24"]
+    assert run.call_args_list[1].args[0][3:] == [
+        "resize-window",
+        "-t",
+        "main",
+        "-y",
+        str(minimum_height),
+    ]
     restore_policy = (
         ["set-option", "-w", "-t", "main", "window-size", policy]
         if local_override

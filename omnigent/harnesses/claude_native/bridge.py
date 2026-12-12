@@ -563,12 +563,22 @@ _AUTO_MODE_BILLING_BODY_PATTERN = (
         ).replace(" ", "")
     )
     + r"[A-Za-z0-9._:/\[\]…-]+"
+    + re.escape(", which isn't compatible with this update. ".replace(" ", ""))
+    + "(?:"
+    + "|".join(
+        re.escape(explanation.replace(" ", ""))
+        for explanation in (
+            "Nothing breaks: auto mode keeps working, and its classifier requests "
+            "are billed as before. ",
+            "Auto mode works for now, and its classifier requests are billed as before. "
+            "An upcoming release removes this fallback. In sessions like this one, "
+            "each checked action will then be asked about or denied. ",
+        )
+    )
+    + ")"
     + re.escape(
         (
-            ", which isn't compatible with this update. "
-            "Nothing breaks: auto mode keeps working, and its classifier requests "
-            "are billed as before. To fix it and access the new version of auto mode, "
-            "ask your gateway to implement: "
+            "To fix it and access the new version of auto mode, ask your gateway to implement: "
             "https://code.claude.com/docs/en/auto-mode-classifier-billing "
         ).replace(" ", "")
     )
@@ -578,6 +588,14 @@ _AUTO_MODE_BILLING_NOTICE = re.compile(
 )
 _AUTO_MODE_BILLING_CONSENT = re.compile(
     _AUTO_MODE_BILLING_BODY_PATTERN + re.escape("ytocontinue·ntocancel")
+)
+_AUTO_MODE_BILLING_PROMPT_PREFIX = re.compile(
+    re.escape(
+        (
+            "We're changing auto mode to no longer charge for classifier requests in Claude Code."
+        ).replace(" ", "")
+    )
+    + r".*"
 )
 # Footer rows the ctrl+r prompt-history search renders directly under the
 # input box's closing rule since Claude Code 2.1.212, where the search rides
@@ -6555,7 +6573,7 @@ def _read_settled_permission_mode(
     deadline = time.monotonic() + _MODE_FOOTER_SETTLE_TIMEOUT_S
     while True:
         pane = _capture_pane(socket_path, tmux_target)
-        if auto_mode_billing_notice_visible(pane):
+        if auto_mode_billing_prompt_visible(pane):
             _acknowledge_auto_mode_billing_notice(socket_path, tmux_target)
             pane = _capture_pane(socket_path, tmux_target)
         mode = _permission_mode_from_pane(pane)
@@ -6940,8 +6958,10 @@ def _run_tmux(socket_path: str, *args: str, allow_missing_target: bool = False) 
 
 
 @contextlib.contextmanager
-def _usable_composer_height(socket_path: str, tmux_target: str) -> Iterator[bool]:
-    """Give a short pane room to render its complete input box during delivery.
+def _usable_composer_height(
+    socket_path: str, tmux_target: str, *, minimum_height: int = 24
+) -> Iterator[bool]:
+    """Give a short pane room to render its input box or a complete dialog.
 
     Yield whether the pane grew; callers wait for the redraw before typing.
     Restore automatic sizing so a browser resize during delivery takes effect.
@@ -6975,7 +6995,7 @@ def _usable_composer_height(socket_path: str, tmux_target: str) -> Iterator[bool
         )
         lines = proc.stdout.splitlines()
         width, height, policy = lines[0].split()
-        needs_resize = proc.returncode == 0 and int(width) > 0 and 0 < int(height) < 24
+        needs_resize = proc.returncode == 0 and int(width) > 0 and 0 < int(height) < minimum_height
     except (subprocess.SubprocessError, OSError, ValueError, IndexError):
         yield False
         return
@@ -6989,7 +7009,7 @@ def _usable_composer_height(socket_path: str, tmux_target: str) -> Iterator[bool
         else ("set-option", "-wu", "-t", tmux_target, "window-size")
     )
     try:
-        _run_tmux(socket_path, "resize-window", "-t", tmux_target, "-y", "24")
+        _run_tmux(socket_path, "resize-window", "-t", tmux_target, "-y", str(minimum_height))
         yield True
     finally:
         # A cancelled delivery still releases its temporary sizing override.
@@ -7449,6 +7469,17 @@ def auto_mode_billing_notice_visible(pane: str) -> bool:
     return _auto_mode_billing_prompt_matches(pane, _AUTO_MODE_BILLING_NOTICE)
 
 
+def auto_mode_billing_prompt_visible(pane: str) -> bool:
+    """Identify a billing prompt to inspect, including a clipped footer.
+
+    This permits resizing only; acknowledgement still requires the full notice.
+    A complete billing choice stays on the explicit-answer path.
+    """
+    return _auto_mode_billing_prompt_matches(
+        pane, _AUTO_MODE_BILLING_PROMPT_PREFIX
+    ) and not _auto_mode_billing_prompt_matches(pane, _AUTO_MODE_BILLING_CONSENT)
+
+
 def _auto_mode_billing_prompt_matches(pane: str, pattern: re.Pattern[str]) -> bool:
     """Match only the live billing prompt, excluding transcript and composer text."""
     if _composer_row(pane) is not None:
@@ -7468,18 +7499,30 @@ def _acknowledge_auto_mode_billing_notice(socket_path: str, tmux_target: str) ->
     deadline = time.monotonic() + _CONFIRM_DIALOG_ACCEPT_TIMEOUT_S
     last_enter: float | None = None
     confirmed = False
-    while time.monotonic() < deadline:
-        pane = _capture_pane(socket_path, tmux_target)
-        if not auto_mode_billing_notice_visible(pane):
-            return last_enter is not None
-        now = time.monotonic()
-        if not confirmed:
-            confirmed = True
-        elif last_enter is None or now - last_enter >= _CONFIRM_DIALOG_RETRY_INTERVAL_S:
-            _run_tmux(socket_path, "send-keys", "-t", tmux_target, "Enter")
-            _logger.info("claude-native: acknowledged auto-mode classifier-billing notice")
-            last_enter = now
-        time.sleep(_CLAUDE_READY_POLL_INTERVAL_S)
+    resize_attempted = False
+    resized = False
+    with contextlib.ExitStack() as cleanup:
+        while time.monotonic() < deadline:
+            pane = _capture_pane(socket_path, tmux_target)
+            if not auto_mode_billing_notice_visible(pane):
+                if auto_mode_billing_prompt_visible(pane):
+                    if not resize_attempted:
+                        resize_attempted = True
+                        resized = cleanup.enter_context(
+                            _usable_composer_height(socket_path, tmux_target, minimum_height=45)
+                        )
+                    if resized:
+                        time.sleep(_CLAUDE_READY_POLL_INTERVAL_S)
+                        continue
+                return last_enter is not None
+            now = time.monotonic()
+            if not confirmed:
+                confirmed = True
+            elif last_enter is None or now - last_enter >= _CONFIRM_DIALOG_RETRY_INTERVAL_S:
+                _run_tmux(socket_path, "send-keys", "-t", tmux_target, "Enter")
+                _logger.info("claude-native: acknowledged auto-mode classifier-billing notice")
+                last_enter = now
+            time.sleep(_CLAUDE_READY_POLL_INTERVAL_S)
     return last_enter is not None
 
 
@@ -7624,7 +7667,7 @@ def _restore_occupied_input(
             ),
             nothing_typed=True,
         )
-        if auto_mode_billing_notice_visible(pane):
+        if auto_mode_billing_prompt_visible(pane):
             _acknowledge_auto_mode_billing_notice(socket_path, tmux_target)
             return None
         surface = _occupying_surface(pane)
@@ -8604,7 +8647,7 @@ def _wait_for_claude_prompt_ready(
                     "Open the terminal, dismiss it, then retry."
                 )
             continue
-        billing_notice = auto_mode_billing_notice_visible(pane)
+        billing_notice = auto_mode_billing_prompt_visible(pane)
         if billing_notice:
             _acknowledge_auto_mode_billing_notice(socket_path, tmux_target)
         # A dialog seen on two consecutive polls is real; one frame can be a

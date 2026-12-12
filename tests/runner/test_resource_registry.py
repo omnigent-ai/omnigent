@@ -4068,9 +4068,14 @@ _CLAUDE_READY_PANE = "───────────────────�
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "pane",
+    [_AUTO_MODE_BILLING_NOTICE_PANE, _AUTO_MODE_BILLING_NOTICE_PANE.split("To fix it", 1)[0]],
+)
 async def test_claude_native_acknowledges_billing_notice_after_input_was_ready(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    pane: str,
 ) -> None:
     import omnigent.harnesses.claude_native.bridge as claude_bridge
 
@@ -4094,7 +4099,7 @@ async def test_claude_native_acknowledges_billing_notice_after_input_was_ready(
 
     # A mid-turn notice still gets checked after the one-time readiness edge.
     # Repeated cached matches may already be stale; the bridge rechecks them.
-    instance._remember_pane_snapshot(_AUTO_MODE_BILLING_NOTICE_PANE)
+    instance._remember_pane_snapshot(pane)
     on_tick()
     on_tick()
 
