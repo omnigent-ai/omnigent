@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import json
 import logging
 import threading
@@ -2523,11 +2524,30 @@ def _echoing_dispatch(
             session_id, [{"type": "input_text", "text": text}], stable_id=context.input_id
         )
         if text != withheld:
-            echo = _simulate_transcript_forwarder_echo(env.client, session_id, text)
+            echo = _forwarder_echo(env.client, session_id, text, f"echo-{context.input_id}")
             echoes.append(asyncio.create_task(echo))
         return {"queued": True, "pending_id": pending_id}
 
     return dispatch
+
+
+async def _forwarder_echo(
+    client: httpx.AsyncClient, session_id: str, text: str, source_id: str
+) -> None:
+    """Post a transcript echo the way the native forwarder does, keyed by its source id."""
+    resp = await client.post(
+        f"/v1/sessions/{session_id}/events",
+        json={
+            "type": "external_conversation_item",
+            "data": {
+                "item_type": "message",
+                "item_data": {"role": "user", "content": [{"type": "input_text", "text": text}]},
+                "response_id": "resp_claude_echo",
+                "source_id": source_id,
+            },
+        },
+    )
+    assert resp.status_code in (200, 201, 202), resp.text
 
 
 def _message_event(text: str) -> SessionEventInput:
@@ -2592,14 +2612,17 @@ async def test_withheld_echo_holds_later_inputs_for_one_hold_period(
         assert [text for text, _ in forwarded] == expected
         # The rest waited out the head's hold before going out.
         assert forwarded[1][1] - forwarded[0][1] >= hold_s
+        # The later inputs' echoes land first; the withheld head is still awaiting its own.
         await asyncio.gather(*echoes)
-        assert [item.status for item in env.conv_store.list_pending_inputs(session_id)] == [
-            "incomplete"
-        ]
+        items = (await env.client.get(f"/v1/sessions/{session_id}/items")).json()["data"]
+        assert [item for item in items if item.get("type") == "error"] == []
+        [head] = env.conv_store.list_pending_inputs(session_id)
+        assert head.status == "incomplete"
 
-        await _simulate_transcript_forwarder_echo(env.client, session_id, _TEXT)
+        await _forwarder_echo(env.client, session_id, _TEXT, f"echo-{head.id}")
         assert env.conv_store.list_pending_inputs(session_id) == []
         items = (await env.client.get(f"/v1/sessions/{session_id}/items")).json()["data"]
+        assert [item for item in items if item.get("type") == "error"] == []
         transcript = [
             block["text"]
             for item in items
@@ -2749,7 +2772,7 @@ async def test_release_past_an_unconfirmed_input_keeps_the_drain_backoff(
 ) -> None:
     """Releases past one unconfirmed input share the drain's backoff, not a fresh one each."""
     env = startup_env
-    # A hold long enough for the backoff to climb; each release used to restart it.
+    # A hold long enough for the backoff to climb.
     monkeypatch.setattr("omnigent.server.startup_inputs._RECEIPT_HOLD_S", 2.0)
     session_id = await _create(env, name=CLAUDE_NATIVE_CODING_AGENT.agent_name, initial_input=None)
     _tunnel_runner(env, session_id)
@@ -2780,9 +2803,89 @@ async def test_release_past_an_unconfirmed_input_keeps_the_drain_backoff(
     try:
         await poll_until_async(lambda: len(submitted) == 1 + len(released), timeout_s=10)
         assert submitted == [head_text, *released]
-        # Each drain pass reads the pending inputs once; the reset-per-release drain made 9.
+        # Each drain pass reads the pending inputs once, so the releases share one backoff.
         passes = store_reads.count("list_pending_inputs")
         assert passes <= 8, f"{passes} drain passes, {len(store_reads)} store reads"
+    finally:
+        await startup.shutdown()
+
+
+_RECEIPT_DEADLINE_S = 600.0
+
+
+class _VirtualDrainClock:
+    """Run the drain's waits on virtual time: each wait advances the clock and returns at once.
+
+    The drain's task ends cancelled once the clock reaches *end*.
+    """
+
+    def __init__(self, start: float, end: float) -> None:
+        self.now = start
+        self.end = end
+        self.waits: list[float] = []
+
+    def time_module(self) -> Any:
+        from types import SimpleNamespace
+
+        return SimpleNamespace(
+            **{**vars(time), "time": lambda: self.now, "monotonic": lambda: self.now}
+        )
+
+    def asyncio_module(self) -> Any:
+        from types import SimpleNamespace
+
+        return SimpleNamespace(**{**vars(asyncio), "wait_for": self.wait_for})
+
+    async def wait_for(self, awaitable: Any, *, timeout: float) -> Any:
+        awaitable.close()
+        self.waits.append(timeout)
+        self.now += timeout
+        if self.now >= self.end:
+            raise asyncio.CancelledError
+        raise TimeoutError
+
+
+def _doubling_retry_delay(attempts: int, *, base_seconds: float, max_seconds: float) -> float:
+    """The drain's backoff without jitter, so each pass lands at a known time."""
+    return min(max_seconds, base_seconds * 2 ** (attempts - 1))
+
+
+async def test_unconfirmed_input_with_no_follower_adds_no_drain_pass(
+    startup_env: _Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flag off, one unconfirmed input and nothing queued behind it: its hold end adds no pass."""
+    env = startup_env
+    start = time.time()
+    clock = _VirtualDrainClock(start, end=start + _RECEIPT_DEADLINE_S)
+    monkeypatch.setattr("omnigent.server.startup_inputs.time", clock.time_module())
+    monkeypatch.setattr("omnigent.server.startup_inputs.asyncio", clock.asyncio_module())
+    monkeypatch.setattr("omnigent.server.startup_inputs.retry_delay", _doubling_retry_delay)
+    session_id = await _create(env, name=CLAUDE_NATIVE_CODING_AGENT.agent_name, initial_input=None)
+    _tunnel_runner(env, session_id)
+    startup = env.app.state.startup_inputs
+    submitted: list[str] = []
+    startup.dispatch = _withholding_dispatch(env, submitted)
+    reads: list[str] = []
+    original_list_pending = startup.conversations.list_pending_inputs
+
+    def counted_list_pending(*args: Any, **kwargs: Any) -> Any:
+        reads.append("list_pending_inputs")
+        return original_list_pending(*args, **kwargs)
+
+    monkeypatch.setattr(startup.conversations, "list_pending_inputs", counted_list_pending)
+    await startup.enqueue(
+        session_id, _message_event(_TEXT), user_id=None, headers=Headers(), first=False
+    )
+    try:
+        assert await startup.deliver_pending(env.app, session_id)
+        task, _ = startup._drains[(current_workspace_id(), session_id)]
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+        assert submitted == [_TEXT]
+        # Unjittered backoff: 0.25 s after the delivery, doubling to the 30 s cap. A 30 s
+        # wake at the hold's end would cut the 16 s wait short and add a pass.
+        assert clock.waits == [0.25, 1.0, 2.0, 4.0, 8.0, 16.0, *[30.0] * 19]
+        assert reads == ["list_pending_inputs"] * len(clock.waits)
     finally:
         await startup.shutdown()
 

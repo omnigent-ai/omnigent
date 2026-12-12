@@ -12198,8 +12198,11 @@ def _reject_server_reserved_label_seed(
     from omnigent.stores.conversation_store import STUCK_LABEL_KEY, STUCK_NOTIFIED_LABEL_KEY
 
     if SENT_AT_LABEL in labels:
-        # The drain holds later saved inputs behind this time, so a client may not set it.
-        raise OmnigentError("Startup send time is server-owned", code=ErrorCode.INVALID_INPUT)
+        if not at_creation:
+            # The drain holds later saved inputs behind this time, so a client may not set it.
+            raise OmnigentError("Startup send time is server-owned", code=ErrorCode.INVALID_INPUT)
+        # A /clear snapshot taken from an older server still carries the key.
+        del labels[SENT_AT_LABEL]
     if STUCK_LABEL_KEY in labels or STUCK_NOTIFIED_LABEL_KEY in labels:
         raise OmnigentError(
             "Tool monitoring labels are server-owned", code=ErrorCode.INVALID_INPUT
