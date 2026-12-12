@@ -5,16 +5,16 @@ import { CheckIcon, MinusIcon } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useOmnigentAnalytics } from "@/lib/analytics";
 
-function Checkbox({
-  className,
-  componentId,
-  onCheckedChange,
-  ...props
-}: React.ComponentProps<typeof CheckboxPrimitive.Root> & {
-  // Opt-in analytics id. When set, a toggle reports the new checked state to the
-  // host sink (see `lib/analytics.ts`). A boolean carries no PII, so it's sent.
-  componentId?: string;
-}) {
+// forwardRef so a caller can reach the checkbox button itself; React 18 drops a
+// plain function component's ref.
+const Checkbox = React.forwardRef<
+  HTMLButtonElement,
+  React.ComponentProps<typeof CheckboxPrimitive.Root> & {
+    // Opt-in analytics id. When set, a toggle reports the new checked state to the
+    // host sink (see `lib/analytics.ts`). A boolean carries no PII, so it's sent.
+    componentId?: string;
+  }
+>(function Checkbox({ className, componentId, onCheckedChange, ...props }, ref) {
   const { trackValueChange } = useOmnigentAnalytics();
   const handleCheckedChange = componentId
     ? (checked: CheckboxPrimitive.CheckedState) => {
@@ -24,6 +24,7 @@ function Checkbox({
     : onCheckedChange;
   return (
     <CheckboxPrimitive.Root
+      ref={ref}
       data-slot="checkbox"
       data-component-id={componentId}
       onCheckedChange={handleCheckedChange}
@@ -49,6 +50,6 @@ function Checkbox({
       </CheckboxPrimitive.Indicator>
     </CheckboxPrimitive.Root>
   );
-}
+});
 
 export { Checkbox };

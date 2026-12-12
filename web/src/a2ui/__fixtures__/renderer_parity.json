@@ -1,0 +1,1654 @@
+{
+  "description": "A2UI batches the server and the web renderer must agree on. Each case applies `messages` to an empty session; catalog urn:omnigent:a2ui:catalog:basic-subset:v1 is web_core 0.16.1's basic catalog with the host Icon. `accepted` says whether the whole batch is valid; a rejected batch must render nothing. `path`, when present, is the JSON Pointer the server rejects at. `server_only: true` marks a batch the server refuses deliberately although the renderer would draw it.",
+  "cases": [
+    {
+      "name": "a Text with caption and weight",
+      "messages": [
+        {
+          "version": "1.0",
+          "createSurface": {
+            "surfaceId": "s1",
+            "catalogId": "urn:omnigent:a2ui:catalog:basic-subset:v1",
+            "components": [
+              { "id": "root", "component": "Text", "text": "hi", "variant": "caption", "weight": 1 }
+            ]
+          }
+        }
+      ],
+      "accepted": true
+    },
+    {
+      "name": "a Button with an action and @checks",
+      "messages": [
+        {
+          "version": "1.0",
+          "createSurface": {
+            "surfaceId": "s1",
+            "catalogId": "urn:omnigent:a2ui:catalog:basic-subset:v1",
+            "components": [
+              {
+                "id": "root",
+                "component": "Button",
+                "child": "label",
+                "action": { "event": { "name": "go" } },
+                "@checks": [{ "condition": { "@path": "/ok" }, "message": "Required" }]
+              },
+              { "id": "label", "component": "Text", "text": "Go" }
+            ]
+          }
+        }
+      ],
+      "accepted": true
+    },
+    {
+      "name": "@accessibility on a Text",
+      "messages": [
+        {
+          "version": "1.0",
+          "createSurface": {
+            "surfaceId": "s1",
+            "catalogId": "urn:omnigent:a2ui:catalog:basic-subset:v1",
+            "components": [
+              {
+                "id": "root",
+                "component": "Text",
+                "text": "hi",
+                "@accessibility": { "label": "Greeting", "live": "polite" }
+              }
+            ]
+          }
+        }
+      ],
+      "accepted": true
+    },
+    {
+      "name": "@metadata extensions on a Text",
+      "messages": [
+        {
+          "version": "1.0",
+          "createSurface": {
+            "surfaceId": "s1",
+            "catalogId": "urn:omnigent:a2ui:catalog:basic-subset:v1",
+            "components": [
+              {
+                "id": "root",
+                "component": "Text",
+                "text": "hi",
+                "@metadata": { "extensions": { "x_note": 1 } }
+              }
+            ]
+          }
+        }
+      ],
+      "accepted": true
+    },
+    {
+      "name": "@catalogId equal to the surface catalog",
+      "messages": [
+        {
+          "version": "1.0",
+          "createSurface": {
+            "surfaceId": "s1",
+            "catalogId": "urn:omnigent:a2ui:catalog:basic-subset:v1",
+            "components": [
+              {
+                "id": "root",
+                "component": "Text",
+                "text": "hi",
+                "@catalogId": "urn:omnigent:a2ui:catalog:basic-subset:v1"
+              }
+            ]
+          }
+        }
+      ],
+      "accepted": true
+    },
+    {
+      "name": "DateTimeInput min as a date",
+      "messages": [
+        {
+          "version": "1.0",
+          "createSurface": {
+            "surfaceId": "s1",
+            "catalogId": "urn:omnigent:a2ui:catalog:basic-subset:v1",
+            "components": [
+              {
+                "id": "root",
+                "component": "DateTimeInput",
+                "value": "",
+                "enableDate": true,
+                "min": "2026-01-01"
+              }
+            ]
+          }
+        }
+      ],
+      "accepted": true
+    },
+    {
+      "name": "DateTimeInput max as a local date-time",
+      "messages": [
+        {
+          "version": "1.0",
+          "createSurface": {
+            "surfaceId": "s1",
+            "catalogId": "urn:omnigent:a2ui:catalog:basic-subset:v1",
+            "components": [
+              {
+                "id": "root",
+                "component": "DateTimeInput",
+                "value": "",
+                "enableDate": true,
+                "enableTime": true,
+                "max": "2026-01-01T09:30:00"
+              }
+            ]
+          }
+        }
+      ],
+      "accepted": true
+    },
+    {
+      "name": "DateTimeInput value as a local date-time",
+      "messages": [
+        {
+          "version": "1.0",
+          "createSurface": {
+            "surfaceId": "s1",
+            "catalogId": "urn:omnigent:a2ui:catalog:basic-subset:v1",
+            "components": [
+              {
+                "id": "root",
+                "component": "DateTimeInput",
+                "value": "2026-01-01T09:30",
+                "enableDate": true,
+                "enableTime": true
+              }
+            ]
+          }
+        }
+      ],
+      "accepted": true
+    },
+    {
+      "name": "DateTimeInput min as a time",
+      "messages": [
+        {
+          "version": "1.0",
+          "createSurface": {
+            "surfaceId": "s1",
+            "catalogId": "urn:omnigent:a2ui:catalog:basic-subset:v1",
+            "components": [
+              {
+                "id": "root",
+                "component": "DateTimeInput",
+                "value": "",
+                "enableTime": true,
+                "min": "09:30:00"
+              }
+            ]
+          }
+        }
+      ],
+      "accepted": true
+    },
+    {
+      "name": "DateTimeInput min as a date-time with a lowercase t",
+      "messages": [
+        {
+          "version": "1.0",
+          "createSurface": {
+            "surfaceId": "s1",
+            "catalogId": "urn:omnigent:a2ui:catalog:basic-subset:v1",
+            "components": [
+              {
+                "id": "root",
+                "component": "DateTimeInput",
+                "value": "",
+                "enableDate": true,
+                "enableTime": true,
+                "min": "2026-01-01t09:30"
+              }
+            ]
+          }
+        }
+      ],
+      "accepted": false,
+      "path": "/0/createSurface/components/0/min"
+    },
+    {
+      "name": "DateTimeInput max as a date-time with a lowercase t",
+      "messages": [
+        {
+          "version": "1.0",
+          "createSurface": {
+            "surfaceId": "s1",
+            "catalogId": "urn:omnigent:a2ui:catalog:basic-subset:v1",
+            "components": [
+              {
+                "id": "root",
+                "component": "DateTimeInput",
+                "value": "",
+                "enableDate": true,
+                "enableTime": true,
+                "max": "2026-01-01t09:30:00"
+              }
+            ]
+          }
+        }
+      ],
+      "accepted": false,
+      "path": "/0/createSurface/components/0/max"
+    },
+    {
+      "name": "DateTimeInput value as a date-time with a lowercase t",
+      "messages": [
+        {
+          "version": "1.0",
+          "createSurface": {
+            "surfaceId": "s1",
+            "catalogId": "urn:omnigent:a2ui:catalog:basic-subset:v1",
+            "components": [
+              {
+                "id": "root",
+                "component": "DateTimeInput",
+                "value": "2026-01-01t09:30",
+                "enableDate": true,
+                "enableTime": true
+              }
+            ]
+          }
+        }
+      ],
+      "accepted": false,
+      "path": "/0/createSurface/components/0/value"
+    },
+    {
+      "name": "DateTimeInput value with a lowercase t and an offset",
+      "messages": [
+        {
+          "version": "1.0",
+          "createSurface": {
+            "surfaceId": "s1",
+            "catalogId": "urn:omnigent:a2ui:catalog:basic-subset:v1",
+            "components": [
+              {
+                "id": "root",
+                "component": "DateTimeInput",
+                "value": "2026-01-01t09:30Z",
+                "enableDate": true,
+                "enableTime": true
+              }
+            ]
+          }
+        }
+      ],
+      "accepted": false,
+      "path": "/0/createSurface/components/0/value"
+    },
+    {
+      "name": "DateTimeInput min as a time with an offset",
+      "messages": [
+        {
+          "version": "1.0",
+          "createSurface": {
+            "surfaceId": "s1",
+            "catalogId": "urn:omnigent:a2ui:catalog:basic-subset:v1",
+            "components": [
+              {
+                "id": "root",
+                "component": "DateTimeInput",
+                "value": "",
+                "enableTime": true,
+                "min": "09:30:00Z"
+              }
+            ]
+          }
+        }
+      ],
+      "accepted": false,
+      "path": "/0/createSurface/components/0/min"
+    },
+    {
+      "name": "DateTimeInput max as a date-time with an offset",
+      "messages": [
+        {
+          "version": "1.0",
+          "createSurface": {
+            "surfaceId": "s1",
+            "catalogId": "urn:omnigent:a2ui:catalog:basic-subset:v1",
+            "components": [
+              {
+                "id": "root",
+                "component": "DateTimeInput",
+                "value": "",
+                "enableDate": true,
+                "enableTime": true,
+                "max": "2026-01-01T09:30:00+02:00"
+              }
+            ]
+          }
+        }
+      ],
+      "accepted": false,
+      "path": "/0/createSurface/components/0/max"
+    },
+    {
+      "name": "DateTimeInput value with an offset",
+      "messages": [
+        {
+          "version": "1.0",
+          "createSurface": {
+            "surfaceId": "s1",
+            "catalogId": "urn:omnigent:a2ui:catalog:basic-subset:v1",
+            "components": [
+              {
+                "id": "root",
+                "component": "DateTimeInput",
+                "value": "2026-01-01T09:30:00-05:00",
+                "enableDate": true,
+                "enableTime": true
+              }
+            ]
+          }
+        }
+      ],
+      "accepted": false,
+      "path": "/0/createSurface/components/0/value"
+    },
+    {
+      "name": "an Icon with a host glyph and weight",
+      "messages": [
+        {
+          "version": "1.0",
+          "createSurface": {
+            "surfaceId": "s1",
+            "catalogId": "urn:omnigent:a2ui:catalog:basic-subset:v1",
+            "components": [{ "id": "root", "component": "Icon", "name": "calendar", "weight": 1 }]
+          }
+        }
+      ],
+      "accepted": true
+    },
+    {
+      "name": "a later message replaces a component by id",
+      "messages": [
+        {
+          "version": "1.0",
+          "createSurface": {
+            "surfaceId": "s1",
+            "catalogId": "urn:omnigent:a2ui:catalog:basic-subset:v1",
+            "components": [{ "id": "root", "component": "Text", "text": "hi" }]
+          }
+        },
+        {
+          "version": "1.0",
+          "updateComponents": {
+            "surfaceId": "s1",
+            "components": [{ "id": "root", "component": "Text", "text": "bye" }]
+          }
+        }
+      ],
+      "accepted": true
+    },
+    {
+      "name": "an unknown component key",
+      "messages": [
+        {
+          "version": "1.0",
+          "createSurface": {
+            "surfaceId": "s1",
+            "catalogId": "urn:omnigent:a2ui:catalog:basic-subset:v1",
+            "components": [{ "id": "root", "component": "Text", "text": "hi", "foo": 1 }]
+          }
+        }
+      ],
+      "accepted": false,
+      "path": "/0/createSurface/components/0/foo"
+    },
+    {
+      "name": "@checks on a component that isn't checkable",
+      "messages": [
+        {
+          "version": "1.0",
+          "createSurface": {
+            "surfaceId": "s1",
+            "catalogId": "urn:omnigent:a2ui:catalog:basic-subset:v1",
+            "components": [
+              {
+                "id": "root",
+                "component": "Text",
+                "text": "hi",
+                "@checks": [{ "condition": { "@path": "/ok" } }]
+              }
+            ]
+          }
+        }
+      ],
+      "accepted": false
+    },
+    {
+      "name": "empty @checks on a Text",
+      "messages": [
+        {
+          "version": "1.0",
+          "createSurface": {
+            "surfaceId": "s1",
+            "catalogId": "urn:omnigent:a2ui:catalog:basic-subset:v1",
+            "components": [{ "id": "root", "component": "Text", "text": "hi", "@checks": [] }]
+          }
+        }
+      ],
+      "accepted": false
+    },
+    {
+      "name": "an invalid @accessibility value",
+      "messages": [
+        {
+          "version": "1.0",
+          "createSurface": {
+            "surfaceId": "s1",
+            "catalogId": "urn:omnigent:a2ui:catalog:basic-subset:v1",
+            "components": [
+              {
+                "id": "root",
+                "component": "Text",
+                "text": "hi",
+                "@accessibility": { "live": "invalid" }
+              }
+            ]
+          }
+        }
+      ],
+      "accepted": false
+    },
+    {
+      "name": "@metadata with a key other than extensions",
+      "messages": [
+        {
+          "version": "1.0",
+          "createSurface": {
+            "surfaceId": "s1",
+            "catalogId": "urn:omnigent:a2ui:catalog:basic-subset:v1",
+            "components": [
+              { "id": "root", "component": "Text", "text": "hi", "@metadata": { "invalid": true } }
+            ]
+          }
+        }
+      ],
+      "accepted": false
+    },
+    {
+      "name": "@metadata with a non-identifier extension key",
+      "messages": [
+        {
+          "version": "1.0",
+          "createSurface": {
+            "surfaceId": "s1",
+            "catalogId": "urn:omnigent:a2ui:catalog:basic-subset:v1",
+            "components": [
+              {
+                "id": "root",
+                "component": "Text",
+                "text": "hi",
+                "@metadata": { "extensions": { "bad-key": 1 } }
+              }
+            ]
+          }
+        }
+      ],
+      "accepted": false
+    },
+    {
+      "name": "a non-string @catalogId",
+      "messages": [
+        {
+          "version": "1.0",
+          "createSurface": {
+            "surfaceId": "s1",
+            "catalogId": "urn:omnigent:a2ui:catalog:basic-subset:v1",
+            "components": [{ "id": "root", "component": "Text", "text": "hi", "@catalogId": 7 }]
+          }
+        }
+      ],
+      "accepted": false
+    },
+    {
+      "name": "@catalogId naming another catalog",
+      "messages": [
+        {
+          "version": "1.0",
+          "createSurface": {
+            "surfaceId": "s1",
+            "catalogId": "urn:omnigent:a2ui:catalog:basic-subset:v1",
+            "components": [
+              { "id": "root", "component": "Text", "text": "hi", "@catalogId": "urn:other" }
+            ]
+          }
+        }
+      ],
+      "accepted": false
+    },
+    {
+      "name": "an Icon with a non-number weight",
+      "messages": [
+        {
+          "version": "1.0",
+          "createSurface": {
+            "surfaceId": "s1",
+            "catalogId": "urn:omnigent:a2ui:catalog:basic-subset:v1",
+            "components": [
+              { "id": "root", "component": "Icon", "name": "calendar", "weight": "bad" }
+            ]
+          }
+        }
+      ],
+      "accepted": false
+    },
+    {
+      "name": "an Icon with an extra key",
+      "messages": [
+        {
+          "version": "1.0",
+          "createSurface": {
+            "surfaceId": "s1",
+            "catalogId": "urn:omnigent:a2ui:catalog:basic-subset:v1",
+            "components": [
+              { "id": "root", "component": "Icon", "name": "calendar", "svgPath": "M0 0" }
+            ]
+          }
+        }
+      ],
+      "accepted": false
+    },
+    {
+      "name": "an Icon with a basic-catalog glyph the host lacks",
+      "messages": [
+        {
+          "version": "1.0",
+          "createSurface": {
+            "surfaceId": "s1",
+            "catalogId": "urn:omnigent:a2ui:catalog:basic-subset:v1",
+            "components": [{ "id": "root", "component": "Icon", "name": "accountCircle" }]
+          }
+        }
+      ],
+      "accepted": false
+    },
+    {
+      "name": "an Icon with @checks",
+      "messages": [
+        {
+          "version": "1.0",
+          "createSurface": {
+            "surfaceId": "s1",
+            "catalogId": "urn:omnigent:a2ui:catalog:basic-subset:v1",
+            "components": [
+              {
+                "id": "root",
+                "component": "Icon",
+                "name": "calendar",
+                "@checks": [{ "condition": { "@path": "/ok" } }]
+              }
+            ]
+          }
+        }
+      ],
+      "accepted": false
+    },
+    {
+      "name": "an unknown component type",
+      "messages": [
+        {
+          "version": "1.0",
+          "createSurface": {
+            "surfaceId": "s1",
+            "catalogId": "urn:omnigent:a2ui:catalog:basic-subset:v1",
+            "components": [
+              { "id": "root", "component": "Image", "url": "https://example.com/a.png" }
+            ]
+          }
+        }
+      ],
+      "accepted": false
+    },
+    {
+      "name": "a Text with variant h4",
+      "messages": [
+        {
+          "version": "1.0",
+          "createSurface": {
+            "surfaceId": "s1",
+            "catalogId": "urn:omnigent:a2ui:catalog:basic-subset:v1",
+            "components": [{ "id": "root", "component": "Text", "text": "hi", "variant": "h4" }]
+          }
+        }
+      ],
+      "accepted": false,
+      "path": "/0/createSurface/components/0/variant"
+    },
+    {
+      "name": "a Text whose text is a number",
+      "messages": [
+        {
+          "version": "1.0",
+          "createSurface": {
+            "surfaceId": "s1",
+            "catalogId": "urn:omnigent:a2ui:catalog:basic-subset:v1",
+            "components": [{ "id": "root", "component": "Text", "text": 5 }]
+          }
+        }
+      ],
+      "accepted": false,
+      "path": "/0/createSurface/components/0/text"
+    },
+    {
+      "name": "a Text without text",
+      "messages": [
+        {
+          "version": "1.0",
+          "createSurface": {
+            "surfaceId": "s1",
+            "catalogId": "urn:omnigent:a2ui:catalog:basic-subset:v1",
+            "components": [{ "id": "root", "component": "Text" }]
+          }
+        }
+      ],
+      "accepted": false,
+      "path": "/0/createSurface/components/0"
+    },
+    {
+      "name": "a Button without an action",
+      "messages": [
+        {
+          "version": "1.0",
+          "createSurface": {
+            "surfaceId": "s1",
+            "catalogId": "urn:omnigent:a2ui:catalog:basic-subset:v1",
+            "components": [
+              { "id": "root", "component": "Button", "child": "label" },
+              { "id": "label", "component": "Text", "text": "Go" }
+            ]
+          }
+        }
+      ],
+      "accepted": false,
+      "path": "/0/createSurface/components/0"
+    },
+    {
+      "name": "a Button with an unknown variant",
+      "messages": [
+        {
+          "version": "1.0",
+          "createSurface": {
+            "surfaceId": "s1",
+            "catalogId": "urn:omnigent:a2ui:catalog:basic-subset:v1",
+            "components": [
+              {
+                "id": "root",
+                "component": "Button",
+                "child": "label",
+                "action": { "event": { "name": "go" } },
+                "variant": "link"
+              },
+              { "id": "label", "component": "Text", "text": "Go" }
+            ]
+          }
+        }
+      ],
+      "accepted": false,
+      "path": "/0/createSurface/components/0/variant"
+    },
+    {
+      "name": "a Slider without max",
+      "messages": [
+        {
+          "version": "1.0",
+          "createSurface": {
+            "surfaceId": "s1",
+            "catalogId": "urn:omnigent:a2ui:catalog:basic-subset:v1",
+            "components": [{ "id": "root", "component": "Slider", "value": 1 }]
+          }
+        }
+      ],
+      "accepted": false,
+      "path": "/0/createSurface/components/0"
+    },
+    {
+      "name": "a Row with an unknown justify",
+      "messages": [
+        {
+          "version": "1.0",
+          "createSurface": {
+            "surfaceId": "s1",
+            "catalogId": "urn:omnigent:a2ui:catalog:basic-subset:v1",
+            "components": [{ "id": "root", "component": "Row", "children": [], "justify": "left" }]
+          }
+        }
+      ],
+      "accepted": false,
+      "path": "/0/createSurface/components/0/justify"
+    },
+    {
+      "name": "a Column with an unknown align",
+      "messages": [
+        {
+          "version": "1.0",
+          "createSurface": {
+            "surfaceId": "s1",
+            "catalogId": "urn:omnigent:a2ui:catalog:basic-subset:v1",
+            "components": [{ "id": "root", "component": "Column", "children": [], "align": "top" }]
+          }
+        }
+      ],
+      "accepted": false,
+      "path": "/0/createSurface/components/0/align"
+    },
+    {
+      "name": "a List with an unknown direction",
+      "messages": [
+        {
+          "version": "1.0",
+          "createSurface": {
+            "surfaceId": "s1",
+            "catalogId": "urn:omnigent:a2ui:catalog:basic-subset:v1",
+            "components": [{ "id": "root", "component": "List", "children": [], "direction": "up" }]
+          }
+        }
+      ],
+      "accepted": false,
+      "path": "/0/createSurface/components/0/direction"
+    },
+    {
+      "name": "a Divider with an unknown axis",
+      "messages": [
+        {
+          "version": "1.0",
+          "createSurface": {
+            "surfaceId": "s1",
+            "catalogId": "urn:omnigent:a2ui:catalog:basic-subset:v1",
+            "components": [{ "id": "root", "component": "Divider", "axis": "diagonal" }]
+          }
+        }
+      ],
+      "accepted": false,
+      "path": "/0/createSurface/components/0/axis"
+    },
+    {
+      "name": "a TextField with an unknown variant",
+      "messages": [
+        {
+          "version": "1.0",
+          "createSurface": {
+            "surfaceId": "s1",
+            "catalogId": "urn:omnigent:a2ui:catalog:basic-subset:v1",
+            "components": [
+              {
+                "id": "root",
+                "component": "TextField",
+                "label": "L",
+                "value": "",
+                "variant": "password"
+              }
+            ]
+          }
+        }
+      ],
+      "accepted": false,
+      "path": "/0/createSurface/components/0/variant"
+    },
+    {
+      "name": "a ChoicePicker with an unknown displayStyle",
+      "messages": [
+        {
+          "version": "1.0",
+          "createSurface": {
+            "surfaceId": "s1",
+            "catalogId": "urn:omnigent:a2ui:catalog:basic-subset:v1",
+            "components": [
+              {
+                "id": "root",
+                "component": "ChoicePicker",
+                "options": [{ "label": "A", "value": "a" }],
+                "value": [],
+                "displayStyle": "radio"
+              }
+            ]
+          }
+        }
+      ],
+      "accepted": false,
+      "path": "/0/createSurface/components/0/displayStyle"
+    },
+    {
+      "name": "Tabs without a tab",
+      "messages": [
+        {
+          "version": "1.0",
+          "createSurface": {
+            "surfaceId": "s1",
+            "catalogId": "urn:omnigent:a2ui:catalog:basic-subset:v1",
+            "components": [{ "id": "root", "component": "Tabs", "tabs": [] }]
+          }
+        }
+      ],
+      "accepted": false,
+      "path": "/0/createSurface/components/0/tabs"
+    },
+    {
+      "name": "duplicate ids in one components array",
+      "messages": [
+        {
+          "version": "1.0",
+          "createSurface": {
+            "surfaceId": "s1",
+            "catalogId": "urn:omnigent:a2ui:catalog:basic-subset:v1",
+            "components": [
+              { "id": "root", "component": "Text", "text": "hi" },
+              { "id": "root", "component": "Text", "text": "again" }
+            ]
+          }
+        }
+      ],
+      "accepted": false
+    },
+    {
+      "name": "an empty components array on createSurface",
+      "messages": [
+        {
+          "version": "1.0",
+          "createSurface": {
+            "surfaceId": "s1",
+            "catalogId": "urn:omnigent:a2ui:catalog:basic-subset:v1",
+            "components": []
+          }
+        }
+      ],
+      "accepted": false
+    },
+    {
+      "name": "an empty components array on updateComponents",
+      "messages": [
+        {
+          "version": "1.0",
+          "createSurface": {
+            "surfaceId": "s1",
+            "catalogId": "urn:omnigent:a2ui:catalog:basic-subset:v1"
+          }
+        },
+        { "version": "1.0", "updateComponents": { "surfaceId": "s1", "components": [] } }
+      ],
+      "accepted": false
+    },
+    {
+      "name": "a null createSurface dataModel",
+      "messages": [
+        {
+          "version": "1.0",
+          "createSurface": {
+            "surfaceId": "s1",
+            "catalogId": "urn:omnigent:a2ui:catalog:basic-subset:v1",
+            "dataModel": null
+          }
+        }
+      ],
+      "accepted": false
+    },
+    {
+      "name": "a non-string component type",
+      "messages": [
+        {
+          "version": "1.0",
+          "createSurface": {
+            "surfaceId": "s1",
+            "catalogId": "urn:omnigent:a2ui:catalog:basic-subset:v1",
+            "components": [{ "id": "root", "component": ["Text"], "text": "hi" }]
+          }
+        }
+      ],
+      "accepted": false
+    },
+    {
+      "name": "a non-string Icon name",
+      "messages": [
+        {
+          "version": "1.0",
+          "createSurface": {
+            "surfaceId": "s1",
+            "catalogId": "urn:omnigent:a2ui:catalog:basic-subset:v1",
+            "components": [{ "id": "root", "component": "Icon", "name": ["check"] }]
+          }
+        }
+      ],
+      "accepted": false
+    },
+    {
+      "name": "a Text value with a malformed function call",
+      "messages": [
+        {
+          "version": "1.0",
+          "createSurface": {
+            "surfaceId": "s1",
+            "catalogId": "urn:omnigent:a2ui:catalog:basic-subset:v1",
+            "components": [{ "id": "root", "component": "Text", "text": { "@call": [] } }]
+          }
+        }
+      ],
+      "accepted": false
+    },
+    {
+      "name": "function calls nested 8 deep",
+      "messages": [
+        {
+          "version": "1.0",
+          "createSurface": {
+            "surfaceId": "s1",
+            "catalogId": "urn:omnigent:a2ui:catalog:basic-subset:v1",
+            "components": [
+              {
+                "id": "root",
+                "component": "Text",
+                "text": {
+                  "@call": "formatString",
+                  "args": {
+                    "value": {
+                      "@call": "formatString",
+                      "args": {
+                        "value": {
+                          "@call": "formatString",
+                          "args": {
+                            "value": {
+                              "@call": "formatString",
+                              "args": {
+                                "value": {
+                                  "@call": "formatString",
+                                  "args": {
+                                    "value": {
+                                      "@call": "formatString",
+                                      "args": {
+                                        "value": {
+                                          "@call": "formatString",
+                                          "args": {
+                                            "value": {
+                                              "@call": "formatString",
+                                              "args": { "value": "x" }
+                                            }
+                                          }
+                                        }
+                                      }
+                                    }
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "accepted": true
+    },
+    {
+      "name": "an unknown function",
+      "messages": [
+        {
+          "version": "1.0",
+          "createSurface": {
+            "surfaceId": "s1",
+            "catalogId": "urn:omnigent:a2ui:catalog:basic-subset:v1",
+            "components": [
+              { "id": "root", "component": "Text", "text": { "@call": "nope", "args": {} } }
+            ]
+          }
+        }
+      ],
+      "accepted": false,
+      "server_only": true,
+      "path": "/0/createSurface/components/0/text/@call"
+    },
+    {
+      "name": "a call with a returnType",
+      "messages": [
+        {
+          "version": "1.0",
+          "createSurface": {
+            "surfaceId": "s1",
+            "catalogId": "urn:omnigent:a2ui:catalog:basic-subset:v1",
+            "components": [
+              {
+                "id": "root",
+                "component": "Text",
+                "text": {
+                  "@call": "formatString",
+                  "args": { "value": "x" },
+                  "returnType": "string"
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "accepted": false,
+      "server_only": true,
+      "path": "/0/createSurface/components/0/text"
+    },
+    {
+      "name": "a binding with an extra key",
+      "messages": [
+        {
+          "version": "1.0",
+          "createSurface": {
+            "surfaceId": "s1",
+            "catalogId": "urn:omnigent:a2ui:catalog:basic-subset:v1",
+            "components": [{ "id": "root", "component": "Text", "text": { "@path": "/a", "x": 1 } }]
+          }
+        }
+      ],
+      "accepted": false,
+      "server_only": true,
+      "path": "/0/createSurface/components/0/text"
+    },
+    {
+      "name": "an extra @accessibility key",
+      "messages": [
+        {
+          "version": "1.0",
+          "createSurface": {
+            "surfaceId": "s1",
+            "catalogId": "urn:omnigent:a2ui:catalog:basic-subset:v1",
+            "components": [
+              {
+                "id": "root",
+                "component": "Text",
+                "text": "hi",
+                "@accessibility": { "label": "Greeting", "hint": "x" }
+              }
+            ]
+          }
+        }
+      ],
+      "accepted": false,
+      "server_only": true,
+      "path": "/0/createSurface/components/0/@accessibility"
+    },
+    {
+      "name": "a legacy bare accessibility key",
+      "messages": [
+        {
+          "version": "1.0",
+          "createSurface": {
+            "surfaceId": "s1",
+            "catalogId": "urn:omnigent:a2ui:catalog:basic-subset:v1",
+            "components": [
+              {
+                "id": "root",
+                "component": "Text",
+                "text": "hi",
+                "accessibility": { "label": "Greeting" }
+              }
+            ]
+          }
+        }
+      ],
+      "accepted": false,
+      "server_only": true,
+      "path": "/0/createSurface/components/0/accessibility"
+    },
+    {
+      "name": "an empty event name",
+      "messages": [
+        {
+          "version": "1.0",
+          "createSurface": {
+            "surfaceId": "s1",
+            "catalogId": "urn:omnigent:a2ui:catalog:basic-subset:v1",
+            "components": [
+              {
+                "id": "root",
+                "component": "Button",
+                "child": "label",
+                "action": { "event": { "name": "" } }
+              },
+              { "id": "label", "component": "Text", "text": "Go" }
+            ]
+          }
+        }
+      ],
+      "accepted": false,
+      "server_only": true,
+      "path": "/0/createSurface/components/0/action/event/name"
+    },
+    {
+      "name": "an array data-model root",
+      "messages": [
+        {
+          "version": "1.0",
+          "createSurface": {
+            "surfaceId": "s1",
+            "catalogId": "urn:omnigent:a2ui:catalog:basic-subset:v1"
+          }
+        },
+        { "version": "1.0", "updateDataModel": { "surfaceId": "s1", "path": "/", "value": [] } }
+      ],
+      "accepted": false,
+      "server_only": true,
+      "path": "/1/updateDataModel"
+    },
+    {
+      "name": "DateTimeInput min not in an ISO format",
+      "messages": [
+        {
+          "version": "1.0",
+          "createSurface": {
+            "surfaceId": "s1",
+            "catalogId": "urn:omnigent:a2ui:catalog:basic-subset:v1",
+            "components": [
+              {
+                "id": "root",
+                "component": "DateTimeInput",
+                "value": "",
+                "enableDate": true,
+                "min": "soon"
+              }
+            ]
+          }
+        }
+      ],
+      "accepted": false,
+      "server_only": true,
+      "path": "/0/createSurface/components/0/min"
+    },
+    {
+      "name": "a ChoicePicker option with an extra key",
+      "messages": [
+        {
+          "version": "1.0",
+          "createSurface": {
+            "surfaceId": "s1",
+            "catalogId": "urn:omnigent:a2ui:catalog:basic-subset:v1",
+            "components": [
+              {
+                "id": "root",
+                "component": "ChoicePicker",
+                "value": [],
+                "options": [{ "label": "A", "value": "a", "extra": 1 }]
+              }
+            ]
+          }
+        }
+      ],
+      "accepted": false,
+      "server_only": true,
+      "path": "/0/createSurface/components/0/options/0"
+    },
+    {
+      "name": "a call naming the surface's catalog",
+      "messages": [
+        {
+          "version": "1.0",
+          "createSurface": {
+            "surfaceId": "s1",
+            "catalogId": "urn:omnigent:a2ui:catalog:basic-subset:v1",
+            "components": [
+              {
+                "id": "root",
+                "component": "Text",
+                "text": {
+                  "@call": "formatString",
+                  "args": { "value": "x" },
+                  "catalogId": "urn:omnigent:a2ui:catalog:basic-subset:v1"
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "accepted": true
+    },
+    {
+      "name": "a call naming another catalog",
+      "messages": [
+        {
+          "version": "1.0",
+          "createSurface": {
+            "surfaceId": "s1",
+            "catalogId": "urn:omnigent:a2ui:catalog:basic-subset:v1",
+            "components": [
+              {
+                "id": "root",
+                "component": "Text",
+                "text": {
+                  "@call": "formatString",
+                  "args": { "value": "x" },
+                  "catalogId": "urn:other"
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "accepted": false,
+      "path": "/0/createSurface/components/0/text/catalogId"
+    },
+    {
+      "name": "a call naming an empty catalog",
+      "messages": [
+        {
+          "version": "1.0",
+          "createSurface": {
+            "surfaceId": "s1",
+            "catalogId": "urn:omnigent:a2ui:catalog:basic-subset:v1",
+            "components": [
+              {
+                "id": "root",
+                "component": "Text",
+                "text": { "@call": "formatString", "args": { "value": "x" }, "catalogId": "" }
+              }
+            ]
+          }
+        }
+      ],
+      "accepted": false,
+      "path": "/0/createSurface/components/0/text/catalogId"
+    },
+    {
+      "name": "an action function call naming another catalog",
+      "messages": [
+        {
+          "version": "1.0",
+          "createSurface": {
+            "surfaceId": "s1",
+            "catalogId": "urn:omnigent:a2ui:catalog:basic-subset:v1",
+            "components": [
+              {
+                "id": "root",
+                "component": "Button",
+                "child": "label",
+                "action": {
+                  "functionCall": {
+                    "@call": "required",
+                    "args": { "value": "x" },
+                    "catalogId": "urn:other"
+                  }
+                }
+              },
+              { "id": "label", "component": "Text", "text": "Go" }
+            ]
+          }
+        }
+      ],
+      "accepted": false,
+      "path": "/0/createSurface/components/0/action/functionCall/catalogId"
+    },
+    {
+      "name": "a check condition naming another catalog",
+      "messages": [
+        {
+          "version": "1.0",
+          "createSurface": {
+            "surfaceId": "s1",
+            "catalogId": "urn:omnigent:a2ui:catalog:basic-subset:v1",
+            "components": [
+              {
+                "id": "root",
+                "component": "TextField",
+                "label": "L",
+                "value": "",
+                "@checks": [
+                  {
+                    "condition": {
+                      "@call": "required",
+                      "args": { "value": { "@path": "/v" } },
+                      "catalogId": "urn:other"
+                    }
+                  }
+                ]
+              }
+            ]
+          }
+        }
+      ],
+      "accepted": false,
+      "path": "/0/createSurface/components/0/@checks/0/condition/catalogId"
+    },
+    {
+      "name": "a nested call naming another catalog",
+      "messages": [
+        {
+          "version": "1.0",
+          "createSurface": {
+            "surfaceId": "s1",
+            "catalogId": "urn:omnigent:a2ui:catalog:basic-subset:v1",
+            "components": [
+              {
+                "id": "root",
+                "component": "Text",
+                "text": {
+                  "@call": "formatString",
+                  "args": {
+                    "value": {
+                      "@call": "formatNumber",
+                      "args": { "value": 1 },
+                      "catalogId": "urn:other"
+                    }
+                  }
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "accepted": false,
+      "path": "/0/createSurface/components/0/text/args/value/catalogId"
+    },
+    {
+      "name": "an accessibility label call naming another catalog",
+      "messages": [
+        {
+          "version": "1.0",
+          "createSurface": {
+            "surfaceId": "s1",
+            "catalogId": "urn:omnigent:a2ui:catalog:basic-subset:v1",
+            "components": [
+              {
+                "id": "root",
+                "component": "Text",
+                "text": "hi",
+                "@accessibility": {
+                  "label": {
+                    "@call": "formatString",
+                    "args": { "value": "x" },
+                    "catalogId": "urn:other"
+                  }
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "accepted": false,
+      "path": "/0/createSurface/components/0/@accessibility/label/catalogId"
+    },
+    {
+      "name": "an event context call naming another catalog",
+      "messages": [
+        {
+          "version": "1.0",
+          "createSurface": {
+            "surfaceId": "s1",
+            "catalogId": "urn:omnigent:a2ui:catalog:basic-subset:v1",
+            "components": [
+              {
+                "id": "root",
+                "component": "Button",
+                "child": "label",
+                "action": {
+                  "event": {
+                    "name": "go",
+                    "context": {
+                      "k": {
+                        "@call": "formatString",
+                        "args": { "value": "x" },
+                        "catalogId": "urn:other"
+                      }
+                    }
+                  }
+                }
+              },
+              { "id": "label", "component": "Text", "text": "Go" }
+            ]
+          }
+        }
+      ],
+      "accepted": false,
+      "path": "/0/createSurface/components/0/action/event/context/k/catalogId"
+    },
+    {
+      "name": "function calls nested 9 deep",
+      "messages": [
+        {
+          "version": "1.0",
+          "createSurface": {
+            "surfaceId": "s1",
+            "catalogId": "urn:omnigent:a2ui:catalog:basic-subset:v1",
+            "components": [
+              {
+                "id": "root",
+                "component": "Text",
+                "text": {
+                  "@call": "formatString",
+                  "args": {
+                    "value": {
+                      "@call": "formatString",
+                      "args": {
+                        "value": {
+                          "@call": "formatString",
+                          "args": {
+                            "value": {
+                              "@call": "formatString",
+                              "args": {
+                                "value": {
+                                  "@call": "formatString",
+                                  "args": {
+                                    "value": {
+                                      "@call": "formatString",
+                                      "args": {
+                                        "value": {
+                                          "@call": "formatString",
+                                          "args": {
+                                            "value": {
+                                              "@call": "formatString",
+                                              "args": {
+                                                "value": {
+                                                  "@call": "formatString",
+                                                  "args": { "value": "x" }
+                                                }
+                                              }
+                                            }
+                                          }
+                                        }
+                                      }
+                                    }
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "accepted": false
+    },
+    {
+      "name": "an unknown @ key nested in an event context",
+      "messages": [
+        {
+          "version": "1.0",
+          "createSurface": {
+            "surfaceId": "s1",
+            "catalogId": "urn:omnigent:a2ui:catalog:basic-subset:v1",
+            "components": [
+              {
+                "id": "root",
+                "component": "Button",
+                "child": "label",
+                "action": { "event": { "name": "go", "context": { "k": { "a": { "@x": 1 } } } } }
+              },
+              { "id": "label", "component": "Text", "text": "Go" }
+            ]
+          }
+        }
+      ],
+      "accepted": false,
+      "path": "/0/createSurface/components/0/action/event/context/k/a/@x"
+    },
+    {
+      "name": "an unknown @ key in an event context array",
+      "messages": [
+        {
+          "version": "1.0",
+          "createSurface": {
+            "surfaceId": "s1",
+            "catalogId": "urn:omnigent:a2ui:catalog:basic-subset:v1",
+            "components": [
+              {
+                "id": "root",
+                "component": "Button",
+                "child": "label",
+                "action": { "event": { "name": "go", "context": { "k": [{ "@type": "Person" }] } } }
+              },
+              { "id": "label", "component": "Text", "text": "Go" }
+            ]
+          }
+        }
+      ],
+      "accepted": false,
+      "path": "/0/createSurface/components/0/action/event/context/k/0/@type"
+    },
+    {
+      "name": "an unknown @ key in an event context object",
+      "messages": [
+        {
+          "version": "1.0",
+          "createSurface": {
+            "surfaceId": "s1",
+            "catalogId": "urn:omnigent:a2ui:catalog:basic-subset:v1",
+            "components": [
+              {
+                "id": "root",
+                "component": "Button",
+                "child": "label",
+                "action": { "event": { "name": "go", "context": { "k": { "@id": "x" } } } }
+              },
+              { "id": "label", "component": "Text", "text": "Go" }
+            ]
+          }
+        }
+      ],
+      "accepted": false,
+      "path": "/0/createSurface/components/0/action/event/context/k/@id"
+    },
+    {
+      "name": "a lone @ key nested in an event context",
+      "messages": [
+        {
+          "version": "1.0",
+          "createSurface": {
+            "surfaceId": "s1",
+            "catalogId": "urn:omnigent:a2ui:catalog:basic-subset:v1",
+            "components": [
+              {
+                "id": "root",
+                "component": "Button",
+                "child": "label",
+                "action": { "event": { "name": "go", "context": { "k": { "a": { "@": 1 } } } } }
+              },
+              { "id": "label", "component": "Text", "text": "Go" }
+            ]
+          }
+        }
+      ],
+      "accepted": false,
+      "path": "/0/createSurface/components/0/action/event/context/k/a/@"
+    },
+    {
+      "name": "an unknown @ key in a function call's args",
+      "messages": [
+        {
+          "version": "1.0",
+          "createSurface": {
+            "surfaceId": "s1",
+            "catalogId": "urn:omnigent:a2ui:catalog:basic-subset:v1",
+            "components": [
+              {
+                "id": "root",
+                "component": "Text",
+                "text": { "@call": "formatString", "args": { "value": "x", "@x": 1 } }
+              }
+            ]
+          }
+        }
+      ],
+      "accepted": false,
+      "path": "/0/createSurface/components/0/text/args/@x"
+    },
+    {
+      "name": "an unknown @ key in @accessibility",
+      "messages": [
+        {
+          "version": "1.0",
+          "createSurface": {
+            "surfaceId": "s1",
+            "catalogId": "urn:omnigent:a2ui:catalog:basic-subset:v1",
+            "components": [
+              {
+                "id": "root",
+                "component": "Text",
+                "text": "hi",
+                "@accessibility": { "label": "Greeting", "@x": 1 }
+              }
+            ]
+          }
+        }
+      ],
+      "accepted": false,
+      "path": "/0/createSurface/components/0/@accessibility/@x"
+    },
+    {
+      "name": "an escaped @@ key nested in an event context",
+      "messages": [
+        {
+          "version": "1.0",
+          "createSurface": {
+            "surfaceId": "s1",
+            "catalogId": "urn:omnigent:a2ui:catalog:basic-subset:v1",
+            "components": [
+              {
+                "id": "root",
+                "component": "Button",
+                "child": "label",
+                "action": { "event": { "name": "go", "context": { "k": { "a": { "@@x": 1 } } } } }
+              },
+              { "id": "label", "component": "Text", "text": "Go" }
+            ]
+          }
+        }
+      ],
+      "accepted": true
+    },
+    {
+      "name": "an unknown @ key in a @metadata extension",
+      "messages": [
+        {
+          "version": "1.0",
+          "createSurface": {
+            "surfaceId": "s1",
+            "catalogId": "urn:omnigent:a2ui:catalog:basic-subset:v1",
+            "components": [
+              {
+                "id": "root",
+                "component": "Text",
+                "text": "hi",
+                "@metadata": { "extensions": { "x_note": { "@x": 1 } } }
+              }
+            ]
+          }
+        }
+      ],
+      "accepted": true
+    }
+  ]
+}
