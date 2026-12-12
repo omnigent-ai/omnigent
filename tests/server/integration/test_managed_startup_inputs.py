@@ -2598,6 +2598,7 @@ async def test_runner_recovery_full_failed_queue_stays_bounded(
         (33, "failed_reads"),
         (33, "later_page_fails"),
         (33, "later_page_keeps_failing"),
+        (33, "later_page_fails_after_clean_scan"),
     ],
     ids=[
         "idle_two_pages",
@@ -2608,6 +2609,7 @@ async def test_runner_recovery_full_failed_queue_stays_bounded(
         "failed_reads",
         "later_page_fails",
         "later_page_keeps_failing",
+        "later_page_fails_after_clean_scan",
     ],
 )
 async def test_host_recovery_backs_off_per_scan_not_per_page(
@@ -2630,26 +2632,24 @@ async def test_host_recovery_backs_off_per_scan_not_per_page(
     first_page = session_ids[:32]
     # Work appears in the scan after the idle wait has reached its 30 s cap.
     active_scan = 7
-    # The third scan's second page raises, once or on every scan from then on.
-    failing_scan = 2
-    later_page_failed = False
+    # Scans whose second page raises. The keeps-failing scenario fails every scan from the
+    # third on; the last scenario fails two scans with a clean scan between them.
+    raising_scans = {
+        "later_page_fails": {2},
+        "later_page_keeps_failing": set(range(2, 8)),
+        "later_page_fails_after_clean_scan": {2, 4},
+    }.get(scenario, set())
     completed_scans = 0
     between_pages = False
     timeouts: list[float] = []
 
     def read_page(requested_host: str, *, after: str | None) -> list[str]:
-        nonlocal completed_scans, between_pages, later_page_failed
+        nonlocal completed_scans, between_pages
         assert requested_host == host_id
         if scenario == "failed_reads":
             completed_scans += 1
             raise RuntimeError("temporarily unavailable")
-        if (
-            scenario in ("later_page_fails", "later_page_keeps_failing")
-            and after is not None
-            and completed_scans >= failing_scan
-            and (scenario == "later_page_keeps_failing" or not later_page_failed)
-        ):
-            later_page_failed = True
+        if after is not None and completed_scans in raising_scans:
             # The failed scan still ends, as a short page would end it.
             completed_scans += 1
             raise RuntimeError("temporarily unavailable")
@@ -2694,9 +2694,15 @@ async def test_host_recovery_backs_off_per_scan_not_per_page(
     if scenario in ("busy_first_page", "wake_between_pages"):
         # The active scan revisits soon, even though its last page found nothing.
         idle_delays[active_scan] = 0.25
-    if scenario in ("later_page_fails", "later_page_keeps_failing"):
-        # One fast retry follows the failed scan; after it, the idle backoff doubles again.
-        idle_delays[failing_scan:] = [0.25, 0.5, 1, 2, 4, 8]
+    # A scan whose failure is retried waits 0.25 s in place of its idle wait. The idle ladder
+    # still advances through that scan, so a repeat failure without a clean scan waits normally.
+    retried_scans = {
+        "later_page_fails": [2],
+        "later_page_keeps_failing": [2],
+        "later_page_fails_after_clean_scan": [2, 4],
+    }.get(scenario, [])
+    for retried_scan in retried_scans:
+        idle_delays[retried_scan] = 0.25
     # A scan that spans two pages waits a short fixed gap between them.
     spans_two_pages = session_count >= 32 and scenario != "failed_reads"
     per_scan = [[0.25, idle] if spans_two_pages else [idle] for idle in idle_delays]

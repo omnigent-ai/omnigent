@@ -995,6 +995,7 @@ class ManagedStartupInputs:
             while self.hosts.get(host_id) is connection:
                 if not _feature_enabled(app, Feature.HOST_SAVED_INPUT_SCAN):
                     return
+                retry_soon = False
                 try:
                     housekeeping_enabled = _feature_enabled(app, Feature.SAVED_MESSAGE_DELIVERY)
                     # One read per page of the host's sessions; it returns only those whose
@@ -1014,10 +1015,10 @@ class ManagedStartupInputs:
                         fast_retry_used = False
                 except Exception:
                     _logger.exception("Unable to recover startup messages on host %s", host_id)
-                    # A failure past the first page is not an idle end of scan, so retry once
-                    # soon. A repeat failure backs off as usual, so it adds no sustained load.
+                    # A failure past the first page is not an idle end of scan, so retry it once
+                    # soon, leaving the idle backoff alone. A repeat failure waits as usual.
                     if after is not None and not fast_retry_used:
-                        scan_busy = True
+                        retry_soon = True
                         fast_retry_used = True
                     after = None
                 if after is None:
@@ -1027,7 +1028,8 @@ class ManagedStartupInputs:
                 woken = False
                 with contextlib.suppress(TimeoutError):
                     await asyncio.wait_for(
-                        wake.wait(), timeout=0.25 if after is not None else idle_delay
+                        wake.wait(),
+                        timeout=0.25 if after is not None or retry_soon else idle_delay,
                     )
                     woken = True
                 wake.clear()
