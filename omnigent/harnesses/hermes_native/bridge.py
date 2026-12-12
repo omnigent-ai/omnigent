@@ -29,7 +29,6 @@ import json
 import logging
 import os
 import secrets
-import shlex
 import shutil
 import subprocess
 import sys
@@ -40,6 +39,7 @@ from pathlib import Path
 from typing import TypeAlias
 
 from omnigent._platform import stable_user_id
+from omnigent.command_text import quote_argument
 from omnigent.harnesses.hermes_native.credentials import with_hermes_ci_request_tags
 from omnigent.native.input_ready import PaneSettledProbe
 
@@ -452,11 +452,11 @@ def inject_relay_into_policy_hook(
 
     new_text = (
         "#!/bin/sh\n"
-        f"export _OMNIGENT_SERVER_URL={shlex.quote(server_url)}\n"
-        f"export _OMNIGENT_SESSION_ID={shlex.quote(session_id)}\n"
-        f"export {_RELAY_URL_ENV}={shlex.quote(relay_url)}\n"
-        f"export {_RELAY_TOKEN_ENV}={shlex.quote(relay_token)}\n"
-        f"exec {shlex.quote(sys.executable)} {shlex.quote(hook_script_path)}\n"
+        f"export _OMNIGENT_SERVER_URL={quote_argument(server_url)}\n"
+        f"export _OMNIGENT_SESSION_ID={quote_argument(session_id)}\n"
+        f"export {_RELAY_URL_ENV}={quote_argument(relay_url)}\n"
+        f"export {_RELAY_TOKEN_ENV}={quote_argument(relay_token)}\n"
+        f"exec {quote_argument(sys.executable)} {quote_argument(hook_script_path)}\n"
     )
     fd, tmp_name = tempfile.mkstemp(prefix="omnigent-policy-hook.", dir=str(hermes_home))
     try:

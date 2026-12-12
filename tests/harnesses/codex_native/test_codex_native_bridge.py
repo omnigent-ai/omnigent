@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import threading
+import tomllib
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -142,6 +143,42 @@ def test_codex_mcp_config_overrides_pin_a_relative_data_dir_as_absolute(
     pinned = Path(json.loads(raw_data_dir))
     assert pinned.is_absolute()
     assert pinned == Path.cwd() / "state"
+
+
+@pytest.mark.parametrize(
+    "python",
+    [
+        "/home/dev/John's projects/.venv/bin/python",
+        '/home/dev/my "env"/bin/python',
+        "/opt/a\\nb/bin/python",
+        "/home/dev/😀/bin/python",
+    ],
+)
+def test_mcp_overrides_are_valid_toml_for_any_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, python: str
+) -> None:
+    """Every override parses as TOML and keeps the interpreter, bridge and data-dir paths intact.
+
+    :param tmp_path: Stands in for the per-session bridge dir.
+    :param monkeypatch: Points the data dir at a path with quotes, a backslash and an emoji.
+    :param python: Interpreter path containing an apostrophe, double quote, backslash or emoji.
+    """
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / 'it\'s "data" 😀'))
+    bridge_dir = tmp_path / "bridge"
+
+    overrides = codex_mcp_config_overrides(bridge_dir, python_executable=python)
+
+    server: dict[str, Any] = {}
+    for override in overrides:
+        # Each override sets one key; dotted ``env.*`` keys add to one table.
+        for key, value in tomllib.loads(override)["mcp_servers"]["omnigent"].items():
+            if isinstance(value, dict):
+                server.setdefault(key, {}).update(value)
+            else:
+                server[key] = value
+    assert server["command"] == python
+    assert server["args"][-1] == str(bridge_dir)
+    assert server["env"]["OMNIGENT_DATA_DIR"] == str(data_dir())
 
 
 def _seed_active_turn(bridge_dir: Path, active_turn_id: str | None) -> None:
