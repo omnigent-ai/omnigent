@@ -227,7 +227,10 @@ class MainActivityTest {
             object : DatabricksCredentialStorage {
                 override fun load(scope: DatabricksCredentialScope) = tokens
 
-                override fun save(scope: DatabricksCredentialScope, tokens: DatabricksOAuthTokens) {
+                override fun save(
+                    scope: DatabricksCredentialScope,
+                    tokens: DatabricksOAuthTokens,
+                ) {
                     error("Unexpected credential write")
                 }
 
