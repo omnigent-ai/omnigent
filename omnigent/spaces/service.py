@@ -835,6 +835,7 @@ class SpaceService:
         sessions: SessionStateReader | None = None,
         display_names: Callable[[Sequence[str]], dict[str, str]] | None = None,
         cache: SpaceCache | None = None,
+        on_repair: Callable[[str], None] | None = None,
     ) -> None:
         """
         :param store: Where spaces are kept.
@@ -853,6 +854,9 @@ class SpaceService:
         self.sessions = sessions
         self._display_names = display_names
         self._cache = cache
+        # Called with a space ID after this request repaired its settings, so any process
+        # cache that holds the old settings drops them. Reads with no cache still repair.
+        self._on_repair = on_repair
         self._salts: dict[str, str] = {}
 
     # -- resolving spaces and permissions ------------------------------------
@@ -979,6 +983,7 @@ class SpaceService:
         settings = self._settings(space)
         stored = self._state(space).get("settings", "current")
         if stored is not None and stored.value.get("name") != space.name:
+            repaired = False
             try:
                 with self._files(space).exclusive("lifecycle") as held:
                     # Read again under the lock: a rename that finished since this request
@@ -986,8 +991,12 @@ class SpaceService:
                     current = self.store.get(space.id) if held else None
                     if current is not None:
                         settings = self._save_settings(current, name=current.name)
+                        repaired = True
             except (StoreError, OSError):
                 _log.warning("could not repair a space's settings name", exc_info=True)
+            if repaired and self._on_repair is not None:
+                # Outside the file lock: the cache's own lock is never held across a store call.
+                self._on_repair(space.id)
         return settings
 
     def _save_settings(self, space: Space, **changes: Any) -> dict:

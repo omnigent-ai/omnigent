@@ -665,6 +665,7 @@ def create_spaces_router(
                 _sessions(viewer.user_id),
                 _display_names,
                 cache=cache,
+                on_repair=owner_cache.drop_space,
             )
             return operation(service)
 
