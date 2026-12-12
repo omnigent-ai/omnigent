@@ -23,6 +23,7 @@ from fastapi.responses import JSONResponse
 
 from omnigent._wrapper_labels import ANTIGRAVITY_NATIVE_SUBAGENT_WRAPPER_VALUE, WRAPPER_LABEL_KEY
 from omnigent.debug_logging import runner_primary_session_id
+from omnigent.harnesses.codex_native.side_chat import is_side_chat_child
 from omnigent.inner.executor import NativeTurnAcceptance
 from omnigent.native.native_coding_agents import native_coding_agent_for_harness
 from omnigent.runner.launch_failure import RUNNER_PROCESS_CRASH
@@ -122,6 +123,8 @@ class _SubagentWorkEntry:
     :param wrapper_label: Optional terminal wrapper label from the
         child session, e.g. ``"codex-native-ui"`` for codex-native
         native sub-agents.
+    :param side_chat: Whether the child is a Codex ``/side`` side chat,
+        whose answer is for the user rather than the parent.
     :param created_by: Human actor that dispatched this child turn, if
         known from the parent turn context.
     :param status: Current work status, e.g. ``"launching"`` or
@@ -160,6 +163,7 @@ class _SubagentWorkEntry:
     agent: str
     title: str
     wrapper_label: str | None = None
+    side_chat: bool = False
     created_by: str | None = None
     status: str = "launching"
     output: str | None = None
@@ -309,6 +313,7 @@ def register_subagent_work(
     agent: str,
     title: str,
     wrapper_label: str | None = None,
+    side_chat: bool = False,
     created_by: str | None = None,
     work_id: str | None = None,
 ) -> _SubagentWorkEntry:
@@ -326,6 +331,7 @@ def register_subagent_work(
     :param title: Sub-agent instance title, e.g. ``"auth"``.
     :param wrapper_label: Optional child ``omnigent.wrapper``
         label, e.g. ``"claude-code-native-ui"``.
+    :param side_chat: Whether the child is a Codex ``/side`` side chat.
     :param created_by: Human actor that dispatched this child turn, if
         known from the parent turn context.
     :param work_id: Dispatch id already stamped on the child session,
@@ -347,6 +353,7 @@ def register_subagent_work(
         agent=agent,
         title=title,
         wrapper_label=wrapper_label,
+        side_chat=side_chat,
         created_by=created_by,
     )
     _drained_delivered_subagent_children.discard(child_session_id)
@@ -698,8 +705,8 @@ def is_codex_native_subagent_wrapper(wrapper_label: str | None) -> bool:
     Whether a child's wrapper label marks it a codex-native sub-agent.
 
     Covers both a codex-spawned sub-agent and a ``/side`` side chat: each is a
-    thread inside the parent's own app-server, so codex consumes its result in
-    the thread tree and the parent is never waiting on the Omnigent inbox for it.
+    thread inside the parent's own app-server, so codex records its result in
+    the parent's thread.
 
     :param wrapper_label: The child's ``omnigent.wrapper`` label, or ``None``.
     :returns: ``True`` when the child is a codex-native sub-agent.
@@ -710,21 +717,28 @@ def is_codex_native_subagent_wrapper(wrapper_label: str | None) -> bool:
     return agent is not None and wrapper_label == agent.subagent_wrapper_label
 
 
-def subagent_needs_inbox_wake(entry: _SubagentWorkEntry) -> bool:
+def subagent_needs_inbox_wake(entry: _SubagentWorkEntry, *, parent_turn_active: bool) -> bool:
     """
     Decide whether the runner should wake the parent for an inbox result.
 
     :param entry: Child dispatch whose terminal result is in the parent inbox.
+    :param parent_turn_active: Whether the parent's turn is still running,
+        including one waiting on a dialog or still being delivered.
     :returns: Whether the parent needs a separate Omnigent wake.
     """
     if entry.wrapper_label == ANTIGRAVITY_NATIVE_SUBAGENT_WRAPPER_VALUE:
         # agy resumes its own parent when a native child cascade completes.
         return entry.status != "completed"
-    return not is_codex_native_subagent_wrapper(entry.wrapper_label)
+    if is_codex_native_subagent_wrapper(entry.wrapper_label):
+        # Codex adds the result to a running parent turn but starts no turn for an idle one.
+        return not entry.side_chat and not parent_turn_active
+    return True
 
 
 def latest_wake_eligible_subagent_work(
     entries: list[_SubagentWorkEntry],
+    *,
+    parent_turn_active: bool,
 ) -> _SubagentWorkEntry | None:
     """
     The most recently completed entry that still owes the parent an inbox wake.
@@ -734,9 +748,14 @@ def latest_wake_eligible_subagent_work(
     must not shadow an independent child whose inbox wake is still owed.
 
     :param entries: Candidate work entries for one parent.
+    :param parent_turn_active: Whether the parent's turn is still running.
     :returns: The latest wake-eligible entry, or ``None`` when none needs a wake.
     """
-    eligible = [entry for entry in entries if subagent_needs_inbox_wake(entry)]
+    eligible = [
+        entry
+        for entry in entries
+        if subagent_needs_inbox_wake(entry, parent_turn_active=parent_turn_active)
+    ]
     if not eligible:
         return None
     return max(
@@ -757,6 +776,16 @@ def wrapper_label_from_labels(labels: object) -> str | None:
         return None
     wrapper = labels.get(WRAPPER_LABEL_KEY)
     return wrapper if isinstance(wrapper, str) and wrapper else None
+
+
+def side_chat_from_labels(labels: object) -> bool:
+    """
+    Return whether a child's session labels mark a Codex ``/side`` side chat.
+
+    :param labels: Session labels as the server returns them.
+    :returns: ``True`` for a side chat; ``False`` for other or malformed labels.
+    """
+    return isinstance(labels, Mapping) and is_side_chat_child(labels)
 
 
 def undelivered_subagent_dispatch_id(labels: Mapping[str, object]) -> str | None:
@@ -917,6 +946,7 @@ async def _recover_subagent_results_from_server(
             agent=str(child.get("tool") or child.get("agent_name") or "sub-agent"),
             title=str(child.get("session_name") or ""),
             wrapper_label=wrapper_label_from_labels(labels),
+            side_chat=side_chat_from_labels(labels),
             work_id=dispatch_id,
         )
         if interrupted:
@@ -1106,6 +1136,7 @@ def _deliver_corrected_completion(
         agent=cancelled_entry.agent,
         title=cancelled_entry.title,
         wrapper_label=cancelled_entry.wrapper_label,
+        side_chat=cancelled_entry.side_chat,
         created_by=cancelled_entry.created_by,
         work_id=cancelled_entry.work_id,
     )

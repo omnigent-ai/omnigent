@@ -59,6 +59,7 @@ from fastapi.responses import StreamingResponse as _StreamingResponse
 
 import omnigent.runtime.harnesses._executor_adapter as _adapter_mod_recovery
 from omnigent.errors import SESSION_AGENT_MISSING_MESSAGE
+from omnigent.harnesses.codex_native.side_chat import SIDE_CHAT_DISPLAY_NAME
 from omnigent.inner._proc import process_alive
 from omnigent.inner.executor import (
     Executor as _RecoveryExecutor,
@@ -15064,6 +15065,7 @@ def _running_child_server_handler(
     child_busy: bool = False,
     delete_posts: list[int] | None = None,
     events_status: int = 200,
+    child_labels: dict[str, str] | None = None,
 ) -> Any:
     """Build a MockTransport handler for a named-mode in-flight-send test.
 
@@ -15075,28 +15077,28 @@ def _running_child_server_handler(
     of the child is recorded in ``delete_posts`` so a test can assert a still-live
     turn is never torn down. The child's /events answers with the server's real
     ``queued`` acknowledgement, which does not say whether the message started a turn.
+    ``child_labels`` are served on the child's listing row and its by-id snapshot.
     """
+    child_row = {
+        "id": child_id,
+        "tool": "claude",
+        "session_name": "merge-task",
+        "busy": child_busy,
+        "labels": child_labels or {},
+    }
 
     async def _handler(request: httpx.Request) -> httpx.Response:
         path = request.url.path
+        if request.method == "GET" and path == f"/v1/sessions/{child_id}":
+            return httpx.Response(
+                200, json={**child_row, "title": "merge-task", "parent_session_id": parent_id}
+            )
         if request.method == "GET" and path == f"/v1/sessions/{parent_id}":
             return httpx.Response(
                 200, json={"labels": {"omnigent.turn_actor": "alice@example.com"}}
             )
         if request.method == "GET" and path == f"/v1/sessions/{parent_id}/child_sessions":
-            return httpx.Response(
-                200,
-                json={
-                    "data": [
-                        {
-                            "id": child_id,
-                            "tool": "claude",
-                            "session_name": "merge-task",
-                            "busy": child_busy,
-                        }
-                    ]
-                },
-            )
+            return httpx.Response(200, json={"data": [child_row]})
         if request.method == "POST" and path == "/v1/sessions":
             create_posts.append(1)
             return httpx.Response(500, json={"error": "duplicate"})
@@ -15714,6 +15716,60 @@ async def test_in_flight_send_serializes_concurrent_adopts(
     assert len(stamped) == 1, f"concurrent adopts must not stamp divergent ids: {stamped}"
     assert work is not None and work.work_id == stamped[0]
     assert work.status == "running"
+
+
+@pytest.mark.parametrize("child_busy", [False, True], ids=["idle-continuation", "in-flight-steer"])
+@pytest.mark.parametrize("by_id", [False, True], ids=["by-title", "by-id"])
+@pytest.mark.asyncio
+async def test_sys_session_send_to_side_chat_never_wakes_parent(
+    monkeypatch: pytest.MonkeyPatch,
+    by_id: bool,
+    child_busy: bool,
+) -> None:
+    """Work sent to a ``/side`` chat registers as side-chat work, which never wakes the parent.
+
+    Restart recovery reads the same label, so a live and a recovered dispatch agree.
+    """
+    from omnigent.runner import app as runner_app
+    from omnigent.runner.tool_dispatch import execute_tool
+
+    parent_id, child_id = "conv_parent_side_send", "conv_side_chat_child"
+    monkeypatch.setattr(runner_app, "get_session_agent_id", lambda _sid: "ag_parent")
+    monkeypatch.setattr(subagent_work, "register_child_session", lambda *a, **k: None)
+    handler = _running_child_server_handler(
+        parent_id,
+        child_id,
+        stamped=[],
+        event_posts=[],
+        create_posts=[],
+        child_busy=child_busy,
+        child_labels={
+            "omnigent.wrapper": "codex-native-ui-subagent",
+            "omnigent.codex_native.agent_nickname": SIDE_CHAT_DISPLAY_NAME,
+        },
+    )
+    target = {"session_id": child_id} if by_id else {"agent": "claude", "title": "merge-task"}
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler),
+        base_url="http://server",
+    ) as server_client:
+        try:
+            output = await execute_tool(
+                tool_name="sys_session_send",
+                arguments=json.dumps({**target, "args": "summarize the thread"}),
+                server_client=server_client,
+                conversation_id=parent_id,
+                agent_spec=SimpleNamespace(sub_agents=[SimpleNamespace(name="claude")]),
+                session_inbox=asyncio.Queue(),
+            )
+            entry = subagent_work.get_subagent_work(child_id)
+        finally:
+            subagent_work.unregister_subagent_work(child_id)
+            subagent_work._session_inboxes_ref.pop(parent_id, None)
+
+    assert entry is not None, output
+    assert entry.side_chat is True
+    assert not subagent_work.subagent_needs_inbox_wake(entry, parent_turn_active=False)
 
 
 def test_in_flight_send_lock_is_cleaned_up_with_child_work() -> None:

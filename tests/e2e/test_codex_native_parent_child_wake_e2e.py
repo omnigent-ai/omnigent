@@ -1,18 +1,17 @@
-"""A codex-native parent is woken when its independent child session finishes.
+"""A codex-native parent is woken when a child finishes after the parent went idle.
 
-A codex-native orchestrator dispatches an independent Omnigent sub-agent via
-``sys_session_send`` (not a codex ``/side`` thread) and goes idle. When the
-child finishes and its result reaches the parent's inbox, the runner must post
-the ``[System: ... waiting in inbox]`` wake notice so the idle parent takes a
-continuation turn and surfaces the result -- the contract a claude-native
-parent already honors. Suppression is keyed on the child's ``omnigent.wrapper``
-label, not the parent's harness. Both agents are real Codex CLIs; only the
-model Responses API is scripted.
+A codex-native orchestrator dispatches a child and ends its turn. The child is an
+independent Omnigent sub-agent from ``sys_session_send`` or a Codex-owned one from
+Codex's own ``spawn_agent``; Codex records a Codex-owned child's result in the idle
+parent's thread without starting a turn. Either way the runner must post the
+``[System: ... waiting in inbox]`` wake notice so the parent takes exactly one
+continuation turn. Both agents are real Codex CLIs; only the model Responses API
+is scripted.
 
 Run without credentials::
 
     uv run --no-sync pytest -o addopts='' \
-        tests/e2e/test_codex_native_parent_independent_child_wake_e2e.py -v
+        tests/e2e/test_codex_native_parent_child_wake_e2e.py -v
 """
 
 from __future__ import annotations
@@ -48,11 +47,29 @@ _CHILD_MODEL = "mock-wake-child"
 # auto-wake-specific signal.
 _WAKE_NOTICE_SIGNATURE = "waiting in inbox"
 _CHILD_MARKER = "CODEX_CHILD_DONE_8842"
+# A forked child also sends the dispatch prompt, so its longer task token must win routing.
+_CHILD_TASK = "Produce the worker completion marker and report it to the parent."
 # Reachable only via the auto-wake continuation turn (the third parent reply).
 _CONTINUATION_MARKER = "PARENT_CONTINUATION_8842"
 _DISPATCH_PROMPT = "Dispatch the worker and wait."
 _TOOLS_PROBE = "MCP tools probe"
 _OMNIGENT_TOOLS = "mcp__omnigent"
+_EXTRA_TURN_MARKER = "PARENT_EXTRA_TURN_8842"
+# Dispatch tool (namespace, name, arguments) and the resulting child's wrapper label.
+_CHILD_DISPATCHES = {
+    "independent": (
+        "mcp__omnigent",
+        "sys_session_send",
+        {"agent": "worker", "title": "worker-task", "args": _CHILD_TASK},
+        "codex-native-ui",
+    ),
+    "codex-owned": (
+        "multi_agent_v1",
+        "spawn_agent",
+        {"message": _CHILD_TASK},
+        "codex-native-ui-subagent",
+    ),
+}
 
 
 @pytest.fixture
@@ -158,12 +175,15 @@ def _wait_for(probe: Callable[[], Any], *, description: str, deadline: float) ->
     raise AssertionError(f"Timed out waiting for {description}")
 
 
-def test_codex_native_parent_woken_by_independent_child(
+@pytest.mark.parametrize("child_kind", list(_CHILD_DISPATCHES))
+def test_codex_native_parent_woken_by_finished_child(
     codex_wake_rig: tuple[httpx.Client, Path, str, str],
     tmp_path: Path,
+    child_kind: str,
 ) -> None:
-    """A finished independent child must auto-wake its idle codex-native parent."""
+    """A child finishing after its codex-native parent went idle wakes the parent once."""
     client, _workspace, runner_id, mock_url = codex_wake_rig
+    namespace, tool_name, tool_arguments, child_wrapper = _CHILD_DISPATCHES[child_kind]
     deadline = time.monotonic() + 240
     common = {
         "spec_version": 1,
@@ -216,30 +236,28 @@ def test_codex_native_parent_woken_by_independent_child(
                         "type": "function_call",
                         "id": "fc-dispatch-worker",
                         "call_id": "dispatch-worker",
-                        "namespace": "mcp__omnigent",
-                        "name": "sys_session_send",
-                        "arguments": json.dumps(
-                            {
-                                "agent": "worker",
-                                "title": "worker-task",
-                                "args": "Produce the completion marker.",
-                            }
-                        ),
+                        "namespace": namespace,
+                        "name": tool_name,
+                        "arguments": json.dumps(tool_arguments),
                     }
                 ]
             },
             {"text": "Dispatched the worker; waiting for its result."},
             # Only reachable via the auto-wake continuation turn.
             {"text": f"{_CONTINUATION_MARKER}: the worker returned {_CHILD_MARKER}"},
+            {"text": _EXTRA_TURN_MARKER},
         ],
         key=_PARENT_MODEL,
         match=_DISPATCH_PROMPT,
         required_tools=[_OMNIGENT_TOOLS],
     )
+    # A Codex-owned child runs on the parent's model, so route both children by their task.
+    # The gate holds the child's answer until the parent has ended its turn.
     configure_mock_llm(
         mock_url,
-        [{"text": f"Task complete. {_CHILD_MARKER}"}] * 6,
-        key=_CHILD_MODEL,
+        [{"text": f"Task complete. {_CHILD_MARKER}", "block": True}]
+        + [{"text": f"Task complete. {_CHILD_MARKER}"}] * 5,
+        match=_CHILD_TASK,
     )
 
     agent_name = upload_agent(client, bundle)
@@ -265,20 +283,30 @@ def test_codex_native_parent_woken_by_independent_child(
         )
         _send(client, parent_id, _DISPATCH_PROMPT)
 
-        def find_child() -> str | None:
+        def find_child() -> dict[str, Any] | None:
             rows = client.get(f"/v1/sessions/{parent_id}/child_sessions").json()["data"]
-            return rows[0]["id"] if rows else None
+            return rows[0] if rows else None
 
-        child_id = _wait_for(find_child, description="worker child dispatch", deadline=deadline)
-
+        child = _wait_for(find_child, description="worker child dispatch", deadline=deadline)
+        child_id = child["id"]
+        assert child["labels"].get("omnigent.wrapper") == child_wrapper
         _wait_for(
-            lambda: _CHILD_MARKER in _items_blob(client, child_id),
-            description="the worker persisting its completion marker",
+            lambda: (
+                _snapshot(client, parent_id).get("status") == "idle"
+                and "Dispatched the worker" in _items_blob(client, parent_id)
+            ),
+            description="the parent orchestrator going idle after dispatch",
+            deadline=deadline,
+        )
+        # A release frees only a request already waiting, so retry until the child's arrives.
+        _wait_for(
+            lambda: httpx.post(f"{mock_url}/gate/release", timeout=5.0).json()["released"],
+            description="the worker's gated model request being released",
             deadline=deadline,
         )
         _wait_for(
-            lambda: _snapshot(client, parent_id).get("status") == "idle",
-            description="the parent orchestrator going idle after dispatch",
+            lambda: _CHILD_MARKER in _items_blob(client, child_id),
+            description="the worker persisting its completion marker",
             deadline=deadline,
         )
         assert _snapshot(client, child_id)["harness"] == "codex-native"
@@ -305,6 +333,20 @@ def test_codex_native_parent_woken_by_independent_child(
             "the wake notice arrived but the parent never took the continuation turn "
             f"surfacing {_CONTINUATION_MARKER!r}."
         )
+        _wait_for(
+            lambda: _snapshot(client, parent_id).get("status") == "idle",
+            description="the parent going idle after its continuation",
+            deadline=deadline,
+        )
+        # A duplicate wake lands after the first continuation settles, so keep watching.
+        quiet_until = min(deadline, time.monotonic() + 10)
+        while time.monotonic() < quiet_until:
+            blob = _items_blob(client, parent_id)
+            if blob.count(_WAKE_NOTICE_SIGNATURE) > 1 or _EXTRA_TURN_MARKER in blob:
+                break
+            time.sleep(1.0)
+        assert blob.count(_WAKE_NOTICE_SIGNATURE) == 1
+        assert _EXTRA_TURN_MARKER not in blob
     finally:
         with contextlib.suppress(httpx.HTTPError):
             client.post(

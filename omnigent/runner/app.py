@@ -225,6 +225,7 @@ from omnigent.runner.subagent_work import (
     mark_subagent_work_terminal,
     note_subagent_child_start_reported,
     note_subagent_child_turn_settled,
+    side_chat_from_labels,
     subagent_needs_inbox_wake,
     unregister_child_session,
     unregister_subagent_work_for_session,
@@ -753,6 +754,8 @@ class _SessionSnapshot:
         a rebuilt work entry so wake suppression keyed on the child's
         ownership survives a reconnect / restart. ``None`` when unlabelled /
         the fetch failed.
+    :param side_chat: Whether the child's labels mark a Codex ``/side`` side
+        chat, carried into a rebuilt work entry alongside ``wrapper_label``.
     :param harness: Server-reported effective harness, or the initialization
         envelope's override, for resource launches after reconnect.
     """
@@ -766,6 +769,7 @@ class _SessionSnapshot:
     parent_session_id: str | None = None
     agent_name: str | None = None
     wrapper_label: str | None = None
+    side_chat: bool = False
     harness: str | None = None
 
 
@@ -2882,6 +2886,7 @@ def create_runner_app(
             parent_session_id: str | None = None
             agent_name: str | None = None
             wrapper_label: str | None = None
+            side_chat = False
             harness: str | None = None
             try:
                 resp = await server_client.get(
@@ -2907,6 +2912,7 @@ def create_runner_app(
                     if isinstance(raw_agent_name, str) and raw_agent_name:
                         agent_name = raw_agent_name
                     wrapper_label = wrapper_label_from_labels(body.get("labels"))
+                    side_chat = side_chat_from_labels(body.get("labels"))
                     raw_harness = body.get("harness")
                     if isinstance(raw_harness, str) and raw_harness != "auto":
                         harness = raw_harness
@@ -2922,6 +2928,7 @@ def create_runner_app(
                 parent_session_id=parent_session_id,
                 agent_name=agent_name,
                 wrapper_label=wrapper_label,
+                side_chat=side_chat,
                 harness=harness,
             )
             if snapshot.ok and snapshot.agent_id is not None:
@@ -3035,6 +3042,7 @@ def create_runner_app(
             sub_agent_name=envelope.sub_agent_name,
             parent_session_id=snapshot.parent_session_id,
             wrapper_label=wrapper_label_from_labels(snapshot.labels),
+            side_chat=side_chat_from_labels(snapshot.labels),
             harness=snapshot.harness_override,
         )
         _session_start_cache[session_id] = float(snapshot.created_at)
@@ -5946,10 +5954,18 @@ def create_runner_app(
         _wake_task.add_done_callback(_background_tasks.discard)
         _background_tasks.add(_wake_task)
 
+    def _parent_turn_active(session_id: str) -> bool:
+        return (
+            _has_live_turn(session_id)
+            or _native_pane_status.get(session_id) in _IN_FLIGHT_SESSION_STATUSES
+        )
+
     def _schedule_subagent_wake(entry: _SubagentWorkEntry, *, is_rewake: bool = False) -> None:
         if entry.parent_session_id == entry.child_session_id:
             return
-        if not subagent_needs_inbox_wake(entry):
+        if not subagent_needs_inbox_wake(
+            entry, parent_turn_active=_parent_turn_active(entry.parent_session_id)
+        ):
             return
         _schedule_inbox_wake(
             entry.parent_session_id,
@@ -6003,7 +6019,8 @@ def create_runner_app(
                 entry
                 for entry in list_subagent_work(session_id)
                 if entry.delivered and entry.child_session_id in unread
-            ]
+            ],
+            parent_turn_active=_parent_turn_active(session_id),
         )
         if latest_async is not None and (
             latest_work is None or latest_async[0] >= (latest_work.completed_at or 0.0)

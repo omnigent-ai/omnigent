@@ -864,15 +864,10 @@ async def test_drive_side_chat_requests_surfaces_a_notice_and_discards_on_failur
 
 
 # --------------------------------------------------------------------------- #
-# parent-wake suppression for codex sub-agents
+# codex sub-agent wrapper recognition
 # --------------------------------------------------------------------------- #
 def test_codex_native_subagent_wrapper_is_recognized() -> None:
-    """A codex sub-agent must not wake the parent with an inbox notice.
-
-    Its result is consumed inside the parent's own app-server thread tree, so a
-    wake would inject "[System: sub-agent … finished …]" into the chat the user
-    is reading.
-    """
+    """A codex sub-agent or side chat is a thread in the parent's own app-server."""
     from omnigent.runner.subagent_work import (
         is_codex_native_subagent_wrapper,
     )
