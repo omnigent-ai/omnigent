@@ -30,8 +30,9 @@ function DialogClose({ ...props }: React.ComponentProps<typeof DialogPrimitive.C
   return <DialogPrimitive.Close data-slot="dialog-close" {...props} />;
 }
 
-// forwardRef is required for React 18: a plain function component drops the ref,
-// so Radix Presence cannot reach the overlay node to wait out its exit animation.
+// forwardRef is required for React 18. Radix's Dialog.Portal wraps each child in its
+// own Presence and hands it a ref; a plain function component drops that ref, so that
+// Presence sees no exit animation and unmounts the overlay at once.
 const DialogOverlay = React.forwardRef<
   React.ElementRef<typeof DialogPrimitive.Overlay>,
   React.ComponentPropsWithoutRef<typeof DialogPrimitive.Overlay>
