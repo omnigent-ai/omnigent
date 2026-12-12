@@ -47,6 +47,7 @@ if TYPE_CHECKING:
     from omnigent.harnesses.opencode_native.client import OpenCodeClient
     from omnigent.harnesses.opencode_native.forwarder import OpenCodeNativeForwarder
     from omnigent.inner.datamodel import OSEnvSpec, TerminalEnvSpec
+    from omnigent.inner.sandbox import SandboxPolicy
     from omnigent.inner.terminal import TerminalInstance
     from omnigent.runner.subagent_routing import SubagentRouter
     from omnigent.runner.turn_routing import TurnRouter
@@ -8764,7 +8765,11 @@ def _claude_terminal_env_unset(
     ]
 
 
-def _claude_terminal_launch_cwd(spec: TerminalEnvSpec, parent_os_env: OSEnvSpec | None) -> Path:
+def _claude_terminal_launch_cwd(
+    spec: TerminalEnvSpec,
+    parent_os_env: OSEnvSpec | None,
+    sandbox_policy: SandboxPolicy | None = None,
+) -> Path:
     """
     Return the directory the native Claude terminal pane starts in.
 
@@ -8775,6 +8780,7 @@ def _claude_terminal_launch_cwd(spec: TerminalEnvSpec, parent_os_env: OSEnvSpec 
     :param spec: The Claude terminal launch spec.
     :param parent_os_env: The agent's os_env the terminal inherits from, or
         ``None``.
+    :param sandbox_policy: The pane's active sandbox policy, or ``None``.
     :returns: The resolved Claude cwd, e.g. ``Path("/home/user/repo")``.
     :raises OmnigentError: If an ``env --chdir`` target is not an existing
         directory the runner can enter; the real ``env`` would refuse to
@@ -8783,7 +8789,9 @@ def _claude_terminal_launch_cwd(spec: TerminalEnvSpec, parent_os_env: OSEnvSpec 
     effective = build_terminal_os_env_spec(spec, parent_os_env_spec=parent_os_env)
     cwd = Path(effective.cwd or os.getcwd()).resolve()
     chdir = env_wrapper_chdir(
-        spec.command or "", list(spec.args), _claude_terminal_pre_wrapper_env(spec)
+        spec.command or "",
+        list(spec.args),
+        _claude_terminal_pre_wrapper_env(spec, sandbox_policy),
     )
     if chdir is None:
         return cwd
@@ -8797,7 +8805,126 @@ def _claude_terminal_launch_cwd(spec: TerminalEnvSpec, parent_os_env: OSEnvSpec 
     return target
 
 
-def _claude_terminal_pre_wrapper_env(spec: TerminalEnvSpec) -> dict[str, str]:
+def _pin_sandboxed_claude_transcript_root(
+    bridge_dir: Path,
+    spec: TerminalEnvSpec,
+    parent_os_env: OSEnvSpec | None,
+    launch_cwd: Path,
+    launch_env: Mapping[str, str],
+    launch_env_resolved: bool,
+    sandbox_policy: SandboxPolicy | None,
+) -> None:
+    """
+    Pin the project folder a sandboxed Claude launch keeps its transcripts in.
+
+    :param bridge_dir: The session's bridge directory.
+    :param spec: The Claude terminal launch spec.
+    :param parent_os_env: The agent's os_env the terminal inherits from.
+    :param launch_cwd: Claude's resolved launch cwd.
+    :param launch_env: Claude's resolved launch environment.
+    :param launch_env_resolved: Whether the launch command was fully modeled.
+    :param sandbox_policy: The pane's active sandbox policy, whose masks a symlinked
+        transcript folder may not reach.
+    :raises OmnigentError: When the wrapper hides Claude's cwd or config dir, or
+        the sandbox may write the records that hold each session's folder.
+    """
+    from omnigent.harnesses.claude_native.bridge import (
+        set_sandboxed_transcript_root,
+        transcript_root_records_writable,
+    )
+    from omnigent.inner.sandbox import _resolve_grant_root
+
+    if not launch_env_resolved:
+        # An unmodeled wrapper may change Claude's cwd or config dir out of sight.
+        raise OmnigentError(
+            "A sandboxed Claude terminal must launch Claude directly or through a "
+            "supported env wrapper.",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    effective = build_terminal_os_env_spec(spec, parent_os_env_spec=parent_os_env)
+    terminal_cwd = Path(effective.cwd or os.getcwd()).resolve()
+    sandbox = effective.sandbox
+    # The cwd is read-only unless a write grant names it, as ``"."`` does.
+    directory_grants = [
+        _resolve_grant_root(terminal_cwd, grant.path)
+        for grant in (sandbox.write_path_specs if sandbox is not None else ())
+    ]
+    grants = [
+        *directory_grants,
+        *(
+            _resolve_grant_root(terminal_cwd, path)
+            for path in ((sandbox.write_files or []) if sandbox is not None else ())
+        ),
+    ]
+    if transcript_root_records_writable(bridge_dir, grants):
+        raise OmnigentError(
+            "A sandboxed Claude terminal's write grants must not include the host's "
+            "Claude bridge folder.",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    # Its transcripts, and its sub-agents', live in the project folder its launch
+    # cwd and config dir select.
+    project_dir = _claude_launch_project_dir(launch_cwd, launch_env)
+    # Exact-file grants authorize no folder beneath them, so only directory grants count.
+    masked_roots = (sandbox_policy.mask_paths or []) if sandbox_policy is not None else []
+    try:
+        set_sandboxed_transcript_root(
+            bridge_dir,
+            project_dir,
+            write_roots=directory_grants,
+            masked_roots=masked_roots,
+        )
+    except RuntimeError as refusal:
+        raise OmnigentError(str(refusal), code=ErrorCode.INVALID_INPUT) from refusal
+
+
+def _claude_launch_project_dir(cwd: Path, env: Mapping[str, str]) -> Path:
+    """
+    Return the folder a Claude launched in *cwd* with *env* keeps its transcripts in.
+
+    :param cwd: Claude's resolved launch cwd, e.g. ``Path("/home/user/repo/sub")``.
+    :param env: Claude's launch environment, e.g. ``{"HOME": "/home/user"}``.
+    :returns: ``<config dir>/projects/<sanitized cwd>``, where the config dir is
+        ``CLAUDE_CONFIG_DIR`` (relative to *cwd*) or ``$HOME/.claude``.
+    """
+    from omnigent.claude_paths import (
+        claude_account_home_dir,
+        claude_joined_path,
+        claude_project_folder_name,
+    )
+
+    config_dir = env.get("CLAUDE_CONFIG_DIR")
+    if config_dir is None:
+        config_dir = os.path.join(env.get("HOME") or str(claude_account_home_dir()), ".claude")
+    projects = claude_joined_path(cwd, config_dir, "projects")
+    return projects / claude_project_folder_name(str(cwd))
+
+
+def _claude_terminal_sandbox_policy(
+    spec: TerminalEnvSpec, parent_os_env: OSEnvSpec | None
+) -> SandboxPolicy | None:
+    """
+    Return the sandbox policy the native Claude terminal pane runs under.
+
+    Resolves it from the spec as terminal creation does, so the environment derived
+    from the pane filters inherited variables the same way the pane does.
+
+    :param spec: The Claude terminal launch spec.
+    :param parent_os_env: The agent's os_env the terminal inherits from, or ``None``.
+    :returns: The active policy, or ``None`` when the pane is not sandboxed.
+    """
+    from omnigent.inner.sandbox import resolve_sandbox
+
+    effective = build_terminal_os_env_spec(spec, parent_os_env_spec=parent_os_env)
+    if effective.sandbox is None or effective.sandbox.type == "none":
+        return None
+    policy = resolve_sandbox(effective, Path(effective.cwd or os.getcwd()).resolve())
+    return policy if policy.active else None
+
+
+def _claude_terminal_pre_wrapper_env(
+    spec: TerminalEnvSpec, sandbox_policy: SandboxPolicy | None = None
+) -> dict[str, str]:
     """
     Return the environment a Claude launch command starts with.
 
@@ -8807,10 +8934,15 @@ def _claude_terminal_pre_wrapper_env(spec: TerminalEnvSpec) -> dict[str, str]:
     changes; ``env -S`` expands ``${NAME}`` from it.
 
     :param spec: The Claude terminal launch spec.
+    :param sandbox_policy: The pane's active sandbox policy, whose allowlist filters
+        inherited variables, or ``None`` when the pane is not sandboxed.
     :returns: The pre-wrapper environment, e.g. ``{"HOME": "/home/user"}``.
     """
     return terminal_pane_environment(
-        inherit_env=spec.inherit_env, env=spec.env, env_unset=spec.env_unset
+        inherit_env=spec.inherit_env,
+        env=spec.env,
+        env_unset=spec.env_unset,
+        sandbox_policy=sandbox_policy,
     )
 
 
@@ -8830,7 +8962,10 @@ def _claude_terminal_launch_env(
 
 
 def _resolve_claude_terminal_launch_env(
-    spec: TerminalEnvSpec, *, require_resolved: bool = False
+    spec: TerminalEnvSpec,
+    *,
+    require_resolved: bool = False,
+    sandbox_policy: SandboxPolicy | None = None,
 ) -> tuple[dict[str, str], bool]:
     """
     Return the environment the native Claude terminal process starts with.
@@ -8843,11 +8978,12 @@ def _resolve_claude_terminal_launch_env(
     :param spec: The Claude terminal launch spec, e.g. one with
         ``command="env"`` and ``args=["CLAUDE_CONFIG_DIR=/srv/claude", "claude"]``.
     :param require_resolved: Refuse unmodeled wrappers for strict MCP discovery.
+    :param sandbox_policy: The pane's active sandbox policy, or ``None``.
     :returns: The effective environment, e.g.
         ``{"HOME": "/home/user", "CLAUDE_CONFIG_DIR": "/srv/claude"}``, and
         ``True`` only when the command is Claude or a modeled ``env`` wrapper of it.
     """
-    env = _claude_terminal_pre_wrapper_env(spec)
+    env = _claude_terminal_pre_wrapper_env(spec, sandbox_policy)
     wrapper = env_wrapper_environment(spec.command or "", list(spec.args), env)
     if wrapper is None and Path(spec.command or "").name == "env":
         if require_resolved:
@@ -8877,7 +9013,9 @@ def _resolve_claude_terminal_launch_env(
     # is positively resolved; other wrappers may change the environment.
     target = (
         env_wrapper_command(
-            spec.command or "", list(spec.args), _claude_terminal_pre_wrapper_env(spec)
+            spec.command or "",
+            list(spec.args),
+            _claude_terminal_pre_wrapper_env(spec, sandbox_policy),
         )
         if wrapper is not None
         else (spec.command or "", [])
@@ -9844,10 +9982,17 @@ async def _auto_create_claude_terminal(
     # enforce_sandbox/force_sandbox policy verdict upstream; the terminal
     # process runs under it (env_spec below).
     agent_os_env = _agent_os_env_from_spec(agent_spec)
+    agent_sandbox = agent_os_env.sandbox if agent_os_env is not None else None
+    sandboxed = agent_sandbox is not None and agent_sandbox.type != "none"
+    from omnigent.harnesses.claude_native.bridge import REFUSE_TRANSCRIPT_READS
+
     bridge_dir = prepare_bridge_dir(
         session_id,
         bridge_id=bridge_id,
         workspace=Path(workspace),
+        # A sandboxed terminal reads no transcript until its launch pins its own
+        # project folder below.
+        sandboxed_transcript_root=REFUSE_TRANSCRIPT_READS if sandboxed else None,
     )
     # Cancel any surviving forwarder BEFORE wiping its cursor/seen state, else it
     # re-posts with fresh dedup state alongside the forwarder spawned below.
@@ -10616,12 +10761,18 @@ async def _auto_create_claude_terminal(
         from omnigent.mcp_inheritance import resolve_mcp_inheritance
         from omnigent.server.feature_flags import Feature, resolve_feature_flags
 
-        launch_cwd = _claude_terminal_launch_cwd(env_spec, agent_os_env)
+        # Claude's launch env must be filtered by the pane's sandbox, as the pane is.
+        terminal_policy = _claude_terminal_sandbox_policy(env_spec, agent_os_env)
+        launch_cwd = _claude_terminal_launch_cwd(env_spec, agent_os_env, terminal_policy)
         launch_env, launch_env_resolved = _resolve_claude_terminal_launch_env(
-            env_spec, require_resolved=not resolve_mcp_inheritance("claude-native").inherit
+            env_spec,
+            require_resolved=not resolve_mcp_inheritance("claude-native").inherit,
+            sandbox_policy=terminal_policy,
         )
         wrapped_command = env_wrapper_command(
-            env_spec.command or "", list(env_spec.args), _claude_terminal_pre_wrapper_env(env_spec)
+            env_spec.command or "",
+            list(env_spec.args),
+            _claude_terminal_pre_wrapper_env(env_spec, terminal_policy),
         )
         shell_launch_env = (
             launch_env
@@ -10646,6 +10797,16 @@ async def _auto_create_claude_terminal(
             launch_env_resolved=launch_env_resolved,
         )
         ensure_claude_workspace_trusted(launch_cwd, env=launch_env, added_dirs=trusted_added_dirs)
+        if sandboxed:
+            _pin_sandboxed_claude_transcript_root(
+                bridge_dir,
+                env_spec,
+                agent_os_env,
+                launch_cwd,
+                launch_env,
+                launch_env_resolved,
+                terminal_policy,
+            )
     except BaseException as seed_error:
         release_offer()
         # No forwarder owns the routers yet, so release the ones this launch started.
@@ -10692,7 +10853,7 @@ async def _auto_create_claude_terminal(
         env_spec.command or "",
         list(env_spec.args),
         len(launch_args) - len(claude_args),
-        _claude_terminal_pre_wrapper_env(env_spec),
+        _claude_terminal_pre_wrapper_env(env_spec, terminal_policy),
         selected_command=launch_command,
     )
 

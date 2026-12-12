@@ -1603,6 +1603,7 @@ async def _auto_create_claude_terminal_for_test(
     workspace: Path,
     registry: object,
     publish_event: object | None = None,
+    agent_spec: object | None = None,
 ) -> None:
     """
     Run ``_auto_create_claude_terminal`` with host config and diagnostics stubbed.
@@ -1612,6 +1613,7 @@ async def _auto_create_claude_terminal_for_test(
     :param workspace: Session workspace, e.g. the ``bridge_dir`` fixture.
     :param registry: Session resource registry double.
     :param publish_event: Event publisher double; a plain ``Mock`` by default.
+    :param agent_spec: The session's agent spec, or ``None`` for none.
     :returns: None. Raises whatever the auto-create path raises.
     """
     from unittest.mock import AsyncMock, Mock
@@ -1633,6 +1635,7 @@ async def _auto_create_claude_terminal_for_test(
         session_init=_claude_auto_create_session_init(session_id, workspace),
         auth_token_factory=lambda: None,
         resolve_launch_config=AsyncMock(return_value=None),
+        agent_spec=agent_spec,
     )
 
 
@@ -2128,6 +2131,257 @@ async def test_auto_create_claude_terminal_seeds_env_chdir_with_relative_config_
         ["launch_user"] if user_only else ["launch_user", "launch_project", "workspace_project"]
     )
     assert settings["deniedMcpServers"] == [{"serverName": name} for name in denied]
+
+
+@pytest.mark.parametrize(
+    ("config_source", "launch_dir"),
+    [
+        ("wrapper-assigned", "sub"),
+        ("wrapper-assigned", "s" * 180),
+        ("wrapper-assigned", "a" * 200 + "/" + "b" * 100),
+        # The pane's sandbox filters the ambient variable out, so Claude uses $HOME/.claude.
+        ("ambient-only", "sub"),
+        # An explicitly passed-through variable reaches Claude, so its folder is pinned.
+        ("passed-through", "sub"),
+    ],
+    ids=[
+        "wrapper-short",
+        "wrapper-over-200",
+        "wrapper-over-255",
+        "ambient-only",
+        "passed-through",
+    ],
+)
+async def test_sandboxed_wrapped_launch_reads_transcripts_from_its_launch_project_folder(
+    bridge_dir: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    config_source: str,
+    launch_dir: str,
+) -> None:
+    from unittest.mock import Mock
+
+    from claude_agent_sdk._internal.sessions import _sanitize_path
+
+    from omnigent.harnesses.claude_native import bridge as claude_native_bridge
+    from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
+    from omnigent.runner.resource_registry import SessionResourceRegistry
+    from omnigent.spec.types import AgentSpec
+
+    workspace = tmp_path / "workspace"
+    (workspace / launch_dir).mkdir(parents=True)
+    home = tmp_path / "home"
+    ambient_config = tmp_path / "ambient-config"
+    monkeypatch.setenv("HOME", str(home))
+    if config_source == "wrapper-assigned":
+        monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    else:
+        monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(ambient_config))
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path / "omnigent-config"))
+    monkeypatch.setattr(
+        "omnigent.harness_startup_config.resolve_harness_command", lambda *_a, **_k: "env"
+    )
+    wrapper_args = ["CLAUDE_CONFIG_DIR=relcfg"] if config_source == "wrapper-assigned" else []
+    monkeypatch.setattr(
+        "omnigent.harness_startup_config.resolve_harness_args",
+        lambda _harness, cli_args, cfg=None: [
+            "-C",
+            launch_dir,
+            *wrapper_args,
+            "claude",
+            *cli_args,
+        ],
+    )
+    registry = Mock(spec=SessionResourceRegistry)
+    registry.client_surface_env.return_value = {"OMNIGENT_CLIENT_SURFACE": "desktop"}
+    registry.launch_required_terminal.side_effect = RuntimeError("stop after seeding")
+    passthrough = ["CLAUDE_CONFIG_DIR"] if config_source == "passed-through" else None
+    sandboxed = AgentSpec(
+        spec_version=1,
+        name="sandboxed",
+        os_env=OSEnvSpec(
+            type="caller_process",
+            sandbox=OSEnvSandboxSpec(type="linux_bwrap", env_passthrough=passthrough),
+        ),
+    )
+
+    with pytest.raises(RuntimeError, match="stop after seeding"):
+        await _auto_create_claude_terminal_for_test(
+            monkeypatch,
+            session_id="conv_sandboxed_chdir",
+            workspace=workspace,
+            registry=registry,
+            agent_spec=sandboxed,
+        )
+
+    launch_cwd = (workspace / launch_dir).resolve()
+    # The SDK's copy of the CLI's naming rule; a long name is cut short and hashed.
+    project_name = _sanitize_path(str(launch_cwd))
+    configured_projects = {
+        "wrapper-assigned": launch_cwd / "relcfg" / "projects",
+        "ambient-only": home / ".claude" / "projects",
+        "passed-through": ambient_config / "projects",
+    }
+    project = configured_projects[config_source] / project_name
+    project.mkdir(parents=True, exist_ok=True)
+    transcript = project / "session-1.jsonl"
+    transcript.write_text(
+        json.dumps(
+            {
+                "type": "assistant",
+                "uuid": "assistant-1",
+                "message": {"role": "assistant", "content": [{"type": "text", "text": "hi"}]},
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    session_bridge = claude_native_bridge.bridge_dir_for_bridge_id("conv_sandboxed_chdir")
+    claude_native_bridge.record_hook_event(
+        session_bridge,
+        {
+            "hook_event_name": "SessionStart",
+            "session_id": "session-1",
+            "transcript_path": str(transcript),
+        },
+    )
+    root = claude_native_bridge.sandboxed_transcript_root(session_bridge)
+
+    assert root == project
+    assert claude_native_bridge.read_transcript_path(session_bridge) == transcript
+    items = claude_native_bridge.read_transcript_items_from_offset(
+        transcript, 0, start_line=0, agent_name="claude-native-ui", transcript_root=root
+    ).items
+    assert [item.item_type for item in items] == ["message"]
+
+
+async def test_sandboxed_launch_refuses_a_transcript_folder_reached_through_an_escaping_symlink(
+    bridge_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A sandboxed agent planted a link from its config's projects folder to the host's
+    # folder; the launch must refuse before creating or pinning anything there.
+    from unittest.mock import Mock
+
+    from claude_agent_sdk._internal.sessions import _sanitize_path
+
+    from omnigent.errors import ErrorCode, OmnigentError
+    from omnigent.harnesses.claude_native import bridge as claude_native_bridge
+    from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
+    from omnigent.runner.resource_registry import SessionResourceRegistry
+    from omnigent.spec.types import AgentSpec
+
+    workspace = tmp_path / "workspace"
+    (workspace / "relcfg").mkdir(parents=True)
+    host_projects = tmp_path / "host-home" / ".claude" / "projects"
+    host_projects.mkdir(parents=True)
+    (workspace / "relcfg" / "projects").symlink_to(host_projects, target_is_directory=True)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path / "omnigent-config"))
+    monkeypatch.setattr(
+        "omnigent.harness_startup_config.resolve_harness_command", lambda *_a, **_k: "env"
+    )
+    monkeypatch.setattr(
+        "omnigent.harness_startup_config.resolve_harness_args",
+        lambda _harness, cli_args, cfg=None: [
+            "CLAUDE_CONFIG_DIR=relcfg",
+            "claude",
+            *cli_args,
+        ],
+    )
+    registry = Mock(spec=SessionResourceRegistry)
+    registry.client_surface_env.return_value = {"OMNIGENT_CLIENT_SURFACE": "desktop"}
+    registry.launch_required_terminal.side_effect = RuntimeError("launched")
+    sandboxed = AgentSpec(
+        spec_version=1,
+        name="sandboxed",
+        os_env=OSEnvSpec(type="caller_process", sandbox=OSEnvSandboxSpec(type="linux_bwrap")),
+    )
+
+    # A started launch would raise the registry's "launched" error instead.
+    with pytest.raises(OmnigentError) as refused:
+        await _auto_create_claude_terminal_for_test(
+            monkeypatch,
+            session_id="conv_sandboxed_escape",
+            workspace=workspace,
+            registry=registry,
+            agent_spec=sandboxed,
+        )
+
+    assert refused.value.code == ErrorCode.INVALID_INPUT
+    host_project = host_projects / _sanitize_path(str(workspace.resolve()))
+    assert not host_project.exists()
+    session_bridge = claude_native_bridge.bridge_dir_for_bridge_id("conv_sandboxed_escape")
+    assert (
+        claude_native_bridge.sandboxed_transcript_root(session_bridge)
+        == claude_native_bridge.REFUSE_TRANSCRIPT_READS
+    )
+
+
+@pytest.mark.parametrize("hazard", ["opaque-wrapper", "grant-over-records"])
+async def test_sandboxed_launch_refuses_when_its_transcript_folder_cannot_be_trusted(
+    bridge_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hazard: str
+) -> None:
+    # Either hazard would let the session's transcripts land, or its record change,
+    # where the host can't follow, so the launch must not start.
+    from unittest.mock import Mock
+
+    from omnigent.errors import ErrorCode, OmnigentError
+    from omnigent.harnesses.claude_native import bridge as claude_native_bridge
+    from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
+    from omnigent.runner.resource_registry import SessionResourceRegistry
+    from omnigent.spec.types import AgentSpec
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path / "omnigent-config"))
+    if hazard == "opaque-wrapper":
+        # A shell wrapper picks its own config dir, which the runner can't see.
+        monkeypatch.setattr(
+            "omnigent.harness_startup_config.resolve_harness_command", lambda *_a, **_k: "sh"
+        )
+        monkeypatch.setattr(
+            "omnigent.harness_startup_config.resolve_harness_args",
+            lambda _harness, cli_args, cfg=None: [
+                "-c",
+                'CLAUDE_CONFIG_DIR=cfg exec claude "$@"',
+                "claude",
+                *cli_args,
+            ],
+        )
+        write_paths = None
+    else:
+        # The bridge root is the test's temp dir, so this grant covers the records.
+        write_paths = [str(tmp_path)]
+    registry = Mock(spec=SessionResourceRegistry)
+    registry.client_surface_env.return_value = {"OMNIGENT_CLIENT_SURFACE": "desktop"}
+    registry.launch_required_terminal.side_effect = RuntimeError("launched")
+    sandboxed = AgentSpec(
+        spec_version=1,
+        name="sandboxed",
+        os_env=OSEnvSpec(
+            type="caller_process",
+            sandbox=OSEnvSandboxSpec(type="linux_bwrap", write_paths=write_paths),
+        ),
+    )
+
+    # A started launch would raise the registry's "launched" error instead.
+    with pytest.raises(OmnigentError) as refused:
+        await _auto_create_claude_terminal_for_test(
+            monkeypatch,
+            session_id="conv_sandboxed_refused",
+            workspace=workspace,
+            registry=registry,
+            agent_spec=sandboxed,
+        )
+
+    assert refused.value.code == ErrorCode.INVALID_INPUT
+    session_bridge = claude_native_bridge.bridge_dir_for_bridge_id("conv_sandboxed_refused")
+    root = claude_native_bridge.sandboxed_transcript_root(session_bridge)
+    assert root is not None
+    assert claude_native_bridge.contained_transcript_path(workspace / "x.jsonl", root) is None
 
 
 async def test_auto_create_claude_terminal_refuses_unresolved_strict_mcp_wrapper(
