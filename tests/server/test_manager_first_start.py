@@ -390,9 +390,6 @@ def test_a_replacement_never_inherits_a_watchers_give_up_reason() -> None:
     assert _start_failure(payload, replacement) is None
 
 
-# ── A sandbox Lead's linked watcher: Repair is refused, Unlink tears its sandbox down ──
-
-
 class _Launches:
     """Stands in for the managed launch: registers a sandbox under the fire's derived host.
 
@@ -593,11 +590,13 @@ async def test_teardown_refuses_a_host_that_is_not_this_tasks_automation_host(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("polls", [2, 12])
 async def test_polls_during_a_first_start_make_no_second_attempt(
     make: Any,  # noqa: F811
     monkeypatch: pytest.MonkeyPatch,
+    polls: int,
 ) -> None:
-    """Polls at +2 and +4 minutes while a start waits to bind: one launch, one attempt."""
+    """Polls while a start waits to bind, even more than a page of runs: one launch."""
     from omnigent.server.routes import sessions
 
     fake = _fake_launcher()
@@ -610,12 +609,12 @@ async def test_polls_during_a_first_start_make_no_second_attempt(
     await _poll_sandbox(app, task, fake=fake, startup=startup)
     await asyncio.wait_for(reached.wait(), 30)
     session_id = tasks.get(task.id).session_id
-    for _ in range(2):
+    for _ in range(polls):
         await _poll_sandbox(app, task, fake=fake, startup=startup)
     assert len(launches.provisioned) == 1
     assert tasks.get(task.id).session_id == session_id
     statuses = [run.status for run in tasks.list_runs(task.id)[0]]
-    assert statuses.count("skipped") == 2
+    assert statuses.count("skipped") == polls
     assert "failed" not in statuses
     release.set()
     await _drain_managed_launches()
@@ -670,32 +669,6 @@ async def test_a_stale_running_start_stops_blocking_the_next_poll(
     assert len(launches.provisioned) == 2
     release.set()
     await _drain_managed_launches()
-
-
-@pytest.mark.asyncio
-async def test_many_polls_during_a_start_still_make_one_attempt(
-    make: Any,  # noqa: F811
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Twelve polls, more than a page of runs, while one start holds: still one launch."""
-    from omnigent.server.routes import sessions
-
-    fake = _fake_launcher()
-    app, _project, task, _binding_id = await _sandbox_first_start_watcher(make)
-    reached, release = asyncio.Event(), asyncio.Event()
-    launches = _Launches(app, fake, before_bind=(reached, release))
-    monkeypatch.setattr(sessions, "_run_managed_launch", launches)
-    startup = FakeStartupInputs()
-    await _poll_sandbox(app, task, fake=fake, startup=startup)
-    await asyncio.wait_for(reached.wait(), 30)
-    for _ in range(12):
-        await _poll_sandbox(app, task, fake=fake, startup=startup)
-    assert len(launches.provisioned) == 1
-    statuses = [run.status for run in app.state.scheduled_task_store.list_runs(task.id)[0]]
-    assert statuses.count("skipped") == 12 and "failed" not in statuses
-    release.set()
-    await _drain_managed_launches()
-    assert len(launches.provisioned) == 1
 
 
 @pytest.mark.asyncio
@@ -906,3 +879,32 @@ async def test_factory_turned_off_mid_start_makes_no_beta_reads_when_the_start_b
         release.set()
         await _drain_managed_launches()
     assert [sql for sql in statements if "beta_factory" in sql] == []
+
+
+@pytest.mark.asyncio
+async def test_a_link_paused_and_resumed_before_its_first_fire_still_starts(
+    make: Any,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Resume activates a marked watcher with no session yet; its next fire sends the prompt."""
+    from omnigent.server.routes import sessions
+
+    fake = _fake_launcher()
+    app, client, project = await _sandbox_lead(make, fake)
+    linked = await _link(client, project)
+    assert linked.status_code == 200, linked.text
+    binding = linked.json()
+    tasks = app.state.scheduled_task_store
+    path = f"{_links(project)}/{binding['id']}"
+    assert (await client.post(f"{path}/pause")).status_code == 200
+    assert tasks.get(binding["manager_task_id"]).state == "paused"
+    resumed = await client.post(f"{path}/resume")
+    assert resumed.status_code == 200, resumed.text
+    watcher = tasks.get(binding["manager_task_id"])
+    assert watcher.state == "active" and watcher.session_id is None
+    monkeypatch.setattr(sessions, "_run_managed_launch", _Launches(app, fake))
+    startup = FakeStartupInputs()
+    await _fire_on_sandbox(app, watcher, fake=fake, startup=startup)
+    session_id = tasks.get(watcher.id).session_id
+    assert session_id is not None
+    assert [item["session_id"] for item in startup.enqueued] == [session_id]

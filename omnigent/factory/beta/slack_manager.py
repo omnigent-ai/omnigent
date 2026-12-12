@@ -29,7 +29,6 @@ from omnigent.factory.beta.slack_link import (
 from omnigent.factory.beta.slack_recovery import (
     CHECKED_THROUGH_PATTERN,
     RECOVERY_FIELD,
-    RecoveryUnreadable,
     _text,
     fallback_record,
     read_recovery_record,
@@ -846,7 +845,7 @@ def synchronize_manager_state(
         state = "paused" if payload.get("desired_state", "active") != "active" else "active"
         if state == "active" and (
             (payload.get("manager_operation") is not None and not prepared)
-            or _usable_manager_session(factory, task) is None
+            or not _may_run(factory, task, payload)
         ):
             return payload
         # Even an unchanged Resume must serialize with a fire-time refusal's pause.
@@ -870,6 +869,14 @@ def synchronize_manager_state(
         ):
             return latest.payload
     raise OmnigentError("The Slack link changed; retry", code=ErrorCode.CONFLICT)
+
+
+def _may_run(factory: FactoryRuntime, task: ScheduledTask, payload: dict[str, Any]) -> bool:
+    """A usable session, or a marked first start that has not used up its attempts."""
+    if _initializing_first_start(task, payload):
+        failed = _start_failure(payload, task) is not None
+        return not failed and _first_start_refusal(factory, task) is None
+    return _usable_manager_session(factory, task) is not None
 
 
 def ensure_manager(
@@ -1249,12 +1256,38 @@ def _settle_and_read(
     interrupt: Callable[[str], None],
     record: dict[str, Any] | None,
 ) -> dict[str, Any]:
-    """Pause the watcher, let its check finish, then read its record before any deletion."""
-    from omnigent.server.scheduled.run_reconciler import STALE_RUN_MAX_AGE_SECONDS
+    """Pause the watcher, let its check finish, then read its record before any deletion.
 
+    A refusal deletes nothing, so it puts the watcher back as the link wants it now.
+    """
     target = factory_target(task.prompt)
     assert target is not None
     paused = _pause_repair_snapshot(tasks, task, target)
+    try:
+        return _settled_record(factory, tasks, task, payload, interrupt, record)
+    except OmnigentError:
+        current = factory.beta.get_doc(target[0], BINDING_KIND, target[1])
+        wanted = (current.payload if current is not None else payload).get("desired_state")
+        desired = "paused" if wanted not in (None, "active") else "active"
+        with suppress(OmnigentError):
+            tasks.update(
+                task.id,
+                state=desired,
+                guard=lambda current: _require_repair_snapshot(current, paused),
+            )
+        raise
+
+
+def _settled_record(
+    factory: FactoryRuntime,
+    tasks: ScheduledTaskStore,
+    task: ScheduledTask,
+    payload: dict[str, Any],
+    interrupt: Callable[[str], None],
+    record: dict[str, Any] | None,
+) -> dict[str, Any]:
+    from omnigent.server.scheduled.run_reconciler import STALE_RUN_MAX_AGE_SECONDS
+
     conversations = factory.conversation_store
     session_id = task.session_id
     session = (
@@ -1287,35 +1320,22 @@ def _settle_and_read(
     stored = payload.get(CHECKPOINT_FIELD)
     # A saved record is newer than a watcher that never wrote its own, such as a replacement.
     fallback = (
-        record
+        {**record, "older": True}
         if record is not None
         else fallback_record(payload["channel_id"], stored, payload.get("linked_at"))
     )
-    try:
-        found = (
-            read_recovery_record(
-                conversations,
-                session_id,
-                payload["channel_id"],
-                stored,
-                datetime.now(UTC),
-                fallback=fallback,
-            )
-            if session is not None and session_id is not None and conversations is not None
-            else None
+    found = (
+        read_recovery_record(
+            conversations,
+            session_id,
+            payload["channel_id"],
+            stored,
+            datetime.now(UTC),
+            fallback=fallback,
         )
-    except RecoveryUnreadable:
-        # Nothing is deleted, so the old watcher polls again as the link wants now.
-        current = factory.beta.get_doc(target[0], BINDING_KIND, target[1])
-        wanted = (current.payload if current is not None else payload).get("desired_state")
-        desired = "paused" if wanted not in (None, "active") else "active"
-        with suppress(OmnigentError):
-            tasks.update(
-                task.id,
-                state=desired,
-                guard=lambda current: _require_repair_snapshot(current, paused),
-            )
-        raise
+        if session is not None and session_id is not None and conversations is not None
+        else None
+    )
     return found if found is not None else fallback
 
 

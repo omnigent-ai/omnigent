@@ -78,8 +78,9 @@ def _strict_ts(value: Any) -> str | None:
     return value if isinstance(value, str) and _SLACK_TS.fullmatch(value) else None
 
 
-def _first_title_ts(text: str, channel_id: str) -> str | None:
-    found = re.search(rf"\bSlack {re.escape(channel_id)} ({_SLACK_TS.pattern})(?![\d.])", text)
+def _first_title_ts(text: str, channel_id: str, *, opening: bool = False) -> str | None:
+    title = rf"Slack {re.escape(channel_id)} ({_SLACK_TS.pattern})(?![\d.])"
+    found = re.match(rf"\s*{title}", text) if opening else re.search(rf"\b{title}", text)
     return found[1] if found else None
 
 
@@ -224,7 +225,12 @@ def _deliveries(window: list[Any], text: str, channel_id: str, now: datetime) ->
         except ValueError:
             arguments = None
         message = arguments.get("message") if isinstance(arguments, dict) else None
-        ts = _first_title_ts(message, channel_id) if isinstance(message, str) else None
+        # Only a title that opens the message; quoted Slack text later can't name a send.
+        ts = (
+            _first_title_ts(message, channel_id, opening=True)
+            if isinstance(message, str)
+            else None
+        )
         if ts is not None:
             lists[_send_outcome(outputs.get(data.call_id))].append(ts)
     cutoff = (now - REFUSAL_RETRY_WINDOW).timestamp()
@@ -244,12 +250,15 @@ def recovery_fits(record: dict[str, Any]) -> bool:
     return len(json.dumps(record, separators=(",", ":"))) <= RECOVERY_MAX_CHARS
 
 
-def _titles(record: dict[str, Any], name: str) -> str:
+def _title_list(record: dict[str, Any], name: str) -> list[str]:
     values = record.get(name)
     if not isinstance(values, list):
-        return "none"
-    titles = [f"Slack {record['channel_id']} {ts}" for ts in values if _strict_ts(ts)]
-    return ", ".join(titles) or "none"
+        return []
+    return [f"Slack {record['channel_id']} {ts}" for ts in values if _strict_ts(ts)]
+
+
+def _titles(record: dict[str, Any], name: str) -> str:
+    return ", ".join(_title_list(record, name)) or "none"
 
 
 def recovery_note(record: dict[str, Any]) -> str:
@@ -287,6 +296,21 @@ def recovery_note(record: dict[str, Any]) -> str:
     )
 
 
+def recovery_notice(record: Any) -> dict[str, Any] | None:
+    """The link's lasting notice of what its last Repair couldn't carry, if anything."""
+    if not isinstance(record, dict) or not isinstance(record.get("channel_id"), str):
+        return None
+    notice = {
+        "complete": record.get("complete") is True,
+        "since": record.get("checked_through"),
+        "older": record.get("older") is True,
+        "unknown": _title_list(record, "unknown"),
+        "failed": _title_list(record, "failed"),
+    }
+    shown = not notice["complete"] or notice["older"] or notice["unknown"] or notice["failed"]
+    return notice if shown else None
+
+
 def recovery_residual(record: dict[str, Any]) -> str:
     """What the owner sees after Repair: which deliveries to check by hand."""
     if not record.get("complete"):
@@ -301,6 +325,11 @@ def recovery_residual(record: dict[str, Any]) -> str:
             f"Carried {len(record.get('threads', []))} tracked threads and "
             f"{len(record.get('sent', []))} forwarded messages to the new manager."
         ]
+    if record.get("older"):
+        parts.append(
+            "Repair used the record an earlier Repair saved, so a message forwarded since "
+            "then may be forwarded again."
+        )
     if record.get("unknown"):
         parts.append(
             "These deliveries have an unknown outcome and are not resent; check the Lead's "

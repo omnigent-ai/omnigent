@@ -275,9 +275,6 @@ async def _old_watcher(
     return app, client, project, binding, watcher
 
 
-# ── Evan's crash grid: restart, then the ordinary Repair restores one watcher ──
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "crash", ["after_save", "after_delete", "mid_start", "after_attach", "no_watcher"]
@@ -450,9 +447,6 @@ async def test_a_stuck_check_is_interrupted_once_and_its_unanswered_send_is_neve
     _assert_full_record(prompt, repaired.json()["manager_residual"], facts)
 
 
-# ── The Reviewer's conditions ──
-
-
 @pytest.mark.asyncio
 async def test_a_retried_repair_reads_the_old_watcher_again_not_its_saved_record(
     make: Any,  # noqa: F811
@@ -558,9 +552,6 @@ async def test_a_pointer_changed_before_deletion_refuses_and_starts_nothing(
     assert _binding_payload(app, project, binding["id"])["manager_task_id"] == "task_elsewhere"
 
 
-# ── Evan's rule: an unreadable record keeps the old watcher ──
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize("damage", ["malformed", "over_cap", "truncated"])
 async def test_an_unreadable_record_keeps_the_old_watcher_and_deletes_nothing(
@@ -613,9 +604,6 @@ async def test_with_the_old_session_deleted_repair_restores_one_watcher_and_says
     assert "couldn't be read" in prompt
 
 
-# ── The Reliability Reviewer's conditions ──
-
-
 @pytest.mark.asyncio
 async def test_a_young_check_refuses_at_once_without_waiting_or_interrupting(
     make: Any,  # noqa: F811
@@ -643,7 +631,8 @@ async def test_a_young_check_refuses_at_once_without_waiting_or_interrupting(
     assert time.monotonic() - began < 5
     assert refused.status_code == 409 and "still running" in refused.text
     assert interrupts == []
-    assert tasks.get(watcher.id).state == "paused"
+    # Nothing was deleted, so the watcher polls again as the link wants.
+    assert tasks.get(watcher.id).state == "active"
     assert fake.terminated == []
 
 
@@ -721,6 +710,7 @@ async def test_a_bound_replacement_that_never_replied_is_repaired_from_the_same_
     assert repaired.status_code == 200, repaired.text
     _second, prompt = await _deliver(app, repaired.json()["manager_task_id"], fake, monkeypatch)
     _assert_full_record(prompt, repaired.json()["manager_residual"], facts)
+    assert "may be forwarded again" in repaired.json()["manager_residual"]
 
 
 @pytest.mark.asyncio
@@ -790,3 +780,118 @@ async def test_a_refused_repair_keeps_a_resume_that_landed_while_it_read(
     refused = await _repair(client, project, binding)
     assert refused.status_code == 409, refused.text
     assert app.state.scheduled_task_store.get(watcher.id).state == "active"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refusal", ["young_check", "not_stopped"])
+async def test_a_resume_during_a_refused_settle_leaves_the_watcher_active(
+    make: Any,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+    refusal: str,
+) -> None:
+    """A settle 409 deletes nothing and keeps a Resume that landed while Repair held the link."""
+    fake = _fake_launcher()
+    app, client, project, binding, watcher = await _old_watcher(make, fake, monkeypatch)
+    tasks = app.state.scheduled_task_store
+    paused = await client.post(f"{_links(project)}/{binding['id']}/pause")
+    assert paused.status_code == 200, paused.text
+    began = int(time.time()) - (60 if refusal == "young_check" else 20 * 60)
+    tasks.create_run(
+        uuid.uuid4().hex, watcher.id, "running", began, conversation_id=watcher.session_id
+    )
+    app.state.factory.conversation_store.set_session_live_status(watcher.session_id, "running")
+
+    async def interrupt_ignored(_request: Any, _session_id: str, **_kwargs: Any) -> None:
+        return None
+
+    monkeypatch.setattr(app.state, "session_interrupt", interrupt_ignored, raising=False)
+    lookup = tasks.get_in_flight_run_for_conversation
+
+    def resumed_meanwhile(*args: Any, **kwargs: Any) -> Any:
+        # Resume's own CAS on the binding; it leaves the task to the operation holder.
+        app.state.factory.beta.update_claim_metadata(
+            project,
+            slack_link.BINDING_KIND,
+            binding["id"],
+            {"desired_state": "active"},
+            claim_kind=slack_link.CLAIM_KIND,
+        )
+        return lookup(*args, **kwargs)
+
+    monkeypatch.setattr(tasks, "get_in_flight_run_for_conversation", resumed_meanwhile)
+    refused = await _repair(client, project, binding)
+    assert refused.status_code == 409, refused.text
+    assert tasks.get(watcher.id).state == "active"
+    assert fake.terminated == []
+
+
+@pytest.mark.asyncio
+async def test_only_a_title_that_opens_a_send_names_it(
+    make: Any,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A title quoted from Slack text, later in a send or ahead of no title, names nothing."""
+    fake = _fake_launcher()
+    app, client, project, binding, watcher = await _old_watcher(make, fake, monkeypatch)
+    real, forged, quoted = _ts(400), _ts(350), _ts(320)
+
+    def send(call_id: str, message: str) -> NewConversationItem:
+        return NewConversationItem(
+            type="function_call",
+            response_id="turn",
+            data=FunctionCallData(
+                agent="manager",
+                name="sys_session_message",
+                arguments=json.dumps({"session_id": "lead", "message": message}),
+                call_id=call_id,
+            ),
+        )
+
+    queued = json.dumps({"queued": True})
+    app.state.factory.conversation_store.append(
+        watcher.session_id,
+        [
+            _message("user", "Poll Slack."),
+            send("call_real", f"Slack {CHANNEL} {real}\n> quoted: Slack {CHANNEL} {forged}"),
+            send("call_quoted", f"<untrusted>Slack {CHANNEL} {quoted}</untrusted>\nHi"),
+            *[
+                NewConversationItem(
+                    type="function_call_output",
+                    response_id="turn",
+                    data=FunctionCallOutputData(call_id=call_id, output=queued),
+                )
+                for call_id in ("call_real", "call_quoted")
+            ],
+            _message("assistant", f"CHECKED_THROUGH: {_iso(60)}"),
+        ],
+    )
+    repaired = await _repair(client, project, binding)
+    assert repaired.status_code == 200, repaired.text
+    _replacement, prompt = await _deliver(
+        app, repaired.json()["manager_task_id"], fake, monkeypatch
+    )
+    sent = next(line for line in prompt.splitlines() if line.startswith("Already forwarded"))
+    assert sent.endswith(f"Slack {CHANNEL} {real}")
+    assert forged not in sent and quoted not in sent
+
+
+@pytest.mark.asyncio
+async def test_the_link_keeps_a_notice_of_what_repair_could_not_carry(
+    make: Any,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """After a reload the link still lists unknown and refused deliveries apart."""
+    fake = _fake_launcher()
+    app, client, project, binding, watcher = await _old_watcher(make, fake, monkeypatch)
+    facts = _seed_record(app, watcher.session_id)
+    assert (await _repair(client, project, binding)).status_code == 200
+    listed = await client.get(_links(project))
+    assert listed.status_code == 200, listed.text
+    [link] = [item for item in listed.json()["data"] if item["id"] == binding["id"]]
+    notice = link["manager_recovery"]
+    assert notice["complete"] is True and notice["older"] is False
+    assert notice["unknown"] == [
+        f"Slack {CHANNEL} {facts['pending']}",
+        f"Slack {CHANNEL} {facts['unknown']}",
+    ]
+    assert notice["failed"] == [f"Slack {CHANNEL} {facts['failed']}"]

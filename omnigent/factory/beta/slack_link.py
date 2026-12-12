@@ -34,6 +34,7 @@ from omnigent.db.envelope import EnvelopeCipherUnavailableError
 from omnigent.entities import ScheduledTask
 from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
 from omnigent.factory.beta.routes import BetaCaller, BetaGate
+from omnigent.factory.beta.slack_recovery import RECOVERY_FIELD, recovery_notice
 from omnigent.factory.beta.store import (
     CLAIM_HOLDER_KEY,
     DAY_RANGE_MAX,
@@ -152,6 +153,9 @@ def _link_json(
     pending = payload.get("manager_pending_retirement")
     if isinstance(pending, dict) and isinstance(pending.get("task_id"), str):
         result["retiring_manager_task_id"] = pending["task_id"]
+    notice = recovery_notice(payload.get(RECOVERY_FIELD))
+    if notice is not None:
+        result["manager_recovery"] = notice
     if now is not None and payload.get("manager_operation") is not None:
         result["manager_state"] = "needs_repair"
         result["manager_reason"] = (
