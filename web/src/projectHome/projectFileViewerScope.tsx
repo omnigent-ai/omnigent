@@ -15,9 +15,28 @@ export interface ProjectFileScope {
   readRecoveryRevision?: number;
   onReadDenied: (refusedAt?: number) => void;
   onReadRefusal: (refused: boolean) => void;
-  onOpenLink?: (href: string, newTab?: boolean) => boolean;
+  onOpenLink?: (href: string) => boolean;
   commentActivation?: number;
   pendingComment?: { current: ((targetFileId: string) => boolean) | null };
+}
+
+/** Modifier, non-primary and download activations stay with the browser, not the viewer. */
+export function isViewerLinkActivation(
+  event: Pick<
+    MouseEvent,
+    "defaultPrevented" | "button" | "metaKey" | "ctrlKey" | "altKey" | "shiftKey"
+  >,
+  anchor: Element,
+): boolean {
+  if (event.defaultPrevented || event.button !== 0) return false;
+  if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return false;
+  if (anchor.closest('[contenteditable="true"]') || anchor.hasAttribute("download")) return false;
+  try {
+    const href = anchor.getAttribute("href") ?? "";
+    return !new URL(href, window.location.href).searchParams.has("download");
+  } catch {
+    return false;
+  }
 }
 
 export const ProjectFileScopeContext = createContext<ProjectFileScope | null>(null);

@@ -2,7 +2,11 @@ import { UNSAFE_NavigationContext } from "react-router-dom";
 import { isIOSShell } from "@/lib/nativeBridge";
 import { FileViewer } from "@/shell/FileViewer";
 import { FileViewerContext } from "@/shell/FileViewerContext";
-import { ProjectFileScopeContext, projectFileScopeId } from "./projectFileViewerScope";
+import {
+  ProjectFileScopeContext,
+  isViewerLinkActivation,
+  projectFileScopeId,
+} from "./projectFileViewerScope";
 import { useWorkspaceDraftOwner } from "@/lib/workspaceDraftOwner";
 import { useParams, useSearchParams, useRebasePath, useLocation } from "@/lib/routing";
 import { projectHomePath } from "./projectHomeNavigation";
@@ -248,7 +252,7 @@ function ProjectFileDialog({
   navigationGuard?: { current: (() => Promise<boolean>) | null };
   projectReadRefusal?: ProjectReadRefusal;
   hostAccessLost?: boolean;
-  onOpenLink?: (href: string, newTab?: boolean) => boolean;
+  onOpenLink?: (href: string) => boolean;
   pendingComment?: { current: ((targetFileId: string) => boolean) | null };
   commentActivation?: number;
 }) {
@@ -581,7 +585,7 @@ function ProjectDocumentBody({
   portalContainer,
 }: {
   projectReadError?: Error;
-  onOpenLink?: (href: string, newTab?: boolean) => boolean;
+  onOpenLink?: (href: string) => boolean;
   pendingComment?: { current: ((targetFileId: string) => boolean) | null };
   commentActivation?: number;
   onRetryRead: () => void;
@@ -1013,7 +1017,7 @@ export function ProjectFileViewerHost({
     [setSearch],
   );
   const onOpenLink = useCallback(
-    (href: string, newTab = false) => {
+    (href: string) => {
       if (!projectId || level === null || href.startsWith("#")) return false;
       let url: URL;
       try {
@@ -1044,7 +1048,7 @@ export function ProjectFileViewerHost({
       }
       if (!fileId) return false;
       const keepDraft = pendingComment.current?.(fileId);
-      if (newTab || url.searchParams.has("download") || keepDraft) {
+      if (keepDraft) {
         url.pathname = withBasePath(url.pathname);
         window.open(url.href, "_blank", "noopener,noreferrer");
       } else void open(fileId, null, url.searchParams.get("comment"));
@@ -1061,33 +1065,17 @@ export function ProjectFileViewerHost({
       void open(request.fileId, request);
     };
     const onClick = (event: MouseEvent) => {
-      if (
-        !factoryAvailable ||
-        !displayedId ||
-        event.defaultPrevented ||
-        event.button !== 0 ||
-        event.metaKey ||
-        event.ctrlKey ||
-        event.altKey ||
-        event.shiftKey
-      )
-        return;
+      if (!factoryAvailable || !displayedId) return;
       const anchor = (event.target as Element | null)?.closest?.("a[href]");
-      if (!anchor || anchor.closest('[contenteditable="true"]') || anchor.hasAttribute("download"))
-        return;
+      if (!anchor) return;
       const surface = anchor.closest("[data-project-document]");
       if (
         surface?.getAttribute("data-project-document") !== projectId ||
-        surface.getAttribute("data-project-file") !== displayedId
+        surface.getAttribute("data-project-file") !== displayedId ||
+        !isViewerLinkActivation(event, anchor)
       )
         return;
-      const href = anchor.getAttribute("href")!;
-      try {
-        if (new URL(href, window.location.href).searchParams.has("download")) return;
-      } catch {
-        return;
-      }
-      if (onOpenLink(href)) event.preventDefault();
+      if (onOpenLink(anchor.getAttribute("href")!)) event.preventDefault();
     };
     window.addEventListener(OPEN_PROJECT_FILE, onRequest);
     document.addEventListener("click", onClick, true);

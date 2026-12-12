@@ -1,4 +1,8 @@
-import { useProjectFileScope, ProjectFileScopeContext } from "@/projectHome/projectFileViewerScope";
+import {
+  useProjectFileScope,
+  ProjectFileScopeContext,
+  isViewerLinkActivation,
+} from "@/projectHome/projectFileViewerScope";
 // Syntax-highlighted file body with find-in-file, text-selection comments,
 // and interleaved comment indicators.
 //
@@ -598,13 +602,8 @@ function ProjectMarkdownLink({
       data-omnigent-file={undefined}
       href={target}
       onClick={(event) => {
-        if (event.defaultPrevented) return;
-        if (
-          project?.onOpenLink?.(
-            target,
-            event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || !!props.download,
-          )
-        ) {
+        if (!isViewerLinkActivation(event, event.currentTarget)) return;
+        if (project?.onOpenLink?.(target)) {
           event.preventDefault();
           event.stopPropagation();
         }

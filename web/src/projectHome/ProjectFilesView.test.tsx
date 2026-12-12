@@ -1063,10 +1063,24 @@ describe("Factory files", () => {
         .toHaveAttribute("href", "https://example.com/guide");
       expect(fireEvent.click(screen.getByRole("link", { name: "External guide" }))).toBe(false);
       expect(opened.pop()).toBe("about:blank");
-      fireEvent.click(related, { ctrlKey: true });
-      expect.soft(opened.pop()).toBe(`${window.location.origin}${contentPath}`);
-      fireEvent.click(screen.getByRole("link", { name: "Download" }));
-      expect.soft(opened.pop()).toBe(`${window.location.origin}${contentPath}?download=1`);
+      // Modifier and download activations keep native browser behavior.
+      const viewerUrl = screen.getByTestId("url").textContent;
+      const openedBefore = opened.length;
+      for (const modifier of ["shiftKey", "altKey", "ctrlKey", "metaKey"]) {
+        expect.soft(fireEvent.click(related, { [modifier]: true }), modifier).toBe(true);
+      }
+      // An absolute URL keeps the shared external-link popup fallback rather than the viewer's.
+      const absolute = target === "absolute";
+      expect.soft(fireEvent.click(screen.getByRole("link", { name: "Download" }))).toBe(!absolute);
+      // Let a guarded viewer navigation settle before checking that none started.
+      await act(async () => {
+        await new Promise((resolve) => {
+          setTimeout(resolve, 0);
+        });
+      });
+      expect(screen.getByTestId("url").textContent).toBe(viewerUrl);
+      expect(state.requests.some((r) => r.url.pathname.endsWith("/files/other"))).toBe(false);
+      expect(opened.splice(openedBefore)).toEqual(absolute ? ["about:blank"] : []);
       fireEvent.pointerDown(button("File actions"), { button: 0 });
       fireEvent.click(await screen.findByRole("menuitem", { name: "Copy link to file" }));
       const copied = new URL(await navigator.clipboard.readText());
