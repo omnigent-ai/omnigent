@@ -940,6 +940,9 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         # Keep the native-terminal idle-poll backoff kill switch (a non-secret
         # boolean) readable by spawned runners, where the watcher reads it.
         "OMNIGENT_TERMINAL_IDLE_POLL_BACKOFF",
+        # Opt-in tmux ``terminal-features`` entry (non-secret, e.g.
+        # ``xterm*:extkeys``) read where runners launch the private tmux.
+        "OMNIGENT_TMUX_TERMINAL_FEATURES",
         # Loopback DevTools address (not a secret) of the Chrome the Chrome
         # browser tab shows; runners need it to attach.
         "OMNIGENT_CHROME_BROWSER_CDP_URL",
