@@ -22,7 +22,9 @@ from omnigent.stores.space_store.databricks_volume import AdvisoryLocks
 from tests.stores.fake_databricks_files import (
     VOLUME_ROOT,
     VOLUME_URI,
+    FakeDatabricksFiles,
     FakeWorkspaceClient,
+    InProcessLocks,
     make_volume_space_store,
 )
 
@@ -680,3 +682,146 @@ def test_concurrent_locked_writes_share_one_pool_of_sessions(db_uri: str) -> Non
         assert len(files.list_paths("data")) == volume_module._LOCK_POOL_SIZE
     finally:
         engine.dispose()
+
+
+# ── Batched reads ─────────────────────────────────────────
+
+
+def test_a_batch_reads_its_paths_together_under_one_session() -> None:
+    # A window's calls are all in flight at once — none proceeds before every
+    # other has arrived — and the whole batch holds one lock session, not one
+    # per path.
+    store, files_api, locks = make_volume_space_store(maintain=False)
+    handle = store.space_files(store.create(ALICE, "Board").id)
+    handle.mkdirs("data/cards")
+    for number in range(3):
+        handle.create_json(f"data/cards/c{number}.json", {"n": number})
+    arrived, resume = files_api.gate_calls("data/cards/", count=3)
+    opened: list[str] = []
+    real_open = locks.open_lease
+
+    def counting_open(query_name: str):  # type: ignore[no-untyped-def]
+        opened.append(query_name)
+        return real_open(query_name)
+
+    locks.open_lease = counting_open  # type: ignore[method-assign]
+
+    results: list = []
+
+    def reader() -> None:
+        results.append(
+            handle.read_json_batch([f"data/cards/c{number}.json" for number in range(3)])
+        )
+
+    thread = threading.Thread(target=reader)
+    thread.start()
+    assert arrived.wait(5), "the batch's reads never flew together"
+    resume.set()
+    thread.join(10)
+    assert [(result.value, result.error) for result in results[0]] == [
+        ({"n": number}, None) for number in range(3)
+    ]
+    # One session for the batch of three paths.
+    assert opened == ["read_space_files_batch"]
+    listings = handle.list_paths_batch(["data/cards", "data/missing"])
+    assert [(listing.value, type(listing.error)) for listing in listings] == [
+        ([f"c{number}.json" for number in range(3)], type(None)),
+        (None, NotFound),
+    ]
+
+
+def test_a_deleted_space_refuses_every_path_of_a_batch() -> None:
+    store, _, _ = make_volume_space_store(maintain=False)
+    space = store.create(ALICE, "Board")
+    handle = store.space_files(space.id)
+    handle.mkdirs("data/cards")
+    handle.create_json("data/cards/one.json", {"n": 1})
+    assert store.delete(space.id) is True
+
+    reads = handle.read_json_batch(["data/cards/one.json", "data/missing.json", "data/cards"])
+    assert [type(result.error) for result in reads] == [NotFound, NotFound, NotFound]
+    listings = handle.list_paths_batch(["data/cards", "data"])
+    assert all(isinstance(listing.error, NotFound) for listing in listings)
+
+
+def test_a_locked_out_batch_reports_busy_for_each_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # One untakeable lock answers busy for every valid path, as each read alone
+    # would; an invalid path still reports its own refusal.
+    monkeypatch.setattr(volume_module, "_LOCK_WAIT_S", 0.2)
+    from omnigent.stores.space_store import InvalidInput
+
+    store, _, _ = make_volume_space_store(maintain=False)
+    handle = store.space_files(store.create(ALICE, "Board").id)
+    handle.mkdirs("data")
+    release, thread = _holder(store, handle._scope, ("data",))
+
+    results = handle.read_json_batch(["data/a.json", "data/b.json", "../escape.json"])
+    assert [type(result.error) for result in results] == [Conflict, Conflict, InvalidInput]
+    listings = handle.list_paths_batch(["data", "../escape"])
+    assert [type(listing.error) for listing in listings] == [Conflict, InvalidInput]
+    release.set()
+    thread.join(10)
+
+    handle.create_json("data/a.json", {"n": 1})
+    reads = handle.read_json_batch(["data/a.json", "data/b.json"])
+    assert reads[0].value == {"n": 1} and isinstance(reads[1].error, NotFound)
+
+
+def test_the_documents_bulk_list_rides_the_native_hooks() -> None:
+    # The document store's data.v1.list reads its pages through a store's
+    # batch hooks when the store declares the capability; the volume store
+    # does, so a page's reads fly together instead of one path at a time.
+    import tests.spaces.conftest as spaces_conftest
+    from tests.spaces.test_space_viewer_scope import publish
+
+    files_api = FakeDatabricksFiles()
+    locks = InProcessLocks()
+    store = spaces_conftest.HookedVolumeStore(
+        VOLUME_URI, lock_coordinator=locks, workspace_client=FakeWorkspaceClient(files_api)
+    )
+    fixture = spaces_conftest.Fixture(
+        store, spaces_conftest.StoreLayout(fake=files_api, locks=locks)
+    )
+    service = fixture.service(1)
+    app = publish(
+        service,
+        collections={"cards": {"type": "object", "properties": {"title": {"type": "string"}}}},
+        scopes={},
+    )
+    for number in range(12):
+        service.rpc(
+            app["id"],
+            app["published_revision"],
+            "data.v1.create",
+            {
+                "collection": "cards",
+                "id": f"c{number:02d}",
+                "value": {"title": f"Card {number}"},
+                "operation_id": f"o{number}",
+            },
+        )
+
+    batched: list[int] = []
+    original = spaces_conftest.HookedFiles.read_json_batch
+
+    def counting(self, paths, *args, **kwargs):  # type: ignore[no-untyped-def]
+        batched.append(len(paths))
+        return original(self, paths, *args, **kwargs)
+
+    spaces_conftest.HookedFiles.read_json_batch = counting  # type: ignore[method-assign]
+    try:
+        listed = service.rpc(
+            app["id"],
+            app["published_revision"],
+            "data.v1.list",
+            {"collection": "cards", "limit": 100},
+        )["items"]
+    finally:
+        spaces_conftest.HookedFiles.read_json_batch = original  # type: ignore[method-assign]
+
+    assert [item["id"] for item in listed] == [f"c{number:02d}" for number in range(12)]
+    # The page's reads ride multi-path windows of at most eight, not one path
+    # at a time.
+    assert batched and max(batched) == 8 and min(batched) > 1

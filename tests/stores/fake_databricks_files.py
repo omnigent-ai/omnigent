@@ -64,6 +64,19 @@ class _DownloadResponse:
         self.contents = io.BytesIO(content)
 
 
+class _ArrivalEvent(threading.Event):
+    """An event that sets only once this many arrivals have been counted."""
+
+    def __init__(self, count: int) -> None:
+        super().__init__()
+        self._arrivals = count
+
+    def set(self) -> None:
+        self._arrivals -= 1
+        if self._arrivals <= 0:
+            super().set()
+
+
 class _DirectoryEntry:
     """The shape of a listed entry the store reads."""
 
@@ -102,14 +115,17 @@ class FakeDatabricksFiles:
     def calls(self) -> list[str]:
         return list(self._calls)
 
-    def gate_calls(self, path_substring: str) -> tuple[threading.Event, threading.Event]:
+    def gate_calls(
+        self, path_substring: str, *, count: int = 1
+    ) -> tuple[threading.Event, threading.Event]:
         """Stall every call whose path contains *path_substring*.
 
-        The returned events let a test hold one call mid-operation (the first
-        set when the call arrives, and the call proceeds once the second is
-        set), to place a race exactly where it wants it.
+        The returned events let a test hold calls mid-operation: *arrived*
+        sets once *count* matching calls are waiting on *resume*, proving
+        they are in flight together, and each proceeds once *resume* is set.
         """
-        arrived, resume = threading.Event(), threading.Event()
+        arrived: threading.Event = _ArrivalEvent(count)
+        resume = threading.Event()
         self._gates.append((path_substring, arrived, resume))
         return arrived, resume
 

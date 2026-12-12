@@ -10,7 +10,7 @@ so scenarios assert on content, not on where a store keeps it.
 from __future__ import annotations
 
 import fnmatch
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 
 import pytest
@@ -26,7 +26,13 @@ from omnigent.spaces.access import (
 )
 from omnigent.spaces.progress import SessionStateReader
 from omnigent.spaces.service import SpaceService, SpaceViewer
-from omnigent.stores.space_store import Space, SpaceFiles, SpaceStore, _user_key
+from omnigent.stores.space_store import (
+    BatchResult,
+    Space,
+    SpaceFiles,
+    SpaceStore,
+    _user_key,
+)
 from omnigent.stores.space_store.databricks_volume import DatabricksVolumeSpaceStore
 from omnigent.stores.space_store.local import LocalSpaceStore
 from tests.stores.fake_databricks_files import (
@@ -95,6 +101,12 @@ class HookedFiles(SpaceFiles):
         self.inner = inner
         self.store = store
 
+    @property
+    def batches_reads(self) -> bool:
+        # The wrapped store's capability shows through; a class-level patch
+        # replaces this whole property, as the service tests rely on.
+        return self.inner.batches_reads
+
     def exclusive(self, name: str):  # type: ignore[override]
         # The wrapped store's real lock, so tests exercise its exclusion, unless a test
         # models a store without one.
@@ -122,6 +134,12 @@ class HookedFiles(SpaceFiles):
         if self.store.after_list is not None:
             self.store.after_list(path, names)
         return names, more
+
+    def read_json_batch(self, paths: Sequence[str]) -> list[BatchResult]:
+        return self.inner.read_json_batch(paths)
+
+    def list_paths_batch(self, paths: Sequence[str]) -> list[BatchResult]:
+        return self.inner.list_paths_batch(paths)
 
     def mkdirs(self, path: str) -> None:
         self.inner.mkdirs(path)

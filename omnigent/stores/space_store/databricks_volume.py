@@ -78,7 +78,7 @@ import time
 import uuid
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from typing import TYPE_CHECKING, TypeVar
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from sqlalchemy.exc import DBAPIError
 
@@ -89,6 +89,7 @@ from omnigent.stores.artifact_store.databricks_volumes import (
 from omnigent.stores.space_store import (
     MAX_OWNED_PAGE_SIZE,
     SPACE_ID_PATTERN,
+    BatchResult,
     Conflict,
     CorruptData,
     InvalidInput,
@@ -1131,6 +1132,8 @@ class _VolumeSpaceFiles(SpaceFiles):
     """Create-only JSON files under one volume directory (see module docstring)."""
 
     supports_delete = True
+    # Each read is a Files API call, so a batch answers its paths together.
+    batches_reads = True
 
     def __init__(
         self,
@@ -1257,6 +1260,95 @@ class _VolumeSpaceFiles(SpaceFiles):
         if not alive:
             self._require_alive()
         return holder[0]
+
+    def read_json_batch(self, paths: Sequence[str]) -> list[BatchResult]:
+        """Read several JSON objects from one lock session, the paths answered together.
+
+        Each path's outcome is exactly its one-at-a-time read's: its own
+        refusal, its own missing file, its own damaged content. A lock the
+        batch cannot take reports busy for each valid path, as each read alone
+        would.
+        """
+        return self._read_batch(paths, self._read_one, last_segment_locked=False)
+
+    def list_paths_batch(self, paths: Sequence[str]) -> list[BatchResult]:
+        """List several directories from one lock session, the paths answered together."""
+        return self._read_batch(paths, self._list_one, last_segment_locked=True)
+
+    def _read_batch(
+        self,
+        paths: Sequence[str],
+        read_one: Callable[[Sequence[str]], Any],
+        *,
+        last_segment_locked: bool,
+    ) -> list[BatchResult]:
+        """Answer each path as reading it alone does, one lock session for all of them.
+
+        An invalid path reports its own refusal without issuing a call. The
+        valid ones share one lock over the union of their ancestor
+        directories — a locked-out batch reports busy per path — and the scope
+        is checked once: it is the same scope, so every path's read alone
+        would give the same answer. The paths' calls run together on the
+        store's bounded read pool.
+        """
+        outcomes: list[BatchResult | None] = [None] * len(paths)
+        entries: list[tuple[int, tuple[str, ...]]] = []
+        for index, path in enumerate(paths):
+            try:
+                entries.append((index, validate_relative_path(path)))
+            except InvalidInput as error:
+                outcomes[index] = BatchResult(error=error)
+        if not entries:
+            return [outcome or BatchResult() for outcome in outcomes]
+        keys = {_lock_material(self._store._root, _PATH_NS, self._scope, "")}
+        for _, parts in entries:
+            walked = ""
+            depth = len(parts) if last_segment_locked else len(parts) - 1
+            for part in parts[:depth]:
+                walked = f"{walked}/{part}" if walked else part
+                keys.add(_lock_material(self._store._root, _PATH_NS, self._scope, walked))
+        requests = [(key, False) for key in sorted(keys)]
+        with self._store._hold(requests, query_name="read_space_files_batch") as held:
+            if not held:
+                busy = self._store._busy()
+                for index, _ in entries:
+                    outcomes[index] = BatchResult(error=busy)
+            elif not self._scope_alive():
+                message = "Space directory not found" if self._user_key else "Space not found"
+                refusal = NotFound(message)
+                for index, _ in entries:
+                    outcomes[index] = BatchResult(error=refusal)
+            else:
+                # One task per path on the store's bounded pool; each task's
+                # calls run in its own order, so one path's damage never holds
+                # another's answer.
+                def read_at(parts: tuple[str, ...]) -> BatchResult:
+                    try:
+                        return BatchResult(value=read_one(parts))
+                    except Exception as error:  # noqa: BLE001 - reported per path
+                        return BatchResult(error=error)
+
+                answers = self._store._together(
+                    [lambda parts=parts: read_at(parts) for _, parts in entries]
+                )
+                for (index, _), answer in zip(entries, answers, strict=True):
+                    outcomes[index] = answer
+        return [outcome or BatchResult() for outcome in outcomes]
+
+    def _read_one(self, parts: Sequence[str]) -> dict:
+        """One path's read, its checks as the single read's but its calls in order."""
+        target = self._scope_root + "/" + "/".join(parts)
+        raw = self._store._try_download(target)
+        if raw is None and self._store._directory_exists(target):
+            raise CorruptData("Expected a space file, found a directory") from None
+        if raw is None:
+            raise NotFound("Space file not found") from None
+        return _decode_stored_json(raw)
+
+    def _list_one(self, parts: Sequence[str]) -> list[str]:
+        """One path's listing: sorted names, or the missing directory's refusal."""
+        directory = self._scope_root + "/" + "/".join(parts)
+        return sorted(name for name, _, _ in self._store._list_directory(directory))
 
     def mkdirs(self, path: str) -> None:
         parts = validate_relative_path(path)
