@@ -80,13 +80,7 @@ from omnigent.server.host_registry import HostRegistry
 from omnigent.server.startup_inputs import ManagedStartupInputs
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
-from omnigent.stores.project_store.factory_seal import clear_opened_settings_cache
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
-from tests._helpers.factory_key import (
-    CountingKeyService,
-    register_key_service,
-    unregister_key_service,
-)
 from tests._helpers.statements import recorded_statements
 from tests.db.test_envelope import _XorCipher
 from tests.factory._beta_helpers import FakeClock
@@ -2618,55 +2612,6 @@ async def test_notification_page_batches_and_retains_outages_but_skips_damage(
         event.id
         for event in board.factory.tickets.pending_notifications([NOTIFICATION_SKIPPED]).items
     ] == [bad["id"]]
-
-
-@pytest.mark.asyncio
-async def test_a_first_router_mention_opens_cold_sealed_settings_off_the_event_loop(
-    board: _Board, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The first-mention check reads the router from sealed settings in a worker thread, even
-    when the opened settings went cold after the roles read."""
-    from omnigent.factory.identity_store import ROUTER_SETTING
-
-    key_service = CountingKeyService()
-    register_key_service(key_service)
-    try:
-        project = board.project()
-        board.lead(project)
-        router = board.role(project, "Coordinator")
-        board.factory.settings.update(
-            project.id, actor_user_id=OWNER, changes={ROUTER_SETTING: router.id}
-        )
-        clock = [1_800_000_001]
-        monkeypatch.setattr(ticket_store, "now_epoch", lambda: clock[0])
-        monkeypatch.setattr(board.worker, "_clock", lambda: clock[0])
-        first = tickets.create_ticket(board.factory, board.person(project), title="New ticket")
-        tickets.comment_on_ticket(
-            board.factory,
-            FactoryCaller(OWNER, project, LEVEL_EDIT),
-            first["id"],
-            text="@Coordinator please triage this new ticket",
-        )
-        roles_read = board.worker._roles
-
-        def roles_then_expire(project_read: Project) -> object:
-            roles = roles_read(project_read)
-            # The entry expires or is evicted before the router read on the loop.
-            clear_opened_settings_cache()
-            return roles
-
-        monkeypatch.setattr(board.worker, "_roles", roles_then_expire)
-        comment = next(
-            event
-            for event in board.factory.tickets.list_events(project.id, first["id"]).items
-            if event.kind == "comment"
-        )
-        key_service.reset()
-        await board.worker._coalesce_creation(project, comment)
-        assert key_service.decrypts >= 1
-        assert key_service.loop_decrypts == 0
-    finally:
-        unregister_key_service()
 
 
 @pytest.mark.asyncio

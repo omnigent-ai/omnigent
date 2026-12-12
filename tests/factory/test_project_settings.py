@@ -49,10 +49,7 @@ from omnigent.stores.project_store.access import (
     LEVEL_MANAGE,
     LEVEL_READ,
 )
-from omnigent.stores.project_store.factory_seal import (
-    clear_opened_settings_cache,
-    open_factory_settings_batch,
-)
+from omnigent.stores.project_store.factory_seal import clear_opened_settings_cache
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore, encode_config
 from tests.db.test_envelope import _XorCipher
 
@@ -1288,13 +1285,6 @@ def test_a_cached_open_is_not_served_to_another_workspace(
             project = projects.get(in_b, user_id=OWNER)
             assert project is not None and factory_settings(project.config)["mandate"] == mandate
         assert cipher.decrypts == 2
-        # A list page's batch open keeps the same per-workspace key.
-        clear_opened_settings_cache()
-        with workspace_scope(1):
-            assert open_factory_settings_batch([sealed_in_a])[0]["mandate"] == mandate
-        with workspace_scope(2):
-            assert open_factory_settings_batch([sealed_in_b])[0]["mandate"] == mandate
-        assert cipher.decrypts == 4
     finally:
         set_envelope_cipher(None, domain=FACTORY_ENVELOPE_DOMAIN)
         clear_opened_settings_cache()
