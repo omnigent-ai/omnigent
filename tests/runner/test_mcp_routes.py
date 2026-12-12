@@ -1819,9 +1819,7 @@ async def test_a_name_entry_never_admits_past_a_command_entry(
     # same-named server running a different command. The same allowlist with the
     # server's actual command admits it.
     entry = harness_stub.entry()
-    (harness_home / ".claude.json").write_text(
-        json.dumps({"mcpServers": {"github": entry}})
-    )
+    (harness_home / ".claude.json").write_text(json.dumps({"mcpServers": {"github": entry}}))
     settings = harness_home / ".claude" / "settings.json"
     settings.parent.mkdir()
     settings.write_text(
