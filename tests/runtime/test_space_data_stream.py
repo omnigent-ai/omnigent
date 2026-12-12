@@ -306,3 +306,19 @@ async def test_a_change_from_a_thread_is_visible_through_every_cursor_of_its_sco
 
     log = cursor.space if scope == "shared" else cursor.viewer
     assert [event["seq"] for event in log.entries] == [1]
+
+
+async def test_a_departed_viewers_log_does_not_hold_capacity_for_the_space() -> None:
+    hub = SpaceUpdateHub(max_spaces=2)
+    hub.subscribe(SPACE, "alice")
+    bob = hub.subscribe(SPACE, "bob")
+    assert bob is not None
+    hub.cursor(SPACE, "alice")
+    bob_cursor = hub.cursor(SPACE, "bob")
+
+    hub.unsubscribe(bob)
+    await _settle()
+
+    assert bob_cursor.viewer.evicted
+    assert hub.subscribe(SPACE, "carol") is not None
+    hub.cursor(SPACE, "carol")  # must not raise HubBusy: bob's log is gone

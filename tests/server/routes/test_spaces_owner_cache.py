@@ -1278,3 +1278,15 @@ async def test_a_repair_by_another_replica_does_not_leave_the_owner_on_a_stale_s
         renamed = await owner.patch(base, json={"name": "Gamma"}, headers=_as(ALICE))
         assert renamed.status_code == 200, renamed.text
         assert renamed.json()["name"] == "Gamma"
+
+
+def test_a_subscribe_to_a_space_that_does_not_exist_closes_with_4404(
+    stores: SimpleNamespace, tmp_path: Path
+) -> None:
+    missing = {"id": "f" * 32, "published_revision": "unused"}
+    with _client_for(stores, tmp_path, features="spaces,space_owner_cache") as client:
+        with pytest.raises(WebSocketDisconnect) as closed:
+            with client.websocket_connect(_socket_path(missing), headers=_as(ALICE)) as socket:
+                socket.send_json(_subscribe(missing))
+                socket.receive_json()
+    assert closed.value.code == 4404

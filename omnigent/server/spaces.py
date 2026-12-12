@@ -1450,8 +1450,9 @@ def create_spaces_router(
                 memoize_access=True,
             )
             if not service.can_read(app_id):
-                # Read access ended since the reconnect: the socket closes with 4403.
-                raise _Close(4403)
+                # A space that does not exist is unknown (4404); one whose read access ended is
+                # refused with 4403, as a revocation is.
+                raise _Close(4404 if space_store.get(app_id) is None else 4403)
             answers: dict[str, list[dict[str, Any]]] = {}
             errors: dict[str, str] = {}
             for name, limit in collections:
@@ -1629,7 +1630,12 @@ def create_spaces_router(
                     # A future per wait: a commit wakes the log's waiters in chunks.
                     waiter: asyncio.Future[None] = asyncio.get_running_loop().create_future()
                     cursor.space.waiters.append(waiter)
-                    await _wait_for(waiter, wake, subscriber.notice)
+                    try:
+                        await _wait_for(waiter, wake, subscriber.notice)
+                    finally:
+                        # A waiter that did not wake is removed, so idle sockets do not pile up.
+                        with contextlib.suppress(ValueError):
+                            cursor.space.waiters.remove(waiter)
                     continue
                 await asyncio.sleep(SPACE_UPDATES_COALESCE_SECONDS)
                 if gap(cursor):

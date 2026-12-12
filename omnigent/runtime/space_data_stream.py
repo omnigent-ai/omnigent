@@ -276,6 +276,12 @@ class SpaceUpdateHub:
             users.discard(subscriber)
             if not users:
                 del self._by_user[key]
+                # The viewer's last socket on the space left: its viewer log is no longer used.
+                with self._lock:
+                    viewer = self._viewer_logs.pop(key, None)
+                    if viewer is not None:
+                        viewer.evicted = True
+                        self._wake(viewer)
         remaining = self._per_user.get(subscriber.user_id, 0) - 1
         if remaining > 0:
             self._per_user[subscriber.user_id] = remaining
