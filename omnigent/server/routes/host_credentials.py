@@ -47,8 +47,8 @@ def create_host_credentials_router(host_store: HostStore) -> APIRouter:
     :param host_store: Resolves a launch token + host id to the session owner.
     :returns: A router exposing ``GET /hosts/{host_id}/credentials/{provider}``.
     """
-    resolvers = {
-        provider.name: provider.credential_resolver
+    providers = {
+        provider.name: provider
         for provider in connection_providers()
         if provider.credential_resolver is not None
     }
@@ -62,6 +62,7 @@ def create_host_credentials_router(host_store: HostStore) -> APIRouter:
         request: Request,
         response: Response,
         x_omnigent_host_token: str | None = Header(default=None),
+        credential_host: str | None = None,
     ) -> dict[str, object]:
         """Return the session owner's *provider* credential for *host_id*.
 
@@ -70,6 +71,10 @@ def create_host_credentials_router(host_store: HostStore) -> APIRouter:
         token doesn't resolve; ``404`` for a provider with no broker resolver or
         not configured on this server; ``{"connected": false}`` when the owner
         hasn't linked it, so a caller can fall back cleanly.
+
+        ``credential_host`` names the host the caller will send the secret to.
+        A provider bound to one configurable host (GitHub) returns its secret
+        only when that matches the server's host; omitted means github.com.
         """
         # Never let a proxy/browser cache a vended credential.
         response.headers["Cache-Control"] = "no-store"
@@ -83,18 +88,24 @@ def create_host_credentials_router(host_store: HostStore) -> APIRouter:
         # Resolve provider only after auth so the endpoint reveals nothing to an
         # unauthenticated caller. A resolver with no configured store on this
         # server (or an unknown provider) is a 404 — nothing to vend.
-        resolver = resolvers.get(provider)
+        entry = providers.get(provider)
         store = getattr(request.app.state, f"{provider}_store", None)
         client = getattr(request.app.state, f"{provider}_client", None)
-        if resolver is None or store is None:
+        if entry is None or entry.credential_resolver is None or store is None:
             raise HTTPException(status_code=404, detail="unknown credential provider")
         try:
-            payload = await resolver(managed.user_id, store=store, client=client)
+            payload = await entry.credential_resolver(managed.user_id, store=store, client=client)
         except Exception:  # a provider resolver fault must degrade, not 500
             _logger.warning("credential resolve failed for provider %r", provider, exc_info=True)
-            return {"connected": False}
-        if payload is None:
-            return {"connected": False}
-        return {"connected": True, "owner": managed.user_id, **payload}
+            payload = None
+        body: dict[str, object] = (
+            {"connected": False}
+            if payload is None
+            else {"connected": True, "owner": managed.user_id, **payload}
+        )
+        if entry.credential_host_binder is None:
+            return body
+        config = getattr(request.app.state, f"{provider}_config", None)
+        return entry.credential_host_binder(body, config=config, requested_host=credential_host)
 
     return router

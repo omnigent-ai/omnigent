@@ -20,7 +20,9 @@ from cachetools import LRUCache
 
 from omnigent.db.utils import now_epoch
 from omnigent.db.workspace_cache import WorkspaceScopedCache
+from omnigent.git_providers.github_host import DEFAULT_HOST
 from omnigent.server.auth import RESERVED_USER_LOCAL
+from omnigent.server.github_identity import configured_github_host
 
 #: How long an account's read is reused: a glance, not a feed.
 CACHE_TTL_S = 60.0
@@ -95,6 +97,9 @@ async def viewer_credential(app_state: Any, user_id: str | None) -> tuple[str, s
     """
     store = getattr(app_state, "github_store", None)
     if store is None:
+        return PUBLIC_SCOPE, None
+    # These reads go to github.com's API; another host's token must never be sent there.
+    if configured_github_host(getattr(app_state, "github_config", None)) != DEFAULT_HOST:
         return PUBLIC_SCOPE, None
     user = user_id if user_id is not None else RESERVED_USER_LOCAL
     connection = await asyncio.to_thread(store.get, user, with_tokens=True)
