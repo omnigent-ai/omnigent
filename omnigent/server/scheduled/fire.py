@@ -1430,6 +1430,12 @@ async def _release_replaceable_session(deps: FireDeps, task: ScheduledTask) -> S
     """
     session_id = task.session_id
     assert session_id is not None  # guarded by the caller
+    if factory_target(task.prompt) is not None:
+        # A manager's session is only replaced through Repair, never silently.
+        raise _CannotLaunchScheduledFire(
+            "The Slack manager's session is missing; use Repair",
+            error_code="manager_session_missing",
+        )
     start_fire_stage("session_validation", session_id=session_id)
     conv = await asyncio.to_thread(deps.conversation_store.get_conversation, session_id)
     if conv is not None and not await _sandbox_never_started(deps, task, conv):

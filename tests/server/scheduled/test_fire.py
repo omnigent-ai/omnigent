@@ -3580,6 +3580,24 @@ async def test_a_one_time_task_fails_instead_of_replacing_its_deleted_session(sc
 
 
 @pytest.mark.asyncio
+async def test_a_slack_manager_whose_session_vanished_is_not_replaced_silently() -> None:
+    """Only Repair replaces a manager's session; a fire that finds it gone fails the run."""
+    from omnigent.factory.beta.slack_manager import manager_configuration
+
+    prompt = manager_configuration("1" * 32, "2" * 32, "C0GUARD")["prompt"]
+    conv_store = _ExistingConversationStore()  # conv_prev is gone
+    store = FakeScheduledTaskStore(rows={"task_1": _continuing_task(prompt=prompt)})
+
+    with pytest.raises(fire_mod._CannotLaunchScheduledFire) as raised:
+        await fire_mod._release_replaceable_session(
+            _deps(store, conversation_store=conv_store), _continuing_task(prompt=prompt)
+        )
+
+    assert raised.value.error_code == "manager_session_missing"
+    assert store.released == []
+
+
+@pytest.mark.asyncio
 async def test_continue_follows_a_replacement_another_run_recorded_first() -> None:
     """Two runs find the session gone; the loser continues the winner's new session."""
     conv_store = _ExistingConversationStore(_continued_session(id="conv_new"))
