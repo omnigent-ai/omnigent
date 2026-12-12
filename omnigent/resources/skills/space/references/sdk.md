@@ -55,9 +55,15 @@ export interface OmnigentConditionalOptions extends OmnigentMutationOptions {
 
 export type OmnigentWatchStatus = "loading" | "live" | "reconnecting" | "stale";
 
+export interface OmnigentPendingRecord<T extends JsonValue = JsonValue> {
+  id: string;
+  value: T;
+}
+
 export interface OmnigentWatchSnapshot<T extends JsonValue = JsonValue> {
   status: OmnigentWatchStatus;
   items: OmnigentDocument<T>[];
+  pending?: OmnigentPendingRecord<T>[];
   nextCursor: string | null;
   updatedAt: string | null;
   error: OmnigentError | null;
