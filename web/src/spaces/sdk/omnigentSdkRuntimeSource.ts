@@ -987,7 +987,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
       if (signal) signal.addEventListener('abort', onAbort);
       {
         timer = setTimeout(function () {
-          finish(reject, new OmnigentError('DEADLINE_EXCEEDED', 'The call did not finish within ' + deadline + ' ms.', true, operationId));
+          finish(reject, new OmnigentError('DEADLINE_EXCEEDED', 'The call did not finish within ' + deadline + ' ms.', false, operationId));
         }, deadline);
       }
       creating.done.promise.then(function (created) {
@@ -1275,23 +1275,15 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
             return write.kind === 'create' ? items : applyWriteToItems(items, write);
           }, baseItems);
         }
-        // The pending creates, with the value a queued replace or delete has left them at.
+        // The unsettled creates. Edits to a settled record never change them, even when they share an ID.
         function shownPending() {
-          var entries = [];
-          pendingWrites.forEach(function (write) {
-            if (write.kind === 'create') {
-              entries.push({ id: write.id, value: write.item.value });
-            } else if (write.kind === 'replace') {
-              entries.forEach(function (entry) {
-                if (entry.id === write.id) entry.value = write.item.value;
-              });
-            } else {
-              entries = entries.filter(function (entry) {
-                return entry.id !== write.id;
-              });
-            }
-          });
-          return entries;
+          return pendingWrites
+            .filter(function (write) {
+              return write.kind === 'create';
+            })
+            .map(function (write) {
+              return { id: write.id, value: write.item.value };
+            });
         }
         function emit() {
           snapshot = Object.assign({}, snapshot, { items: shownItems(), pending: shownPending() });

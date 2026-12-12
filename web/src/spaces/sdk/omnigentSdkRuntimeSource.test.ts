@@ -1852,10 +1852,10 @@ describe("omnigent SDK runtime", () => {
         .replace(pendingId, { title: "Edited" }, { ifVersion: "ignored", timeoutMs: 100 });
       const outcome = edited.then(
         () => "ok",
-        (error: { code?: string }) => error.code,
+        (error: { code?: string; retryable?: boolean }) => [error.code, error.retryable],
       );
       await vi.advanceTimersByTimeAsync(150);
-      expect(await outcome).toBe("DEADLINE_EXCEEDED");
+      expect(await outcome).toEqual(["DEADLINE_EXCEEDED", false]);
       expect(requestsWithMethod(hostPort, "data.v1.replace")).toHaveLength(0);
     });
     it("keeps a newer record a read returned before a delayed create answer", async () => {
@@ -1911,6 +1911,8 @@ describe("omnigent SDK runtime", () => {
       await vi.advanceTimersByTimeAsync(0);
       expect(lastRequest("data.v1.replace").params).toMatchObject({ id: "a", ifVersion: "1" });
       expect(snapshots.at(-1)?.items.map((item) => item.value)).toEqual([{ title: "B" }]);
+      // The unanswered create with the same ID is still shown with its own value.
+      expect(snapshots.at(-1)?.pending).toEqual([{ id: "a", value: { title: "dup" } }]);
       answerLast("data.v1.replace", {
         ok: true,
         result: { id: "a", version: "2", value: { title: "B" } },
@@ -1934,10 +1936,10 @@ describe("omnigent SDK runtime", () => {
         .replace(pendingId, { title: "Edited" }, { ifVersion: "ignored" });
       const outcome = edited.then(
         () => "ok",
-        (error: { code?: string }) => error.code,
+        (error: { code?: string; retryable?: boolean }) => [error.code, error.retryable],
       );
       await vi.advanceTimersByTimeAsync(20_000);
-      expect(await outcome).toBe("DEADLINE_EXCEEDED");
+      expect(await outcome).toEqual(["DEADLINE_EXCEEDED", false]);
     });
   });
 
