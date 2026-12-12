@@ -25,7 +25,7 @@ import {
 } from "@/lib/factoryApi";
 import type { LanePage } from "./FactoryTicketBoard";
 import { useSearchParams } from "@/lib/routing";
-import { nearestScrollParent } from "@/lib/scrollParent";
+import { nearestScrollParent, scrollToCenterWithin } from "@/lib/scrollParent";
 import { SessionUpdatedLabel } from "@/shell/sessionRowMeta";
 import { FactoryAvatar } from "./FactoryAvatar";
 import { FoldedTicketMarkdown } from "./FactoryTicketMarkdown";
@@ -67,12 +67,19 @@ export function parseEventPosition(value: string | null): number | null {
   return Number.isSafeInteger(position) && position <= 2 ** 31 - 1 ? position : null;
 }
 
+const neutralAvatar = (
+  <span className="flex size-5 shrink-0 items-center justify-center">
+    <BotIcon aria-hidden className="size-3.5" />
+  </span>
+);
+
 /** Who an entry is from: the role whose session wrote it, else the person. */
 function entryActor(
   event: TicketEvent,
   roles: ReadonlyMap<string, ProjectIdentity>,
   viewerId: string | null,
 ): { name: string; avatar: ReactNode; title?: string } {
+  if (event.system) return { name: "System", avatar: neutralAvatar };
   if (event.session_id) {
     const role = roles.get(event.session_id);
     if (role) {
@@ -81,14 +88,7 @@ function entryActor(
         avatar: <FactoryAvatar name={role.name} colorKey={apiRoleId(role.id)} />,
       };
     }
-    return {
-      name: "An agent",
-      avatar: (
-        <span className="flex size-5 shrink-0 items-center justify-center">
-          <BotIcon aria-hidden className="size-3.5" />
-        </span>
-      ),
-    };
+    return { name: "An agent", avatar: neutralAvatar };
   }
   const userId = event.user_id;
   const name = userId ? personLabel(userId, viewerId) : "you";
@@ -109,6 +109,7 @@ export function FactoryTicketActivity({
   firstUnreadPosition,
   viewerId = null,
   fileSessionId = null,
+  scrollRequest = null,
 }: {
   projectId: string;
   ticketId: string;
@@ -117,6 +118,8 @@ export function FactoryTicketActivity({
   viewerId?: string | null;
   /** A session the viewer can read, whose file viewer opens paths in comments. */
   fileSessionId?: string | null;
+  /** A new request each time someone asks to be taken to the entry at *position*. */
+  scrollRequest?: { position: number; count: number } | null;
 }) {
   const query = useFactoryTicketActivity(projectId, ticketId);
   const identities = useFactoryIdentities(projectId);
@@ -130,6 +133,7 @@ export function FactoryTicketActivity({
   const regionRef = useRef<HTMLElement | null>(null);
   const listRef = useRef<HTMLOListElement | null>(null);
   const lastScrolled = useRef<number | null>(null);
+  const handledScrollRequest = useRef(scrollRequest?.count ?? 0);
   const entries = query.events;
   // A question shows once: its comment, worded as the ask it raised.
   const askFor = useMemo(() => askingComments(entries), [entries]);
@@ -204,9 +208,15 @@ export function FactoryTicketActivity({
     keepPlace();
     return fetchNextPage();
   }, [keepPlace, fetchNextPage]);
+  // A linked ask whose previous entry hasn't loaded may still have its comment there.
+  const pairPending =
+    target !== null &&
+    entries.some((entry) => entry.position === target && entry.kind === "ask") &&
+    !entries.some((entry) => entry.position === target - 1);
   const reached =
     target !== null &&
     entries.length > 0 &&
+    !pairPending &&
     (query.loadsOlder
       ? target >= entries[0].position
       : target <= entries[entries.length - 1].position);
@@ -223,17 +233,26 @@ export function FactoryTicketActivity({
       lastScrolled.current = null;
       return;
     }
-    if (lastScrolled.current === shownTarget) return;
+    // A new request scrolls again, even to the entry already scrolled to, once the link
+    // names the position it asked for; until then the old link must not take it.
+    const requested =
+      scrollRequest !== null &&
+      handledScrollRequest.current !== scrollRequest.count &&
+      scrollRequest.position === target;
+    if (lastScrolled.current === shownTarget && !requested) return;
     const item = listRef.current?.querySelector(`[data-ticket-event-position="${shownTarget}"]`);
     if (!item) return;
     lastScrolled.current = shownTarget;
+    if (requested) handledScrollRequest.current = scrollRequest.count;
+    // scrollIntoView would also move every scrollable ancestor, so only the nearest one moves.
     const scroller = nearestScrollParent(item) ?? window;
     const previousTop = scrollTop(scroller);
-    item.scrollIntoView({ block: "center" });
+    if (scroller instanceof HTMLElement) scrollToCenterWithin(item, scroller);
+    else item.scrollIntoView({ block: "center" });
     if (scrollTop(scroller) !== previousTop) {
       programmaticScroll.current = { scroller, top: scrollTop(scroller) };
     }
-  }, [shownTarget, entries]);
+  }, [shownTarget, target, entries, scrollRequest]);
   return (
     <section ref={regionRef} aria-label="Ticket activity" className="flex flex-col gap-3">
       <h3 className="text-sm font-medium text-muted-foreground">Activity</h3>
@@ -346,7 +365,7 @@ function ActivityEntry({
     <li
       data-testid="factory-ticket-event"
       data-ticket-event-position={event.position}
-      className="relative flex scroll-mt-4 items-start gap-3"
+      className="relative flex scroll-mt-4 items-start gap-3 rounded-md aria-[current=true]:bg-brand-accent/[0.08] aria-[current=true]:ring-1 aria-[current=true]:ring-brand-accent/40 aria-[current=true]:ring-offset-4 aria-[current=true]:ring-offset-background"
       aria-current={current ? "true" : undefined}
     >
       <span className="relative z-10 flex size-6 shrink-0 items-center justify-center rounded-full bg-background [&>[data-slot=avatar]]:size-6">

@@ -1,11 +1,13 @@
-import { useId, type FormEvent } from "react";
+import { useId, type ComponentProps, type FormEvent } from "react";
 import { useIsMutating, useMutation, useQueryClient } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { createTicket, factoryKeys, writeErrorMessage } from "@/lib/factoryApi";
+import { LEVEL_EDIT, LEVEL_READ } from "@/lib/permissionsApi";
 import { useReplaceSearchParams, useSearchParams } from "@/lib/routing";
 import { ticketMediaEditorText, replaceTicketMediaText } from "./factoryTicketMediaFormat";
+import { TicketFileLevel } from "./FactoryTicketFileLink";
 import { FactoryTicketLayout } from "./FactoryTicketLayout";
 import { FactoryTicketMediaEditor, useFactoryTicketMedia } from "./FactoryTicketMediaEditor";
 import {
@@ -19,6 +21,18 @@ import { PROJECT_PANEL_CHAT_PARAM, PROJECT_PANEL_TICKET_PARAM } from "./projectH
 
 /** A single creation surface beside the still-mounted board; no ticket is made by attaching media. */
 export function FactoryNewTicketPanel({
+  level,
+  ...props
+}: ComponentProps<typeof FactoryNewTicketPanelBody> & { level?: number }) {
+  const viewerLevel = level ?? (props.canEdit ? LEVEL_EDIT : LEVEL_READ);
+  return (
+    <TicketFileLevel.Provider value={viewerLevel}>
+      <FactoryNewTicketPanelBody {...props} />
+    </TicketFileLevel.Provider>
+  );
+}
+
+function FactoryNewTicketPanelBody({
   projectId,
   canEdit,
   ...layout
