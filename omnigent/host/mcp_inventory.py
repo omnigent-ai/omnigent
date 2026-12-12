@@ -147,6 +147,7 @@ def _claude_servers(
     unreadable: list[Path] | None = None,
     *,
     session_config: bool = False,
+    selection: ClaudeLaunchSelection | None = None,
 ) -> list[ConfiguredMcpServer]:
     """Claude Code's managed ``mcpServers``, or else its user-scope and enabled-plugin ones.
 
@@ -154,6 +155,10 @@ def _claude_servers(
     ``.mcp.json`` files and the per-project entries of the user ``.claude.json``. An
     existing-but-unreadable layer is collected into ``unreadable`` when given; the
     session resolver turns that into a refusal rather than a silently thinner listing.
+
+    A session's launch selection adds the ``--mcp-config`` tables' servers, and with
+    ``--strict-mcp-config`` drops the user, project and plugin layers entirely, as the
+    launch itself does.
     """
     managed_present, managed_table = managed_claude_mcp_config()
     out = [
@@ -168,25 +173,29 @@ def _claude_servers(
     configured = env.get("CLAUDE_CONFIG_DIR")
     config_dir = Path(configured).expanduser() if configured else None
     config_home = config_dir or home
-    if session_config:
-        from omnigent.harnesses.claude_native.bridge import claude_global_config_path
+    strict = session_config and selection is not None and selection.strict_mcp_config
+    if not strict:
+        # ``--strict-mcp-config`` loads only the servers the launch names itself, so
+        # the user config, the project layers and the plugin layers all drop out.
+        if session_config:
+            from omnigent.harnesses.claude_native.bridge import claude_global_config_path
 
-        # The terminal's own selection: legacy config, custom-OAuth file and a custom
-        # config directory, exactly as the launch reads it.
-        user_config = claude_global_config_path(cwd, env)
-    else:
-        user_config = config_home / ".claude.json"
-    data = _read_config(user_config, "claude")
-    if data is None and unreadable is not None and user_config.exists():
-        unreadable.append(user_config)
-    out += [
-        ConfiguredMcpServer(summary, config)
-        for name, config in _servers_in(data).items()
-        if isinstance(config, Mapping)
-        and (summary := _summary(name, config, "claude")) is not None
-    ]
-    if cwd is not None:
-        out += _claude_project_config_servers(data, cwd, unreadable)
+            # The terminal's own selection: legacy config, custom-OAuth file and a
+            # custom config directory, exactly as the launch reads it.
+            user_config = claude_global_config_path(cwd, env)
+        else:
+            user_config = config_home / ".claude.json"
+        data = _read_config(user_config, "claude")
+        if data is None and unreadable is not None and user_config.exists():
+            unreadable.append(user_config)
+        out += [
+            ConfiguredMcpServer(summary, config)
+            for name, config in _servers_in(data).items()
+            if isinstance(config, Mapping)
+            and (summary := _summary(name, config, "claude")) is not None
+        ]
+        if cwd is not None:
+            out += _claude_project_config_servers(data, cwd, unreadable)
     ctx = SkillSourceContext(
         # A session resolves its plugins with the project's settings tiers in scope:
         # roots carry <workspace>/.claude/settings(.local).json, whose enabledPlugins
@@ -198,33 +207,42 @@ def _claude_servers(
         claude_config_dir=config_dir,
         is_native=True,
     )
-    if session_config and unreadable is not None:
-        # A session check refuses to certify a listing built over unreadable plugin
-        # layers; the host inventory UI keeps its best-effort behaviour.
-        _collect_unreadable_plugin_layers(ctx, unreadable)
-    for key, install_path in _plugin_install_paths(ctx, _enabled_plugin_keys(ctx)).items():
-        plugin = key.split("@", 1)[0]
-        manifest = _read_json(install_path / ".claude-plugin" / "plugin.json")
-        tables = [_servers_in(_read_json(install_path / ".mcp.json")), _servers_in(manifest)]
+    if not strict:
         if session_config and unreadable is not None:
-            for layer in (
-                install_path / ".claude-plugin" / "plugin.json",
-                install_path / ".mcp.json",
-            ):
-                if layer.exists() and _read_json(layer) is None and layer not in unreadable:
-                    unreadable.append(layer)
-        seen: set[str] = set()
-        for table in tables:
-            for name, config in table.items():
-                summary = _summary(name, config, "claude", plugin)
-                if (
-                    isinstance(config, Mapping)
-                    and summary is not None
-                    and summary["name"] not in seen
+            # A session check refuses to certify a listing built over unreadable
+            # plugin layers; the host inventory UI keeps its best-effort behaviour.
+            _collect_unreadable_plugin_layers(ctx, unreadable)
+        for key, install_path in _plugin_install_paths(ctx, _enabled_plugin_keys(ctx)).items():
+            plugin = key.split("@", 1)[0]
+            manifest = _read_json(install_path / ".claude-plugin" / "plugin.json")
+            tables = [_servers_in(_read_json(install_path / ".mcp.json")), _servers_in(manifest)]
+            if session_config and unreadable is not None:
+                for layer in (
+                    install_path / ".claude-plugin" / "plugin.json",
+                    install_path / ".mcp.json",
                 ):
-                    seen.add(summary["name"])
-                    summary["source_id"] = _plugin_asset_id(key, "mcp", summary["name"])
-                    out.append(ConfiguredMcpServer(summary, config, install_path))
+                    if layer.exists() and _read_json(layer) is None and layer not in unreadable:
+                        unreadable.append(layer)
+            seen: set[str] = set()
+            for table in tables:
+                for name, config in table.items():
+                    summary = _summary(name, config, "claude", plugin)
+                    if (
+                        isinstance(config, Mapping)
+                        and summary is not None
+                        and summary["name"] not in seen
+                    ):
+                        seen.add(summary["name"])
+                        summary["source_id"] = _plugin_asset_id(key, "mcp", summary["name"])
+                        out.append(ConfiguredMcpServer(summary, config, install_path))
+    if selection is not None:
+        for table in selection.mcp_config_tables:
+            out += [
+                ConfiguredMcpServer(summary, config)
+                for name, config in _servers_in(table).items()
+                if isinstance(config, Mapping)
+                and (summary := _summary(name, config, "claude")) is not None
+            ]
     return out
 
 
@@ -399,6 +417,23 @@ def configured_mcp_servers() -> list[ConfiguredMcpServer]:
     return out
 
 
+@dataclass(frozen=True)
+class ClaudeLaunchSelection:
+    """Launch arguments that change which MCP servers the session's Claude loads.
+
+    ``settings_layers`` are the parsed ``--settings`` objects in flag order; they join
+    the settings files for MCP allow/deny evaluation. ``mcp_config_tables`` are the
+    parsed ``--mcp-config`` objects, whose servers join the inventory. With
+    ``strict_mcp_config`` only those servers count. ``setting_sources`` narrows the
+    settings files the launch reads, as ``--setting-sources`` spells them.
+    """
+
+    settings_layers: tuple[Mapping[str, object], ...] = ()
+    mcp_config_tables: tuple[Mapping[str, object], ...] = ()
+    strict_mcp_config: bool = False
+    setting_sources: tuple[str, ...] | None = None
+
+
 #: Canonical executor ids whose sessions this inventory resolves, by the inventory key
 #: that holds them. Claude reads its user and project layers; a native Codex session
 #: reads its private per-session home. Other harnesses (Cursor, Pi) keep their session
@@ -418,6 +453,7 @@ def session_configured_mcp_servers(
     *,
     codex_home: Path | None = None,
     claude_launch_env: Mapping[str, str] | None = None,
+    claude_selection: ClaudeLaunchSelection | None = None,
 ) -> list[ConfiguredMcpServer]:
     """The harness-configured servers one session of ``executor`` working in ``cwd`` loads.
 
@@ -444,7 +480,12 @@ def session_configured_mcp_servers(
     home = Path(claude_launch_env.get("HOME") or Path.home())
     unreadable: list[Path] = []
     servers = _claude_servers(
-        home, dict(claude_launch_env), cwd, unreadable=unreadable, session_config=True
+        home,
+        dict(claude_launch_env),
+        cwd,
+        unreadable=unreadable,
+        session_config=True,
+        selection=claude_selection,
     )
     if unreadable:
         # A layer that exists but cannot be read could hold any server, so the listing

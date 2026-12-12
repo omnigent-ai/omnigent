@@ -23,6 +23,7 @@ from fastapi.responses import JSONResponse, Response
 
 from omnigent.debug_logging import runner_primary_session_id
 from omnigent.errors import OmnigentError
+from omnigent.host.mcp_inventory import ClaudeLaunchSelection
 from omnigent.llms.summarize import (
     build_summarization_input,
     build_summarization_prompt,
@@ -60,29 +61,119 @@ _logger = logging.getLogger("omnigent.runner.app")
 _runner_llm_client: LLMClient | None = None
 
 
-# Launch arguments that change which MCP servers the session's Claude loads. The
-# harness listing resolves the same ambient layers the plain launch reads, so a
-# launch that overrides the selection makes that picture wrong; no helper here
-# resolves the selected set, so such sessions decline.
-_MCP_SELECTION_ARGS = frozenset(
+# Launch arguments that change MCP selection and have no model here: they are not
+# part of a normal Omnigent launch, so such sessions decline rather than guess.
+_UNMODELED_MCP_ARGS = frozenset(
     {
-        "--strict-mcp-config",
-        "--mcp-config",
-        "--settings",
-        "--setting-sources",
+        "--plugin",
+        "--plugin-url",
         "--enable-all-project-mcp-servers",
         "--disable-all-project-mcp-servers",
-        "--plugin-dir",
-        "--plugin",
     }
 )
+# A launch's own settings and MCP config are read as additional layers; anything
+# bigger than this is treated as unparsable rather than read.
+_LAUNCH_VALUE_MAX_BYTES = 1024 * 1024
 
 
-def _changes_mcp_selection(command: str, args: Sequence[str]) -> bool:
-    """Whether a Claude launch command overrides which MCP servers it loads."""
+def _flag_values(args: Sequence[str], flag: str) -> list[str]:
+    """Every value of ``flag``, in order, from ``--flag value`` and ``--flag=value``."""
+    values: list[str] = []
+    index = 0
+    while index < len(args):
+        token = args[index]
+        if token == "--":
+            break
+        if token == flag and index + 1 < len(args):
+            values.append(args[index + 1])
+            index += 2
+            continue
+        if token.startswith(f"{flag}="):
+            values.append(token.partition("=")[2])
+        index += 1
+    return values
+
+
+def _parse_launch_json(value: str, workspace: Path | None) -> dict[str, object] | None:
+    """One ``--settings``/``--mcp-config`` value: inline JSON, or a small file.
+
+    ``None`` when the value is neither a readable object-shaped JSON nor a readable
+    file, so the caller can decline rather than guess what the launch would load.
+    """
+    from omnigent.harnesses.claude_native.caller_settings import _read_caller_settings
+
+    payload = value
+    if not value.lstrip().startswith("{"):
+        path = Path(value)
+        if not path.is_absolute() and workspace is not None:
+            path = workspace / path
+        try:
+            payload = _read_caller_settings(path, nofollow=True)
+        except (OSError, ValueError):
+            return None
+    try:
+        parsed: object = json.loads(payload)
+    except (ValueError, RecursionError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _claude_launch_selection(
+    command: str, args: Sequence[str], workspace: Path | None
+) -> ClaudeLaunchSelection | None:
+    """The launch arguments' MCP selection, or ``None`` when it cannot be modeled.
+
+    A normal Omnigent launch carries the relay's ``--mcp-config``, inline or file
+    ``--settings``, and skill-bundle ``--plugin-dir`` arguments; those are modeled
+    here. The remaining selection flags have no model, so such sessions decline.
+    """
     for token in [command, *args]:
         head, _separator, _value = token.partition("=")
-        if head in _MCP_SELECTION_ARGS:
+        if head in _UNMODELED_MCP_ARGS:
+            return None
+    settings: list[Mapping[str, object]] = []
+    for value in _flag_values(args, "--settings"):
+        parsed = _parse_launch_json(value, workspace)
+        if parsed is None:
+            return None
+        settings.append(parsed)
+    mcp_tables: list[Mapping[str, object]] = []
+    for value in _flag_values(args, "--mcp-config"):
+        parsed = _parse_launch_json(value, workspace)
+        if parsed is None:
+            return None
+        mcp_tables.append(parsed)
+    strict = any(token == "--strict-mcp-config" for token in [command, *args])
+    plugin_dirs = _flag_values(args, "--plugin-dir")
+    if any(_plugin_dir_defines_servers(value) for value in plugin_dirs):
+        return None
+    from omnigent.harnesses.claude_native.bridge import _claude_setting_sources
+
+    sources = _claude_setting_sources([command, *args])
+    return ClaudeLaunchSelection(
+        settings_layers=tuple(settings),
+        mcp_config_tables=tuple(mcp_tables),
+        strict_mcp_config=strict,
+        setting_sources=tuple(sources) if sources is not None else None,
+    )
+
+
+def _plugin_dir_defines_servers(directory: str) -> bool:
+    """Whether a plugin directory's own files define any MCP server.
+
+    Skill-bundle directories carry skills and no servers, so their ``--plugin-dir``
+    is harmless; one that declares servers changes the session's fleet.
+    """
+    for relpath in (".mcp.json", ".claude-plugin/plugin.json"):
+        path = Path(directory) / relpath
+        if not path.exists():
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8")[:_LAUNCH_VALUE_MAX_BYTES])
+        except (OSError, ValueError, RecursionError):
+            return True
+        servers = data.get("mcpServers") if isinstance(data, dict) else None
+        if isinstance(servers, Mapping) and servers:
             return True
     return False
 
@@ -91,11 +182,17 @@ class ClaudeSessionLaunch:
     """The Claude context a harness listing needs, or why it cannot be established."""
 
     def __init__(
-        self, env: Mapping[str, str] | None, cwd: Path | None, *, declined: str | None = None
+        self,
+        env: Mapping[str, str] | None,
+        cwd: Path | None,
+        *,
+        declined: str | None = None,
+        selection: ClaudeLaunchSelection | None = None,
     ) -> None:
         self.env = env
         self.cwd = cwd
         self.declined = declined
+        self.selection = selection
 
 
 async def _session_claude_launch(
@@ -143,9 +240,12 @@ async def _session_claude_launch(
             # The terminal launcher wraps the CLI's whole process tree, MCP children
             # included, in its sandbox; the check has no such boundary, so it declines.
             return ClaudeSessionLaunch(None, None, declined="sandboxed terminal")
-        if _changes_mcp_selection(instance.command or "", list(instance.args)):
-            # The launch selects its own MCP fleet, which the ambient layers the
-            # harness listing reads do not reflect.
+        selection = _claude_launch_selection(
+            instance.command or "", list(instance.args), workspace
+        )
+        if selection is None:
+            # The launch's MCP selection cannot be modeled here: an unmodeled flag,
+            # or a value that could not be read.
             return ClaudeSessionLaunch(None, None, declined="launch selects its own MCP servers")
         try:
             launch_env, resolved = _resolve_claude_terminal_launch_env(spec, require_resolved=True)
@@ -161,7 +261,7 @@ async def _session_claude_launch(
             )
         except Exception:  # noqa: BLE001 — an unresolvable chdir target declines
             return ClaudeSessionLaunch(None, None, declined="unresolved launch directory")
-        return ClaudeSessionLaunch(launch_env, launch_cwd)
+        return ClaudeSessionLaunch(launch_env, launch_cwd, selection=selection)
     spec = await resolve_session_spec(session_id)
     if spec is None or not spec.loads_user_settings:
         # ``skills: none`` launches with ``setting_sources=[]``: only managed
@@ -290,6 +390,7 @@ async def _harness_mcp_execute(
                 cwd=cwd,
                 codex_home=codex_home,
                 claude_launch_env=claude_launch_env,
+                claude_selection=claude_launch.selection,
             )
         except Exception as exc:
             _logger.exception("Harness MCP listing for source %r failed", source)
@@ -329,6 +430,7 @@ async def _harness_mcp_execute(
                 cwd=cwd,
                 codex_home=codex_home,
                 claude_launch_env=claude_launch_env,
+                claude_selection=claude_launch.selection,
             )
         except McpElicitationRequired:
             # A check never prompts, so a tool that needs input ends its check here.

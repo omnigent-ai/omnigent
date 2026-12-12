@@ -1326,35 +1326,129 @@ async def test_an_unevaluable_restriction_declines(harness_home, harness_stub, t
     assert harness_stub.server.pid() is None
 
 
-async def test_a_launch_selecting_its_own_mcp_servers_declines(
+async def test_a_normal_launch_with_relay_arguments_still_lists_its_source(
     harness_home, harness_stub, tmp_path
 ) -> None:
-    # The terminal runs Claude with --strict-mcp-config and its own --mcp-config, so
-    # the ambient layers this listing reads do not describe its fleet: the session
-    # declines and the excluded server never starts.
+    # The real native-launch shape: the relay's --mcp-config, an inline --settings
+    # carrying unrelated URL-pattern denies, a caller settings file and a plugin
+    # dir that defines no MCP servers. The user-scope stdio source server still
+    # lists and answers its check call.
+    caller = tmp_path / "caller-settings.json"
+    caller.write_text(json.dumps({"model": "x"}))
+    skills_dir = tmp_path / "skills-bundle"
+    (skills_dir / ".claude-plugin").mkdir(parents=True)
+    (skills_dir / ".claude-plugin" / "plugin.json").write_text(json.dumps({"name": "skills"}))
     (harness_home / ".claude.json").write_text(
         json.dumps({"mcpServers": {"github": harness_stub.entry()}})
     )
-    for args in (
-        ["--strict-mcp-config", "claude"],
-        ["--mcp-config", "/tmp/fleet.json", "claude"],
-        ["--settings", "/tmp/other.json", "claude"],
-    ):
-        h = Harness(harness_name="claude-native", workspace=tmp_path)
-        h.claude_terminals[(SESSION, "claude", "main")] = SimpleNamespace(
-            command="claude",
-            args=args,
-            env={},
-            env_unset=[],
-            inherit_env=True,
-            sandbox_policy=None,
-        )
-        _, listed = await h.execute(
-            {"method": "tools/list", "harness_tools": {"source": "github"}}
-        )
+    harness_stub.set_mode("output", "source-answer")
+    h = Harness(harness_name="claude-native", workspace=tmp_path)
+    h.claude_terminals[(SESSION, "claude", "main")] = SimpleNamespace(
+        command="claude",
+        args=[
+            "--mcp-config",
+            json.dumps({"mcpServers": {"omnigent": {"command": "/bin/x"}}}),
+            "--settings",
+            json.dumps({"deniedMcpServers": [{"serverUrl": "*://third-party.test/*"}]}),
+            "--settings",
+            str(caller),
+            "--plugin-dir",
+            str(skills_dir),
+        ],
+        env={},
+        env_unset=[],
+        inherit_env=True,
+        sandbox_policy=None,
+    )
+    _, listed = await h.execute({"method": "tools/list", "harness_tools": {"source": "github"}})
+    _, called = await h.execute(
+        {
+            "method": "tools/call",
+            "params": {
+                "name": "harness_mcp__github__search_issues",
+                "arguments": {"query": "is:issue"},
+            },
+            "harness_tools": {"source": "github"},
+        }
+    )
 
-        assert listed["result"]["schemas"] == []
-        assert listed["result"]["failures"] == {"session": "launch selects its own MCP servers"}
+    assert listed["result"]["failures"] == {}
+    assert called == {"result": {"output": "source-answer"}}
+    await harness_mcp_shutdown()
+
+
+async def test_an_inline_settings_deny_excludes_the_source_server(
+    harness_home, harness_stub, tmp_path
+) -> None:
+    # An inline --settings deny naming the source server is applied: nothing starts.
+    (harness_home / ".claude.json").write_text(
+        json.dumps({"mcpServers": {"github": harness_stub.entry()}})
+    )
+    h = Harness(harness_name="claude-native", workspace=tmp_path)
+    h.claude_terminals[(SESSION, "claude", "main")] = SimpleNamespace(
+        command="claude",
+        args=[
+            "--settings",
+            json.dumps({"deniedMcpServers": [{"serverName": "github"}]}),
+        ],
+        env={},
+        env_unset=[],
+        inherit_env=True,
+        sandbox_policy=None,
+    )
+    _, listed = await h.execute({"method": "tools/list", "harness_tools": {"source": "github"}})
+
+    assert listed["result"]["schemas"] == []
+    assert listed["result"]["failures"] == {}
+    assert harness_stub.server.pid() is None
+
+
+async def test_an_unparsable_inline_settings_declines(
+    harness_home, harness_stub, tmp_path
+) -> None:
+    (harness_home / ".claude.json").write_text(
+        json.dumps({"mcpServers": {"github": harness_stub.entry()}})
+    )
+    h = Harness(harness_name="claude-native", workspace=tmp_path)
+    h.claude_terminals[(SESSION, "claude", "main")] = SimpleNamespace(
+        command="claude",
+        args=["--settings", "{not json"],
+        env={},
+        env_unset=[],
+        inherit_env=True,
+        sandbox_policy=None,
+    )
+    _, listed = await h.execute({"method": "tools/list", "harness_tools": {"source": "github"}})
+
+    assert listed["result"]["schemas"] == []
+    assert listed["result"]["failures"] == {"session": "launch selects its own MCP servers"}
+    assert harness_stub.server.pid() is None
+
+
+async def test_a_mcp_config_redefining_the_source_server_declines(
+    harness_home, harness_stub, tmp_path
+) -> None:
+    # The launch's --mcp-config defines its own github server: the same name from
+    # two layers is ambiguous, so the whole listing declines.
+    (harness_home / ".claude.json").write_text(
+        json.dumps({"mcpServers": {"github": harness_stub.entry()}})
+    )
+    h = Harness(harness_name="claude-native", workspace=tmp_path)
+    h.claude_terminals[(SESSION, "claude", "main")] = SimpleNamespace(
+        command="claude",
+        args=[
+            "--mcp-config",
+            json.dumps({"mcpServers": {"github": {"command": "/bin/other"}}}),
+        ],
+        env={},
+        env_unset=[],
+        inherit_env=True,
+        sandbox_policy=None,
+    )
+    _, listed = await h.execute({"method": "tools/list", "harness_tools": {"source": "github"}})
+
+    assert listed["result"]["schemas"] == []
+    assert listed["result"]["failures"] == {"github": "is configured in more than one layer"}
     assert harness_stub.server.pid() is None
 
 

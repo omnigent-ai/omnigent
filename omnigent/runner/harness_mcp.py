@@ -19,6 +19,7 @@ from typing import Any
 
 from omnigent.host.mcp_inventory import (
     SESSION_MCP_HARNESSES,
+    ClaudeLaunchSelection,
     ConfiguredMcpServer,
     session_configured_mcp_servers,
 )
@@ -92,6 +93,7 @@ def _resolve_source(
     cwd: Path | None,
     codex_home: Path | None,
     claude_launch_env: Mapping[str, str] | None,
+    claude_selection: ClaudeLaunchSelection | None = None,
 ) -> tuple[list[_ResolvedServer], dict[str, str]]:
     """The harness servers the session loads for ``source``, and the ones not usable.
 
@@ -109,13 +111,17 @@ def _resolve_source(
         effective_launch_env = _clean_codex_env()
     try:
         configured = session_configured_mcp_servers(
-            harness, cwd, codex_home=codex_home, claude_launch_env=effective_launch_env
+            harness,
+            cwd,
+            codex_home=codex_home,
+            claude_launch_env=effective_launch_env,
+            claude_selection=claude_selection,
         )
     except ValueError as exc:
         return [], {"session": str(exc)}
     try:
         allow_entries, deny_entries = (
-            _claude_mcp_admission(cwd, claude_launch_env)
+            _claude_mcp_admission(cwd, claude_launch_env, claude_selection)
             if SESSION_MCP_HARNESSES.get(harness or "", "") == "claude"
             else ([], [])
         )
@@ -192,7 +198,9 @@ def _resolve_source(
 
 
 def _claude_mcp_admission(
-    cwd: Path | None, launch_env: Mapping[str, str] | None
+    cwd: Path | None,
+    launch_env: Mapping[str, str] | None,
+    selection: ClaudeLaunchSelection | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """The (allow, deny) MCP entries the session's Claude launch applies, merged.
 
@@ -210,27 +218,36 @@ def _claude_mcp_admission(
     # The launch's own traversal: user, project, local and managed settings, including
     # every managed ``managed-settings.d`` drop-in, with its unreadable-directory
     # behaviour surfaced as an exception.
-    candidates = _claude_inherited_settings_paths(cwd, "claude-native", launch_env, None)
+    sources = selection.setting_sources if selection is not None else None
+    candidates = _claude_inherited_settings_paths(cwd, "claude-native", launch_env, sources)
     allow: list[dict[str, Any]] = []
     deny: list[dict[str, Any]] = []
+
+    def collect(layer: Mapping[str, Any], origin: object) -> None:
+        for key, collected in (("allowedMcpServers", allow), ("deniedMcpServers", deny)):
+            entries = layer.get(key)
+            if entries is None:
+                continue
+            if not isinstance(entries, list) or not all(
+                isinstance(entry, dict) for entry in entries
+            ):
+                raise ValueError(f"malformed {key} in {origin}")
+            for entry in entries:
+                if not _known_restriction_entry(entry):
+                    raise ValueError(f"an unevaluable {key} entry in {origin}")
+                collected.append(entry)
+
     for path in candidates:
         data = _read_json_if_parseable(path)
         if data is None:
             if path.exists():
                 raise ValueError(f"an unreadable settings file: {path}")
             continue
-        for key, collected in (("allowedMcpServers", allow), ("deniedMcpServers", deny)):
-            entries = data.get(key)
-            if entries is None:
-                continue
-            if not isinstance(entries, list) or not all(
-                isinstance(entry, dict) for entry in entries
-            ):
-                raise ValueError(f"malformed {key} in {path}")
-            for entry in entries:
-                if not _known_restriction_entry(entry):
-                    raise ValueError(f"an unevaluable {key} entry in {path}")
-                collected.append(entry)
+        collect(data, path)
+    if selection is not None:
+        # The launch's inline --settings layers apply in flag order, after the files.
+        for layer in selection.settings_layers:
+            collect(layer, "an inline --settings value")
     return allow, deny
 
 
@@ -431,10 +448,17 @@ class HarnessMcpPool:
         cwd: Path | None,
         codex_home: Path | None,
         claude_launch_env: Mapping[str, str] | None,
+        claude_selection: ClaudeLaunchSelection | None = None,
     ) -> tuple[list[dict[str, Any]], dict[str, str]]:
         """The harness tool schemas the session can serve ``source`` with, and failures."""
         resolved, skipped = await asyncio.to_thread(
-            _resolve_source, source, harness, cwd, codex_home, claude_launch_env
+            _resolve_source,
+            source,
+            harness,
+            cwd,
+            codex_home,
+            claude_launch_env,
+            claude_selection,
         )
         schemas: list[dict[str, Any]] = []
         for server in resolved:
@@ -462,6 +486,7 @@ class HarnessMcpPool:
         cwd: Path | None,
         codex_home: Path | None,
         claude_launch_env: Mapping[str, str] | None,
+        claude_selection: ClaudeLaunchSelection | None = None,
     ) -> str:
         """Call one harness tool, routed only to a server the session resolves."""
         if not tool_name.startswith(HARNESS_MCP_TOOL_PREFIX):
@@ -472,7 +497,13 @@ class HarnessMcpPool:
         if not separator or not bare_name:
             raise LookupError(f"not a harness MCP tool name: {tool_name!r}")
         resolved, _ = await asyncio.to_thread(
-            _resolve_source, source, harness, cwd, codex_home, claude_launch_env
+            _resolve_source,
+            source,
+            harness,
+            cwd,
+            codex_home,
+            claude_launch_env,
+            claude_selection,
         )
         matches = [candidate for candidate in resolved if candidate.name == server_name]
         if len(matches) != 1:
@@ -508,6 +539,7 @@ async def list_harness_tools(
     cwd: Path | None,
     codex_home: Path | None,
     claude_launch_env: Mapping[str, str] | None,
+    claude_selection: ClaudeLaunchSelection | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, str]]:
     """The session's harness tool schemas for ``source``, and the servers not listed."""
     return await _pool.list_tools(
@@ -516,6 +548,7 @@ async def list_harness_tools(
         cwd=cwd,
         codex_home=codex_home,
         claude_launch_env=claude_launch_env,
+        claude_selection=claude_selection,
     )
 
 
@@ -528,6 +561,7 @@ async def call_harness_tool(
     cwd: Path | None,
     codex_home: Path | None,
     claude_launch_env: Mapping[str, str] | None,
+    claude_selection: ClaudeLaunchSelection | None = None,
 ) -> str:
     """Call one harness tool of ``source`` by its ``harness_mcp__`` name."""
     return await _pool.call(
@@ -538,6 +572,7 @@ async def call_harness_tool(
         cwd=cwd,
         codex_home=codex_home,
         claude_launch_env=claude_launch_env,
+        claude_selection=claude_selection,
     )
 
 
