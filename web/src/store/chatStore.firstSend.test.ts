@@ -707,6 +707,7 @@ describe("chatStore — send (first-send ordering)", () => {
     it.each([
       ["a failed", "metadata", 503, 0],
       ["a failed", "items", 503, 0],
+      ["an upstream-cancelled", "metadata", 499, 0],
       ["an unanswered", "metadata", "hang", SESSION_READ_TIMEOUT_MS],
       ["an unanswered", "items", "hang", SESSION_READ_TIMEOUT_MS],
     ] as const)("retries %s %s request on its own", async (_label, request, answer, waitMs) => {

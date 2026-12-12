@@ -23,6 +23,18 @@ describe("isRetryableRequestError", () => {
     expect(isRetryableRequestError(new ApiError("bad", 400, "invalid_input"))).toBe(false);
   });
 
+  it("retries a backing call its peer cancelled, which the server answers 499", () => {
+    expect(
+      isRetryableRequestError(
+        new ApiError(
+          "The backing service cancelled the call; please retry.",
+          499,
+          "upstream_cancelled",
+        ),
+      ),
+    ).toBe(true);
+  });
+
   it("keeps retrying network failures and errors without a status", () => {
     expect(isRetryableRequestError(new TypeError("Failed to fetch"))).toBe(true);
     expect(isRetryableRequestError(new Error("500 Internal Server Error"))).toBe(true);
