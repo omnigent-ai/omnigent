@@ -21,7 +21,7 @@ export interface Person {
 
 /**
  * Where a person came from, best first: ties in a match go to the earlier source. `seen` is last:
- * someone only seen on other PRs never leads anyone the other sources list.
+ * someone seen on other PRs, offered before typing only, never takes another source's place.
  */
 export const PERSON_SOURCES = [
   "reviewer",

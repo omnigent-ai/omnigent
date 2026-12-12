@@ -53,6 +53,7 @@ import {
   reviewerSubject,
   typedReviewer,
   useReviewerPeopleSource,
+  useReviewersSeenNear,
 } from "../../shell/ReviewerPickerList";
 import { usePickerDraft } from "@/hooks/usePickerDraft";
 import { pickerDraftSummary, pickerDraftTargets } from "@/lib/pickerDraft";
@@ -230,14 +231,17 @@ function PullRequestReviewerPicker({
     if (!open) setQuery("");
   }, [open]);
   const source = useReviewerPeopleSource(conversationId, prUrl, open, query);
-  const { requested: requestedHere, assignable, seen } = source;
+  const { requested: requestedHere, assignable } = source;
+  const seen = useReviewersSeenNear(prUrl, author, open);
+  // Only offered before typing: once something is typed, only those asked here rank.
+  const typing = query.trim() !== "";
   // Folded once per list change; each keystroke only ranks.
   const people = useMemo(() => {
     const merged = mergePeople({
       reviewer: reviewers.map(({ login, kind }) => ({ login, kind, name: null })),
       requested: requestedHere,
       assignable,
-      seen,
+      seen: typing ? undefined : seen,
     });
     // GitHub refuses a review request from the PR's author.
     return preparePeople(
@@ -246,7 +250,7 @@ function PullRequestReviewerPicker({
           person.kind === "team" || person.login.toLowerCase() !== author?.toLowerCase(),
       ),
     );
-  }, [reviewers, requestedHere, assignable, seen, author]);
+  }, [reviewers, requestedHere, assignable, seen, typing, author]);
   // Who this user asked here before, then who was asked on the author's other PRs.
   const recent = useMemo(() => [...requestedHere, ...seen], [requestedHere, seen]);
 

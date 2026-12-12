@@ -206,27 +206,39 @@ it("offers who was asked on the author's other PRs here, however they were asked
 it("ranks typed matches as the repository lists them, whoever was asked on other PRs", async () => {
   const kia: PullRequestReviewCandidate = { login: "kia", kind: "user", name: null };
   const kiz: PullRequestReviewCandidate = { login: "kiz", kind: "user", name: null };
-  stubFetch(() => json({ object: "list", data: [kia, kiz], has_more: false }));
+  const skimmer: PullRequestReviewCandidate = { login: "skimmer", kind: "user", name: null };
+  stubFetch(() => json({ object: "list", data: [kia, kiz, skimmer], has_more: false }));
   const client = newClient();
+  // Asked on the author's other PR: kiz, whom the repository lists too, and kimber, whom it doesn't.
   client.setQueryData(
     ["pr-page-github-info", "conv_2", OTHER_PR],
-    overview(OTHER_PR, "dev", [{ login: "kiz", kind: "user", state: "PENDING" }]),
+    overview(OTHER_PR, "dev", [
+      { login: "kiz", kind: "user", state: "PENDING" },
+      { login: "kimber", kind: "user", state: "PENDING" },
+    ]),
   );
   renderReviewers(client);
   openPicker();
+  const recent = await screen.findByRole("group", { name: "Recent" });
+  expect(within(recent).getByRole("option", { name: /^kimber/ })).toBeVisible();
   await screen.findByRole("option", { name: /^kia/ });
-  fireEvent.change(screen.getByRole("combobox", { name: "Filter reviewers" }), {
-    target: { value: "ki" },
-  });
-
-  // Seen on another PR isn't asked by this user: it gets no lead once something is typed.
-  const people = screen.getByRole("group", { name: "People" });
-  expect(
-    within(people)
+  const filter = screen.getByRole("combobox", { name: "Filter reviewers" });
+  const listed = () =>
+    within(screen.getByRole("group", { name: "People" }))
       .getAllByRole("option")
-      .map((option) => option.textContent)
-      .filter((text) => !text?.includes("Not in list")),
-  ).toEqual(["kia", "kiz"]);
+      .map((option) => option.textContent ?? "")
+      .filter((text) => !text.includes("Not in list"));
+
+  // Seen on another PR isn't asked by this user: once something is typed, only the
+  // repository's own list ranks, so kiz gets no lead and kimber isn't offered at all.
+  fireEvent.change(filter, { target: { value: "ki" } });
+  expect(listed().slice(0, 2)).toEqual(["kia", "kiz"]);
+  expect(listed()).not.toContain("kimber");
+  fireEvent.change(filter, { target: { value: "kim" } });
+  expect(listed()).toEqual(["skimmer"]);
+  // Typed in full, kimber is asked as any login the list doesn't name.
+  fireEvent.change(filter, { target: { value: "kimber" } });
+  expect(screen.getByRole("option", { name: /^kimber\s*Not in list/ })).toBeVisible();
 });
 
 it("lists someone under Recent once, not again under People", async () => {

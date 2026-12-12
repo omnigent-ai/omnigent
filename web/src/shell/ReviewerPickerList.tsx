@@ -75,11 +75,6 @@ export interface ReviewerPeopleSource {
   assignable: readonly PullRequestReviewCandidate[];
   /** Who this user requested reviews from on this device, most recent first. */
   requested: readonly Person[];
-  /**
-   * Who was asked on the same author's other PRs in this organization that this app has already
-   * read. Offered under Recent before typing, and ranked last on ties once something is typed.
-   */
-  seen: readonly Person[];
   /** Nothing has answered yet, so an empty list means "still reading". */
   pending: boolean;
   /** Notes in the order they show: teams left unlisted, then a failure or a partial list. */
@@ -95,12 +90,16 @@ function candidatesFailureNote(prUrl: string): string {
 const MAX_SEEN_REVIEWERS = 10;
 
 /**
- * Who was asked on other PRs by `prUrl`'s author in its organization, from the PR reads already
+ * Who was asked on `author`'s other PRs in `prUrl`'s organization, from the PR reads already
  * cached, latest read first. Covers reviews asked elsewhere, such as by an agent; no new calls.
  */
-export function reviewersSeenNear(queryClient: QueryClient, prUrl: string): Person[] {
-  const here = pullRequestLinkParts(prUrl);
-  if (!here) return [];
+export function reviewersSeenNear(
+  queryClient: QueryClient,
+  prUrl: string,
+  prAuthor: string | null,
+): Person[] {
+  const author = prAuthor?.toLowerCase();
+  if (!author || !pullRequestLinkParts(prUrl)) return [];
   const organizationOf = (url: string) => {
     const parts = pullRequestLinkParts(url);
     return parts && `${parts.host}/${parts.repository.split("/")[0]}`.toLowerCase();
@@ -112,8 +111,6 @@ export function reviewersSeenNear(queryClient: QueryClient, prUrl: string): Pers
     .sort((left, right) => right.state.dataUpdatedAt - left.state.dataUpdatedAt)
     .map((query) => (query.state.data as PullRequestInfo | undefined)?.pr)
     .filter((pr) => pr?.url && organizationOf(pr.url) === organization);
-  const author = reads.find((pr) => pr?.url === prUrl)?.author?.toLowerCase();
-  if (!author) return [];
   const seen = new Map<string, Person>();
   for (const pr of reads) {
     if (pr?.url === prUrl || pr?.author?.toLowerCase() !== author) continue;
@@ -123,6 +120,18 @@ export function reviewersSeenNear(queryClient: QueryClient, prUrl: string): Pers
     }
   }
   return [...seen.values()].slice(0, MAX_SEEN_REVIEWERS);
+}
+
+/**
+ * Who `reviewersSeenNear` finds, read as a picker opens: the PRs read while it's open don't move
+ * its rows. A picker offers them before anything is typed only, as they weren't asked here.
+ */
+export function useReviewersSeenNear(prUrl: string, author: string | null, open: boolean) {
+  const queryClient = useQueryClient();
+  return useMemo(
+    () => (open ? reviewersSeenNear(queryClient, prUrl, author) : NO_PEOPLE),
+    [open, queryClient, prUrl, author],
+  );
 }
 
 /** The people `prUrl`'s picker offers, read while `open`. */
@@ -136,12 +145,6 @@ export function useReviewerPeopleSource(
   // The host searches for the typed text beyond the listed candidates.
   const hostSearch = useHostReviewerSearch(conversationId, prUrl, query, open);
   const requested = useRequestedReviewers(prUrl);
-  const queryClient = useQueryClient();
-  // Read as the picker opens: the PRs read while it's open don't move its rows.
-  const seen = useMemo(
-    () => (open ? reviewersSeenNear(queryClient, prUrl) : []),
-    [open, queryClient, prUrl],
-  );
   const notes: ReviewerPickerNote[] = [];
   // The account the list was read as can't see the repository's teams: say whose list it is.
   if (candidates.data?.teams_unavailable) {
@@ -158,7 +161,6 @@ export function useReviewerPeopleSource(
   return {
     assignable: hostSearch.candidates.length > 0 ? [...listed, ...hostSearch.candidates] : listed,
     requested,
-    seen,
     pending: candidates.isPending || hostSearch.searching,
     notes,
   };
@@ -182,6 +184,7 @@ export function checkedReviewersFirst(
 }
 
 const NO_CANDIDATES: readonly PullRequestReviewCandidate[] = [];
+const NO_PEOPLE: Person[] = [];
 const NO_TARGETS: readonly PullRequestReviewerTarget[] = [];
 
 function CandidateItem({
