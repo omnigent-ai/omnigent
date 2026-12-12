@@ -19,6 +19,7 @@ previously injected value only while it remains unchanged by the user.
 from __future__ import annotations
 
 import base64
+import contextlib
 import json
 import logging
 import math
@@ -35,6 +36,7 @@ import click
 
 from omnigent.host import HOST_FATAL_EXIT_CODE, HOST_SIGTERM_EXIT_CODE
 from omnigent.host.identity import HOST_ID_ENV_VAR, HOST_NAME_ENV_VAR, HOST_TOKEN_ENV_VAR
+from omnigent.host.identity_env import HOST_DIAL_GATE_ABANDONED, HOST_DIAL_GATE_ENV_VAR
 from omnigent.onboarding.sandboxes import types as _sandbox_types
 
 if TYPE_CHECKING:
@@ -1152,6 +1154,20 @@ class SandboxHostLauncher(SandboxLifecycle):
 _PREPARE_WORKSPACE_COMMAND: str = (
     '[ -z "$HOME" ] || mkdir -p "$HOME/workspace" && printf %s "$HOME"'
 )
+# Appended when repos will be cloned: a second output line says the installed
+# host can be started first and told when the workspace is ready.
+_DIAL_GATE_MARK: str = "host-waits-for-workspace"
+_DIAL_GATE_PROBE_COMMAND: str = (
+    "; prepared=$?; "
+    'python3 -c "import omnigent.host.identity_env as e; e.HOST_DIAL_GATE_ABANDONED"'
+    f" >/dev/null 2>&1 && printf '\\n%s' {_DIAL_GATE_MARK}; "
+    '[ "$prepared" -eq 0 ]'
+)
+
+
+def new_host_dial_gate_path() -> str:
+    """Return a fresh in-sandbox dial gate path, so a relaunch finds no old file."""
+    return f"/tmp/omnigent-host-dial-gate-{secrets.token_hex(8)}"
 
 
 class ExecModelHostLauncher(SandboxHostLauncher, SandboxExecTransport):
@@ -1223,17 +1239,32 @@ class ExecModelHostLauncher(SandboxHostLauncher, SandboxExecTransport):
 
         :returns: The absolute in-sandbox workspace path.
         """
-        workspace = self.prepare_workspace(sandbox_id, repos=repos, on_stage=on_stage)
-        if on_stage is not None:
-            on_stage("starting")
-        if host_config is not None or self.capabilities.resume_stopped:
-            self.run(sandbox_id, render_host_config_write_command(host_config or {}))
+        config_write = (
+            render_host_config_write_command(host_config or {})
+            if host_config is not None or self.capabilities.resume_stopped
+            else None
+        )
+        # Opening the gate costs an exec, so the host is only started ahead of
+        # the clones when the config write can share the workspace exec instead.
+        early_config_write = config_write if repos else None
+        workspace_root, host_waits = self._resolve_workspace_root(
+            sandbox_id, repos, config_write=early_config_write
+        )
+        dial_gate = new_host_dial_gate_path() if host_waits else None
+        workspace = workspace_root
+        if dial_gate is None:
+            workspace = self._clone_repos(sandbox_id, workspace_root, repos, on_stage)
+            if on_stage is not None:
+                on_stage("starting")
+        if config_write is not None and early_config_write is None:
+            self.run(sandbox_id, config_write)
         env_prefix = " ".join(
             f"{key}={shlex.quote(value)}"
             for key, value in (
                 (HOST_TOKEN_ENV_VAR, token),
                 (HOST_ID_ENV_VAR, host_id),
                 (HOST_NAME_ENV_VAR, host_name),
+                *(((HOST_DIAL_GATE_ENV_VAR, dial_gate),) if dial_gate else ()),
             )
         )
         try:
@@ -1247,6 +1278,41 @@ class ExecModelHostLauncher(SandboxHostLauncher, SandboxExecTransport):
             exc.message = exc.message.replace(token, "[redacted]")  # type: ignore[read-only]
             exc.args = (exc.message,)
             raise exc from None
+        if dial_gate is not None:
+            # The host is importing and warming up while the repos clone.
+            workspace = self._clone_then_open_dial_gate(
+                sandbox_id, workspace_root, repos, on_stage, dial_gate
+            )
+        return workspace
+
+    def _clone_then_open_dial_gate(
+        self,
+        sandbox_id: str,
+        workspace_root: str,
+        repos: Sequence[RepoWorkspace],
+        on_stage: Callable[[str], None] | None,
+        dial_gate: str,
+    ) -> str:
+        """Clone *repos* for a host already started, then let it dial.
+
+        :param dial_gate: The path the host was given, e.g.
+            ``"/tmp/omnigent-host-dial-gate-1a2b3c4d5e6f7081"``.
+        :returns: The agent cwd, as :meth:`_clone_repos` returns it.
+        """
+        try:
+            workspace = self._clone_repos(sandbox_id, workspace_root, repos, on_stage)
+        except BaseException:
+            # Nobody will open the gate now; tell the waiting host to exit.
+            with contextlib.suppress(Exception):
+                self.run(
+                    sandbox_id,
+                    f"printf %s {HOST_DIAL_GATE_ABANDONED} > {dial_gate}",
+                    check=False,
+                )
+            raise
+        if on_stage is not None:
+            on_stage("starting")
+        self.run(sandbox_id, f"touch {dial_gate}")
         return workspace
 
     def prepare_workspace(
@@ -1262,6 +1328,26 @@ class ExecModelHostLauncher(SandboxHostLauncher, SandboxExecTransport):
         The cwd is the single clone directory when exactly one repo is cloned,
         else the workspace root parenting them all.
         """
+        workspace_root, _host_waits = self._resolve_workspace_root(sandbox_id, repos)
+        return self._clone_repos(sandbox_id, workspace_root, repos, on_stage)
+
+    def _resolve_workspace_root(
+        self,
+        sandbox_id: str,
+        repos: Sequence[RepoWorkspace],
+        *,
+        config_write: str | None = None,
+    ) -> tuple[str, bool]:
+        """
+        Create ``<HOME>/workspace`` and say whether the host can start before the clones.
+
+        :param repos: The repositories about to be cloned.
+        :param config_write: The host config write to run first in the same exec,
+            from :func:`render_host_config_write_command`. Giving it also asks the
+            installed host whether it can wait for the workspace.
+        :returns: The workspace root, e.g. ``"/home/agent/workspace"``, and whether
+            the installed host waits for :data:`HOST_DIAL_GATE_ENV_VAR`'s file.
+        """
         if any(repo.git_clone != _sandbox_types.GitCloneOptions() for repo in repos):
             if not self.capabilities.git_clone_options:
                 raise click.ClickException(
@@ -1270,13 +1356,27 @@ class ExecModelHostLauncher(SandboxHostLauncher, SandboxExecTransport):
                 )
         # One round trip resolves $HOME and creates the workspace; an empty
         # $HOME creates nothing and is reported below.
-        home = self.run(sandbox_id, _PREPARE_WORKSPACE_COMMAND).stdout.strip()
+        command = _PREPARE_WORKSPACE_COMMAND
+        if config_write is not None:
+            command = f"{config_write} >/dev/null && {{ {command}; }}{_DIAL_GATE_PROBE_COMMAND}"
+        # Split before stripping: an empty $HOME leaves the first line empty.
+        home, _, mark = self.run(sandbox_id, command).stdout.partition("\n")
+        home = home.strip()
         if not home:
             raise click.ClickException(
                 f"could not resolve $HOME inside sandbox '{sandbox_id}' — "
                 "the configured image must provide a usable shell environment"
             )
-        workspace = f"{home}/workspace"
+        return f"{home}/workspace", mark.strip() == _DIAL_GATE_MARK
+
+    def _clone_repos(
+        self,
+        sandbox_id: str,
+        workspace: str,
+        repos: Sequence[RepoWorkspace],
+        on_stage: Callable[[str], None] | None,
+    ) -> str:
+        """Clone *repos* into *workspace* and return the agent cwd."""
         if repos:
             if on_stage is not None:
                 on_stage("cloning")

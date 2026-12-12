@@ -21,6 +21,7 @@ from omnigent.host.identity import HOST_ID_ENV_VAR, HOST_NAME_ENV_VAR, HOST_TOKE
 from omnigent.onboarding.sandboxes import databricks_sandbox as mod
 from omnigent.onboarding.sandboxes.base import SandboxCapabilityError, SandboxGoneError
 from omnigent.onboarding.sandboxes.databricks_sandbox import DatabricksSandboxLauncher
+from omnigent.onboarding.sandboxes.types import RepoWorkspace
 from omnigent.util.proxy_bearer import PROXY_BEARER_FILE_ENV_VAR, PROXY_BEARER_SERVER_URL_ENV_VAR
 
 _EXEC_PREFIX = "/api/2.0/sandbox-exec/sandboxes/"
@@ -389,6 +390,38 @@ def test_start_host_bootstraps_and_launches_with_secrets_in_envs() -> None:
         argv = " ".join(call["body"]["args"])
         assert "launch-token" not in argv and "launcher-token" not in argv
     assert "starting" in stages
+
+
+def test_start_host_starts_a_waiting_host_before_cloning() -> None:
+    """A host that can wait starts first, and is told to dial once the repos are cloned."""
+    api = _FakeApi()
+    api.exec_results = [
+        _stdout(""),  # pkill any previous host
+        _stdout("/home/u\nhost-waits-for-workspace"),  # config write, $HOME, host capability
+        _stdout("launched\n"),  # detached host launch
+        _stdout(""),  # git clone
+        _stdout(""),  # open the dial gate
+    ]
+    stages: list[str] = []
+
+    workspace = _launcher(api).start_host(
+        "sb-1",
+        token="launch-token",
+        host_id="host-1",
+        host_name="managed-host-1",
+        server_url="https://omnigent.example.com",
+        repos=[RepoWorkspace(url="https://github.com/org/repo", branch=None, repo_name="repo")],
+        on_stage=stages.append,
+    )
+
+    assert workspace == "/home/u/workspace/repo"
+    commands = [call["body"]["args"][1] for call in api.exec_calls()]
+    gate = api.exec_calls()[2]["body"]["envs"]["OMNIGENT_HOST_DIAL_GATE"]
+    assert "omnigent host --server" in commands[2]
+    assert "git clone" in commands[3]
+    assert commands[4].endswith(f"touch {gate}")
+    assert len(commands) == 5
+    assert stages == ["cloning", "starting"]
 
 
 def test_start_host_without_proxy_bearer_sets_no_bearer_env() -> None:

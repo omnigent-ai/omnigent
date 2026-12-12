@@ -357,6 +357,200 @@ def test_start_host_default_materialize_clones_repo() -> None:
     ) in launcher.commands
 
 
+class _WaitingHostLauncher(_RecordingLauncher):
+    """A launcher whose installed host can be started before its workspace is ready."""
+
+    def run(self, sandbox_id: str, command: str, *, check: bool = True) -> RemoteCommandResult:
+        result = super().run(sandbox_id, command, check=check)
+        if "HOST_DIAL_GATE_ABANDONED" in command:
+            return RemoteCommandResult(
+                returncode=0, stdout=f"{self._home}\nhost-waits-for-workspace", stderr=""
+            )
+        return result
+
+
+def test_start_host_starts_a_waiting_host_before_cloning() -> None:
+    """The host imports and warms up during the clone, and dials only once it is told to."""
+    launcher = _WaitingHostLauncher()
+    stages: list[str] = []
+
+    workspace = launcher.start_host(
+        "sb-1",
+        token="tok-123",
+        host_id="host_abc",
+        host_name="managed-abc",
+        server_url="https://srv",
+        repos=[RepoWorkspace(url="https://github.com/org/repo", branch=None, repo_name="repo")],
+        host_config={},
+        on_stage=stages.append,
+    )
+
+    assert workspace == "/root/workspace/repo"
+    (host_command,) = launcher.backgrounded
+    gate = host_command.split("OMNIGENT_HOST_DIAL_GATE=")[1].split(" ")[0]
+    order = [
+        next(index for index, command in enumerate(launcher.commands) if marker in command)
+        for marker in ("omnigent host --server", "git clone", f"touch {gate}")
+    ]
+    assert order == sorted(order)
+    assert launcher.commands[-1] == f"touch {gate}"
+    assert stages == ["cloning", "starting"]
+    # The config write shares the workspace exec, so opening the gate makes four
+    # execs, as many as this launch took when the config write had its own.
+    config_write = render_host_config_write_command({})
+    assert launcher.commands[0].startswith(f"{config_write} >/dev/null && ")
+    assert len(launcher.commands) == 4
+    assert len(_commands_when_the_host_cannot_wait()) == 3
+
+
+def _commands_when_the_host_cannot_wait() -> list[str]:
+    """The commands a launcher runs for that launch when the host cannot wait."""
+    launcher = _RecordingLauncher()
+    launcher.start_host(
+        "sb-1",
+        token="tok-123",
+        host_id="host_abc",
+        host_name="managed-abc",
+        server_url="https://srv",
+        repos=[RepoWorkspace(url="https://github.com/org/repo", branch=None, repo_name="repo")],
+        host_config={},
+    )
+    return launcher.commands
+
+
+def test_start_host_tells_a_waiting_host_to_exit_when_a_clone_fails() -> None:
+    """A host started ahead of a clone that fails is told to exit, never to dial."""
+
+    class _FailingCloneLauncher(_WaitingHostLauncher):
+        def run(self, sandbox_id: str, command: str, *, check: bool = True) -> RemoteCommandResult:
+            if command.startswith("git clone"):
+                self.commands.append(command)
+                raise click.ClickException("remote: repository not found")
+            return super().run(sandbox_id, command, check=check)
+
+    launcher = _FailingCloneLauncher()
+
+    with pytest.raises(click.ClickException, match="failed to clone repository"):
+        launcher.start_host(
+            "sb-1",
+            token="tok-123",
+            host_id="host_abc",
+            host_name="managed-abc",
+            server_url="https://srv",
+            repos=[
+                RepoWorkspace(url="https://github.com/org/repo", branch=None, repo_name="repo")
+            ],
+            host_config={},
+        )
+
+    (host_command,) = launcher.backgrounded
+    gate = host_command.split("OMNIGENT_HOST_DIAL_GATE=")[1].split(" ")[0]
+    assert launcher.commands[-1] == f"printf %s abandoned > {gate}"
+    assert f"touch {gate}" not in launcher.commands
+
+
+def test_start_host_asks_nothing_of_the_host_without_repos() -> None:
+    """With nothing to clone the host starts last as before, with no gate to wait on."""
+    launcher = _WaitingHostLauncher()
+
+    launcher.start_host(
+        "sb-1",
+        token="tok-123",
+        host_id="host_abc",
+        host_name="managed-abc",
+        server_url="https://srv",
+    )
+
+    assert all("HOST_DIAL_GATE" not in command for command in launcher.commands)
+    assert "OMNIGENT_HOST_DIAL_GATE" not in launcher.backgrounded[0]
+
+
+def test_start_host_keeps_the_old_order_without_a_config_write_to_share() -> None:
+    """Repos but no host config: nothing pays for opening a gate, so none is offered."""
+    launcher = _WaitingHostLauncher()
+
+    launcher.start_host(
+        "sb-1",
+        token="tok-123",
+        host_id="host_abc",
+        host_name="managed-abc",
+        server_url="https://srv",
+        repos=[RepoWorkspace(url="https://github.com/org/repo", branch=None, repo_name="repo")],
+    )
+
+    assert "OMNIGENT_HOST_DIAL_GATE" not in launcher.backgrounded[0]
+    assert "git clone" in launcher.commands[1]
+    assert "omnigent host --server" in launcher.commands[2]
+
+
+def test_workspace_probe_reports_a_waiting_host_and_keeps_the_prepare_status(
+    tmp_path: Path,
+) -> None:
+    """A real shell prints the mark only when the host module is importable, and still fails
+    when the workspace could not be created."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    python3 = bin_dir / "python3"
+
+    def _run(
+        home: Path | str, *, python_exit: int, config_write: str = "true"
+    ) -> subprocess.CompletedProcess[str]:
+        python3.write_text(f"#!/bin/sh\nexit {python_exit}\n")
+        python3.chmod(0o755)
+        commands: list[str] = []
+
+        class _CommandCapture(_RecordingLauncher):
+            def run(
+                self, sandbox_id: str, command: str, *, check: bool = True
+            ) -> RemoteCommandResult:
+                commands.append(command)
+                return RemoteCommandResult(returncode=0, stdout="/root", stderr="")
+
+        _CommandCapture()._resolve_workspace_root("sb-1", [], config_write=config_write)
+        return subprocess.run(
+            ["sh", "-c", commands[0]],
+            capture_output=True,
+            text=True,
+            env={"HOME": str(home), "PATH": f"{bin_dir}:/usr/bin:/bin"},
+            check=False,
+        )
+
+    home = tmp_path / "home"
+    home.mkdir()
+    waiting = _run(home, python_exit=0)
+    assert (waiting.returncode, waiting.stdout) == (0, f"{home}\nhost-waits-for-workspace")
+    older = _run(home, python_exit=1)
+    assert (older.returncode, older.stdout) == (0, str(home))
+    blocked = tmp_path / "file"
+    blocked.write_text("")
+    assert _run(blocked, python_exit=0).returncode != 0
+    # A failed config write fails the exec, and its output never reads as $HOME.
+    assert _run(home, python_exit=0, config_write="false").returncode != 0
+    assert _run(home, python_exit=0, config_write="echo noise").stdout.startswith(f"{home}\n")
+    # An empty $HOME leaves the first line empty rather than promoting the mark to it.
+    assert _run("", python_exit=0).stdout == "\nhost-waits-for-workspace"
+
+
+def test_an_empty_home_is_rejected_when_the_host_can_wait() -> None:
+    """The capability mark is never mistaken for the home directory."""
+    launcher = _WaitingHostLauncher(home="")
+
+    with pytest.raises(click.ClickException, match="could not resolve"):
+        launcher.start_host(
+            "sb-1",
+            token="tok-123",
+            host_id="host_abc",
+            host_name="managed-abc",
+            server_url="https://srv",
+            repos=[
+                RepoWorkspace(url="https://github.com/org/repo", branch=None, repo_name="repo")
+            ],
+            host_config={},
+        )
+
+    assert launcher.backgrounded == []
+
+
 def test_start_host_clones_multiple_repos_into_sibling_dirs() -> None:
     """
     Several repos → the exec-model default clones each into

@@ -21,6 +21,13 @@ HOST_TOKEN_ENV_VAR = "OMNIGENT_HOST_TOKEN"
 HOST_ID_ENV_VAR = "OMNIGENT_HOST_ID"
 HOST_NAME_ENV_VAR = "OMNIGENT_HOST_NAME"
 
+# A launcher that starts the host while it is still preparing the workspace
+# names a file here. The host does everything but dial until that file exists.
+HOST_DIAL_GATE_ENV_VAR = "OMNIGENT_HOST_DIAL_GATE"
+# Written into that file by a launcher that could not prepare the workspace,
+# so the host it already started exits instead of waiting.
+HOST_DIAL_GATE_ABANDONED = "abandoned"
+
 # Set by the managed-sandbox host image/Pod spec, never on a person's own host.
 # Claude Code's devcontainer convention sets it too, so such a devcontainer is
 # treated as managed, like the git and Databricks credential gates already do.
