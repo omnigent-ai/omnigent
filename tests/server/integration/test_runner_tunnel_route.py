@@ -2294,13 +2294,25 @@ async def test_ping_loop_restamps_runner_liveness(
     monkeypatch.setattr(tunnel_mod, "PING_INTERVAL_S", 0.02)
     # Never trip the ping-timeout path during the test.
     monkeypatch.setattr(tunnel_mod, "PING_MISS_THRESHOLD", 100_000)
+    # Let every shortened ping refresh instead of coalescing for the real interval.
+    monkeypatch.setattr(session_live_state, "RUNNER_LIVENESS_REFRESH_S", 0)
 
     touches: list[list[str]] = []
+    refreshes: list[str] = []
+    real_refresh = session_live_state.refresh_runner_liveness
+
+    def record_refresh(runner_id: str) -> object:
+        # Count only writes queued by the ping loop, not the connect stamp.
+        refreshes.append(runner_id)
+        return real_refresh(runner_id)
+
+    monkeypatch.setattr(session_live_state, "refresh_runner_liveness", record_refresh)
 
     class _RecordingStore:
         def touch_runner_liveness(self, runner_ids: list[str], now: int) -> None:
             del now
-            touches.append(runner_ids)
+            if refreshes:
+                touches.append(runner_ids)
 
     session_live_state.configure(_RecordingStore())  # type: ignore[arg-type]
     route_app = _tunnel_route_app()
@@ -2321,6 +2333,47 @@ async def test_ping_loop_restamps_runner_liveness(
         with contextlib.suppress(asyncio.TimeoutError):
             await communicator.wait(timeout=budget(1.0))
         session_live_state.configure(None)
+
+
+@pytest.mark.parametrize("session_live", [True, False], ids=["live", "stale-session"])
+async def test_wait_for_next_ping_retries_a_failed_refresh_as_soon_as_it_fails(
+    monkeypatch: pytest.MonkeyPatch, session_live: bool
+) -> None:
+    """A refresh that fails mid-interval is handed back for its retry before the next ping.
+
+    The wait still lasts one ping interval, and a stale session stops the retry.
+    """
+    from concurrent.futures import Future
+
+    import omnigent.server.routes.runner_tunnel as tunnel_mod
+
+    monkeypatch.setattr(tunnel_mod, "PING_INTERVAL_S", 0.2)
+    outcomes: list[bool] = []
+    retry: Future[bool | None] = Future()
+
+    class _Refresher:
+        def completed(self, persisted: bool) -> Future[bool | None] | None:
+            outcomes.append(persisted)
+            if persisted:
+                return None
+            asyncio.get_running_loop().call_later(0.02, retry.set_result, True)
+            return retry
+
+    class _Registry:
+        def seconds_since_last_frame(self, session: object) -> float | None:
+            return 0.0 if session_live else None
+
+    failed: Future[bool | None] = Future()
+    asyncio.get_running_loop().call_later(0.02, failed.set_result, None)
+    started = asyncio.get_running_loop().time()
+    await tunnel_mod._wait_for_next_ping(
+        _Refresher(),  # type: ignore[arg-type]
+        failed,
+        object(),  # type: ignore[arg-type]
+        _Registry(),  # type: ignore[arg-type]
+    )
+    assert asyncio.get_running_loop().time() - started >= 0.19
+    assert outcomes == ([False, True] if session_live else [])
 
 
 @pytest.mark.parametrize("retire_during_timeout", [False, True], ids=["timeout", "retire-race"])

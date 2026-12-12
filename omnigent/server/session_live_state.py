@@ -53,6 +53,7 @@ from omnigent.db.enum_codecs import SESSION_LIVE_STATUS
 from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.runtime import pending_elicitations
 from omnigent.stores.conversation_store import (
+    RUNNER_LIVENESS_TTL_S,
     SCHEDULED_TASK_ACTIVITY_LABEL_KEY,
     SCHEDULED_TASK_RUN_LABEL_KEY,
 )
@@ -103,6 +104,13 @@ _child_activity_lock = threading.Lock()
 # Never erased by clear_runner_liveness — only configure() resets it.
 # custom-lint: disable-next=workspace-scoped-cache -- keyed by globally-unique runner_id
 _last_liveness_stamp: dict[str, int] = {}
+# A ping loop re-stamps a runner at most this often: every other 30 s ping, so a
+# live runner's stamp stays about two pings old, well inside the TTL.
+RUNNER_LIVENESS_REFRESH_S = RUNNER_LIVENESS_TTL_S // 2
+# Monotonic time of this process's last queued liveness write per runner; a failed
+# write is evicted so the next ping retries it.
+# custom-lint: disable-next=workspace-scoped-cache -- keyed by globally-unique runner_id
+_last_liveness_write_at: dict[str, float] = {}
 
 
 def configure(
@@ -131,6 +139,7 @@ def configure(
     _last_blocked_on.clear()
     _handoffs.clear()
     _last_liveness_stamp.clear()
+    _last_liveness_write_at.clear()
     with _child_activity_lock:
         _active_child_parents.clear()
         _active_child_counts.clear()
@@ -729,10 +738,10 @@ def touch_runner_liveness(runner_ids: list[str]) -> None:
     """
     Stamp ``runner_last_seen`` (now) for sessions bound to live runners.
 
-    Called on the tunnel-holding replica: once on runner-tunnel connect,
-    then every ping interval from that tunnel's own ping loop
-    (``runner_tunnel._ping_loop``). Re-stamping from the per-connection
-    ping loop — rather than a central lifespan sweep over the whole
+    Called on the tunnel-holding replica on runner-tunnel connect, handoff and
+    shutdown; the tunnel's own ping loop (``runner_tunnel._ping_loop``)
+    re-stamps through :func:`refresh_runner_liveness`. Re-stamping from the
+    per-connection ping loop — rather than a central lifespan sweep over the whole
     registry — keeps the write inside the tunnel handler's
     ``workspace_scope``, so the row's ``workspace_id`` filter resolves to
     the owning workspace on a multi-tenant replica. It mirrors how the
@@ -742,14 +751,88 @@ def touch_runner_liveness(runner_ids: list[str]) -> None:
     disconnect on this same replica can tell its own writes apart from a
     fresher one another replica made after the runner re-tunnelled there.
 
+    Always writes; the periodic ping-loop path is :func:`refresh_runner_liveness`.
+
     :param runner_ids: Runner ids with a live tunnel. Empty = no-op.
     """
+    _queue_liveness_stamp(runner_ids)
+
+
+def refresh_runner_liveness(runner_id: str) -> Future[bool | None] | None:
+    """
+    Re-stamp a live runner from its tunnel's ping loop, skipping redundant writes.
+
+    Skips the write when this process queued one for *runner_id* within
+    :data:`RUNNER_LIVENESS_REFRESH_S`. A failed write re-opens the gate, so the
+    next call retries it. Connect, handoff and shutdown stamps use
+    :func:`touch_runner_liveness`, which always writes.
+
+    :param runner_id: Runner id with a live tunnel, e.g. ``"runner_abc123"``.
+    :returns: Future of ``True`` once the write lands, or of ``None`` if it failed;
+        ``None`` when no write was queued.
+    """
+    written_at = _last_liveness_write_at.get(runner_id)
+    if written_at is not None and time.monotonic() - written_at < RUNNER_LIVENESS_REFRESH_S:
+        return None
+    return _queue_liveness_stamp([runner_id])
+
+
+class RunnerLivenessRefresher:
+    """
+    One runner tunnel's periodic liveness refreshes, retrying a failure once.
+
+    A failed write is retried as soon as its failure is seen, but only once until
+    a write succeeds again, so a persistent outage costs one attempt per ping.
+
+    :param runner_id: Runner id with a live tunnel, e.g. ``"runner_abc123"``.
+    """
+
+    def __init__(self, runner_id: str) -> None:
+        self._runner_id = runner_id
+        self._retry_armed = True
+
+    def refresh(self) -> Future[bool | None] | None:
+        """Refresh on a ping; see :func:`refresh_runner_liveness`."""
+        return refresh_runner_liveness(self._runner_id)
+
+    def completed(self, persisted: bool) -> Future[bool | None] | None:
+        """
+        Record a refresh outcome and retry a failure if this streak has not yet.
+
+        :param persisted: Whether the write landed.
+        :returns: The retry's future, or ``None`` when nothing was queued.
+        """
+        if persisted:
+            self._retry_armed = True
+            return None
+        if not self._retry_armed:
+            return None
+        self._retry_armed = False
+        return refresh_runner_liveness(self._runner_id)
+
+
+def _queue_liveness_stamp(runner_ids: list[str]) -> Future[bool | None] | None:
+    """Queue one ``runner_last_seen`` write and record it for the refresh gate."""
     if _store is None or not runner_ids:
-        return
+        return None
     now = int(time.time())
+    written_at = time.monotonic()
     for runner_id in runner_ids:
         _last_liveness_stamp[runner_id] = now
-    submit("runner_liveness", _store.touch_runner_liveness, list(runner_ids), now)
+        _last_liveness_write_at[runner_id] = written_at
+
+    def _evict() -> None:
+        for runner_id in runner_ids:
+            if _last_liveness_write_at.get(runner_id) == written_at:
+                _last_liveness_write_at.pop(runner_id, None)
+
+    touch = _store.touch_runner_liveness
+
+    def _write() -> bool:
+        touch(list(runner_ids), now)
+        return True
+
+    return submit("runner_liveness", _write, on_failure=_evict)
 
 
 async def stamp_runner_liveness(runner_id: str) -> None:
@@ -771,6 +854,8 @@ async def stamp_runner_liveness(runner_id: str) -> None:
         await asyncio.to_thread(_store.touch_runner_liveness, [runner_id], now)
     except Exception:  # best-effort, like the background stamp
         _logger.warning("liveness stamp failed for %s", runner_id, exc_info=True)
+    else:
+        _last_liveness_write_at[runner_id] = time.monotonic()
 
 
 def last_liveness_stamp(runner_id: str) -> int | None:
@@ -804,6 +889,8 @@ def clear_runner_liveness(runner_id: str) -> None:
     """
     if _store is None:
         return
+    # A tunnel still live here must re-stamp on its next ping, not after the gate.
+    _last_liveness_write_at.pop(runner_id, None)
     submit(
         "runner_liveness_clear",
         _store.clear_runner_liveness,

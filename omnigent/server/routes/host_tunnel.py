@@ -113,7 +113,7 @@ from omnigent.server.host_registry import (
     update_harness_accounts,
 )
 from omnigent.server.tunnel_handshake import receive_tunnel_hello
-from omnigent.stores.host_store import HostStore
+from omnigent.stores.host_store import HOST_LIVENESS_TTL_S, HostStore
 
 if TYPE_CHECKING:
     from omnigent.runner.chrome_browser_profile import ChromeBrowserProfileSetup
@@ -125,6 +125,9 @@ SUPPORTED_FRAME_PROTOCOL_MAJOR = 1
 PING_INTERVAL_S = 30.0
 PING_MISS_THRESHOLD = 3
 _HEARTBEAT_FAILURE_LOG_INTERVAL_S = 60.0
+# Persist a routine heartbeat at most this often: every other ping, so a live
+# host's last-seen stays about two pings old, well inside the TTL.
+HOST_HEARTBEAT_REFRESH_S = HOST_LIVENESS_TTL_S // 2
 # Per phase: persistence/workers, diagnostics and notification total at most 15s.
 _DISCONNECT_CLEANUP_TIMEOUT_S = 5.0
 _HARNESS_ACCOUNT_PROBE_TIMEOUT_S = 30.0
@@ -1527,17 +1530,34 @@ async def _heartbeat_loop(
     managed_token: str | None = None,
     token_ttl_s: int | None = None,
 ) -> None:
-    """Persist liveness off the ping loop; renew tokens halfway through their TTL."""
+    """Persist liveness off the ping loop; renew tokens halfway through their TTL.
+
+    A routine heartbeat within :data:`HOST_HEARTBEAT_REFRESH_S` of the last
+    successful one is skipped; a due token renewal always writes. A failed write
+    is retried once at once, then on each request until one succeeds, so a
+    persistent outage costs one attempt per ping.
+    """
     failure_count = 0
     last_failure_log_at = 0.0
     next_token_renewal_at = 0.0
+    last_heartbeat_at: float | None = None
+    retry_armed = True
+    retry_now = False
     heartbeat_cancelled = threading.Event()
     while True:
-        await requested.wait()
+        if not retry_now:
+            await requested.wait()
+        retry_now = False
         requested.clear()
         started_at = time.monotonic()
         renewal_started_at = monotonic()
         renewal_ttl_s = token_ttl_s if renewal_started_at >= next_token_renewal_at else None
+        if (
+            renewal_ttl_s is None
+            and last_heartbeat_at is not None
+            and renewal_started_at - last_heartbeat_at < HOST_HEARTBEAT_REFRESH_S
+        ):
+            continue
         try:
             # A late managed heartbeat must still match its live credential.
             if managed_token is not None:
@@ -1579,8 +1599,12 @@ async def _heartbeat_loop(
                     ),
                 )
                 last_failure_log_at = now
+            # One failed write would otherwise leave the next ping on the TTL boundary.
+            retry_now, retry_armed = retry_armed, False
             continue
 
+        last_heartbeat_at = renewal_started_at
+        retry_armed = True
         if renewal_ttl_s is not None:
             next_token_renewal_at = renewal_started_at + renewal_ttl_s / 2
         if failure_count:
