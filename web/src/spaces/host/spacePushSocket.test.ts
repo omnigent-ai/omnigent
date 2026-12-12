@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-// The hub's own edges: the owner key lookup and the URL resolver are injected in every case below.
+// Guards shared Space push subscriptions, recovery, and terminal shutdown. The owner key and URL are injected.
 vi.mock("../api/spaceApi", () => ({ spaceRoutingKey: () => undefined }));
 vi.mock("@/lib/host", () => ({ resolveWebSocketUrl: (path: string) => path }));
 
@@ -242,6 +242,51 @@ describe("SpacePushHub", () => {
       collections: { cards: [{ id: "a", version: "2" }] },
     });
     hidden?.release();
+  });
+
+  it("keeps existing frames subscribed when the owner key changes, and reconnects them with the new key", () => {
+    const first = listenerLog();
+    const subscription = hub.subscribe(
+      "app-1",
+      { revisionId: "r1", hidden: false },
+      first.listener,
+    );
+    subscription?.watchCollection("cards", 50);
+    lastSocket().open();
+    lastSocket().receive({ type: "snapshot", collections: { cards: [{ id: "a", version: "1" }] } });
+
+    keys["app-1"] = KEY_B;
+    const second = listenerLog();
+    hub.subscribe("app-1", { revisionId: "r1", hidden: false }, second.listener);
+    expect(first.live.at(-1)).toBe(false);
+    expect(opened).toHaveLength(2);
+    expect(opened[1]?.url).toBe(`ws://test/app-1?key=${KEY_B}`);
+
+    lastSocket().open();
+    expect(lastSocket().subscribes().at(-1)).toEqual({
+      type: "subscribe",
+      revision_id: "r1",
+      collections: [{ name: "cards", limit: 50 }],
+    });
+    lastSocket().receive({ type: "snapshot", collections: { cards: [{ id: "a", version: "2" }] } });
+    const expected = { kind: "snapshot", collections: { cards: [{ id: "a", version: "2" }] } };
+    expect(first.frames.at(-1)).toEqual(expected);
+    expect(second.frames.at(-1)).toEqual(expected);
+    expect(first.live.at(-1)).toBe(true);
+  });
+
+  it("does not reopen a refused space for a frame that mounts after the others left", () => {
+    const first = hub.subscribe(
+      "app-1",
+      { revisionId: "r1", hidden: false },
+      listenerLog().listener,
+    );
+    lastSocket().open();
+    lastSocket().drop(4404);
+    first?.release();
+
+    hub.subscribe("app-1", { revisionId: "r1", hidden: false }, listenerLog().listener);
+    expect(opened).toHaveLength(1);
   });
 
   it("gives a frame that joins a live space its live state at once", () => {

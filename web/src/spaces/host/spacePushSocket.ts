@@ -177,7 +177,7 @@ interface Subscriber {
 
 interface Channel {
   readonly appId: string;
-  readonly routingKey: string;
+  routingKey: string;
   revisionId: string;
   readonly subscribers: Set<Subscriber>;
   /** The collections the frames watch, with their list limits, in the order they joined. */
@@ -200,6 +200,8 @@ interface Channel {
 /** Holds the space update sockets of one page. */
 export class SpacePushHub {
   private readonly channels = new Map<string, Channel>();
+  /** Spaces push refused for this page, which stays refused until the page reloads. */
+  private readonly refusedSpaces = new Set<string>();
   private readonly url: (appId: string, routingKey: string) => string;
   private readonly open: (url: string) => SpacePushSocket;
   private readonly routingKeyOf: (appId: string) => string | undefined;
@@ -227,8 +229,7 @@ export class SpacePushHub {
     const routingKey = this.routingKeyOf(appId);
     if (routingKey === undefined) return null;
     let channel = this.channels.get(appId);
-    if (channel === undefined || channel.routingKey !== routingKey) {
-      if (channel !== undefined) this.dispose(channel);
+    if (channel === undefined) {
       channel = {
         appId,
         routingKey,
@@ -240,13 +241,16 @@ export class SpacePushHub {
         live: false,
         failures: 0,
         parked: false,
-        refused: false,
+        refused: this.refusedSpaces.has(appId),
         movedRetry: false,
         retryTimer: null,
         heartbeatTimer: null,
         parkTimer: null,
       };
       this.channels.set(appId, channel);
+    } else if (channel.routingKey !== routingKey) {
+      // The owner moved: the frames keep their subscriptions and reconnect with the new key.
+      this.rekey(channel, routingKey);
     }
     const current = channel;
     const subscriber: Subscriber = { listener, hidden: options.hidden };
@@ -398,7 +402,7 @@ export class SpacePushHub {
     }
     this.setLive(channel, false);
     if (REFUSED_CLOSE_CODES.has(code)) {
-      channel.refused = true;
+      this.refuse(channel);
       return;
     }
     if (channel.subscribers.size === 0 || channel.parked) return;
@@ -486,8 +490,22 @@ export class SpacePushHub {
 
   /** Ends push for a space: its socket closes and nothing reconnects it until the page reloads. */
   private end(channel: Channel, refuse: boolean): void {
-    channel.refused = channel.refused || refuse;
+    if (refuse) this.refuse(channel);
     this.closeSocket(channel);
+  }
+
+  private refuse(channel: Channel): void {
+    channel.refused = true;
+    this.refusedSpaces.add(channel.appId);
+  }
+
+  /** Moves a space's subscribers to a new owner key: the old socket closes and a new one opens. */
+  private rekey(channel: Channel, routingKey: string): void {
+    this.closeSocket(channel);
+    channel.routingKey = routingKey;
+    channel.failures = 0;
+    channel.movedRetry = false;
+    channel.refused = this.refusedSpaces.has(channel.appId);
   }
 
   private dispose(channel: Channel): void {
