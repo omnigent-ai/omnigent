@@ -22,7 +22,7 @@ from __future__ import annotations
 import posixpath
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Final
 
 from omnigent.stores.space_store import Conflict, CorruptData, NotFound, SpaceFiles
@@ -31,7 +31,10 @@ __all__ = [
     "CHANGE_PAGE",
     "CHANGE_PER_BUCKET",
     "CHANGE_RETENTION_BUCKETS",
+    "CURSOR_PREFIX_V2",
+    "CURSOR_PREFIX_V3",
     "ChangeBatch",
+    "ChangeEntry",
     "ChangeLog",
     "decode_cursor",
     "encode_cursor",
@@ -47,12 +50,32 @@ CHANGE_RETENTION_BUCKETS: Final = 60
 # Entries one read may examine; more gets resync.
 CHANGE_PAGE: Final = 500
 _APPEND_ATTEMPTS: Final = 16
-_CURSOR_PREFIX: Final = "c2"
+# Polling cursors (``data.v1.changes``) keep the v2 prefix. The v3 prefix is for the push socket,
+# whose snapshots need the record IDs and versions that v3 change entries carry.
+CURSOR_PREFIX_V2: Final = "c2"
+CURSOR_PREFIX_V3: Final = "c3"
+_CURSOR_PREFIXES: Final = (CURSOR_PREFIX_V2, CURSOR_PREFIX_V3)
 _DECIMAL: Final = re.compile(r"[0-9]{1,12}")
 
 
 def _wall_clock() -> float:
     return time.time()
+
+
+@dataclass(frozen=True)
+class ChangeEntry:
+    """One noted write. ``id`` and ``version`` are ``None`` for entries noted before v3.
+
+    :param collection: The collection the write moved.
+    :param id: The record the write changed, when the entry names it.
+    :param version: The record's version token after the write.
+    :param deleted: Whether the write deleted the record.
+    """
+
+    collection: str
+    id: str | None = None
+    version: str | None = None
+    deleted: bool = False
 
 
 @dataclass(frozen=True)
@@ -64,12 +87,14 @@ class ChangeBatch:
     :param more: Always ``False``; kept so the answer's shape stays the same.
     :param resync: The reader is too far behind, or examined too much. ``last`` is the current
         bucket; the reader must re-read everything, which covers every write before it.
+    :param entries: The noted writes the reader read, in log order.
     """
 
     collections: frozenset[str]
     last: int
     more: bool
     resync: bool
+    entries: tuple[ChangeEntry, ...] = field(default=())
 
 
 class ChangeLog:
@@ -93,12 +118,19 @@ class ChangeLog:
             return False
         return True
 
-    def _collection_at(self, bucket: int, slot: int) -> str:
+    def _entry_at(self, bucket: int, slot: int) -> ChangeEntry:
         raw = self._files.read_json(self._path(bucket, slot))
         collection = raw.get("collection")
         if not isinstance(collection, str) or not collection:
             raise CorruptData(f"change {bucket}/{slot} is damaged", collection=None)
-        return collection
+        record_id = raw.get("id")
+        version = raw.get("version")
+        return ChangeEntry(
+            collection,
+            id=record_id if isinstance(record_id, str) else None,
+            version=version if isinstance(version, str) else None,
+            deleted=raw.get("deleted") is True,
+        )
 
     def _end(self, bucket: int) -> int:
         """How many entries the bucket holds: a fixed ``log2(CHANGE_PER_BUCKET)`` probes."""
@@ -113,8 +145,21 @@ class ChangeLog:
                 high = middle
         return low
 
-    def note(self, collection: str) -> None:
-        """Append an entry naming *collection* to the current bucket (or the next one, if full)."""
+    def note(
+        self,
+        collection: str,
+        *,
+        record_id: str | None = None,
+        version: str | None = None,
+        deleted: bool = False,
+    ) -> None:
+        """Append an entry naming *collection* to the current bucket (or the next one, if full).
+
+        With *record_id* and *version* the entry also names the record and its new version.
+        """
+        payload: dict[str, object] = {"collection": collection}
+        if record_id is not None and version is not None:
+            payload.update(id=record_id, version=version, deleted=deleted)
         bucket = self.current_bucket()
         for _attempt in range(_APPEND_ATTEMPTS):
             end = self._end(bucket)
@@ -124,7 +169,7 @@ class ChangeLog:
             path = self._path(bucket, end + 1)
             try:
                 self._files.mkdirs(posixpath.dirname(path))
-                self._files.create_json(path, {"collection": collection})
+                self._files.create_json(path, payload)
                 return
             except Conflict:
                 # Another writer took the slot after the end was found; find the new end.
@@ -137,6 +182,7 @@ class ChangeLog:
         if after > now + 1 or now - after > CHANGE_RETENTION_BUCKETS:
             return ChangeBatch(frozenset(), now, more=False, resync=True)
         names: set[str] = set()
+        entries: list[ChangeEntry] = []
         examined = 0
         # Up to now + 1: a writer whose clock is ahead, or whose bucket filled, may write there.
         for bucket in range(max(after - CHANGE_LAG_BUCKETS, 0), now + 2):
@@ -145,13 +191,17 @@ class ChangeLog:
             if examined > CHANGE_PAGE:
                 return ChangeBatch(frozenset(), now, more=False, resync=True)
             for slot in range(1, end + 1):
-                names.add(self._collection_at(bucket, slot))
-        return ChangeBatch(frozenset(names), now, more=False, resync=False)
+                entry = self._entry_at(bucket, slot)
+                names.add(entry.collection)
+                entries.append(entry)
+        return ChangeBatch(frozenset(names), now, more=False, resync=False, entries=tuple(entries))
 
 
-def encode_cursor(space_id: str, shared: int, viewer: int) -> str:
+def encode_cursor(
+    space_id: str, shared: int, viewer: int, *, prefix: str = CURSOR_PREFIX_V2
+) -> str:
     """The opaque cursor a change read answers with: the buckets both scopes were read through."""
-    return f"{_CURSOR_PREFIX}.{space_id}.{shared}.{viewer}"
+    return f"{prefix}.{space_id}.{shared}.{viewer}"
 
 
 def decode_cursor(cursor: object, space_id: str) -> tuple[int, int] | None:
@@ -162,7 +212,7 @@ def decode_cursor(cursor: object, space_id: str) -> tuple[int, int] | None:
     if not isinstance(cursor, str) or len(cursor) > 256:
         return None
     parts = cursor.split(".")
-    if len(parts) != 4 or parts[0] != _CURSOR_PREFIX or parts[1] != space_id:
+    if len(parts) != 4 or parts[0] not in _CURSOR_PREFIXES or parts[1] != space_id:
         return None
     if _DECIMAL.fullmatch(parts[2]) is None or _DECIMAL.fullmatch(parts[3]) is None:
         return None

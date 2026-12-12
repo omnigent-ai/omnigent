@@ -22,7 +22,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
 from starlette.responses import JSONResponse, Response
@@ -31,6 +31,12 @@ from omnigent.db.db_models import current_workspace_id
 from omnigent.debug_logging import add_audit_attrs, mark_request_audit_suppressed
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
+from omnigent.runtime.space_data_stream import (
+    CLOSE_MOVED,
+    CLOSE_TOO_MANY,
+    SpaceUpdateHub,
+    Subscriber,
+)
 from omnigent.server.auth import LEVEL_READ, RESERVED_USER_LOCAL, AuthProvider
 from omnigent.server.feature_flags import Feature, FeatureFlags
 from omnigent.server.permissions import check_session_access
@@ -51,6 +57,7 @@ from omnigent.spaces.access import (
     workspace_registration,
 )
 from omnigent.spaces.actions import ACTION_STATES
+from omnigent.spaces.changes import CURSOR_PREFIX_V3, ChangeLog, encode_cursor
 from omnigent.spaces.constraints import ConstraintViolation
 from omnigent.spaces.documents import WriteOutcome
 from omnigent.spaces.frame_errors import ReportRateLimiter, frame_error_fields
@@ -92,6 +99,59 @@ MAX_FRAME_ERROR_TRACKED_VIEWERS = 4096
 # ``GET /spaces/{id}/revisions/published``: revision IDs are hex, so this never names one.
 PUBLISHED_REVISION = "published"
 _NO_STORE = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
+# How long a push socket waits after a change before it sends the frame, so a burst is one frame.
+SPACE_UPDATES_COALESCE_SECONDS = 0.25
+# A heartbeat also re-checks read access; a lost grant ends the socket.
+SPACE_UPDATES_HEARTBEAT_SECONDS = 30.0
+# Changed ids one collection may carry in a frame before the frame asks for a re-read.
+SPACE_UPDATES_MAX_IDS_PER_COLLECTION = 256
+_SPACE_UPDATES_ACCEPTED_CLOSE_CODES = frozenset({4403, 4404, CLOSE_MOVED, CLOSE_TOO_MANY})
+
+
+class _Close(Exception):
+    """Ends a push socket with a close code."""
+
+    def __init__(self, code: int) -> None:
+        super().__init__(code)
+        self.code = code
+
+
+def _coalesce(batch: Sequence[tuple[str, Any]], space_id: str) -> list[dict[str, Any]]:
+    """The frames for a batch of hub changes: one per scope, the last version of each record."""
+    cursor_bucket = ChangeLog.current_bucket()
+    cursor = encode_cursor(space_id, cursor_bucket, cursor_bucket, prefix=CURSOR_PREFIX_V3)
+    by_scope: dict[str, dict[str, dict[str, dict[str, Any]]]] = {}
+    for kind, payload in batch:
+        if kind != "change":
+            continue
+        scope = payload["scope"]
+        collection = payload["collection"]
+        records = by_scope.setdefault(scope, {}).setdefault(collection, {})
+        records[payload["id"]] = {
+            "id": payload["id"],
+            "version": payload["version"],
+            "deleted": payload["deleted"],
+        }
+    frames: list[dict[str, Any]] = []
+    for scope, collections in by_scope.items():
+        resync = any(
+            len(records) > SPACE_UPDATES_MAX_IDS_PER_COLLECTION for records in collections.values()
+        )
+        changed = {
+            name: list(records.values())
+            for name, records in collections.items()
+            if len(records) <= SPACE_UPDATES_MAX_IDS_PER_COLLECTION
+        }
+        frames.append(
+            {
+                "type": "changed",
+                "scope": scope,
+                "cursor": cursor,
+                "changed": changed,
+                "resync": resync,
+            }
+        )
+    return frames
 
 
 def _json_body(properties: dict[str, Any], required: Sequence[str]) -> dict[str, Any]:
@@ -411,6 +471,8 @@ def create_spaces_router(
         return ownership.routing_key(current_workspace_id(), space_id)
 
     router = APIRouter(route_class=_space_route_class(_owner_gate))
+    hub = SpaceUpdateHub()
+    ownership.on_lost(lambda space_id: hub.close_space(space_id, CLOSE_MOVED))
     frame_error_limiter = ReportRateLimiter(
         MAX_FRAME_ERROR_REPORTS_PER_MINUTE, 60, MAX_FRAME_ERROR_TRACKED_VIEWERS
     )
@@ -476,6 +538,7 @@ def create_spaces_router(
     async def run(request: Request, operation: Callable[[SpaceService], Any]) -> Any:
         user_id = require_user(request, auth_provider) or RESERVED_USER_LOCAL
         cache: SpaceCache | None = getattr(request.state, "space_owner_cache", None)
+        publishes = space_owner_cache_enabled(request.app.state)
 
         def call() -> Any:
             viewer = _viewer(user_id)
@@ -496,6 +559,7 @@ def create_spaces_router(
                 _sessions(viewer.user_id),
                 _display_names,
                 cache=cache,
+                publish=hub.publish if publishes else None,
             )
             return operation(service)
 
@@ -1001,6 +1065,129 @@ def create_spaces_router(
             space_frame_error_detail=detail,
         )
         return Response(status_code=204, headers=_NO_STORE)
+
+    async def _snapshot(app_id: str, viewer: SpaceViewer, revision_id: Any, since: Any) -> dict:
+        def read() -> dict:
+            service = SpaceService(space_store, space_access, viewer, None, _display_names)
+            return service.watch(app_id, revision_id, since)
+
+        return await asyncio.to_thread(read)
+
+    @router.websocket("/spaces/{app_id}/updates")
+    async def space_updates(websocket: WebSocket, app_id: str) -> None:
+        """Push a space's data changes to its viewer's socket.
+
+        Client frames: ``{"type": "subscribe", "revision_id", "since"}`` (``since`` is a cursor
+        or null) and ``{"type": "unsubscribe"}``. Server frames: ``snapshot`` (answers a subscribe
+        from the change log), ``changed`` (a coalesced burst of writes, scope ``shared`` or
+        ``viewer``), ``revoked`` (read access ended), and ``heartbeat``. Close codes: 4404 when
+        the feature is off or the space is unknown, 4403 when read access is refused, 4409 when
+        the space moved (reconnect with the routing key), and 4429 when the viewer has too many
+        sockets open.
+        """
+        await websocket.accept()
+        state = websocket.app.state
+        if not (spaces_enabled(state) and space_owner_cache_enabled(state)):
+            await websocket.close(code=4404)
+            return
+        if ownership.owns(app_id) is False:
+            await websocket.close(code=CLOSE_MOVED, reason=_routing_key(app_id))
+            return
+        user_id = auth_provider.get_user_id(websocket) if auth_provider is not None else None
+        if auth_provider is not None and user_id is None:
+            await websocket.close(code=1008)
+            return
+        try:
+            viewer = await asyncio.to_thread(_viewer, user_id or RESERVED_USER_LOCAL)
+        except OmnigentError:
+            await websocket.close(code=4403)
+            return
+        subscriber = hub.subscribe(app_id, viewer.key)
+        if subscriber is None:
+            await websocket.close(code=CLOSE_TOO_MANY)
+            return
+        try:
+            await _serve_space_updates(websocket, app_id, viewer, subscriber)
+        finally:
+            hub.unsubscribe(subscriber)
+
+    async def _serve_space_updates(
+        websocket: WebSocket, app_id: str, viewer: SpaceViewer, subscriber: Subscriber
+    ) -> None:
+        subscribed: dict[str, Any] = {"revision_id": None}
+
+        async def send(frame: dict[str, Any]) -> None:
+            await websocket.send_text(json.dumps(frame))
+
+        async def reader() -> None:
+            while True:
+                try:
+                    message = json.loads(await websocket.receive_text())
+                except ValueError:
+                    continue
+                if not isinstance(message, dict):
+                    continue
+                if message.get("type") == "unsubscribe":
+                    subscribed["revision_id"] = None
+                    continue
+                if message.get("type") != "subscribe":
+                    continue
+                try:
+                    answer = await _snapshot(
+                        app_id, viewer, message.get("revision_id"), message.get("since")
+                    )
+                except (NotFound, SpaceError):
+                    raise _Close(4404) from None
+                subscribed["revision_id"] = message.get("revision_id")
+                await send({"type": "snapshot", **answer})
+
+        async def pusher() -> None:
+            loop = asyncio.get_running_loop()
+            while True:
+                kind, payload = await subscriber.queue.get()
+                if kind == "close":
+                    raise _Close(payload)
+                batch: list[tuple[str, Any]] = [(kind, payload)]
+                deadline = loop.time() + SPACE_UPDATES_COALESCE_SECONDS
+                while (remaining := deadline - loop.time()) > 0:
+                    try:
+                        kind, payload = await asyncio.wait_for(subscriber.queue.get(), remaining)
+                    except TimeoutError:
+                        break
+                    if kind == "close":
+                        raise _Close(payload)
+                    batch.append((kind, payload))
+                if subscribed["revision_id"] is None:
+                    continue
+                for frame in _coalesce(batch, subscriber.space_id):
+                    await send(frame)
+
+        async def keepalive() -> None:
+            while True:
+                await asyncio.sleep(SPACE_UPDATES_HEARTBEAT_SECONDS)
+                if subscribed["revision_id"] is not None:
+                    try:
+                        await _snapshot(app_id, viewer, subscribed["revision_id"], None)
+                    except (NotFound, SpaceError):
+                        await send({"type": "revoked"})
+                        raise _Close(4403) from None
+                await send({"type": "heartbeat"})
+
+        tasks = [asyncio.create_task(run()) for run in (reader, pusher, keepalive)]
+        try:
+            done, _pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+        for task in done:
+            failure = task.exception()
+            if isinstance(failure, _Close):
+                await websocket.close(code=failure.code)
+            elif isinstance(failure, WebSocketDisconnect) or failure is None:
+                return
+            else:
+                raise failure
 
     register_space_permissions_routes(
         router,

@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import re
 import threading
 import time
+from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -14,6 +16,8 @@ import httpx
 import pytest
 import pytest_asyncio
 from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
 
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
@@ -302,3 +306,191 @@ async def test_a_refusal_drops_the_cache_off_the_event_loop(
     assert response.status_code == 400
     assert drops == [False]
     assert ticks >= 5
+
+
+_CARDS_SCHEMA = {"cards": {"type": "object", "properties": {"title": {"type": "string"}}}}
+
+
+def _published_sync(client: TestClient) -> dict:
+    created = client.post("/v1/spaces", json={"name": "Board"}, headers=_as(ALICE))
+    assert created.status_code == 201, created.text
+    space = created.json()
+    revision = client.post(
+        f"/v1/spaces/{space['id']}/revisions",
+        json={
+            "html": "<main>Board</main>",
+            "sdk_version": 1,
+            "capabilities": ["data.read", "data.write"],
+            "collections": _CARDS_SCHEMA,
+            "actions": [],
+        },
+        headers=_as(ALICE),
+    )
+    assert revision.status_code == 201, revision.text
+    published = client.post(
+        f"/v1/spaces/{space['id']}/publish",
+        json={"revision_id": revision.json()["id"], "if_version": None},
+        headers=_as(ALICE),
+    )
+    assert published.status_code == 200, published.text
+    return published.json()
+
+
+def _socket_path(space: dict) -> str:
+    return f"/v1/spaces/{space['id']}/updates"
+
+
+@contextlib.contextmanager
+def _client_for(stores: SimpleNamespace, tmp_path: Path, **overrides: Any) -> Iterator[TestClient]:
+    """A test client without the app lifespan, which these routes do not need."""
+    yield TestClient(_app(stores, tmp_path, **overrides))
+
+
+def test_the_socket_is_closed_with_4404_while_the_feature_is_off(
+    stores: SimpleNamespace, tmp_path: Path
+) -> None:
+    with _client_for(stores, tmp_path, features="spaces") as client:
+        space = _published_sync(client)
+        with pytest.raises(WebSocketDisconnect) as closed:
+            with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as socket:
+                socket.receive_json()
+
+    assert closed.value.code == 4404
+
+
+def test_a_subscriber_gets_a_snapshot_then_the_push_of_a_write(
+    stores: SimpleNamespace, tmp_path: Path
+) -> None:
+    with _client_for(
+        stores, tmp_path, features="spaces,space_owner_cache", ownership=_Ownership(True)
+    ) as client:
+        space = _published_sync(client)
+        with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as socket:
+            socket.send_json(
+                {"type": "subscribe", "revision_id": space["published_revision"], "since": None}
+            )
+            snapshot = socket.receive_json()
+            created = client.post(
+                f"/v1/spaces/{space['id']}/rpc",
+                json=_rpc(space, "create", value={"title": "Ship"}, operation_id="c1"),
+                headers=_as(ALICE),
+            ).json()["result"]
+            pushed = socket.receive_json()
+
+    # A subscribe without a cursor has nothing to catch up from; its snapshot asks for a re-read.
+    assert snapshot["type"] == "snapshot" and snapshot["resync"] is True
+    assert snapshot["cursor"].startswith("c3.")
+    assert pushed["type"] == "changed" and pushed["scope"] == "shared"
+    assert pushed["changed"]["cards"] == [
+        {"id": created["id"], "version": created["version"], "deleted": False}
+    ]
+
+
+def test_a_polling_cursor_is_answered_with_a_resync_snapshot(
+    stores: SimpleNamespace, tmp_path: Path
+) -> None:
+    with _client_for(
+        stores, tmp_path, features="spaces,space_owner_cache", ownership=_Ownership(True)
+    ) as client:
+        space = _published_sync(client)
+        with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as socket:
+            socket.send_json(
+                {
+                    "type": "subscribe",
+                    "revision_id": space["published_revision"],
+                    "since": f"c2.{space['id']}.1.1",
+                }
+            )
+            snapshot = socket.receive_json()
+
+    assert snapshot["resync"] is True
+
+
+def test_a_refused_handshake_is_closed_with_4409_and_the_routing_key(
+    stores: SimpleNamespace, tmp_path: Path
+) -> None:
+    owner = _Ownership(True)
+    with _client_for(
+        stores, tmp_path, features="spaces,space_owner_cache", ownership=owner
+    ) as client:
+        space = _published_sync(client)
+        owner.answer = False
+        with pytest.raises(WebSocketDisconnect) as closed:
+            with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as socket:
+                socket.receive_json()
+
+    assert closed.value.code == 4409
+    assert _ROUTING_KEY.fullmatch(closed.value.reason)
+
+
+def test_losing_the_space_closes_its_sockets_with_4409(
+    stores: SimpleNamespace, tmp_path: Path
+) -> None:
+    owner = _Ownership(True)
+    with _client_for(
+        stores, tmp_path, features="spaces,space_owner_cache", ownership=owner
+    ) as client:
+        space = _published_sync(client)
+        with pytest.raises(WebSocketDisconnect) as closed:
+            with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as socket:
+                socket.send_json(
+                    {
+                        "type": "subscribe",
+                        "revision_id": space["published_revision"],
+                        "since": None,
+                    }
+                )
+                socket.receive_json()
+                owner.notify_lost(space["id"])
+                socket.receive_json()
+
+    assert closed.value.code == 4409
+
+
+def test_a_deleted_space_is_revoked_at_the_next_heartbeat(
+    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.server import spaces as spaces_routes
+
+    monkeypatch.setattr(spaces_routes, "SPACE_UPDATES_HEARTBEAT_SECONDS", 0.05)
+    with _client_for(
+        stores, tmp_path, features="spaces,space_owner_cache", ownership=_Ownership(True)
+    ) as client:
+        space = _published_sync(client)
+        frames: list[str] = []
+        with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as socket:
+            socket.send_json(
+                {"type": "subscribe", "revision_id": space["published_revision"], "since": None}
+            )
+            socket.receive_json()
+            assert (
+                client.delete(f"/v1/spaces/{space['id']}", headers=_as(ALICE)).status_code == 200
+            )
+            with pytest.raises(WebSocketDisconnect) as closed:
+                for _ in range(50):
+                    frames.append(socket.receive_json()["type"])
+
+    assert "revoked" in frames
+    assert closed.value.code == 4403
+
+
+def test_a_write_succeeds_when_its_push_fails(
+    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.runtime.space_data_stream import SpaceUpdateHub
+
+    def broken(self: SpaceUpdateHub, *args: Any) -> None:
+        raise RuntimeError("push unavailable")
+
+    monkeypatch.setattr(SpaceUpdateHub, "publish", broken)
+    with _client_for(
+        stores, tmp_path, features="spaces,space_owner_cache", ownership=_Ownership(True)
+    ) as client:
+        space = _published_sync(client)
+        response = client.post(
+            f"/v1/spaces/{space['id']}/rpc",
+            json=_rpc(space, "create", value={"title": "Ship"}, operation_id="c1"),
+            headers=_as(ALICE),
+        )
+
+    assert response.status_code == 200, response.text

@@ -62,6 +62,7 @@ from omnigent.spaces.actions import (
     validate_update,
 )
 from omnigent.spaces.changes import (
+    CURSOR_PREFIX_V3,
     ChangeBatch,
     ChangeLog,
     decode_cursor,
@@ -462,6 +463,16 @@ COLLECTION_SCOPES = ("shared", "viewer")
 VIEWER_DATA_ROOT = "viewer-data"
 
 
+def _watch_answer(
+    space_id: str, shared: int, viewer: int, changed: dict[str, list[dict]], *, resync: bool
+) -> dict:
+    return {
+        "cursor": encode_cursor(space_id, shared, viewer, prefix=CURSOR_PREFIX_V3),
+        "changed": changed,
+        "resync": resync,
+    }
+
+
 def _changes_answer(
     space_id: str, shared: int, viewer: int, moved: set[str], *, resync: bool, more: bool
 ) -> dict:
@@ -835,6 +846,7 @@ class SpaceService:
         sessions: SessionStateReader | None = None,
         display_names: Callable[[Sequence[str]], dict[str, str]] | None = None,
         cache: SpaceCache | None = None,
+        publish: Callable[[str, str, dict, str], None] | None = None,
     ) -> None:
         """
         :param store: Where spaces are kept.
@@ -846,6 +858,8 @@ class SpaceService:
             ``None`` shows the IDs.
         :param cache: The owner's cache, when this process owns the space; ``None`` reads
             the store directly.
+        :param publish: Called as ``publish(space_id, scope, change, viewer_key)`` after each
+            committed data write, to push it to watching sockets; ``None`` pushes nothing.
         """
         self.store = store
         self.access = access
@@ -853,6 +867,7 @@ class SpaceService:
         self.sessions = sessions
         self._display_names = display_names
         self._cache = cache
+        self._change_publisher = publish
         self._salts: dict[str, str] = {}
 
     # -- resolving spaces and permissions ------------------------------------
@@ -3000,7 +3015,75 @@ class SpaceService:
         # Viewer records are in the viewer's own files.
         with self._writing_own_files() if viewer_write else contextlib.nullcontext():
             result = self._rpc(space, permissions, revision, publication, method, params)
+        if method in {"data.v1.create", "data.v1.replace", "data.v1.delete"}:
+            self._announce(space, revision, params, result, method)
         return self._for_space_code(space, result)
+
+    def _announce(
+        self, space: Space, revision: dict, params: dict, result: dict, method: str
+    ) -> None:
+        """Push a committed write to watching sockets; a failure never fails the write."""
+        collection = params.get("collection")
+        scope = "viewer" if collection in revision.get("collection_scopes", {}) else "shared"
+        change = {
+            "collection": collection,
+            "id": result.get("id"),
+            "version": result.get("version"),
+            "deleted": method == "data.v1.delete",
+        }
+        publish = self._change_publisher
+        if publish is None:
+            return
+        try:
+            publish(space.id, scope, change, self.viewer.key)
+        except Exception:  # noqa: BLE001 - the write is committed; the push is best effort
+            _log.warning("could not push a committed space change", exc_info=True)
+
+    def watch(self, app_id: str, revision_id: Any, since: Any) -> dict:
+        """What changed in a published space since *since*, for a push socket's snapshot.
+
+        Each changed collection lists its records as ``{id, version, deleted}``, the latest per
+        record. ``resync`` is true when the cursor is missing, too old, or from an entry without
+        IDs; the client then re-reads everything. Permission is checked as for any read.
+        """
+        space, _permissions, revision, _publication = self._active(
+            app_id, _revision_id(revision_id)
+        )
+        scopes = revision.get("collection_scopes", {})
+        shared_names = set(revision["collections"]) - set(scopes)
+        shared_log = ChangeLog(self._files(space), "data")
+        viewer_log = ChangeLog(self._own(space), VIEWER_DATA_ROOT) if scopes else None
+        now_shared = ChangeLog.current_bucket()
+        now_viewer = now_shared if viewer_log is not None else 0
+        # Only v3 cursors name records; a polling (v2) cursor has no IDs to answer with.
+        from_v3 = isinstance(since, str) and since.startswith(f"{CURSOR_PREFIX_V3}.")
+        positions = decode_cursor(since, space.id) if from_v3 else None
+        if positions is None:
+            return _watch_answer(space.id, now_shared, now_viewer, {}, resync=True)
+        shared_after, viewer_after = positions
+        shared = shared_log.read(shared_after)
+        viewer = (
+            viewer_log.read(viewer_after)
+            if viewer_log is not None
+            else ChangeBatch(frozenset(), viewer_after, more=False, resync=False)
+        )
+        if shared.resync or viewer.resync:
+            return _watch_answer(space.id, shared.last, viewer.last, {}, resync=True)
+        latest: dict[str, dict[str, dict]] = {}
+        resync = False
+        for entry in (*shared.entries, *viewer.entries):
+            if entry.collection not in scopes and entry.collection not in shared_names:
+                continue
+            if entry.id is None or entry.version is None:
+                resync = True  # noted before IDs were kept: the collection needs a re-read
+                break
+            latest.setdefault(entry.collection, {})[entry.id] = {
+                "id": entry.id,
+                "version": entry.version,
+                "deleted": entry.deleted,
+            }
+        changed = {name: list(records.values()) for name, records in latest.items()}
+        return _watch_answer(space.id, shared.last, viewer.last, changed, resync=resync)
 
     def _changes(self, space: Space, revision: dict, params: dict) -> dict:
         """Which collections of the published space moved since the cursor in ``since``.

@@ -1079,17 +1079,23 @@ class ImmutableDocumentStore:
             outcome.created = True
         if kind == _CREATE:
             self._index_create(ref, operation_id, number)
+        revision = self._parse_revision(ref, body, number)
         if self._changes is not None and kind in _CHANGING:
             # Noted once the revision is committed, so a reader never passes a note whose
             # write is still pending. A crash in between is covered by the periodic re-read.
             try:
-                self._changes.note(ref.collection)
+                self._changes.note(
+                    ref.collection,
+                    record_id=ref.doc_id,
+                    version=self._version_of(ref, revision),
+                    deleted=kind in _GONE,
+                )
             except (StoreError, OSError):
                 # The write is committed; its change is left to the periodic re-read.
                 _log.warning(
                     "could not note a committed change in %s", ref.collection, exc_info=True
                 )
-        return self._result(ref, self._parse_revision(ref, body, number))
+        return self._result(ref, revision)
 
     @contextlib.contextmanager
     def record_lock(self, collection: str, id: str) -> Iterator[bool]:
