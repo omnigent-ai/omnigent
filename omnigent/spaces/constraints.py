@@ -159,11 +159,9 @@ def _epoch_name(number: int) -> str:
     return f"e{number:06d}"
 
 
-# How many generations below the committed one a rebuild's retirement deletes by
-# number, instead of listing the index root: the work per retirement is fixed by
-# the window. Generations only step by one, and a retirement that stopped leaves
-# at most its own generation behind, so four sweeps every healthy streak and still
-# catches up to three stopped retirements on the next one.
+# Generations below the committed one that a rebuild deletes by number, so its work is
+# fixed. They step by one and a stopped retirement leaves only its own behind, so four
+# also catches up after three stopped ones.
 _RETIRED_GENERATIONS_PER_REBUILD = 4
 _GUARD_COLLECTION = "epochs"
 _STALE = "stale"
