@@ -949,3 +949,26 @@ def test_configuring_triggers_while_off_makes_no_worker(db_uri: str) -> None:
     finally:
         session_triggers.configure(None)
     assert session_triggers._executor is None
+
+
+def test_an_oversized_raw_collection_is_refused_before_its_items_are_validated() -> None:
+    from pydantic import ValidationError
+
+    from omnigent.server.scheduled.session_triggers import SessionTriggerConfig
+
+    # One event repeated: it would normalize to a single entry, but is refused as sent.
+    with pytest.raises(ValidationError, match="events may contain at most 64 entries"):
+        SessionTriggerConfig.model_validate(
+            {"provider": "omnigent", "events": ["turn.completed"] * 100_000}
+        )
+    with pytest.raises(ValidationError, match="muted_session_ids may contain at most"):
+        SessionTriggerConfig.model_validate(
+            {
+                "provider": "omnigent",
+                "events": ["turn.completed"],
+                "muted_session_ids": ["s"] * 300,
+            }
+        )
+    assert SessionTriggerConfig.model_validate(
+        {"provider": "omnigent", "events": ["turn.completed"] * 3}
+    ).events == ["turn.completed"]

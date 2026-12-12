@@ -261,3 +261,37 @@ def test_prompt_text_cannot_pose_as_a_stored_trigger(store: SqlAlchemyScheduledT
     with pytest.raises(ValueError, match="event-trigger line"):
         store.update(task.id, prompt=forged)
     assert store.get(task.id).prompt == "Review the session"
+
+
+def test_each_failed_event_run_gets_its_own_retry_past_the_placeholder_rule(
+    store: SqlAlchemyScheduledTaskStore,
+) -> None:
+    task = store.update(_event_task(store).id, max_retries=1)
+    assert task.next_run_at is not None
+    # Two events recorded together, their host offline: each is its own occurrence.
+    for occurrence in ("s1:turn.completed:r1", "s2:turn.completed:r2"):
+        assert _record(store, task, occurrence) == "recorded"
+    pending = sorted(store.list_pending_runs(), key=lambda run: run.trigger_key)
+    assert len(pending) == 2
+    # They fail after the placeholder rule's next date, which delivers no event.
+    failed_at = task.next_run_at + 10
+    for run in pending:
+        claimed = store.claim_pending_run(run, now=failed_at - 5, lease_seconds=120)
+        assert claimed is not None
+        store.transition_starting_run(
+            claimed[1],
+            now=lambda: failed_at,
+            status="failed",
+            error_code="host_offline",
+            retryable=True,
+        )
+    retries = sorted(store.list_pending_runs(), key=lambda run: run.trigger_key)
+    assert [run.trigger_key for run in retries] == [
+        f"retry:1:{run.trigger_key}" for run in pending
+    ]
+    # Each keeps its event's host, and a retry due past the rule's date still starts.
+    assert [run.host_id for run in retries] == [run.host_id for run in pending]
+    for retry in retries:
+        claimed = store.claim_pending_run(retry, now=retry.scheduled_at, lease_seconds=120)
+        assert claimed is not None
+        assert claimed[1].trigger_key == retry.trigger_key
