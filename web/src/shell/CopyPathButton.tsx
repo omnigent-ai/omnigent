@@ -7,13 +7,15 @@
 // `TooltipProvider` ancestor — callers must ensure one exists.
 
 import { CheckIcon, CopyIcon } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useContext, useEffect, useRef, useState } from "react";
+import { joinBrowseLocation } from "@/hooks/useWorkspaceChangedFiles";
 import { copyText } from "@/lib/clipboard";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { COPY_PATH_LABELS } from "./fileCommands/model";
 import { type CopyPathCommandId, pathToCopy, useFileCommandTarget } from "./fileCommands/target";
+import { RevealBaseContext } from "./RevealInFileManager";
 
 interface CopyPathButtonProps {
   /** Path to place on the clipboard, e.g. ``"src/main.py"``. */
@@ -53,7 +55,10 @@ export function CopyPathButton({
   // With a menu action, the same text as the menu copies, with feedback in place on the row.
   const target = useFileCommandTarget(path);
   const copy = command && target ? pathToCopy(target, command) : null;
-  const copiedPath = copy?.text || path;
+  // Files-tree rows name paths relative to the browsed folder; re-attach it so
+  // the copied path means the same file outside the tree.
+  const base = useContext(RevealBaseContext);
+  const copiedPath = copy?.text || joinBrowseLocation(base, path);
   // A relative copy of a file outside the workspace copies its absolute path, and says so.
   const label =
     labelProp ?? (command ? COPY_PATH_LABELS[copy?.absolute ? "copy-path" : command] : "Copy path");
