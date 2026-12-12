@@ -2977,6 +2977,8 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     // Stop interrupts only the visible conversation's turn.
     if (target === undefined || target.conversationId !== s.conversationId) return;
     if ((target.agentId ?? s.boundAgentId) === null) return;
+    // Nothing runs server-side yet to interrupt, and stop() would ignore it.
+    if (isTempConvId(target.conversationId)) return;
     // A send that needs its Retry goes by Retry, which starts its rate-limit budget afresh.
     if (target.requiresRetry || s.stopRequested) return;
     // Held queues leave the message queued and the turn running, since nothing could send.

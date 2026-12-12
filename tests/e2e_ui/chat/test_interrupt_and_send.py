@@ -7,6 +7,7 @@ from __future__ import annotations
 import contextlib
 import os
 import shutil
+import subprocess
 import uuid
 
 import httpx
@@ -39,7 +40,18 @@ def _start_session(
 ) -> tuple[str, str]:
     if shutil.which("claude") is None:
         pytest.skip("the claude CLI is required for the claude-sdk harness")
-    _ensure_runner_online(live_server, tmp_path_factory)
+    respawned_runner = _ensure_runner_online(live_server, tmp_path_factory)
+    if respawned_runner is not None:
+
+        def stop_respawned_runner() -> None:
+            respawned_runner.terminate()
+            try:
+                respawned_runner.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                respawned_runner.kill()
+                respawned_runner.wait(timeout=5)
+
+        request.addfinalizer(stop_respawned_runner)
     uid = uuid.uuid4().hex[:6]
     configure_mock_llm(mock_llm_server_url, [_HELD_REPLY] * 3, match=f"{uid}long")
     # Spare entries absorb the claude CLI's side calls that also carry the user text. A
@@ -100,7 +112,7 @@ def test_mod_alt_enter_stops_the_turn_and_sends_the_draft(
     redirect = f"Stop that, just give me a one-line summary. {uid}redirect"
     composer.fill(redirect)
     page.wait_for_timeout(pause_ms)
-    composer.press("Control+Alt+Enter")
+    composer.press("ControlOrMeta+Alt+Enter")
 
     expect(page.get_by_role("button", name="Interrupt", exact=True)).to_be_hidden(timeout=15_000)
     answer = page.locator(_ASSISTANT).filter(has_text="Here is the one-line summary.")
