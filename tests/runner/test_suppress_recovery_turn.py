@@ -821,3 +821,52 @@ async def test_native_activity_during_initialization_distinguishes_turns_from_re
             assert "Continue the existing task" not in content
         assert (await client.post("/v1/sessions", json=payload)).status_code == 201
         assert len(harness.posted_bodies) == int(startup_repaint is not None)
+
+
+class _BobHistoryServerClient(_HistoryServerClient):
+    """History whose last user input was sent by bob, with its stored id, and a label recorder."""
+
+    def __init__(self) -> None:
+        self.patches: list[dict[str, Any]] = []
+
+    async def get(self, url: str, **kwargs: Any) -> Any:
+        del kwargs
+        if url.rstrip("/").endswith("/items"):
+            # A reasoning item after bob's message is skipped by the resume conversion.
+            page = {
+                "object": "list",
+                "data": [
+                    {**_PENDING_USER_MESSAGE, "id": "msg_bob", "created_by": "bob@example.com"},
+                    {"id": "rsn_after", "type": "reasoning", "summary": []},
+                ],
+                "has_more": False,
+            }
+            return self._Resp(page)
+        return self._Resp({})
+
+    async def patch(self, url: str, **kwargs: Any) -> Any:
+        self.patches.append({"url": url, "json": kwargs.get("json")})
+        return self._Resp({})
+
+
+@pytest.mark.asyncio
+async def test_a_resumed_turn_after_a_crash_pins_the_input_sender() -> None:
+    """A turn resumed from history after a crash names the input, so it runs as its sender."""
+    server_client = _BobHistoryServerClient()
+    app, _pm, harness = _build_sdk_app(server_client)
+
+    async with _runner_client(app) as client:
+        init_resp = await client.post(
+            "/v1/sessions",
+            json=_session_init_payload(suppress_recovery_turn=False),
+        )
+        assert init_resp.status_code == 201, init_resp.text
+        await asyncio.sleep(0.2)
+
+    assert len(harness.posted_bodies) == 1
+    pinned = [
+        payload["labels"]["omnigent.turn_actor"]
+        for payload in (p["json"] for p in server_client.patches)
+        if isinstance(payload, dict) and "omnigent.turn_actor" in (payload.get("labels") or {})
+    ]
+    assert pinned == ["msg_bob"]

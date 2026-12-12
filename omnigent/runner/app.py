@@ -4070,6 +4070,11 @@ def create_runner_app(
                     # Recovery has no live server dispatch carrying renderer state.
                     "browser_renderer_available": False,
                 }
+                # The resumed turn is the last user input, so it keeps that input's sender.
+                if last_type == "message" and last_role == "user":
+                    resumed_input_id = last.get("id")
+                    if isinstance(resumed_input_id, str) and resumed_input_id:
+                        msg_body["turn_input_id"] = resumed_input_id
                 _turn_task = asyncio.create_task(
                     _run_turn_bg(msg_body, session_id),
                     name=f"turn-recover-{session_id}",
@@ -10381,6 +10386,10 @@ def create_runner_app(
                         # Catch-up has no live server dispatch carrying renderer state.
                         "browser_renderer_available": False,
                     }
+                    caught_up_input_id = new_items[-1].get("id")
+                    if isinstance(caught_up_input_id, str) and caught_up_input_id:
+                        # The re-run input keeps its own sender, not the previous turn's.
+                        msg_body["turn_input_id"] = caught_up_input_id
                     _turn_task = asyncio.create_task(
                         _run_turn_bg(msg_body, session_id),
                         name=f"turn-catchup-{session_id}",
