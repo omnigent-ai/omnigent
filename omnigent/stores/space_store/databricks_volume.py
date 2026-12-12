@@ -1647,7 +1647,15 @@ class _VolumeSpaceFiles(SpaceFiles):
         if resolved is None:
             raise NotFound("Space not found")
         directory, snapshot = resolved
-        entries, detached = self._read_listing(directory, parts)
+        if directory == logical and optimistic:
+            # Resolution picked the directory the optimistic read read; the
+            # pointer and liveness re-check below is the freshness fence.
+            entries = optimistic[0]
+            if entries is None:
+                raise NotFound("Space directory not found") from None
+            detached = self._child_generations(entries, parts)
+        else:
+            entries, detached = self._read_listing(directory, parts)
         if self._moved(snapshot, covering, liveness=self._alive_path()):
             return self._relisted(parts)
         return self._present(entries, detached)
@@ -1692,6 +1700,13 @@ class _VolumeSpaceFiles(SpaceFiles):
         entries = self._read_entries_at(directory)()
         if entries is None:
             raise NotFound("Space directory not found") from None
+        return entries, self._child_generations(entries, parts)
+
+    def _child_generations(
+        self, entries: list[tuple[str, bool, int | None]], parts: Sequence[str]
+    ) -> dict[str, int]:
+        """The live generations of the directory's detached children, from the
+        entries' own names."""
         wanted: set[str] = set()
         for name, is_dir, _ in entries:
             if not is_dir:
@@ -1702,10 +1717,9 @@ class _VolumeSpaceFiles(SpaceFiles):
             name: self._store._pointer_path(self._pointer_root, (*parts, name)) for name in wanted
         }
         detached = self._store._probe_pointers(pointer_paths)[0] if pointer_paths else {}
-        generations = {
+        return {
             name: generation for name, generation in detached.items() if generation is not None
         }
-        return entries, generations
 
     def _present(
         self, entries: list[tuple[str, bool, int | None]], detached: dict[str, int]
@@ -1751,8 +1765,11 @@ class _VolumeSpaceFiles(SpaceFiles):
                 raise self._store._busy()
             chain = "/".join(parts[:-1])
             logical = f"{self._store._join(self._scope)}/{chain}" if chain else self._scope_root()
+            # The covering pointers include the target's own slot: a
+            # directory may occupy the same logical path at a generation
+            # address, which the plain-path checks cannot see.
             snapshot, alive, optimistic, fast = self._probe_scope(
-                self._covering(parts, include_self=False),
+                self._covering(parts, include_self=True),
                 liveness=self._alive_path(),
                 optimistic=[lambda: self._store._directory_exists(logical)],
             )
@@ -1770,6 +1787,17 @@ class _VolumeSpaceFiles(SpaceFiles):
                     parent_exists = optimistic[0]
                 else:
                     parent_exists = self._store._directory_exists(parent)
+                # A directory can occupy the same logical path at a
+                # generation address; the create-only upload only conflicts
+                # with the plain representation.
+                directory = self._resolve(parts, include_self=True, snapshot=snapshot)
+                plain = f"{logical}/{parts[-1]}"
+                if (
+                    directory is not None
+                    and directory[0] != plain
+                    and self._store._directory_exists(directory[0])
+                ):
+                    raise Conflict("Space file already exists", reason="already_exists") from None
             if not parent_exists:
                 raise NotFound("Space directory not found")
             if not self._store._upload_create_only(f"{parent}/{parts[-1]}", encoded):
@@ -1802,6 +1830,12 @@ class _VolumeSpaceFiles(SpaceFiles):
                 if resolved is None:
                     raise NotFound("Space not found")
             directory, _ = resolved
+            # A file can occupy the same logical path while the directory's
+            # generation address leaves its physical slot free; the API only
+            # rejects the plain representation.
+            plain = f"{directory.rsplit('/', 1)[0]}/{parts[-1]}"
+            if plain != directory and self._store._file_exists(plain):
+                raise InvalidInput("A space file is in the way of that directory") from None
             try:
                 # One call creates the deepest directory and with it every
                 # missing ancestor — including a detached ancestor's live

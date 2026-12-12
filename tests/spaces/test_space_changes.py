@@ -494,20 +494,18 @@ def test_tracking_is_opt_in_so_other_roots_keep_no_change_log(tmp_path) -> None:
 def test_an_index_rebuilds_work_stays_fixed_however_many_generations_wait(
     spaces: Fixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A rebuild's retirement deletes a fixed window of generations by number, so its
-    store work stays fixed however many generations are physically waiting: the calls
-    a finishing write makes do not grow with the backlog."""
-    from omnigent.spaces.constraints import ConstraintGuard
+    """A rebuild's retirement deletes a fixed window of four generations by
+    number, so a constrained write's work stays fixed however many pending
+    generations physically wait below the committed one."""
     from tests.spaces.test_space_service import (
         _RUN_CARD_RESTRICT,
         card,
         publish_ruled_board,
+        rpc,
         ruled_revision,
     )
+    from tests.stores.fake_databricks_files import VOLUME_ROOT
 
-    if spaces.layout.fake is None:
-        pytest.skip("the fixed-work count is a volume-store claim")
-    fake = spaces.layout.fake
     service = spaces.service()
     app = publish_ruled_board(service, [_RUN_CARD_RESTRICT])
 
@@ -519,54 +517,98 @@ def test_an_index_rebuilds_work_stays_fixed_however_many_generations_wait(
         revision = ruled_revision(service, app["id"], [rule(number)])
         app_ = service.publish(app["id"], {"revision_id": revision, "if_version": app["version"]})
         for index in range(warm):
-            card(service, app_, f"w{number}-{index}", "todo")
+            card_id = f"w{number}-{index}"
+            card(service, app_, card_id, "todo")
+            for run in range(2):
+                rpc(
+                    service,
+                    app_,
+                    "create",
+                    collection="runs",
+                    id=f"r{number}-{index}-{run}",
+                    value={"cardId": card_id, "state": "done"},
+                    operation_id=f"run-{card_id}-{run}",
+                )
         return app_
 
-    retire = ConstraintGuard._retire_index_generations
-    stopped: list[int] = []
+    prefix = f"spaces/{app['id']}/files/data/_guard/refs"
 
-    def stopping(guard: ConstraintGuard, current: int) -> None:
-        stopped.append(current)
+    def pending() -> set[str]:
+        """The generation folders physically present, hidden or not."""
+        if spaces.layout.fake is not None:
+            root = f"{VOLUME_ROOT}/{prefix}/"
+            tree = spaces.layout.fake.tree()
+            return {path[len(root) :].split("/")[0] for path in tree if path.startswith(root)}
+        return {
+            path[len(prefix) + 1 :].split("/")[0]
+            for path in spaces.snapshot()
+            if path.startswith(prefix + "/")
+        }
 
-    # Stopped retirements leave their generation behind, so a backlog grows
-    # one generation per finished rebuild: generations 1-4 wait.
-    monkeypatch.setattr(ConstraintGuard, "_retire_index_generations", stopping)
-    for number in range(4):
+    def seed(number: int) -> None:
+        """A pending generation folder, as a stopped retirement leaves it."""
+        if spaces.layout.fake is not None:
+            root = f"{VOLUME_ROOT}/{prefix}/g{number}"
+            spaces.layout.fake.create_directory(root)
+            spaces.layout.fake.write_raw(f"{root}/entry", b"{}")
+        else:
+            spaces.write_bytes(f"{prefix}/g{number}/entry", b"{}")
+
+    # The real retirement's files work, recorded at the files boundary.
+    retirements: list[str] = []
+    space_files = spaces.store.space_files
+
+    def recording(space_id: str):
+        handle = space_files(space_id)
+        delete_tree = handle.delete_tree
+
+        def recorded(path: str) -> None:
+            segments = path.split("/")
+            if len(segments) >= 2 and segments[-2] == "refs" and segments[-1][:1] == "g":
+                retirements.append(segments[-1])
+            delete_tree(path)
+
+        handle.delete_tree = recorded
+        return handle
+
+    monkeypatch.setattr(spaces.store, "space_files", recording)
+
+    # Real rebuilds advance the committed generation; their retirements run.
+    app = rebuild(0)
+    for number in (1, 2, 3, 4):
         app = rebuild(number)
-    assert stopped == [1, 2, 3, 4]
-    monkeypatch.setattr(ConstraintGuard, "_retire_index_generations", retire)
+    # Every live retirement swept its window: the volume's piggybacked
+    # cleanup may still hold a hidden tree, so only its floor is fixed.
+    assert {"g5"} <= pending()
 
-    fake.reset_calls()
-    app = rebuild(4)
-    # The volume store's delete_tree commits by note and pointer, so the work
-    # is every call that names a generation directory.
-    touched = [call for call in fake.calls if "/_guard/refs/g" in call]
-    listings = [call for call in fake.calls if call.startswith("list:") and call.endswith("/refs")]
-    # Fixed work: the window's four delete_trees by number — the four just
-    # below the committed g5, never g5 itself or a later rebuild's — and no
-    # listing of the root, however many generations the store holds.
-    assert {call.split("/_guard/refs/")[1].split("/")[0] for call in touched} == {
-        "g1",
-        "g2",
-        "g3",
-        "g4",
-    }
-    assert listings == []
-    assert stopped == [1, 2, 3, 4]  # the live retirement is not recorded
+    # A backlog grows below the window; the next retirement still costs the
+    # same four deletes by number, and nothing lists the index root.
+    for number in (1, 2, 3, 4):
+        seed(number)
+    if spaces.layout.fake is not None:
+        spaces.layout.fake.reset_calls()
+    retirements.clear()
+    app = rebuild(5)
+    assert retirements == ["g2", "g3", "g4", "g5"]
+    if spaces.layout.fake is not None:
+        root_lists = [
+            call
+            for call in spaces.layout.fake.calls
+            if call.startswith("list:") and call.endswith("/refs")
+        ]
+        assert root_lists == []
+    # The oldest seeded generation is below the window: not the retirement's
+    # to sweep. The local store keeps it as an inert file until the space's
+    # deletion removes the whole index; the volume store's own bounded
+    # cleanup drains the hidden tree.
+    if spaces.layout.fake is None:
+        assert "g1" in pending() and "g6" in pending()
 
-    # A growing backlog does not grow the work: five more stopped rebuilds leave
-    # generations 6-10 waiting too, and the next retirement still costs the same
-    # four delete_trees by number.
-    monkeypatch.setattr(ConstraintGuard, "_retire_index_generations", stopping)
-    for number in range(5, 10):
-        app = rebuild(number)
-    monkeypatch.setattr(ConstraintGuard, "_retire_index_generations", retire)
-    fake.reset_calls()
-    app = rebuild(10)
-    touched = [call for call in fake.calls if "/_guard/refs/g" in call]
-    assert len({call.split("/_guard/refs/")[1].split("/")[0] for call in touched}) == 4
-    assert stopped == [1, 2, 3, 4, 6, 7, 8, 9, 10]
-    # The generations below the window are not the retirement's to sweep: the
-    # volume store's own bounded cleanup drains the hidden ones, and the local
-    # store keeps them as inert files until the space's deletion removes the
-    # whole index; lookups never read either way.
+    # A growing backlog does not grow the work: one more seeded leftover, and
+    # the next retirement still costs the same four deletes by number.
+    seed(2)
+    retirements.clear()
+    app = rebuild(6)
+    assert retirements == ["g3", "g4", "g5", "g6"]
+    if spaces.layout.fake is None:
+        assert "g1" in pending() and "g7" in pending()

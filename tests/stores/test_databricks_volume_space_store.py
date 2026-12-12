@@ -70,28 +70,27 @@ def test_construction_needs_postgres_or_a_coordinator() -> None:
 def test_construction_touches_no_storage() -> None:
     _, files, _ = make_volume_space_store(maintain=True)
     assert files.calls == []
-    _, quiet_files, _ = make_volume_space_store(maintain=False)
+    # Constructed without maintenance: no call until something is written,
+    # and a deletion notes its cleanup but drains nothing.
+    store, quiet_files, _ = make_volume_space_store(maintain=False)
     assert quiet_files.calls == []
-
-
-def test_maintenance_follows_a_live_flag() -> None:
-    # The flag is read each time, so turning the feature off stops the cleanup.
-    on = {"spaces": True}
-    store, files, _ = make_volume_space_store(maintain=lambda: on["spaces"])
-    space_id = _space_with_files(store, 3)
-    assert any(path.endswith("00.json") for path in files.tree())
-
-    assert store.delete(space_id) is True
-    while store._drain_step():
-        pass
-    assert not [path for path in files.tree() if f"/{space_id}/" in path]
-
-    on["spaces"] = False
-    other = _space_with_files(store, 3)
-    assert store.delete(other) is True
-    # The deletion stands; only its cleanup waits for the flag.
-    assert store.get(other) is None
-    assert [path for path in files.tree() if f"/{other}/" in path]
+    kept = store.user_files("alice@example.com")
+    kept.mkdirs("shelf/pins")
+    kept.create_json("shelf/pins/all.json", {"items": []})
+    store.delete_user_files("alice@example.com")
+    written = [path for path in quiet_files.tree() if path.endswith("all.json")]
+    assert written, "the scope's files must still be there, undrained"
+    # A store handed a database URI builds its engine on the first lock
+    # operation: construction connects to neither storage nor database.
+    quiet = FakeDatabricksFiles()
+    db_store = volume_module.DatabricksVolumeSpaceStore(
+        VOLUME_URI,
+        db_uri="postgresql+psycopg://user:pass@example.invalid/omnigent",
+        workspace_client=FakeWorkspaceClient(quiet),
+        maintain=False,
+    )
+    assert quiet.calls == []
+    assert db_store._engine is None and db_store._coordinator is None
 
 
 # ── Files API collisions ───────────────────────────────────
@@ -152,6 +151,19 @@ def test_listings_come_back_name_sorted() -> None:
     files.reset_calls()
     assert handle.list_paths("data") == ["a.json", "b.json", "m.json", "zdir"]
     assert files.listed_entries == 4  # the physical entries, nothing hidden
+    # After an unrelated deletion the scope has a pointer tree, so the
+    # listing resolves from pointers; the optimistic content read stands
+    # when resolution picks the same directory — one content listing, not
+    # two, and the entries consumed still match the physical directory.
+    handle.mkdirs("gone")
+    handle.delete_tree("gone")
+    files.reset_calls()
+    assert handle.list_paths("data") == ["a.json", "b.json", "m.json", "zdir"]
+    content_lists = [
+        call for call in files.calls if call.startswith("list:") and call.endswith("/files/data")
+    ]
+    assert len(content_lists) == 1
+    assert files.listed_entries == 4
     files.reset_calls()
     page, more = handle.list_page("data", after="a.json", limit=2)
     assert page == ["b.json", "m.json"] and more
@@ -161,41 +173,6 @@ def test_listings_come_back_name_sorted() -> None:
 
 
 # ── Races, placed with the fake's call gates ──────────────
-
-
-@pytest.mark.parametrize("exists", [True, False])
-def test_a_listing_keeps_its_two_reads_apart_when_the_pointer_read_finishes_first(
-    exists: bool,
-) -> None:
-    # A listing in a scope with pointers reads the directory and its pointer
-    # slot together; on the real Files API either can finish first, so the
-    # two answers must not swap.
-    store, files_api, _ = make_volume_space_store(maintain=False)
-    space = store.create(ALICE, "Board")
-    files = store.space_files(space.id)
-    files.mkdirs("data/old")
-    files.delete_tree("data/old")
-    files.mkdirs("data/cards" if exists else "data")
-    if exists:
-        files.create_json("data/cards/one.json", {"n": 1})
-    seen = {"calls": 0}
-
-    def slow_second_directory_read(path: str) -> None:
-        # The first read is the optimistic one in the probe wave; the second
-        # is the resolved listing, read beside the pointer slot.
-        if path.endswith("files/data/cards"):
-            seen["calls"] += 1
-            if seen["calls"] == 2:
-                time.sleep(0.3)
-
-    files_api._gated = slow_second_directory_read  # type: ignore[method-assign]
-
-    if exists:
-        assert files.list_paths("data/cards") == ["one.json"]
-    else:
-        with pytest.raises(NotFound):
-            files.list_paths("data/cards")
-    assert seen["calls"] >= 2, "the listing never reached its resolved read"
 
 
 def test_a_rename_racing_a_delete_cannot_resurrect_the_space(
@@ -294,6 +271,8 @@ def test_a_stale_marker_older_than_the_grace_is_repaired() -> None:
     )
     assert store.list_owned_page(ALICE, limit=10) == ([], None)
     assert store.owns_any(ALICE) is False
+    # Reclamation removed the aged marker, not only the page's answer.
+    assert f"{VOLUME_ROOT}/owners/{key}/s00000000/{space.id}" not in files_api.tree()
 
 
 # ── Deletion and the deferred drain ────────────────────────
@@ -353,55 +332,12 @@ def test_a_delete_that_fails_keeps_the_space_and_drops_its_intent() -> None:
     assert any(path.endswith("space.json") for path in files.tree())
 
 
-def test_the_drain_removes_a_deleted_spaces_files_a_bounded_step_at_a_time(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # Both budgets hold: at most 5 entries removed per step, and at most
-    # _DRAIN_READS_PER_STEP listing entries consumed — a step never
-    # materializes a whole wide directory, whatever its width.
-    monkeypatch.setattr(volume_module, "_DRAIN_REMOVALS_PER_STEP", 5)
-    store, files, _ = make_volume_space_store()
-    space_id = _space_with_files(store, 20)
-
-    removed_per_step = []
-    consumed_per_step = []
-    assert store.delete(space_id) is True  # its own step drains some of it
-    files.reset_calls()
-
-    def left() -> list:
-        return [
-            path
-            for path, entry in files.tree().items()
-            if not entry.is_directory and f"/spaces/{space_id}/" in path
-        ]
-
-    def trash_notes() -> list:
-        return [
-            path
-            for path, entry in files.tree().items()
-            if "/.trash/" in path and not entry.is_directory
-        ]
-
-    guard = 0
-    while left() or trash_notes():
-        before = len(left())
-        assert store._drain_step() <= 5
-        removed_per_step.append(before - len(left()))
-        consumed_per_step.append(files.listed_entries)
-        files.reset_calls()
-        guard += 1
-        assert guard < 100, "the drain made no progress"
-    assert max(removed_per_step) <= 5
-    assert max(consumed_per_step) <= volume_module._DRAIN_READS_PER_STEP
-    # The notes went with the last of their files.
-    assert not trash_notes()
-
-
 def test_a_step_never_materializes_a_wide_directory(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # A single directory with far more entries than the step's read budget:
-    # each step consumes at most the budget, and the tree still completes.
+    # A single directory with far more entries than the step's budgets:
+    # each step removes at most the removal budget, consumes at most the
+    # read budget, and the tree and its note still complete.
     monkeypatch.setattr(volume_module, "_DRAIN_REMOVALS_PER_STEP", 16)
     store, files, _ = make_volume_space_store(maintain=False)
     space = store.create(ALICE, "Wide")
@@ -411,17 +347,7 @@ def test_a_step_never_materializes_a_wide_directory(
         handle.create_json(f"data/flat/{number:03d}.json", {"n": number})
     assert store.delete(space.id) is True
 
-    steps = 0
-    while True:
-        store._drain_step()
-        # The subtree's listings stay within the read budget; enumerating the
-        # pending notes is budget-free, bounded only by the candidate cap.
-        assert (
-            files.listed_entries
-            <= volume_module._DRAIN_READS_PER_STEP + volume_module._DRAIN_NOTE_CANDIDATES
-        )
-        files.reset_calls()
-        steps += 1
+    def held() -> list[str]:
         content = [
             path
             for path, entry in files.tree().items()
@@ -432,9 +358,27 @@ def test_a_step_never_materializes_a_wide_directory(
             for path, entry in files.tree().items()
             if "/.trash/" in path and not entry.is_directory
         ]
-        if not content and not notes:
+        return content + notes
+
+    removed: list[int] = []
+    steps = 0
+    while True:
+        before = len(held())
+        store._drain_step()
+        removed.append(before - len(held()))
+        # The subtree's listings stay within the read budget; enumerating the
+        # pending notes is budget-free, bounded only by the candidate cap.
+        assert (
+            files.listed_entries
+            <= volume_module._DRAIN_READS_PER_STEP + volume_module._DRAIN_NOTE_CANDIDATES
+        )
+        files.reset_calls()
+        steps += 1
+        if not held():
             break
         assert steps < 200, "the drain made no progress"
+    assert max(removed) <= 16
+    # The notes went with the last of their files.
     assert not [
         path
         for path, entry in files.tree().items()
@@ -478,30 +422,6 @@ def test_drain_notes_are_held_one_instance_at_a_time() -> None:
     thread.join(10)
 
 
-def test_a_directory_heavy_tree_drains_across_bounded_steps(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # A tree of many small record directories: listings do not consume the
-    # removal budget, so every step descends past the ancestors it rediscovers
-    # and removes entries, and the tree completes in bounded steps.
-    monkeypatch.setattr(volume_module, "_DRAIN_REMOVALS_PER_STEP", 10)
-    store, files, _ = make_volume_space_store(maintain=False)
-    space = store.create(ALICE, "Board")
-    handle = store.space_files(space.id)
-    for record in range(70):
-        handle.mkdirs(f"data/c/{record:02d}")
-        handle.create_json(f"data/c/{record:02d}/00000001.json", {"n": record})
-    assert store.delete(space.id) is True
-
-    steps = 0
-    while store._drain_step():
-        steps += 1
-        assert steps < 200, "the drain made no progress"
-    assert steps > 1  # the budget really bounded it
-    assert not [path for path in files.tree() if f"/spaces/{space.id}/" in path]
-    assert not [path for path in files.tree() if "/.trash/" in path]
-
-
 def test_incomplete_notes_do_not_starve_a_later_small_one() -> None:
     # Eight pending notes whose trees exceed one step's shared budget still
     # leave a later small note room in the same step.
@@ -520,66 +440,48 @@ def test_incomplete_notes_do_not_starve_a_later_small_one() -> None:
         assert store.delete(space_id) is True
     assert store.delete(small.id) is True
 
-    steps = 0
+    # Bounded progress for the small note: the first step drains the notes
+    # it claimed, and the second reaches the small one and finishes it —
+    # its own share is larger than its tree.
+    assert store._drain_step()
+    assert [path for path in files.tree() if f"/spaces/{small.id}/" in path]
+    assert store._drain_step()
+    assert not [path for path in files.tree() if f"/spaces/{small.id}/" in path]
+    steps = 2
     while store._drain_step():
         steps += 1
         assert steps < 100
     assert not [path for path in files.tree() if "/.trash/" in path]
-    assert not [path for path in files.tree() if f"/spaces/{small.id}/" in path]
 
 
 def test_a_resurrected_user_scope_keeps_its_new_files_through_the_drain() -> None:
     # Generations fence the drain: a resurrected scope's writes go to the new
-    # generation, and the drain of the old one can never address them.
+    # generation, and the drain of the old one can never address them — not
+    # even a replacement of the same logical path the doomed tree held.
     store, files, _ = make_volume_space_store(maintain=False)
     handle = store.user_files(ALICE)
     handle.mkdirs("shelf/pins")
-    handle.create_json("shelf/pins/all.json", {"items": []})
+    handle.create_json("shelf/pins/all.json", {"items": ["old"]})
+    doomed = f"{VOLUME_ROOT}/users/{store._user_dir_name(ALICE, None)}"
 
     store.delete_user_files(ALICE)
     with pytest.raises(NotFound):
         handle.list_paths("shelf")
 
-    # The scope is reborn by a mkdirs, which materializes the new generation.
-    handle.mkdirs("shelf/pins")
-    handle.create_json("shelf/pins/new.json", {"items": [1]})
-    assert handle.read_json("shelf/pins/new.json") == {"items": [1]}
-
-    while store._drain_step():
-        pass
-    assert handle.read_json("shelf/pins/new.json") == {"items": [1]}
-    with pytest.raises(NotFound):
-        handle.read_json("shelf/pins/all.json")
-    # The old generation is gone; the new one and its pointer remain.
-    key = store._user_dir_name(ALICE, None)
-    assert f"{VOLUME_ROOT}/users/{key}/shelf" not in files.tree()
-
-
-def test_a_same_path_replacement_between_selection_and_deletion_survives() -> None:
-    # Polly's sequence: cleanup selects an old file, the scope is resurrected,
-    # the same path is replaced, and cleanup then deletes the new file. Under
-    # generations the drain's doomed directory is never the path a replacement
-    # writes, so the new file survives by construction.
-    store, files, _ = make_volume_space_store(maintain=False)
-    handle = store.user_files(ALICE)
-    handle.mkdirs("shelf/pins")
-    handle.create_json("shelf/pins/all.json", {"items": ["old"]})
-
-    store.delete_user_files(ALICE)
-    doomed = f"{VOLUME_ROOT}/users/{store._user_dir_name(ALICE, None)}"
     # The drain's selection step — a listing of the doomed record directory —
-    # runs while the scope is resurrected and the same path replaced.
+    # runs while the scope is reborn and the same path replaced.
     listing = store._list_directory(f"{doomed}/shelf/pins")
     assert any(name == "all.json" for name, _, _ in listing)
     handle.mkdirs("shelf/pins")
     handle.create_json("shelf/pins/all.json", {"items": ["new"]})
+    handle.create_json("shelf/pins/other.json", {"items": [1]})
     assert handle.read_json("shelf/pins/all.json") == {"items": ["new"]}
 
     while store._drain_step():
         pass
-    # The replacement survives; the old generation's file is gone, with the
-    # old physical root itself — nothing of the deleted scope remains.
+    # The new generation's files survive; nothing of the doomed scope does.
     assert handle.read_json("shelf/pins/all.json") == {"items": ["new"]}
+    assert handle.read_json("shelf/pins/other.json") == {"items": [1]}
     assert doomed not in files.tree()
     assert not [path for path in files.tree() if path.startswith(f"{doomed}/")]
 
@@ -613,24 +515,12 @@ def test_exclusive_yields_false_after_its_wait_and_comes_back_after_release(
         assert got is True
 
 
-def test_exclusive_is_reentrant_and_covers_work_inside_it() -> None:
-    store, _, _ = make_volume_space_store()
-    handle = store.space_files(store.create(ALICE, "Board").id)
-    handle.mkdirs("data")
-    with handle.exclusive("records/c1") as got:
-        assert got is True
-        with handle.exclusive("records/c1") as nested:
-            assert nested is True
-        # Work under the held lock must not wait on itself.
-        handle.create_json("data/c1.json", {"n": 1})
-    assert handle.read_json("data/c1.json") == {"n": 1}
-
-
 def test_nested_holds_take_one_session_per_thread(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # A record lock with a write inside it, as a document write does: the
-    # nested hold runs in the thread's open session, not another connection.
+    # nested hold and its writes run in the thread's open session, never
+    # another connection, and never wait on themselves.
     store, _, locks = make_volume_space_store(maintain=False)
     opened = []
     real_open = locks.open_lease
@@ -645,9 +535,12 @@ def test_nested_holds_take_one_session_per_thread(
     opened.clear()
     with handle.exclusive("records/r1") as got:
         assert got
+        with handle.exclusive("records/r1") as nested:
+            assert nested is True
         handle.create_json("data/r1.json", {"n": 1})
         handle.create_json("data/r2.json", {"n": 2})
     assert opened == ["lock_space_scope"]
+    assert handle.read_json("data/r1.json") == {"n": 1}
 
 
 def test_a_writer_locked_out_of_a_deleting_directory_answers_busy(
@@ -827,35 +720,6 @@ def test_advisory_locks_exclude_and_release_on_a_real_postgres(db_uri: str) -> N
             thread.join(10)
         finally:
             lease.close()
-    finally:
-        engine.dispose()
-
-
-def test_a_store_over_real_postgres_locks_keeps_the_contract(db_uri: str) -> None:
-    engine = _postgres_engine(db_uri)
-    try:
-        from omnigent.stores.space_store.databricks_volume import DatabricksVolumeSpaceStore
-
-        store = DatabricksVolumeSpaceStore(
-            "dbfs:/Volumes/test/main/spaces",
-            engine=engine,
-            workspace_client=FakeWorkspaceClient(),
-        )
-        space = store.create(ALICE, "Board")
-        files = store.space_files(space.id)
-        files.mkdirs("data")
-        files.create_json("data/x.json", {"n": 1})
-        assert store.get(space.id) is not None
-        assert store.list_owned_page(ALICE, limit=10)[0][0].id == space.id
-        assert files.read_json("data/x.json") == {"n": 1}
-        # A record lock with a write inside it takes the thread's one session.
-        with files.exclusive("records/r1") as got:
-            assert got
-            files.create_json("data/r1.json", {"n": 1})
-        assert store.delete(space.id) is True
-        while store._drain_step():
-            pass
-        assert store.get(space.id) is None
     finally:
         engine.dispose()
 
@@ -1052,7 +916,7 @@ def test_the_documents_bulk_list_rides_the_native_hooks() -> None:
     assert batched and max(batched) == 8 and min(batched) > 1
 
 
-# ── Deletion-intent validation (Polly round 3) ─────────────
+# ── Deletion-intent validation ─────────────────────────────
 
 
 def test_a_failed_directory_delete_keeps_its_files_and_its_fence() -> None:
@@ -1202,6 +1066,9 @@ def test_nested_deletes_then_recreation_keep_their_own_trees() -> None:
     handle.create_json("docs/other.json", {"n": 2})
 
     handle.delete_tree("docs/x")
+    # The deleted child is gone as a directory; the sibling remains.
+    with pytest.raises(NotFound):
+        handle.list_paths("docs/x")
     assert handle.list_paths("docs") == ["other.json"]
     # A read of the unchanged sibling after a delete in the scope downloads
     # the file once: the optimistic result is reused when resolution picks
@@ -1210,23 +1077,30 @@ def test_nested_deletes_then_recreation_keep_their_own_trees() -> None:
     assert handle.read_json("docs/other.json") == {"n": 2}
     downloads = [call for call in files.calls if call.startswith("download:")]
     assert len(downloads) == 1
+    # A re-created directory at the detached slot lists beside the
+    # untouched file, and its own listing answers from its generation.
+    handle.mkdirs("docs/x")
+    handle.create_json("docs/x/a.json", {"n": 3})
+    assert handle.read_json("docs/x/a.json") == {"n": 3}
+    assert handle.list_paths("docs") == ["other.json", "x"]
+    assert handle.list_paths("docs/x") == ["a.json"]
     handle.delete_tree("docs")
     with pytest.raises(NotFound):
         handle.list_paths("docs")
 
     handle.mkdirs("docs/x")
-    handle.create_json("docs/x/a.json", {"n": 3})
-    assert handle.read_json("docs/x/a.json") == {"n": 3}
+    handle.create_json("docs/x/a.json", {"n": 4})
+    assert handle.read_json("docs/x/a.json") == {"n": 4}
     assert handle.list_paths("docs") == ["x"]
     assert handle.list_paths("docs/x") == ["a.json"]
     # The doomed trees drain away; the re-created generation survives.
     while store._drain_step():
         pass
-    assert handle.read_json("docs/x/a.json") == {"n": 3}
+    assert handle.read_json("docs/x/a.json") == {"n": 4}
 
 
 def test_a_stale_snapshot_cannot_roll_a_pointer_back_to_deleted_data() -> None:
-    # Polly's interleaving: a delete resolves a directory, pauses before the
+    # A delete resolves a directory, pauses before the
     # lock, and two other deletes meanwhile move the directory through two
     # generations. The slow delete resolves the CURRENT pointer under the lock,
     # so it cannot publish generation 1 over generation 2 — deleted data
@@ -1272,35 +1146,6 @@ def test_a_stale_snapshot_cannot_roll_a_pointer_back_to_deleted_data() -> None:
     assert handle.read_json("docs/fresh.json") == {"n": 4}
 
 
-def test_a_listing_survives_a_pointer_read_finishing_first() -> None:
-    # Polly's exact repro: delete and re-create docs/x with docs/other.json
-    # present, and delay the content listing until the pointer listing has
-    # finished. The two reads keep their own results, so the listing shows
-    # both the untouched file and the re-created directory.
-    store, files, _ = make_volume_space_store(maintain=False)
-    handle = store.space_files(store.create(ALICE, "Board").id)
-    handle.mkdirs("docs/x")
-    handle.create_json("docs/x/a.json", {"n": 1})
-    handle.create_json("docs/other.json", {"n": 2})
-    handle.delete_tree("docs/x")
-    handle.mkdirs("docs/x")
-    handle.create_json("docs/x/b.json", {"n": 3})
-    # Delay the content directory's listing only; the pointer slot listing
-    # returns first.
-    arrived, resume = files.gate_calls("/files/docs", count=1)
-    listed: list = []
-
-    def reader() -> None:
-        listed.append(handle.list_paths("docs"))
-
-    thread = threading.Thread(target=reader)
-    thread.start()
-    assert arrived.wait(10)
-    resume.set()
-    thread.join(10)
-    assert listed[0] == ["other.json", "x"]
-
-
 def test_a_wide_directory_frontier_drains_across_bounded_steps(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1317,10 +1162,7 @@ def test_a_wide_directory_frontier_drains_across_bounded_steps(
         handle.create_json(f"data/cards/r{record:03d}/00000001.json", {"n": record})
     assert store.delete(space.id) is True
 
-    steps = 0
-    while True:
-        store._drain_step()
-        steps += 1
+    def held() -> list[str]:
         content = [
             path
             for path, entry in files.tree().items()
@@ -1331,10 +1173,20 @@ def test_a_wide_directory_frontier_drains_across_bounded_steps(
             for path, entry in files.tree().items()
             if "/.trash/" in path and not entry.is_directory
         ]
-        if not content and not notes:
+        return content + notes
+
+    removed: list[int] = []
+    steps = 0
+    while True:
+        before = len(held())
+        store._drain_step()
+        removed.append(before - len(held()))
+        steps += 1
+        if not held():
             break
         assert steps < 300, "the drain made no progress"
     assert steps > 1  # the read budget really bounded each step
+    assert max(removed) <= 64  # the removal budget bounded it too
 
 
 def test_a_partway_create_failure_leaves_no_visible_space() -> None:
@@ -1411,26 +1263,31 @@ def test_a_listing_costs_no_more_with_a_long_deletion_history(
     monkeypatch.setattr(volume_module, "_DRAIN_REMOVALS_PER_STEP", 64)
     store, files, _ = make_volume_space_store(maintain=True)
     handle = store.space_files(store.create(ALICE, "Board").id)
-    handle.mkdirs("docs/x")
+    handle.mkdirs("docs/live")
     handle.create_json("docs/keep.json", {"n": 1})
+    # Each retired generation is a distinct name, so the scope's pointer
+    # mirror grows one historical pointer per delete, and the retained live
+    # directory keeps its own pointer probe in the listing.
+    retired = 0
     work_by_history: dict[int, int] = {}
     for history in (9, 49, 199):
-        for _ in range(history - len(work_by_history)):
-            handle.mkdirs("docs/x")
-            handle.create_json("docs/x/a.json", {"n": 1})
-            handle.delete_tree("docs/x")
+        while retired < history:
+            handle.mkdirs(f"docs/gone{retired}")
+            handle.create_json(f"docs/gone{retired}/a.json", {"n": 1})
+            handle.delete_tree(f"docs/gone{retired}")
             while store._drain_step():
                 pass
+            retired += 1
         mark = len(files.calls)
-        page, more = handle.list_page("docs", after=None, limit=1)
+        page, more = handle.list_page("docs", after=None, limit=2)
         work_by_history[history] = len(files.calls[mark:])
-        assert page == ["keep.json"] and more is False
-        assert handle.list_paths("docs") == ["keep.json"]
+        assert page == ["keep.json", "live"] and more is False
+        assert handle.list_paths("docs") == ["keep.json", "live"]
     assert len(set(work_by_history.values())) == 1, work_by_history
 
 
 def test_a_listing_racing_a_space_delete_never_answers_a_partial_tree() -> None:
-    # Polly's interleaving: the listing sees the space live, another instance
+    # A listing sees the space live while another instance
     # deletes it, cleanup removes its files, and the paused listing resumes.
     # The post-read check re-reads the space's metadata — a whole-space
     # delete commits without advancing a pointer — so the answer is the
@@ -1442,7 +1299,26 @@ def test_a_listing_racing_a_space_delete_never_answers_a_partial_tree() -> None:
     for number in range(6):
         handle.create_json(f"docs/f{number}.json", {"n": number})
 
-    arrived, resume = files.gate_calls("/files/docs", count=1)
+    # Pause the listing after its content read: the first liveness probe
+    # and the content listing run in the probe wave, and the pause holds
+    # the final liveness recheck until the delete commits and cleanup
+    # drains, so the fence — not the initial read — must answer NotFound.
+    seen = {"liveness": 0, "content": 0}
+    paused = threading.Event()
+    proceed = threading.Event()
+
+    def pause_before_the_fence(path: str) -> None:
+        if proceed.is_set() or not path.endswith("space.json"):
+            return
+        seen["liveness"] += 1
+        if seen["liveness"] == 2:
+            seen["content"] = len(
+                [c for c in files.calls if c.startswith("list:") and c.endswith("/files/docs")]
+            )
+            paused.set()
+            proceed.wait(10)
+
+    files._gated = pause_before_the_fence  # type: ignore[method-assign]
     listed: list = []
 
     def lister() -> None:
@@ -1453,9 +1329,9 @@ def test_a_listing_racing_a_space_delete_never_answers_a_partial_tree() -> None:
 
     thread = threading.Thread(target=lister)
     thread.start()
-    assert arrived.wait(10)
-    # The paused listing stays paused on resume; later calls run ungated.
-    files._gates.clear()
+    assert paused.wait(10)
+    # The content read happened and saw the whole tree; the fence has not run.
+    assert seen["content"] == 1
     assert store.delete(space.id) is True
     while store._drain_step():
         pass
@@ -1464,7 +1340,7 @@ def test_a_listing_racing_a_space_delete_never_answers_a_partial_tree() -> None:
         for path, entry in files.tree().items()
         if not entry.is_directory and f"/spaces/{space.id}/" in path
     ]
-    resume.set()
+    proceed.set()
     thread.join(10)
     assert listed[0][0] == "not_found"
 

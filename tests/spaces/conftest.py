@@ -508,6 +508,20 @@ def spaces(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[Fixture]:
 # matrix at the layer each scenario actually tests.
 _VOLUME_STORE_TEST_FILES = frozenset({"test_space_changes.py", "test_space_user_folders.py"})
 
+# Inside those files, cases whose logic the backend cannot change — cursor
+# arithmetic and sequence rules — stay on the local store alone.
+_LOCAL_ONLY_CASES = frozenset(
+    {
+        "test_without_a_cursor_the_answer_is_a_resync_with_a_cursor",
+        "test_reads_leave_nothing_to_read",
+        "test_a_refused_write_is_not_a_change_but_the_sequence_still_answers",
+        "test_a_reader_far_behind_is_told_to_resync",
+        "test_a_cursor_from_another_space_is_answered_with_resync",
+        "test_malformed_numeric_cursor_parts_are_answered_with_resync",
+        "test_a_cursor_ahead_of_the_sequence_end_is_answered_with_resync",
+    }
+)
+
 
 def _selected_volume_store(item: pytest.Item) -> bool:
     """Whether the case's own parameters selected the volume store.
@@ -525,7 +539,11 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
     kept = [
         item
         for item in items
-        if not _selected_volume_store(item) or Path(item.fspath).name in _VOLUME_STORE_TEST_FILES
+        if not _selected_volume_store(item)
+        or (
+            Path(item.fspath).name in _VOLUME_STORE_TEST_FILES
+            and getattr(item, "originalname", item.name) not in _LOCAL_ONLY_CASES
+        )
     ]
     deselected = [item for item in items if item not in kept]
     if deselected:

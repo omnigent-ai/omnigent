@@ -394,6 +394,32 @@ def test_the_space_store_serving_predicate_counts_no_io_while_spaces_are_off(
     store.create("alice@example.com", "Third")
     assert any("/.trash/" in call for call in files.calls)
     assert "drain_trash_note" in opened
+    # On: a whole-space delete's cleanup completes with the flag; off: the
+    # deletion still commits, only its cleanup waits.
+    doomed = store.create("alice@example.com", "Doomed")
+    doomed_files = store.space_files(doomed.id)
+    doomed_files.mkdirs("data")
+    doomed_files.create_json("data/y.json", {"n": 1})
+    assert store.delete(doomed.id) is True
+    while store._drain_step():
+        pass
+    assert not [
+        path
+        for path, entry in files.tree().items()
+        if not entry.is_directory and f"/spaces/{doomed.id}/" in path
+    ]
+    serving["on"] = False
+    waiting = store.create("alice@example.com", "Waiting")
+    waiting_files = store.space_files(waiting.id)
+    waiting_files.mkdirs("data")
+    waiting_files.create_json("data/z.json", {"n": 1})
+    assert store.delete(waiting.id) is True
+    assert store.get(waiting.id) is None
+    assert [
+        path
+        for path, entry in files.tree().items()
+        if not entry.is_directory and f"/spaces/{waiting.id}/" in path
+    ]
 
 
 def test_the_deploy_app_binds_one_serving_predicate(

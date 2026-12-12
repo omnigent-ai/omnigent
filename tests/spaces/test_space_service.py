@@ -3061,6 +3061,15 @@ def test_deleting_a_referenced_record_reads_only_the_records_that_name_it(
             return _original(self, path, *args, **kwargs)
 
         monkeypatch.setattr(HookedFiles, name, counting)
+    # The native batch forwarders run beside the per-path methods, so their
+    # work is recorded too: each batched path counts as one read or listing.
+    listed_original = HookedFiles.list_paths_batch
+
+    def counting_listed_batch(self, paths, *args, **kwargs):  # type: ignore[no-untyped-def]
+        listed.extend(paths)
+        return listed_original(self, paths, *args, **kwargs)
+
+    monkeypatch.setattr(HookedFiles, "list_paths_batch", counting_listed_batch)
 
     rpc(service, app, "delete", id="quiet", if_version=quiet["version"], operation_id="d-q")
 
@@ -3077,6 +3086,13 @@ def test_deleting_a_referenced_record_reads_only_the_records_that_name_it(
         return original_read(self, path, *args, **kwargs)
 
     monkeypatch.setattr(HookedFiles, "read_json", counting_read)
+    read_original = HookedFiles.read_json_batch
+
+    def counting_read_batch(self, paths, *args, **kwargs):  # type: ignore[no-untyped-def]
+        read.extend(paths)
+        return read_original(self, paths, *args, **kwargs)
+
+    monkeypatch.setattr(HookedFiles, "read_json_batch", counting_read_batch)
     listed.clear()
     with pytest.raises(CapacityExceeded):
         rpc(service, app, "delete", id="busy", if_version=busy["version"], operation_id="d-b")

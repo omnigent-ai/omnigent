@@ -489,7 +489,9 @@ def test_space_ids_follow_the_store_contract(value: object, valid: bool) -> None
     assert is_space_id(value) is valid
 
 
-def test_delete_tree_removes_a_file_or_a_directory_at_once(store: SpaceStore) -> None:
+def test_delete_tree_removes_a_file_or_a_directory_at_once(
+    case: SpaceStoreCase, store: SpaceStore
+) -> None:
     files = store.space_files(store.create(ALICE, "Board").id)
     assert files.supports_delete
     files.mkdirs("data/cards/c1")
@@ -504,6 +506,28 @@ def test_delete_tree_removes_a_file_or_a_directory_at_once(store: SpaceStore) ->
     files.mkdirs("data/cards/c1")
     files.create_json("data/cards/c1/00000001.json", {"n": 2})
     assert files.read_json("data/cards/c1/00000001.json") == {"n": 2}
+    # A deleted directory leaves the path free for a file, and that file
+    # then excludes a directory at the same logical path — whichever
+    # physical representation either kind uses — so one logical path
+    # never holds both, and deleting it removes exactly that kind.
+    files.delete_tree("data/cards/c1")
+    case.drain_to_completion()
+    files.create_json("data/cards/c1", {"kind": "file"})
+    with pytest.raises(InvalidInput, match="in the way"):
+        files.mkdirs("data/cards/c1")
+    files.delete_tree("data/cards/c1")
+    with pytest.raises(NotFound):
+        files.read_json("data/cards/c1")
+    # The reverse: a directory excludes a file at its logical path, and a
+    # successful deletion of either kind leaves the exact path unreadable.
+    files.mkdirs("data/cards/c1")
+    with pytest.raises(Conflict, match="already exists"):
+        files.create_json("data/cards/c1", {"kind": "file"})
+    files.delete_tree("data/cards/c1")
+    with pytest.raises(NotFound):
+        files.read_json("data/cards/c1")
+    with pytest.raises(NotFound):
+        files.list_paths("data/cards/c1")
 
 
 def test_delete_tree_detaches_at_once_and_removes_files_a_step_at_a_time(
@@ -914,15 +938,3 @@ def test_batch_reads_forward_through_a_prefix(store: SpaceStore) -> None:
     results = scoped.read_json_batch(["../escape.json", "data/cards/one.json"])
     assert isinstance(results[0].error, InvalidInput)
     assert results[1].value == {"n": 1}
-
-
-def test_a_volume_store_constructed_without_maintenance_does_no_io_until_written() -> None:
-    store, files, _ = make_volume_space_store(maintain=False)
-    assert files.calls == []
-    kept = store.user_files("alice")
-    kept.mkdirs("shelf/pins")
-    kept.create_json("shelf/pins/all.json", {"items": []})
-    # A deletion notes its cleanup but drains nothing without maintenance.
-    store.delete_user_files("alice")
-    written = [path for path in files.tree() if path.endswith("all.json")]
-    assert written, "the scope's files must still be there, undrained"
