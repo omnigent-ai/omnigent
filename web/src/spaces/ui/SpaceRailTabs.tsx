@@ -379,15 +379,12 @@ export interface SpaceRailSelection {
   onRequestSelect: (key: string) => boolean;
 }
 
-/** Whether a pending request for `key` in `conversationId` asks for `fullScreen` to be that. */
-function requestedFullScreen(conversationId: string, key: string, fullScreen = true): boolean {
+/** The pending request for tab `key` in `conversationId`, or null. */
+function pendingRequestFor(conversationId: string, key: string): SpaceRailRequest | null {
   const requested = useSpaceRailRequest.getState().requested;
-  return (
-    requested !== null &&
-    requested.conversationId === conversationId &&
-    requested.key === key &&
-    requested.maximize === fullScreen
-  );
+  return requested !== null && requested.conversationId === conversationId && requested.key === key
+    ? requested
+    : null;
 }
 
 /** Whether a request for any tab of `conversationId` is still pending. */
@@ -832,6 +829,8 @@ export function useSpaceRailTabState(
     spaceId: string;
     maximized: boolean;
   } | null>(null);
+  // The request whose full screen change has been seen. Its change isn't a toggle; any later one is.
+  const consumedRequestRef = useRef<SpaceRailRequest | null>(null);
   useEffect(() => {
     if (!routed || mobile || !showing || railSpaceId === null) {
       observedDesktopModeRef.current = null;
@@ -842,10 +841,15 @@ export function useSpaceRailTabState(
       prev !== null &&
       prev.conversationId === conversationId &&
       prev.spaceId === railSpaceId &&
-      prev.maximized !== maximized &&
-      !requestedFullScreen(conversationId, spaceRailKey(railSpaceId), maximized)
+      prev.maximized !== maximized
     ) {
-      rememberSpaceFullScreenInSession(conversationId, railSpaceId, maximized);
+      const request = pendingRequestFor(conversationId, spaceRailKey(railSpaceId));
+      const asked =
+        request !== null &&
+        request.maximize === maximized &&
+        consumedRequestRef.current !== request;
+      if (!asked) rememberSpaceFullScreenInSession(conversationId, railSpaceId, maximized);
+      if (request !== null) consumedRequestRef.current = request;
     }
     observedDesktopModeRef.current = { conversationId, spaceId: railSpaceId, maximized };
   }, [routed, mobile, showing, conversationId, railSpaceId, maximized]);

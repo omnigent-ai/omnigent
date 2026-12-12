@@ -147,20 +147,34 @@ export function setFullScreenSpace(spaceId: string | null): void {
     useSpaceRailRequest.setState({ fullScreenSpaceId: spaceId });
 }
 
+type ModesChange = (modes: SpaceFullScreenModes) => SpaceFullScreenModes;
+
+/**
+ * This tab's changes that storage has not accepted, in order. They are replayed over what storage
+ * holds, so a refused write isn't lost by the next change.
+ */
+let unsavedChanges: ModesChange[] = [];
+
+function replayUnsavedChanges(base: SpaceFullScreenModes): SpaceFullScreenModes {
+  return unsavedChanges.reduce((modes, unsaved) => unsaved(modes), base);
+}
+
 /**
  * Applies one change to the remembered modes as storage holds them now, so another tab's write
  * since this tab last looked is kept. If storage can't be read, this tab's own copy is the base.
  */
-function changeRememberedModes(
-  change: (modes: SpaceFullScreenModes) => SpaceFullScreenModes,
-): void {
+function changeRememberedModes(change: ModesChange): void {
+  const stored = readSpaceFullScreenModes();
   const state = useSpaceRailRequest.getState();
-  const current = readSpaceFullScreenModes() ?? {
-    spaces: state.fullScreenBySpace,
-    sessionSpaces: state.fullScreenBySessionSpace,
-  };
-  const next = change(current);
-  if (next !== current) writeSpaceFullScreenModes(next);
+  const base: SpaceFullScreenModes =
+    stored === null
+      ? { spaces: state.fullScreenBySpace, sessionSpaces: state.fullScreenBySessionSpace }
+      : replayUnsavedChanges(stored);
+  const next = change(base);
+  const needsWrite = stored === null ? next !== base : next !== stored;
+  const written = needsWrite ? writeSpaceFullScreenModes(next) : true;
+  if (written) unsavedChanges = [];
+  else if (next !== base) unsavedChanges = [...unsavedChanges, change];
   useSpaceRailRequest.setState({
     fullScreenBySpace: next.spaces,
     fullScreenBySessionSpace: next.sessionSpaces,
@@ -198,10 +212,7 @@ function withSessionSpaceMode(
   };
 }
 
-/**
- * Remembers a viewer's desktop full-screen choice for `spaceId` on its own, which every session
- * then opens with, and in `sessionId`'s side panel.
- */
+/** Records the space-wide mode and this session's panel mode for `spaceId`. */
 export function rememberSpaceFullScreenInSession(
   sessionId: string,
   spaceId: string,
@@ -228,9 +239,10 @@ if (typeof window !== "undefined") {
     if (event.key !== null && event.key !== SPACE_FULL_SCREEN_STORAGE_KEY) return;
     const stored = readSpaceFullScreenModes();
     if (stored === null) return;
+    const modes = replayUnsavedChanges(stored);
     useSpaceRailRequest.setState({
-      fullScreenBySpace: stored.spaces,
-      fullScreenBySessionSpace: stored.sessionSpaces,
+      fullScreenBySpace: modes.spaces,
+      fullScreenBySessionSpace: modes.sessionSpaces,
     });
   });
 }
@@ -465,5 +477,6 @@ export function resetSpaceRailRequests(): void {
     handoffCover: null,
     opening: null,
   });
+  unsavedChanges = [];
   writeSpaceFullScreenModes(emptySpaceFullScreenModes());
 }

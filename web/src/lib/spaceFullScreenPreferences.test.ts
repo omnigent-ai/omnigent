@@ -27,11 +27,15 @@ function storeOneSpace() {
 }
 
 describe("rememberMostRecent", () => {
-  it("makes the written key the most recent and keeps the others", () => {
+  it("makes the written key the most recent and keeps the others, numeric-looking keys included", () => {
     const first = rememberMostRecent(new Map([["a", true]]), "b", false, 10);
     const second = rememberMostRecent(first, "a", false, 10);
     expect([...second.keys()]).toEqual(["b", "a"]);
     expect(second.get("a")).toBe(false);
+
+    // A Map keeps write order, where an object would put numeric-looking keys first.
+    const numeric = rememberMostRecent(new Map([["2", true]]), "1", false, 10);
+    expect([...numeric.keys()]).toEqual(["2", "1"]);
   });
 
   it("drops the least recent keys past the limit, and leaves the map it was given alone", () => {
@@ -42,11 +46,6 @@ describe("rememberMostRecent", () => {
     const next = rememberMostRecent(original, "c", true, 2);
     expect([...next.keys()]).toEqual(["b", "c"]);
     expect([...original.keys()]).toEqual(["a", "b"]);
-  });
-
-  it("keeps integer-looking keys in write order, since it uses a Map", () => {
-    const next = rememberMostRecent(new Map([["2", true]]), "1", false, 10);
-    expect([...next.keys()]).toEqual(["2", "1"]);
   });
 });
 
@@ -177,7 +176,7 @@ describe("reading and writing the remembered modes", () => {
     ).toBe(true);
   });
 
-  it("writes no more than the session-space limit, keeping the most recent", () => {
+  it("writes no more than either limit, keeping the most recent entries of each list", () => {
     const modes = emptySpaceFullScreenModes();
     for (let index = 0; index < MAX_REMEMBERED_SESSION_SPACES + 3; index += 1) {
       modes.sessionSpaces.set(sessionSpaceKey(`conv_${index}`, "space-a"), {
@@ -186,6 +185,9 @@ describe("reading and writing the remembered modes", () => {
         fullScreen: true,
       });
     }
+    for (let index = 0; index < MAX_REMEMBERED_SPACES + 1; index += 1) {
+      modes.spaces.set(`space-${index}`, true);
+    }
 
     writeSpaceFullScreenModes(modes);
 
@@ -193,17 +195,9 @@ describe("reading and writing the remembered modes", () => {
     expect(stored.sessionSpaces).toHaveLength(MAX_REMEMBERED_SESSION_SPACES);
     expect(stored.sessionSpaces.at(-1).session).toBe(`conv_${MAX_REMEMBERED_SESSION_SPACES + 2}`);
     expect(stored.sessionSpaces[0].session).toBe("conv_3");
-  });
-
-  it("writes no more than the space limit", () => {
-    const modes = emptySpaceFullScreenModes();
-    for (let index = 0; index < MAX_REMEMBERED_SPACES + 1; index += 1) {
-      modes.spaces.set(`space-${index}`, true);
-    }
-
-    writeSpaceFullScreenModes(modes);
-
-    expect(readSpaceFullScreenModes()?.spaces.size).toBe(MAX_REMEMBERED_SPACES);
+    expect(stored.spaces).toHaveLength(MAX_REMEMBERED_SPACES);
+    expect(stored.spaces.at(-1).space).toBe(`space-${MAX_REMEMBERED_SPACES}`);
+    expect(stored.spaces[0].space).toBe("space-1");
   });
 });
 

@@ -1,7 +1,7 @@
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { type ReactNode, useEffect, useState } from "react";
 import { createPortal } from "react-dom";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
 import { SERVER_INFO_OFFLINE_FALLBACK } from "@/lib/bootCapabilities";
 import { sessionSpaceKey } from "@/lib/spaceFullScreenPreferences";
@@ -55,6 +55,26 @@ import { conversationRegistry } from "@/store/conversationRegistry";
 import { resetSpaceStarts } from "./useAdoptStartedSpaceSession";
 import type * as SpaceSessionModule from "@/spaces/host/spaceSession";
 import type * as SpaceApiModule from "@/spaces/api/spaceApi";
+import type * as IdentityModule from "@/lib/identity";
+
+// Fetch-level stand-in for the session's spaces list. A test sets `answer` to take those requests;
+// every other request, and the list when `answer` is unset, goes through the real fetch.
+const sessionSpacesFetch = vi.hoisted(() => ({
+  answer: null as null | ((url: string) => Promise<Response>),
+}));
+vi.mock("@/lib/identity", async (importOriginal) => {
+  const actual = await importOriginal<typeof IdentityModule>();
+  return {
+    ...actual,
+    authenticatedFetch: (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (sessionSpacesFetch.answer !== null && url.includes("/sessions/")) {
+        return sessionSpacesFetch.answer(url);
+      }
+      return actual.authenticatedFetch(input, init);
+    },
+  };
+});
 
 vi.mock("@/spaces/api/spaceApi", async (importOriginal) => ({
   ...(await importOriginal<typeof SpaceApiModule>()),
@@ -633,6 +653,24 @@ describe("space tabs in a session's side panel", () => {
     expect(useSpaceRailRequest.getState().fullScreenBySpace.get("2")).toBe(false);
   });
 
+  it("records a re-entry made while the request that opened the space is still pending", async () => {
+    renderWithSpaces(<Rail conversationId="conv_1" />, { path: "/c/conv_1?space=2" });
+    await waitFor(() => expect(screen.getByLabelText("full screen")).toHaveTextContent("yes"));
+    // The URL's request has been satisfied, and is still pending for its grace period.
+    expect(useSpaceRailRequest.getState().requested).not.toBeNull();
+
+    act(() => exitSpaceRailFullScreen("conv_1"));
+    await waitFor(() => expect(screen.getByLabelText("full screen")).toHaveTextContent("no"));
+    expect(useSpaceRailRequest.getState().fullScreenBySpace.get("2")).toBe(false);
+
+    fireEvent.click(screen.getByRole("button", { name: "Toggle panel full screen" }));
+    await waitFor(() => expect(screen.getByLabelText("full screen")).toHaveTextContent("yes"));
+    expect(useSpaceRailRequest.getState().fullScreenBySpace.get("2")).toBe(true);
+    expect(
+      useSpaceRailRequest.getState().fullScreenBySessionSpace.get(sessionSpaceKey("conv_1", "2")),
+    ).toMatchObject({ fullScreen: true });
+  });
+
   it("opens a session with its space in the mode that session remembers, and remembers each toggle per session", async () => {
     // The same space, last viewed full screen in conv_1 and docked in conv_2.
     const first = renderWithSpaces(<Rail conversationId="conv_1" />, { path: "/c/conv_1" });
@@ -678,13 +716,29 @@ describe("space tabs in a session's side panel", () => {
   it("applies a session's remembered mode once its spaces load after a failed first load", async () => {
     rememberSpaceFullScreenInSession("conv_2", "1", true);
     saveSessionWorkspaceState("conv_2", { selectedSpaceKey: "space:1" });
-    vi.mocked(getSessionSpaces).mockRejectedValueOnce(new Error("Spaces are unavailable."));
+    // The real list request runs; the server fails it first, then answers once it is back.
+    const actual = await vi.importActual<typeof SpaceApiModule>("@/spaces/api/spaceApi");
+    vi.mocked(getSessionSpaces).mockImplementation(actual.getSessionSpaces);
+    let serverBack = false;
+    sessionSpacesFetch.answer = async () =>
+      serverBack
+        ? new Response(JSON.stringify({ items: [BOARD] }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          })
+        : new Response(JSON.stringify({ message: "Spaces are unavailable." }), {
+            status: 500,
+            headers: { "Content-Type": "application/json" },
+          });
+    onTestFinished(() => {
+      sessionSpacesFetch.answer = null;
+    });
 
     const { queryClient } = renderWithSpaces(<Rail conversationId="conv_2" initiallyShowing />, {
       path: "/c/conv_2",
     });
-    // The first load has failed, and the panel has shown that: no tab yet, and the remembered mode
-    // is still to be applied.
+    // The first load failed and the panel has shown that: no tab yet, and the remembered mode is
+    // still to be applied.
     await waitFor(() =>
       expect(queryClient.getQueryState(sessionSpacesKey("conv_2"))?.status).toBe("error"),
     );
@@ -692,6 +746,7 @@ describe("space tabs in a session's side panel", () => {
     expect(screen.getByLabelText("full screen")).toHaveTextContent("no");
 
     // The next load of the session's spaces succeeds, and the remembered full screen applies.
+    serverBack = true;
     await act(async () => {
       await queryClient.invalidateQueries({ queryKey: sessionSpacesKey("conv_2") });
     });
@@ -1698,7 +1753,7 @@ describe("the space beside New session", () => {
       expect(screen.queryByTestId("space-new-session-panel")).toBeNull();
     });
 
-    it("leaves the sidebar as it was through creating the session from an in-app open", async () => {
+    it("keeps the space's panel over the session it creates, whose pages carry no navigation state", async () => {
       vi.mocked(getSpace).mockResolvedValue(BOARD);
       function Shell() {
         const location = useLocation();

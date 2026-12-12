@@ -151,6 +151,47 @@ describe("remembered full-screen modes", () => {
     expect(tab.spaceOpensFullScreen("space-a")).toBe(false);
     expect(tab.sessionSpaceOpensFullScreen("conv_1", "space-b")).toBe(true);
   });
+  it("keeps every choice in memory when storage can't be read, and writes them once it can", async () => {
+    const getItem = vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
+      throw new Error("storage blocked");
+    });
+    const tab = await openTab();
+
+    tab.rememberSpaceFullScreen("space-a", false);
+    tab.rememberSpaceFullScreenInSession("conv_1", "space-b", true);
+
+    expect(tab.spaceOpensFullScreen("space-a")).toBe(false);
+    expect(tab.sessionSpaceOpensFullScreen("conv_1", "space-b")).toBe(true);
+    // Storage that accepts writes again gets the whole of this tab's copy.
+    getItem.mockRestore();
+    const stored = await reloadRememberedModes();
+    expect(stored.fullScreenBySpace.get("space-a")).toBe(false);
+    expect(
+      stored.fullScreenBySessionSpace.get(sessionSpaceKey("conv_1", "space-b"))?.fullScreen,
+    ).toBe(true);
+  });
+
+  it("keeps choices storage refused to write, and writes them with the next change it accepts", async () => {
+    const setItem = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new Error("quota exceeded");
+    });
+    const tab = await openTab();
+
+    // Storage reads fine but refuses writes, so the second change must not drop the first.
+    tab.rememberSpaceFullScreen("space-a", false);
+    tab.rememberSpaceFullScreen("space-b", true);
+
+    expect(tab.spaceOpensFullScreen("space-a")).toBe(false);
+    expect(tab.spaceOpensFullScreen("space-b")).toBe(true);
+    expect(localStorage.getItem(SPACE_FULL_SCREEN_STORAGE_KEY)).toBeNull();
+
+    setItem.mockRestore();
+    tab.rememberSpaceFullScreen("space-c", true);
+    const stored = await reloadRememberedModes();
+    expect(stored.fullScreenBySpace.get("space-a")).toBe(false);
+    expect(stored.fullScreenBySpace.get("space-b")).toBe(true);
+    expect(stored.fullScreenBySpace.get("space-c")).toBe(true);
+  });
 });
 
 describe("space rail requests", () => {

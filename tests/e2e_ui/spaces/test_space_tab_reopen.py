@@ -164,8 +164,7 @@ def test_a_full_screen_space_survives_crossing_the_phone_breakpoint(
 
 def test_space_full_screen_mode_memory_and_sidebar_rules(page: Page, spaces_server: str) -> None:
     """Full screen never changes the left sidebar. A space opened from the Spaces list or a space
-    link uses the mode last chosen for that space (default full screen), and a session's panel
-    uses that session's own mode for the space (default docked)."""
+    link uses the mode last chosen for that space (default full screen)."""
     base = spaces_server
     name = _unique_name()
     space_id, session_id = space_with_session(base, name)
