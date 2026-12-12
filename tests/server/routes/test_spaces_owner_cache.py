@@ -931,3 +931,31 @@ async def test_a_cache_from_before_a_flag_off_period_is_not_served_after_it_is_o
         )
 
     assert fetched.json()["result"]["value"] == {"title": "v2"}
+
+
+def test_losing_the_space_while_the_viewer_is_authenticated_closes_the_socket_with_4409(
+    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.server import spaces as spaces_routes
+
+    owner = _Ownership(True)
+    original = spaces_routes.workspace_registration
+
+    current: dict[str, str] = {}
+
+    def lose_ownership_meanwhile(raw):  # type: ignore[no-untyped-def]
+        if "space" in current:
+            owner.notify_lost(current.pop("space"))
+        return original(raw)
+
+    monkeypatch.setattr(spaces_routes, "workspace_registration", lose_ownership_meanwhile)
+    with _client_for(
+        stores, tmp_path, features="spaces,space_owner_cache", ownership=owner
+    ) as client:
+        space = _published_sync(client)
+        current["space"] = space["id"]
+        with pytest.raises(WebSocketDisconnect) as closed:
+            with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as socket:
+                socket.receive_json()
+
+    assert closed.value.code == 4409

@@ -837,6 +837,7 @@ class SpaceService:
         cache: SpaceCache | None = None,
         publish: Callable[[str, str, dict, str], None] | None = None,
         denied: Callable[[str], None] | None = None,
+        memoize_access: bool = False,
     ) -> None:
         """
         :param store: Where spaces are kept.
@@ -857,6 +858,7 @@ class SpaceService:
         self.sessions = sessions
         self._display_names = display_names
         self._cache = cache
+        self._memoize_access = memoize_access
         self._change_publisher = publish
         self._denied = denied
         self._salts: dict[str, str] = {}
@@ -866,7 +868,7 @@ class SpaceService:
     def _resolve(self, app_id: Any) -> tuple[Space, SpacePermissions]:
         if not is_space_id(app_id):
             raise NotFound("Space not found")
-        if self._cache is not None:
+        if self._cache is not None or self._memoize_access:
             # One service may answer several calls of one request; the viewer's access is
             # resolved once for the space rather than once per call.
             memo: dict[str, tuple[Space, SpacePermissions]] = self.__dict__.setdefault(

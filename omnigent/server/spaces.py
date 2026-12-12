@@ -1302,23 +1302,25 @@ def create_spaces_router(
         if not (spaces_enabled(state) and space_owner_cache_enabled(state)):
             await websocket.close(code=4404)
             return
-        if ownership.owns(app_id) is False:
-            await websocket.close(code=CLOSE_MOVED, reason=_routing_key(app_id))
-            return
         user_id = auth_provider.get_user_id(websocket) if auth_provider is not None else None
         if auth_provider is not None and user_id is None:
             await websocket.close(code=1008)
             return
-        try:
-            viewer = await asyncio.to_thread(_viewer, user_id or RESERVED_USER_LOCAL)
-        except OmnigentError:
-            await websocket.close(code=4403)
-            return
-        subscriber = hub.subscribe(app_id, viewer.user_id)
+        # Registered before the next await and before the final ownership check, so a loss
+        # during authentication finds this socket and closes it.
+        subscriber = hub.subscribe(app_id, user_id or RESERVED_USER_LOCAL)
         if subscriber is None:
             await websocket.close(code=CLOSE_TOO_MANY)
             return
         try:
+            if ownership.owns(app_id) is False:
+                await websocket.close(code=CLOSE_MOVED, reason=_routing_key(app_id))
+                return
+            try:
+                viewer = await asyncio.to_thread(_viewer, user_id or RESERVED_USER_LOCAL)
+            except OmnigentError:
+                await websocket.close(code=4403)
+                return
             await _serve_space_updates(websocket, app_id, viewer, subscriber)
         finally:
             hub.unsubscribe(subscriber)
@@ -1327,6 +1329,9 @@ def create_spaces_router(
         """Waits out the space's grace period, then returns the cache to read through."""
         while True:
             decision = _decide(True, app_id)
+            if decision.routing_key is not None:
+                # Another process owns the space now; this socket must reconnect there.
+                raise _Close(CLOSE_MOVED)
             if decision.catch_up is not None:
                 if await asyncio.to_thread(decision.catch_up, app_id):
                     return decision.cache
@@ -1354,7 +1359,13 @@ def create_spaces_router(
         def load() -> tuple[dict[str, Any], int]:
             seq = hub.current_seq(app_id)
             service = SpaceService(
-                space_store, space_access, viewer, None, _display_names, cache=cache
+                space_store,
+                space_access,
+                viewer,
+                None,
+                _display_names,
+                cache=cache,
+                memoize_access=True,
             )
             answers: dict[str, list[dict[str, Any]]] = {}
             errors: dict[str, str] = {}

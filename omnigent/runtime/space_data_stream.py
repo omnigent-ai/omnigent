@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
-from collections import deque
+from collections import OrderedDict, deque
 from dataclasses import dataclass, field
 from typing import Any, Final
 
@@ -25,6 +25,7 @@ __all__ = [
     "CLOSE_TOO_MANY",
     "FANOUT_CHUNK",
     "MAX_QUEUED_EVENTS",
+    "MAX_RING_SPACES",
     "MAX_SUBSCRIPTIONS_PER_VIEWER",
     "RING_SIZE",
     "SpaceUpdateHub",
@@ -39,6 +40,8 @@ MAX_SUBSCRIPTIONS_PER_VIEWER: Final = 64
 MAX_QUEUED_EVENTS: Final = 1024
 # Recent changes kept per space for catch-up. A joiner older than these gets its own snapshot.
 RING_SIZE: Final = 1024
+# Spaces that keep a ring at once. Each ring holds up to RING_SIZE changes.
+MAX_RING_SPACES: Final = 256
 # Sockets served per loop turn when fanning a change out.
 FANOUT_CHUNK: Final = 64
 
@@ -74,7 +77,9 @@ class SpaceUpdateHub:
         self._by_space: dict[str, set[Subscriber]] = {}
         self._by_user: dict[tuple[str, str], set[Subscriber]] = {}
         self._per_user: dict[str, int] = {}
-        self._rings: dict[str, deque[dict[str, Any]]] = {}
+        # Rings for the most recently published spaces; a space past the cap has none, and its
+        # joiners take their own snapshot.
+        self._rings: OrderedDict[str, deque[dict[str, Any]]] = OrderedDict()
         self._highs: dict[str, int] = {}
 
     # -- threads --------------------------------------------------------------------------
@@ -163,7 +168,14 @@ class SpaceUpdateHub:
         ]
 
     def _start_fanout(self, space_id: str, event: dict[str, Any]) -> None:
-        ring = self._rings.setdefault(space_id, deque(maxlen=self._ring_size))
+        ring = self._rings.get(space_id)
+        if ring is None:
+            ring = self._rings[space_id] = deque(maxlen=self._ring_size)
+            if len(self._rings) > MAX_RING_SPACES:
+                evicted, _ring = self._rings.popitem(last=False)
+                self._highs.pop(evicted, None)
+        else:
+            self._rings.move_to_end(space_id)
         ring.append(event)
         self._highs[space_id] = max(self._highs.get(space_id, 0), event["seq"])
         if event["scope"] == "shared":
