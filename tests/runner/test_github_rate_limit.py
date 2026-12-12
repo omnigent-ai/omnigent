@@ -211,17 +211,19 @@ def test_a_rate_limit_on_one_host_keeps_another_hosts_failing_sign_in(
     assert there["accounts_check"] == "failed"
 
     # Next, both hosts' checks are rate limited: a kept listing has this host's rejection,
-    # never the success it answered before; with none kept, there's nothing to bring back.
+    # never the success it answered before; with none kept, it's listed unchecked.
     clock[0] += github_resource._ACCOUNTS_FRESH_SECONDS + 1
     limited = "API rate limit exceeded for user."
     answers.extend([(1, _listing(host=limited, other=limited), ""), _UNAUTHORIZED])
     later = github_resource._reference_info("/root", _PR)
-    assert [account["state"] for account in later["accounts"]] == (["error"] if cached else [])
+    assert [account["state"] for account in later["accounts"]] == (["error"] if cached else [None])
     assert later["accounts_check"] == "failed"
-    # Keeping the answered host didn't renew the kept listing: it ages out on its first schedule.
+    # Keeping the answered host didn't renew the kept listing: it ages out on its first schedule,
+    # so no older state comes back, and the login is listed unchecked.
     clock[0] = github_resource._ACCOUNTS_LAST_GOOD_SECONDS + 1
     answers.extend([(1, _listing(host=limited, other=limited), ""), _UNAUTHORIZED])
-    assert github_resource._reference_info("/root", _PR)["accounts"] == []
+    aged = github_resource._reference_info("/root", _PR)["accounts"]
+    assert [account["state"] for account in aged] == [None]
 
 
 def _two_logins(octo: str | None = None, work: str | None = None) -> str:
@@ -262,6 +264,36 @@ def test_a_rate_limited_login_keeps_a_healthy_login_on_its_host_to_switch_to(
     assert states == {"work": "success", "octo": "success" if cache == "valid" else None}
     assert info["selected_account"] == "octo"
     assert info["accounts_check"] == "failed"
+
+
+@pytest.mark.parametrize("cached", [False, True], ids=["no-last-good", "last-good"])
+def test_a_listing_with_every_login_rate_limited_still_says_which_logins_there_are(
+    answers: list[tuple[int | None, str, str]], monkeypatch: pytest.MonkeyPatch, cached: bool
+) -> None:
+    monkeypatch.setattr(github_resource.shutil, "which", lambda _: "/bin/gh")
+    monkeypatch.setattr(github_resource, "_known_github_host", lambda _host: True)
+    monkeypatch.setattr(github_resource._config, "github_account_preference", lambda _k: None)
+    clock = [0.0]
+    monkeypatch.setattr(github_resource, "_accounts_clock", lambda: clock[0])
+    if cached:
+        answers.extend([(0, _two_logins(), ""), _UNAUTHORIZED])
+        github_resource._reference_info("/root", _PR)
+        clock[0] += github_resource._ACCOUNTS_FRESH_SECONDS + 1
+    # `octo` has since signed out; `work`, the only login left, is rate limited.
+    work = {"login": "work", "active": True, "host": _HOST, "state": "error"}
+    work["error"] = "API rate limit exceeded for user."
+    answers.extend([(1, json.dumps({"hosts": {_HOST: [work]}}), ""), _UNAUTHORIZED, _UNAUTHORIZED])
+
+    info = github_resource._reference_info("/root", _PR)
+    other = github_resource._reference_info("/root", _OTHER_PR)
+
+    # The listing still says who is signed in: `work` as it last checked, else unchecked,
+    # and never the signed-out `octo`.
+    states = {account["login"]: account["state"] for account in info["accounts"]}
+    assert states == {"work": "success" if cached else None}
+    assert info["accounts_check"] == "failed"
+    # Only this host's check went unanswered.
+    assert "accounts_check" not in other
 
 
 def test_a_failure_reports_only_its_own_answers_limit(
@@ -322,7 +354,7 @@ def _answer_by_command(
     return started
 
 
-def test_a_zero_exit_rate_limited_account_check_answers_nothing(
+def test_a_zero_exit_rate_limited_account_check_is_never_a_sign_out(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # `gh auth status --json` exits zero and names the limit in the account's error.
@@ -331,8 +363,11 @@ def test_a_zero_exit_rate_limited_account_check_answers_nothing(
 
     answer = github_resource._read_accounts("/root")
 
-    # No listing to keep, and no plain `gh auth status` turning the limit into a sign-out.
-    assert answer == github_resource._NO_ACCOUNTS
+    # No listing to keep: the login is listed unchecked, and no plain `gh auth status` turns
+    # the limit into a sign-out.
+    assert not answer.authenticated
+    assert [(a["login"], a["state"]) for a in answer.accounts] == [("octo", None)]
+    assert answer.unanswered_hosts == {_HOST}
     assert started == [["auth", "status", "--json", "hosts"]]
 
     # With the flag off, the check reads as a failing sign-in, as before.
@@ -391,7 +426,8 @@ def test_workspace_discovery_reports_the_limit_and_never_a_sign_out(
         ["auth", "status", "--json", "hosts"]
     ]
     assert info["rate_limited"]["kind"] == "primary"
-    assert info["accounts"] == []
+    assert [(a["login"], a["state"]) for a in info["accounts"]] == [("octo", None)]
+    assert info["accounts_check"] == "failed"
 
 
 def test_the_workspace_branchs_changed_files_and_diff_say_the_limit(

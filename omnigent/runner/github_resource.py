@@ -744,8 +744,6 @@ def _partly_answered(accounts: list[dict[str, Any]]) -> _AccountsAnswer:
         for account in accounts
         if _account_key(account) not in limited
     ]
-    if not answered:
-        return _last_good_unanswered() or _NO_ACCOUNTS
     last_good = _cached_accounts(_ACCOUNTS_LAST_GOOD_SECONDS)
     if last_good is not None:
         _keep_answered_accounts(answered, frozenset(limited))
