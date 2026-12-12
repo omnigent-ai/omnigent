@@ -12,10 +12,13 @@ migration that the branch edits, reporting only what the edit adds. Each migrati
 is judged on its own: a drop is staged only when the dropped name contains
 ``deprecated`` (renamed in an earlier migration, such as ``body_deprecated``) and the
 migration renames nothing into it, in Alembic operations or raw SQL; and recreating
-an index under a name the migration drops is an in-place change. Helper calls bind
-their parameters to the call's literals; a name the lint can't resolve, and a rename
-it can't read, leave the drop unstaged. Raw SQL whose text the lint can't read at all
-is reported as ``db-unchecked-sql``, since none of these rules can judge it. Whether the
+an index under a name the migration drops is an in-place change. The lint resolves
+only what it can be certain of and reports everything else: a name resolves when it is
+a literal, a parameter bound to one, or bound exactly once by a plain top-level
+assignment; a drop of any other name, a drop on a table the migration renames, and a
+drop next to a rename it can't read are unstaged. SQL it can't read (anything but a
+string, ``text()`` or ``DDL()`` of one, through ``.bindparams()``-style wrappers), a
+``DROP`` it can't classify, and an operation it can't name are ``db-unchecked-sql``. Whether the
 observation period has passed and no code still uses the object is left to review.
 
 Existing cases are grandfathered in ``db_schema_baseline.json``:
@@ -64,8 +67,10 @@ HINT = (
     "`# custom-lint: disable=<sub-rule> -- <reason>` on the line the finding names (the\n"
     "first line of the definition or statement), and explain it in the PR. After fixing\n"
     "a grandfathered case, remove it from dev/lint/db_schema_baseline.json. Never add\n"
-    "entries to it. For db-unchecked-sql, resolve the SQL to a constant, or suppress it\n"
-    "with a reason after confirming it drops, renames and creates nothing the rules cover."
+    "entries to it. The migration rules resolve only names and SQL they are sure of\n"
+    "(literals, single plain assignments, text()/DDL() of a string); write the name or\n"
+    "SQL that way. For db-unchecked-sql, do that, or suppress it with a reason after\n"
+    "confirming it drops, renames and creates nothing the rules cover."
 )
 BASELINE = Path(__file__).with_name("db_schema_baseline.json")
 MIGRATIONS_DIR = Path("omnigent/db/migrations/versions")
@@ -731,29 +736,82 @@ def _parse_migration(name: str, source: str) -> _Migration:
     return _Migration(name, ast.parse(source))
 
 
-def _module_strings(tree: ast.Module) -> dict[str, str | None]:
-    """Module-level names in assignment order, to resolve table and SQL constants.
+def _bindings(nodes: Iterable[ast.AST]) -> tuple[Counter[str], set[str]]:
+    """How many times each name is bound in the scope ``nodes`` belong to, and the
+    names that scope declares ``global`` or ``nonlocal``.
 
-    A name bound to a string (a literal, a ``+`` of constants, an f-string of them)
-    maps to it; a name any other module-level statement binds maps to None, so a
-    later non-literal assignment shadows an earlier literal one.
+    Bodies of nested functions, classes and lambdas are a different scope and are
+    skipped (their name, decorators and defaults bind here). Comprehension targets
+    are counted too, which can only make a name less resolvable.
     """
-    strings: dict[str, str | None] = {}
-    for node in tree.body:
-        targets: Sequence[ast.expr] = ()
+    counts: Counter[str] = Counter()
+    declared: set[str] = set()
+    stack: list[ast.AST] = list(nodes)
+    while stack:
+        node = stack.pop()
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+            counts[node.name] += 1
+            stack.extend(node.decorator_list)
+            if not isinstance(node, ast.ClassDef):
+                stack.extend(d for d in (*node.args.defaults, *node.args.kw_defaults) if d)
+            continue
+        if isinstance(node, ast.Lambda):
+            stack.extend(d for d in (*node.args.defaults, *node.args.kw_defaults) if d)
+            continue
+        if isinstance(node, ast.Global | ast.Nonlocal):
+            declared.update(node.names)
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store | ast.Del):
+            counts[node.id] += 1
+        elif isinstance(node, ast.ExceptHandler | ast.MatchAs | ast.MatchStar) and node.name:
+            counts[node.name] += 1
+        elif isinstance(node, ast.MatchMapping) and node.rest:
+            counts[node.rest] += 1
+        elif isinstance(node, ast.alias):
+            counts[(node.asname or node.name).split(".")[0]] += 1
+        stack.extend(ast.iter_child_nodes(node))
+    return counts, declared
+
+
+def _single_assignments(
+    statements: Sequence[ast.stmt], counts: Counter[str]
+) -> dict[str, ast.expr]:
+    """Names bound exactly once in their scope, by a plain ``name = value`` (or
+    ``name: T = value``) that is itself one of ``statements``, mapped to the value.
+
+    Only such a name can hold one known value wherever it is read; a name bound in a
+    branch, loop, ``try`` or ``with``, bound twice, or bound by anything else does not.
+    """
+    single: dict[str, ast.expr] = {}
+    for statement in statements:
+        target: ast.expr | None = None
         value: ast.expr | None = None
-        if isinstance(node, ast.Assign):
-            targets, value = node.targets, node.value
-        elif isinstance(node, ast.AnnAssign):
-            targets, value = [node.target], node.value
-        elif isinstance(node, ast.AugAssign):
-            targets = [node.target]
-        for target in targets:
-            for item in ast.walk(target):
-                if isinstance(item, ast.Name):
-                    single = item is target and isinstance(node, ast.Assign | ast.AnnAssign)
-                    single = single and len(targets) == 1
-                    strings[item.id] = _string(value, strings) if single else None
+        if isinstance(statement, ast.Assign) and len(statement.targets) == 1:
+            target, value = statement.targets[0], statement.value
+        elif isinstance(statement, ast.AnnAssign) and statement.value is not None:
+            target, value = statement.target, statement.value
+        if isinstance(target, ast.Name) and value is not None and counts[target.id] == 1:
+            single[target.id] = value
+    return single
+
+
+def _module_strings(tree: ast.Module) -> dict[str, str | None]:
+    """Module constants that resolve to one string, for table names and SQL.
+
+    A name resolves only when the module binds it exactly once, by a plain top-level
+    assignment of a string (a literal, a ``+`` of constants, an f-string of them), and
+    no function declares it ``global``. Every other module-level name maps to None.
+    """
+    counts, declared = _bindings(tree.body)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Global):
+            declared.update(node.names)
+    single = _single_assignments(tree.body, counts)
+    strings: dict[str, str | None] = dict.fromkeys(counts)
+    for node in tree.body:  # In order, so a constant may build on an earlier one.
+        if isinstance(node, ast.Assign | ast.AnnAssign):
+            target = node.targets[0] if isinstance(node, ast.Assign) else node.target
+            if isinstance(target, ast.Name) and target.id in single and target.id not in declared:
+                strings[target.id] = _string(single[target.id], strings)
     return strings
 
 
@@ -840,6 +898,12 @@ _SQL_DROP_COLUMN = re.compile(
     rf"CHECK|DEFAULT|NOT|PARTITION|EXPRESSION|IDENTITY|SYSTEM)\b)({_SQL_IDENTIFIER})",
     re.IGNORECASE,
 )
+# The name of an operation the walk can't follow: `getattr(op, name)(...)` with a
+# name it can't read, or `op` handed to a function it has no definition for.
+_DYNAMIC_OPERATION = "<dynamic operation>"
+# Builtins that look at `op` without running anything (`getattr(op, "x")` is followed
+# as the call it returns).
+_INSPECTING_BUILTINS = frozenset({"getattr", "hasattr", "isinstance"})
 # A table or column name the lint could not resolve. It never identifies an object:
 # operations on it record nothing, and a drop of it is reported.
 _UNRESOLVED = "?"
@@ -931,7 +995,31 @@ def _operations(migration: _Migration) -> list[_Op]:
     ) -> None:
         scope: dict[str, Any] = dict(visible)
         batches: dict[str, str] = {}
-        body(function.body, scope, batches, stack, dict(names))
+        # Every name the function binds is local throughout it, so it shadows the
+        # module and caller names from the start; only a name bound exactly once, by
+        # a plain top-level assignment, takes a value (when that assignment runs).
+        counts, declared = _bindings(function.body)
+        arguments = function.args
+        parameters = {
+            item.arg
+            for item in (
+                *arguments.posonlyargs,
+                *arguments.args,
+                *arguments.kwonlyargs,
+                arguments.vararg,
+                arguments.kwarg,
+            )
+            if item is not None
+        }
+        local = dict(names)
+        for name in (*counts, *declared):
+            local[name] = None
+        single = frozenset(
+            name
+            for name in _single_assignments(function.body, counts)
+            if name not in declared and name not in parameters
+        )
+        body(function.body, scope, batches, stack, local, single)
 
     def body(
         statements: list[ast.stmt],
@@ -939,9 +1027,10 @@ def _operations(migration: _Migration) -> list[_Op]:
         batches: dict[str, str],
         stack: tuple[str, ...],
         names: dict[str, str | None],
+        single: frozenset[str],
     ) -> None:
         for statement in statements:
-            visit(statement, statement, scope, batches, stack, names)
+            visit(statement, statement, scope, batches, stack, names, single)
 
     def visit(
         node: ast.AST,
@@ -950,6 +1039,7 @@ def _operations(migration: _Migration) -> list[_Op]:
         batches: dict[str, str],
         stack: tuple[str, ...],
         names: dict[str, str | None],
+        single: frozenset[str],
     ) -> None:
         if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
             # Defined here and followed only when called; it closes over this
@@ -960,7 +1050,7 @@ def _operations(migration: _Migration) -> list[_Op]:
             return
         if isinstance(node, ast.With | ast.AsyncWith):
             for item in node.items:
-                visit(item.context_expr, node, scope, batches, stack, names)
+                visit(item.context_expr, node, scope, batches, stack, names, single)
                 call = item.context_expr
                 if (
                     isinstance(call, ast.Call)
@@ -969,7 +1059,7 @@ def _operations(migration: _Migration) -> list[_Op]:
                 ):
                     table = _string(_argument(call, 0, "table_name"), names)
                     batches[item.optional_vars.id] = table or _UNRESOLVED
-            body(node.body, scope, batches, stack, names)
+            body(node.body, scope, batches, stack, names, single)
             return
         if isinstance(node, ast.For | ast.AsyncFor | ast.comprehension):
             for target in ast.walk(node.target):
@@ -985,24 +1075,40 @@ def _operations(migration: _Migration) -> list[_Op]:
                 batches,
                 stack,
                 names,
+                single,
             )
         depth[0] -= branching
         if isinstance(node, ast.Assign | ast.AnnAssign | ast.AugAssign):
-            # A local name that holds a literal (`tmp = f"{column}_int"`) resolves;
-            # any other assignment shadows what the name meant before.
+            # Only the one plain top-level assignment of a name (`tmp = f"{column}_int"`)
+            # gives it a value; every other binding leaves it unresolved.
             targets = node.targets if isinstance(node, ast.Assign) else [node.target]
             plain = isinstance(node, ast.Assign | ast.AnnAssign) and len(targets) == 1
             for target in targets:
                 for item in ast.walk(target):
                     if isinstance(item, ast.Name):
                         names[item.id] = (
-                            _string(node.value, names) if plain and item is target else None
+                            _string(node.value, names)
+                            if plain and item is target and item.id in single
+                            else None
                         )
             return
         if not isinstance(node, ast.Call):
             return
+
+        def handles_operations(item: ast.AST) -> bool:
+            return isinstance(item, ast.Name) and (item.id == "op" or item.id in batches)
+
         name = _call_name(node)
         if name is None:
+            func = node.func
+            if (  # getattr(op, <name the walk can't read>)(...)
+                isinstance(func, ast.Call)
+                and isinstance(func.func, ast.Name)
+                and func.func.id == "getattr"
+                and func.args
+                and handles_operations(func.args[0])
+            ):
+                found.append(_Op(_DYNAMIC_OPERATION, node, _UNRESOLVED, False, statement.lineno))
             return
         if isinstance(node.func, ast.Name) and name not in scope:
             name = aliases.get(name, name)
@@ -1031,6 +1137,12 @@ def _operations(migration: _Migration) -> list[_Op]:
             if definition is not None:
                 callee, environment, visible = definition
                 run(callee, (*stack, name), _bind(callee, node, names, environment), visible)
+            elif name not in _INSPECTING_BUILTINS and any(
+                handles_operations(item)
+                for item in (*node.args, *(keyword.value for keyword in node.keywords))
+            ):
+                # `op` handed to a function defined elsewhere, which the walk can't follow.
+                found.append(_Op(_DYNAMIC_OPERATION, node, _UNRESOLVED, False, statement.lineno))
 
     upgrade = module_functions.get("upgrade")
     if upgrade is not None:
@@ -1117,10 +1229,42 @@ def _resolved(*names: str) -> bool:
     return _UNRESOLVED not in names
 
 
+# Calls that return their SQL text unchanged for running: `text(...).bindparams(...)`.
+_SQL_TEXT_WRAPPERS = frozenset({"bindparams", "execution_options", "columns"})
+# SQLAlchemy statements built as expressions (`sa.update(t).where(...)`), which can't
+# drop or rename anything. Any other expression the check can't read is reported.
+_SQL_CONSTRUCTS = frozenset({"update", "insert", "delete", "select"})
+
+
+def _sql_argument(call: ast.Call) -> ast.AST | None:
+    """The SQL an ``execute``/``exec_driver_sql`` call runs: Alembic's ``sqltext=``,
+    SQLAlchemy's ``statement=``, or the first positional argument."""
+    for item in call.keywords:
+        if item.arg in ("sqltext", "statement"):
+            return item.value
+    return call.args[0] if call.args else None
+
+
 def _sql_text(node: ast.AST | None, strings: Mapping[str, str | None]) -> str | None:
-    """The SQL text a call runs: a string, a ``text("...")`` call, or an f-string."""
-    if isinstance(node, ast.Call) and _call_name(node) == "text" and node.args:
-        node = node.args[0]
+    """The SQL text a call runs, or None when the check can't read it.
+
+    Read: a resolvable string or f-string, ``text(...)`` or ``DDL(...)`` of one, and
+    those followed by ``.bindparams()``, ``.execution_options()`` or ``.columns()``.
+    """
+    while (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr in _SQL_TEXT_WRAPPERS
+    ):
+        node = node.func.value
+    if isinstance(node, ast.Call):
+        name = _call_name(node)
+        if name == "text":
+            node = _argument(node, 0, "text")
+        elif name == "DDL":
+            node = _argument(node, 0, "statement")
+        else:
+            return None
     if isinstance(node, ast.JoinedStr):
         parts: list[str] = []
         for value in node.values:
@@ -1134,6 +1278,62 @@ def _sql_text(node: ast.AST | None, strings: Mapping[str, str | None]) -> str | 
                 parts.append(" ? ")
         return "".join(parts)
     return _string(node, strings)
+
+
+def _is_core_construct(node: ast.AST | None) -> bool:
+    """Whether ``node`` is a SQLAlchemy statement expression (``sa.update(t)...``,
+    ``t.delete().where(...)``) rather than SQL text."""
+    while isinstance(node, ast.Call):
+        if _call_name(node) in _SQL_CONSTRUCTS:
+            return True
+        if not isinstance(node.func, ast.Attribute):
+            return False
+        node = node.func.value
+    return False
+
+
+_SQL_DROP_WORD = re.compile(r"\bDROP\s+(\w+)", re.IGNORECASE)
+# What may follow DROP and is either read by the rules above or drops no data.
+_SQL_DROP_KNOWN = frozenset(
+    {
+        "TABLE",
+        "COLUMN",
+        "INDEX",
+        "KEY",
+        "CONSTRAINT",
+        "DEFAULT",
+        "NOT",
+        "PRIMARY",
+        "FOREIGN",
+        "CHECK",
+        "IDENTITY",
+        "EXPRESSION",
+        "VIEW",
+        "TRIGGER",
+        "FUNCTION",
+        "PROCEDURE",
+        "SEQUENCE",
+        "TYPE",
+    }
+)
+# Inside `ALTER TABLE`, other words after DROP are a column name, except these.
+_SQL_ALTER_DROP_OTHER = frozenset({"PARTITION", "SUBPARTITION", "PERIOD", "SYSTEM"})
+
+
+def _sql_unclassified_drop(sql: str) -> bool:
+    """Whether the SQL drops something none of the rules can classify, such as
+    ``DROP TEMPORARY TABLE``, ``DROP SCHEMA`` or ``ALTER TABLE ... DROP PARTITION``."""
+    clean = _SQL_LITERALS.sub(" ", sql)
+    clauses = [match.span(2) for match in _SQL_ALTER_TABLE.finditer(clean)]
+    for match in _SQL_DROP_WORD.finditer(clean):
+        word = match.group(1).upper()
+        if word in _SQL_DROP_KNOWN:
+            continue
+        in_alter = any(start <= match.start() < end for start, end in clauses)
+        if in_alter and word not in _SQL_ALTER_DROP_OTHER:
+            continue  # `ALTER TABLE t DROP body`: a column drop the rules read.
+        return True
+    return False
 
 
 def _sql_name(identifier: str) -> str:
@@ -1184,10 +1384,12 @@ _SQL_CREATE_TABLE = re.compile(
 )
 
 
-def _sql_renames(sql: str) -> tuple[list[tuple[str, str]], bool]:
-    """Rename targets in the SQL, as ``(table, "")`` or ``(table, column)``, and whether
-    some ``RENAME``/``CHANGE`` could not be read (so no drop here counts as staged)."""
+def _sql_renames(sql: str) -> tuple[list[tuple[str, str]], set[str], bool]:
+    """Rename targets in the SQL, as ``(table, "")`` or ``(table, column)``; the tables a
+    table rename starts from; and whether some ``RENAME``/``CHANGE`` could not be read
+    (so no drop here counts as staged)."""
     targets: list[tuple[str, str]] = []
+    sources: set[str] = set()
     unreadable = False
     for statement in _SQL_LITERALS.sub(" ", sql).split(";"):
         if _SQL_OTHER_ALTER.match(statement):
@@ -1197,19 +1399,21 @@ def _sql_renames(sql: str) -> tuple[list[tuple[str, str]], bool]:
         for match in _SQL_RENAME_TABLE.finditer(statement):
             read += 1
             for pair in _SQL_RENAME_PAIR.finditer(match.group(1)):
+                sources.add(_sql_name(pair.group(1)))
                 targets.append((_sql_name(pair.group(2)), ""))
         for match in _SQL_ALTER_TABLE.finditer(statement):
             table, clause = _sql_name(match.group(1)), match.group(2)
             expected += len(_SQL_CHANGE_KEYWORD.findall(clause))
             for rename in _SQL_RENAME_TO.finditer(clause):
                 read += 1
+                sources.add(table)
                 targets.append((_sql_name(rename.group(1)), ""))
             for pattern in (_SQL_RENAME_COLUMN, _SQL_CHANGE_COLUMN):
                 for rename in pattern.finditer(clause):
                     read += 1
                     targets.append((table, _sql_name(rename.group(2))))
         unreadable = unreadable or read < expected
-    return targets, unreadable
+    return targets, sources, unreadable
 
 
 _SQL_DROP_CONSTRAINT = re.compile(
@@ -1328,36 +1532,45 @@ def _migration_findings(
     # one migration skips the observation period in either order.
     renamed_tables: set[str] = set()
     renamed_columns: set[tuple[str, str]] = set()
+    # Both ends of each table rename here: a drop on either can't be matched to an
+    # earlier column rename, so it is never staged.
+    table_rename_ends: set[str] = set()
     rename_unreadable = False
     # Tables this migration creates on every path, whose primary key it may still shape.
     created_tables: set[str] = set()
     for op in operations:
         if op.name == "rename_table":
+            old = _string(_argument(op.call, 0, "old_table_name"), op.names) or _UNRESOLVED
             new = _string(_argument(op.call, 1, "new_table_name"), op.names) or _UNRESOLVED
             renamed_tables.add(new)
+            table_rename_ends.update((old, new))
         elif op.name == "alter_column":
             renamed = _renamed_column(op)
             if renamed is not None:
                 renamed_columns.add((op.table, renamed[1]))
         elif op.name == "create_table" and not op.conditional and _resolved(op.table):
             created_tables.add(op.table)
+        elif op.name == _DYNAMIC_OPERATION:
+            rename_unreadable = True  # An operation the check can't name may rename.
         elif op.name in _SQL_CALLS:
-            statement = _argument(op.call, 0, "statement")
+            statement = _sql_argument(op.call)
             text = _sql_text(statement, op.names)
-            if text is None and _is_sql_text(statement):
+            if text is None and statement is not None and not _is_core_construct(statement):
                 rename_unreadable = True  # SQL the check can't read may rename anything.
             sql = text or ""
-            targets, unreadable = _sql_renames(sql)
+            targets, sources, unreadable = _sql_renames(sql)
             rename_unreadable = rename_unreadable or unreadable
+            table_rename_ends.update(sources)
             for table, column in targets:
                 if column:
                     renamed_columns.add((table, column))
                 else:
                     renamed_tables.add(table)
+                    table_rename_ends.add(table)
             if not op.conditional:
                 for match in _SQL_CREATE_TABLE.finditer(_SQL_LITERALS.sub(" ", sql)):
                     created_tables.add(_sql_name(match.group(1)))
-    rename_unreadable = rename_unreadable or _UNRESOLVED in renamed_tables
+    rename_unreadable = rename_unreadable or _UNRESOLVED in table_rename_ends
     rename_unreadable = rename_unreadable or any(
         column == _UNRESOLVED for _, column in renamed_columns
     )
@@ -1370,12 +1583,12 @@ def _migration_findings(
         return Violation(rule, table, item, message, migration.name, op.line)
 
     def table_drop_staged(table: str) -> bool:
-        if not _resolved(table) or rename_unreadable:
+        if not _resolved(table) or rename_unreadable or table in table_rename_ends:
             return False
         return _deprecated(table) and table not in renamed_tables
 
     def column_drop_staged(table: str, column: str) -> bool:
-        if not _resolved(table, column) or rename_unreadable:
+        if not _resolved(table, column) or rename_unreadable or table in table_rename_ends:
             return False
         renamed_here = (table, column) in renamed_columns or (
             _UNRESOLVED,
@@ -1436,11 +1649,23 @@ def _migration_findings(
                 "declares a foreign key. Keep the relationship in bounded application "
                 f"operations ({GUIDE} > Types and constraints).",
             )
+        elif op.name == _DYNAMIC_OPERATION:
+            yield violation(
+                "db-unchecked-sql",
+                op,
+                "?",
+                "",
+                "runs a migration operation the check cannot name (an Alembic operation "
+                "looked up at run time, or `op` passed to code the check doesn't follow). "
+                "Call the operation directly, or suppress this with a reason after "
+                "confirming it drops, renames and creates nothing the rules cover "
+                f"({GUIDE} > Deployment practices).",
+            )
         elif op.name in _SQL_CALLS:
-            statement = _argument(op.call, 0, "statement")
+            statement = _sql_argument(op.call)
             sql = _sql_text(statement, op.names)
             if sql is None:
-                if _is_sql_text(statement):
+                if statement is not None and not _is_core_construct(statement):
                     yield violation(
                         "db-unchecked-sql",
                         op,
@@ -1451,6 +1676,17 @@ def _migration_findings(
                         f"nothing the rules cover ({GUIDE} > Deployment practices).",
                     )
                 continue
+            if _sql_unclassified_drop(sql):
+                yield violation(
+                    "db-unchecked-sql",
+                    op,
+                    "?",
+                    "",
+                    "drops something in raw SQL the check cannot classify (such as a "
+                    "temporary table, a schema or a partition). Confirm no data is lost "
+                    "and suppress this with a reason, or use an Alembic operation "
+                    f"({GUIDE} > Deployment practices).",
+                )
             # Raw `DROP TABLE` / `ALTER TABLE ... DROP COLUMN` follow the same staging.
             for dropped_table, dropped_column in _sql_drops(sql):
                 staged = (
@@ -1520,16 +1756,6 @@ def _changes_primary_key(op: _Op, primary_key_names: Mapping[str, str]) -> bool:
         return True
     name = _string(_argument(op.call, 0, "constraint_name"), op.names)
     return name is not None and _is_primary_key_name(op.table, name, primary_key_names)
-
-
-def _is_sql_text(node: ast.AST | None) -> bool:
-    """Whether an unreadable ``execute`` argument is SQL text rather than a SQLAlchemy
-    construct (``sa.update(...)``, ``table.delete()``), which can't drop or rename."""
-    if node is None:
-        return False
-    if isinstance(node, ast.Call):
-        return _call_name(node) in {"text", "format", "join"}
-    return True
 
 
 # ---------------------------------------------------------------------------
