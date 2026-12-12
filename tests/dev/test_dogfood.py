@@ -174,12 +174,27 @@ def system_script(config: "dogfood.Config") -> Path:
     return config.home / "bin" / "dogfood.py"
 
 
-def test_update_lock_allows_one_update_at_a_time(tmp_path: Path) -> None:
-    config = make_config(tmp_path)
+def test_update_lock_allows_one_update_at_a_time(system, tmp_path: Path) -> None:
+    config = system.config
+    saved = config.home / "config.env"
+    # Two first setups for different servers both passed the saved-server check.
+    loser = make_config(tmp_path, OMNIGENT_DOGFOOD_SERVER="https://other.example.com")
+    loser_environ = environ_for(tmp_path, OMNIGENT_DOGFOOD_SERVER=loser.server)
     with dogfood.update_lock(config):
         with pytest.raises(dogfood.DogfoodError, match="Another"):
             with dogfood.update_lock(config):
                 pass
+        # The winner has saved its settings and holds the lock; the loser changes nothing.
+        dogfood.write_env_file(saved, {"OMNIGENT_DOGFOOD_SERVER": config.server})
+        winner = saved.read_bytes()
+        with pytest.raises(dogfood.DogfoodError, match="Another"):
+            dogfood.do_setup(loser, runner(), loser_environ)
+        assert saved.read_bytes() == winner
+        assert not (config.home / "bin" / "dogfood.py").exists()
+    # Once the winner is done, the saved-server check runs again under the lock.
+    with pytest.raises(dogfood.DogfoodError, match="doesn't switch servers"):
+        dogfood.do_setup(loser, runner(), loser_environ)
+    assert saved.read_bytes() == winner
 
 
 def test_operator_wrapper_requirement_stops_every_host_command(

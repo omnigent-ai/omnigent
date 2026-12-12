@@ -1316,9 +1316,12 @@ def check_ownership(
 
 def do_setup(config: Config, runner: Runner, environ: Mapping[str, str]) -> int:
     setup_preflight(config, environ)
-    write_env_file(config.home / "config.env", saved_settings(config, environ))
-    install_self(config)
     with update_lock(config), record_interruption(config, "setup") as rolling_back:
+        # Under the lock: a setup that loses it, or comes second, can't change the settings
+        # the host was set up with.
+        check_saved_server(config)
+        write_env_file(config.home / "config.env", saved_settings(config, environ))
+        install_self(config)
         sha = fetch(config, runner)
         release = build_release(config, sha, runner, environ)
         # The build and the drain take minutes; a unit or host installed meanwhile is
