@@ -687,9 +687,10 @@ export function TerminalView({
         // every await.
         await Promise.resolve();
         if (superseded()) return;
-        // Resolve the host before the first dial: an unkeyed dial to the wrong
-        // replica wastes a handshake on 4400. Skipped when keyless, as that dial sends no key.
-        if (!keylessRef.current) {
+        // Wait for the session's host before the first dial, so a keyed dial does
+        // not reach the wrong replica and cost a 4400 round-trip. A keyless dial
+        // sends no key, so there is nothing to wait for.
+        if (!(isDatabricksWorkspace() && keylessRef.current)) {
           const hostResolve = resolveSessionHost(sessionId);
           if (hostResolve !== null) await hostResolve;
           if (superseded()) return;
