@@ -42,6 +42,7 @@ from omnigent.entities import (
 )
 from omnigent.entities.conversation import (
     RUNTIME_MESSAGE_ORIGIN,
+    external_item_id,
     parse_item_data,
     without_runtime_origin,
 )
@@ -3143,10 +3144,18 @@ def register_events_routes(
         if body.type == "compaction":
             import uuid as _uuid
 
+            # A forwarder's boundary carries a source_id so a retried POST appends once.
+            source_id = body.data.get("source_id")
+            stable_id = (
+                external_item_id(session_id, source_id.strip())
+                if isinstance(source_id, str) and source_id.strip()
+                else None
+            )
             item = NewConversationItem(
                 type="compaction",
                 response_id=f"compact_{_uuid.uuid4().hex}",
                 data=parse_item_data("compaction", body.data),
+                stable_id=stable_id,
             )
             await asyncio.to_thread(
                 conversation_store.append,

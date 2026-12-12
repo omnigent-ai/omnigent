@@ -850,6 +850,7 @@ class OpenCodeNativeForwarder:
                 },
                 "response_id": self._response_id(turn, message_id),
                 "message_id": stream_id,
+                "source_id": stream_id,
             },
             conversation_id=turn.conversation_id,
         )
@@ -985,6 +986,7 @@ class OpenCodeNativeForwarder:
                     "call_id": call_id,
                 },
                 "response_id": self._response_id(turn, message_id),
+                "source_id": f"opencode:{call_id}:call",
             },
             conversation_id=turn.conversation_id,
         )
@@ -999,6 +1001,7 @@ class OpenCodeNativeForwarder:
                 "item_type": "function_call_output",
                 "item_data": {"call_id": call_id, "output": output},
                 "response_id": self._response_id(turn, message_id),
+                "source_id": f"opencode:{call_id}:output",
             },
             conversation_id=turn.conversation_id,
         )
@@ -1373,6 +1376,7 @@ class OpenCodeNativeForwarder:
         content: list[_JsonObject],
         *,
         response_id: str,
+        source_id: str,
     ) -> None:
         """Persist a message item with arbitrary content blocks."""
         item_data: _JsonObject = {"role": role, "content": content}
@@ -1380,7 +1384,12 @@ class OpenCodeNativeForwarder:
             item_data["agent"] = _AGENT_NAME
         await self._post_event(
             _EXTERNAL_ITEM,
-            {"item_type": "message", "item_data": item_data, "response_id": response_id},
+            {
+                "item_type": "message",
+                "item_data": item_data,
+                "response_id": response_id,
+                "source_id": source_id,
+            },
             conversation_id=turn.conversation_id,
         )
 
@@ -1398,7 +1407,9 @@ class OpenCodeNativeForwarder:
                 content.append(_user_file_block(file))
         if not content or not self.state.mark(self._key("user", message_id)):
             return
-        await self._post_message_content(turn, "user", content, response_id=message_id)
+        await self._post_message_content(
+            turn, "user", content, response_id=message_id, source_id=f"opencode:{message_id}:user"
+        )
 
     async def _on_inbox_enqueued(self, event: OpenCodeEvent) -> None:
         """Handle ``session.inbox.enqueued`` — hold a user prompt until delivered."""

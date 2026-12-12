@@ -403,6 +403,8 @@ async def _post_conversation_item(
                 "item_type": item.item_type,
                 "item_data": item.item_data,
                 "response_id": item.response_id,
+                # The event uuid is stable across a re-read of the events file.
+                "source_id": f"qwen:{item.uuid}",
             },
         },
     )

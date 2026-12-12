@@ -596,6 +596,7 @@ async def test_post_conversation_item_shape() -> None:
         item_type="message",
         item_data={"role": "user", "content": [{"type": "input_text", "text": "hi"}]},
         response_id="cursor:bid",
+        source_id="cursor:bid",
     )
     await fwd._post_conversation_item(client, session_id="conv_1", item=item)  # type: ignore[arg-type]
     url, body = client.posts[0]
@@ -605,6 +606,7 @@ async def test_post_conversation_item_shape() -> None:
         "item_type": "message",
         "item_data": {"role": "user", "content": [{"type": "input_text", "text": "hi"}]},
         "response_id": "cursor:bid",
+        "source_id": "cursor:bid",
     }
 
 
@@ -768,19 +770,23 @@ class TestForwardLoopPostFailures:
         assert fwd._read_state(bridge).last_rowid == 3
 
     @pytest.mark.asyncio
-    async def test_ambiguous_failure_is_skipped_without_retry(
+    async def test_ambiguous_failure_is_retried_once_the_item_has_a_source_id(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         # A ReadTimeout means the request was sent but the response was lost:
-        # the server may have committed the item, and external items aren't
-        # deduped, so a retry could duplicate the bubble. The loop must skip the
-        # item after a SINGLE attempt — not the bounded-retry burst.
+        # the server may have committed the item. Every item carries its blob id
+        # as source_id, so the server absorbs the re-post; the loop retries the
+        # item once and then moves on.
         store = tmp_path / "store.db"
         self._seed(store, [("b1", "one"), ("b2", "two")])
         req = httpx.Request("POST", "http://test")
+        lost_once: list[int] = []
 
         def fail(item: fwd._MirrorItem):
-            return httpx.ReadTimeout("response lost", request=req) if item.rowid == 1 else None
+            if item.rowid == 1 and not lost_once:
+                lost_once.append(item.rowid)
+                return httpx.ReadTimeout("response lost", request=req)
+            return None
 
         poster = _FakePoster(fail)
         bridge = await _drive_forwarder(
@@ -790,8 +796,8 @@ class TestForwardLoopPostFailures:
             poster,
             until=lambda b: fwd._read_state(b).last_rowid >= 2,
         )
-        assert sum(it.rowid == 1 for it in poster.calls) == 1
-        assert [it.rowid for it in poster.delivered] == [2]
+        assert [it.rowid for it in poster.calls] == [1, 1, 2]
+        assert [it.rowid for it in poster.delivered] == [1, 2]
         assert fwd._read_state(bridge).last_rowid == 2
 
     @pytest.mark.asyncio

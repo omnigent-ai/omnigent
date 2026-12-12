@@ -722,6 +722,7 @@ async def test_post_conversation_item_shape() -> None:
         "item_type": "message",
         "item_data": {"role": "user", "content": [{"type": "input_text", "text": "hi"}]},
         "response_id": "qwen:u1",
+        "source_id": "qwen:u1",
     }
 
 
