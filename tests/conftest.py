@@ -484,8 +484,9 @@ def _reset_runner_catalog_cache() -> Generator[None, None, None]:
     # inside some tests, and a lane that never touched smart_routing should not
     # pay for loading it in every teardown.
     module = sys.modules.get("omnigent.server.smart_routing")
-    if module is not None:
-        module._runner_catalog_cache.clear()
+    # Created on first use; a module that never built it has nothing to clear.
+    if module is not None and module._runner_catalog_cache.cache_info().currsize:
+        module._runner_catalog_cache().clear()
 
 
 @pytest.fixture(autouse=True)

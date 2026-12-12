@@ -13,6 +13,7 @@ swap in a different implementation via ``RuntimeCaps``.
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 import logging
 import re
@@ -21,7 +22,6 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Protocol
 
-from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.models.model_fallbacks import (
     SMART_ROUTING_CLAUDE_LADDER,
     SMART_ROUTING_CODEX_NATIVE_EXCLUDED,
@@ -41,6 +41,7 @@ if TYPE_CHECKING:
     import httpx  # used in type annotations only; runtime import is lazy in fetch_runner_models
     from databricks.sdk.config import Config
 
+    from omnigent.db.workspace_cache import WorkspaceScopedCache
     from omnigent.util.reasoning_effort import ModelEffortCaps
 
 _logger = logging.getLogger(__name__)
@@ -304,16 +305,30 @@ def _catalog_wire_apis(raw: object) -> frozenset[ModelWireAPI]:
 #: stale for hours", not for freshness per turn.
 RUNNER_CATALOG_TTL_S = 300.0
 
-#: session id → (monotonic deadline, catalog). Process-local, like every other
-#: runner-derived overlay cache on the server.
-_runner_catalog_cache: WorkspaceScopedCache[str, tuple[float, dict[str, list[_RunnerModel]]]] = (
-    WorkspaceScopedCache()
-)
+# The caches below are created on first use: ``WorkspaceScopedCache`` lives in ``omnigent.db``,
+# which loads SQLAlchemy and every ORM model, and runners import this module on their session-init
+# path (routing settings, routed Claude launches) without ever using these server-side caches.
 
-#: Single-flight per session, so a burst of turns costs one runner round trip.
-_runner_catalog_inflight: WorkspaceScopedCache[
+
+@functools.cache
+def _runner_catalog_cache() -> WorkspaceScopedCache[
+    str, tuple[float, dict[str, list[_RunnerModel]]]
+]:
+    """session id → (monotonic deadline, catalog). Process-local, like every other
+    runner-derived overlay cache on the server."""
+    from omnigent.db.workspace_cache import WorkspaceScopedCache
+
+    return WorkspaceScopedCache()
+
+
+@functools.cache
+def _runner_catalog_inflight() -> WorkspaceScopedCache[
     str, asyncio.Task[dict[str, list[_RunnerModel]] | None]
-] = WorkspaceScopedCache()
+]:
+    """Single-flight per session, so a burst of turns costs one runner round trip."""
+    from omnigent.db.workspace_cache import WorkspaceScopedCache
+
+    return WorkspaceScopedCache()
 
 
 def invalidate_runner_catalog(session_id: str | None = None) -> None:
@@ -326,9 +341,9 @@ def invalidate_runner_catalog(session_id: str | None = None) -> None:
     :param session_id: Session/conversation identifier; ``None`` clears all.
     """
     if session_id is None:
-        _runner_catalog_cache.clear()
+        _runner_catalog_cache().clear()
         return
-    _runner_catalog_cache.pop(session_id, None)
+    _runner_catalog_cache().pop(session_id, None)
 
 
 async def prefetch_runner_catalog(
@@ -362,22 +377,22 @@ async def _fetch_runner_catalog(
     :param runner_client: Async HTTP client pointed at the runner.
     :returns: Worker names mapped to ordered model metadata, or ``None``.
     """
-    cached = _runner_catalog_cache.get(session_id)
+    cached = _runner_catalog_cache().get(session_id)
     if cached is not None:
         deadline, catalog = cached
         if time.monotonic() < deadline:
             return catalog
-        _runner_catalog_cache.pop(session_id, None)
-    inflight = _runner_catalog_inflight.get(session_id)
+        _runner_catalog_cache().pop(session_id, None)
+    inflight = _runner_catalog_inflight().get(session_id)
     if inflight is None:
         inflight = asyncio.ensure_future(_load_runner_catalog(session_id, runner_client))
-        _runner_catalog_inflight[session_id] = inflight
+        _runner_catalog_inflight()[session_id] = inflight
         inflight.add_done_callback(
-            lambda _task, sid=session_id: _runner_catalog_inflight.pop(sid, None)
+            lambda _task, sid=session_id: _runner_catalog_inflight().pop(sid, None)
         )
     catalog = await asyncio.shield(inflight)
     if catalog:
-        _runner_catalog_cache[session_id] = (time.monotonic() + RUNNER_CATALOG_TTL_S, catalog)
+        _runner_catalog_cache()[session_id] = (time.monotonic() + RUNNER_CATALOG_TTL_S, catalog)
     return catalog
 
 
