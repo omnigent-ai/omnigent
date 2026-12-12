@@ -1431,7 +1431,7 @@ describe("startSpaceBridge", () => {
     expect(callRpc).toHaveBeenCalledTimes(1);
   });
 
-  it("lets a call the frame made before it was hidden finish", async () => {
+  it("lets a call the frame made before it was parked finish", async () => {
     let finish: (page: { items: never[]; next_cursor: null }) => void = () => {};
     const callRpc = vi.fn<CallRpc>().mockImplementation(
       () =>
@@ -1442,7 +1442,7 @@ describe("startSpaceBridge", () => {
     const { port, bridge } = start({ callRpc });
     port.fromFrame(request("r1", "data.v1.list", { collection: "cards" }));
 
-    bridge.setHidden(true);
+    bridge.setParked(true);
     finish({ items: [], next_cursor: null });
 
     await waitFor(() => expect(port.responseFor("r1")).toMatchObject({ ok: true }));
