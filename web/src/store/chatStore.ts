@@ -9302,7 +9302,11 @@ export async function pumpStreamEvents(
           activeResponse: { responseId: block.responseId, state: "streaming", error: null },
           status: "streaming",
         });
-        const adopted = adoptCompactionSpinners(get().blocks, block.responseId);
+        // A native-terminal response only delivers input to the agent's TUI;
+        // its compaction runs outside it, so the response never owns a spinner.
+        const adopted = get().isNativeTerminalSession
+          ? null
+          : adoptCompactionSpinners(get().blocks, block.responseId);
         if (adopted !== null) set({ blocks: adopted });
         continue;
       }
@@ -9470,7 +9474,10 @@ export async function pumpStreamEvents(
         }
         // A terminal for an already-settled (or stopped) turn must not take a
         // spinner published after it (an idle `/compact` is stamped with it).
-        const settlesTurn = endedId !== "" && (active === null || active.state === "streaming");
+        const settlesTurn =
+          endedId !== "" &&
+          !get().isNativeTerminalSession &&
+          (active === null || active.state === "streaming");
         // If the active response was already marked cancelled by an
         // earlier `session.interrupted`, keep that. Session events
         // are the authoritative source for user-initiated terminals.
@@ -11246,8 +11253,13 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
       }
       finalizeCurrentActive("cancelled", event.responseId, sourceConversationId);
       // Stopping the turn stops its compaction, and the idle that follows a
-      // native stop may name no turn, so the stop itself retires the spinner.
+      // native stop may name no turn, so the stop itself retires the spinner
+      // (every spinner in a native session, where no response owns one).
       applyToConversation((s) => {
+        if (s.isNativeTerminalSession) {
+          const blocks = s.blocks.filter((b) => b.type !== "compaction_loading");
+          return blocks.length === s.blocks.length ? {} : { blocks };
+        }
         const stopped = s.activeResponse?.responseId;
         const blocks = stopped ? withoutSettledCompactionSpinners(s.blocks, stopped) : null;
         return blocks === null ? {} : { blocks };
