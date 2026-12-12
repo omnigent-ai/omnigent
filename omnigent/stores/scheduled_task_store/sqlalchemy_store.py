@@ -84,9 +84,12 @@ from omnigent.server.scheduled.schedule import (
     continued_sandbox_host_id,
     deferred_start_delay_s,
     earlier_trigger_keys,
+    encode_event_trigger,
     fits_reminder,
+    is_event_trigger_key,
     is_queued_trigger_key,
     is_trigger_automation,
+    join_event_trigger,
     manual_session_id,
     next_scheduled_time,
     occurrence_host_id,
@@ -94,12 +97,15 @@ from omnigent.server.scheduled.schedule import (
     retry_attempt,
     retry_trigger_key,
     scheduled_trigger_key,
+    split_event_trigger,
     trigger_kind,
 )
 from omnigent.stores.host_store import delete_unused_host_in_session
 from omnigent.stores.scheduled_task_store import (
+    MAX_TRIGGER_CONFIG_CHARS,
     AdoptOutcome,
     AutomationFailure,
+    EventRunOutcome,
     ScheduledTaskFirstRunMismatchError,
     ScheduledTaskStore,
     decode_mcp_services,
@@ -132,6 +138,30 @@ _PENDING_RUN_FILTER = (
     SqlScheduledTaskRun.lease_expires_at.is_(None),
     SqlScheduledTaskRun.trigger_key.is_not(None),
 )
+
+
+# Runs in this window count toward an event-triggered task's per-minute cap.
+_EVENT_RATE_WINDOW_SECONDS = 60
+
+
+def _joined_prompt(trigger_config: dict[str, Any] | None, prompt: str) -> str:
+    """The stored prompt, refusing a combination the header can't carry as a 400."""
+    try:
+        return join_event_trigger(trigger_config, prompt)
+    except ValueError as exc:
+        raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
+
+
+def _bounded_trigger_config(trigger_config: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Check an event trigger's provider and encoded size before it joins the prompt."""
+    if trigger_config is None:
+        return None
+    provider = trigger_config.get("provider")
+    if not isinstance(provider, str) or not provider:
+        raise ValueError("An event trigger needs a provider.")
+    if len(encode_event_trigger(trigger_config)) > MAX_TRIGGER_CONFIG_CHARS:
+        raise ValueError(f"An event trigger exceeds {MAX_TRIGGER_CONFIG_CHARS} characters.")
+    return dict(trigger_config)
 
 
 # A retry or queued occurrence only starts for an automation that can still fire; a
@@ -303,6 +333,9 @@ def _schedule_retry(
     another retry is still waiting. The caller holds the task lock.
     """
     deferred = run.error_code == RATE_LIMITED_STARTUP_ERROR_CODE
+    if run.trigger_key is not None and is_event_trigger_key(run.trigger_key):
+        _schedule_event_retry(session, task, run, now, deferred=deferred)
+        return
     if (
         run.trigger_key is None
         or task.kind == _TIMER_KIND
@@ -335,6 +368,55 @@ def _schedule_retry(
             scheduled_at=retry_at,
             trigger_key=trigger_key,
             trigger_kind=_RETRY_KIND,
+            host_id=occurrence_host_id(_to_entity(task), trigger_key),
+        )
+    )
+
+
+def _schedule_event_retry(
+    session: Session, task: SqlScheduledTask, run: SqlScheduledTaskRun, now: int, *, deferred: bool
+) -> None:
+    """Record the next try of an event run: each event is its own occurrence.
+
+    No later occurrence delivers an event, so the task's placeholder rule and its
+    other events' runs and retries don't stand in for this one; only a retry of
+    this same event already recorded does. The caller holds the task lock.
+    """
+    assert run.trigger_key is not None  # guarded by the caller
+    if task.state not in _RETRYABLE_TASK_STATES or (
+        not deferred and not _has_retry_left(session, task, run)
+    ):
+        return
+    retry_at = now
+    if deferred:
+        retry_at = now + int(deferred_start_delay_s(retry_attempt(run.trigger_key) + 1))
+        due_at = _occurrence_due_at(session, run)
+        if due_at is None or retry_at >= due_at + DEFERRED_START_DEADLINE_S:
+            return
+        retry_at += 1
+    retry_at = max(retry_at, run.scheduled_at + 1)
+    trigger_key = retry_trigger_key(run.trigger_key)
+    exists = session.scalar(
+        select(SqlScheduledTaskRun.id)
+        .where(
+            SqlScheduledTaskRun.workspace_id == run.workspace_id,
+            SqlScheduledTaskRun.scheduled_task_id == task.id,
+            SqlScheduledTaskRun.trigger_key == trigger_key,
+        )
+        .limit(1)
+    )
+    if exists is not None:
+        return
+    session.add(
+        SqlScheduledTaskRun(
+            workspace_id=run.workspace_id,
+            id=uuid.uuid4().hex,
+            scheduled_task_id=task.id,
+            status=_PENDING,
+            scheduled_at=retry_at,
+            trigger_key=trigger_key,
+            trigger_kind=_RETRY_KIND,
+            # The retry keeps the host the event's run was recorded for.
             host_id=occurrence_host_id(_to_entity(task), trigger_key),
         )
     )
@@ -682,7 +764,9 @@ def _to_entity(row: SqlScheduledTask) -> ScheduledTask:
     return ScheduledTask(
         id=row.id,
         name=row.name,
-        prompt=row.prompt,
+        # The stored prompt carries an event trigger as its first line.
+        prompt=split_event_trigger(row.prompt)[1],
+        trigger_config=split_event_trigger(row.prompt)[0],
         user_id=row.user_id,
         account_generation=row.account_generation,
         agent_id=row.agent_id,
@@ -837,8 +921,14 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         first_run_at: int | None = None,
         kind: str = "automation",
         schedule_anchor: int | None = None,
+        trigger_config: dict[str, Any] | None = None,
     ) -> ScheduledTask:
-        """Insert a new scheduled task with a required recurring ``rrule``."""
+        """Insert a new scheduled task with a required recurring ``rrule``.
+
+        A task with a ``trigger_config`` runs on events; its ``rrule`` is for servers
+        that cannot read the trigger.
+        """
+        trigger_config = _bounded_trigger_config(trigger_config)
         encoded_kind = encode_scheduled_task_kind(kind)
         if kind == "reminder" and not fits_reminder(
             ScheduledTask(
@@ -868,7 +958,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                 account_generation=generation,
                 id=scheduled_task_id,
                 name=name,
-                prompt=prompt,
+                prompt=_joined_prompt(trigger_config, prompt),
                 rrule=rrule,
                 user_id=user_id,
                 agent_id=agent_id,
@@ -1105,6 +1195,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         state: str | None = None,
         last_run_at: int | None = None,
         last_run_conversation_id: str | None = _UNSET,
+        trigger_config: dict[str, Any] | None = _UNSET,
         expected_schedule: ScheduledTask | None = None,
         guard: Callable[[ScheduledTask], None] | None = None,
     ) -> ScheduledTask | None:
@@ -1122,8 +1213,11 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         managed-sandbox execution). Passing ``rrule`` updates the recurring
         trigger and ``agent_id`` rebinds the task to a different agent
         (switching the harness future firings run); ``None`` leaves either
-        unchanged. ``guard`` runs on the locked row before any write; see the base class.
+        unchanged. ``trigger_config`` sets or, with ``None``, removes the event trigger.
+        ``guard`` runs on the locked row before any write; see the base class.
         """
+        if trigger_config is not _UNSET:
+            trigger_config = _bounded_trigger_config(trigger_config)
         updated_at = now_epoch()
         checks_owner = state is not None and state != "deleted"
 
@@ -1143,6 +1237,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                         "execution_target",
                         "agent_id",
                         "mcp_services",
+                        "trigger_config",
                         "permission_mode",
                     )
                 ):
@@ -1186,8 +1281,13 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             if name is not None and row.name != name:
                 row.name = name
                 changed = True
-            if prompt is not None and row.prompt != prompt:
-                row.prompt = prompt
+            stored_trigger, stored_prompt = split_event_trigger(row.prompt)
+            joined = _joined_prompt(
+                stored_trigger if trigger_config is _UNSET else trigger_config,
+                stored_prompt if prompt is None else prompt,
+            )
+            if row.prompt != joined:
+                row.prompt = joined
                 changed = True
             if rrule is not None and row.rrule != rrule:
                 row.rrule = rrule
@@ -2551,6 +2651,134 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
 
         return run_write_transaction(self._session_immediate, "request_manual_run", write)
 
+    def list_event_triggered_tasks(
+        self, *, provider: str, after: str | None = None, limit: int = 500
+    ) -> tuple[builtins.list[ScheduledTask], str | None]:
+        """The active tasks for *provider* among one primary-key page of the workspace's tasks.
+
+        No column marks an event trigger, so each page reads *limit* tasks of any kind
+        and keeps the ones whose prompt carries a trigger for *provider*.
+
+        :returns: Those tasks, and the cursor for the next page, or ``None`` after the last.
+        """
+        if limit < 1:
+            raise ValueError("The event-triggered task page size must be at least 1.")
+        with self._session("list_event_triggered_tasks") as session:
+            stmt = (
+                select(SqlScheduledTask)
+                .where(SqlScheduledTask.workspace_id == current_workspace_id())
+                .order_by(SqlScheduledTask.id)
+                .limit(limit)
+            )
+            if after is not None:
+                stmt = stmt.where(SqlScheduledTask.id > after)
+            rows = list(session.scalars(stmt))
+        tasks = [
+            task
+            for task in (_to_entity(row) for row in rows)
+            if task.state == "active"
+            and task.trigger_config is not None
+            and task.trigger_config.get("provider") == provider
+        ]
+        return tasks, rows[-1].id if len(rows) == limit else None
+
+    def record_event_run(
+        self,
+        task: ScheduledTask,
+        *,
+        now: int,
+        trigger_key: str,
+        host_id: str | None,
+        max_runs_per_minute: int,
+    ) -> EventRunOutcome:
+        """Record a pending run for one event under the task lock, like a Run now request.
+
+        The run's unique ``trigger_key`` makes a redelivered event a ``"duplicate"``.
+        """
+        if task.workspace_id != current_workspace_id():
+            return "inactive"
+        if not trigger_key.startswith("event:"):
+            raise ValueError("An event run's trigger key must start with 'event:'.")
+        workspace_id = task.workspace_id
+
+        def write(session: Session) -> EventRunOutcome:
+            row = session.get(SqlScheduledTask, (workspace_id, task.id), with_for_update=True)
+            stored_trigger = split_event_trigger(row.prompt)[0] if row is not None else None
+            if (
+                row is None
+                or row.state != encode_scheduled_task_state("active")
+                or stored_trigger is None
+                or task.trigger_config is None
+            ):
+                return "inactive"
+            if stored_trigger != task.trigger_config or row.session_id != task.session_id:
+                # Matched against a cached copy: the caller matches the stored task again.
+                return "stale"
+            task_runs = (
+                SqlScheduledTaskRun.workspace_id == workspace_id,
+                SqlScheduledTaskRun.scheduled_task_id == task.id,
+            )
+            if session.scalar(
+                select(SqlScheduledTaskRun.id).where(
+                    *task_runs, SqlScheduledTaskRun.trigger_key == trigger_key
+                )
+            ):
+                return "duplicate"
+            # The task's newest runs from the last minute, by the scheduled-at index, at most
+            # twice the cap: past that many runs of any kind in a minute is over the cap too.
+            recent_keys = session.scalars(
+                select(SqlScheduledTaskRun.trigger_key)
+                .where(
+                    *task_runs,
+                    SqlScheduledTaskRun.scheduled_at > now - _EVENT_RATE_WINDOW_SECONDS,
+                )
+                .order_by(SqlScheduledTaskRun.scheduled_at.desc(), SqlScheduledTaskRun.id.desc())
+                .limit(2 * max_runs_per_minute)
+            ).all()
+            event_runs = sum(1 for key in recent_keys if key and key.startswith("event:"))
+            if event_runs >= max_runs_per_minute or len(recent_keys) >= 2 * max_runs_per_minute:
+                # One visible skip per minute, keyed so further drops add no rows.
+                limit_key = f"rate_limited:{now // _EVENT_RATE_WINDOW_SECONDS}"
+                if (
+                    session.scalar(
+                        select(SqlScheduledTaskRun.id).where(
+                            *task_runs, SqlScheduledTaskRun.trigger_key == limit_key
+                        )
+                    )
+                    is None
+                ):
+                    session.add(
+                        SqlScheduledTaskRun(
+                            workspace_id=workspace_id,
+                            id=uuid.uuid4().hex,
+                            scheduled_task_id=task.id,
+                            status=encode_scheduled_task_run_status("skipped"),
+                            scheduled_at=now,
+                            finished_at=now,
+                            trigger_key=limit_key,
+                            error=(
+                                f"The automation started {max_runs_per_minute} runs in a "
+                                "minute; later events in this minute were dropped."
+                            ),
+                            error_code="rate_limited",
+                        )
+                    )
+                return "rate_limited"
+            session.add(
+                SqlScheduledTaskRun(
+                    workspace_id=workspace_id,
+                    id=uuid.uuid4().hex,
+                    scheduled_task_id=task.id,
+                    status=encode_scheduled_task_run_status("scheduled"),
+                    scheduled_at=now,
+                    trigger_key=trigger_key,
+                    host_id=host_id,
+                )
+            )
+            return "recorded"
+
+        return run_write_transaction(self._session_immediate, "record_event_run", write)
+
     def list_pending_runs(
         self, *, after: TaskCursor | None = None, limit: int = 100
     ) -> builtins.list[ScheduledTaskRun]:
@@ -2613,6 +2841,16 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             attempt = retry_attempt(row.trigger_key)
             queued = is_queued_trigger_key(row.trigger_key)
             snapshot = _to_entity(task)
+            if is_event_trigger_key(row.trigger_key) and (
+                snapshot.state != "active" or snapshot.trigger_config is None
+            ):
+                # Unlike Run now, an event no longer starts a paused task or one
+                # whose event trigger was removed after the event was recorded.
+                row.status = encode_scheduled_task_run_status("skipped")
+                row.finished_at = now
+                row.error = "The automation was paused or changed before this event's run started."
+                row.error_code = "trigger_inactive"
+                return None
             authorized_session = manual_session_id(row.trigger_key)
             if authorized_session is not None and (
                 snapshot.session_id != authorized_session or snapshot.session_mode != "continue"
@@ -2628,8 +2866,15 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             if _past_retry_limit(session, task, row):
                 _skip_run(row, now, "retry_cancelled")
                 return None
-            if attempt > 0 and task.next_run_at is not None and task.next_run_at <= now:
+            if (
+                attempt > 0
+                and task.next_run_at is not None
+                and task.next_run_at <= now
+                and not is_event_trigger_key(row.trigger_key)
+            ):
                 # That occurrence takes its place, even if another replica records it later.
+                # An event task's rule is a placeholder that delivers no event, so its
+                # retries are not replaced.
                 _skip_run(row, now, "retry_superseded")
                 return None
             host_id = occurrence_host_id(snapshot, row.trigger_key)

@@ -172,6 +172,89 @@ async def test_skipped_message_logs_committed_ids_once_and_keeps_enqueue_identit
 
 
 @pytest.mark.asyncio
+async def test_failed_awaiting_echo_lookup_unholds_entries_for_the_retry(
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.create_conversation(title="Test", labels={"omnigent.wrapper": "claude-native-ui"})
+    awaiting_id = "a" * 32
+    later_id = "b" * 32
+    for stable_id, text in ((awaiting_id, "awaiting echo"), (later_id, "later message")):
+        store.append(
+            conv.id,
+            [
+                NewConversationItem(
+                    type="message",
+                    response_id=PENDING_INPUT_RESPONSE_ID,
+                    data=MessageData(
+                        role="user",
+                        content=[{"type": "input_text", "text": text}],
+                        user_authored=True,
+                    ),
+                    stable_id=stable_id,
+                    status="incomplete",
+                )
+            ],
+        )
+    awaiting = pending_inputs.record(
+        conv.id,
+        [{"type": "input_text", "text": "awaiting echo"}],
+        stable_id=awaiting_id,
+        background_titles_enabled=False,
+    )
+    pending_inputs.record(
+        conv.id,
+        [{"type": "input_text", "text": "later message"}],
+        stable_id=later_id,
+        background_titles_enabled=False,
+    )
+    body = SessionEventInput(
+        type="external_conversation_item",
+        data={
+            "item_type": "message",
+            "item_data": {
+                "role": "user",
+                "content": [{"type": "input_text", "text": "later message"}],
+            },
+            "response_id": "resp_native",
+            "source_id": "native:later-record:0",
+        },
+    )
+    original_get_item = store.get_item
+    skipped_lookup_failures = 1
+
+    def get_item_failing_once(conversation_id: str, item_id: str):
+        nonlocal skipped_lookup_failures
+        if item_id == awaiting_id and skipped_lookup_failures:
+            skipped_lookup_failures -= 1
+            raise RuntimeError("database unavailable")
+        return original_get_item(conversation_id, item_id)
+
+    monkeypatch.setattr(store, "get_item", get_item_failing_once)
+    with pytest.raises(RuntimeError, match="database unavailable"):
+        await _persist_external_conversation_item(conv.id, conv, body, store)
+
+    # The retry of the same echo reconciles the later input; the awaiting one stays queued.
+    assert await _persist_external_conversation_item(conv.id, conv, body, store)
+    items = store.list_items(conv.id).data
+    transcript = [
+        block["text"]
+        for item in items
+        if item.type == "message"
+        for block in item.data.content
+        if block.get("type") == "input_text"
+    ]
+    assert transcript.count("later message") == 1
+    echoed = [item for item in items if item.response_id == "resp_native"]
+    assert [item.status for item in echoed] == ["completed"]
+    assert [item for item in items if item.type == "error"] == []
+    assert [p["pending_id"] for p in pending_inputs.snapshot_for(conv.id)] == [awaiting]
+    assert [item.id for item in store.list_pending_inputs(conv.id)] == [awaiting_id]
+    pending_inputs.resolve(conv.id, awaiting)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("with_client_id", [False, True])
 @pytest.mark.parametrize(
     ("outcome", "cause_class", "reason_code"),

@@ -601,6 +601,20 @@ async def test_a_refused_tab_returns_once_it_shows_another_page() -> None:
     await _finish(viewer, task)
 
 
+async def test_state_says_whether_a_page_opened_the_shown_tab() -> None:
+    # A page's window.open("") pop-up stays at about:blank, whatever it writes into it.
+    pop_up = {"targetId": "pop-up", "type": "page", "url": "about:blank", "openerId": "page-1"}
+    chrome = _FakeChrome(targets=[_PAGE, pop_up])
+    viewer, task = await _start(chrome)
+    assert viewer.of_type("state")[-1]["opened_by_page"] is False
+
+    viewer.say(type="select_tab", id="pop-up")
+    await poll_until_async(lambda: viewer.of_type("state")[-1]["tab_id"] == "pop-up", timeout_s=5)
+
+    assert viewer.of_type("state")[-1]["opened_by_page"] is True
+    await _finish(viewer, task)
+
+
 async def test_selecting_a_tab_chrome_refuses_keeps_the_current_one() -> None:
     other = {"targetId": "page-2", "type": "page", "title": "Docs", "url": "https://example.org/"}
     chrome = _FakeChrome(targets=[_PAGE, other])

@@ -522,20 +522,24 @@ describe("owner routing", () => {
   });
 
   it("gives up after one wrong_replica retry rather than looping", async () => {
-    fetchMock.mockImplementation(async () =>
+    // Each refusal names a different key, so only the single-retry limit can stop the loop.
+    const OTHER = "11111111111111111111111111111111";
+    const refusal = (key: string) =>
       json(
         {
           error: {
             code: "wrong_replica",
             message: "Not this replica.",
-            details: { routing_key: OWNER },
+            details: { routing_key: key },
           },
         },
         400,
-      ),
-    );
+      );
+    fetchMock.mockImplementationOnce(async () => refusal(OWNER));
+    fetchMock.mockImplementationOnce(async () => refusal(OTHER));
     await expect(callSpaceRpc("loop-1", RPC)).rejects.toMatchObject({ code: "wrong_replica" });
     expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(spaceRoutingKey("loop-1")).toBe(OWNER);
   });
 
   it("does not retry a refusal that names no key", async () => {

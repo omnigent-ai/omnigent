@@ -323,6 +323,7 @@ from omnigent.server.routes._sessions.orchestration import (
     _wait_for_host_reconnect,
     ensure_runner_connected,
 )
+from omnigent.server.scheduled import session_triggers
 from omnigent.server.scheduled.telemetry import start_fire_stage
 from omnigent.server.schemas import (
     BackgroundTaskInfo,
@@ -3460,22 +3461,30 @@ def register_events_routes(
             # A confirmed turn completion after a failure means a later turn
             # succeeded, so the earlier failure must not outlive it.
             turn_completed = status == "idle" and data.get("turn_completed") is True
+            harness: str | None = None
+            harness_resolved = False
+            reports_turn_end = False
             recoverer = getattr(request.app.state, "host_session_recoverer", None)
             recovery_terminal = turn_completed
-            if recoverer is not None and status == "idle":
+            if status == "idle" and (recoverer is not None or session_triggers.enabled()):
                 harness = await asyncio.to_thread(
                     _native_pane_harness, conv, agent_store=agent_store, agent_cache=agent_cache
                 )
-                recovery_terminal = turn_completed or (
-                    is_native_harness(harness)
-                    and native_subagent_terminal_status(
-                        status,
-                        harness=harness,
-                        turn_outcome=data.get("turn_outcome"),
-                        turn_completed=data.get("turn_completed"),
-                    )
-                    is not None
+                harness_resolved = True
+                terminal_status = native_subagent_terminal_status(
+                    status,
+                    harness=harness,
+                    turn_outcome=data.get("turn_outcome"),
+                    turn_completed=data.get("turn_completed"),
                 )
+                # The same rule as a sub-agent's return: a Claude idle without its
+                # Stop hook is an activity observation, not the end of the turn.
+                if session_triggers.enabled():
+                    reports_turn_end = terminal_status == "completed"
+                if recoverer is not None:
+                    recovery_terminal = turn_completed or (
+                        is_native_harness(harness) and terminal_status is not None
+                    )
             if recoverer is not None and (
                 status in {"running", "failed", "waiting"} or recovery_terminal
             ):
@@ -3509,6 +3518,7 @@ def register_events_routes(
                 status,
                 status_error,
                 turn_completed=turn_completed,
+                reports_turn_end=reports_turn_end,
                 status_intake=status_intake,
                 status_at_intake=status_at_intake,
                 failure_origin="external_session_status",
@@ -3524,12 +3534,13 @@ def register_events_routes(
                 and status in {"idle", "failed"}
                 and conv.labels.get("omnigent.wrapper") != "claude-code-native-ui-subagent"
             ):
-                harness = await asyncio.to_thread(
-                    _native_pane_harness,
-                    conv,
-                    agent_store=agent_store,
-                    agent_cache=agent_cache,
-                )
+                if not harness_resolved:
+                    harness = await asyncio.to_thread(
+                        _native_pane_harness,
+                        conv,
+                        agent_store=agent_store,
+                        agent_cache=agent_cache,
+                    )
                 outcome = native_subagent_terminal_status(
                     status,
                     harness=harness,

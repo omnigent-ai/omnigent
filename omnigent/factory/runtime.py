@@ -1172,7 +1172,17 @@ class FactoryRuntime:
             ):
                 break
             if PROJECT_IDENTITY_PENDING_LABEL_KEY not in session.labels:
-                return session
+                # A delete committed between the row and label reads leaves the row without
+                # labels, so a missing pending label is trusted only once a re-read agrees.
+                session = await asyncio.to_thread(self._sessions.get_conversation, session_id)
+                if (
+                    session is None
+                    or session.archived
+                    or is_session_closed(session.labels, session.title)
+                ):
+                    break
+                if PROJECT_IDENTITY_PENDING_LABEL_KEY not in session.labels:
+                    return session
             if asyncio.get_running_loop().time() >= deadline:
                 break
             await asyncio.sleep(0.05)

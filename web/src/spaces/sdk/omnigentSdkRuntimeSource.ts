@@ -780,6 +780,15 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     pushLive = live;
     if (live) {
       stopPeriodicChangeChecks();
+      // A watch deferred for a bootstrap check that never started would wait forever; the stream now covers it.
+      if (changeFeed.controller === null) {
+        feedWatchers.forEach(function (record) {
+          if (record.deferred) {
+            record.deferred = false;
+            record.poll();
+          }
+        });
+      }
       feedWatchers.forEach(function (record) {
         record.pauseSafety();
       });
@@ -854,21 +863,42 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
   }
 
   // A write from this page shows at once in each watch of its collection until the server answers.
+  // Every watch registers the operation before any listener runs, so reentrant writes cannot split them.
   function beginOptimistic(name, write) {
-    watchesOf(name).forEach(function (record) {
+    var records = watchesOf(name);
+    records.forEach(function (record) {
       record.beginWrite(write);
+    });
+    records.forEach(function (record) {
+      record.publish();
     });
   }
 
   function settleOptimistic(name, write, settled, answeredAt) {
-    watchesOf(name).forEach(function (record) {
-      record.endWrite(write, settled, false, answeredAt);
+    var records = watchesOf(name);
+    var rereads = records.map(function (record) {
+      return record.endWrite(write, settled, false, answeredAt);
+    });
+    records.forEach(function (record) {
+      record.publish();
+    });
+    records.forEach(function (record, index) {
+      if (rereads[index]) {
+        record.poll();
+      }
     });
   }
 
   function rollbackOptimistic(name, write) {
-    watchesOf(name).forEach(function (record) {
+    var records = watchesOf(name);
+    records.forEach(function (record) {
       record.endWrite(write, null, true);
+    });
+    records.forEach(function (record) {
+      record.publish();
+    });
+    records.forEach(function (record) {
+      record.poll();
     });
   }
 
@@ -1072,7 +1102,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
       checkChanges();
     }
     // Wait only for a check that is in flight; a bootstrap that never started must not hold the watch.
-    if (changeFeed.state === 'unknown' && changeFeed.controller !== null) {
+    if (changeFeed.state === 'unknown' && (!pushLive || changeFeed.controller !== null)) {
       record.deferred = true;
     } else {
       record.poll();
@@ -1203,7 +1233,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
         var remembered = takeSeed(name, limit);
         // The records as the last read saw them, and this page's writes the server has not answered yet.
         var baseItems = remembered !== null ? remembered.items : [];
-        // The send time of the last read applied; a write answered before it is already reflected.
+        // Orders write answers against reads: a read sent after an answer reflects it.
         var completedReadSent = 0;
         var pendingWrites = [];
         if (remembered !== null) {
@@ -1316,7 +1346,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
               if (dirty) {
                 dirty = false;
                 poll();
-              } else if (changeFeed.state === 'unsupported') {
+              } else if (changeFeed.state === 'unsupported' && !pushLive) {
                 // A peer without the feed polls at the watch's own interval.
                 schedule(intervalMs);
               } else {
@@ -1367,7 +1397,8 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
           // The snapshot is the collection's first records for the largest limit any watch asks for, so
           // this watch compares only the prefix its own limit covers.
           differsFromSnapshot: function (entries) {
-            if (lastReadAt === null || failures > 0 || !Array.isArray(entries)) {
+            // A read under way replaces the held page, so it is compared as out of date.
+            if (inFlight || lastReadAt === null || failures > 0 || !Array.isArray(entries)) {
               return true;
             }
             var own = entries.slice(0, limit);
@@ -1380,7 +1411,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
           },
           // Whether a push frame's entries leave this record's held read out of date.
           differs: function (entries) {
-            if (lastReadAt === null || failures > 0 || !Array.isArray(entries) || entries.length === 0) {
+            if (inFlight || lastReadAt === null || failures > 0 || !Array.isArray(entries) || entries.length === 0) {
               return true;
             }
             return entries.some(function (entry) {
@@ -1390,18 +1421,23 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
               return entry.deleted ? held !== undefined : held === undefined || held.version !== entry.version;
             });
           },
-          // Push is live: the watch's safety read stops until push goes down.
+          // Push is live: periodic reads stop. A read already retrying keeps its backoff.
           pauseSafety: function () {
-            if (timer !== null && dueAt !== null && dueAt === safetyAt) {
+            if (timer !== null && failures === 0) {
               clearTimeout(timer);
               timer = null;
               dueAt = null;
             }
             safetyAt = null;
           },
-          // Push went down: the watch's own safety read runs again, five minutes after its last read.
+          // Push went down: periodic reads resume, on the watch's interval or its five-minute safety read.
           resumeSafety: function () {
-            if (!active || stopped || lastReadAt === null) {
+            // A failing watch keeps its retry backoff, as rearm does.
+            if (!active || stopped || lastReadAt === null || failures > 0) {
+              return;
+            }
+            if (changeFeed.state === 'unsupported') {
+              armAtOrEarlier(lastReadAt + intervalMs);
               return;
             }
             safetyAt = lastReadAt + jittered(CHANGE_SAFETY_MS);
@@ -1409,11 +1445,14 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
           },
           beginWrite: function (write) {
             pendingWrites.push(write);
+          },
+          // Shows the current state to the listener, when the watch is live.
+          publish: function () {
             if (active && !stopped && snapshot.status === 'live') {
               emit();
             }
           },
-          // Ends a pending write. A settled write lands in the records; a rolled-back one re-reads them.
+          // Applies an answer or a rollback to the watch's records; returns whether a read must follow.
           endWrite: function (write, settled, rollback, answeredAt) {
             var at = pendingWrites.indexOf(write);
             if (at !== -1) {
@@ -1430,12 +1469,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
                 baseItems = applyWriteToItems(baseItems, settled);
               }
             }
-            if (active && !stopped && snapshot.status === 'live') {
-              emit();
-            }
-            if (reread) {
-              record.poll();
-            }
+            return reread;
           },
           poll: function () {
             // A read the feed or a write asks for waits for the first answer, which releases it.
@@ -1456,7 +1490,8 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
             if (!active || stopped || record.deferred || inFlight) {
               return;
             }
-            if (pendingWhileHidden || failures > 0 || changeFeed.state === 'unsupported' || changeFeed.state === 'failing') {
+            // Under live push the stream covers the watch, so only a read that is actually pending or retrying polls.
+            if (pendingWhileHidden || failures > 0 || (!pushLive && (changeFeed.state === 'unsupported' || changeFeed.state === 'failing'))) {
               clearTimeout(timer);
               timer = null;
               poll();

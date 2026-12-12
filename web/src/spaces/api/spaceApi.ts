@@ -267,11 +267,7 @@ async function spaceRequest(
       message: "Your sign-in expired. Reload the page to sign in again.",
     });
   }
-  const body = await readJson(response);
-  if (appId !== null && isRecord(body)) {
-    noteRoutingKey(appId, body.routing_key);
-  }
-  return body;
+  return readJson(response);
 }
 
 function malformed(what: string): SpaceApiError {
@@ -948,6 +944,8 @@ export async function callSpaceRpc(
     body: JSON.stringify(rpc),
     signal,
   });
+  // An RPC answer names the owner of the space it was sent to, and no other space.
+  if (isRecord(body)) noteRoutingKey(appId, body.routing_key);
   return isRecord(body) ? body.result : undefined;
 }
 

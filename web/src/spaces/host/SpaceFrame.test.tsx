@@ -3330,6 +3330,22 @@ describe("frame error reports and open timing", () => {
 });
 
 describe("space push", () => {
+  it("opens no push and posts no push events when the server names no owner key", () => {
+    const { frame } = renderFrame();
+    const frameWindow = frame().contentWindow as Window;
+    vi.spyOn(frameWindow, "postMessage").mockImplementation(() => {});
+    const { frameId, nonce } = mountOf(frame());
+    greet(frameWindow, { type: SPACE_HELLO_MESSAGE_TYPE, frameId, nonce });
+    const port = (FakeMessageChannel.created.at(-1) as FakeMessageChannel).port1;
+
+    // Without a key the real subscription declines, so the frame polls exactly as before push.
+    expect(vi.mocked(subscribeSpacePush).mock.results.at(-1)?.value).toBeNull();
+    const pushEvents = port.postMessage.mock.calls.filter(([message]) =>
+      String((message as { event?: string }).event ?? "").startsWith("space."),
+    );
+    expect(pushEvents).toEqual([]);
+  });
+
   it("relays live state and pushed changes from the subscription to the frame's port", () => {
     const { frame } = renderFrame();
     const frameWindow = frame().contentWindow as Window;
