@@ -45,6 +45,7 @@ from omnigent.server.managed_hosts import (
 )
 from omnigent.server.routes import _session_create_validation as create_validation
 from omnigent.server.routes.sessions import create_sessions_router, routes_core
+from omnigent.server.startup_inputs import SENT_AT_LABEL
 from omnigent.stores.conversation_store import (
     _FORK_ONLY_DROPPED_LABEL_KEYS,
     FACTORY_STARTED_BY_LABEL_KEY,
@@ -1349,9 +1350,9 @@ async def test_fork_session_run_config_omitted_inherits() -> None:
     assert fork_call["override_model_override_set"] is False
     assert fork_call["override_reasoning_effort_set"] is False
     assert fork_call["override_terminal_launch_args_set"] is False
-    # Lifecycle attribution is always dropped; run-config labels still inherit.
+    # Lifecycle attribution and the send time always drop; run-config labels still inherit.
     assert fork_call["dropped_label_keys"] == frozenset(
-        {FACTORY_STARTED_BY_LABEL_KEY, FACTORY_STOPPED_BY_LABEL_KEY}
+        {FACTORY_STARTED_BY_LABEL_KEY, FACTORY_STOPPED_BY_LABEL_KEY, SENT_AT_LABEL}
     )
 
 
@@ -1834,9 +1835,9 @@ async def test_fork_same_agent_keeps_permission_mode_label() -> None:
     resp = client.post("/v1/sessions/e9f8f58523cec9a57d3bdf93be543e8c/fork", json={})
 
     assert resp.status_code == 201, f"got {resp.status_code}: {resp.text}"
-    # Only lifecycle attribution is dropped, preserving the permission-mode label.
+    # Only lifecycle attribution and the send time drop, keeping the permission-mode label.
     assert conv_store.fork_calls[0]["dropped_label_keys"] == frozenset(
-        {FACTORY_STARTED_BY_LABEL_KEY, FACTORY_STOPPED_BY_LABEL_KEY}
+        {FACTORY_STARTED_BY_LABEL_KEY, FACTORY_STOPPED_BY_LABEL_KEY, SENT_AT_LABEL}
     )
 
 
