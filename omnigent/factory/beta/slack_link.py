@@ -813,6 +813,18 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
 
         # A sandbox Lead's manager is deleted before its replacement starts.
         sandbox = placement.execution_target == "managed_sandbox"
+        handler = getattr(request.app.state, "session_interrupt", None)
+        tasks = request.app.state.factory.slack_manager_tasks()
+        watcher_id = binding.get("manager_task_id") if binding else None
+        watcher = await asyncio.to_thread(tasks.get, watcher_id) if watcher_id and tasks else None
+        if sandbox and handler is not None and watcher is not None and watcher.session_id:
+            # Before any write: Repair runs where the watcher's runner is, to stop its check.
+            try:
+                await handler(request, watcher.session_id, route_only=True)
+            except WrongReplicaError:
+                raise
+            except OmnigentError:
+                pass  # no runner to route to; Repair goes on here
         found = await request.app.state.factory.slack_manager_executor.run(
             partial(repair_sandbox_manager, interrupt=interrupt) if sandbox else ensure_manager,
             request.app.state.factory,

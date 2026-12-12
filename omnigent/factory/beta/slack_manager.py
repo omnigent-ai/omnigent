@@ -17,7 +17,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from omnigent.db.db_models import DEFAULT_WORKSPACE_ID, current_workspace_id, workspace_scope
 from omnigent.db.envelope import EnvelopeCipherUnavailableError
 from omnigent.entities import MessageData
-from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
 from omnigent.factory.beta.slack_link import (
     BINDING_KIND,
     CLAIM_KIND,
@@ -283,7 +283,11 @@ def _sessionless_state(
     if failure is not None:
         binding["manager_reason"] = start_failed_reason(failure)
         return "needs_repair"
-    if task.state == "active" and payload.get(INITIALIZING_FIELD) == task.id:
+    if payload.get(INITIALIZING_FIELD) != task.id:
+        return "needs_repair"
+    if task.state == "paused" and binding.get("desired_state") == "paused":
+        return "paused"
+    if task.state == "active":
         binding["manager_reason"] = STARTING_REASON
         return "starting"
     return "needs_repair"
@@ -1359,6 +1363,8 @@ def _settled_record(
                 )
             try:
                 interrupt(session_id)
+            except WrongReplicaError:
+                raise
             except Exception:  # the session's status decides below
                 _logger.warning("Could not stop Slack manager %s's check", task.id, exc_info=True)
             session = conversations.get_conversation(session_id)

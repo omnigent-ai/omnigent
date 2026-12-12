@@ -423,7 +423,9 @@ async def test_a_stuck_check_is_interrupted_once_and_its_unanswered_send_is_neve
     conversations.set_session_live_status(watcher.session_id, "running")
     interrupts: list[str] = []
 
-    async def interrupt_ignored(_request: Any, session_id: str, **_kwargs: Any) -> None:
+    async def interrupt_ignored(_request: Any, session_id: str, **kwargs: Any) -> None:
+        if kwargs.get("route_only"):
+            return
         interrupts.append(session_id)
 
     monkeypatch.setattr(app.state, "session_interrupt", interrupt_ignored, raising=False)
@@ -433,7 +435,9 @@ async def test_a_stuck_check_is_interrupted_once_and_its_unanswered_send_is_neve
     assert _binding_payload(app, project, binding["id"]).get("slack_recovery") is None
     assert tasks.get(watcher.id) is not None and fake.terminated == []
 
-    async def interrupt_ends_turn(_request: Any, session_id: str, **_kwargs: Any) -> None:
+    async def interrupt_ends_turn(_request: Any, session_id: str, **kwargs: Any) -> None:
+        if kwargs.get("route_only"):
+            return
         interrupts.append(session_id)
         conversations.set_session_live_status(session_id, "idle")
 
@@ -622,7 +626,9 @@ async def test_a_young_check_refuses_at_once_without_waiting_or_interrupting(
     )
     interrupts: list[str] = []
 
-    async def interrupt(_request: Any, session_id: str, **_kwargs: Any) -> None:
+    async def interrupt(_request: Any, session_id: str, **kwargs: Any) -> None:
+        if kwargs.get("route_only"):
+            return
         interrupts.append(session_id)
 
     monkeypatch.setattr(app.state, "session_interrupt", interrupt, raising=False)
@@ -1011,3 +1017,33 @@ async def test_a_resume_after_a_repairs_final_sync_is_applied_on_release(
     assert repaired.status_code == 200, repaired.text
     replacement = app.state.scheduled_task_store.get(repaired.json()["manager_task_id"])
     assert resumed and replacement.state == "active"
+
+
+@pytest.mark.asyncio
+async def test_repair_routes_to_the_replica_holding_the_watchers_runner(
+    make: Any,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stuck check on another replica's runner sends Repair there, before any write."""
+    fake = _fake_launcher()
+    app, client, project, binding, watcher = await _old_watcher(make, fake, monkeypatch)
+    tasks = app.state.scheduled_task_store
+    conversations = app.state.factory.conversation_store
+    tasks.create_run(
+        uuid.uuid4().hex,
+        watcher.id,
+        "running",
+        int(time.time()) - 20 * 60,
+        conversation_id=watcher.session_id,
+    )
+    conversations.set_session_live_status(watcher.session_id, "running")
+    # The watcher's runner and its live host are connected to another replica.
+    conversations.set_runner_id(watcher.session_id, "runner_elsewhere")
+    host_id = conversations.get_conversation(watcher.session_id).host_id
+    app.state.host_store.upsert_on_connect(host_id, "stub", watcher.user_id, managed_token="t")
+    routed = await _repair(client, project, binding)
+    assert routed.status_code == 400, routed.text
+    assert routed.json()["error"]["code"] == "wrong_replica"
+    assert tasks.get(watcher.id).state == "active"
+    assert _binding_payload(app, project, binding["id"]).get("slack_recovery") is None
+    assert fake.terminated == []

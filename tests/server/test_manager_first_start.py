@@ -912,10 +912,22 @@ async def test_a_link_paused_and_resumed_before_its_first_fire_still_starts(
     binding = linked.json()
     tasks = app.state.scheduled_task_store
     path = f"{_links(project)}/{binding['id']}"
+
+    async def shown() -> str:
+        links = (await client.get(_links(project))).json()["data"]
+        return next(link for link in links if link["id"] == binding["id"])["manager_state"]
+
     assert (await client.post(f"{path}/pause")).status_code == 200
     assert tasks.get(binding["manager_task_id"]).state == "paused"
+    assert await shown() == "paused"
+    # Repair of the paused link starts a replacement that stays paused, and says so.
+    repaired = await client.post(f"{path}/repair")
+    assert repaired.status_code == 200, repaired.text
+    assert repaired.json()["manager_state"] == "paused" and await shown() == "paused"
+    binding = repaired.json()
     resumed = await client.post(f"{path}/resume")
     assert resumed.status_code == 200, resumed.text
+    assert await shown() == "starting"
     watcher = tasks.get(binding["manager_task_id"])
     assert watcher.state == "active" and watcher.session_id is None
     monkeypatch.setattr(sessions, "_run_managed_launch", _Launches(app, fake))
