@@ -90,7 +90,6 @@ class Feature(StrEnum):
     FACTORY_OUTBOX_ELECTION = "factory_outbox_election"
     FACTORY_FORWARDED_TURN_CAPS = "factory_forwarded_turn_caps"
     FACTORY_OWNER_HANDOFFS = "factory_owner_handoffs"
-    FACTORY_SLACK_MANAGER_LAZY_START = "factory_slack_manager_lazy_start"
     TERMINAL_THEME_COLORS = "terminal_theme_colors"
     TERMINAL_FILE_UPLOAD = "terminal_file_upload"
     WORKING_COPY_SNAPSHOT = "working_copy_snapshot"
@@ -648,17 +647,6 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         ),
         owner="server",
         review_by_release="0.30.0",
-        frontend_visible=False,
-    ),
-    FeatureDefinition(
-        feature=Feature.FACTORY_SLACK_MANAGER_LAZY_START,
-        description=(
-            "Start a Slack manager on its first poll, so a Lead in a managed sandbox can "
-            "have one. Turn on only after every replica runs this code: a replica that "
-            "predates it cannot claim waiting managers"
-        ),
-        owner="server",
-        review_by_release="0.33.0",
         frontend_visible=False,
     ),
     FeatureDefinition(

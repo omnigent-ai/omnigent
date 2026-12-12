@@ -91,16 +91,16 @@ async def _sandbox_first_start_watcher(
 
 
 @pytest.mark.asyncio
-async def test_flag_off_a_sandbox_watcher_without_a_session_is_paused(
+async def test_factory_off_a_marked_sandbox_watcher_is_skipped_and_starts_nothing(
     make: Any,  # noqa: F811
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Flag off: a session-less sandbox watcher is refused and paused, as before this change."""
+    """Factory off: a marked watcher's poll is skipped before any binding read, as on main."""
     from omnigent.server.routes import sessions
     from tests.server.helpers import FakeSandboxLauncher
 
     app, _project, task, _binding = await _sandbox_first_start_watcher(make)
-    _features(app, "factory")
+    _features(app, "-factory")
     launched: list[str] = []
 
     async def launch(**kwargs: Any) -> None:
@@ -110,12 +110,9 @@ async def test_flag_off_a_sandbox_watcher_without_a_session_is_paused(
     run = await _fire_on_sandbox(
         app, task, fake=FakeSandboxLauncher(), startup=FakeStartupInputs()
     )
-    assert (run.status, run.error_code) == ("skipped", "factory_slack_binding_unavailable")
-    assert app.state.scheduled_task_store.get(task.id).state == "paused"
+    assert (run.status, run.error_code) == ("skipped", "factory_disabled")
+    assert app.state.scheduled_task_store.get(task.id).session_id is None
     assert launched == []
-
-
-LAZY_FEATURES = "factory,factory_slack_manager_lazy_start"
 
 
 @pytest.mark.asyncio
@@ -128,7 +125,6 @@ async def test_a_sandbox_first_fire_provisions_and_delivers_the_first_mention(
     from tests.server.helpers import FakeSandboxLauncher
 
     app, _project, task, _binding_id = await _sandbox_first_start_watcher(make)
-    _features(app, LAZY_FEATURES)
     fake = FakeSandboxLauncher()
     startup = FakeStartupInputs()
     bound: list[str] = []
@@ -159,7 +155,7 @@ async def test_a_sandbox_first_fire_provisions_and_delivers_the_first_mention(
 
 
 @pytest.mark.asyncio
-async def test_a_watcher_without_the_marker_is_refused_even_with_the_flag_on(
+async def test_a_sandbox_watcher_without_the_marker_is_refused(
     make: Any,  # noqa: F811
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -175,7 +171,6 @@ async def test_a_watcher_without_the_marker_is_refused_even_with_the_flag_on(
         {"manager_initializing": None},
         claim_kind=slack_link.CLAIM_KIND,
     )
-    _features(app, LAZY_FEATURES)
     launched: list[str] = []
 
     async def launch(**kwargs: Any) -> None:
@@ -202,7 +197,6 @@ async def test_owner_only_with_default_public_on_then_the_next_fire_uses_the_ses
 
     app, _project, task, _binding_id = await _sandbox_first_start_watcher(make)
     app.state.default_public_sessions = lambda: "all"
-    _features(app, LAZY_FEATURES)
     fake = FakeSandboxLauncher()
     startup = FakeStartupInputs()
     launched: list[str] = []
@@ -244,7 +238,6 @@ async def test_failed_first_starts_retry_fresh_then_the_third_ends_needs_repair(
     from tests.server.helpers import FakeSandboxLauncher
 
     app, project, task, binding_id = await _sandbox_first_start_watcher(make)
-    _features(app, LAZY_FEATURES)
     fake = FakeSandboxLauncher()
     startup = FakeStartupInputs()
     attempts: list[str] = []
@@ -300,7 +293,6 @@ async def test_a_sandbox_lead_link_saves_an_active_marked_watcher_and_it_deliver
     lead = app.state.factory.live_router_session(app.state.factory.project(project))
     app.state.host_store.bind_sandbox(lead.host_id, provider="fake", sandbox_id="sb-lead")
     app.state.factory.slack_manager_tasks().configure_dispatch(True)
-    _features(app, LAZY_FEATURES)
 
     linked = await _link(client, project)
     assert linked.status_code == 200, linked.text
@@ -347,7 +339,6 @@ async def test_two_overlapping_claims_make_one_session_and_one_sandbox(
     from tests.server.helpers import FakeSandboxLauncher
 
     app, _project, task, _binding_id = await _sandbox_first_start_watcher(make)
-    _features(app, LAZY_FEATURES)
     tasks = app.state.scheduled_task_store
     due = tasks.get(task.id)
     first = tasks.claim_scheduled_run(
@@ -472,7 +463,7 @@ def _sandbox_id_under(app: Any, task: Any) -> str | None:
 
 
 async def _sandbox_lead(make: Any, fake: Any) -> tuple[Any, Any, str]:  # noqa: F811
-    """A project whose Lead runs in a managed sandbox, with the lazy-start flag on."""
+    """A project whose Lead runs in a managed sandbox, with Factory on."""
     from tests.server.test_managed_hosts import _injected_config
 
     app, client, project, _session = await make("factory", opted_in=True, people=True)
@@ -481,7 +472,6 @@ async def _sandbox_lead(make: Any, fake: Any) -> tuple[Any, Any, str]:  # noqa: 
     app.state.host_store.bind_sandbox(lead.host_id, provider="fake", sandbox_id="sb-lead")
     app.state.factory.slack_manager_tasks().configure_dispatch(True)
     app.state.sandbox_config = _injected_config(fake)
-    _features(app, LAZY_FEATURES)
     return app, client, project
 
 
@@ -505,51 +495,21 @@ async def _repair(client: Any, project: str, binding: dict[str, Any]) -> Any:
 
 
 @pytest.mark.asyncio
-async def test_flag_off_repair_for_a_sandbox_lead_is_refused_and_adds_no_replacement(
+async def test_factory_off_repair_for_a_sandbox_lead_is_not_found_and_changes_nothing(
     make: Any,  # noqa: F811
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Flag off: a sandbox Lead's Repair is refused with a conflict and leaves no replacement."""
+    """Factory off: the Repair route is closed, so the watcher and its sandbox are untouched."""
     fake = _fake_launcher()
     app, client, project = await _sandbox_lead(make, fake)
     binding, watcher = await _started_watcher(app, client, project, fake, monkeypatch)
+    _features(app, "-factory")
+    repaired = await _repair(client, project, binding)
+    assert repaired.status_code == 404, repaired.text
     _features(app, "factory")
-    repaired = await _repair(client, project, binding)
-    assert repaired.status_code == 409, repaired.text
-    stored = _binding_payload(app, project, binding["id"])
-    assert stored.get("manager_candidate_task_id") is None
-    assert stored["manager_task_id"] == watcher.id
-
-
-@pytest.mark.asyncio
-async def test_flag_on_repair_for_a_sandbox_lead_is_refused_and_starts_nothing(
-    make: Any,  # noqa: F811
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Flag on: Repair keeps the conflict and adds no replacement task, session or sandbox."""
-    fake = _fake_launcher()
-    app, client, project = await _sandbox_lead(make, fake)
-    binding, watcher = await _started_watcher(app, client, project, fake, monkeypatch)
-    tasks = app.state.scheduled_task_store
-    conversations = app.state.factory.conversation_store
-
-    def snapshot() -> tuple[set[str], set[str], set[str]]:
-        task_ids = {task.id for task in tasks.list(owner_user_id=watcher.user_id)}
-        session_ids = {conv.id for conv in conversations.list_conversations(100, kind=None).data}
-        host_ids = {host.host_id for host in app.state.host_store.list_hosts(watcher.user_id)}
-        return task_ids, session_ids, host_ids
-
-    before = snapshot()
-    repaired = await _repair(client, project, binding)
-    assert repaired.status_code == 409, repaired.text
-    assert "managed sandbox" in repaired.text
-    await _drain_managed_launches()
-    assert snapshot() == before
-    stored = _binding_payload(app, project, binding["id"])
-    assert stored.get("manager_candidate_task_id") is None
-    assert stored.get("manager_initializing") is None
-    assert stored["manager_task_id"] == watcher.id
-    assert tasks.get(watcher.id).state == "active"
+    assert _binding_payload(app, project, binding["id"])["manager_task_id"] == watcher.id
+    assert app.state.scheduled_task_store.get(watcher.id) == watcher
+    assert fake.terminated == []
 
 
 @pytest.mark.asyncio
@@ -636,7 +596,6 @@ async def test_polls_during_a_first_start_make_no_second_attempt(
 
     fake = _fake_launcher()
     app, _project, task, _binding_id = await _sandbox_first_start_watcher(make)
-    _features(app, LAZY_FEATURES)
     reached, release = asyncio.Event(), asyncio.Event()
     launches = _Launches(app, fake, before_bind=(reached, release))
     monkeypatch.setattr(sessions, "_run_managed_launch", launches)
@@ -691,7 +650,6 @@ async def test_a_stale_running_start_stops_blocking_the_next_poll(
 
     fake = _fake_launcher()
     app, _project, task, _binding_id = await _sandbox_first_start_watcher(make)
-    _features(app, LAZY_FEATURES)
     reached, release = asyncio.Event(), asyncio.Event()
     launches = _Launches(app, fake, before_bind=(reached, release))
     monkeypatch.setattr(sessions, "_run_managed_launch", launches)
@@ -718,7 +676,6 @@ async def test_many_polls_during_a_start_still_make_one_attempt(
 
     fake = _fake_launcher()
     app, _project, task, _binding_id = await _sandbox_first_start_watcher(make)
-    _features(app, LAZY_FEATURES)
     reached, release = asyncio.Event(), asyncio.Event()
     launches = _Launches(app, fake, before_bind=(reached, release))
     monkeypatch.setattr(sessions, "_run_managed_launch", launches)
@@ -745,7 +702,6 @@ async def test_a_start_unsettled_past_its_lease_still_holds_the_next_poll(
 
     fake = _fake_launcher()
     app, _project, task, _binding_id = await _sandbox_first_start_watcher(make)
-    _features(app, LAZY_FEATURES)
     monkeypatch.setattr(sessions, "_run_managed_launch", _Launches(app, fake, failures=1))
     await _fire_on_sandbox(app, task, fake=fake, startup=FakeStartupInputs())
     tasks = app.state.scheduled_task_store
@@ -772,7 +728,6 @@ async def test_a_starting_run_older_than_the_stale_cutoff_no_longer_holds_the_ne
 
     fake = _fake_launcher()
     app, _project, task, _binding_id = await _sandbox_first_start_watcher(make)
-    _features(app, LAZY_FEATURES)
     monkeypatch.setattr(sessions, "_run_managed_launch", _Launches(app, fake, failures=1))
     await _fire_on_sandbox(app, task, fake=fake, startup=FakeStartupInputs())
     tasks = app.state.scheduled_task_store
@@ -820,7 +775,6 @@ async def test_three_registration_timeouts_end_in_needs_repair_with_no_live_sand
 
     fake = _fake_launcher()
     app, project, task, binding_id = await _sandbox_first_start_watcher(make)
-    _features(app, LAZY_FEATURES)
     never = asyncio.Event()
     launches = _Launches(app, fake, before_bind=(asyncio.Event(), never))
     monkeypatch.setattr(sessions, "_run_managed_launch", launches)
@@ -843,7 +797,7 @@ async def test_unlink_of_a_connected_host_watcher_makes_no_teardown_call(
     make: Any,  # noqa: F811
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """With the flag off and a connected host, Unlink never tears anything down."""
+    """With a connected host, Unlink never tears anything down."""
     app, client, project, binding, _original = await _manager(make)
     calls: list[Any] = []
     monkeypatch.setattr(app.state.factory, "slack_manager_teardown", calls.append)
@@ -865,7 +819,6 @@ async def test_a_third_failure_outside_the_launch_path_still_stops_a_fourth_star
 
     fake = _fake_launcher()
     app, project, task, binding_id = await _sandbox_first_start_watcher(make)
-    _features(app, LAZY_FEATURES)
     monkeypatch.setattr(sessions, "_run_managed_launch", _Launches(app, fake, failures=2))
     for _ in range(2):
         await _fire_on_sandbox(app, task, fake=fake, startup=FakeStartupInputs())
@@ -895,3 +848,55 @@ async def test_a_third_failure_outside_the_launch_path_still_stops_a_fourth_star
     assert manager_state(app.state.factory, app.state.factory.project(project), binding) == (
         "needs_repair"
     )
+
+
+@pytest.mark.asyncio
+async def test_a_failed_marker_clear_after_the_bind_still_delivers(
+    make: Any,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The bound launch succeeds even when clearing the first-start marker fails."""
+    from omnigent.server.routes import sessions
+
+    fake = _fake_launcher()
+    app, _project, task, _binding_id = await _sandbox_first_start_watcher(make)
+    beta = app.state.factory.beta
+    update = beta.update_claim_metadata
+
+    def marker_clear_fails(*args: Any, **kwargs: Any) -> Any:
+        if args[3].get("manager_initializing", "kept") is None:
+            raise RuntimeError("the database is unavailable")
+        return update(*args, **kwargs)
+
+    monkeypatch.setattr(beta, "update_claim_metadata", marker_clear_fails)
+    monkeypatch.setattr(sessions, "_run_managed_launch", _Launches(app, fake))
+    startup = FakeStartupInputs()
+    run = await _fire_on_sandbox(app, task, fake=fake, startup=startup)
+    current = app.state.scheduled_task_store.get(task.id)
+    assert current.session_id is not None and run.status != "failed", run.error
+    assert [item["session_id"] for item in startup.enqueued] == [current.session_id]
+    assert startup.launch_failures == []
+    assert fake.terminated == []
+
+
+@pytest.mark.asyncio
+async def test_factory_turned_off_mid_start_makes_no_beta_reads_when_the_start_binds(
+    make: Any,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The owner's live Factory gate is checked before the completion path's binding write."""
+    from omnigent.server.routes import sessions
+    from tests._helpers.statements import recorded_statements
+
+    fake = _fake_launcher()
+    app, _project, task, _binding_id = await _sandbox_first_start_watcher(make)
+    reached, release = asyncio.Event(), asyncio.Event()
+    launches = _Launches(app, fake, before_bind=(reached, release))
+    monkeypatch.setattr(sessions, "_run_managed_launch", launches)
+    await _poll_sandbox(app, task, fake=fake, startup=FakeStartupInputs())
+    await asyncio.wait_for(reached.wait(), 30)
+    _features(app, "-factory")
+    with recorded_statements(engines=[app.state.factory.beta._engine]) as statements:
+        release.set()
+        await _drain_managed_launches()
+    assert [sql for sql in statements if "beta_factory" in sql] == []

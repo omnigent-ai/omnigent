@@ -637,7 +637,6 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         from omnigent.factory.beta.slack_manager import (
             _require_owner,
             cleanup_pending_manager,
-            retire_candidate,
             retire_manager,
             teardown_link_sandbox,
         )
@@ -685,18 +684,6 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                     payload,
                     actor=caller.user_id,
                 )
-                candidate_id = payload.get("manager_candidate_task_id")
-                if candidate_id and (
-                    retire_candidate(
-                        request.app.state.factory, caller.project.id, key, candidate_id
-                    )
-                    == "failed"
-                ):
-                    # Keep the pointer, so a retried Unlink still finds the replacement.
-                    raise OmnigentError(
-                        "Could not remove a Slack manager replacement; retry Unlink",
-                        code=ErrorCode.CONFLICT,
-                    )
                 if previous is not None:
                     teardown_link_sandbox(
                         request.app.state.factory, previous, payload, (caller.project.id, key)
@@ -728,7 +715,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                         )
                 if previous is not None:
                     # Again once the watcher is gone: a first start that registered in between
-                    # saw it still present. The first call above keeps a failure retryable.
+                    # saw it still present. The reaper retries a failed stop from the tombstone.
                     try:
                         teardown_link_sandbox(
                             request.app.state.factory, previous, payload, (caller.project.id, key)
@@ -770,12 +757,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         request: Request, binding_id: str, caller: BetaCaller = owner
     ) -> dict[str, Any]:
         """Repair a link's private manager without changing its channel."""
-        from omnigent.factory.beta.slack_manager import (
-            ensure_manager,
-            manager_state,
-            repair_manager_lazily,
-        )
-        from omnigent.server.feature_flags import Feature
+        from omnigent.factory.beta.slack_manager import ensure_manager, manager_state
 
         key = parse_id(binding_id)
         if key is None:
@@ -814,9 +796,8 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             ).result()
             return chosen, ()
 
-        lazy = request.app.state.feature_flags.enabled(Feature.FACTORY_SLACK_MANAGER_LAZY_START)
         found = await request.app.state.factory.slack_manager_executor.run(
-            repair_manager_lazily if lazy else ensure_manager,
+            ensure_manager,
             request.app.state.factory,
             caller.project,
             key,

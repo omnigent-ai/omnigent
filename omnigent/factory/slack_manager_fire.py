@@ -9,7 +9,6 @@ from typing import TYPE_CHECKING, Any
 
 from omnigent.factory.project_settings import factory_enabled
 from omnigent.factory.slack_trigger import factory_target
-from omnigent.server.feature_flags import Feature
 from omnigent.server.routes.scheduled_task_permissions import (
     owns_scheduled_task,
     scheduled_task_owner_id,
@@ -88,10 +87,8 @@ def publish_manager_checkpoint(app_state: Any, task: ScheduledTask, payload: Any
         MANAGER_CHECKPOINT_CLAIM,
     )
 
-    flags = getattr(app_state, "feature_flags", None)
-    if payload is None or flags is None:
-        return
-    if not flags.enabled(Feature.FACTORY_SLACK_MANAGER_LAZY_START):
+    del app_state
+    if payload is None:
         return
     target = factory_target(task.prompt)
     value = payload.get(CHECKPOINT_FIELD)
@@ -130,13 +127,15 @@ MAX_FIRST_START_ATTEMPTS = 3
 START_RETRY_ADVICE = "Unlink and link the channel again to retry."
 
 
-def _lazy_start_factory(app_state: Any) -> Any | None:
-    """The factory, when the lazy first-start flag is on; ``None`` costs no read."""
-    flags = getattr(app_state, "feature_flags", None)
+def manager_factory(app_state: Any, task: ScheduledTask) -> Any | None:
+    """The factory, for a Slack manager whose owner has Factory on; ``None`` costs no read."""
     factory = getattr(app_state, "factory", None)
-    if factory is None or flags is None:
-        return None
-    if not flags.enabled(Feature.FACTORY_SLACK_MANAGER_LAZY_START):
+    if (
+        factory is None
+        or factory_target(task.prompt) is None
+        or not factory.may_be_enabled()
+        or not factory.enabled_for(task.user_id)
+    ):
         return None
     return factory
 
@@ -147,7 +146,7 @@ async def initializing_first_start_retry(app_state: Any, task: ScheduledTask) ->
     from omnigent.factory.beta.slack_manager import INITIALIZING_FIELD
 
     target = factory_target(task.prompt)
-    factory = _lazy_start_factory(app_state)
+    factory = manager_factory(app_state, task)
     if target is None or factory is None:
         return False
     doc = await asyncio.to_thread(
@@ -162,7 +161,7 @@ async def record_first_start_failure(app_state: Any, task: ScheduledTask, reason
     from omnigent.factory.beta.slack_manager import INITIALIZING_FIELD, START_FAILURE_FIELD
 
     target = factory_target(task.prompt)
-    factory = _lazy_start_factory(app_state)
+    factory = manager_factory(app_state, task)
     if target is None or factory is None:
         return
     await asyncio.to_thread(
@@ -182,15 +181,19 @@ async def clear_manager_initializing(app_state: Any, task: ScheduledTask) -> Non
     from omnigent.factory.beta.slack_manager import INITIALIZING_FIELD, START_FAILURE_FIELD
 
     target = factory_target(task.prompt)
-    factory = _lazy_start_factory(app_state)
+    factory = manager_factory(app_state, task)
     if target is None or factory is None:
         return
-    await asyncio.to_thread(
-        factory.beta.update_claim_metadata,
-        target[0],
-        BINDING_KIND,
-        target[1],
-        {INITIALIZING_FIELD: None, START_FAILURE_FIELD: None},
-        claim_kind=CLAIM_KIND,
-        expected_metadata={INITIALIZING_FIELD: task.id},
-    )
+    try:
+        await asyncio.to_thread(
+            factory.beta.update_claim_metadata,
+            target[0],
+            BINDING_KIND,
+            target[1],
+            {INITIALIZING_FIELD: None, START_FAILURE_FIELD: None},
+            claim_kind=CLAIM_KIND,
+            expected_metadata={INITIALIZING_FIELD: task.id},
+        )
+    except Exception:
+        # The launch has bound; the next Repair finds the stale marker on a bound watcher.
+        _logger.warning("Could not clear Slack manager %s's start marker", task.id, exc_info=True)

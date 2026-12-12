@@ -89,10 +89,10 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.slack_manager_fire import (
     MAX_FIRST_START_ATTEMPTS,
     START_RETRY_ADVICE,
-    _lazy_start_factory,
     clear_manager_checkpoint_after_send,
     clear_manager_initializing,
     initializing_first_start_retry,
+    manager_factory,
     manager_fire_problem,
     record_first_start_failure,
     skip_disabled_manager_fire,
@@ -1448,9 +1448,8 @@ async def _release_replaceable_session(deps: FireDeps, task: ScheduledTask) -> S
     conv = await asyncio.to_thread(deps.conversation_store.get_conversation, session_id)
     if (
         conv is not None
-        and factory_target(task.prompt) is not None
-        and _lazy_start_factory(deps.app_state) is not None
         and conv.host_id is None
+        and manager_factory(deps.app_state, task) is not None
         and await asyncio.to_thread(_active_attach_run, deps, conv.id) is not None
     ):
         # A poll during a manager's start leaves its session for that start to bind.
@@ -1464,7 +1463,7 @@ async def _release_replaceable_session(deps: FireDeps, task: ScheduledTask) -> S
         and conv.host_id is None
         and await initializing_first_start_retry(deps.app_state, task)
     )
-    if retry and await _give_up_first_start(deps, task):
+    if retry and await _give_up_first_start(deps, task, marked=True):
         # Attempts that ended in recovery or after binding count too; none launches past the cap.
         raise _CannotLaunchScheduledFire(
             f"The Slack manager's sandbox did not start. {START_RETRY_ADVICE}",
@@ -3604,7 +3603,7 @@ def _make_managed_sandbox_start(deps: FireDeps) -> ManagedLaunchStart:
 
 async def _manager_removed(deps: FireDeps, task: ScheduledTask) -> bool:
     """Whether a flag-on Slack manager's watcher was deleted while its sandbox launched."""
-    if factory_target(task.prompt) is None or _lazy_start_factory(deps.app_state) is None:
+    if manager_factory(deps.app_state, task) is None:
         return False
     current = await asyncio.to_thread(deps.scheduled_task_store.get, task.id)
     return current is None or current.state == "deleted"
@@ -3621,15 +3620,17 @@ async def _end_failed_first_start(
         )
     await _fail_running_run(deps, session_id, error, error_code)
     if marked:
-        await _give_up_first_start(deps, task)
+        await _give_up_first_start(deps, task, marked=True)
 
 
-async def _give_up_first_start(deps: FireDeps, task: ScheduledTask) -> bool:
+async def _give_up_first_start(
+    deps: FireDeps, task: ScheduledTask, *, marked: bool | None = None
+) -> bool:
     """Once a marked first start is out of attempts, pause it and keep why.
 
-    Returns whether it gave up.
+    *marked* is the caller's own marker read, if it made one. Returns whether it gave up.
     """
-    if not await initializing_first_start_retry(deps.app_state, task):
+    if not (marked or await initializing_first_start_retry(deps.app_state, task)):
         return False
     failed = await asyncio.to_thread(
         deps.scheduled_task_store.list_failed_runs,

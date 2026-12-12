@@ -19,7 +19,7 @@ import pytest_asyncio
 import sqlalchemy as sa
 from fastapi import FastAPI
 
-from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.errors import OmnigentError
 from omnigent.factory.beta import slack_link
 from omnigent.factory.beta.slack_link import SlackLinkBody
 from omnigent.factory.beta.store import WORKSPACE_SCOPE
@@ -158,10 +158,15 @@ def _sql_failure(engine: Any, fragment: str, *, error: Exception | None = None) 
 
 
 async def _fire(
-    app: FastAPI, task: Any, *, runtime: Any = None, observed: list[Any] | None = None
+    app: FastAPI,
+    task: Any,
+    *,
+    runtime: Any = None,
+    observed: list[Any] | None = None,
+    prompts: list[str] | None = None,
 ) -> tuple[list[tuple[str, str]], Any]:
     from omnigent.server.scheduled.fire import FireDeps, build_on_fire
-    from omnigent.server.scheduled.source_session import MANAGER_CHECKPOINT
+    from omnigent.server.scheduled.source_session import MANAGER_CHECKPOINT, run_prompt_text
     from tests.server.scheduled.test_fire import _drain
 
     state = app.state
@@ -172,6 +177,8 @@ async def _fire(
         delivered.append((conversation.id, effective.prompt))
         if observed is not None:
             observed.append(MANAGER_CHECKPOINT.get())
+        if prompts is not None:
+            prompts.append(run_prompt_text(effective))
 
     deps = FireDeps(
         scheduled_task_store=state.scheduled_task_store,
@@ -1143,27 +1150,7 @@ async def test_ticket_thread_labels_validate_both_writes_against_live_links(
         assert refused.status_code == 400, refused.text
 
 
-# ── Lazy Repair: the replacement is prepared off the pointer, then swapped in ─────────
-
-LAZY_FEATURES = "factory,factory_slack_manager_lazy_start"
-
-
-def _hold_repair_preparation(
-    monkeypatch: pytest.MonkeyPatch,
-) -> tuple[asyncio.Event, asyncio.Event]:
-    """Park a Repair inside the replacement's host preparation until the test releases it."""
-    from omnigent.server.routes import _workspace_validation
-
-    reached, release = asyncio.Event(), asyncio.Event()
-    stat = _workspace_validation._ask_host_stat
-
-    async def hold(**fields: Any) -> Any:
-        reached.set()
-        await asyncio.wait_for(release.wait(), 30)
-        return await stat(**fields)
-
-    monkeypatch.setattr(_workspace_validation, "_ask_host_stat", hold)
-    return reached, release
+# ── A connected-host Repair carries the replaced manager's checkpoint ─────────
 
 
 def _ago(hours: float) -> str:
@@ -1195,34 +1182,13 @@ def _stored_binding(app: FastAPI, project: str, binding_id: str) -> dict[str, An
 
 
 @pytest.mark.asyncio
-async def test_lazy_repair_keeps_the_working_watcher_until_the_swap(
-    make: Any, monkeypatch: pytest.MonkeyPatch
+async def test_a_connected_repair_carries_the_checkpoint_into_the_first_prompt(
+    make: Any,
 ) -> None:
-    """While the replacement prepares, the working watcher still holds the binding and session."""
-    app, client, project, binding, original = await _manager(make)
-    _features(app, LAZY_FEATURES)
-    reached, release = _hold_repair_preparation(monkeypatch)
-    path = f"{_links(project)}/{binding['id']}"
-    repairing = asyncio.create_task(client.post(path + "/repair"))
-    try:
-        await asyncio.wait_for(reached.wait(), 30)
-        during = app.state.scheduled_task_store.get(original.id)
-        assert during.state == "active" and during.session_id == original.session_id
-    finally:
-        release.set()
-        result = await repairing
-    assert result.status_code == 200, result.text
-    assert result.json()["manager_task_id"] != original.id
-    assert app.state.scheduled_task_store.get(original.id) is None
-
-
-@pytest.mark.asyncio
-async def test_lazy_repair_carries_the_checkpoint_into_the_replacement_run(make: Any) -> None:
-    """The replaced manager's CHECKED_THROUGH is stored, and the first run names it."""
+    """Main's Repair stores the replaced manager's CHECKED_THROUGH; the first prompt names it."""
     app, client, project, binding, original = await _manager(make)
     checked = _ago(2)
     _seed_checkpoint(app, original.session_id, checked)
-    _features(app, LAZY_FEATURES)
     result = await client.post(f"{_links(project)}/{binding['id']}/repair")
     assert result.status_code == 200, result.text
     assert _stored_binding(app, project, binding["id"])["slack_checked_through"] == checked
@@ -1230,10 +1196,12 @@ async def test_lazy_repair_carries_the_checkpoint_into_the_replacement_run(make:
     replacement = app.state.scheduled_task_store.get(result.json()["manager_task_id"])
     assert f"CHECKED_THROUGH: {checked}" not in replacement.prompt
     observed: list[Any] = []
-    await _fire(app, replacement, observed=observed)
+    prompts: list[str] = []
+    await _fire(app, replacement, observed=observed, prompts=prompts)
     await _fire(app, replacement, observed=observed)
     # The note is carried once; later runs name no checkpoint, and the stored cursor stays.
     assert observed == [checked, None]
+    assert f"checked Slack through CHECKED_THROUGH: {checked}" in prompts[0]
     assert _stored_binding(app, project, binding["id"])["slack_checked_through"] == checked
 
 
@@ -1247,7 +1215,6 @@ async def test_a_skipped_first_fire_keeps_the_checkpoint_for_the_next_run(
     app, client, project, binding, original = await _manager(make)
     checked = _ago(2)
     _seed_checkpoint(app, original.session_id, checked)
-    _features(app, LAZY_FEATURES)
     result = await client.post(f"{_links(project)}/{binding['id']}/repair")
     replacement = app.state.scheduled_task_store.get(result.json()["manager_task_id"])
     reconnect = fire_mod._await_host_reconnect
@@ -1271,107 +1238,16 @@ async def test_a_skipped_first_fire_keeps_the_checkpoint_for_the_next_run(
 
 
 @pytest.mark.asyncio
-async def test_a_failed_lazy_attach_leaves_the_working_watcher_and_no_replacement(
-    make: Any, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """An attach that fails after the session exists discards the session and the replacement."""
-    from omnigent.factory.beta import slack_manager
-    from omnigent.factory.slack_trigger import factory_target
-
-    app, client, project, binding, original = await _manager(make)
-    _features(app, LAZY_FEATURES)
-    attached: list[str] = []
-    real_prepare = slack_manager._prepare_manager_session
-
-    def prepare_then_record(factory: Any, task: Any, target: Any) -> Any:
-        prepared = real_prepare(factory, task, target)
-        attached.append(prepared.session_id)
-        return prepared
-
-    def attach_fails(factory: Any, project_id: str, binding_id: str, operation: Any) -> None:
-        raise OmnigentError("The Lead's host went away", code=ErrorCode.CONFLICT)
-
-    monkeypatch.setattr(slack_manager, "_prepare_manager_session", prepare_then_record)
-    monkeypatch.setattr(slack_manager, "_require_repair_operation", attach_fails)
-    result = await client.post(f"{_links(project)}/{binding['id']}/repair")
-    assert result.status_code != 200, result.text
-    tasks = app.state.scheduled_task_store
-    assert tasks.get(original.id).state == "active"
-    stored = _stored_binding(app, project, binding["id"])
-    assert stored["manager_task_id"] == original.id
-    assert stored.get("manager_candidate_task_id") is None
-    managers = [
-        task
-        for task in tasks.list(owner_user_id=ALICE)
-        if factory_target(task.prompt) == (project, binding["id"])
-    ]
-    assert [task.id for task in managers] == [original.id]
-    assert [app.state.factory.conversation_store.get_conversation(sid) for sid in attached] == [
-        None
-    ]
-
-
-@pytest.mark.asyncio
-async def test_pause_during_a_lazy_repair_governs_the_replacement(
-    make: Any, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A Pause accepted while the replacement prepares leaves the swapped-in watcher paused."""
-    app, client, project, binding, _original = await _manager(make)
-    _features(app, LAZY_FEATURES)
-    reached, release = _hold_repair_preparation(monkeypatch)
-    path = f"{_links(project)}/{binding['id']}"
-    repairing = asyncio.create_task(client.post(path + "/repair"))
-    try:
-        await asyncio.wait_for(reached.wait(), 30)
-        paused = await client.post(path + "/pause")
-        assert paused.status_code == 200, paused.text
-    finally:
-        release.set()
-        result = await repairing
-    assert result.status_code == 200, result.text
-    current = app.state.scheduled_task_store.get(result.json()["manager_task_id"])
-    assert current.state == "paused" and result.json()["desired_state"] == "paused"
-
-
-@pytest.mark.asyncio
-async def test_unlink_during_a_lazy_repair_is_refused_and_leaves_no_orphan(
-    make: Any, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Unlink cannot take the repair's claim; the swapped-in watcher stays the link's manager."""
-    app, client, project, binding, _original = await _manager(make)
-    _features(app, LAZY_FEATURES)
-    reached, release = _hold_repair_preparation(monkeypatch)
-    path = f"{_links(project)}/{binding['id']}"
-    repairing = asyncio.create_task(client.post(path + "/repair"))
-    try:
-        await asyncio.wait_for(reached.wait(), 30)
-        removed = await asyncio.wait_for(client.delete(path), 10)
-        assert removed.status_code == 409, removed.text
-    finally:
-        release.set()
-        result = await repairing
-    assert result.status_code == 200, result.text
-    assert (
-        _stored_binding(app, project, binding["id"])["manager_task_id"]
-        == result.json()["manager_task_id"]
-    )
-
-
-@pytest.mark.asyncio
-async def test_flag_off_repair_keeps_the_binding_checkpoint_and_replaces_as_before(
-    make: Any,
-) -> None:
-    """Mixed versions: an eager Repair keeps a checkpoint a newer replica wrote."""
+async def test_a_second_connected_repair_keeps_the_stored_checkpoint(make: Any) -> None:
+    """A replacement with no reply of its own yet keeps the checkpoint the first Repair stored."""
     app, client, project, binding, original = await _manager(make)
     checked = _ago(2)
     _seed_checkpoint(app, original.session_id, checked)
-    _features(app, LAZY_FEATURES)
     assert (await client.post(f"{_links(project)}/{binding['id']}/repair")).status_code == 200
-    _features(app, "factory")
     result = await client.post(f"{_links(project)}/{binding['id']}/repair")
     assert result.status_code == 200, result.text
     assert _stored_binding(app, project, binding["id"])["slack_checked_through"] == checked
-    assert "manager_residual" not in result.json()
+    assert result.json()["manager_residual"].startswith("Deliveries the replaced manager")
     assert app.state.scheduled_task_store.get(result.json()["manager_task_id"]).state == "active"
 
 
@@ -1413,186 +1289,31 @@ def test_the_carried_checkpoint_is_bounded_and_strict(
 
 
 @pytest.mark.asyncio
-async def test_flag_off_a_manager_run_names_no_checkpoint() -> None:
-    """With the lazy-start flag off, a run names no checkpoint even if its binding carries one."""
-    from omnigent.factory.beta.slack_manager import (
-        CHECKPOINT_FIELD,
-        CHECKPOINT_TASK_FIELD,
-        manager_configuration,
-    )
-    from omnigent.factory.slack_manager_fire import publish_manager_checkpoint
-    from omnigent.server.feature_flags import resolve_feature_flags
-    from omnigent.server.scheduled.source_session import (
-        MANAGER_CHECKPOINT,
-        MANAGER_CHECKPOINT_CLAIM,
-    )
-
-    prompt = manager_configuration("1" * 32, "2" * 32, CHANNEL)["prompt"]
-    task = SimpleNamespace(id="task_replacement", prompt=prompt)
-    payload = {CHECKPOINT_FIELD: _ago(2), CHECKPOINT_TASK_FIELD: task.id}
-    app_state = SimpleNamespace(
-        feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
-    )
-    publish_manager_checkpoint(app_state, task, payload)
-    assert MANAGER_CHECKPOINT.get() is None and MANAGER_CHECKPOINT_CLAIM.get() is None
-
-
-@pytest.mark.asyncio
-async def test_unlink_removes_a_replacement_a_crash_left_before_its_swap(
-    make: Any, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A crash before the swap leaves a replacement behind; Unlink sweeps it."""
-    from omnigent.factory.beta import slack_manager
+async def test_factory_off_a_manager_run_names_no_checkpoint(make: Any) -> None:
+    """With Factory off, a run is skipped before the binding read, so it names no checkpoint."""
+    from omnigent.server.scheduled.source_session import MANAGER_CHECKPOINT
 
     app, client, project, binding, original = await _manager(make)
-    _features(app, LAZY_FEATURES)
-    attached: list[str] = []
-    real_prepare = slack_manager._prepare_manager_session
+    _seed_checkpoint(app, original.session_id, _ago(2))
+    result = await client.post(f"{_links(project)}/{binding['id']}/repair")
+    replacement = app.state.scheduled_task_store.get(result.json()["manager_task_id"])
+    _features(app, "-factory")
+    observed: list[Any] = []
+    delivered, run = await _fire(app, replacement, observed=observed)
+    assert delivered == [] and (run.status, run.error_code) == ("skipped", "factory_disabled")
+    assert MANAGER_CHECKPOINT.get() is None
 
-    def prepare_then_record(factory: Any, task: Any, target: Any) -> Any:
-        prepared = real_prepare(factory, task, target)
-        attached.append(prepared.session_id)
-        return prepared
 
-    def crash(factory: Any, project_id: str, binding_id: str, operation: Any) -> None:
-        raise OmnigentError("The process stopped", code=ErrorCode.CONFLICT)
-
-    monkeypatch.setattr(slack_manager, "_prepare_manager_session", prepare_then_record)
-    monkeypatch.setattr(slack_manager, "_require_repair_operation", crash)
-    # A crash runs no cleanup, so the replacement is left behind.
-    monkeypatch.setattr(slack_manager, "_discard_candidate", lambda *_args, **_kwargs: None)
-    path = f"{_links(project)}/{binding['id']}"
-    assert (await client.post(path + "/repair")).status_code != 200
-    monkeypatch.undo()
-    candidate_id = _stored_binding(app, project, binding["id"])["manager_candidate_task_id"]
-    tasks = app.state.scheduled_task_store
-    assert candidate_id is not None and tasks.get(candidate_id) is not None
-    assert tasks.get(original.id).state == "active"
-
-    removed = await client.delete(path)
-    assert removed.status_code == 200, removed.text
-    assert tasks.get(candidate_id) is None
-    assert app.state.factory.conversation_store.get_conversation(attached[0]) is None
-    assert tasks.get(original.id) is None
+# Measured before Factory became the only gate, with the old start switch off and on alike.
+BOUND_CONNECTED_POLL_STATEMENTS = 98
 
 
 @pytest.mark.asyncio
-async def test_a_failed_candidate_cleanup_is_logged_and_its_pointer_kept(
-    make: Any, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    """A failed cleanup logs its ids and keeps the pointer, so the next Unlink retries it."""
-    from omnigent.factory.beta import slack_manager
-
-    app, client, project, binding, _original = await _manager(make)
-    _features(app, LAZY_FEATURES)
-    tasks = app.state.scheduled_task_store
-    real_delete = tasks.delete
-
-    def crash(factory: Any, project_id: str, binding_id: str, operation: Any) -> None:
-        raise OmnigentError("The process stopped", code=ErrorCode.CONFLICT)
-
-    def broken_delete(*_args: Any, **_kwargs: Any) -> bool:
-        raise RuntimeError("the store is unreachable")
-
-    monkeypatch.setattr(slack_manager, "_require_repair_operation", crash)
-    monkeypatch.setattr(tasks, "delete", broken_delete)
-    with caplog.at_level("WARNING", logger=slack_manager.__name__):
-        result = await client.post(f"{_links(project)}/{binding['id']}/repair")
-    assert result.status_code != 200
-    messages = [record.getMessage() for record in caplog.records]
-    assert any(
-        "could not delete the watcher" in message and binding["id"] in message
-        for message in messages
-    ), messages
-    candidate_id = _stored_binding(app, project, binding["id"])["manager_candidate_task_id"]
-    assert candidate_id is not None and tasks.get(candidate_id) is not None
-
-    monkeypatch.setattr(tasks, "delete", real_delete)
-    removed = await client.delete(f"{_links(project)}/{binding['id']}")
-    assert removed.status_code == 200, removed.text
-    assert tasks.get(candidate_id) is None
-
-
-@pytest.mark.asyncio
-async def test_a_replacement_cannot_be_deleted_as_an_ordinary_task_during_its_preparation(
-    make: Any, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The watcher being prepared is changed only by Repair, so the owner's delete is refused."""
-    app, client, project, binding, _original = await _manager(make)
-    _features(app, LAZY_FEATURES)
-    reached, release = _hold_repair_preparation(monkeypatch)
-    path = f"{_links(project)}/{binding['id']}"
-    repairing = asyncio.create_task(client.post(path + "/repair"))
-    try:
-        await asyncio.wait_for(reached.wait(), 30)
-        candidate_id = _stored_binding(app, project, binding["id"])["manager_candidate_task_id"]
-        refused = await client.delete(f"/v1/scheduled-tasks/{candidate_id}")
-        assert refused.status_code >= 400, refused.text
-    finally:
-        release.set()
-        result = await repairing
-    assert result.status_code == 200, result.text
-    assert result.json()["manager_task_id"] == candidate_id
-    assert app.state.scheduled_task_store.get(candidate_id) is not None
-
-
-@pytest.mark.asyncio
-async def test_a_replacement_removed_mid_preparation_is_never_swapped_in(
-    make: Any, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A watcher that vanishes before the swap fails Repair; the link keeps its own watcher."""
-    app, client, project, binding, original = await _manager(make)
-    _features(app, LAZY_FEATURES)
-    reached, release = _hold_repair_preparation(monkeypatch)
-    path = f"{_links(project)}/{binding['id']}"
-    tasks = app.state.scheduled_task_store
-    repairing = asyncio.create_task(client.post(path + "/repair"))
-    try:
-        await asyncio.wait_for(reached.wait(), 30)
-        candidate_id = _stored_binding(app, project, binding["id"])["manager_candidate_task_id"]
-        tasks.delete(candidate_id)
-    finally:
-        release.set()
-        result = await repairing
-    assert result.status_code != 200, result.text
-    stored = _stored_binding(app, project, binding["id"])
-    assert stored["manager_task_id"] == original.id
-    assert stored.get("manager_candidate_task_id") is None
-    assert tasks.get(original.id).state == "active"
-
-
-@pytest.mark.asyncio
-async def test_unlink_leaves_a_leftover_replacement_that_was_repurposed(
-    make: Any, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A leftover that stopped being a replacement is not discarded by Unlink."""
-    from omnigent.factory.beta import slack_manager
-
-    app, client, project, binding, _original = await _manager(make)
-    _features(app, LAZY_FEATURES)
-    attached: list[str] = []
-    real_prepare = slack_manager._prepare_manager_session
-
-    def prepare_then_record(factory: Any, task: Any, target: Any) -> Any:
-        prepared = real_prepare(factory, task, target)
-        attached.append(prepared.session_id)
-        return prepared
-
-    def crash(factory: Any, project_id: str, binding_id: str, operation: Any) -> None:
-        raise OmnigentError("The process stopped", code=ErrorCode.CONFLICT)
-
-    monkeypatch.setattr(slack_manager, "_prepare_manager_session", prepare_then_record)
-    monkeypatch.setattr(slack_manager, "_require_repair_operation", crash)
-    monkeypatch.setattr(slack_manager, "_discard_candidate", lambda *_a, **_k: None)
-    path = f"{_links(project)}/{binding['id']}"
-    assert (await client.post(path + "/repair")).status_code != 200
-    monkeypatch.undo()
-    candidate_id = _stored_binding(app, project, binding["id"])["manager_candidate_task_id"]
-    tasks = app.state.scheduled_task_store
-    # An ordinary automation now, e.g. after a replica that predates the guard edited it.
-    tasks.update(candidate_id, prompt="Owner's ordinary work")
-
-    removed = await client.delete(path)
-    assert removed.status_code == 200, removed.text
-    assert tasks.get(candidate_id).prompt == "Owner's ordinary work"
-    assert app.state.factory.conversation_store.get_conversation(attached[0]) is not None
+async def test_a_bound_connected_watcher_poll_runs_the_same_statements(make: Any) -> None:
+    """Gating on Factory alone keeps a bound connected-host poll's statements unchanged."""
+    app, _client, _project, _binding, task = await _manager(make)
+    await _fire(app, task)
+    with recorded_statements(engines=[sa.Engine]) as statements:
+        delivered, _run = await _fire(app, task)
+    assert len(delivered) == 1
+    assert len(statements) == BOUND_CONNECTED_POLL_STATEMENTS
