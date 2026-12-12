@@ -2575,6 +2575,9 @@ async def test_withheld_echo_holds_later_inputs_for_one_hold_period(
 ) -> None:
     """A withheld echo holds the inputs behind it one hold period; each goes out once, in order."""
     env = startup_env
+    env.app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "saved_message_delivery"}
+    )
     hold_s = 0.5
     monkeypatch.setattr("omnigent.server.startup_inputs._RECEIPT_HOLD_S", hold_s)
     session_id = await _create(env, name=CLAUDE_NATIVE_CODING_AGENT.agent_name)
@@ -2697,6 +2700,9 @@ async def test_restart_rebuilds_receipts_in_the_order_inputs_were_sent(
 ) -> None:
     """Inputs go out in saved order, so a restart's receipt cache matches each echo as sent."""
     env = startup_env
+    env.app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "saved_message_delivery"}
+    )
     monkeypatch.setattr("omnigent.server.startup_inputs._RECEIPT_HOLD_S", 0.5)
     session_id = await _create(env, name=CLAUDE_NATIVE_CODING_AGENT.agent_name, initial_input=None)
     _tunnel_runner(env, session_id)
@@ -2767,20 +2773,15 @@ async def test_restart_rebuilds_receipts_in_the_order_inputs_were_sent(
         await restarted.shutdown()
 
 
-@pytest.mark.parametrize(
-    "released",
-    [
-        ["Released one", "Released two", "Released three"],
-        # No feature flags set, so this is the flag-off case; a single follower stays queued.
-        ["Released one"],
-    ],
-    ids=["three_followers", "flag_off_one_follower"],
-)
 async def test_release_past_an_unconfirmed_input_keeps_the_drain_backoff(
-    startup_env: _Env, monkeypatch: pytest.MonkeyPatch, released: list[str]
+    startup_env: _Env, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Releases past one unconfirmed input share the drain's backoff, not a fresh one each."""
     env = startup_env
+    env.app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "saved_message_delivery"}
+    )
+    released = ["Released one", "Released two", "Released three"]
     # A hold long enough for the backoff to climb.
     monkeypatch.setattr("omnigent.server.startup_inputs._RECEIPT_HOLD_S", 2.0)
     session_id = await _create(env, name=CLAUDE_NATIVE_CODING_AGENT.agent_name, initial_input=None)
@@ -2858,10 +2859,15 @@ def _doubling_retry_delay(attempts: int, *, base_seconds: float, max_seconds: fl
     return min(max_seconds, base_seconds * 2 ** (attempts - 1))
 
 
-async def test_unconfirmed_input_with_no_follower_adds_no_drain_pass(
-    startup_env: _Env, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    "followers",
+    [[], ["Queued one", "Queued two"]],
+    ids=["no_follower", "two_followers"],
+)
+async def test_flag_off_unconfirmed_input_holds_the_queue_on_main_cadence(
+    startup_env: _Env, monkeypatch: pytest.MonkeyPatch, followers: list[str]
 ) -> None:
-    """Flag off, one unconfirmed input and nothing queued behind it: its hold end adds no pass."""
+    """Flag off, an unconfirmed input holds everything behind it on main's polling schedule."""
     env = startup_env
     start = time.time()
     clock = _VirtualDrainClock(start, end=start + _RECEIPT_DEADLINE_S)
@@ -2881,14 +2887,16 @@ async def test_unconfirmed_input_with_no_follower_adds_no_drain_pass(
         return original_list_pending(*args, **kwargs)
 
     monkeypatch.setattr(startup.conversations, "list_pending_inputs", counted_list_pending)
-    await startup.enqueue(
-        session_id, _message_event(_TEXT), user_id=None, headers=Headers(), first=False
-    )
+    for text in [_TEXT, *followers]:
+        await startup.enqueue(
+            session_id, _message_event(text), user_id=None, headers=Headers(), first=False
+        )
     try:
         assert await startup.deliver_pending(env.app, session_id)
         task, _ = startup._drains[(current_workspace_id(), session_id)]
         with contextlib.suppress(asyncio.CancelledError):
             await task
+        # Only the head goes out: no follower is released past the unconfirmed input.
         assert submitted == [_TEXT]
         # Unjittered backoff: 0.25 s after the delivery, doubling to the 30 s cap. A 30 s
         # wake at the hold's end would cut the 16 s wait short and add a pass.
@@ -2896,6 +2904,65 @@ async def test_unconfirmed_input_with_no_follower_adds_no_drain_pass(
         assert reads == ["list_pending_inputs"] * len(clock.waits)
     finally:
         await startup.shutdown()
+
+
+async def test_flag_off_restart_holds_the_queue_until_the_submitted_head_echoes(
+    startup_env: _Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flag off, after a restart, a queued input waits for the submitted head's echo."""
+    env = startup_env
+    session_id = await _create(env, name=CLAUDE_NATIVE_CODING_AGENT.agent_name, initial_input=None)
+    _tunnel_runner(env, session_id)
+    startup = env.app.state.startup_inputs
+    submitted: list[str] = []
+    startup.dispatch = _withholding_dispatch(env, submitted)
+    head_text, follower_text = "Submitted head", "Queued follower"
+    for text in (head_text, follower_text):
+        await startup.enqueue(
+            session_id, _message_event(text), user_id=None, headers=Headers(), first=False
+        )
+    await startup.deliver_pending(env.app, session_id)
+    await poll_until_async(lambda: submitted == [head_text], timeout_s=10)
+    await startup.shutdown()
+
+    pending_inputs.reset_for_tests()
+    restarted = ManagedStartupInputs(env.conv_store, env.app.state.host_registry)
+    restarted.dispatch = _withholding_dispatch(env, submitted)
+    passes: list[str] = []
+    original_list_pending = restarted.conversations.list_pending_inputs
+
+    def counted_list_pending(*args: Any, **kwargs: Any) -> Any:
+        passes.append("list_pending_inputs")
+        return original_list_pending(*args, **kwargs)
+
+    monkeypatch.setattr(restarted.conversations, "list_pending_inputs", counted_list_pending)
+    try:
+        await restore_pending_inputs(env.conv_store, session_id)
+        await restarted.deliver_pending(env.app, session_id)
+        # Let several drain passes run while the head is unconfirmed.
+        await poll_until_async(lambda: len(passes) >= 3, timeout_s=10)
+        assert submitted == [head_text]
+        [head, follower] = env.conv_store.list_pending_inputs(session_id)
+        assert (head.status, follower.status) == ("incomplete", "in_progress")
+
+        await _forwarder_echo(env.client, session_id, head_text, f"echo-{head.id}")
+        await poll_until_async(lambda: submitted == [head_text, follower_text], timeout_s=10)
+        [submitted_follower] = env.conv_store.list_pending_inputs(session_id)
+        assert submitted_follower.id == follower.id and submitted_follower.status == "incomplete"
+        await _forwarder_echo(env.client, session_id, follower_text, f"echo-{follower.id}")
+        assert env.conv_store.list_pending_inputs(session_id) == []
+        items = (await env.client.get(f"/v1/sessions/{session_id}/items")).json()["data"]
+        assert [item for item in items if item.get("type") == "error"] == []
+        transcript = [
+            block["text"]
+            for item in items
+            if item.get("type") == "message"
+            for block in item.get("content", [])
+            if block.get("type") == "input_text"
+        ]
+        assert [transcript.count(text) for text in (head_text, follower_text)] == [1, 1]
+    finally:
+        await restarted.shutdown()
 
 
 async def test_native_submission_without_saved_delivery_writes_no_send_time(

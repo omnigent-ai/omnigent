@@ -1295,7 +1295,9 @@ class ManagedStartupInputs:
                         await self._deliver(app, session_id, deliver, label_keys=label_keys)
                         delay = self._closed_retry_wait(key) or None
                         # The next input may go out when this submission's hold ends.
-                        if _saved_input_waits_behind(items, items.index(deliver)):
+                        if _feature_enabled(
+                            app, Feature.SAVED_MESSAGE_DELIVERY
+                        ) and _saved_input_waits_behind(items, items.index(deliver)):
                             hold_end = self._hold_end(app, conv, deliver)
                     else:
                         # Held back by a submitted input awaiting its receipt, or being delivered.
@@ -1791,6 +1793,9 @@ class ManagedStartupInputs:
                 continue
             if item.status == "incomplete":
                 self._watch_receipt(session_id, item.id)
+                # Without saved-message delivery, nothing goes out past an unconfirmed input.
+                if not _feature_enabled(app, Feature.SAVED_MESSAGE_DELIVERY):
+                    return None, None
                 hold_end = self._hold_end(app, conv, item)
                 # With nothing queued behind it, the hold has nothing to release.
                 if hold_end is not None and _saved_input_waits_behind(items, position):
