@@ -291,232 +291,275 @@ export function CommentsPanel({
     `from ${addressFileCount} file${addressFileCount === 1 ? "" : "s"}`;
 
   return (
-    <div
-      ref={containerRef}
-      data-testid="comments-panel"
-      hidden={hidden}
-      style={isDesktop && width != null ? { width } : undefined}
-      className={cn(
-        "relative flex shrink-0 flex-col overflow-hidden border-border w-full h-64 border-t md:h-auto md:border-t-0 md:border-l",
-        className,
-        hidden && "hidden",
-      )}
-    >
-      {/* Resize handle — desktop only (mobile stacks the panel full-width below) */}
-      {isDesktop && (
+    <>
+      {/* Divider gutter owning the resize interaction — desktop only (mobile
+          stacks the panel full-width below). A real flex child BETWEEN the
+          viewer and the panel, outside both scroll containers, so its
+          invisible hit slivers overhang each neighbor by only a few px
+          instead of sitting over the viewer's scrollbar or the panel's
+          header/tabs/cards. */}
+      {isDesktop && !hidden && (
         <div
           {...handleProps}
-          className="absolute inset-y-0 left-0 z-10 w-1 cursor-col-resize hover:bg-primary/30 active:bg-primary/50 transition-colors"
+          className="relative z-10 w-1 shrink-0 cursor-col-resize hover:bg-primary/30 active:bg-primary/50 data-dragging:bg-primary/50 transition-colors"
         />
       )}
-      {/* Header — fixed height so layout doesn't shift when button is hidden */}
-      <div className="flex h-11 shrink-0 items-center justify-between px-3 border-b border-border">
-        <span className="text-sm font-semibold">Comments</span>
-        <div className="flex items-center gap-1">
-          {tab === "open" && !projectOptions && (
-            <TooltipProvider>
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="xs"
-                    className="rounded-full px-3 gap-1.5"
-                    disabled={!canAddress || addressCount === 0 || addressPending}
-                    onClick={onAddressAll}
-                  >
-                    <WandSparklesIcon className="size-3.5" />
-                    {addressesOtherFiles ? (
-                      `Address All (${addressCount})`
-                    ) : (
-                      <>
-                        Address All
-                        {addressCount > 0 && (
-                          <span className="rounded-full bg-muted px-1.5 text-[10px] tabular-nums">
-                            {addressCount}
-                          </span>
-                        )}
-                      </>
-                    )}
-                  </Button>
-                </TooltipTrigger>
-                {addressesOtherFiles && <TooltipContent>{addressScope}</TooltipContent>}
-              </Tooltip>
-            </TooltipProvider>
-          )}
-          {onClose && !isDesktop && (
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon-xs"
-              aria-label="Close comments"
-              className="mobile-touch-target"
-              onClick={onClose}
-            >
-              <XIcon className="size-4" />
-            </Button>
-          )}
-        </div>
-      </div>
-
-      {/* Tabs */}
-      <div className="flex shrink-0 border-b border-border">
-        {TABS.map((t) => {
-          const count = t === "open" ? comments.length : addressedComments.length;
-          return (
-            <button
-              key={t}
-              type="button"
-              className={cn(
-                "flex-1 py-1.5 text-sm font-medium capitalize transition-colors cursor-pointer",
-                tab === t
-                  ? "border-b-2 border-primary text-foreground"
-                  : "text-muted-foreground hover:text-foreground",
-              )}
-              onClick={() => setTab(t)}
-            >
-              {t === "open" ? "Open" : projectOptions ? "Resolved" : "Sent"}
-              {count > 0 && (
-                <span className="ml-1 rounded-full bg-muted px-1.5 py-0.5 text-[10px] tabular-nums">
-                  {count}
-                </span>
-              )}
-            </button>
-          );
-        })}
-      </div>
-
-      {!canEdit && (
-        <div className="shrink-0 border-b border-border px-3 py-2 text-sm text-muted-foreground">
-          {readOnlyMessage}
-        </div>
-      )}
-
-      <div className="flex-1 overflow-y-auto">
-        {/* Input section — shown for a pending selection with no open comment at the same range */}
-        {tab === "open" &&
-          (projectOptions ||
-            (activeSelection != null &&
-              activeCommentId == null &&
-              !comments.some(
-                (c) =>
-                  c.start_index === activeSelection.start_index &&
-                  c.end_index === activeSelection.end_index,
-              ))) &&
-          (canEdit ? (
-            <Composer
-              className="space-y-2 border-b border-border px-3 py-2"
-              onSubmit={
-                projectComment
-                  ? (event) => {
-                      event.preventDefault();
-                      submitComment();
-                    }
-                  : undefined
-              }
-            >
-              {projectOptions &&
-                activeSelection &&
-                (activeSelection.start_index !== 0 ||
-                  activeSelection.end_index !== 0 ||
-                  activeSelection.anchor_content) && (
-                  <div className="text-xs">
-                    Comment on selected range ({activeSelection.start_index}–
-                    {activeSelection.end_index})
+      <div
+        ref={containerRef}
+        data-testid="comments-panel"
+        hidden={hidden}
+        style={isDesktop && width != null ? { width } : undefined}
+        className={cn(
+          "relative flex shrink-0 flex-col overflow-hidden border-border w-full h-64 border-t md:h-auto md:border-t-0 md:border-l",
+          className,
+          hidden && "hidden",
+        )}
+      >
+        {/* Header — fixed height so layout doesn't shift when button is hidden */}
+        <div className="flex h-11 shrink-0 items-center justify-between px-3 border-b border-border">
+          <span className="text-sm font-semibold">Comments</span>
+          <div className="flex items-center gap-1">
+            {tab === "open" && !projectOptions && (
+              <TooltipProvider>
+                <Tooltip>
+                  <TooltipTrigger asChild>
                     <Button
                       type="button"
+                      variant="outline"
                       size="xs"
-                      variant="ghost"
-                      onClick={projectOptions.onClearSelection}
+                      className="rounded-full px-3 gap-1.5"
+                      disabled={!canAddress || addressCount === 0 || addressPending}
+                      onClick={onAddressAll}
                     >
-                      Clear selection
+                      <WandSparklesIcon className="size-3.5" />
+                      {addressesOtherFiles ? (
+                        `Address All (${addressCount})`
+                      ) : (
+                        <>
+                          Address All
+                          {addressCount > 0 && (
+                            <span className="rounded-full bg-muted px-1.5 text-[10px] tabular-nums">
+                              {addressCount}
+                            </span>
+                          )}
+                        </>
+                      )}
                     </Button>
-                  </div>
-                )}
-              {activeSelection?.anchor_content && (
-                <div className="truncate rounded bg-muted/40 px-2 py-1 font-mono text-[10px] text-muted-foreground">
-                  <span className="text-foreground/60">Selection: </span>
-                  {displayAnchorContent(activeSelection.anchor_content).split("\n")[0]}
-                </div>
-              )}
-              <textarea
-                ref={addCommentTextareaRef}
-                className="w-full resize-none rounded border border-border bg-background px-2 py-1.5 text-sm placeholder:text-muted-foreground"
-                rows={3}
-                aria-label={projectOptions ? "File comment" : undefined}
-                placeholder="Add a comment…"
-                value={body}
-                readOnly={saving}
-                aria-busy={saving || undefined}
-                onChange={(e) => {
-                  bodyRevision.current += 1;
-                  setBody(e.target.value);
-                  if (pendingBodyRef) pendingBodyRef.current = e.target.value;
-                }}
-                onCompositionStart={() => {
-                  isComposingRef.current = true;
-                }}
-                onCompositionEnd={() => {
-                  isComposingRef.current = false;
-                }}
-                onKeyDown={(e) => {
-                  if (isImeCompositionKeyEvent(e, isComposingRef.current)) return;
-                  if (e.key === "Enter" && !e.shiftKey && body.trim() && !saving) {
-                    e.preventDefault();
-                    submitComment();
-                  }
-                }}
-              />
+                  </TooltipTrigger>
+                  {addressesOtherFiles && <TooltipContent>{addressScope}</TooltipContent>}
+                </Tooltip>
+              </TooltipProvider>
+            )}
+            {onClose && !isDesktop && (
               <Button
                 type="button"
-                size="xs"
-                className="w-full"
-                disabled={
-                  !body.trim() ||
-                  saving ||
-                  projectOptions?.selectionTooLong ||
-                  projectOptions?.selectionUnavailable
-                }
-                onClick={submitComment}
+                variant="ghost"
+                size="icon-xs"
+                aria-label="Close comments"
+                className="mobile-touch-target"
+                onClick={onClose}
               >
-                {saving ? "Saving…" : projectOptions ? "Post comment" : "Add Comment"}
+                <XIcon className="size-4" />
               </Button>
-            </Composer>
-          ) : null)}
+            )}
+          </div>
+        </div>
 
-        {projectOptions?.paging?.error && (
-          <div role="alert" className="p-3 text-sm text-destructive">
-            {projectOptions.paging.error.message}
-            <Button disabled={projectOptions.paging.loading} onClick={projectOptions.paging.retry}>
-              Retry comments
-            </Button>
+        {/* Tabs */}
+        <div className="flex shrink-0 border-b border-border">
+          {TABS.map((t) => {
+            const count = t === "open" ? comments.length : addressedComments.length;
+            return (
+              <button
+                key={t}
+                type="button"
+                className={cn(
+                  "flex-1 py-1.5 text-sm font-medium capitalize transition-colors cursor-pointer",
+                  tab === t
+                    ? "border-b-2 border-primary text-foreground"
+                    : "text-muted-foreground hover:text-foreground",
+                )}
+                onClick={() => setTab(t)}
+              >
+                {t === "open" ? "Open" : projectOptions ? "Resolved" : "Sent"}
+                {count > 0 && (
+                  <span className="ml-1 rounded-full bg-muted px-1.5 py-0.5 text-[10px] tabular-nums">
+                    {count}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </div>
+
+        {!canEdit && (
+          <div className="shrink-0 border-b border-border px-3 py-2 text-sm text-muted-foreground">
+            {readOnlyMessage}
           </div>
         )}
-        {projectOptions?.paging?.hasMore && (
-          <Button disabled={projectOptions.paging.loading} onClick={projectOptions.paging.load}>
-            Load more comments
-          </Button>
-        )}
-        {projectOptions?.selectionUnavailable && (
-          <p role="status" className="p-2 text-muted-foreground">
-            Select current text or clear the selection before posting. Your comment text is kept.
-          </p>
-        )}
-        {projectOptions?.selectionTooLong && (
-          <p role="alert" className="p-2 text-destructive">
-            Select a smaller range, or clear selection to comment on the whole file (up to 2,000
-            quoted characters).
-          </p>
-        )}
-        {/* Comment list */}
-        {tab === "open" ? (
-          comments.length === 0 ? (
+
+        <div className="flex-1 overflow-y-auto">
+          {/* Input section — shown for a pending selection with no open comment at the same range */}
+          {tab === "open" &&
+            (projectOptions ||
+              (activeSelection != null &&
+                activeCommentId == null &&
+                !comments.some(
+                  (c) =>
+                    c.start_index === activeSelection.start_index &&
+                    c.end_index === activeSelection.end_index,
+                ))) &&
+            (canEdit ? (
+              <Composer
+                className="space-y-2 border-b border-border px-3 py-2"
+                onSubmit={
+                  projectComment
+                    ? (event) => {
+                        event.preventDefault();
+                        submitComment();
+                      }
+                    : undefined
+                }
+              >
+                {projectOptions &&
+                  activeSelection &&
+                  (activeSelection.start_index !== 0 ||
+                    activeSelection.end_index !== 0 ||
+                    activeSelection.anchor_content) && (
+                    <div className="text-xs">
+                      Comment on selected range ({activeSelection.start_index}–
+                      {activeSelection.end_index})
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="ghost"
+                        onClick={projectOptions.onClearSelection}
+                      >
+                        Clear selection
+                      </Button>
+                    </div>
+                  )}
+                {activeSelection?.anchor_content && (
+                  <div className="truncate rounded bg-muted/40 px-2 py-1 font-mono text-[10px] text-muted-foreground">
+                    <span className="text-foreground/60">Selection: </span>
+                    {displayAnchorContent(activeSelection.anchor_content).split("\n")[0]}
+                  </div>
+                )}
+                <textarea
+                  ref={addCommentTextareaRef}
+                  className="w-full resize-none rounded border border-border bg-background px-2 py-1.5 text-sm placeholder:text-muted-foreground"
+                  rows={3}
+                  aria-label={projectOptions ? "File comment" : undefined}
+                  placeholder="Add a comment…"
+                  value={body}
+                  readOnly={saving}
+                  aria-busy={saving || undefined}
+                  onChange={(e) => {
+                    bodyRevision.current += 1;
+                    setBody(e.target.value);
+                    if (pendingBodyRef) pendingBodyRef.current = e.target.value;
+                  }}
+                  onCompositionStart={() => {
+                    isComposingRef.current = true;
+                  }}
+                  onCompositionEnd={() => {
+                    isComposingRef.current = false;
+                  }}
+                  onKeyDown={(e) => {
+                    if (isImeCompositionKeyEvent(e, isComposingRef.current)) return;
+                    if (e.key === "Enter" && !e.shiftKey && body.trim() && !saving) {
+                      e.preventDefault();
+                      submitComment();
+                    }
+                  }}
+                />
+                <Button
+                  type="button"
+                  size="xs"
+                  className="w-full"
+                  disabled={
+                    !body.trim() ||
+                    saving ||
+                    projectOptions?.selectionTooLong ||
+                    projectOptions?.selectionUnavailable
+                  }
+                  onClick={submitComment}
+                >
+                  {saving ? "Saving…" : projectOptions ? "Post comment" : "Add Comment"}
+                </Button>
+              </Composer>
+            ) : null)}
+
+          {projectOptions?.paging?.error && (
+            <div role="alert" className="p-3 text-sm text-destructive">
+              {projectOptions.paging.error.message}
+              <Button
+                disabled={projectOptions.paging.loading}
+                onClick={projectOptions.paging.retry}
+              >
+                Retry comments
+              </Button>
+            </div>
+          )}
+          {projectOptions?.paging?.hasMore && (
+            <Button disabled={projectOptions.paging.loading} onClick={projectOptions.paging.load}>
+              Load more comments
+            </Button>
+          )}
+          {projectOptions?.selectionUnavailable && (
+            <p role="status" className="p-2 text-muted-foreground">
+              Select current text or clear the selection before posting. Your comment text is kept.
+            </p>
+          )}
+          {projectOptions?.selectionTooLong && (
+            <p role="alert" className="p-2 text-destructive">
+              Select a smaller range, or clear selection to comment on the whole file (up to 2,000
+              quoted characters).
+            </p>
+          )}
+          {/* Comment list */}
+          {tab === "open" ? (
+            comments.length === 0 ? (
+              <div className="flex items-center justify-center p-8 text-sm text-muted-foreground">
+                {projectOptions?.paging?.error ? null : "No open comments."}
+              </div>
+            ) : (
+              <div className="space-y-2 p-3">
+                {comments.map((c) => {
+                  const isSelected = isSelectedComment(c);
+                  return (
+                    <CommentCard
+                      key={c.id}
+                      comment={c}
+                      isSelected={isSelected}
+                      cardRef={isSelected ? selectedCardRef : undefined}
+                      onClick={() => onClickComment(c)}
+                      onDelete={
+                        canModify(c) || (projectOptions && projectOptions.level >= 3)
+                          ? () => onDeleteComment(c.id)
+                          : undefined
+                      }
+                      onEdit={canModify(c) ? (newBody) => onEditComment(c.id, newBody) : undefined}
+                      onCopyLink={onCopyCommentLink ? () => onCopyCommentLink(c.id) : undefined}
+                      unanchored={projectOptions?.unanchoredIds.has(c.id)}
+                      onStatus={
+                        projectOptions && canEdit ? () => projectOptions.onStatus(c) : undefined
+                      }
+                      onReply={projectOptions && canEdit ? () => replyTo(c) : undefined}
+                      projectComment={!!projectOptions}
+                      now={currentTime}
+                    />
+                  );
+                })}
+              </div>
+            )
+          ) : addressedComments.length === 0 ? (
             <div className="flex items-center justify-center p-8 text-sm text-muted-foreground">
-              {projectOptions?.paging?.error ? null : "No open comments."}
+              {projectOptions ? "No resolved comments." : "No sent comments."}
             </div>
           ) : (
             <div className="space-y-2 p-3">
-              {comments.map((c) => {
+              {addressedComments.map((c) => {
                 const isSelected = isSelectedComment(c);
                 return (
                   <CommentCard
@@ -530,7 +573,11 @@ export function CommentsPanel({
                         ? () => onDeleteComment(c.id)
                         : undefined
                     }
-                    onEdit={canModify(c) ? (newBody) => onEditComment(c.id, newBody) : undefined}
+                    onEdit={
+                      projectOptions && canModify(c)
+                        ? (newBody) => onEditComment(c.id, newBody)
+                        : undefined
+                    }
                     onCopyLink={onCopyCommentLink ? () => onCopyCommentLink(c.id) : undefined}
                     unanchored={projectOptions?.unanchoredIds.has(c.id)}
                     onStatus={
@@ -543,47 +590,10 @@ export function CommentsPanel({
                 );
               })}
             </div>
-          )
-        ) : addressedComments.length === 0 ? (
-          <div className="flex items-center justify-center p-8 text-sm text-muted-foreground">
-            {projectOptions ? "No resolved comments." : "No sent comments."}
-          </div>
-        ) : (
-          <div className="space-y-2 p-3">
-            {addressedComments.map((c) => {
-              const isSelected = isSelectedComment(c);
-              return (
-                <CommentCard
-                  key={c.id}
-                  comment={c}
-                  isSelected={isSelected}
-                  cardRef={isSelected ? selectedCardRef : undefined}
-                  onClick={() => onClickComment(c)}
-                  onDelete={
-                    canModify(c) || (projectOptions && projectOptions.level >= 3)
-                      ? () => onDeleteComment(c.id)
-                      : undefined
-                  }
-                  onEdit={
-                    projectOptions && canModify(c)
-                      ? (newBody) => onEditComment(c.id, newBody)
-                      : undefined
-                  }
-                  onCopyLink={onCopyCommentLink ? () => onCopyCommentLink(c.id) : undefined}
-                  unanchored={projectOptions?.unanchoredIds.has(c.id)}
-                  onStatus={
-                    projectOptions && canEdit ? () => projectOptions.onStatus(c) : undefined
-                  }
-                  onReply={projectOptions && canEdit ? () => replyTo(c) : undefined}
-                  projectComment={!!projectOptions}
-                  now={currentTime}
-                />
-              );
-            })}
-          </div>
-        )}
+          )}
+        </div>
       </div>
-    </div>
+    </>
   );
 }
 

@@ -894,8 +894,11 @@ function FactoryProjectHome({
           style={!phone && !expanded ? { width: resize.panelWidth } : undefined}
         >
           {!phone && !expanded && (
+            // The hook's gutter padding is laid out for the push panels' seam handle; this
+            // handle overhangs the panel's edge instead, so keep its own box and claim touch.
             <div
               {...resize.handleProps}
+              style={{ touchAction: "none" }}
               className="absolute inset-y-0 -left-1 z-20 w-2 touch-none cursor-col-resize rounded hover:bg-primary/15 focus-visible:bg-primary/15 focus-visible:outline-2 focus-visible:outline-ring"
             />
           )}

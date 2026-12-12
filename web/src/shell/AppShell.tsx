@@ -1381,19 +1381,6 @@ function AppShellImpl() {
         ? rootSessionId
         : (header.activeSession?.parentSessionId ?? warmRailSessionId)))
     : rootSessionId;
-  const {
-    panelWidth: inlinePanelWidth,
-    widthInWiderWindow: inlinePanelWidthInWiderWindow,
-    preferredContentWidth: preferredConversationWidth,
-    handleProps: inlinePanelHandleProps,
-    isDragging: inlinePanelResizing,
-  } = useResizableInlinePanel(
-    railWidthSessionId,
-    inlinePanelMinWidth,
-    (sidebarOpen ? sidebarWidth : 0) + (canvasMode ? canvasReservedWidth : 0),
-    rootSessionResolved && !warmRailSessionId,
-    canvasMode ? CANVAS_CONVERSATION_MIN_WIDTH : undefined,
-  );
   // How many children are actively working — surfaced in the tab badge so
   // "something's happening" is visible without opening the panel.
   const subagentsWorking = childSessions.filter((c) => c.busy).length;
@@ -1444,10 +1431,6 @@ function AppShellImpl() {
   // no-filesystem agent with no terminals/sub-agents would otherwise
   // render an empty white card with no way to dismiss it.
   const hasRailContent = Object.values(railTabsAvailable).some(Boolean);
-  rightSidebarWindowRef.current = {
-    canShow: Boolean(conversationId) && hasRailContent,
-    width: inlinePanelWidthInWiderWindow,
-  };
   const initialWorkspaceTab = readInitialWorkspaceTab();
   const fallbackWorkspaceTab =
     initialWorkspaceTab !== null && railTabsAvailable[initialWorkspaceTab]
@@ -3583,13 +3566,6 @@ function AppShellImpl() {
     !executionLogsOpen &&
     !filesPanelOpen,
   );
-  // Only an inline rail, or a Factory board's tools column, takes room beside the header;
-  // below md the rail is a drawer.
-  let headerRightOffset = "0px";
-  if (workspacePanelVisible && !mobileViewport) headerRightOffset = `${inlinePanelWidth}px`;
-  else if (projectHomeName !== null && projectToolsWidth !== null) {
-    headerRightOffset = projectToolsWidth;
-  }
   // ⇧⌘F and its ⌘K row: a hidden workspace opens straight into full screen.
   const toggleWorkspaceFullScreen = useCallback(() => {
     if (!workspacePanelVisible) {
@@ -3640,6 +3616,31 @@ function AppShellImpl() {
     focusWorkspaceTabsOnOpenRef.current = false;
     focusWorkspaceTabs();
   }, [workspacePanelVisible, focusWorkspaceTabs]);
+  const {
+    panelWidth: inlinePanelWidth,
+    widthInWiderWindow: inlinePanelWidthInWiderWindow,
+    preferredContentWidth: preferredConversationWidth,
+    handleProps: inlinePanelHandleProps,
+    isDragging: inlinePanelResizing,
+  } = useResizableInlinePanel(
+    railWidthSessionId,
+    inlinePanelMinWidth,
+    (sidebarOpen ? sidebarWidth : 0) + (canvasMode ? canvasReservedWidth : 0),
+    workspacePanelVisible && !mobileViewport,
+    rootSessionResolved && !warmRailSessionId,
+    canvasMode ? CANVAS_CONVERSATION_MIN_WIDTH : undefined,
+  );
+  // Only an inline rail, or a Factory board's tools column, takes room beside the header;
+  // below md the rail is a drawer.
+  let headerRightOffset = "0px";
+  if (workspacePanelVisible && !mobileViewport) headerRightOffset = `${inlinePanelWidth}px`;
+  else if (projectHomeName !== null && projectToolsWidth !== null) {
+    headerRightOffset = projectToolsWidth;
+  }
+  rightSidebarWindowRef.current = {
+    canShow: Boolean(conversationId) && hasRailContent,
+    width: inlinePanelWidthInWiderWindow,
+  };
 
   return (
     <AppShellRootProviders

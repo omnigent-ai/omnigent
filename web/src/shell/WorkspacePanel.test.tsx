@@ -21,6 +21,10 @@ import { workspaceTabAriaShortcut, workspaceTabShortcutKeys } from "@/components
 import { isMacPlatform } from "@/lib/hotkeys";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { useSessionAgent } from "@/hooks/useAgents";
+import {
+  resetWidthStoreForTesting,
+  useResizableInlinePanel,
+} from "@/hooks/useResizableInlinePanel";
 import type { SessionLiveness } from "@/hooks/useSessionLiveness";
 import type * as UsePermissionsModule from "@/hooks/usePermissions";
 import type * as UseTerminalsModule from "@/hooks/useTerminals";
@@ -255,6 +259,7 @@ afterEach(() => {
   localStorage.clear();
   // The Chrome rail keeps sessions' pending tabs and queued requests in module state.
   resetChromeBrowserTabsForTests();
+  resetWidthStoreForTesting();
   vi.clearAllMocks();
   vi.restoreAllMocks();
   isMobileMock.mockReturnValue(false);
@@ -343,6 +348,7 @@ function renderWorkspace(
     mainView?: TerminalFirstView;
     /** Stands in for the mounted viewer's unsaved-edits check. */
     fileGuard?: FileNavigationGuard;
+    handleProps?: React.HTMLAttributes<HTMLDivElement> & { tabIndex: number };
   } = {},
 ) {
   let overrides = initialOverrides;
@@ -385,13 +391,15 @@ function renderWorkspace(
           resizing={overrides.resizing}
           inert={overrides.inert}
           masked={overrides.masked}
-          handleProps={{
-            tabIndex: 0,
-            role: "separator",
-            "aria-label": "Resize panel",
-            onMouseDown: vi.fn(),
-            onKeyDown: vi.fn(),
-          }}
+          handleProps={
+            overrides.handleProps ?? {
+              tabIndex: 0,
+              role: "separator",
+              "aria-label": "Resize panel",
+              onPointerDown: vi.fn(),
+              onKeyDown: vi.fn(),
+            }
+          }
           rightRailTab={overrides.rightRailTab === undefined ? "files" : overrides.rightRailTab}
           onRightRailTabChange={onRightRailTabChange}
           openPanels={overrides.openPanels ?? []}
@@ -3039,6 +3047,77 @@ describe("WorkspacePanel sub-agent tabs", () => {
     const drawerTab = within(drawer).getByRole("tab", { name: "Research agent" });
     expect(within(drawerTab).getByText("Research agent")).toHaveClass("truncate");
     expect(within(drawer).getByTestId("subagent-tab-pane")).toBeInTheDocument();
+  });
+});
+
+// ── Resize handle geometry ────────────────────────────────────────────────────
+
+describe("WorkspacePanel resize handle geometry", () => {
+  it("renders the hook's resize target as a real flex gutter", () => {
+    const resize = renderHook(() => useResizableInlinePanel(null));
+    renderWorkspace({
+      handleProps: resize.result.current.handleProps,
+    });
+
+    const panel = screen.getByRole("complementary", { name: "Workspace" });
+    const separator = screen.getByRole("separator", { name: "Resize panel" });
+
+    expect(separator).toHaveAttribute("data-workspace-panel-resize-gutter");
+    expect(separator.nextElementSibling).toBe(panel);
+    expect(panel).toHaveClass("md:overflow-hidden");
+    expect(panel).not.toContainElement(separator);
+    expect(separator).not.toHaveClass("md:absolute", "md:inset-y-0");
+    expect(separator).toHaveClass("relative", "z-50");
+    expect(panel).toHaveClass("z-40");
+    expect(separator).toHaveClass("shrink-0");
+    expect(separator.style.right).toBe("");
+  });
+
+  it("enforces the shipped gutter's footprint and seam-ownership caps", () => {
+    const resize = renderHook(() => useResizableInlinePanel(null));
+    renderWorkspace({
+      handleProps: resize.result.current.handleProps,
+    });
+
+    const separator = screen.getByRole("separator", { name: "Resize panel" });
+    const painted = 4;
+    const padding =
+      parseFloat(separator.style.paddingLeft) + parseFloat(separator.style.paddingRight);
+    const margins =
+      parseFloat(separator.style.marginLeft) + parseFloat(separator.style.marginRight);
+    expect(painted + padding).toBeGreaterThanOrEqual(24);
+    expect(painted + padding + margins).toBeGreaterThanOrEqual(10);
+    expect(painted + padding + margins).toBeLessThanOrEqual(12);
+    expect(-parseFloat(separator.style.marginLeft)).toBeLessThanOrEqual(6);
+    expect(-parseFloat(separator.style.marginRight)).toBeLessThanOrEqual(8);
+  });
+
+  it("keeps the visible resize strip byte-identical", () => {
+    const resize = renderHook(() => useResizableInlinePanel(null));
+    renderWorkspace({
+      handleProps: resize.result.current.handleProps,
+    });
+
+    const separator = screen.getByRole("separator", { name: "Resize panel" });
+    expect(separator.className).toBe(
+      "relative z-50 hidden w-1 shrink-0 cursor-col-resize transition-colors hover:bg-primary/30 active:bg-primary/50 data-dragging:bg-primary/50 md:block",
+    );
+    expect(separator.style.boxSizing).toBe("content-box");
+    expect(separator.style.backgroundClip).toBe("content-box");
+  });
+
+  it("does not render the gutter when the hook marks it hidden", () => {
+    renderWorkspace({
+      handleProps: {
+        tabIndex: 0,
+        role: "separator",
+        "aria-label": "Resize panel",
+        "aria-disabled": true,
+        hidden: true,
+      },
+    });
+
+    expect(screen.queryByRole("separator", { name: "Resize panel" })).toBeNull();
   });
 });
 
