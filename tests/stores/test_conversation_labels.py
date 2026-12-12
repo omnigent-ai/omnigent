@@ -11,6 +11,8 @@ tests land in Phase 3+.
 
 from __future__ import annotations
 
+import itertools
+
 import pytest
 from sqlalchemy import event
 
@@ -18,7 +20,7 @@ from omnigent.entities import (
     MessageData,
     NewConversationItem,
 )
-from omnigent.stores.conversation_store import ARCHIVED_AT_LABEL_KEY
+from omnigent.stores.conversation_store import ARCHIVED_AT_LABEL_KEY, ConversationStore
 from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
@@ -653,3 +655,82 @@ def test_label_reads_use_exact_projection(
     finally:
         event.remove(conversation_store._conv_engine, "before_cursor_execute", capture)
     assert len(queries) == 1
+
+
+# ── Sub-agent child lookup by label ────────────────────
+
+
+@pytest.mark.parametrize(
+    ("label_values", "limit", "expected"),
+    [
+        ({"native.id": ["shared"]}, None, ["newer", "older"]),
+        ({"native.id": ["shared"]}, 1, ["newer"]),
+        ({"native.id": ["archived-only"]}, None, []),
+        ({"native.id": ["missing"]}, 1, []),
+        (
+            {"native.id": ["agent-7", "agent-108"], "native.call": ["call-3", "call-7"]},
+            None,
+            ["agent-108", "agent-7", "agent-3"],
+        ),
+        ({"native.id": [], "native.call": ["call-108"]}, None, ["agent-108"]),
+        ({"native.id": []}, None, []),
+        ({}, None, []),
+    ],
+    ids=[
+        "duplicates",
+        "newest",
+        "archived",
+        "miss",
+        "two-keys",
+        "empty-key",
+        "no-values",
+        "no-keys",
+    ],
+)
+def test_find_sub_agent_children_by_label_matches_paging_every_child(
+    conversation_store: SqlAlchemyConversationStore,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    label_values: dict[str, list[str]],
+    limit: int | None,
+    expected: list[str],
+) -> None:
+    """The one-query lookup returns what paging the parent's children and comparing labels does."""
+    # Distinct creation times, so the newest-first order does not rest on a tiebreaker.
+    clock = itertools.count(1_000)
+    monkeypatch.setattr(
+        "omnigent.stores.conversation_store.sqlalchemy_store.now_epoch", lambda: next(clock)
+    )
+    parent = conversation_store.create_conversation()
+    other_parent = conversation_store.create_conversation()
+    child_ids: dict[str, str] = {}
+
+    def add_child(name: str, labels: dict[str, str], parent_id: str = parent.id) -> None:
+        child_ids[name] = conversation_store.create_conversation(
+            kind="sub_agent", title=name, parent_conversation_id=parent_id, labels=labels
+        ).id
+
+    # More children than one listing page holds, so the paging side crosses a page.
+    for i in range(110):
+        add_child(f"agent-{i}", {"native.id": f"agent-{i}", "native.call": f"call-{i}"})
+    add_child("older", {"native.id": "shared"})
+    add_child("newer", {"native.id": "shared"})
+    add_child("archived-duplicate", {"native.id": "shared"})
+    add_child("archived", {"native.id": "archived-only"})
+    for name in ("archived-duplicate", "archived"):
+        conversation_store.update_conversation(child_ids[name], archived=True)
+    add_child("elsewhere", {"native.id": "shared", "native.call": "call-3"}, other_parent.id)
+
+    paged = ConversationStore.find_sub_agent_children_by_label(
+        conversation_store, parent.id, label_values, limit=limit
+    )
+    with recorded_statements(db_uri) as statements:
+        direct = conversation_store.find_sub_agent_children_by_label(
+            parent.id, label_values, limit=limit
+        )
+
+    assert direct == paged
+    assert [child.id for child in direct] == [child_ids[name] for name in expected]
+    # A miss, the usual case for a new sub-agent, is one query however many children there are.
+    if not expected:
+        assert len([s for s in statements if s.lstrip().upper().startswith("SELECT")]) <= 1

@@ -5,7 +5,7 @@ import logging
 import math
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, TypedDict
 
@@ -16,6 +16,7 @@ from omnigent.entities import (
     NewConversationItem,
     PagedList,
 )
+from omnigent.errors import restart_on_stale_cursor
 from omnigent.session_import import IMPORT_PROVENANCE_LABEL_KEYS
 from omnigent.session_recovery import SessionRecovery
 from omnigent.stores.conversation_store.activity_error import (
@@ -1106,6 +1107,61 @@ class ConversationStore(ABC):
         the workspace/parent/creation-time/ID index.
         """
         ...
+
+    def find_sub_agent_children_by_label(
+        self,
+        parent_conversation_id: str,
+        label_values: Mapping[str, Collection[str]],
+        *,
+        limit: int | None = None,
+    ) -> list[Conversation]:
+        """
+        Return one parent's sub-agent children that carry a given label value.
+
+        The result is what paging ``list_conversations(kind="sub_agent",
+        parent_conversation_id=...)`` and comparing labels yields: archived
+        children are left out, the store's usual visibility rules apply, and
+        matches come newest first. This default does exactly that paging, so it
+        costs the whole child list on a miss. A store that can look labels up
+        directly overrides it.
+
+        :param parent_conversation_id: Parent conversation id, e.g. ``"conv_parent987"``.
+        :param label_values: Accepted values per label key, e.g.
+            ``{"omnigent.codex_native.subagent_thread_id": ["019e8720"]}``. A child
+            matches when any one of its labels has an accepted value. Keys with
+            no values are ignored.
+        :param limit: Stop after this many matches; ``None`` returns every match.
+        :returns: Matching children, newest first.
+        """
+        wanted = {key: frozenset(values) for key, values in label_values.items() if values}
+        if not wanted or (limit is not None and limit <= 0):
+            return []
+        return self._page_sub_agent_children_by_label(parent_conversation_id, wanted, limit)
+
+    @restart_on_stale_cursor
+    def _page_sub_agent_children_by_label(
+        self,
+        parent_conversation_id: str,
+        wanted: Mapping[str, frozenset[str]],
+        limit: int | None,
+    ) -> list[Conversation]:
+        matches: list[Conversation] = []
+        after: str | None = None
+        while True:
+            page = self.list_conversations(
+                kind="sub_agent",
+                parent_conversation_id=parent_conversation_id,
+                limit=100,
+                after=after,
+            )
+            for child in page.data:
+                if any(child.labels.get(key) in values for key, values in wanted.items()):
+                    matches.append(child)
+                    if limit is not None and len(matches) >= limit:
+                        return matches
+            if not page.has_more or page.last_id is None:
+                return matches
+            after = page.last_id
 
     def list_project_conversation_ids_page(
         self,
