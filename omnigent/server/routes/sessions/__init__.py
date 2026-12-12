@@ -620,6 +620,8 @@ from omnigent.server.routes._sessions.orchestration import (
     RUNNER_DISCONNECT_GRACE_S as RUNNER_DISCONNECT_GRACE_S,
     _MID_TURN_STATUSES as _MID_TURN_STATUSES,
     _host_row_offline as _host_row_offline,
+    _pending_runner_stop_due as _pending_runner_stop_due,
+    _record_pending_runner_stop as _record_pending_runner_stop,
     set_relay_host_offline_probe as set_relay_host_offline_probe,
     _accumulate_session_usage as _accumulate_session_usage,
     _best_effort_stop as _best_effort_stop,

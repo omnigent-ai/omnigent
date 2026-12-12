@@ -313,6 +313,7 @@ from omnigent.server.routes._sessions.orchestration import (
     _persist_external_session_usage,
     _persist_host_launch_failure_turn,
     _persist_native_terminal_failure,
+    _record_pending_runner_stop,
     _recover_side_chat_runner_via_source,
     _resolve_elicitation,
     _runner_live_on_another_replica_from_conversations,
@@ -358,7 +359,6 @@ from omnigent.stores.artifact_store import ArtifactStore
 from omnigent.stores.conversation_store import (
     RUN_INTERRUPTED_AT_LABEL_KEY,
     RUNNER_LIVENESS_TTL_S,
-    RUNNER_STOP_PENDING_LABEL_KEY,
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
     SCHEDULED_TASK_PENDING_RUN_LABEL_PREFIX,
     SCHEDULED_TASK_RUN_LABEL_KEY,
@@ -2794,15 +2794,40 @@ def register_events_routes(
                         if stop_host_registry is not None
                         else None
                     )
-                    if host_conn is None and stop_host_registry is not None:
-                        # The host is asleep or offline, so no retry can reach it. Record
-                        # the stop; the runner is stopped when it reconnects.
-                        await asyncio.to_thread(
-                            conversation_store.set_labels,
-                            session_id,
-                            {RUNNER_STOP_PENDING_LABEL_KEY: stop_conv.runner_id},
+
+                    def offline_host_stop_enabled() -> bool:
+                        return request.app.state.feature_flags.enabled(Feature.OFFLINE_HOST_STOP)
+
+                    def runner_tunnel_connected(runner_id: str) -> bool:
+                        tunnels = getattr(request.app.state, "tunnel_registry", None)
+                        return tunnels is not None and tunnels.get(runner_id) is not None
+
+                    # No retry can reach an asleep or offline host. A plain Stop succeeds
+                    # once the runner stopped the work, or records the stop for the
+                    # runner's reconnect; a replacement still needs the runner's exit.
+                    offline_stop_accepted = (
+                        host_conn is None
+                        and stop_host_registry is not None
+                        and not require_confirmed_stop
+                        and offline_host_stop_enabled()
+                        and (
+                            stop_delivered
+                            or await _record_pending_runner_stop(
+                                session_id,
+                                stop_conv.host_id,
+                                stop_conv.runner_id,
+                                runner_router,
+                                stop_host_registry,
+                                conversation_store,
+                                enabled=offline_host_stop_enabled,
+                                runner_connected=runner_tunnel_connected,
+                                host_session_recoverer=getattr(
+                                    request.app.state, "host_session_recoverer", None
+                                ),
+                            )
                         )
-                    else:
+                    )
+                    if not offline_stop_accepted:
                         runner_status = (
                             await _query_host_runner_status(
                                 host_conn, stop_host_registry, stop_conv.runner_id

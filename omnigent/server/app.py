@@ -6217,12 +6217,16 @@ def create_app(
         from omnigent.server.routes._sessions.helpers import _last_task_error_from_labels
         from omnigent.server.routes.sessions import (
             _ensure_runner_relay,
+            _pending_runner_stop_due,
             _publish_runner_recovered_status,
             _publish_sandbox_status,
             _spawn_pending_runner_stop,
             prefetch_session_routing_catalogs,
         )
         from omnigent.stores.conversation_store import RUNNER_STOP_PENDING_LABEL_KEY
+
+        def offline_host_stop_enabled() -> bool:
+            return app.state.feature_flags.enabled(Feature.OFFLINE_HOST_STOP)
 
         if tunnel_registry.get(runner_id) is not connection:
             return
@@ -6314,21 +6318,32 @@ def create_app(
                     conv = current.get(snapshot.id)
                     if conv is None or conv.runner_id != runner_id:
                         continue
-                    if (
-                        conv.host_id
-                        and (conv.labels or {}).get(RUNNER_STOP_PENDING_LABEL_KEY) == runner_id
-                    ):
-                        # Stopped while its host was offline: finish the stop, don't re-attach.
-                        _spawn_pending_runner_stop(
+                    stop_host_id = conv.host_id
+                    pending_stop = (
+                        _pending_runner_stop_due(conv, runner_id) if stop_host_id else None
+                    )
+                    if stop_host_id and pending_stop is not None and offline_host_stop_enabled():
+                        if pending_stop:
+                            # Stopped while its host was offline: finish the stop, don't
+                            # re-attach.
+                            _spawn_pending_runner_stop(
+                                conv.id,
+                                stop_host_id,
+                                runner_id,
+                                runner_router,
+                                host_registry,
+                                conversation_store,
+                                label_value=conv.labels[RUNNER_STOP_PENDING_LABEL_KEY],
+                                enabled=offline_host_stop_enabled,
+                                host_session_recoverer=host_session_recoverer,
+                            )
+                            continue
+                        # The session went on after the Stop, so it re-attaches as usual.
+                        await asyncio.to_thread(
+                            conversation_store.delete_label,
                             conv.id,
-                            conv.host_id,
-                            runner_id,
-                            runner_router,
-                            host_registry,
-                            conversation_store,
-                            host_session_recoverer=host_session_recoverer,
+                            RUNNER_STOP_PENDING_LABEL_KEY,
                         )
-                        continue
                     with runner_log_scope(conv.id, runner_id):
                         _logger.info(
                             "_on_runner_connect: matched %s (agent=%s)", conv.id, conv.agent_id

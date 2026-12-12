@@ -1048,6 +1048,67 @@ _PENDING_RUNNER_STOP_POLL_S = 1.0
 _pending_runner_stops: dict[str, asyncio.Task[None]] = {}
 
 
+def _pending_runner_stop_value(runner_id: str, next_position: int) -> str:
+    """The pending-stop label for *runner_id*, set when the next item is *next_position*."""
+    return f"{runner_id}:{next_position}"
+
+
+def _pending_runner_stop_due(conv: Conversation, runner_id: str) -> bool | None:
+    """Whether *conv*'s pending stop is due now that *runner_id* reconnected.
+
+    ``None``: no pending stop. ``False``: it is stale, because the session has items added
+    since the Stop or a different runner. Its turn went on, for example on a server
+    without the feature, so stopping now could end later work.
+    """
+    value = (conv.labels or {}).get(RUNNER_STOP_PENDING_LABEL_KEY)
+    if not value:
+        return None
+    return conv.next_position is not None and value == _pending_runner_stop_value(
+        runner_id, conv.next_position
+    )
+
+
+async def _record_pending_runner_stop(
+    session_id: str,
+    host_id: str,
+    runner_id: str,
+    runner_router: Any,
+    host_registry: Any,
+    conversation_store: ConversationStore,
+    *,
+    enabled: Callable[[], bool],
+    runner_connected: Callable[[str], bool],
+    host_session_recoverer: HostSessionRecoverer | None = None,
+) -> bool:
+    """Record a Stop that reached neither the session's runner nor its host.
+
+    The runner is stopped when it reconnects; one that reconnected before the label
+    committed is stopped now.
+
+    :returns: Whether the stop was recorded. It isn't when the session lost its runner.
+    """
+    conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+    if conv is None or conv.runner_id != runner_id or conv.next_position is None:
+        return False
+    value = _pending_runner_stop_value(runner_id, conv.next_position)
+    await asyncio.to_thread(
+        conversation_store.set_labels, session_id, {RUNNER_STOP_PENDING_LABEL_KEY: value}
+    )
+    if runner_connected(runner_id):
+        _spawn_pending_runner_stop(
+            session_id,
+            host_id,
+            runner_id,
+            runner_router,
+            host_registry,
+            conversation_store,
+            label_value=value,
+            enabled=enabled,
+            host_session_recoverer=host_session_recoverer,
+        )
+    return True
+
+
 async def _finish_pending_runner_stop(
     session_id: str,
     host_id: str,
@@ -1056,19 +1117,26 @@ async def _finish_pending_runner_stop(
     host_registry: Any,
     conversation_store: ConversationStore,
     *,
+    label_value: str,
+    enabled: Callable[[], bool],
     host_session_recoverer: HostSessionRecoverer | None = None,
 ) -> bool:
-    """Finish a Stop that found the session's host offline, now that its runner reconnected.
+    """Finish a recorded Stop now that the session's runner reconnected, as an online Stop does.
 
-    The harness is stopped through the runner first, then the runner through its host,
-    as an online Stop does. The pending label stays until the host confirms, so a later
-    reconnect retries.
+    The work is stopped through the runner, and the label is removed once that lands, so a
+    later turn on this runner is never stopped. The session's own runner is then stopped
+    through its host, waiting for the host's tunnel while the feature stays on.
+
+    :returns: Whether nothing is left to retry.
     """
-    from omnigent.server.routes import sessions as _facade
-
+    conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+    if conv is None or (conv.labels or {}).get(RUNNER_STOP_PENDING_LABEL_KEY) != label_value:
+        # Already finished, or replaced by a later Stop.
+        return True
     try:
-        await _facade._stop_session_via_runner(session_id, runner_router)
+        work_stopped = await _stop_session_via_runner(session_id, runner_router)
     except Exception:  # noqa: BLE001 - the host stop below still ends the runner
+        work_stopped = False
         _logger.warning(
             "Pending stop couldn't reach runner %s for session %s; stopping it through its host",
             runner_id,
@@ -1076,24 +1144,39 @@ async def _finish_pending_runner_stop(
             exc_info=True,
             extra={"session_id": session_id},
         )
+    if work_stopped:
+        await asyncio.to_thread(
+            conversation_store.delete_label, session_id, RUNNER_STOP_PENDING_LABEL_KEY
+        )
+    # A runner shared with a parent session serves its other chats too.
+    if conv.runner_id != runner_id or not await _owns_host_runner(conv, conversation_store):
+        return work_stopped
     deadline = time.monotonic() + _PENDING_RUNNER_STOP_HOST_WAIT_S
-    while True:
-        if host_registry is not None and host_registry.get(host_id) is not None:
-            if await _stop_host_runner_intentionally(
-                session_id,
-                host_id,
-                runner_id,
-                host_registry,
-                conversation_store,
-                host_session_recoverer=host_session_recoverer,
-            ):
-                await asyncio.to_thread(
-                    conversation_store.delete_label, session_id, RUNNER_STOP_PENDING_LABEL_KEY
-                )
-                return True
-        if time.monotonic() >= deadline:
-            return False
+    while host_registry is None or host_registry.get(host_id) is None:
+        if time.monotonic() >= deadline or not enabled():
+            return work_stopped
         await asyncio.sleep(_PENDING_RUNNER_STOP_POLL_S)
+    runner_stopped = await _stop_host_runner_intentionally(
+        session_id,
+        host_id,
+        runner_id,
+        host_registry,
+        conversation_store,
+        host_session_recoverer=host_session_recoverer,
+    )
+    if not runner_stopped:
+        host_conn = host_registry.get(host_id)
+        status = (
+            await _query_host_runner_status(host_conn, host_registry, runner_id)
+            if host_conn is not None
+            else None
+        )
+        runner_stopped = status in {"dead", "unknown"}
+    if runner_stopped and not work_stopped:
+        await asyncio.to_thread(
+            conversation_store.delete_label, session_id, RUNNER_STOP_PENDING_LABEL_KEY
+        )
+    return work_stopped or runner_stopped
 
 
 def _spawn_pending_runner_stop(
@@ -1104,6 +1187,8 @@ def _spawn_pending_runner_stop(
     host_registry: Any,
     conversation_store: ConversationStore,
     *,
+    label_value: str,
+    enabled: Callable[[], bool],
     host_session_recoverer: HostSessionRecoverer | None = None,
 ) -> None:
     """Run :func:`_finish_pending_runner_stop` as a retained background task."""
@@ -1120,6 +1205,8 @@ def _spawn_pending_runner_stop(
                 runner_router,
                 host_registry,
                 conversation_store,
+                label_value=label_value,
+                enabled=enabled,
                 host_session_recoverer=host_session_recoverer,
             )
         except Exception:  # noqa: BLE001 - must never die unobserved
@@ -1133,9 +1220,8 @@ def _spawn_pending_runner_stop(
             return
         if not finished:
             _logger.warning(
-                "Host %s didn't confirm the pending stop of runner %s for session %s; "
+                "The pending stop of runner %s for session %s didn't land; "
                 "its next reconnect retries",
-                host_id,
                 runner_id,
                 session_id,
                 extra={"session_id": session_id},
@@ -16919,6 +17005,7 @@ __all__ = [
     "_maybe_wake_stale_resumable_managed_sandbox",
     "_native_subagent_wrapper_labels",
     "_native_terminal_runtime",
+    "_pending_runner_stop_due",
     "_persist_external_antigravity_subagent_start",
     "_persist_external_codex_subagent_start",
     "_persist_external_conversation_item",
@@ -16935,6 +17022,7 @@ __all__ = [
     "_publish_subtree_cost_to_ancestors",
     "_raise_if_managed_wake_misses_host_tunnel",
     "_read_session_snapshot_inputs",
+    "_record_pending_runner_stop",
     "_recover_subagent_status_forward_via_parent",
     "_register_policy_elicitation",
     "_relay_runner_stream",

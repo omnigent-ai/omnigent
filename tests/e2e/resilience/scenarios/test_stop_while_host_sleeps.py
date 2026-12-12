@@ -1,13 +1,7 @@
-"""Stop on a session whose host is asleep succeeds, and its runner stops when the host wakes.
+"""Offline Stops terminate sleeping host runners on wake without resuming cancelled work.
 
-Most failed Stops are sessions on a host that went to sleep or offline: the server can't
-reach the host, so it can't confirm the runner stopped. It answered 503 "try again", but
-no retry can succeed until the host is back, and automations kept retrying. Stop on such
-a host now succeeds at once. When the host reconnects, the server stops the session's
-runner, so the stopped session doesn't carry on, and the next message still works.
-
-The host is put to sleep the way a laptop lid closes: its processes freeze and its network
-drops, so the server sees the host's connections close.
+The host sleeps the way a laptop lid closes: its processes freeze and its links drop. The
+server enables ``serving_capacity``, which ``offline_host_stop`` follows.
 """
 
 from __future__ import annotations
@@ -28,6 +22,8 @@ from tests.e2e.resilience.scenarios import _contract as contract
 _HARNESS = "codex"
 #: A tool still running after the wake proves the stopped turn carried on.
 _TOOL_S = 45.0
+#: ``offline_host_stop`` follows this existing feature until a deployment names it.
+_FEATURES = ("serving_capacity",)
 
 
 def _runner_pids(lab: Lab) -> set[int]:
@@ -66,7 +62,7 @@ def _answer(response: httpx.Response, elapsed: float) -> dict[str, Any]:
 def test_stop_while_the_host_sleeps_succeeds_and_the_runner_stops_on_wake(
     lab_factory: Callable[..., Lab],
 ) -> None:
-    lab = lab_factory()
+    lab = lab_factory(server_features=_FEATURES)
     driver = SessionDriver.create(lab, _HARNESS)
     session_id = driver.session_id
     contract.enter(driver, contract.IDLE, outage_s=0)
@@ -100,7 +96,7 @@ def test_stop_while_the_host_sleeps_succeeds_and_the_runner_stops_on_wake(
 def test_a_turn_stopped_while_the_host_sleeps_does_not_finish_on_wake(
     lab_factory: Callable[..., Lab],
 ) -> None:
-    lab = lab_factory()
+    lab = lab_factory(server_features=_FEATURES)
     driver = SessionDriver.create(lab, _HARNESS)
     session_id = driver.session_id
     entered = contract.enter(driver, contract.TOOL_RUNNING, outage_s=_TOOL_S - 20)
