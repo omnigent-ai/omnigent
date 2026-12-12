@@ -144,6 +144,7 @@ from tests.budgets import budget
 pytestmark = pytest.mark.asyncio
 
 _REAL_PREWARM_MODEL_OPTIONS = HostProcess._prewarm_model_options
+_REAL_RECOVER_RESTART_APPROVALS = HostProcess._recover_restart_approvals
 
 
 @pytest.fixture(autouse=True)
@@ -194,6 +195,12 @@ def _no_real_model_catalog_prewarm(monkeypatch: pytest.MonkeyPatch) -> None:
         return True
 
     monkeypatch.setattr(HostProcess, "_prewarm_model_options", _noop)
+
+
+@pytest.fixture(autouse=True)
+def _no_real_restart_approval_recovery(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Host-loop fixtures must not read an actual server's session state."""
+    monkeypatch.setattr(HostProcess, "_recover_restart_approvals", AsyncMock())
 
 
 @pytest.fixture(autouse=True)
@@ -14609,3 +14616,86 @@ async def test_host_recovery_loop_uses_opt_in_and_current_inventory(
     assert all(isinstance(frame, HostRecoverSessionsFrame) for frame in sent)
     assert sent[0].runners == ["surviving"]
     assert sent[-1].runners == []
+
+
+async def test_restart_approval_recovery_runs_once_across_reconnects(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Restart approval recovery runs once per host lifetime, not on reconnects."""
+    monkeypatch.setattr("omnigent.host.connect._RECONNECT_BASE_S", 0.0)
+    recovery_calls = 0
+
+    async def _recover() -> None:
+        nonlocal recovery_calls
+        recovery_calls += 1
+
+    spy = _ConnectSpy([None, None, asyncio.CancelledError()])
+    _patch_connect(monkeypatch, spy)
+    host = _host()
+    monkeypatch.setattr(host, "_recover_restart_approvals", _recover)
+
+    await host.run()
+
+    assert spy.call_count == 3
+    assert recovery_calls == 1
+    assert host._restart_approval_recovery_task is None
+
+
+async def test_restart_approval_recovery_skips_managed_host_token(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Managed-host launch tokens cannot query user session lists and must opt out."""
+    from omnigent.host.identity import HOST_TOKEN_ENV_VAR
+
+    monkeypatch.setenv(HOST_TOKEN_ENV_VAR, "managed-host-token")
+    host = _host()
+    build_headers = Mock(return_value={})
+    retire = AsyncMock()
+    monkeypatch.setattr(host, "_build_connect_headers", build_headers)
+    monkeypatch.setattr("omnigent.host.restart_approvals.retire_restart_approvals", retire)
+
+    await _REAL_RECOVER_RESTART_APPROVALS(host)
+
+    build_headers.assert_not_called()
+    retire.assert_not_awaited()
+
+
+async def test_restart_approval_recovery_cancelled_on_shutdown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Host shutdown cancels an in-flight restart approval recovery task cleanly."""
+    recovery_started = asyncio.Event()
+    recovery_cancelled = asyncio.Event()
+
+    async def _recover() -> None:
+        recovery_started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            recovery_cancelled.set()
+
+    class _HoldingWS:
+        async def send(self, _data: str) -> None:
+            return None
+
+        async def recv(self) -> str:
+            await asyncio.Event().wait()
+            return ""
+
+        async def close(self) -> None:
+            return None
+
+    @contextlib.asynccontextmanager
+    async def _fake_connect(*_args: object, **_kwargs: object) -> Any:
+        yield _HoldingWS()
+
+    monkeypatch.setattr("omnigent.host.connect.websockets.asyncio.client.connect", _fake_connect)
+    host = _host()
+    monkeypatch.setattr(host, "_recover_restart_approvals", _recover)
+
+    run_task = asyncio.create_task(host.run())
+    await asyncio.wait_for(recovery_started.wait(), timeout=2.0)
+    await _cancel(run_task)
+
+    assert recovery_cancelled.is_set()
+    assert host._restart_approval_recovery_task is None
