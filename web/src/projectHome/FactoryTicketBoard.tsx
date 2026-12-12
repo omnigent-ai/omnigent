@@ -63,6 +63,7 @@ import {
   type TicketReadState,
   type TicketReadPages,
 } from "@/lib/factoryApi";
+import { isSupersededWrite } from "@/lib/supersededWrite";
 import { endStages, finishedSummary, stageOutcome } from "@/lib/factoryStages";
 import { useScrollRestore } from "@/shell/useScrollRestore";
 import { CardStatusProvider } from "./FactoryTicketCardStatus";
@@ -1259,7 +1260,8 @@ export function FactoryTicketBoard({
           This server can filter by one owner at a time. Kept the first selected owner.
         </p>
       )}
-      {move.isError && (
+      {/* A move a newer one replaced while it waited out a rate limit hasn't failed. */}
+      {move.isError && !isSupersededWrite(move.error) && (
         <p role="alert" className="text-sm text-destructive">
           Couldn’t move {move.variables?.ticket.title}: {writeErrorMessage(move.error)}
         </p>

@@ -63,6 +63,7 @@ import {
   type TicketEdit,
   type ProjectIdentity,
 } from "@/lib/factoryApi";
+import { isSupersededWrite } from "@/lib/supersededWrite";
 import { activeStages, endStages, isEndStage } from "@/lib/factoryStages";
 import { ApiError } from "@/lib/sessionsApi";
 import { factoryUpdatesSocket } from "@/lib/sessionUpdatesSocket";
@@ -693,7 +694,9 @@ function FactoryTicketPanelBody({
               fallbackSessionId={leadSessionId}
             />
           )}
-          {changeStage.isError && <WriteError error={changeStage.error} />}
+          {changeStage.isError && !isSupersededWrite(changeStage.error) && (
+            <WriteError error={changeStage.error} />
+          )}
           {!twoColumns && <div ref={placeAttachments} className="w-full has-[>div:empty]:hidden" />}
           <TicketActivity
             projectId={projectId}
