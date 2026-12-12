@@ -20,6 +20,7 @@ function ReplyTextInput({ input, keyboard, onGrowth }: TextInputProps & { onGrow
         heightMode: "unbounded",
         // One text line on every size, so the text between two quote cards adds no tall gap.
         className: "min-h-[20.8px] md:min-h-[20.8px] max-h-none overflow-y-hidden",
+        onCompactChange: onGrowth,
       }}
     />
   );
