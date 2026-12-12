@@ -614,10 +614,13 @@ async def test_a_task_saved_while_the_gate_was_closed_is_marked_on_reenable(
     )
 
     # The sweep that follows keeps the target; an untargeted idle peer goes.
+    # The first phase's sweep re-armed at its own time plus up to
+    # int(interval * 1.1) = 33s, so the clock must advance past that leftover
+    # armed time — 31s would leave the sweep unspawned whenever the jittered
+    # re-arm exceeded it, and the peer stayed unarchived.
     untargeted = _automation_session(conversations, "task-2")
     backdate(untargeted)
-    await archiver.poll_due()
-    clock["now"] += 31
+    clock["now"] += 40
     await archiver.poll_due()
     await asyncio.wait_for(archiver._sweep_task, 10)
 
