@@ -804,7 +804,12 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             if handler is None:
                 raise OmnigentError("Interrupt isn't available", code=ErrorCode.RUNNER_UNAVAILABLE)
             # Bounded: Repair checks the session's status afterwards instead of waiting.
-            asyncio.run_coroutine_threadsafe(handler(request, session_id), loop).result(10)
+            future = asyncio.run_coroutine_threadsafe(handler(request, session_id), loop)
+            try:
+                future.result(10)
+            except TimeoutError:
+                future.cancel()
+                raise
 
         # A sandbox Lead's manager is deleted before its replacement starts.
         sandbox = placement.execution_target == "managed_sandbox"

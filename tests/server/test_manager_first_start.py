@@ -1034,3 +1034,37 @@ async def test_an_unconfirmed_input_notice_still_keeps_the_session(
     await _fire(app, tasks.get(task.id))
     assert tasks.get(task.id).session_id == session_id
     assert conversations.get_conversation(session_id) is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("response_id", "retried"),
+    [
+        ("startup_launch_failed", True),
+        ("startup_launch_runner_0123456789abcdef", True),
+        ("startup_launch_withdrawn", False),
+    ],
+)
+async def test_only_a_failed_launchs_own_notices_leave_a_session_never_started(
+    make: Any,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+    response_id: str,
+    retried: bool,
+) -> None:
+    """A failed launch's notice starts fresh; a withdrawn move's notice may follow a turn."""
+    from omnigent.entities import ErrorData, NewConversationItem
+    from omnigent.server.routes import sessions
+    from tests.server.test_factory_beta_slack_link import _fire
+
+    fake = _fake_launcher()
+    app, _project, task, _binding_id = await _sandbox_first_start_watcher(make)
+    monkeypatch.setattr(sessions, "_run_managed_launch", _Launches(app, fake, failures=1))
+    await _fire_on_sandbox(app, task, fake=fake, startup=FakeStartupInputs())
+    tasks = app.state.scheduled_task_store
+    failed_session = tasks.get(task.id).session_id
+    notice = ErrorData(source="execution", code="startup_input_failed", message="Not delivered")
+    app.state.factory.conversation_store.append(
+        failed_session, [NewConversationItem(type="error", response_id=response_id, data=notice)]
+    )
+    await _fire(app, tasks.get(task.id))
+    assert (tasks.get(task.id).session_id != failed_session) is retried

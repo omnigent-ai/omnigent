@@ -31,6 +31,7 @@ from typing import TYPE_CHECKING, TypeVar
 from omnigent.factory.beta.cost import record
 from omnigent.factory.beta.memory import working_state_guidance
 from omnigent.factory.beta.slack_manager import (
+    first_start_marker,
     manager_mutation_problem,
     pause_unbound_manager,
 )
@@ -82,6 +83,9 @@ def register(runtime: FactoryRuntime) -> Callable[[], None]:
     previous_preflight = runtime.slack_manager_preflight
     preflight = partial(pause_unbound_manager, runtime)
     runtime.slack_manager_preflight = preflight
+    previous_first_start = runtime.slack_manager_first_start
+    first_start = partial(first_start_marker, runtime)
+    runtime.slack_manager_first_start = first_start
     stops = [runtime.register_working_state_guidance(partial(working_state_guidance, runtime))]
     turn_callbacks = list(TURN_END)
     if turn_callbacks:
@@ -104,6 +108,8 @@ def register(runtime: FactoryRuntime) -> Callable[[], None]:
             runtime.slack_manager_mutation_problem = previous_mutation
         if runtime.slack_manager_preflight is preflight:
             runtime.slack_manager_preflight = previous_preflight
+        if runtime.slack_manager_first_start is first_start:
+            runtime.slack_manager_first_start = previous_first_start
         for each in stops:
             each()
 

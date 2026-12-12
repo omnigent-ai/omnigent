@@ -153,73 +153,51 @@ def manager_factory(app_state: Any, task: ScheduledTask) -> Any | None:
 
 async def initializing_first_start_retry(app_state: Any, task: ScheduledTask) -> bool:
     """Whether a marked watcher's failed first start may be retried with a fresh session."""
-    from omnigent.factory.beta.slack_link import BINDING_KIND
-    from omnigent.factory.beta.slack_manager import INITIALIZING_FIELD
-
     target = factory_target(task.prompt)
     factory = manager_factory(app_state, task)
-    if target is None or factory is None:
+    if target is None or factory is None or factory.slack_manager_first_start is None:
         return False
-    doc = await asyncio.to_thread(
-        factory.beta.get_doc_after_gate, target[0], BINDING_KIND, target[1]
-    )
-    if doc is None or doc.payload.get(INITIALIZING_FIELD) != task.id:
+    if not await asyncio.to_thread(factory.slack_manager_first_start, target, task.id):
         return False
     # A marker can outlive a start that bound; a session that ever ran is never discarded.
     return task.session_id is None or not await asyncio.to_thread(_session_started, factory, task)
 
 
 def _session_started(factory: Any, task: ScheduledTask) -> bool:
-    """An item besides a failed launch's own notice, one per launch; a full page counts."""
+    """An item besides a failed launch's own notices, a few per launch; a full page counts."""
     page = factory.conversation_store.list_items(task.session_id, limit=5)
-    # Only record_launch_failure writes this response id, and only for undelivered inputs.
-    return page.has_more or any(
-        item.type != "error" or item.response_id != "startup_launch_failed" for item in page.data
-    )
+    return page.has_more or not all(_launch_failed_notice(item) for item in page.data)
+
+
+def _launch_failed_notice(item: Any) -> bool:
+    """``startup_launch_failed`` or ``_<runner id>``; a withdrawn move may have run."""
+    response = item.response_id if item.type == "error" else ""
+    return response.startswith("startup_launch_") and response != "startup_launch_withdrawn"
 
 
 async def record_first_start_failure(app_state: Any, task: ScheduledTask, reason: str) -> None:
     """Keep why the marked first start gave up, so the watcher reports it while it waits."""
-    from omnigent.factory.beta.slack_link import BINDING_KIND, CLAIM_KIND
-    from omnigent.factory.beta.slack_manager import INITIALIZING_FIELD, START_FAILURE_FIELD
+    from omnigent.factory.beta.slack_manager import START_FAILURE_FIELD
 
     target = factory_target(task.prompt)
     factory = manager_factory(app_state, task)
-    if target is None or factory is None:
+    if target is None or factory is None or factory.slack_manager_first_start is None:
         return
-    await asyncio.to_thread(
-        factory.beta.update_claim_metadata,
-        target[0],
-        BINDING_KIND,
-        target[1],
-        {START_FAILURE_FIELD: {"task_id": task.id, "reason": reason}},
-        claim_kind=CLAIM_KIND,
-        expected_metadata={INITIALIZING_FIELD: task.id},
-    )
+    failure = {START_FAILURE_FIELD: {"task_id": task.id, "reason": reason}}
+    await asyncio.to_thread(factory.slack_manager_first_start, target, task.id, failure)
 
 
 async def clear_manager_initializing(app_state: Any, task: ScheduledTask) -> None:
-    """Drop the first-start marker once the watcher's first prompt is saved and bound.
-
-    A saved Repair record stays on the link until a later Repair replaces it.
-    """
-    from omnigent.factory.beta.slack_link import BINDING_KIND, CLAIM_KIND
+    """Drop the first-start marker once the first prompt is saved and bound; a record stays."""
     from omnigent.factory.beta.slack_manager import INITIALIZING_FIELD, START_FAILURE_FIELD
 
     target = factory_target(task.prompt)
     factory = manager_factory(app_state, task)
-    if target is None or factory is None:
+    if target is None or factory is None or factory.slack_manager_first_start is None:
         return
+    cleared = {INITIALIZING_FIELD: None, START_FAILURE_FIELD: None}
     try:
-        await asyncio.to_thread(
-            factory.beta.update_claim_metadata,
-            target[0],
-            BINDING_KIND,
-            target[1],
-            {INITIALIZING_FIELD: None, START_FAILURE_FIELD: None},
-            claim_kind=CLAIM_KIND,
-            expected_metadata={INITIALIZING_FIELD: task.id},
-        )
+        await asyncio.to_thread(factory.slack_manager_first_start, target, task.id, cleared)
     except Exception:
         # The launch has bound; the next Repair finds the stale marker on a bound watcher.
         _logger.warning("Could not clear Slack manager %s's start marker", task.id, exc_info=True)

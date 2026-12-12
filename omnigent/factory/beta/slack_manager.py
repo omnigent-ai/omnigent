@@ -322,6 +322,24 @@ def _binding_problem(
 INITIALIZING_FIELD = "manager_initializing"
 
 
+def first_start_marker(
+    factory: FactoryRuntime, target: tuple[str, str], task_id: str, changes: Any = None
+) -> bool:
+    """Whether the link marks *task_id*'s first start; *changes* are written only while it does."""
+    if changes is None:
+        doc = factory.beta.get_doc_after_gate(target[0], BINDING_KIND, target[1])
+        return doc is not None and doc.payload.get(INITIALIZING_FIELD) == task_id
+    expected = {INITIALIZING_FIELD: task_id}
+    return factory.beta.update_claim_metadata(
+        target[0],
+        BINDING_KIND,
+        target[1],
+        changes,
+        claim_kind=CLAIM_KIND,
+        expected_metadata=expected,
+    )
+
+
 def _first_start_refusal(factory: FactoryRuntime, task: ScheduledTask) -> str | None:
     """Refuse a marked first start once its attempts run out, naming the last failure."""
     from omnigent.factory.slack_manager_fire import MAX_FIRST_START_ATTEMPTS

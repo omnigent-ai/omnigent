@@ -1,9 +1,7 @@
-"""The record a sandbox Slack manager's Repair saves before it deletes the old watcher.
+"""The record sandbox Repair saves from the old manager before deleting it.
 
-The old manager writes its Slack state only as text at the end of its replies, and its
-deliveries only as its own ``sys_session_message`` calls. Repair keeps the facts the server
-can check: strict Slack timestamps in this link's channel, and how each send call ended.
-Message text, user IDs and sender facts are never kept.
+Only facts the server can check are kept: strict Slack timestamps in this link's channel and
+how each of the manager's own send calls ended; never message text, user IDs or sender facts.
 """
 
 from __future__ import annotations
@@ -50,11 +48,8 @@ def validated_checkpoint(value: str, stored: str | None, now: datetime) -> str |
         parsed = datetime.strptime(value, CHECKPOINT_FORMAT).replace(tzinfo=UTC)
     except ValueError:
         return stored
-    if parsed > now:
-        return stored
-    if stored is not None and parsed < datetime.strptime(stored, CHECKPOINT_FORMAT).replace(
-        tzinfo=UTC
-    ):
+    floor = datetime.strptime(stored, CHECKPOINT_FORMAT).replace(tzinfo=UTC) if stored else None
+    if parsed > now or (floor and parsed < floor):
         return stored
     return parsed.strftime(CHECKPOINT_FORMAT)
 

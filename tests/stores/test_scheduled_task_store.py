@@ -4858,3 +4858,66 @@ def test_inbox_failures_never_list_timers(store: SqlAlchemyScheduledTaskStore) -
     rest, last_cursor = store.list_inbox_failures(owner_user_id="u", after=cursor, limit=1)
     assert [failure.task_id for failure in rest] == [automation.id]
     assert last_cursor is None
+
+
+def test_list_failed_runs_seeks_the_task_status_index(
+    store: SqlAlchemyScheduledTaskStore, db_uri: str
+) -> None:
+    """The read is a seek on the task's failed runs, never a walk of its other runs."""
+    from sqlalchemy import event
+
+    from omnigent.db.utils import get_or_create_engine
+
+    engine = get_or_create_engine(db_uri)
+    plans: list[str] = []
+
+    def explain(conn: Any, _cursor: Any, statement: str, params: Any, *_args: Any) -> None:
+        if "FROM scheduled_task_runs" in statement and "EXPLAIN" not in statement:
+            rows = conn.exec_driver_sql("EXPLAIN QUERY PLAN " + statement, params).fetchall()
+            plans.extend(str(row[-1]) for row in rows)
+
+    event.listen(engine, "before_cursor_execute", explain)
+    try:
+        store.list_failed_runs(_uid("st_plan"), limit=4)
+    finally:
+        event.remove(engine, "before_cursor_execute", explain)
+    assert plans and all("ix_scheduled_task_runs_task_status" in plan for plan in plans), plans
+    assert not any("TEMP B-TREE" in plan for plan in plans), plans
+
+
+def test_list_failed_runs_keeps_the_newest_failures_across_trigger_kinds(
+    store: SqlAlchemyScheduledTaskStore, db_uri: str
+) -> None:
+    """Older retry failures never crowd out a newer scheduled failure."""
+    from sqlalchemy import update
+
+    from omnigent.db.db_models import SqlScheduledTaskRun
+    from omnigent.db.enum_codecs import SCHEDULED_TASK_RUN_TRIGGER_KIND
+    from omnigent.db.utils import get_or_create_engine
+
+    task_id = _uid("st_kinds")
+    store.create(
+        scheduled_task_id=task_id,
+        name="n",
+        prompt="p",
+        rrule="FREQ=MINUTELY",
+        user_id="u",
+        agent_id=_uid("ag"),
+        timezone="UTC",
+    )
+    for index, kind in enumerate(["retry", "retry", "retry", "retry", "schedule"]):
+        run = store.create_run(
+            run_id=_uid(f"sr_kind_{index}"),
+            scheduled_task_id=task_id,
+            status="failed",
+            scheduled_at=100 * (index + 1),
+            error=f"error {index}",
+        )
+        with get_or_create_engine(db_uri).begin() as conn:
+            conn.execute(
+                update(SqlScheduledTaskRun)
+                .where(SqlScheduledTaskRun.id == run.id)
+                .values(trigger_kind=SCHEDULED_TASK_RUN_TRIGGER_KIND[kind])
+            )
+    failed = store.list_failed_runs(task_id, limit=4)
+    assert [run.error for run in failed] == ["error 4", "error 3", "error 2", "error 1"]

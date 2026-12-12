@@ -2030,20 +2030,31 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
     def list_failed_runs(
         self, scheduled_task_id: str, *, limit: int
     ) -> builtins.list[ScheduledTaskRun]:
-        """Up to *limit* of a task's ``failed`` runs, most recent first."""
+        """Up to *limit* of a task's ``failed`` runs, newest first.
+
+        One task-status index seek per trigger kind, merged, so the read never walks the
+        task's other runs.
+        """
         failed_code = encode_scheduled_task_run_status("failed")
+        runs: builtins.list[ScheduledTaskRun] = []
         with self._session("list_failed_task_runs") as session:
-            stmt = (
-                select(SqlScheduledTaskRun)
-                .where(
-                    SqlScheduledTaskRun.workspace_id == current_workspace_id(),
-                    SqlScheduledTaskRun.scheduled_task_id == scheduled_task_id,
-                    SqlScheduledTaskRun.status == failed_code,
+            for kind in (None, *SCHEDULED_TASK_RUN_TRIGGER_KIND.values()):
+                stmt = (
+                    select(SqlScheduledTaskRun)
+                    .where(
+                        SqlScheduledTaskRun.workspace_id == current_workspace_id(),
+                        SqlScheduledTaskRun.scheduled_task_id == scheduled_task_id,
+                        SqlScheduledTaskRun.status == failed_code,
+                        SqlScheduledTaskRun.trigger_kind.is_(None)
+                        if kind is None
+                        else SqlScheduledTaskRun.trigger_kind == kind,
+                    )
+                    .order_by(desc(SqlScheduledTaskRun.scheduled_at), desc(SqlScheduledTaskRun.id))
+                    .limit(limit)
                 )
-                .order_by(desc(SqlScheduledTaskRun.scheduled_at), desc(SqlScheduledTaskRun.id))
-                .limit(limit)
-            )
-            return [_run_to_entity(row) for row in session.execute(stmt).scalars()]
+                runs.extend(_run_to_entity(row) for row in session.execute(stmt).scalars())
+        runs.sort(key=lambda run: (run.scheduled_at, run.id), reverse=True)
+        return runs[:limit]
 
     def get_in_flight_run_for_conversation(
         self, conversation_id: str, *, running_since: int

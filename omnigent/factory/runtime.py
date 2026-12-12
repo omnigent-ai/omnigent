@@ -343,6 +343,8 @@ class FactoryRuntime:
             Callable[[ScheduledTask, tuple[str, str], str], str | None] | None
         ) = None
         self.slack_manager_preflight: Callable[..., str | None] | None = None
+        # Reads a watcher's first-start marker on its link, or updates it while it holds.
+        self.slack_manager_first_start: Callable[..., bool] | None = None
         self.agent_store = agent_store
         self.agent_cache = agent_cache
         self.artifact_store = artifact_store
