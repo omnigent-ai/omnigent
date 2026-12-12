@@ -386,6 +386,15 @@ class SysScheduledTaskUpdateTool(Tool):
                             ),
                         },
                         "rrule": {"type": "string", "description": _RRULE_DESC},
+                        "trigger_config": {
+                            "type": ["object", "null"],
+                            "description": (
+                                "Replace the task's event trigger, in the shape "
+                                "sys_scheduled_task_create takes; the task then runs on "
+                                "events instead of a schedule. Send null with an rrule to "
+                                "turn an event-triggered task back into a scheduled one."
+                            ),
+                        },
                         "agent_id": {
                             "type": "string",
                             "description": (
