@@ -222,6 +222,44 @@ def _install_key(canonical: str) -> str:
     return _HARNESS_FAMILY.get(canonical) or PI_KEY
 
 
+def _gate_cli_install_key(canonical: str) -> str | None:
+    """Return the install key of the CLI binary the launch gate checks for *canonical*.
+
+    Shared by :func:`_harness_availability_core` and
+    :func:`harness_cli_unavailable_reason`, so the state a refusal names is the
+    one the gate checked.
+
+    :param canonical: A canonical harness id, e.g. ``"claude-native"``,
+        ``"devin-native"``, or ``"claude-sdk"``.
+    :returns: An install-spec key such as ``"anthropic"`` or ``"devin"``; ``None``
+        when the gate checks no fixed binary for it: SDK harnesses, the
+        credential-gated SDK cursor and copilot, and unmapped harnesses, which
+        the gate resolves from their install spec instead.
+    """
+    if canonical in _SDK_HARNESSES:
+        return None
+    if canonical in _CURSOR_NATIVE_HARNESSES:
+        return CURSOR_KEY
+    if canonical in _KIRO_NATIVE_HARNESSES:
+        return KIRO_KEY
+    if canonical in _GOOSE_NATIVE_HARNESSES or canonical == GOOSE_KEY:
+        return GOOSE_KEY
+    if canonical in _HERMES_NATIVE_HARNESSES or canonical == HERMES_KEY:
+        return HERMES_KEY
+    if canonical in _DEVIN_NATIVE_HARNESSES:
+        return DEVIN_KEY
+    if (
+        canonical in _HARNESS_FAMILY
+        or canonical in _PI_HARNESSES
+        or canonical == KIMI_SURFACE
+        or canonical in _KIMI_NATIVE_HARNESSES
+        or canonical in _OPENCODE_HARNESSES
+        or canonical in _QWEN_HARNESSES
+    ):
+        return _install_key(canonical)
+    return None
+
+
 def _harness_availability_core(harness: str) -> HarnessAvailability:
     """Return the detailed availability state for *harness*.
 
@@ -256,20 +294,21 @@ def _harness_availability_core(harness: str) -> HarnessAvailability:
         # invisible here). The picker map's credential check lives in
         # :func:`_sdk_harness_availability`.
         return True
-    if canonical in _CURSOR_NATIVE_HARNESSES:
-        # Native Cursor (``omni cursor``) wraps the ``cursor-agent`` CLI — gate
-        # on that binary. Keep the missing-binary case as the historical bare
-        # ``False`` sentinel, surfacing an outdated version only as
-        # ``"version-too-low"``.
-        return _installer_only_availability(CURSOR_KEY)
-    if canonical in _KIRO_NATIVE_HARNESSES:
-        return _installer_only_availability(KIRO_KEY)
-    if canonical in _GOOSE_NATIVE_HARNESSES or canonical == GOOSE_KEY:
-        return _installer_only_availability(GOOSE_KEY)
-    if canonical in _HERMES_NATIVE_HARNESSES or canonical == HERMES_KEY:
-        return _installer_only_availability(HERMES_KEY)
-    if canonical in _DEVIN_NATIVE_HARNESSES:
-        return _installer_only_availability(DEVIN_KEY)
+    install_key = _gate_cli_install_key(canonical)
+    if install_key is not None:
+        # A missing binary stays the historical bare ``False`` and an outdated one
+        # reports ``"version-too-low"``; see :func:`_installer_only_availability`.
+        # Families that authenticate via file-based credentials (not a CLI login
+        # command) require both the binary AND a stored credential. The ``agy`` CLI
+        # falls into this category: it has no ``agy login`` subcommand and writes
+        # OAuth creds on the first interactive browser run instead.
+        availability = _installer_only_availability(install_key)
+        if availability is not True and availability != HARNESS_CLI_UNRESPONSIVE:
+            return availability
+        credential_check = _FAMILY_CREDENTIAL_CHECK.get(install_key)
+        if credential_check is not None and not credential_check():
+            return False
+        return availability
     if canonical == CURSOR_KEY:
         # Cursor runs in-process via ``cursor-sdk`` and authenticates with a
         # ``CURSOR_API_KEY`` (a ``cursor-agent login`` does not apply). So,
@@ -316,33 +355,13 @@ def _harness_availability_core(harness: str) -> HarnessAvailability:
         # A ``gh auth login`` session is a usable Copilot credential, so a
         # logged-in user is ready without pasting a token into setup.
         return gh_cli_github_token(copilot_github_host()) is not None
-    if (
-        canonical not in _HARNESS_FAMILY
-        and canonical not in _PI_HARNESSES
-        and canonical != KIMI_SURFACE
-        and canonical not in _KIMI_NATIVE_HARNESSES
-        and canonical not in _OPENCODE_HARNESSES
-        and canonical not in _QWEN_HARNESSES
-    ):
-        required_cli = required_cli_for_harness(canonical) or required_cli_for_harness(harness)
-        if required_cli is not None:
-            return resolve_cli_binary(required_cli.binary) is not None
-        # Unknown harness — the daemon has no install metadata for it, so
-        # it can't assess readiness. Fail open (custom/newer harnesses,
-        # version skew).
-        return True
-    install_key = _install_key(canonical)
-    availability = _installer_only_availability(install_key)
-    # Families that authenticate via file-based credentials (not a CLI login
-    # command) require both the binary AND a stored credential. The ``agy`` CLI
-    # falls into this category: it has no ``agy login`` subcommand and writes
-    # OAuth creds on the first interactive browser run instead.
-    if availability is not True and availability != HARNESS_CLI_UNRESPONSIVE:
-        return availability
-    credential_check = _FAMILY_CREDENTIAL_CHECK.get(install_key)
-    if credential_check is not None and not credential_check():
-        return False
-    return availability
+    required_cli = required_cli_for_harness(canonical) or required_cli_for_harness(harness)
+    if required_cli is not None:
+        return resolve_cli_binary(required_cli.binary) is not None
+    # Unknown harness — the daemon has no install metadata for it, so
+    # it can't assess readiness. Fail open (custom/newer harnesses,
+    # version skew).
+    return True
 
 
 # Native CLI harnesses that authenticate via their own login command and can
@@ -974,8 +993,16 @@ def harness_cli_unavailable_reason(harness: str) -> HarnessUnavailableReason | N
         harness needs no CLI, its CLI is usable or unanswered, or the refusal
         has another cause.
     """
-    install_key = _all_harness_name_to_key().get(harness)
-    if install_key is None or required_cli_for_harness(harness) is None:
+    canonical = _canonical_harness(harness)
+    install_key = _gate_cli_install_key(canonical)
+    if install_key is None:
+        # Unmapped (plugin) harnesses are gated on their install spec, looked up
+        # by canonical id first, then by the raw id, as the gate does.
+        for name in (canonical, harness):
+            if required_cli_for_harness(name) is not None:
+                install_key = _all_harness_name_to_key()[name]
+                break
+    if install_key is None:
         return None
     state = _binary_availability_reason(install_key)
     if state in (HARNESS_BINARY_MISSING, HARNESS_VERSION_TOO_LOW):

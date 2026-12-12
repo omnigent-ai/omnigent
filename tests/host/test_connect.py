@@ -2527,11 +2527,8 @@ async def test_handle_launch_refusal_names_a_missing_harness_cli(
     host = _make_host_process()
     workspace = tmp_path / "project"
     workspace.mkdir()
-    monkeypatch.setattr(
-        "omnigent.host.connect.harness_is_configured",
-        lambda harness: False,
-    )
-    # Readiness and the install helper resolve the binary through their own names.
+    # The real launch gate runs; readiness and the install helper resolve the
+    # binary through their own names, so both are faked missing.
     monkeypatch.setattr("omnigent.onboarding.harness_install.harness_cli_binary", lambda key: None)
     monkeypatch.setattr(
         "omnigent.onboarding.harness_readiness.harness_cli_binary", lambda key: None
