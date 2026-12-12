@@ -19,6 +19,7 @@ from omnigent.stores.space_store import (
     InvalidInput,
     NotFound,
     PrefixedFiles,
+    SpaceFiles,
     is_space_id,
 )
 from omnigent.stores.space_store.local import LocalSpaceStore
@@ -776,11 +777,52 @@ def test_batch_reads_answer_each_path_as_reading_it_alone_does(
     ]
 
 
+class _Noting(SpaceFiles):
+    """The local files, noting the batch calls that reach them."""
+
+    def __init__(self, inner: SpaceFiles) -> None:
+        self.inner = inner
+        self.supports_delete = inner.supports_delete
+        self.batches_reads = inner.batches_reads
+        self.batches: list[list[str]] = []
+
+    def exclusive(self, name: str):  # type: ignore[override]
+        return self.inner.exclusive(name)
+
+    def read_json(self, path: str) -> dict:
+        return self.inner.read_json(path)
+
+    def create_json(self, path: str, value: dict) -> None:
+        self.inner.create_json(path, value)
+
+    def read_json_batch(self, paths):
+        self.batches.append(list(paths))
+        return self.inner.read_json_batch(paths)
+
+    def list_paths(self, path: str) -> list[str]:
+        return self.inner.list_paths(path)
+
+    def list_paths_batch(self, paths):
+        self.batches.append(list(paths))
+        return self.inner.list_paths_batch(paths)
+
+    def list_page(self, path: str, *, after: str | None, limit: int) -> tuple[list[str], bool]:
+        return self.inner.list_page(path, after=after, limit=limit)
+
+    def mkdirs(self, path: str) -> None:
+        self.inner.mkdirs(path)
+
+    def delete_tree(self, path: str) -> None:
+        self.inner.delete_tree(path)
+
+
 def test_batch_reads_forward_through_a_prefix(store: LocalSpaceStore) -> None:
     files = store.space_files(store.create(ALICE, "Board").id)
     files.mkdirs("code/data/cards")
     files.create_json("code/data/cards/one.json", {"n": 1})
-    scoped = PrefixedFiles(files, "code")
+    noted = _Noting(files)
+    noted.batches_reads = True  # the capability propagates to the scoped files
+    scoped = PrefixedFiles(noted, "code")
 
     results = scoped.read_json_batch(["data/cards/one.json", "data/cards/missing.json"])
     assert [(result.value, type(result.error)) for result in results] == [
@@ -791,6 +833,13 @@ def test_batch_reads_forward_through_a_prefix(store: LocalSpaceStore) -> None:
     assert [(listing.value, type(listing.error)) for listing in listings] == [
         (["one.json"], type(None)),
     ]
+    # The batches reached the inner scope with the paths it holds, forwarded —
+    # not answered one at a time by the outer scope's own default hooks.
+    assert noted.batches == [
+        ["code/data/cards/one.json", "code/data/cards/missing.json"],
+        ["code/data/cards"],
+    ]
+    assert scoped.batches_reads is True
     # A path outside the scope is refused per path, as reading it alone is.
     results = scoped.read_json_batch(["../escape.json", "data/cards/one.json"])
     assert isinstance(results[0].error, InvalidInput)

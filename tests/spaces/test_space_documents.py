@@ -1080,12 +1080,19 @@ def _pages(
     cursor: str | None = None,
     *,
     bulk: bool = False,
+    recorder: _OrderRecorder | None = None,
 ) -> list:
     """Every page of a whole listing, cursors followed, with each page's documents
-    and its cursor."""
+    and its cursor; with a recorder, no page asks for an order entry past the
+    scan budget its own cursor leaves it."""
     pages: list = []
     while True:
+        if recorder is not None:
+            recorder.pages.append([])
         page = docs.list(collection, limit, cursor, bulk=bulk)
+        if recorder is not None and recorder.pages[-1]:
+            started = 0 if cursor is None else docs._decode_cursor(cursor, collection)
+            assert max(recorder.pages[-1]) <= started + docs.limits.max_scan_per_list
         pages.append(
             (
                 tuple((item.id, item.value, item.version) for item in page.items),
@@ -1101,11 +1108,16 @@ def _pages(
 def test_bulk_pages_read_what_the_one_at_a_time_pages_read(tmp_path: Path, limit: int) -> None:
     env = _mixed_collection(tmp_path)
     _batching(env.files)  # the page's two readers differ only in the batching
+    recorder = _OrderRecorder(env.files)
+    docs = ImmutableDocumentStore(recorder, "data", limits=MIXED, clock=env.clock)
 
-    # Whole documents — IDs, values and versions — and every cursor, page by page.
-    assert _pages(env.docs, "cards", limit) == _pages(env.docs, "cards", limit, bulk=True)
+    # Whole documents — IDs, values and versions — and every cursor, page by
+    # page, with neither reader asking for an order entry past its scan budget.
+    assert _pages(docs, "cards", limit, recorder=recorder) == _pages(
+        docs, "cards", limit, bulk=True, recorder=recorder
+    )
     # And the pages really did walk everything live the collection holds.
-    assert _list_all(env.docs, "cards") == [
+    assert _list_all(docs, "cards") == [
         "one-rev",
         "two-revs",
         "three-revs",
@@ -1140,24 +1152,18 @@ def test_a_bulk_list_of_a_store_without_native_batching_reads_as_it_always_has(
     assert files.read_batches == []
 
 
-class _OrderRecorder(SpaceFiles):
-    """A scope that notes which order entries each read asks for, page by page."""
+class _Forwarding(SpaceFiles):
+    """Another scope's files, unchanged: a scenario wrapper's delegation base."""
 
     def __init__(self, inner: SpaceFiles) -> None:
         self.inner = inner
         self.supports_delete = inner.supports_delete
         self.batches_reads = inner.batches_reads
-        self.pages: list[list[int]] = [[]]
-
-    def _note(self, path: str) -> None:
-        if "/.order/" in path:
-            self.pages[-1].append(int(path.rsplit("/", 1)[1].split(".")[0]))
 
     def exclusive(self, name: str):  # type: ignore[override]
         return self.inner.exclusive(name)
 
     def read_json(self, path: str) -> dict:
-        self._note(path)
         return self.inner.read_json(path)
 
     def create_json(self, path: str, value: dict) -> None:
@@ -1176,23 +1182,20 @@ class _OrderRecorder(SpaceFiles):
         self.inner.delete_tree(path)
 
 
-def test_a_bulk_page_reads_no_order_entry_past_its_scan_budget(tmp_path: Path) -> None:
-    env = _mixed_collection(tmp_path)
-    recorder = _OrderRecorder(env.files)
-    docs = ImmutableDocumentStore(_batching(recorder), "data", limits=MIXED, clock=env.clock)
-    cursor = None
-    while True:
-        # Each page's speculative window asks for no order entry past the scan
-        # budget its own cursor leaves it.
-        started = 0 if cursor is None else env.docs._decode_cursor(cursor, "cards")
-        recorder.pages.append([])
-        page = docs.list("cards", 5, cursor, bulk=True)
-        assert not recorder.pages[-1] or max(recorder.pages[-1]) <= (
-            started + MIXED.max_scan_per_list
-        )
-        if page.next_cursor is None:
-            return
-        cursor = page.next_cursor
+class _OrderRecorder(_Forwarding):
+    """A scope that notes which order entries each read asks for, page by page."""
+
+    def __init__(self, inner: SpaceFiles) -> None:
+        super().__init__(inner)
+        self.pages: list[list[int]] = [[]]
+
+    def _note(self, path: str) -> None:
+        if "/.order/" in path:
+            self.pages[-1].append(int(path.rsplit("/", 1)[1].split(".")[0]))
+
+    def read_json(self, path: str) -> dict:
+        self._note(path)
+        return self.inner.read_json(path)
 
 
 def _damage_order_entry(env: Env, number: int) -> None:
@@ -1259,36 +1262,16 @@ def test_a_bulk_page_raises_nothing_the_one_at_a_time_page_does_not(
         env.docs.list("cards", reach, bulk=True)
 
 
-class _WrittenWhileListing(SpaceFiles):
+class _WrittenWhileListing(_Forwarding):
     """A scope where a record's next revision lands while a reader lists its directory."""
 
     def __init__(self, inner: SpaceFiles, on_listing: Callable[[str], None]) -> None:
-        self.inner = inner
-        self.supports_delete = inner.supports_delete
-        self.batches_reads = inner.batches_reads
+        super().__init__(inner)
         self.on_listing = on_listing
-
-    def exclusive(self, name: str):  # type: ignore[override]
-        return self.inner.exclusive(name)
-
-    def read_json(self, path: str) -> dict:
-        return self.inner.read_json(path)
-
-    def create_json(self, path: str, value: dict) -> None:
-        self.inner.create_json(path, value)
 
     def list_paths(self, path: str) -> list[str]:
         self.on_listing(path)
         return self.inner.list_paths(path)
-
-    def list_page(self, path: str, *, after: str | None, limit: int) -> tuple[list[str], bool]:
-        return self.inner.list_page(path, after=after, limit=limit)
-
-    def mkdirs(self, path: str) -> None:
-        self.inner.mkdirs(path)
-
-    def delete_tree(self, path: str) -> None:
-        self.inner.delete_tree(path)
 
 
 @pytest.mark.parametrize("bulk", [False, True])
@@ -1363,43 +1346,17 @@ def test_a_revision_landing_while_another_writer_holds_the_lock_reports_busy(
     assert docs.get("cards", "c1").value == {"n": 4}  # type: ignore[union-attr]
 
 
-class _WrittenWhileReading(SpaceFiles):
+class _WrittenWhileReading(_Forwarding):
     """A scope where a record lands while a bulk page is mid-read, through the
     batch read it is about to make."""
 
     def __init__(self, inner: SpaceFiles, on_batch: Callable[[Sequence[str]], None]) -> None:
-        self.inner = inner
-        self.supports_delete = inner.supports_delete
-        self.batches_reads = inner.batches_reads
+        super().__init__(inner)
         self.on_batch = on_batch
-
-    def exclusive(self, name: str):  # type: ignore[override]
-        return self.inner.exclusive(name)
-
-    def read_json(self, path: str) -> dict:
-        return self.inner.read_json(path)
-
-    def create_json(self, path: str, value: dict) -> None:
-        self.inner.create_json(path, value)
 
     def read_json_batch(self, paths: Sequence[str]) -> list[BatchResult]:
         self.on_batch(paths)
         return self.inner.read_json_batch(paths)
-
-    def list_paths(self, path: str) -> list[str]:
-        return self.inner.list_paths(path)
-
-    def list_paths_batch(self, paths: Sequence[str]) -> list[BatchResult]:
-        return self.inner.list_paths_batch(paths)
-
-    def list_page(self, path: str, *, after: str | None, limit: int) -> tuple[list[str], bool]:
-        return self.inner.list_page(path, after=after, limit=limit)
-
-    def mkdirs(self, path: str) -> None:
-        self.inner.mkdirs(path)
-
-    def delete_tree(self, path: str) -> None:
-        self.inner.delete_tree(path)
 
 
 def test_a_record_landing_while_a_bulk_page_reads_is_answered_when_the_page_reaches_it(
@@ -1435,15 +1392,7 @@ def test_a_record_landing_while_a_bulk_page_reads_is_answered_when_the_page_reac
 
     # A smaller page stops before the late record, and the bulk pages that follow
     # its cursor answer it: a list is not a snapshot, only its pages must be sound.
-    ids = []
-    cursor = None
-    while True:
-        page = docs.list("cards", 5, cursor, bulk=True)
-        ids.extend(item.id for item in page.items)
-        if page.next_cursor is None:
-            break
-        cursor = page.next_cursor
-    assert ids == [f"c{index:02d}" for index in range(1, 11)] + ["late"]
+    assert _pages(docs, "cards", 5, bulk=True) == _pages(docs, "cards", 5)
 
 
 def test_a_bulk_listing_of_a_shaped_collection_reads_in_batches_and_little_extra(
