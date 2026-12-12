@@ -170,16 +170,18 @@ def test_composer_input_font_setting_and_alignment(
 
     # Preserve every surface's baseline evidence before reporting typography failures.
     print(f"Composer typography ({width}px, preference={font_size}, native={native}): {observed}")
-    expected_size = font_size
+    # Touch inputs enforce a 16px floor to prevent iOS Safari focus auto-zoom while
+    # still honoring larger Appearance preferences.
+    expected_size = max(16, font_size) if mobile else font_size
     for name, measured in observed.items():
         assert measured["fontSize"] == pytest.approx(expected_size, abs=0.01), (name, measured)
         assert measured["lineHeight"] == pytest.approx(expected_size * 1.6, abs=0.02), (
             name,
             measured,
         )
-    assert quote_metrics["fontSize"] == pytest.approx(expected_size - 1, abs=0.01)
+    assert quote_metrics["fontSize"] == pytest.approx(font_size - 1, abs=0.01)
     if skill_metrics is not None:
-        assert skill_metrics["fontSize"] == pytest.approx(expected_size, abs=0.01)
+        assert skill_metrics["fontSize"] == pytest.approx(font_size, abs=0.01)
 
     textarea_metrics, overlay_metrics = observed["slash-input"], observed["slash-overlay"]
     for property_name in (

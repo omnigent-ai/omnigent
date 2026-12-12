@@ -2046,7 +2046,7 @@ html[data-electron-mac] .breadcrumb-folder {
   }
 
   [data-ios-native] .composer-input-text {
-    font-size: var(--text-ui);
+    font-size: max(16px, var(--text-ui));
   }
 
   [data-ios-native] .chat-conversation-content,
@@ -2296,6 +2296,29 @@ body {
 body {
   @variant max-md {
     font-size: var(--mobile-ui-font-size);
+  }
+}
+
+/* iOS Safari auto-zooms when focusing any editable field under 16px, pushing
+ * the header (hamburger menu) off-screen. Enforce a 16px floor on touch
+ * devices while still honoring larger Appearance sizes; include the composer's
+ * highlight overlay and mirror so they stay aligned with the textarea. Also set
+ * touch-action: manipulation so repeated taps don't trigger double-tap zoom
+ * while keeping pinch-zoom available. */
+@media (pointer: coarse) {
+  html {
+    touch-action: manipulation;
+  }
+
+  :is(
+    input,
+    textarea,
+    select,
+    [contenteditable="true"],
+    .composer-input-text,
+    [data-testid="composer-highlight-overlay"]
+  ) {
+    font-size: max(16px, var(--text-ui));
   }
 }
 
