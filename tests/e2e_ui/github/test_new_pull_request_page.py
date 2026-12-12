@@ -49,6 +49,8 @@ from tests.e2e_ui.files._files_page import set_rail_width
 from tests.e2e_ui.github._gh_shim import gh_calls
 from tests.e2e_ui.github._pull_request_page_gh import (
     HEAD,
+    answer_pull_request_reads,
+    fail_pull_request_reads,
     fake_state,
     pull_request_config,
     push,
@@ -699,6 +701,55 @@ def test_a_read_gh_fails_after_the_page_loads_keeps_the_pull_request_and_the_dra
             call["args"][:2] == ["pr", "view"] and call["rc"] == 1
             for call in gh_calls(session.gh_binary)
         )
+
+
+@pytest.mark.parametrize("color_scheme", ["light", "dark"])
+def test_a_first_read_github_refuses_says_why_and_a_later_rate_limit_keeps_the_pull_request(
+    page: Page, built_spa: None, tmp_path: Path, color_scheme: Literal["light", "dark"]
+) -> None:
+    """A first read gh fails as not found shows GitHub's reason and the account picker, not a
+    guess; once the PR shows, a rate-limited read keeps it and says GitHub is rate limiting."""
+    page.emulate_media(color_scheme=color_scheme)
+    with _pull_request_stack(tmp_path, other_logins=["second-account"]) as session:
+        fail_pull_request_reads(
+            session.gh_binary,
+            1,
+            "GraphQL: Could not resolve to a PullRequest with the number of 7. "
+            "(repository.pullRequest)",
+        )
+        sidebar = _open_pull_request_list(page, session)
+        row = sidebar.locator(f'[data-pull-request-row="{_PR_URL}"]').filter(visible=True)
+        row.locator("a").first.click(timeout=60_000)
+
+        check_again = sidebar.get_by_role("button", name="Check again").filter(visible=True)
+        expect(check_again).to_be_visible(timeout=60_000)
+        page.screenshot(path=str(tmp_path / f"first-read-not-found-{color_scheme}.png"))
+        expect(sidebar.get_by_text("Couldn’t open this pull request")).to_be_visible()
+        expect(
+            sidebar.get_by_text(
+                "GitHub says this pull request doesn’t exist, or the account can’t see it."
+            )
+        ).to_be_visible()
+        expect(sidebar.get_by_role("combobox", name="GitHub account")).to_be_visible()
+        expect(sidebar.get_by_text("Couldn’t open this repository")).to_have_count(0)
+        expect(sidebar.get_by_text(re.compile("may not have access"))).to_have_count(0)
+
+        answer_pull_request_reads(session.gh_binary)
+        check_again.click()
+        header_link = sidebar.get_by_role("link", name=f"Open {_REPO} #{_NUMBER} on GitHub")
+        expect(header_link.filter(visible=True)).to_have_count(1, timeout=60_000)
+
+        rate_limit_pull_request_reads(session.gh_binary)
+        sidebar.get_by_role("button", name="Refresh pull request").filter(visible=True).click()
+        refresh_failed = sidebar.get_by_role("alert").filter(
+            has_text="Couldn’t refresh this pull request:"
+        )
+        expect(refresh_failed).to_be_visible(timeout=60_000)
+        page.screenshot(path=str(tmp_path / f"later-read-rate-limited-{color_scheme}.png"))
+        expect(refresh_failed).to_contain_text(
+            "GitHub is rate limiting the session’s host. Retrying."
+        )
+        expect(sidebar.get_by_text(_TITLE).first).to_be_visible()
 
 
 def _visible_rings(box_shadow: str) -> list[tuple[float, int]]:

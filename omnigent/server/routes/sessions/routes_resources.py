@@ -68,7 +68,7 @@ from omnigent.server.auth import (
     LEVEL_READ,
     AuthProvider,
 )
-from omnigent.server.feature_flags import Feature, FeatureFlags
+from omnigent.server.feature_flags import Feature, FeatureFlags, github_read_budget_stamp
 from omnigent.server.host_registry import HostConnection, HostRegistry
 from omnigent.server.permissions import check_session_access
 from omnigent.server.pull_request_viewers import (
@@ -285,6 +285,62 @@ _PR_ATTACHMENT_PROXY_TIMEOUT_S = 120.0
 _MAX_PR_ATTACHMENT_BYTES = 70 * 1024 * 1024
 # Room in a workspace API upload's body for its URL, name and protobuf framing.
 _UPLOAD_FIELDS_MARGIN_BYTES = 64 * 1024
+# The runner's typed filesystem refusals, which reach the caller with the runner's status
+# instead of a 502. Callers other than the owner get this text, never the runner's, which
+# can name host paths such as a link's target.
+_RUNNER_FILESYSTEM_REFUSALS = {
+    (400, "invalid_path"): "This path leads outside the session's workspace.",
+    (403, "path_unreachable"): "This folder is outside what this session can open.",
+    (403, "permission_denied"): "This path can't be opened in this session.",
+    (409, "directory_not_empty"): "This folder isn't empty.",
+    (413, "file_too_large"): "This file is too large to open here.",
+    (415, "unsupported_media_type"): "This file type can't be opened here.",
+}
+# A runner error code or exception name as logged; anything else is logged as "unrecognized",
+# so no path gets in.
+_RUNNER_ERROR_CODE_RE = re.compile(r"[a-z][a-z0-9_]{0,63}")
+_EXCEPTION_NAME_RE = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,63}")
+_RUNNER_READ_FAILURE_CODES = frozenset({"non-JSON", "untyped", "no_runner", "transport"})
+
+
+def _log_runner_read_failure(
+    session_id: str,
+    runner_status: int,
+    runner_error_code: str,
+    *,
+    transport_error: str | None = None,
+) -> None:
+    """Record a runner read the server answers with a 502, by its status and code alone.
+
+    :param session_id: The session whose runner was asked.
+    :param runner_status: The runner's HTTP status, e.g. ``500``; ``0`` when no runner answered.
+    :param runner_error_code: The runner's error code, e.g. ``"git_status_failed"``;
+        ``"non-JSON"`` for a body that isn't JSON, ``"untyped"`` for one without a code,
+        ``"no_runner"`` when no runner client was found and ``"transport"`` when the request
+        to the runner failed.
+    :param transport_error: For ``"transport"``, the exception's class name, e.g.
+        ``"ConnectError"``.
+    """
+    if runner_error_code not in _RUNNER_READ_FAILURE_CODES and not _RUNNER_ERROR_CODE_RE.fullmatch(
+        runner_error_code
+    ):
+        runner_error_code = "unrecognized"
+    transport: dict[str, str] = {}
+    if transport_error is not None:
+        transport["transport_error"] = (
+            transport_error if _EXCEPTION_NAME_RE.fullmatch(transport_error) else "unrecognized"
+        )
+    _logger.warning(
+        "Runner resource read failed; answering 502",
+        extra=debug_event(
+            "runner_resource_read_failed",
+            session_id=session_id,
+            http_status=runner_status,
+            runner_error_code=runner_error_code,
+            **transport,
+        ),
+    )
+
 
 # Automatic previews can require this acknowledgement when talking to older servers.
 _WORKSPACE_FILE_SCOPE_HEADERS = {
@@ -346,6 +402,24 @@ def _unsupported_attachment_detail(content_type: str, policy: FilesystemAttachme
         extensions = ", ".join(sorted(policy.extensions))
         return f"{detail}, or use a supported native coding agent for {extensions} files."
     return f"{detail}."
+
+
+async def _json_object_body(request: Request) -> dict[str, Any]:
+    """Read a request body that must be a JSON object, refusing anything else.
+
+    :param request: The incoming request.
+    :returns: The parsed object.
+    :raises HTTPException: 400 when the body is empty, isn't valid JSON or isn't an object.
+    """
+    try:
+        body = await request.json()
+    except (ValueError, RecursionError) as exc:  # ValueError: invalid JSON or text encoding
+        raise HTTPException(
+            status_code=400, detail=f"Request body must be a JSON object: {exc}"
+        ) from exc
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="Request body must be a JSON object.")
+    return body
 
 
 def register_resources_routes(
@@ -698,6 +772,7 @@ def register_resources_routes(
         *,
         forward_json: bool = False,
         for_control: bool = False,
+        filesystem_refusals: Literal["runner_message", "generic_message"] | None = None,
     ) -> dict[str, Any]:
         """Proxy a GET request to the runner and return parsed JSON.
 
@@ -711,6 +786,9 @@ def register_resources_routes(
         :param forward_json: Raise :class:`_RunnerJSONForwarded` with a 200 JSON object
             instead of parsing it, for a route that returns the payload untouched.
         :param for_control: Read registry metadata without admitting execution.
+        :param filesystem_refusals: Relay the runner's typed filesystem refusals
+            (:data:`_RUNNER_FILESYSTEM_REFUSALS`) with their status, carrying the
+            runner's message or a generic one. ``None`` reports them as 502.
         :returns: Parsed JSON response body.
         :raises OmnigentError: ``runner_unavailable`` (503) for an unsupported endpoint;
             typed ``not_found`` (404) or
@@ -727,6 +805,7 @@ def register_resources_routes(
                 session_id, conversation=conversation
             )
         if runner_client is None:
+            _log_runner_read_failure(session_id, 0, "no_runner")
             raise HTTPException(
                 status_code=502,
                 detail="no runner available for resource access",
@@ -734,6 +813,9 @@ def register_resources_routes(
         try:
             resp = await runner_client.get(path, params=params, timeout=timeout)
         except (httpx.HTTPError, ConnectionError) as exc:
+            _log_runner_read_failure(
+                session_id, 0, "transport", transport_error=type(exc).__name__
+            )
             raise HTTPException(
                 status_code=502,
                 detail="runner resource endpoint unavailable",
@@ -743,6 +825,8 @@ def register_resources_routes(
         try:
             response_payload = resp.json()
         except ValueError as exc:
+            if not resp.is_success:
+                _log_runner_read_failure(session_id, resp.status_code, "non-JSON")
             raise HTTPException(
                 status_code=502, detail="runner resource endpoint returned invalid JSON"
             ) from exc
@@ -773,10 +857,19 @@ def register_resources_routes(
             ):
                 raise HTTPException(status_code=400, detail=response_payload["detail"])
             msg = "runner resource endpoint failed"
+            code = "untyped"
+            refusal = None
             if isinstance(response_payload, dict):
                 error = response_payload.get("error")
                 if isinstance(error, dict) and isinstance(error.get("message"), str):
                     msg = error["message"] or msg
+                if isinstance(error, dict) and isinstance(error.get("code"), str):
+                    code = error["code"]
+                    refusal = _RUNNER_FILESYSTEM_REFUSALS.get((resp.status_code, code))
+            if filesystem_refusals is not None and refusal is not None:
+                detail = msg if filesystem_refusals == "runner_message" else refusal
+                raise HTTPException(status_code=resp.status_code, detail=detail)
+            _log_runner_read_failure(session_id, resp.status_code, code)
             raise HTTPException(status_code=502, detail=msg)
         if not isinstance(response_payload, dict):
             raise HTTPException(
@@ -795,6 +888,7 @@ def register_resources_routes(
         runner_params: dict[str, str] | None = None,
         host_workspace_resolver: Callable[[], Awaitable[str]] | None = None,
         runner_timeout: float = 10.0,
+        filesystem_refusals: Literal["runner_message", "generic_message"] | None = None,
     ) -> dict[str, Any]:
         """Serve a filesystem read, falling back to the host when offline.
 
@@ -828,6 +922,8 @@ def register_resources_routes(
             would refuse absolute browsing on exactly those sessions even
             though the online runner can serve them.
         :param runner_timeout: Seconds to wait for the runner's response.
+        :param filesystem_refusals: How the runner's typed filesystem refusals reach
+            the caller; see :func:`_proxy_get_to_runner`.
         :returns: The runner-shaped filesystem result.
         :raises OmnigentError: Re-raised runner-offline error when the
             host cannot serve the read either.
@@ -841,6 +937,7 @@ def register_resources_routes(
                 forward_json=forward_json,
                 params=runner_params,
                 timeout=runner_timeout,
+                filesystem_refusals=filesystem_refusals,
             )
         except OmnigentError as exc:
             # Only the runner-offline case is a candidate for the host
@@ -1515,6 +1612,10 @@ def register_resources_routes(
                 status_code=502,
                 detail="no runner available for resource access",
             )
+        # The runner reads a GitHub request's read-budget stamp from its query, for every method.
+        stamp = Feature.GITHUB_READ_BUDGET.value
+        if isinstance(body.get(stamp), bool):
+            path = f"{path}?{stamp}={'true' if body[stamp] else 'false'}"
         try:
             resp = await runner_client.post(
                 path,
@@ -3842,6 +3943,8 @@ def register_resources_routes(
                 },
                 runner_path=path,
                 host_workspace_resolver=resolver,
+                # The runner's text can name the owner's host paths; others get a generic one.
+                filesystem_refusals="runner_message" if owner else "generic_message",
             ),
         )
 
@@ -3865,7 +3968,7 @@ def register_resources_routes(
         :param request: JSON body with ``content``.
         :returns: Write result.
         """
-        body = await request.json()
+        body = await _json_object_body(request)
         _, relative_path = _resolve_browse_path(request, relative_path)
         path = _mutating_runner_path(session_id, environment_id, relative_path)
         return await _proxy_fs_response(
@@ -3898,7 +4001,7 @@ def register_resources_routes(
         :param request: JSON body with ``old_text`` and ``new_text``.
         :returns: Edit result.
         """
-        body = await request.json()
+        body = await _json_object_body(request)
         _, relative_path = _resolve_browse_path(request, relative_path)
         path = _mutating_runner_path(session_id, environment_id, relative_path)
         return await _proxy_fs_response(
@@ -3993,10 +4096,16 @@ def register_resources_routes(
     # keeps the list and last states so the tab shows them while both are offline.
 
     async def _github_params(session_id: str, params: dict[str, Any]) -> dict[str, Any]:
-        """Vouch for the PR a GitHub request targets, so the runner or host serves it.
+        """Vouch for the PR a GitHub request targets, so the runner or host serves it, and
+        stamp whether ``github_read_budget`` is on, so it reads GitHub sparingly.
 
         :raises HTTPException: 400 when the request names a PR the session doesn't link.
         """
+        vouched = await _vouched_github_params(session_id, params)
+        budget = github_read_budget_stamp()
+        return vouched if budget is None else {**vouched, Feature.GITHUB_READ_BUDGET.value: budget}
+
+    async def _vouched_github_params(session_id: str, params: dict[str, Any]) -> dict[str, Any]:
         if pull_request_store is None:
             return params
         try:
