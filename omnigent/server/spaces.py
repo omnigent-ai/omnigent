@@ -492,7 +492,8 @@ def create_spaces_router(
             # Turned on here: whatever this process cached before may have missed writes made
             # elsewhere while the feature was off, so it is dropped before anything is served.
             flag_on_since[0] = clock()
-            if ownership.owns(space_id) is False:
+            owns = ownership.owns(space_id)
+            if owns is False:
                 return _OwnerDecision(
                     drop=owner_cache.drop_space, routing_key=_routing_key(space_id)
                 )
@@ -500,6 +501,7 @@ def create_spaces_router(
                 drop=lambda _space_id: owner_cache.drop_all(),
                 watched=owner_cache,
                 warming=True,
+                unknown=owns is None,
             )
         dropping = owner_cache.drop_space if owner_cache.holds_or_filling(space_id) else None
         owns = ownership.owns(space_id)
