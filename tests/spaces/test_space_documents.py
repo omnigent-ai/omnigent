@@ -1250,6 +1250,7 @@ def test_a_revision_landing_while_another_writer_holds_the_lock_reports_busy(
     env.write("c1", 3)
     listed: list[str] = []
     landed = threading.Event()
+    held = threading.Event()
     release = threading.Event()
 
     def append_now(path: str) -> None:
@@ -1259,13 +1260,17 @@ def test_a_revision_landing_while_another_writer_holds_the_lock_reports_busy(
             assert current is not None
             env.docs.replace("cards", "c1", {"n": 4}, current.version, "c1-4", ACTOR)
             landed.set()
+            # Only return once the lock is truly held, so the reader's recovery
+            # that follows cannot win it instead of waiting it out.
+            assert held.wait(10)
 
     def hold_the_lock() -> None:
         # The writer that landed revision 4 keeps the record's lock while the
         # reader's damaged first read recovers under it.
         assert landed.wait(10)
-        with env.files.exclusive("data/.removing/cards/c1") as held:
-            assert held
+        with env.files.exclusive("data/.removing/cards/c1") as acquired:
+            assert acquired
+            held.set()
             assert release.wait(10)
 
     holder = threading.Thread(target=hold_the_lock)
@@ -1285,50 +1290,87 @@ def test_a_revision_landing_while_another_writer_holds_the_lock_reports_busy(
     assert docs.get("cards", "c1").value == {"n": 4}  # type: ignore[union-attr]
 
 
-def test_a_bulk_listing_stays_valid_while_another_thread_creates_and_replaces(
+class _WrittenWhileReading(SpaceFiles):
+    """A scope where a record lands while a bulk page is mid-read, through the
+    batch read it is about to make."""
+
+    def __init__(self, inner: SpaceFiles, on_batch: Callable[[Sequence[str]], None]) -> None:
+        self.inner = inner
+        self.supports_delete = inner.supports_delete
+        self.batches_reads = inner.batches_reads
+        self.on_batch = on_batch
+
+    def exclusive(self, name: str):  # type: ignore[override]
+        return self.inner.exclusive(name)
+
+    def read_json(self, path: str) -> dict:
+        return self.inner.read_json(path)
+
+    def create_json(self, path: str, value: dict) -> None:
+        self.inner.create_json(path, value)
+
+    def read_json_batch(self, paths: Sequence[str]) -> list[BatchResult]:
+        self.on_batch(paths)
+        return self.inner.read_json_batch(paths)
+
+    def list_paths(self, path: str) -> list[str]:
+        return self.inner.list_paths(path)
+
+    def list_paths_batch(self, paths: Sequence[str]) -> list[BatchResult]:
+        return self.inner.list_paths_batch(paths)
+
+    def list_page(self, path: str, *, after: str | None, limit: int) -> tuple[list[str], bool]:
+        return self.inner.list_page(path, after=after, limit=limit)
+
+    def mkdirs(self, path: str) -> None:
+        self.inner.mkdirs(path)
+
+    def delete_tree(self, path: str) -> None:
+        self.inner.delete_tree(path)
+
+
+def test_a_record_landing_while_a_bulk_page_reads_is_answered_when_the_page_reaches_it(
     tmp_path: Path,
 ) -> None:
-    files, docs, _clock = _counting(tmp_path)
-    _batching(files)
-    for index in range(6):
-        docs.create("cards", f"c{index:02d}", {"n": index}, f"op-{index}", ACTOR)
-    # The versions c00 may be replaced into while the listing runs.
-    allowed = {f"c{index:02d}": {index} for index in range(36)}
-    allowed["c00"] |= {100 + index for index in range(7, 36, 7)}
-    writer_failed: list[BaseException] = []
+    env = Env(
+        tmp_path,
+        StoreLimits(max_records_per_collection=32, max_list_entries=32, max_scan_per_list=32),
+    )
+    for index in range(1, 11):
+        env.docs.create("cards", f"c{index:02d}", {"n": index}, f"op-{index}", ACTOR)
+    written: list[Sequence[str]] = []
 
-    def writer() -> None:
-        try:
-            for index in range(6, 36):
-                docs.create("cards", f"c{index:02d}", {"n": index}, f"op-{index}", ACTOR)
-                if index % 7 == 0:
-                    current = docs.get("cards", "c00")
-                    assert current is not None
-                    docs.replace(
-                        "cards", "c00", {"n": 100 + index}, current.version, f"rep-{index}", ACTOR
-                    )
-        except BaseException as error:  # surfaced by the assertion below
-            writer_failed.append(error)
+    def create_now(paths: Sequence[str]) -> None:
+        # A record lands while the page is reading its first window of order
+        # entries; the page's later windows answer it, its earlier ones don't.
+        if not written:
+            written.append(paths)
+            env.docs.create("cards", "late", {"n": 11}, "op-late", ACTOR)
 
-    thread = threading.Thread(target=writer)
-    thread.start()
-    try:
-        cursor = None
-        while True:
-            # A page never reports a record the store never held, or a version the
-            # record never had; the same record may answer on two pages.
-            page = docs.list("cards", 5, cursor, bulk=True)
-            for item in page.items:
-                assert item.value["n"] in allowed[item.id]
-            if page.next_cursor is None:
-                break
-            cursor = page.next_cursor
-    finally:
-        thread.join(10)
-    assert not thread.is_alive()
-    assert not writer_failed
-    # Once the writer is done, the one-at-a-time read agrees on what is live.
-    assert _list_all(docs, "cards") == [f"c{index:02d}" for index in range(36)]
+    files = _WrittenWhileReading(env.files, create_now)
+    docs = ImmutableDocumentStore(
+        _batching(files), "data", limits=env.docs.limits, clock=env.clock
+    )
+
+    page = docs.list("cards", 100, bulk=True)
+    assert written and written[0]  # the write landed during the page's own read
+    assert [item.id for item in page.items] == [f"c{index:02d}" for index in range(1, 11)] + [
+        "late"
+    ]
+    assert [item.value for item in page.items] == [{"n": index} for index in range(1, 12)]
+    assert page.next_cursor is None
+
+    # A smaller page stops before the late record, and the bulk pages that follow
+    # its cursor answer it: a list is not a snapshot, only its pages must be sound.
+    ids = []
+    cursor = None
+    while True:
+        page = docs.list("cards", 5, cursor, bulk=True)
+        ids.extend(item.id for item in page.items)
+        if page.next_cursor is None:
+            break
+        cursor = page.next_cursor
+    assert ids == [f"c{index:02d}" for index in range(1, 11)] + ["late"]
 
 
 def test_a_bulk_listing_of_a_shaped_collection_reads_in_batches_and_little_extra(
