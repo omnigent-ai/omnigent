@@ -1118,9 +1118,12 @@ describe("Factory files", () => {
         within(screen.getByTestId("comments-panel")).getByRole("button", { name: /^Open/ }),
       );
       expect(screen.getByLabelText("File comment")).toHaveValue("Keep the original link excerpt");
+      // Separate opens land in the viewer, not the raw content download.
+      const viewerLink = (id: string, query = "") =>
+        `${window.location.origin}${deploymentBase}${prefix}/projects/project?projectId=project&artifact=${id}${query}`;
       // A different-file link must not unmount an unsent body and its original anchor.
       fireEvent.click(await screen.findByRole("link", { name: "Related notes" }));
-      await waitFor(() => expect(opened.at(-1)).toBe(`${window.location.origin}${contentPath}`));
+      await waitFor(() => expect(opened.at(-1)).toBe(viewerLink("other")));
       opened.pop();
       expect(screen.getByTestId("url")).toHaveTextContent("artifact=file");
       expect(screen.getByLabelText("File comment")).toHaveValue("Keep the original link excerpt");
@@ -1138,18 +1141,14 @@ describe("Factory files", () => {
       );
       fill("Edit file comment", "Keep this unsaved review edit");
       fireEvent.click(await screen.findByRole("link", { name: "Related notes" }));
-      await waitFor(() => expect(opened.at(-1)).toBe(`${window.location.origin}${contentPath}`));
+      await waitFor(() => expect(opened.at(-1)).toBe(viewerLink("other")));
       opened.pop();
       expect(screen.getByTestId("url")).toHaveTextContent("artifact=file");
       expect(screen.getByLabelText("Edit file comment")).toHaveValue(
         "Keep this unsaved review edit",
       );
       fireEvent.click(await screen.findByRole("link", { name: "Same-file review" }));
-      await waitFor(() =>
-        expect(opened.at(-1)).toBe(
-          `${window.location.origin}${deploymentBase}/v1/projects/project/files/file/content?comment=target`,
-        ),
-      );
+      await waitFor(() => expect(opened.at(-1)).toBe(viewerLink("file", "&comment=target")));
       opened.pop();
       expect(screen.getByLabelText("Edit file comment")).toHaveValue(
         "Keep this unsaved review edit",

@@ -235,6 +235,21 @@ interface ProjectReadRefusal {
   refusedAt: number;
 }
 
+/** The project home URL that opens one file in the viewer, under the deployment prefix. */
+function projectFileViewerUrl(
+  rebasePath: (path: string) => string,
+  projectName: string | undefined,
+  projectId: string,
+  fileId: string,
+): URL {
+  const link = new URL(
+    withBasePath(rebasePath(projectHomePath(projectName ?? projectId, projectId))),
+    window.location.origin,
+  );
+  link.searchParams.set("artifact", fileId);
+  return link;
+}
+
 function ProjectFileDialog({
   projectId,
   fileId,
@@ -695,11 +710,7 @@ function ProjectDocumentBody({
         void client.invalidateQueries({ queryKey: factoryKeys.ticket(projectId, file.ticket_id) });
     },
   });
-  const link = new URL(
-    withBasePath(rebasePath(projectHomePath(projectName ?? projectId, projectId))),
-    window.location.origin,
-  );
-  link.searchParams.set("artifact", file.id);
+  const link = projectFileViewerUrl(rebasePath, projectName, projectId, file.id);
   if (file.ticket_id) link.searchParams.set("ticket", file.ticket_id);
   const supported =
     (mime.startsWith("text/") && mime !== "text/html") ||
@@ -856,6 +867,7 @@ export function ProjectFileViewerHost({
   const client = useQueryClient();
   const owner = useWorkspaceDraftOwner();
   const factoryAvailable = useFactoryFeature();
+  const { projectName } = useParams<{ projectName: string }>();
   const rebasePath = useRebasePath();
   const hostAccessLost = !projectId || level === null;
   const [readRefusal, setReadRefusal] = useState<{
@@ -1048,13 +1060,19 @@ export function ProjectFileViewerHost({
       }
       if (!fileId) return false;
       const keepDraft = pendingComment.current?.(fileId);
+      const comment = url.searchParams.get("comment");
       if (keepDraft) {
-        url.pathname = withBasePath(url.pathname);
-        window.open(url.href, "_blank", "noopener,noreferrer");
-      } else void open(fileId, null, url.searchParams.get("comment"));
+        // Hosted links are already viewer URLs; content links would force a download.
+        const viewer = hosted
+          ? url
+          : projectFileViewerUrl(rebasePath, projectName, projectId, fileId);
+        if (hosted) viewer.pathname = withBasePath(url.pathname);
+        else if (comment) viewer.searchParams.set("comment", comment);
+        window.open(viewer.href, "_blank", "noopener,noreferrer");
+      } else void open(fileId, null, comment);
       return true;
     },
-    [projectId, level, open, rebasePath],
+    [projectId, projectName, level, open, rebasePath],
   );
   useLayoutEffect(() => {
     if (!projectId || level === null) return;
