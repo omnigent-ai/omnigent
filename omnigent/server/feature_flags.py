@@ -97,6 +97,7 @@ class Feature(StrEnum):
     HOST_SAVED_INPUT_SCAN = "host_saved_input_scan"
     SERVING_CAPACITY = "serving_capacity"
     SAVED_MESSAGE_DELIVERY = "saved_message_delivery"
+    KMS_ENVELOPE_WRITES = "kms_envelope_writes"
 
 
 class FeatureIntent(StrEnum):
@@ -122,6 +123,17 @@ class FeatureDefinition:
 
 
 FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
+    FeatureDefinition(
+        feature=Feature.KMS_ENVELOPE_WRITES,
+        description=(
+            "Store KMS-encrypted credentials over 4096 bytes with a KMS data key. "
+            "Turn on only after every server replica reads envelopes"
+        ),
+        owner="server",
+        review_by_release="0.32.0",
+        frontend_visible=False,
+        default_enabled=False,
+    ),
     FeatureDefinition(
         feature=Feature.DAYTONA_SNAPSHOT_REACTIVATION,
         description="Check and reactivate registered Daytona snapshots before sandbox creation",
@@ -852,6 +864,11 @@ def active_harnesses(master: McpDisabledServersGate, features: FeatureFlags) -> 
         for harness in HARNESS_EXECUTORS
         if features.enabled(MCP_DISABLED_SERVERS_HARNESS_FEATURES[harness])
     ]
+
+
+def kms_envelope_writes_enabled() -> bool:
+    """Read the KMS envelope write gate from this process's features on each call."""
+    return resolve_feature_flags().enabled(Feature.KMS_ENVELOPE_WRITES)
 
 
 def resolve_feature_flags(environ: Mapping[str, str] | None = None) -> FeatureFlags:

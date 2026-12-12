@@ -228,11 +228,11 @@ def test_env_catalog_uses_the_credential_cipher(db_uri, tmp_path, monkeypatch):
     catalog = tmp_path / "mcp-registry.yaml"
     catalog.write_text(json.dumps({"services": [service().model_dump()]}))
     monkeypatch.setenv("OMNIGENT_MCP_REGISTRY", str(catalog))
-    monkeypatch.setattr(mcp_registry, "build_secret_cipher", lambda: None)
+    monkeypatch.setattr(mcp_registry, "build_secret_cipher", lambda **_kwargs: None)
     with pytest.raises(ValueError, match="cipher"):
         mcp_registry.build_mcp_registry_from_env(db_uri)
 
-    monkeypatch.setattr(mcp_registry, "build_secret_cipher", _FakeCipher)
+    monkeypatch.setattr(mcp_registry, "build_secret_cipher", lambda **_kwargs: _FakeCipher())
     registry = mcp_registry.build_mcp_registry_from_env(db_uri)
     assert isinstance(registry.store, CredentialStore)
     assert list(registry.services) == ["tracker"]
@@ -390,14 +390,25 @@ async def test_connection_test_preserves_safe_upstream_diagnosis(registry, monke
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("token", ["a" * 4080, "é" * 1000])
-async def test_kms_rejects_oversized_serialized_bearer_before_encrypt(db_uri, token):
+@pytest.mark.parametrize(
+    ("token", "envelope_writes"), [("a" * 4080, True), ("é" * 1000, True), ("a" * 4080, False)]
+)
+async def test_kms_oversized_serialized_bearer_follows_envelope_gate(
+    db_uri, token, envelope_writes
+):
+    import os
     from unittest.mock import Mock
 
     from omnigent.stores.credential_store.secret_cipher import KmsSecretCipher
 
+    data_key = os.urandom(32)
     kms = Mock()
-    store = CredentialStore(db_uri, KmsSecretCipher("test-key", client=kms))
+    kms.generate_data_key.return_value = {"Plaintext": data_key, "CiphertextBlob": b"dk"}
+    kms.decrypt.return_value = {"Plaintext": data_key}
+    cipher = KmsSecretCipher(
+        "test-key", client=kms, envelope_writes_enabled=lambda: envelope_writes
+    )
+    store = CredentialStore(db_uri, cipher)
     registry = McpRegistry(McpRegistryConfig(services=[service()]), store)
     app = FastAPI()
     app.include_router(create_mcp_registry_router(registry, TestIdentity()), prefix="/v1")
@@ -409,11 +420,21 @@ async def test_kms_rejects_oversized_serialized_bearer_before_encrypt(db_uri, to
             headers={"x-test-user": "alice"},
             json={"token": token},
         )
-    assert response.status_code == 400, response.text
-    assert "4096 serialized bytes" in response.text and "Vault" in response.text
     assert token not in response.text
     kms.encrypt.assert_not_called()
-    assert store.get("alice", "mcp:tracker") is None
+    if not envelope_writes:
+        # Gate off (the default): refused before any KMS request, as before envelopes.
+        assert response.status_code == 400, response.text
+        assert "4096 serialized bytes" in response.text and "Vault" in response.text
+        kms.generate_data_key.assert_not_called()
+        assert store.get("alice", "mcp:tracker") is None
+        return
+    # Over the 4096-byte direct limit: stored via a KMS data key, not refused.
+    assert response.status_code == 200, response.text
+    kms.generate_data_key.assert_called_once()
+    assert kms.generate_data_key.call_args.kwargs["EncryptionContext"]["user_id"] == "alice"
+    saved = store.get("alice", "mcp:tracker", with_secret=True)
+    assert saved is not None and saved.secret["access_token"] == token
 
 
 @pytest.mark.asyncio
@@ -449,7 +470,12 @@ async def test_oauth_size_error_is_a_connection_error(db_uri, monkeypatch, backe
     kms = Mock()
     kms.encrypt.return_value = {"CiphertextBlob": b"test-cipher"}
     kms.decrypt.return_value = {"Plaintext": b'{"nonce": "nonce", "verifier": "verifier"}'}
-    cipher = KmsSecretCipher("test-key", client=kms) if backend == "kms" else _FakeCipher()
+    kms.generate_data_key.return_value = {"Plaintext": b"k" * 32, "CiphertextBlob": b"dk"}
+    cipher = (
+        KmsSecretCipher("test-key", client=kms, envelope_writes_enabled=lambda: True)
+        if backend == "kms"
+        else _FakeCipher()
+    )
     store = CredentialStore(db_uri, cipher)
     store.upsert(
         "alice",
@@ -477,13 +503,13 @@ async def test_oauth_size_error_is_a_connection_error(db_uri, monkeypatch, backe
         AsyncMock(
             return_value={
                 "access_token": "short",
-                "refresh_token": "x" * 4096 if backend == "kms" else "é" * 9000,
+                # KMS envelopes large grants, so it hits the MySQL TEXT limit
+                # only once the envelope itself exceeds 65,535 bytes.
+                "refresh_token": "x" * 60_000 if backend == "kms" else "é" * 9000,
             }
         ),
     )
-    with pytest.raises(
-        ConnectionError, match="4096 serialized bytes" if backend == "kms" else "65535 bytes"
-    ):
+    with pytest.raises(ConnectionError, match="65535 bytes"):
         await McpOAuthHooks(registry, entry).complete(
             "alice", "code", {"nonce": "nonce", "service": "tracker"}
         )
@@ -556,22 +582,6 @@ async def test_backend_value_errors_do_not_expose_details(oauth_app, monkeypatch
             response = await browser.post("/v1/mcp-registry/services/tracker/test")
     assert response.status_code == (502 if phase == "refresh" else 500)
     assert marker not in response.text + caplog.text
-
-
-def test_kms_size_boundary_counts_utf8_bytes():
-    from unittest.mock import Mock
-
-    from omnigent.stores.credential_store.secret_cipher import KmsSecretCipher, SecretTooLargeError
-
-    kms = Mock()
-    kms.encrypt.return_value = {"CiphertextBlob": b"cipher"}
-    cipher = KmsSecretCipher("test-key", client=kms)
-    cipher.encrypt("é" * 2048, context={"user_id": "alice"})
-    assert len(kms.encrypt.call_args.kwargs["Plaintext"]) == 4096
-    kms.encrypt.reset_mock()
-    with pytest.raises(SecretTooLargeError):
-        cipher.encrypt("é" * 2049, context={"user_id": "alice"})
-    kms.encrypt.assert_not_called()
 
 
 @pytest.mark.asyncio

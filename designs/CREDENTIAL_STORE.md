@@ -77,11 +77,34 @@ path. The store depends on this port, not on a concrete backend, so the KMS
 implementation can be swapped for GCP/Azure KMS or Vault Transit without a
 schema change.
 
-`KmsSecretCipher` is the implementation: `encrypt` is one `kms:Encrypt` call
-under the configured key with `context` as the KMS encryption context; the
-returned ciphertext blob is stored base64. Blobs are small (a token JSON
-object), well under the 4 KB `Encrypt` limit, so no envelope/data-key layer is
-needed. `decrypt` is `kms:Decrypt` with the same context.
+`KmsSecretCipher` is the implementation. A secret up to 4096 serialized bytes
+is one `kms:Encrypt` call under the configured key with `context` as the KMS
+encryption context, and the returned ciphertext blob is stored base64. A larger
+secret, such as an OAuth access and refresh token pair from some providers,
+exceeds the `Encrypt` limit and is envelope-encrypted instead:
+`kms:GenerateDataKey` (AES-256) under the same key and context returns a data
+key, the secret is sealed locally with AES-256-GCM using the canonical context
+as associated data, and the row stores
+`kms-envelope-v1:<b64 encrypted data key>:<b64 nonce>:<b64 ciphertext>`.
+`decrypt` recognises the prefix: envelopes are opened with `kms:Decrypt` of the
+data key under the same context, and anything else is a direct blob decrypted
+as before, so rows written before envelopes existed keep working. The data
+key's KMS encryption context carries one extra reserved entry,
+`omnigent_kms_purpose=envelope-data-key-v1`, that direct secrets never carry,
+so KMS refuses to release a directly encrypted secret of the same row as a data
+key and a known stored credential cannot be used to forge an envelope.
+
+Envelope writes are behind the `kms_envelope_writes` feature, off by default.
+While it is off a large secret is rejected before any KMS request, exactly as
+before envelopes existed. While it is on, each oversized write makes one
+`kms:GenerateDataKey` request in place of the `kms:Encrypt` request a small
+secret makes, so only deployments that turn it on need that extra permission.
+The cipher asks the gate on every oversized write, and reads are never gated,
+so turning the feature off stops new envelopes without hiding stored ones. A
+server without envelope support reads an envelope row as disconnected and
+leaves the stored bytes untouched, so turn the feature on only after every
+server replica runs a release that reads envelopes; rolling back to an older
+release hides those rows until you upgrade again.
 
 `build_secret_cipher()` is the single seam where a deployment selects the
 backend; it reads the **store-level** key `OMNIGENT_CREDENTIAL_KMS_KEY_ID` (id,

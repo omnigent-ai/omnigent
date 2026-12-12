@@ -5238,7 +5238,11 @@ def server(
     space_location = _space_location(cfg, config_path)
     # With spaces off the store does no cleanup and touches nothing until a deleted account
     # notes its spaces' cleanup, which waits until spaces are on again.
-    from omnigent.server.feature_flags import Feature, resolve_feature_flags
+    from omnigent.server.feature_flags import (
+        Feature,
+        kms_envelope_writes_enabled,
+        resolve_feature_flags,
+    )
 
     space_store = LocalSpaceStore(
         space_location, maintain=resolve_feature_flags().enabled(Feature.SPACES)
@@ -5348,7 +5352,7 @@ def server(
     if github_config is not None:
         from omnigent.stores.credential_store import build_secret_cipher
 
-        cipher = build_secret_cipher()
+        cipher = build_secret_cipher(kms_envelope_writes_enabled=kms_envelope_writes_enabled)
         if cipher is None:
             logging.getLogger(__name__).error(
                 "GitHub App is configured but disabled: set OMNIGENT_CREDENTIAL_ENC_KEY "
@@ -5368,7 +5372,7 @@ def server(
     if databricks_config is not None:
         from omnigent.stores.credential_store import build_secret_cipher
 
-        dbx_cipher = build_secret_cipher()
+        dbx_cipher = build_secret_cipher(kms_envelope_writes_enabled=kms_envelope_writes_enabled)
         if dbx_cipher is None:
             logging.getLogger(__name__).error(
                 "Databricks Connect is configured but disabled: set the credential "

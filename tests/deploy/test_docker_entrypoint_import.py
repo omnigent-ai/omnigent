@@ -305,7 +305,7 @@ def test_build_app_mounts_mcp_registry_from_env(
 ) -> None:
     from omnigent.server import mcp_registry
 
-    monkeypatch.setattr(mcp_registry, "build_secret_cipher", lambda: None)
+    monkeypatch.setattr(mcp_registry, "build_secret_cipher", lambda **_kwargs: None)
     auth = "bearer" if catalog_kind == "missing_cipher" else "none"
     registry_file = tmp_path / "mcp-registry.yaml"
     registry_file.write_text(

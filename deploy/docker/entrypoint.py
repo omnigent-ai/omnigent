@@ -433,9 +433,10 @@ def build_app(resolved_config: _ResolvedConfig | None = None) -> _BuiltApp:
     github_config = GitHubAppConfig.from_env()
     github_store = None
     if github_config is not None:
+        from omnigent.server.feature_flags import kms_envelope_writes_enabled
         from omnigent.stores.credential_store import build_secret_cipher
 
-        cipher = build_secret_cipher()
+        cipher = build_secret_cipher(kms_envelope_writes_enabled=kms_envelope_writes_enabled)
         if cipher is None:
             logger.error(
                 "GitHub App is configured but disabled: set OMNIGENT_CREDENTIAL_ENC_KEY "
@@ -451,9 +452,10 @@ def build_app(resolved_config: _ResolvedConfig | None = None) -> _BuiltApp:
     databricks_config = DatabricksConfig.from_env()
     databricks_store = None
     if databricks_config is not None:
+        from omnigent.server.feature_flags import kms_envelope_writes_enabled
         from omnigent.stores.credential_store import build_secret_cipher
 
-        dbx_cipher = build_secret_cipher()
+        dbx_cipher = build_secret_cipher(kms_envelope_writes_enabled=kms_envelope_writes_enabled)
         if dbx_cipher is None:
             logger.error(
                 "Databricks Connect is configured but disabled: set the credential "

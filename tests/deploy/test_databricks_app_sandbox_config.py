@@ -121,7 +121,7 @@ def test_databricks_account_connection_reaches_create_app(
     monkeypatch.setenv("OMNIGENT_DATABRICKS_REDIRECT_URI", "https://app.example.com/cb")
 
     store = MagicMock()
-    monkeypatch.setattr(credential_store, "build_secret_cipher", lambda: MagicMock())
+    monkeypatch.setattr(credential_store, "build_secret_cipher", lambda **_kwargs: MagicMock())
     monkeypatch.setattr(connections, "DatabricksConnectionStore", lambda *_: store)
     create_app = _boot_with_config(monkeypatch, tmp_path, None)
 
@@ -140,7 +140,7 @@ def test_databricks_account_connection_needs_a_cipher(
     monkeypatch.setenv("OMNIGENT_DATABRICKS_CLIENT_SECRET", "client-secret")
     monkeypatch.setenv("OMNIGENT_DATABRICKS_REDIRECT_URI", "https://app.example.com/cb")
 
-    monkeypatch.setattr(credential_store, "build_secret_cipher", lambda: None)
+    monkeypatch.setattr(credential_store, "build_secret_cipher", lambda **_kwargs: None)
     create_app = _boot_with_config(monkeypatch, tmp_path, None)
 
     assert exit_codes == []
@@ -255,7 +255,7 @@ def test_registry_catalog_is_applied_during_databricks_boot(
         )
     )
     monkeypatch.setenv("OMNIGENT_MCP_REGISTRY", str(catalog))
-    monkeypatch.setattr(mcp_registry, "build_secret_cipher", lambda: None)
+    monkeypatch.setattr(mcp_registry, "build_secret_cipher", lambda **_kwargs: None)
     if catalog_kind != "public":
         with pytest.raises(SystemExit):
             _boot_with_config(monkeypatch, tmp_path, None)

@@ -86,6 +86,7 @@ when people should be able to try it before it ramps;
 | `github_read_budget` | On | Server | 0.33.0 | Spends less of the host's GitHub API budget on pull request reads. The server stamps its current value on every GitHub request it forwards to a runner or host (a `github_read_budget` request parameter, and a field of the workspace call frame), and the runner or host reads that stamp for that request, so turning it off takes effect at the next request without restarting either. Work no request started, such as an agent's tool call or a background title lookup, follows the last stamp the runner or host received, and is on before its first. A request with no stamp, from an older server, counts as on, so a server too old to stamp can't turn it off. Off, reads run exactly as before. Append `-github_read_budget` to turn it off. Not the desktop shell's own `github-read-budget` setting (`web/src/lib/githubReadBudget.ts`), a separate switch. |
 | `claude_osc_status` | On | Runner | 0.20.0 | Uses Claude OSC 7501 reports for working status, with legacy file/pane fallback. Set on the host/runner; applies to newly launched Claude-native terminals after restart. Not exposed in `/v1/info`. |
 | `claude_empty_stdin_shell` | Off | Runner | 0.33.0 | Gives Bash commands empty stdin in automatically created Claude-native terminals. Read from the current runner environment at every launch; changes apply to the next terminal launch, and existing terminals keep their selection. Off keeps the normal shell without wrapper settings reads. Not exposed in `/v1/info`. |
+| `kms_envelope_writes` | Off | Server | 0.32.0 | Stores KMS-encrypted credentials over 4096 serialized bytes with a KMS data key (`kms:GenerateDataKey`), one request per oversized write, instead of rejecting them. Off rejects them before any KMS request, as before. Envelope reads are always on, so turning it off never hides a stored credential. Server-only; not exposed in `/v1/info`. See `CREDENTIAL_STORE.md`. |
 
 At the review release, each flag must be removed by making the feature
 unconditional, removing the feature, or moving a genuinely permanent operator
@@ -150,6 +151,13 @@ Ownership, private-source ancestry and runner-binding checks always apply.
 Legacy sessions without the scheduled-origin marker remain eligible; the default
 change does not backfill old scheduling history. See the
 [orchestration feature map](../feature-map/session-orchestration.md).
+
+Before enabling `kms_envelope_writes`, deploy a release that reads KMS envelopes
+to every server replica, and grant the server role `kms:GenerateDataKey`. A
+replica on an older release reads an envelope row as disconnected and rejects
+the unknown flag name at startup, so keep the name out of its configuration.
+The server checks the flag from its own `OMNIGENT_FEATURES` at each oversized
+credential write. Disabling it stops new envelopes; stored ones stay readable.
 
 Before enabling `automations_v2`, deploy the schema and updated code to every server replica. Older servers cannot read `starting` runs or preserve their cleanup records when deleting tasks.
 
