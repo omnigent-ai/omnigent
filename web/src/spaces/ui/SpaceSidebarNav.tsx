@@ -48,7 +48,7 @@ import {
 } from "./spaceQueries";
 
 // How many pins the list shows at first and adds with each Show more, as a project folder does.
-export const PINNED_SPACES_PAGE_SIZE = 5;
+const PINNED_SPACES_PAGE_SIZE = 5;
 
 export const PINNED_SPACES_COLLAPSED_STORAGE_KEY = "omnigent:sidebar-pinned-spaces-collapsed";
 

@@ -95,22 +95,26 @@ export function PrimaryNavLink({
         aria-expanded={disclosure?.expanded}
       >
         {disclosure ? (
-          <span
-            data-section-toggle
-            title={toggleTitle}
-            className="relative flex size-4 shrink-0 cursor-default items-center justify-center"
-          >
+          <span className="relative flex size-4 shrink-0 items-center justify-center">
             <span className="flex md:transition-opacity md:group-hover:opacity-0 md:group-focus-visible:opacity-0">
               {iconNode}
             </span>
-            <ChevronRightIcon
-              aria-hidden
-              className={cn(
-                "absolute size-3.5 opacity-0 transition-[transform,opacity]",
-                disclosure.expanded && "rotate-90",
-                "hidden md:flex md:group-hover:opacity-100 md:group-focus-visible:opacity-100",
-              )}
-            />
+            {/* Only the chevron toggles: on touch layouts, where it is hidden, the icon opens
+                Spaces like the rest of the row. */}
+            <span
+              data-section-toggle
+              title={toggleTitle}
+              className="absolute inset-0 hidden cursor-default items-center justify-center md:flex"
+            >
+              <ChevronRightIcon
+                aria-hidden
+                className={cn(
+                  "size-3.5 opacity-0 transition-[transform,opacity]",
+                  disclosure.expanded && "rotate-90",
+                  "md:group-hover:opacity-100 md:group-focus-visible:opacity-100",
+                )}
+              />
+            </span>
           </span>
         ) : (
           iconNode

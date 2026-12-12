@@ -21,11 +21,7 @@ import {
 } from "@/lib/spaceRailTabs";
 import { getSpaceSession, getSpaceShelf, linkSpaceToSession } from "@/spaces/api/spaceApi";
 import { openSpaceInSession } from "@/spaces/host/spaceSession";
-import {
-  PINNED_SPACES_COLLAPSED_STORAGE_KEY,
-  PINNED_SPACES_PAGE_SIZE,
-  SpaceSidebarNav,
-} from "./SpaceSidebarNav";
+import { PINNED_SPACES_COLLAPSED_STORAGE_KEY, SpaceSidebarNav } from "./SpaceSidebarNav";
 import { SPACE_SHELF_KEY, spaceSessionKey, useShowSpaceInSession } from "./spaceQueries";
 import { renderWithSpaces, SPACES_INFO } from "./testUtils";
 import { useChatStore } from "@/store/chatStore";
@@ -159,7 +155,7 @@ describe("Space in the sidebar", () => {
   });
 
   describe("folding and paging the pinned spaces, as a project folder's sessions", () => {
-    const pins = Array.from({ length: PINNED_SPACES_PAGE_SIZE + 2 }, (_, index) => ({
+    const pins = Array.from({ length: 12 }, (_, index) => ({
       id: `pin-${index}`,
       name: `Space ${index}`,
     }));
@@ -170,7 +166,7 @@ describe("Space in the sidebar", () => {
     const chevron = () =>
       screen
         .getByRole("link", { name: "Spaces" })
-        .querySelector("[data-section-toggle]:not(.md\\:hidden)") as HTMLElement;
+        .querySelector("[data-section-toggle].md\\:flex") as HTMLElement;
     beforeEach(() => {
       vi.mocked(getSpaceShelf).mockResolvedValue({ pinned: pins, hasOwned: true });
     });
@@ -189,6 +185,19 @@ describe("Space in the sidebar", () => {
       expect(onNavigate).not.toHaveBeenCalled();
       expect(screen.getByLabelText("location")).toHaveTextContent(/^\/$/);
       expect(localStorage.getItem(PINNED_SPACES_COLLAPSED_STORAGE_KEY)).toBe("true");
+      // Expanding again, in the same mount, starts from the first page.
+      fireEvent.click(chevron());
+      expect(pinNames()).toHaveLength(5);
+      // The trailing chevron of touch layouts toggles too.
+      fireEvent.click(spaces.querySelector("[data-section-toggle].md\\:hidden") as HTMLElement);
+      expect(spaces).toHaveAttribute("aria-expanded", "false");
+      // The icon itself is not a toggle: on touch layouts it shows, and opens Spaces.
+      const icon = spaces.querySelector("svg.ui-icon") as SVGElement;
+      expect(icon.closest("[data-section-toggle]")).toBeNull();
+      fireEvent.click(icon);
+      expect(onNavigate).toHaveBeenCalledTimes(1);
+      expect(screen.getByLabelText("location")).toHaveTextContent("/space");
+      expect(spaces).toHaveAttribute("aria-expanded", "false");
       view.unmount();
 
       // Still folded on the next load; expanding starts from the first page again.
@@ -201,7 +210,7 @@ describe("Space in the sidebar", () => {
       );
       fireEvent.click(chevron());
       await screen.findByRole("list", { name: "Pinned spaces" });
-      expect(pinNames()).toHaveLength(PINNED_SPACES_PAGE_SIZE);
+      expect(pinNames()).toHaveLength(5);
 
       // Left folds and Right unfolds, each only when it changes something.
       const reloaded = screen.getByRole("link", { name: "Spaces" });
@@ -252,15 +261,23 @@ describe("Space in the sidebar", () => {
       it("shows on Show more, counting a shared session once, then on the pins once listed", async () => {
         renderWithSpaces(<Sidebar />);
         const showMore = await screen.findByTestId("pinned-spaces-show-more");
-        expect(pinNames()).toEqual(pins.slice(0, PINNED_SPACES_PAGE_SIZE).map((pin) => pin.name));
+        const names = (count: number) => pins.slice(0, count).map((pin) => pin.name);
+        expect(pinNames()).toEqual(names(5));
         expect(showMore.closest("li")).toContainElement(
           await screen.findByTestId("pinned-spaces-hidden-state"),
         );
         await waitFor(() => expect(hiddenState()).toHaveAttribute("data-state", "awaiting"));
         expect(hiddenState()).toHaveAccessibleName("1 approval prompt waiting");
 
+        // Five more, and the shared session's pins, the last two, are still hidden.
         fireEvent.click(showMore);
-        expect(pinNames()).toEqual(pins.map((pin) => pin.name));
+        expect(pinNames()).toEqual(names(10));
+        await waitFor(() =>
+          expect(hiddenState()).toHaveAccessibleName("1 approval prompt waiting"),
+        );
+
+        fireEvent.click(screen.getByTestId("pinned-spaces-show-more"));
+        expect(pinNames()).toEqual(names(12));
         expect(screen.queryByTestId("pinned-spaces-show-more")).toBeNull();
         expect(screen.queryByTestId("pinned-spaces-hidden-state")).toBeNull();
         await waitFor(() =>
