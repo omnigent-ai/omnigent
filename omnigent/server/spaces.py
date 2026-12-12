@@ -67,6 +67,7 @@ from omnigent.stores.space_store import (
     InvalidInput,
     NotFound,
     SpaceStore,
+    is_space_id,
 )
 from omnigent.stores.space_store.cache import SpaceCache
 from omnigent.telemetry import emit as _tel_emit
@@ -237,6 +238,8 @@ class _OwnerDecision:
     cache: SpaceCache | None = None
     drop: Callable[[str], None] | None = None
     routing_key: str | None = None
+    # The cache an uncached request may have raced with; checked again once the request is done.
+    watched: SpaceCache | None = None
 
 
 def _no_owner_gate(request: Request, space_id: str | None) -> _OwnerDecision:  # noqa: ARG001
@@ -274,7 +277,18 @@ class _SpaceRoute(APIRoute):
                         details={"routing_key": decision.routing_key},
                     )
                 request.state.space_owner_cache = decision.cache
-                response = await original(request)
+                try:
+                    response = await original(request)
+                finally:
+                    # An uncached request may have changed the space under a cached read that
+                    # started meanwhile; drop what that read may fill once the write is done.
+                    watched = decision.watched
+                    if (
+                        watched is not None
+                        and space_id is not None
+                        and watched.holds_or_filling(space_id)
+                    ):
+                        await asyncio.to_thread(watched.drop_space, space_id)
             except _SPACE_ERRORS as exc:
                 return space_failure(exc, getattr(request.state, "space_request_id", None))
             except OmnigentError as exc:
@@ -395,17 +409,17 @@ def create_spaces_router(
         became unknown, is dropped first, so no later read trusts state from before a write this
         process made uncached.
         """
-        if space_id is None:
+        if space_id is None or not is_space_id(space_id):
             return _OwnerDecision()
-        dropping = owner_cache.drop_space if owner_cache.holds(space_id) else None
+        dropping = owner_cache.drop_space if owner_cache.holds_or_filling(space_id) else None
         if not space_owner_cache_enabled(request.app.state):
-            return _OwnerDecision(drop=dropping)
+            return _OwnerDecision(drop=dropping, watched=owner_cache)
         owns = ownership.owns(space_id)
         if owns is False:
             return _OwnerDecision(drop=owner_cache.drop_space, routing_key=_routing_key(space_id))
         if owns is True:
             return _OwnerDecision(cache=owner_cache)
-        return _OwnerDecision(drop=dropping)
+        return _OwnerDecision(drop=dropping, watched=owner_cache)
 
     def _routing_key(space_id: str) -> str:
         return ownership.routing_key(current_workspace_id(), space_id)

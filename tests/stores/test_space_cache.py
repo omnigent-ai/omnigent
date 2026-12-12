@@ -499,3 +499,47 @@ def test_a_listing_too_large_to_fingerprint_is_read_from_the_store_every_time(
     assert files.read_json("data/cards/a.json") == {"name": "a"}
     assert files.read_json("data/cards/a.json") == {"name": "a"}
     assert counting.reads == 2
+
+
+def test_a_read_inside_the_store_lock_sees_the_store_not_the_cache(
+    scope: LocalSpaceFiles, clock: Clock
+) -> None:
+    _write(scope, "data/cards/one.json", {"title": "Ship"})
+    files = _cache(clock).files(CountingFiles(scope), SPACE, SHARED)
+    assert files.read_json("data/cards/one.json") == {"title": "Ship"}  # cached and trusted
+
+    (scope._root / "data/cards/one.json").write_text(json.dumps({"title": "Reclaimed!"}))
+    with files.exclusive("cards"):
+        assert files.read_json("data/cards/one.json") == {"title": "Reclaimed!"}
+
+
+def test_a_fill_in_flight_during_an_uncached_write_is_rejected(
+    scope: LocalSpaceFiles, clock: Clock
+) -> None:
+    _write(scope, "data/cards/one.json", {"title": "Ship"})
+    interleaved = Interleaved(scope)
+    cache = _cache(clock)
+    files = cache.files(interleaved, SPACE, SHARED)
+    interleaved.pause_reader = True
+    answers: list[list[str]] = []
+    reader = threading.Thread(target=lambda: answers.append(files.list_paths("data/cards")))
+    reader.start()
+    assert interleaved.reader_paused.wait(10)
+
+    # An uncached write lands while the cached read is in flight; the owner drops what it may fill.
+    assert cache.holds_or_filling(SPACE)
+    scope.create_json("data/cards/two.json", {"title": "Next"})
+    cache.drop_space(SPACE)
+    interleaved.reader_resume.set()
+    reader.join(10)
+
+    assert files.list_paths("data/cards") == ["one.json", "two.json"]
+
+
+def test_epochs_are_not_kept_for_spaces_that_hold_nothing(clock: Clock) -> None:
+    cache = _cache(clock)
+    for number in range(1000):
+        cache.drop_space(f"{number:032x}")
+
+    assert cache.holds_or_filling(f"{0:032x}") is False
+    assert cache._epochs == {}
