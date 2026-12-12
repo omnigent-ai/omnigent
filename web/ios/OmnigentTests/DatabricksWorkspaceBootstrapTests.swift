@@ -699,10 +699,10 @@ final class DatabricksLifecycleTests: XCTestCase {
       session.isAuthenticationURL(URL(string: "https://workspace.databricks.com/omnigent")!))
   }
 
-  func testCoordinatorDefersRootWhileLoadingAndRecoversLastAppPage() async throws {
-    var recoveryURLs: [URL] = []
+  func testCoordinatorDefersRootWhileLoadingAndRequestsRecoveryForLastAppPage() async throws {
+    var requestedPages: [URL] = []
     let h = try await coordinatorFixture(
-      recover: { recoveryURLs.append($0) }, failure: { _ in XCTFail("Unexpected failure") })
+      recover: { requestedPages.append($0) }, failure: { _ in XCTFail("Unexpected failure") })
     let origin = h.context.scope.workspaceOrigin.absoluteString
     let deepLink = URL(string: origin + "/omnigent/c/abc?o=123")!
     let root = URL(string: origin + "/?o=123")!
@@ -729,20 +729,21 @@ final class DatabricksLifecycleTests: XCTestCase {
     h.view.simulatedIsLoading = true
     h.coordinator.workspaceURLDidChange(in: h.view)
     XCTAssertEqual(h.view.requests.last?.url, root)
-    XCTAssertTrue(recoveryURLs.isEmpty)
+    XCTAssertTrue(requestedPages.isEmpty)
 
     h.view.simulatedIsLoading = false
     h.coordinator.webView(h.view, didFinish: nil)
     // Repeated observations before the posted bounce must not spend the budget again.
     h.coordinator.workspaceURLDidChange(in: h.view)
     h.coordinator.webView(h.view, didCommit: nil)
-    XCTAssertTrue(recoveryURLs.isEmpty)
+    XCTAssertTrue(requestedPages.isEmpty)
     await fulfillment(of: [bounced], timeout: 2)
     XCTAssertEqual(h.view.requests.last?.url, h.context.pageURL)
 
+    // The coordinator only requests recovery; WebShellView performs it.
     h.view.requests.append(URLRequest(url: root))
     h.coordinator.webView(h.view, didCommit: nil)
-    XCTAssertEqual(recoveryURLs, [deepLink])
+    XCTAssertEqual(requestedPages, [deepLink])
     h.coordinator.detach()
     h.view.removeFromSuperview()
     await h.coordinator.websiteDataStore.removeData(
