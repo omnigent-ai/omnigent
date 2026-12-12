@@ -24,7 +24,7 @@ import bisect
 import contextlib
 import re
 from abc import ABC, abstractmethod
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -341,10 +341,28 @@ class PrefixedFiles(SpaceFiles):
         return self._inner.list_page(self._path(path), after=after, limit=limit)
 
     def read_json_batch(self, paths: Sequence[str]) -> list[BatchResult]:
-        return self._inner.read_json_batch([self._path(path) for path in paths])
+        return self._batch(paths, self._inner.read_json_batch)
 
     def list_paths_batch(self, paths: Sequence[str]) -> list[BatchResult]:
-        return self._inner.list_paths_batch([self._path(path) for path in paths])
+        return self._batch(paths, self._inner.list_paths_batch)
+
+    def _batch(
+        self, paths: Sequence[str], forward: Callable[[Sequence[str]], list[BatchResult]]
+    ) -> list[BatchResult]:
+        # A path outside the scope is refused per path, exactly as reading it alone
+        # is, so a batch's every outcome answers one path.
+        results: list[BatchResult | None] = [None] * len(paths)
+        forwarded: list[tuple[int, str]] = []
+        for index, path in enumerate(paths):
+            try:
+                forwarded.append((index, self._path(path)))
+            except Exception as error:  # noqa: BLE001 - reported per path
+                results[index] = BatchResult(error=error)
+        if forwarded:
+            batched = forward([prefixed for _, prefixed in forwarded])
+            for (index, _), result in zip(forwarded, batched, strict=True):
+                results[index] = result
+        return [result if result is not None else BatchResult() for result in results]
 
     def mkdirs(self, path: str) -> None:
         self._inner.mkdirs(self._path(path))

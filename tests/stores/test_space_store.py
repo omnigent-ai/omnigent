@@ -791,6 +791,7 @@ def test_batch_reads_forward_through_a_prefix(store: LocalSpaceStore) -> None:
     assert [(listing.value, type(listing.error)) for listing in listings] == [
         (["one.json"], type(None)),
     ]
-    # A path outside the scope is refused before the inner read, as one at a time.
-    with pytest.raises(InvalidInput):
-        scoped.read_json_batch(["../escape.json"])
+    # A path outside the scope is refused per path, as reading it alone is.
+    results = scoped.read_json_batch(["../escape.json", "data/cards/one.json"])
+    assert isinstance(results[0].error, InvalidInput)
+    assert results[1].value == {"n": 1}

@@ -182,11 +182,7 @@ _PAGE_OVERHEAD_BYTES: Final = 320
 # a JSON file's content, or a directory's child names.
 _HEAD_READ: Final = "read"
 _HEAD_LIST: Final = "list"
-# Order entries and their record heads a bulk list page reads ahead in one window
-# (see ImmutableDocumentStore.list): a window's look-ahead past where its page stops
-# — the limit, the page's byte bound or the scan bound — is the only extra reading
-# a bulk page does, and the outcomes of entries past that point are dropped, never
-# raised.
+# Maximum order entries and their record heads read per bulk window.
 _LIST_BULK_WINDOW: Final = 8
 # Capacity slots one new record probes; enough that a collection fills nearly to its limit.
 _CAPACITY_PROBES: Final = 64
@@ -588,15 +584,12 @@ class ImmutableDocumentStore:
         many records, or deleted ones, the collection holds, and never lists the
         collection's directory.
 
-        With ``bulk`` the same page is read through the files' batch hooks
-        (:meth:`~omnigent.stores.space_store.SpaceFiles.read_json_batch` and
-        :meth:`~omnigent.stores.space_store.SpaceFiles.list_paths_batch`) in windows
-        of :data:`_LIST_BULK_WINDOW` entries — but only where the store declares
-        the hooks answer several paths more cheaply than one at a time
-        (:attr:`~omnigent.stores.space_store.SpaceFiles.batches_reads`); a store
-        without native batching reads exactly as it always has, so ``bulk`` never
-        costs one. See :class:`_BulkListReader` for what a native batch changes,
-        and what it never may.
+        With ``bulk``, and only where the store declares native batching
+        (:attr:`~omnigent.stores.space_store.SpaceFiles.batches_reads`), the same
+        page is read through the files' batch hooks in windows capped by the
+        page's remaining budgets; a store without it reads exactly as it always
+        has, so ``bulk`` never costs one. See :class:`_BulkListReader` for what
+        the windows read ahead and what they never may.
         """
         _validate_identifier(collection, "collection")
         if type(limit) is not int or not 1 <= limit <= self._limits.max_list_limit:
@@ -614,13 +607,20 @@ class ImmutableDocumentStore:
         while len(items) < limit:
             if scanned >= self._limits.max_scan_per_list:
                 break
-            entry = reader.order_entry(collection, last + 1)
+            # A window never reads past the page's own budgets, so its look-ahead
+            # grows with what the page can still use, not with the window's bound.
+            window = min(
+                _LIST_BULK_WINDOW,
+                limit - len(items) + 1,
+                self._limits.max_scan_per_list - scanned,
+            )
+            entry = reader.order_entry(collection, last + 1, window)
             if entry is None:
                 more = False
                 break
             scanned += 1
             ref = self._ref(collection, entry[0])
-            head = reader.head(last + 1, ref)
+            head = reader.head(last + 1, ref, window)
             if (
                 head is not None
                 and head.first_digest == entry[1]
@@ -1298,20 +1298,27 @@ class ImmutableDocumentStore:
         Read without the record's lock, a writer adding a revision between the probes and
         the listing can make a sound record look damaged. A read that finds damage is
         therefore taken once more under the lock writers hold, and only damage seen there
-        is reported. A thread already holding a record lock reads again without it instead,
-        because the lock files are shared by several records.
+        is reported.
         """
         try:
             return self._read_head(ref)
         except CorruptData:
-            if getattr(_HELD_RECORD_LOCKS, "depth", 0):
-                return self._read_head(ref)
-            with self._record_lock(ref) as held:
-                if not held:
-                    raise Conflict(
-                        "document is busy; retry shortly", reason="concurrent_write"
-                    ) from None
-                return self._read_head(ref)
+            return self._retry_head_under_lock(ref)
+
+    def _retry_head_under_lock(self, ref: _Ref) -> _Head | None:
+        """Re-read a record whose optimistic read reported damage, under the lock its
+        writers hold, so a writer still changing it is waited out or reported busy.
+        A thread already holding a record lock reads again without it instead,
+        because the lock files are shared by several records.
+        """
+        if getattr(_HELD_RECORD_LOCKS, "depth", 0):
+            return self._read_head(ref)
+        with self._record_lock(ref) as held:
+            if not held:
+                raise Conflict(
+                    "document is busy; retry shortly", reason="concurrent_write"
+                ) from None
+            return self._read_head(ref)
 
     def _read_head(self, ref: _Ref) -> _Head | None:
         """The record's newest revision and the one before it, verified against each other.
@@ -1505,7 +1512,8 @@ class ImmutableDocumentStore:
         makes; only which reads are in flight at once differs. A record whose steps
         raise keeps the error as its outcome, for its caller to raise where the
         one-at-a-time read would; :class:`_BulkListReader` retries a :class:`CorruptData`
-        one under the record's lock, as :meth:`_load_head` does.
+        one under the record's lock, as :meth:`_load_head` does
+        (:meth:`_retry_head_under_lock`).
         """
         steps: dict[int, _HeadSteps] = {}
         requests: dict[int, _HeadStep] = {}
@@ -2169,26 +2177,25 @@ class _SingleListReader:
     def __init__(self, store: ImmutableDocumentStore) -> None:
         self._store = store
 
-    def order_entry(self, collection: str, number: int) -> tuple[str, str] | None:
+    def order_entry(self, collection: str, number: int, window: int) -> tuple[str, str] | None:  # noqa: ARG002
         return self._store._order_entry(collection, number)
 
-    def head(self, number: int, ref: _Ref) -> _Head | None:  # noqa: ARG002
+    def head(self, number: int, ref: _Ref, window: int) -> _Head | None:  # noqa: ARG002
         return self._store._load_head(ref)
 
 
 class _BulkListReader:
     """A list page's reads in windows, through the files' batch hooks.
 
-    Each window reads :data:`_LIST_BULK_WINDOW` order entries together, then the
-    heads of the window's found entries together
-    (:meth:`ImmutableDocumentStore._load_heads`), and the page consumes them in
-    order exactly as the one-at-a-time loop does. An entry's outcome — a damaged
-    entry, an unreadable head, a record's damage — surfaces only when the page
-    reaches that entry, and the outcomes of entries past where the page stops are
-    dropped: one window of look-ahead is the only extra reading a page does. A
-    head whose window read ended in :class:`CorruptData` is read again through
-    :meth:`ImmutableDocumentStore._load_head`, whose locked retry a one-at-a-time
-    page takes at the same point.
+    Each window reads order entries together, then the heads of the window's found
+    entries together (:meth:`ImmutableDocumentStore._load_heads`), and the page
+    consumes them in order exactly as the one-at-a-time loop does. An entry's
+    outcome — a damaged entry, an unreadable head, a record's damage — surfaces
+    only when the page reaches that entry, and the outcomes of entries past where
+    the page stops are dropped: one window of look-ahead, capped by the page's own
+    budgets, is the only extra reading a page does. A head whose window read ended
+    in :class:`CorruptData` takes the same locked retry a one-at-a-time page takes
+    (:meth:`ImmutableDocumentStore._retry_head_under_lock`).
     """
 
     def __init__(self, store: ImmutableDocumentStore, collection: str) -> None:
@@ -2197,36 +2204,36 @@ class _BulkListReader:
         self._entries: dict[int, BatchResult] = {}
         self._heads: dict[int, Any] = {}
 
-    def order_entry(self, collection: str, number: int) -> tuple[str, str] | None:
+    def order_entry(self, collection: str, number: int, window: int) -> tuple[str, str] | None:
         if number not in self._entries:
-            self._read_order_window(number)
+            self._read_order_window(number, window)
         return self._store._order_entry_of(collection, number, self._entries[number])
 
-    def head(self, number: int, ref: _Ref) -> _Head | None:
+    def head(self, number: int, ref: _Ref, window: int) -> _Head | None:
         if number not in self._heads:
-            self._load_head_window(number)
+            self._load_head_window(number, window)
         outcome = self._heads[number]
         if isinstance(outcome, Exception):
             if isinstance(outcome, CorruptData):
-                return self._store._load_head(ref)
+                return self._store._retry_head_under_lock(ref)
             raise outcome
         return outcome
 
-    def _read_order_window(self, start: int) -> None:
+    def _read_order_window(self, start: int, window: int) -> None:
         """Read the order entries of one window together."""
         store = self._store
-        numbers = range(start, start + _LIST_BULK_WINDOW)
+        numbers = range(start, start + window)
         outcomes = store._files.read_json_batch(
             [store._order_path(self._collection, number) for number in numbers]
         )
         self._entries = dict(zip(numbers, outcomes, strict=True))
 
-    def _load_head_window(self, start: int) -> None:
+    def _load_head_window(self, start: int, window: int) -> None:
         """Read the heads of the entries of one window together."""
         store = self._store
         positions: list[int] = []
         refs: list[_Ref] = []
-        for number in range(start, start + _LIST_BULK_WINDOW):
+        for number in range(start, start + window):
             if number not in self._entries:
                 break  # A later window's entry; this window ends before it.
             try:

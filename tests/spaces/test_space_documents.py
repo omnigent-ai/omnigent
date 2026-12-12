@@ -1090,6 +1090,7 @@ def _pages(
 @pytest.mark.parametrize("limit", [1, 2, 3, 7, 8, 9, 12, 13, 200])
 def test_bulk_pages_read_what_the_one_at_a_time_pages_read(tmp_path: Path, limit: int) -> None:
     env = _mixed_collection(tmp_path)
+    _batching(env.files)  # the page's two readers differ only in the batching
 
     # Whole documents — IDs, values and versions — and every cursor, page by page.
     assert _pages(env.docs, "cards", limit) == _pages(env.docs, "cards", limit, bulk=True)
@@ -1145,15 +1146,16 @@ def test_a_bulk_page_raises_nothing_the_one_at_a_time_page_does_not(
     if damage == "a damaged order entry":
         for index in range(12):
             env.docs.create("cards", f"c{index:02d}", {"n": index}, f"op-{index}", ACTOR)
-        # Entry 5 names no valid record; a page that stops before it never reads it.
-        _damage_order_entry(env, 5)
+        # Entry 4 names no valid record; a page that stops before it has read
+        # ahead to it all the same, and must not surface its damage.
+        _damage_order_entry(env, 4)
         limit = 3
     elif damage == "a damaged record":
         for index in range(12):
             env.docs.create("cards", f"c{index:02d}", {"n": index}, f"op-{index}", ACTOR)
-        # Record 5's only revision is unreadable; a page that stops before its
-        # entry never reads the record.
-        (env.root / "cards" / "c05" / "00000001.json").write_text(json.dumps({"tampered": True}))
+        # Record 3's only revision is unreadable; a page that stops before its
+        # entry has read ahead to it all the same, and must not surface its damage.
+        (env.root / "cards" / "c03" / "00000001.json").write_text(json.dumps({"tampered": True}))
         limit = 3
     else:
         for index in range(12):
@@ -1177,7 +1179,7 @@ def test_a_bulk_page_raises_nothing_the_one_at_a_time_page_does_not(
         assert next_page.items[0].id == "big02"
         return
     # A page that reaches the damaged entry reports it, identically in both modes.
-    reach = 5 if damage == "a damaged order entry" else 6
+    reach = 4
     with pytest.raises(CorruptData):
         env.docs.list("cards", reach)
     with pytest.raises(CorruptData):
@@ -1238,6 +1240,49 @@ def test_a_revision_landing_between_the_probes_and_the_listing_is_not_reported_d
     assert listed
     assert [item.id for item in page.items] == ["c1"]
     assert page.items[0].value == {"n": 4}
+
+
+@pytest.mark.parametrize("bulk", [False, True])
+def test_a_revision_landing_while_another_writer_holds_the_lock_reports_busy(
+    env: Env, monkeypatch: pytest.MonkeyPatch, bulk: bool
+) -> None:
+    monkeypatch.setattr(local_module, "_EXCLUSIVE_WAIT_S", 0.5)
+    env.write("c1", 3)
+    listed: list[str] = []
+    landed = threading.Event()
+    release = threading.Event()
+
+    def append_now(path: str) -> None:
+        if not listed and path.rstrip("/").endswith("/cards/c1"):
+            listed.append(path)
+            current = env.docs.get("cards", "c1")
+            assert current is not None
+            env.docs.replace("cards", "c1", {"n": 4}, current.version, "c1-4", ACTOR)
+            landed.set()
+
+    def hold_the_lock() -> None:
+        # The writer that landed revision 4 keeps the record's lock while the
+        # reader's damaged first read recovers under it.
+        assert landed.wait(10)
+        with env.files.exclusive("data/.removing/cards/c1") as held:
+            assert held
+            assert release.wait(10)
+
+    holder = threading.Thread(target=hold_the_lock)
+    holder.start()
+    try:
+        files = _WrittenWhileListing(env.files, append_now)
+        docs = ImmutableDocumentStore(_batching(files), "data", limits=SMALL, clock=env.clock)
+        # Both readers wait the lock out and report the busy record rather than
+        # race its writer; the write is sound, only its lock is still held.
+        with pytest.raises(Conflict):
+            docs.list("cards", 10, bulk=bulk)
+    finally:
+        release.set()
+        holder.join(10)
+    assert not holder.is_alive()
+    # Once the lock is free the record reads whole, in both modes.
+    assert docs.get("cards", "c1").value == {"n": 4}  # type: ignore[union-attr]
 
 
 def test_a_bulk_listing_stays_valid_while_another_thread_creates_and_replaces(
