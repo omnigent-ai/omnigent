@@ -955,7 +955,6 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     // Set before any watch listener runs, since a listener may queue a write behind this one.
     var done = deferredValue();
     write.done = done;
-    beginOptimistic(name, write);
     var pending;
     try {
       pending = write.waitFor ? write.waitFor.then(function () {
@@ -965,10 +964,11 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
       if (writeChains.get(key) === write) {
         writeChains.delete(key);
       }
-      rollbackOptimistic(name, write);
       done.reject(error);
       throw error;
     }
+    // The request is sent before the watches show the pending view, as before optimistic writes.
+    beginOptimistic(name, write);
     return pending.then(function (result) {
       (write.followers || []).forEach(function (follower) {
         retargetWrite(follower, result);
