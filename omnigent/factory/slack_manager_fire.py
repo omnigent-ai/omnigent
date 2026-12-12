@@ -170,13 +170,11 @@ async def initializing_first_start_retry(app_state: Any, task: ScheduledTask) ->
 
 
 def _session_started(factory: Any, task: ScheduledTask) -> bool:
-    """An item besides launch failure notices, one per failed launch; a full page counts."""
-    from omnigent.entities import ErrorData
-
+    """An item besides a failed launch's own notice, one per launch; a full page counts."""
     page = factory.conversation_store.list_items(task.session_id, limit=5)
+    # Only record_launch_failure writes this response id, and only for undelivered inputs.
     return page.has_more or any(
-        not isinstance(item.data, ErrorData) or item.data.code != "startup_input_failed"
-        for item in page.data
+        item.type != "error" or item.response_id != "startup_launch_failed" for item in page.data
     )
 
 

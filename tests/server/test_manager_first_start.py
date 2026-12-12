@@ -270,7 +270,9 @@ async def test_failed_first_starts_retry_fresh_then_the_third_ends_needs_repair(
     if inputs == "server":
         # The last attempt's session is kept for Repair, with the notice its launch wrote.
         written = app.state.factory.conversation_store.list_items(attempts[-1]).data
-        assert [item.type for item in written] == ["error"]
+        assert [(item.type, item.response_id) for item in written] == [
+            ("error", "startup_launch_failed")
+        ]
     runs = app.state.scheduled_task_store.list_runs(task.id)[0]
     assert "manager_session_missing" not in [run.error_code for run in runs]
     current = app.state.scheduled_task_store.get(task.id)
@@ -990,3 +992,45 @@ async def test_a_marker_left_after_the_bind_never_discards_a_used_session(
     prompts: list[str] = []
     await _fire(app, tasks.get(task.id), prompts=prompts)
     assert prompts and "<omnigent-slack-recovery>" not in prompts[0]
+
+
+@pytest.mark.asyncio
+async def test_an_unconfirmed_input_notice_still_keeps_the_session(
+    make: Any,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A notice other than a failed launch's means the input was submitted, so it may have run."""
+    from omnigent.entities import ErrorData, NewConversationItem
+    from omnigent.server.routes import sessions
+    from tests.server.test_factory_beta_slack_link import _fire
+
+    fake = _fake_launcher()
+    app, _project, task, _binding_id = await _sandbox_first_start_watcher(make)
+    beta = app.state.factory.beta
+    update = beta.update_claim_metadata
+
+    def marker_clear_fails(*args: Any, **kwargs: Any) -> Any:
+        if args[3].get("manager_initializing", "kept") is None:
+            raise RuntimeError("the database is unavailable")
+        return update(*args, **kwargs)
+
+    monkeypatch.setattr(beta, "update_claim_metadata", marker_clear_fails)
+    monkeypatch.setattr(sessions, "_run_managed_launch", _Launches(app, fake))
+    await _fire_on_sandbox(app, task, fake=fake, startup=FakeStartupInputs())
+    conversations = app.state.factory.conversation_store
+    tasks = app.state.scheduled_task_store
+    session_id = tasks.get(task.id).session_id
+    # The input was submitted, but its echo never came back.
+    notice = ErrorData(source="execution", code="startup_input_failed", message="Unconfirmed")
+    conversations.append(
+        session_id,
+        [NewConversationItem(type="error", response_id="startup_unconfirmed_1", data=notice)],
+    )
+    for run in tasks.list_runs(task.id)[0]:
+        if run.status in ("starting", "running"):
+            tasks.update_run(run.id, status="failed", finished_at=int(time.time()))
+    bound = conversations.get_conversation(session_id)
+    conversations.clear_host_binding(session_id, expected_host_id=bound.host_id)
+    await _fire(app, tasks.get(task.id))
+    assert tasks.get(task.id).session_id == session_id
+    assert conversations.get_conversation(session_id) is not None
