@@ -944,8 +944,46 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     }
     previous.followers = (previous.followers || []).concat([write]);
     write.waitFor = previous.done.promise;
+    write.predecessor = previous;
+    write.chainKey = key;
+    if (previous.answer !== undefined) {
+      retargetWrite(write, previous.answer);
+    }
     writeChains.set(key, write);
     return true;
+  }
+
+  // Opens write.ready once the write it currently waits for answers. A later link supersedes an earlier one.
+  function linkReady(write) {
+    var token = {};
+    write.linkToken = token;
+    write.waitFor.then(function () {
+      if (write.linkToken === token) write.ready.resolve();
+    }, function (error) {
+      if (write.linkToken === token) write.ready.reject(error);
+    });
+  }
+
+  // A queued write cancelled before it was sent leaves the chain: its followers wait for its predecessor instead.
+  function detachQueued(write) {
+    var previous = write.predecessor;
+    if (previous !== undefined) {
+      previous.followers = (previous.followers || []).filter(function (follower) {
+        return follower !== write;
+      }).concat(write.followers || []);
+    }
+    (write.followers || []).forEach(function (follower) {
+      follower.waitFor = write.waitFor;
+      follower.predecessor = previous;
+      linkReady(follower);
+    });
+    if (writeChains.get(write.chainKey) === write) {
+      if (previous !== undefined && !previous.settled && !previous.failed) {
+        writeChains.set(write.chainKey, previous);
+      } else {
+        writeChains.delete(write.chainKey);
+      }
+    }
   }
 
   // Applies one write to a page of records. Used for the pending view and for the settled server answer.
@@ -992,8 +1030,17 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
   // Resolves once the write this one waits for has answered; rejects with CANCELLED if the caller aborts first.
   function waitForPredecessor(write, signal) {
     return new Promise(function (resolve, reject) {
+      write.ready.promise.then(function () {
+        if (signal) signal.removeEventListener('abort', onAbort);
+        resolve();
+      }, function (error) {
+        if (signal) signal.removeEventListener('abort', onAbort);
+        reject(error);
+      });
       function onAbort() {
-        reject(new OmnigentError('CANCELLED', 'The call was cancelled', false));
+        var cancelled = new OmnigentError('CANCELLED', 'The call was cancelled', false);
+        cancelled.beforeSend = true;
+        reject(cancelled);
       }
       if (signal && signal.aborted) {
         onAbort();
@@ -1002,13 +1049,6 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
       if (signal) {
         signal.addEventListener('abort', onAbort, { once: true });
       }
-      write.waitFor.then(function () {
-        if (signal) signal.removeEventListener('abort', onAbort);
-        resolve();
-      }, function (error) {
-        if (signal) signal.removeEventListener('abort', onAbort);
-        reject(error);
-      });
     });
   }
 
@@ -1017,6 +1057,10 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     // Set before any watch listener runs, since a listener may queue a write behind this one.
     var done = deferredValue();
     write.done = done;
+    write.ready = deferredValue();
+    if (write.waitFor) {
+      linkReady(write);
+    }
     var pending;
     try {
       pending = write.waitFor ? waitForPredecessor(write, write.signal).then(function () {
@@ -1032,14 +1076,12 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     // The request is sent before the watches show the pending view, as before optimistic writes.
     beginOptimistic(name, write);
     return pending.then(function (result) {
+      write.answer = result;
       (write.followers || []).forEach(function (follower) {
         retargetWrite(follower, result);
       });
       if (result && typeof result.id === 'string') {
         propagateServerId(write, result.id);
-      }
-      if (writeChains.get(key) === write) {
-        writeChains.delete(key);
       }
       done.resolve(result);
       var serverTargetId = write.serverId || write.id;
@@ -1047,11 +1089,19 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
       var answeredAt = ++operationSeq;
       // Watches show the answer after the caller has it, so the caller can act on it before a watch does.
       setTimeout(function () {
+        write.settled = true;
+        if (writeChains.get(key) === write) {
+          writeChains.delete(key);
+        }
         switchIdentity(write);
         settleOptimistic(name, write, settled, answeredAt);
       }, 0);
       return afterOwnWrite(name)(result);
     }, function (error) {
+      if (error && error.beforeSend) {
+        detachQueued(write);
+      }
+      write.failed = true;
       if (writeChains.get(key) === write) {
         writeChains.delete(key);
       }

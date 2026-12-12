@@ -1917,6 +1917,102 @@ describe("omnigent SDK runtime", () => {
       expect(requestsWithMethod(hostPort, "data.v1.replace")).toHaveLength(0);
       expect(snapshots.at(-1)?.pending).toEqual([]);
     });
+    it("keeps the followers of a cancelled queued write, and sends them after a successful create", async () => {
+      await pushEvent({ event: "space.push", live: true });
+      client.data.collection("cards").watch((snapshot) => snapshots.push(snapshot));
+      answerEveryList([]);
+      await vi.advanceTimersByTimeAsync(0);
+
+      const created = client.data.collection("cards").create({ title: "New" });
+      const pendingId = snapshots.at(-1)?.pending?.[0]?.id ?? "";
+      const controller = new AbortController();
+      const cancelled = client.data
+        .collection("cards")
+        .replace(
+          pendingId,
+          { title: "Cancelled" },
+          { ifVersion: "pending", signal: controller.signal },
+        );
+      const cancelledOutcome = cancelled.then(
+        () => "ok",
+        (error: { code?: string }) => error.code,
+      );
+      const kept = client.data
+        .collection("cards")
+        .replace(pendingId, { title: "Kept" }, { ifVersion: "pending" });
+      const keptOutcome = kept.then(
+        () => "ok",
+        (error: { code?: string }) => error.code,
+      );
+      controller.abort();
+      expect(await cancelledOutcome).toBe("CANCELLED");
+
+      const later = client.data
+        .collection("cards")
+        .replace(pendingId, { title: "Later" }, { ifVersion: "pending" });
+      const laterOutcome = later.then(
+        () => "ok",
+        (error: { code?: string }) => error.code,
+      );
+      const createdOutcome = created.then(
+        () => "ok",
+        () => "failed",
+      );
+      answerLast("data.v1.create", { ok: true, result: { id: "card-9", version: "1", value: {} } });
+      await createdOutcome;
+      await vi.advanceTimersByTimeAsync(0);
+      expect(requestsWithMethod(hostPort, "data.v1.replace")).toHaveLength(1);
+      expect(lastRequest("data.v1.replace").params).toMatchObject({
+        id: "card-9",
+        ifVersion: "1",
+        value: { title: "Kept" },
+      });
+
+      answerLast("data.v1.replace", {
+        ok: true,
+        result: { id: "card-9", version: "2", value: { title: "Kept" } },
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(lastRequest("data.v1.replace").params).toMatchObject({
+        id: "card-9",
+        ifVersion: "2",
+        value: { title: "Later" },
+      });
+      answerLast("data.v1.replace", {
+        ok: true,
+        result: { id: "card-9", version: "3", value: { title: "Later" } },
+      });
+      expect(await keptOutcome).toBe("ok");
+      expect(await laterOutcome).toBe("ok");
+    });
+
+    it("resolves a write to a pending entry the caller still sees after the create answers", async () => {
+      await pushEvent({ event: "space.push", live: true });
+      client.data.collection("cards").watch((snapshot) => snapshots.push(snapshot));
+      answerEveryList([]);
+      await vi.advanceTimersByTimeAsync(0);
+
+      const created = client.data.collection("cards").create({ title: "New" });
+      const pendingId = snapshots.at(-1)?.pending?.[0]?.id ?? "";
+      answerLast("data.v1.create", { ok: true, result: { id: "card-9", version: "1", value: {} } });
+      await created;
+
+      // The settlement has not run yet, so the watch still lists the temporary entry.
+      const replaced = client.data
+        .collection("cards")
+        .replace(pendingId, { title: "Edited" }, { ifVersion: "pending" });
+      const outcome = replaced.then(
+        () => "ok",
+        (error: { code?: string }) => error.code,
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      expect(lastRequest("data.v1.replace").params).toMatchObject({ id: "card-9", ifVersion: "1" });
+      answerLast("data.v1.replace", {
+        ok: true,
+        result: { id: "card-9", version: "2", value: { title: "Edited" } },
+      });
+      expect(await outcome).toBe("ok");
+    });
   });
 
   describe("watch", () => {
