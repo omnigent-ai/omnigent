@@ -2098,6 +2098,19 @@ def create_app(
         except Exception:  # housekeeping must never block startup
             _logger.debug("native bridge-dir orphan sweep failed", exc_info=True)
 
+        try:
+            from omnigent.inner.codex_staging import reap_orphaned_skill_dirs
+
+            _reaped_skill_dirs = reap_orphaned_skill_dirs()
+            if _reaped_skill_dirs:
+                _logger.info(
+                    "Reaped %d orphaned skill directories from prior runs",
+                    _reaped_skill_dirs,
+                    extra={"session_id": runner_primary_session_id()},
+                )
+        except Exception:  # housekeeping must never block startup
+            _logger.debug("Skill staging orphan sweep failed", exc_info=True)
+
     # Reuse the tunnel binding token for runner-side request auth.
     # The same secret is already shared between the
     # CLI launcher and this runner process via env var.

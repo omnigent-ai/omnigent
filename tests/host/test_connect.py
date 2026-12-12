@@ -6716,7 +6716,10 @@ def test_handle_stat_expands_tilde(tmp_path: Path, monkeypatch) -> None:
     assert result.canonical_path == os.path.realpath(target)
 
 
-def test_build_runner_env_allowlists_host_env_and_strips_secrets(tmp_path: Path) -> None:
+def test_build_runner_env_allowlists_host_env_and_strips_secrets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "runtime"))
     """
     A spawned runner inherits only allowlisted host env vars — process
     essentials pass through, the host owner's NON-HARNESS secrets do
@@ -6855,6 +6858,9 @@ def test_build_runner_env_allowlists_host_env_and_strips_secrets(tmp_path: Path)
     assert env[RUNNER_PARENT_PID_ENV_VAR] == "42"
     assert env[HARNESS_TMP_PARENT_ENV_VAR] == str((tmp_path / "harness-sockets").resolve())
     assert env[RUNNER_HOST_OWNS_GLOBAL_CLEANUP_ENV_VAR] == "1"
+    from omnigent.inner.codex_staging import skill_staging_root_path
+
+    assert env["OMNIGENT_SKILL_STAGING_ROOT"] == str(skill_staging_root_path())
 
 
 def test_build_runner_env_omits_cleanup_owner_without_active_janitor() -> None:

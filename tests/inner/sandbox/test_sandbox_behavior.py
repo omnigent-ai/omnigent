@@ -37,6 +37,7 @@ from pathlib import Path
 
 import pytest
 
+from omnigent.inner.codex_staging import SkillStagingDirectory
 from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
 from omnigent.inner.os_env import create_os_environment
 from omnigent.inner.sandbox import create_exec_launcher, resolve_sandbox
@@ -45,6 +46,41 @@ from tests.inner.sandbox.conftest import run_async
 # ---------------------------------------------------------------------------
 # Filesystem isolation
 # ---------------------------------------------------------------------------
+
+
+def test_sandbox_reads_own_staged_skills_when_home_is_the_workspace(
+    tmp_path: Path,
+    active_sandbox_spec_factory: Callable[..., OSEnvSandboxSpec],
+    sandbox_pythonpath_env: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    runner_temp = tmp_path / "tmp"
+    runner_temp.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("OMNIGENT_DATA_DIR", raising=False)
+    monkeypatch.setattr(tempfile, "tempdir", str(runner_temp))
+    with SkillStagingDirectory() as own, SkillStagingDirectory() as other:
+        own_skill = Path(own) / "SKILL.md"
+        other_skill = Path(other) / "SKILL.md"
+        own_skill.write_text("own skill")
+        other_skill.write_text("another session's skill")
+        helper = create_os_environment(
+            OSEnvSpec(
+                type="caller_process",
+                cwd=str(home),
+                sandbox=active_sandbox_spec_factory(extra_read_paths=[own]),
+            )
+        )
+        try:
+            read_own = run_async(helper.shell(shlex.join(["cat", str(own_skill)])))
+            read_other = run_async(helper.shell(shlex.join(["cat", str(other_skill)])))
+        finally:
+            helper.close()
+        assert read_own["exit_code"] == 0, read_own
+        assert read_own["stdout"].strip() == "own skill"
+        assert read_other["exit_code"] != 0, read_other
 
 
 @pytest.mark.parametrize("launch_path", ["helper", "launcher"])

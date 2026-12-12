@@ -92,7 +92,7 @@ from .codex_goal_command import goal_objective_from_content as _goal_objective_f
 from .codex_goal_command import goal_objective_length_error as _goal_objective_length_error
 from .codex_staging import (
     CODEX_HOME_PREFIX,
-    CODEX_SKILLS_PREFIX,
+    SkillStagingDirectory,
     codex_home_staging_root,
     link_codex_skills_dir,
     prepare_codex_skills_dir,
@@ -3396,7 +3396,7 @@ class _CodexAppServerSession:
         # The runner grants only this session's skills directory to its tools.
         # Keep its inode stable so cached sandbox mounts survive worker restarts.
         if self._skills_dir is None:
-            self._owned_skills_dir = tempfile.TemporaryDirectory(prefix=CODEX_SKILLS_PREFIX)
+            self._owned_skills_dir = SkillStagingDirectory()
             self._skills_dir = Path(self._owned_skills_dir.name)
         self._skills_dir = prepare_codex_skills_dir(self._skills_dir)
         try:

@@ -1186,7 +1186,13 @@ def _build_runner_env(
     env[RUNNER_WORKSPACE_ENV_VAR] = workspace
     env[RUNNER_PARENT_PID_ENV_VAR] = str(parent_pid)
     if host_owns_global_cleanup:
+        from omnigent.inner.codex_staging import (
+            SKILL_STAGING_ROOT_ENV_VAR,
+            skill_staging_root_path,
+        )
+
         env[RUNNER_HOST_OWNS_GLOBAL_CLEANUP_ENV_VAR] = "1"
+        env[SKILL_STAGING_ROOT_ENV_VAR] = str(skill_staging_root_path())
     if harness_tmp_parent is not None:
         env[HARNESS_TMP_PARENT_ENV_VAR] = str(absolute_harness_tmp_parent(harness_tmp_parent))
     # Bound glibc allocator RSS in the runner (no-op off Linux). Injected

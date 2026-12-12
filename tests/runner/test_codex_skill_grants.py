@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import stat
+import subprocess
 import sys
 import tempfile
 from copy import deepcopy
@@ -14,7 +15,9 @@ import httpx
 import pytest
 
 from omnigent.entities import DEFAULT_ENVIRONMENT_ID
+from omnigent.host.maintenance import HostMaintenanceJanitor
 from omnigent.inference_config import inference_config_scope
+from omnigent.inner.codex_staging import link_codex_skills_dir, skill_staging_root_path
 from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
 from omnigent.inner.os_env import CallerProcessOSEnvironment
 from omnigent.runner import create_runner_app
@@ -75,6 +78,64 @@ async def test_registry_skills_grants_are_private_and_session_scoped(tmp_path: P
     finally:
         await registry.cleanup_session("first")
         await registry.cleanup_session("second")
+
+
+@pytest.mark.asyncio
+async def test_host_reaps_skill_staging_after_abrupt_runner_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "runtime"))
+    runner_temp = tmp_path / "runner-temp"
+    runner_temp.mkdir()
+    monkeypatch.setenv("OMNIGENT_SKILL_STAGING_ROOT", str(skill_staging_root_path()))
+    child = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import os, sys, tempfile
+from omnigent.runner.resource_registry import SessionResourceRegistry
+
+tempfile.tempdir = sys.argv[1]
+registry = SessionResourceRegistry()
+print(registry.codex_skills_dir("dead"), flush=True)
+os._exit(0)
+""",
+            str(runner_temp),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    orphan = Path(child.stdout.strip())
+    assert orphan.is_dir()
+    target = tmp_path / "source"
+    target.mkdir()
+    if sys.platform == "win32":
+        import _winapi
+
+        _winapi.CreateJunction(str(target), str(orphan / "linked-skill"))
+    else:
+        link_codex_skills_dir(orphan / "linked-skill", target)
+    read_only_copy = orphan / "SKILL.md"
+    read_only_copy.write_text("copy")
+    read_only_copy.chmod(stat.S_IREAD)
+
+    registry = SessionResourceRegistry()
+    live = registry.codex_skills_dir("live")
+    unmarked = live.parent / "omnigent-codex-skills-managed-unmarked"
+    unmarked.mkdir()
+    try:
+        stage = dict(HostMaintenanceJanitor.for_host()._stages)["skill_staging_orphans"]
+        assert await stage() == 1
+        assert not orphan.exists()
+        assert target.is_dir()
+        assert live.is_dir() and unmarked.is_dir()
+        assert await stage() == 0
+    finally:
+        await registry.cleanup_session("live")
+    assert not live.exists()
 
 
 @pytest.mark.asyncio
