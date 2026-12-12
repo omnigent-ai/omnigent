@@ -856,8 +856,8 @@ def test_two_first_syncs_of_the_same_policies_both_succeed(
     with ThreadPoolExecutor(max_workers=2) as pool:
         changed = [future.result(timeout=60) for future in [pool.submit(sync), pool.submit(sync)]]
 
-    # Each sync wrote the rows or found them written; neither failed.
-    assert sorted(changed) in ([0, 2], [2, 2])
+    # One sync wrote the rows and the other found them written; neither failed.
+    assert sorted(changed) == [0, 2]
     assert sorted(policy.name for policy in store.list_for_session(session_id)) == [
         "ask",
         "no_deploy",
