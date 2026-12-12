@@ -49,6 +49,8 @@ from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import TYPE_CHECKING, Any
 
+from cachetools import LRUCache
+
 from omnigent.db.enum_codecs import SESSION_LIVE_STATUS
 from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.runtime import pending_elicitations
@@ -81,9 +83,8 @@ _scheduled_task_store: ScheduledTaskStore | None = None
 _executor: ThreadPoolExecutor | None = None
 # Last status seen per session, for dedupe — the value whose write was
 # enqueued, or (for an unencodable status) the value whose warning was
-# already logged, so repeats of either are suppressed. Unbounded like the
-# in-memory caches these writes mirror; entries live for the process.
-_last_status: WorkspaceScopedCache[str, str] = WorkspaceScopedCache()
+# already logged. Bounded LRU: an evicted entry only costs one repeat write.
+_last_status: WorkspaceScopedCache[str, str] = WorkspaceScopedCache(lambda: LRUCache(maxsize=4096))
 # Last count persisted per session, for dedupe.
 _last_pending: WorkspaceScopedCache[str, int] = WorkspaceScopedCache()
 # Children read before lowering a stored pending count; a full page leaves it as is.

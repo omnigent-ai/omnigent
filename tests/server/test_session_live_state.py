@@ -24,7 +24,9 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
+from cachetools import LRUCache
 
+from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.entities import FunctionCallData, MessageData, NewConversationItem, ResourceEventData
 from omnigent.runtime import pending_elicitations
 from omnigent.server import session_live_state
@@ -166,6 +168,20 @@ def test_persist_live_status_dedupes_transitions(recording_store: _RecordingStor
         ("conv_1", "idle"),
         ("conv_2", "idle"),
     ]
+
+
+def test_status_dedupe_cache_is_bounded(
+    recording_store: _RecordingStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Sessions beyond the cache size evict the oldest dedupe entry, not grow it."""
+    monkeypatch.setattr(
+        session_live_state, "_last_status", WorkspaceScopedCache(lambda: LRUCache(maxsize=2))
+    )
+    for conversation_id in ("conv_1", "conv_2", "conv_3"):
+        session_live_state.persist_live_status(conversation_id, "idle")
+    _wait_until(lambda: len(recording_store.status_writes) >= 3)
+    assert len(session_live_state._last_status) == 2
+    assert "conv_1" not in session_live_state._last_status
 
 
 def test_every_background_report_is_written_with_its_runner_and_time(
