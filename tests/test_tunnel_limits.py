@@ -107,13 +107,22 @@ def test_uvicorn_tunnel_kwargs_name_real_uvicorn_options() -> None:
         "ws_ping_interval": TUNNEL_KEEPALIVE_PING_INTERVAL_S,
         "ws_ping_timeout": TUNNEL_KEEPALIVE_PING_TIMEOUT_S,
         "timeout_keep_alive": 75,
+        "ws_per_message_deflate": True,
     }
     config = uvicorn.Config("omnigent.server.app:create_app", factory=True, **kwargs)
     assert config.ws_max_size == RUNNER_TUNNEL_MAX_MESSAGE_BYTES
     assert config.ws_ping_interval == TUNNEL_KEEPALIVE_PING_INTERVAL_S
     assert config.ws_ping_timeout == TUNNEL_KEEPALIVE_PING_TIMEOUT_S
+    assert config.ws_per_message_deflate is True
     # Equal idle deadlines can close a pooled connection while its next request starts.
     assert config.timeout_keep_alive > httpx.Limits().keepalive_expiry
+
+
+def test_uvicorn_tunnel_kwargs_can_turn_permessage_deflate_off() -> None:
+    """An embedder trading tunnel bandwidth for server CPU gets a config with deflate off."""
+    kwargs = uvicorn_tunnel_kwargs(ws_per_message_deflate=False)
+    config = uvicorn.Config("omnigent.server.app:create_app", factory=True, **kwargs)
+    assert config.ws_per_message_deflate is False
 
 
 def test_deprecated_runner_path_reexports_the_same_objects() -> None:

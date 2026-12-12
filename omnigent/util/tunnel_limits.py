@@ -80,9 +80,12 @@ class UvicornTunnelKwargs(TypedDict):
     ws_ping_interval: float
     ws_ping_timeout: float
     timeout_keep_alive: int
+    # Whether the server may negotiate permessage-deflate on its WebSockets.
+    # Matches uvicorn's own default so omitting the argument changes nothing.
+    ws_per_message_deflate: bool
 
 
-def uvicorn_tunnel_kwargs() -> UvicornTunnelKwargs:
+def uvicorn_tunnel_kwargs(*, ws_per_message_deflate: bool = True) -> UvicornTunnelKwargs:
     """
     Return the uvicorn settings a server needs to terminate omnigent tunnels.
 
@@ -96,9 +99,16 @@ def uvicorn_tunnel_kwargs() -> UvicornTunnelKwargs:
     only through its own click CLI, which these launchers bypass), so passing
     them in code is the only way to apply the budget.
 
+    ``ws_per_message_deflate`` defaults to uvicorn's own default (on). Turning it off
+    is a CPU lever: per-message DEFLATE cost ~40% of a saturated server process's CPU
+    under tunnel-heavy load (measured with a load test; py-spy showed 0% after the
+    switch). It trades tunnel bandwidth for server CPU, and uvicorn applies it to every
+    WebSocket route, not only the tunnels, so launchers should pass ``False`` only from
+    an explicit operator setting.
+
     :returns: Keyword arguments for ``uvicorn.run`` / ``uvicorn.Config``, e.g.
         ``{"ws_max_size": 104857600, "ws_ping_interval": 30.0,
-        "ws_ping_timeout": 90.0}``.
+        "ws_ping_timeout": 90.0, "ws_per_message_deflate": True}``.
     """
     return UvicornTunnelKwargs(
         ws_max_size=RUNNER_TUNNEL_MAX_MESSAGE_BYTES,
@@ -106,4 +116,5 @@ def uvicorn_tunnel_kwargs() -> UvicornTunnelKwargs:
         ws_ping_timeout=TUNNEL_KEEPALIVE_PING_TIMEOUT_S,
         # Outlast httpx's 5 s idle expiry so pooled requests do not race a server close.
         timeout_keep_alive=75,
+        ws_per_message_deflate=ws_per_message_deflate,
     )
