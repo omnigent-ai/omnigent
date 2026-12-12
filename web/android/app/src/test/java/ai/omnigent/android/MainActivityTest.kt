@@ -36,7 +36,12 @@ import org.robolectric.shadows.ShadowPopupMenu
 import org.robolectric.shadows.ShadowRestrictionsManager
 import java.net.URI
 import java.time.Duration
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executor
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35])
@@ -196,6 +201,151 @@ class MainActivityTest {
         webView.webViewClient.doUpdateVisitedHistory(webView, root, false)
 
         assertEquals(View.VISIBLE, activity.switchButton().visibility)
+    }
+
+    @Test
+    fun `eligible root recovery reloads the remembered non-root page once`() {
+        val activity = launch()
+        val webView = activity.webView()
+        val origin = "https://databricks.com"
+        val root = "$origin/?o=42"
+        val page = URI("$origin/omnigent?o=42")
+        val remembered = URI("$origin/omnigent/c/abc?o=42")
+        val configuration =
+            DatabricksOAuthConfiguration("client", URI("https://login.databricks.com/redirect"))
+        val scope = DatabricksCredentialScope.from(page, configuration)
+        val context = DatabricksWebContext(configuration, scope, page)
+        val session = DatabricksWebSession(page, emptyList(), setOf(origin), configuration, "42")
+        val tokens =
+            DatabricksOAuthTokens(
+                "access",
+                "refresh",
+                Long.MAX_VALUE,
+                DatabricksOAuthIssuer(URI("$origin/oidc")),
+            )
+        val store =
+            object : DatabricksCredentialStorage {
+                override fun load(scope: DatabricksCredentialScope) = tokens
+
+                override fun save(scope: DatabricksCredentialScope, tokens: DatabricksOAuthTokens) {
+                    error("Unexpected credential write")
+                }
+
+                override fun delete(scope: DatabricksCredentialScope) {
+                    error("Unexpected credential deletion")
+                }
+            }
+        val backend =
+            object : WebProfileBackend {
+                private var cookie: String? = null
+
+                override fun setAcceptCookie(accept: Boolean) = Unit
+
+                override fun removeAllCookies(callback: (Boolean) -> Unit) {
+                    cookie = null
+                    callback(true)
+                }
+
+                override fun setCookie(
+                    url: String,
+                    value: String,
+                    callback: (Boolean) -> Unit,
+                ) {
+                    cookie = value.substringBefore(';')
+                    callback(true)
+                }
+
+                override fun getCookie(url: String): String? = cookie
+
+                override fun flushCookies() = Unit
+
+                override fun clearWebStorage() = Unit
+            }
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val requestedPages = CopyOnWriteArrayList<URI>()
+        val cookie =
+            SessionCookie(
+                "DBAUTH",
+                "session",
+                "databricks.com",
+                "/",
+                true,
+                true,
+                true,
+                -1,
+                URI("$origin/auth/session/create"),
+                "DBAUTH=session; Path=/; Secure; HttpOnly",
+            )
+        val coordinator =
+            DatabricksWorkspaceCoordinator(
+                activity.applicationContext,
+                DatabricksTokenManager(store),
+                DatabricksSessionCreating { recovery, _ ->
+                    requestedPages.add(recovery.pageUri)
+                    entered.countDown()
+                    check(release.await(10, TimeUnit.SECONDS)) { "Recovery was not released" }
+                    DatabricksWebSession(
+                        recovery.pageUri,
+                        listOf(cookie),
+                        setOf(origin),
+                        configuration,
+                        "42",
+                    )
+                },
+                Executors.newSingleThreadExecutor(),
+            )
+        activity.setDeclared("pinnedOrigin", origin)
+        activity.setDeclared("workspaceContext", context)
+        activity.setDeclared("workspaceSession", session)
+        activity.setDeclared("workspaceProfile", DatabricksWebProfile(context.profileName, backend))
+        activity.setDeclared("workspaceCoordinator", coordinator)
+        activity.setDeclared("lastWorkspacePageUri", remembered)
+        val activityShadow = shadowOf(activity)
+        activityShadow.clearNextStartedActivities()
+
+        try {
+            webView.loadUrl(root)
+            webView.webViewClient.onPageStarted(webView, root, null)
+            webView.webViewClient.doUpdateVisitedHistory(webView, root, false)
+            shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(page.toString(), shadowOf(webView).lastLoadedUrl)
+
+            webView.loadUrl(root)
+            assertEquals(root, webView.url)
+            webView.webViewClient.onPageStarted(webView, root, null)
+            val attempt =
+                activity.declared<CompletableFuture<DatabricksWebSession>>("workspaceFuture")
+            webView.webViewClient.doUpdateVisitedHistory(webView, root, false)
+            webView.webViewClient.doUpdateVisitedHistory(webView, root, false)
+            val currentAttempt =
+                activity.declared<CompletableFuture<DatabricksWebSession>>("workspaceFuture")
+            assertSame(attempt, currentAttempt)
+            assertEquals(View.GONE, activity.switchButton().visibility)
+            assertNull(activityShadow.nextStartedActivity)
+            assertTrue(entered.await(5, TimeUnit.SECONDS))
+            assertEquals(listOf(remembered), requestedPages)
+
+            release.countDown()
+            for (attemptNumber in 0 until 1000) {
+                shadowOf(Looper.getMainLooper()).idle()
+                if (attempt.isCompletedExceptionally ||
+                    (attempt.isDone && shadowOf(webView).lastLoadedUrl == remembered.toString())
+                ) {
+                    break
+                }
+                Thread.sleep(5)
+            }
+            assertTrue(attempt.isDone)
+            assertEquals(remembered, attempt.get(1, TimeUnit.SECONDS).pageUri)
+            assertEquals(remembered.toString(), shadowOf(webView).lastLoadedUrl)
+            assertEquals(listOf(remembered), requestedPages)
+            assertNull(activityShadow.nextStartedActivity)
+            assertFalse(activity.isFinishing)
+        } finally {
+            release.countDown()
+            coordinator.shutdown()
+        }
     }
 
     @Test

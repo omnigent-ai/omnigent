@@ -700,6 +700,7 @@ class MainActivity : AppCompatActivity() {
         val context = workspaceContext ?: return
         val profile = workspaceProfile ?: return
         val session = workspaceSession ?: return
+        // The fallback is the last remembered non-root page, not necessarily the latest route.
         val page =
             runCatching {
                 webView.url

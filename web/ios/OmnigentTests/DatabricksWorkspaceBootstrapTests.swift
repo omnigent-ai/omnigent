@@ -709,6 +709,20 @@ final class DatabricksLifecycleTests: XCTestCase {
     h.view.requests.append(URLRequest(url: deepLink))
     h.coordinator.webView(h.view, didCommit: nil)
 
+    // A root observed while loading must not bounce if the page moves away before finish.
+    h.view.simulatedIsLoading = true
+    h.view.requests.append(URLRequest(url: root))
+    h.coordinator.workspaceURLDidChange(in: h.view)
+    h.view.requests.append(URLRequest(url: deepLink))
+    h.view.simulatedIsLoading = false
+    let requestCount = h.view.requests.count
+    h.coordinator.webView(h.view, didFinish: nil)
+    let queueDrained = expectation(description: "posted navigation work drained")
+    DispatchQueue.main.async { queueDrained.fulfill() }
+    await fulfillment(of: [queueDrained], timeout: 2)
+    XCTAssertEqual(h.view.requests.count, requestCount)
+    XCTAssertEqual(h.view.requests.last?.url, deepLink)
+
     let bounced = expectation(description: "deferred root bounce")
     h.view.onLoad = { bounced.fulfill() }
     h.view.requests.append(URLRequest(url: root))
@@ -729,28 +743,6 @@ final class DatabricksLifecycleTests: XCTestCase {
     h.view.requests.append(URLRequest(url: root))
     h.coordinator.webView(h.view, didCommit: nil)
     XCTAssertEqual(recoveryURLs, [deepLink])
-    h.coordinator.detach()
-    h.view.removeFromSuperview()
-    await h.coordinator.websiteDataStore.removeData(
-      ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), modifiedSince: .distantPast)
-  }
-
-  func testCoordinatorRechecksDeferredRootAgainstCurrentURL() async throws {
-    let h = try await coordinatorFixture(
-      recover: { _ in XCTFail("Unexpected recovery") },
-      failure: { _ in XCTFail("Unexpected failure") })
-    let root = URL(string: h.context.scope.workspaceOrigin.absoluteString + "/?o=123")!
-    h.view.simulatedIsLoading = true
-    h.view.requests.append(URLRequest(url: root))
-    h.coordinator.workspaceURLDidChange(in: h.view)
-    h.view.requests.append(URLRequest(url: h.context.pageURL))
-    h.view.simulatedIsLoading = false
-    let requestCount = h.view.requests.count
-    h.coordinator.webView(h.view, didFinish: nil)
-    let queueDrained = expectation(description: "posted navigation work drained")
-    DispatchQueue.main.async { queueDrained.fulfill() }
-    await fulfillment(of: [queueDrained], timeout: 2)
-    XCTAssertEqual(h.view.requests.count, requestCount)
     h.coordinator.detach()
     h.view.removeFromSuperview()
     await h.coordinator.websiteDataStore.removeData(
