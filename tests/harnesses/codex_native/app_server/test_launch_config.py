@@ -994,6 +994,39 @@ async def test_start_without_catalog_snapshot_checks_the_live_models(
         await server.close()
 
 
+@pytest.mark.parametrize("setting", ["model", "model_reasoning_effort"])
+@pytest.mark.parametrize(
+    "original",
+    [
+        '  model = "old"\n  model_reasoning_effort = "medium"\n',
+        '\'model\' = "old"\n"model_reasoning_effort" = "medium"\n',
+        'values = [\n["nested-array"]\n]\nmodel = "old"\nmodel_reasoning_effort = "medium"\n',
+        "developer_instructions = '''\nmodel = \"instruction\"\n"
+        "model_reasoning_effort = \"instruction\"\n'''\n"
+        'model = "old"\nmodel_reasoning_effort = "medium"\n',
+        '  [profiles.default]\nmodel = "profile"\nmodel_reasoning_effort = "low"\n',
+    ],
+    ids=["indented", "quoted", "nested-array", "multiline-string", "indented-table"],
+)
+def test_startup_pins_preserve_valid_toml(tmp_path: Path, setting: str, original: str) -> None:
+    from omnigent.harnesses.codex_native.app_server import (
+        _pin_codex_config_effort,
+        _pin_codex_config_model,
+    )
+
+    config = tmp_path / "config.toml"
+    config.write_text(original, encoding="utf-8")
+    expected = tomllib.loads(original)
+    if setting == "model":
+        expected[setting] = "gpt-5.6-sol"
+        _pin_codex_config_model(tmp_path, "gpt-5.6-sol")
+    else:
+        expected[setting] = "high"
+        _pin_codex_config_effort(tmp_path, "high", None)
+
+    assert tomllib.loads(config.read_text(encoding="utf-8")) == expected
+
+
 class TestPinCodexConfigModel:
     """_pin_codex_config_model seeds the per-session config.toml model."""
 
