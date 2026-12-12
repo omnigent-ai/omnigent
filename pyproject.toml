@@ -168,6 +168,7 @@ all = [
     "opentelemetry-exporter-otlp-proto-http>=1.20,<2",
     "opentelemetry-instrumentation-fastapi>=0,<1",
     "opentelemetry-instrumentation-httpx>=0,<1",
+    "opentelemetry-instrumentation-logging>=0.61b0,<1",
     "opentelemetry-instrumentation-sqlalchemy>=0,<1",
 ]
 # From omnigent.
@@ -250,6 +251,7 @@ tracing = [
     "opentelemetry-exporter-otlp-proto-http>=1.20,<2",
     "opentelemetry-instrumentation-fastapi>=0,<1",
     "opentelemetry-instrumentation-httpx>=0,<1",
+    "opentelemetry-instrumentation-logging>=0.61b0,<1",
     "opentelemetry-instrumentation-sqlalchemy>=0,<1",
 ]
 agents-sdk = [

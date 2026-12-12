@@ -15,12 +15,8 @@ from collections.abc import Iterator
 
 import pytest
 from opentelemetry import trace as otel_trace
-from opentelemetry._logs import set_logger_provider
-from opentelemetry.sdk._logs import LoggerProvider, LoggingHandler
-from opentelemetry.sdk._logs.export import (
-    InMemoryLogRecordExporter,
-    SimpleLogRecordProcessor,
-)
+from opentelemetry.instrumentation.logging.handler import LoggingHandler
+from opentelemetry.sdk._logs.export import InMemoryLogRecordExporter
 from opentelemetry.sdk.trace import TracerProvider
 
 from omnigent.runtime import telemetry
@@ -87,6 +83,14 @@ def reset_log_state(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     monkeypatch.setattr(telemetry, "_logs_initialized", False)
 
 
+@pytest.fixture
+def log_exporter(monkeypatch: pytest.MonkeyPatch) -> InMemoryLogRecordExporter:
+    """Keep log export in memory while exercising the real bridge setup."""
+    exporter = InMemoryLogRecordExporter()
+    monkeypatch.setattr(telemetry, "_create_otlp_log_exporter", lambda: exporter)
+    return exporter
+
+
 # ── _logs_exporter_name ─────────────────────────────────
 
 
@@ -137,6 +141,7 @@ def test_logs_exporter_name_explicit_none_wins(
 def test_init_otel_logs_attaches_handler_with_endpoint(
     monkeypatch: pytest.MonkeyPatch,
     reset_log_state: None,
+    log_exporter: InMemoryLogRecordExporter,
 ) -> None:
     """
     With an OTLP endpoint set, ``_init_otel_logs`` installs a
@@ -189,6 +194,7 @@ def test_init_otel_logs_noop_without_endpoint(
 def test_init_otel_logs_idempotent_via_init(
     monkeypatch: pytest.MonkeyPatch,
     reset_log_state: None,
+    log_exporter: InMemoryLogRecordExporter,
 ) -> None:
     """
     Calling :func:`telemetry.init` twice does not stack a second
@@ -200,6 +206,8 @@ def test_init_otel_logs_idempotent_via_init(
     monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://localhost:4317")
     monkeypatch.delenv("OTEL_LOGS_EXPORTER", raising=False)
     monkeypatch.setenv("OTEL_METRICS_EXPORTER", "none")
+    # Trace export is independent of the log bridge under test.
+    monkeypatch.setattr(telemetry, "_init_otel_traces", lambda _endpoint: None)
     monkeypatch.setattr(telemetry, "_initialized", False)
     monkeypatch.setattr(telemetry, "_metrics_initialized", False)
 
@@ -226,6 +234,7 @@ def test_init_otel_logs_idempotent_via_init(
 def test_log_emitted_in_span_carries_trace_and_span_ids(
     monkeypatch: pytest.MonkeyPatch,
     reset_log_state: None,
+    log_exporter: InMemoryLogRecordExporter,
 ) -> None:
     """
     A log record emitted inside an active span carries the span's
@@ -240,18 +249,13 @@ def test_log_emitted_in_span_carries_trace_and_span_ids(
     """
     # Fresh OTel tracer provider so we control the trace context.
     tracer_provider = TracerProvider()
-    otel_trace._TRACER_PROVIDER = tracer_provider  # type: ignore[attr-defined]
-    otel_trace._TRACER_PROVIDER_SET_ONCE._done = True  # type: ignore[attr-defined]
+    monkeypatch.setattr(otel_trace, "_TRACER_PROVIDER", tracer_provider)
+    monkeypatch.setattr(otel_trace._TRACER_PROVIDER_SET_ONCE, "_done", True)
 
-    log_exporter = InMemoryLogRecordExporter()
-    log_provider = LoggerProvider()
-    log_provider.add_log_record_processor(SimpleLogRecordProcessor(log_exporter))
-    set_logger_provider(log_provider)
-
-    handler = LoggingHandler(logger_provider=log_provider, level=logging.DEBUG)
-    handler.set_name(_BRIDGE_NAME)
+    monkeypatch.setenv("OTEL_LOGS_EXPORTER", "otlp")
+    telemetry._init_otel_logs()
     root_logger = logging.getLogger()
-    root_logger.addHandler(handler)
+    handler = next(h for h in root_logger.handlers if h.get_name() == _BRIDGE_NAME)
     previous_level = root_logger.level
     root_logger.setLevel(logging.DEBUG)
 
@@ -263,6 +267,8 @@ def test_log_emitted_in_span_carries_trace_and_span_ids(
             logging.getLogger("omnigent.test").info("hello from inside the span")
     finally:
         root_logger.setLevel(previous_level)
+        handler.flush()
+        tracer_provider.shutdown()
 
     records = log_exporter.get_finished_logs()
     matched = [
