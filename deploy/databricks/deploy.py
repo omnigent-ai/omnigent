@@ -31,6 +31,7 @@ import shutil
 import subprocess
 import sys
 import time
+import types
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
@@ -453,6 +454,7 @@ def _stage_web_ui(skip_web_ui: bool) -> list[Path]:
         _log(f"no externalized SPA at {source.relative_to(_repo_root())}; skipping web UI staging")
         return []
 
+    _assert_web_ui_archive_fits_the_app(source)
     parts: list[Path] = []
     with source.open("rb") as archive:
         while chunk := archive.read(_WEB_UI_ARCHIVE_PART_BYTES):
@@ -464,6 +466,25 @@ def _stage_web_ui(skip_web_ui: bool) -> list[Path]:
         f"part(s) in {src.relative_to(_repo_root())}"
     )
     return parts
+
+
+def _assert_web_ui_archive_fits_the_app(source: Path) -> None:
+    """Fail before staging an SPA archive the app would refuse at startup.
+
+    The limits come from ``src/web_ui_archive.py``, the module the app uses.
+    """
+    # Executed from source, not imported, so no bytecode cache lands in the app source.
+    module_path = _src_dir() / "web_ui_archive.py"
+    limits = types.ModuleType("_deploy_web_ui_archive")
+    exec(compile(module_path.read_text(), str(module_path), "exec"), limits.__dict__)
+    size = source.stat().st_size
+    parts = -(-size // _WEB_UI_ARCHIVE_PART_BYTES)
+    if size > limits.MAX_COMPRESSED_BYTES or parts > limits.MAX_ARCHIVE_PARTS:
+        raise SystemExit(
+            f"SPA archive {source.name} ({size / 1024 / 1024:.2f} MB, {parts} parts) is "
+            f"over the app's limit of {limits.MAX_COMPRESSED_BYTES / 1024 / 1024:.0f} MB "
+            f"or {limits.MAX_ARCHIVE_PARTS} parts; the app would fall back to its packaged UI"
+        )
 
 
 def _assert_app_files_under_limit() -> None:

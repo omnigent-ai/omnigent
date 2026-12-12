@@ -170,6 +170,8 @@ def _load_deploy_module_at(root: Path, monkeypatch: pytest.MonkeyPatch) -> Modul
     (deploy_dir / "src").mkdir(parents=True)
     deploy_copy = deploy_dir / "deploy.py"
     deploy_copy.write_text(_DEPLOY_PY.read_text())
+    # Staging reads the app's archive limits from its own module.
+    shutil.copy2(_DEPLOY_DIR / "src" / "web_ui_archive.py", deploy_dir / "src")
     name = f"_databricks_deploy_layout_{root.name}"
     spec = importlib.util.spec_from_file_location(name, deploy_copy)
     assert spec and spec.loader
@@ -268,36 +270,54 @@ def test_app_extractor_refuses_a_stream_whose_crc_does_not_match(tmp_path: Path)
     assert list(destination.iterdir()) == []
 
 
-@pytest.mark.parametrize("limit", ["bytes", "parts"])
-def test_app_extractor_bounds_the_joined_parts_before_copying_them_all(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limit: str
-) -> None:
+def test_app_extractor_refuses_more_parts_than_it_joins(tmp_path: Path) -> None:
     extractor, module = _load_archive_extractor()
-    parts = _write_byte_slices_of_one_archive(tmp_path)
-    if limit == "bytes":
-        monkeypatch.setattr(module, "MAX_COMPRESSED_BYTES", parts[0].stat().st_size)
-    else:
-        monkeypatch.setattr(module, "MAX_ARCHIVE_PARTS", len(parts) - 1)
+    for index in range(module.MAX_ARCHIVE_PARTS + 1):
+        (tmp_path / f"web-ui.tar.gz.part-{index:03d}").write_bytes(b"p")
     destination = tmp_path / "extracted"
     destination.mkdir()
 
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="too many parts"):
         extractor(module.find_web_ui_archive_parts(tmp_path), destination)
     assert list(destination.iterdir()) == []
 
 
-def test_app_prefers_archive_parts_over_an_unsplit_archive(tmp_path: Path) -> None:
-    _, module = _load_archive_extractor()
-    assert module.find_web_ui_archive_parts(tmp_path) == []
-    (tmp_path / "web-ui.tar.gz").write_bytes(b"stale")
-    assert module.find_web_ui_archive_parts(tmp_path) == [tmp_path / "web-ui.tar.gz"]
-    for index in (1, 0):
-        (tmp_path / f"web-ui.tar.gz.part-{index:03d}").write_bytes(b"part")
+def test_app_extractor_stops_copying_past_the_compressed_size_limit(tmp_path: Path) -> None:
+    extractor, module = _load_archive_extractor()
+    part = tmp_path / "web-ui.tar.gz.part-000"
+    with part.open("wb") as handle:  # Sparse, so no large payload is built in memory.
+        handle.truncate(module.MAX_COMPRESSED_BYTES + 1)
+    destination = tmp_path / "extracted"
+    destination.mkdir()
 
-    assert module.find_web_ui_archive_parts(tmp_path) == [
-        tmp_path / "web-ui.tar.gz.part-000",
-        tmp_path / "web-ui.tar.gz.part-001",
-    ]
+    with pytest.raises(ValueError, match="compressed size limit"):
+        extractor([part], destination)
+    assert list(destination.iterdir()) == []
+
+
+def test_app_extractor_refuses_a_stream_that_expands_past_the_tar_it_holds(
+    tmp_path: Path,
+) -> None:
+    """tarfile stops at the end-of-archive blocks; the stream check reads on to its end."""
+    extractor, module = _load_archive_extractor()
+    small = io.BytesIO()
+    with tarfile.open(fileobj=small, mode="w") as tar:
+        info = tarfile.TarInfo("index.html")
+        info.size = 2
+        tar.addfile(info, io.BytesIO(b"ok"))
+    archive = tmp_path / "web-ui.tar.gz"
+    with gzip.GzipFile(archive, "wb", compresslevel=1) as stream:
+        stream.write(small.getvalue())
+        zeros = b"\0" * (1024 * 1024)
+        for _ in range(module._MAX_TAR_STREAM_BYTES // len(zeros) + 2):
+            stream.write(zeros)
+    assert archive.stat().st_size < module.MAX_COMPRESSED_BYTES
+    destination = tmp_path / "extracted"
+    destination.mkdir()
+
+    with pytest.raises(ValueError, match="expands beyond"):
+        extractor([archive], destination)
+    assert list(destination.iterdir()) == []
 
 
 def test_app_extractor_rejects_oversize_expansion_before_writing(tmp_path: Path) -> None:
@@ -582,7 +602,9 @@ def test_stage_web_ui_replaces_a_stale_loose_copy(
 
     assert staged == [src / "web-ui.tar.gz.part-000"]
     assert not (src / "web-ui").exists()
-    assert sorted(path.name for path in src.iterdir()) == ["web-ui.tar.gz.part-000"]
+    assert sorted(path.name for path in src.glob("web-ui*")) == ["web-ui.tar.gz.part-000"]
+    # Reading the app's limits must not leave a bytecode cache in the upload.
+    assert not (src / "__pycache__").exists()
     assert (src / "web-ui.tar.gz.part-000").read_bytes() == archive.read_bytes()
 
 
@@ -602,7 +624,7 @@ def test_stage_web_ui_skip_web_ui_clears_assets(
     assert deploy_mod._dist_web_ui_archive() == tmp_path / "dist" / "web-ui.tar.gz"
     assert deploy_mod._stage_web_ui(skip_web_ui=True) == []
 
-    assert not any(src.iterdir())
+    assert not any(src.glob("web-ui*"))
 
 
 def test_stage_web_ui_requires_a_build(
@@ -615,6 +637,22 @@ def test_stage_web_ui_requires_a_build(
     monkeypatch.setattr(deploy_mod, "_src_dir", lambda: src)
 
     assert deploy_mod._stage_web_ui(skip_web_ui=False) == []
+
+
+def test_staging_refuses_an_archive_the_app_would_not_extract(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    deploy_mod = _load_deploy_module_at(tmp_path, monkeypatch)
+    _, module = _load_archive_extractor()
+    dist = tmp_path / "dist"
+    dist.mkdir()
+    with (dist / "web-ui.tar.gz").open("wb") as handle:  # Sparse, past the app's limit.
+        handle.truncate(module.MAX_COMPRESSED_BYTES + 1)
+    src = tmp_path / "deploy" / "databricks" / "src"
+
+    with pytest.raises(SystemExit, match="over the app's limit"):
+        deploy_mod._stage_web_ui(skip_web_ui=False)
+    assert not list(src.glob("web-ui.tar.gz.part-*"))
 
 
 def test_oversize_archive_is_staged_in_parts_the_app_reassembles(
@@ -637,12 +675,17 @@ def test_oversize_archive_is_staged_in_parts_the_app_reassembles(
     assert all(part.stat().st_size <= deploy_mod._WEB_UI_ARCHIVE_PART_BYTES for part in staged)
     assert b"".join(part.read_bytes() for part in staged) == archive.read_bytes()
     extractor, module = _load_archive_extractor()
+    # A different, valid unsplit archive left beside the parts must not win.
+    other = tmp_path / "other"
+    other.mkdir()
+    shutil.move(_make_spa_archive(other, asset=b"stale"), src / "web-ui.tar.gz")
     assert module.find_web_ui_archive_parts(src) == staged
     destination = tmp_path / "extracted"
     destination.mkdir()
-    extractor(staged, destination)
+    extractor(module.find_web_ui_archive_parts(src), destination)
     assert (destination / "assets" / "index-abc123.js").read_bytes() == asset
     assert (destination / "index.html").is_file()
+    (src / "web-ui.tar.gz").unlink()
 
     # The cap still rejects any other oversize source file.
     (src / "oversize.whl").write_bytes(b"w" * (deploy_mod._WORKSPACE_FILE_LIMIT_BYTES + 1))
