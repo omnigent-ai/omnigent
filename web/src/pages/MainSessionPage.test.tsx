@@ -2,7 +2,7 @@
 // session would, and recovers when naming it is refused or fails.
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { MemoryRouter } from "react-router-dom";
+import { Link, MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -112,7 +112,9 @@ function renderPage(
         info={{ ...FALLBACK_SERVER_INFO, ...info, features: { main_session: true } }}
       >
         <TooltipProvider>
-          <MemoryRouter>
+          <MemoryRouter initialEntries={["/main"]}>
+            {/* The sidebar logo, which goes to this same page. */}
+            <Link to="/main">Main logo</Link>
             <MainSessionPage />
           </MemoryRouter>
         </TooltipProvider>
@@ -175,6 +177,21 @@ describe("MainSessionPage", () => {
 
     expect(await screen.findByRole("alert")).toHaveTextContent("Couldn’t load your Main session");
     expect(navigate).not.toHaveBeenCalled();
+  });
+
+  it("reads Main again when the logo opens this page while it already shows setup", async () => {
+    const server = newServer();
+    renderPage();
+    await screen.findByTestId("main-session-setup");
+
+    // Another device made a Main session; the logo is clicked on this page.
+    server.mainSessionId = "conv_elsewhere";
+    fireEvent.click(screen.getByRole("link", { name: "Main logo" }));
+
+    await waitFor(() =>
+      expect(navigate).toHaveBeenCalledWith("/c/conv_elsewhere", { replace: true }),
+    );
+    expect(createSession).not.toHaveBeenCalled();
   });
 
   it("starts as New session would, with the agent and host it last used", async () => {

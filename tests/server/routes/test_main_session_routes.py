@@ -154,6 +154,9 @@ async def test_each_user_has_one_main_session_until_they_archive_it(
         replaced = await client.put(ROUTE, headers=_as(ALICE), json={"session_id": second})
         assert replaced.status_code == 200
         assert (await _state(client, ALICE))["session_id"] == second
+        # Unarchiving the former Main after another was chosen doesn't take the slot back.
+        server.conversations.update_conversation(first, archived=False)
+        assert (await _state(client, ALICE))["session_id"] == second
         # Deleting it frees the slot too.
         deleted = await client.delete(f"/v1/sessions/{second}", headers=_as(ALICE))
         assert deleted.status_code in (200, 204), deleted.text
