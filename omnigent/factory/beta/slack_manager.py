@@ -247,7 +247,9 @@ def manager_state(
     return "active"
 
 
-STARTING_REASON = "Starting the Slack manager… Retrying at the next check if it fails."
+STARTING_REASON = (
+    "Starting the Slack manager… If a start fails, it retries in about 2 minutes, up to 3 times."
+)
 START_FAILURE_FIELD = "manager_start_failure"
 
 
@@ -289,6 +291,8 @@ def _manager_sharing_problem(factory: FactoryRuntime, task: ScheduledTask) -> st
 def _binding_problem(
     factory: FactoryRuntime, task: ScheduledTask, payload: dict[str, Any], target: tuple[str, str]
 ) -> str | None:
+    if payload.get("manager_candidate_task_id") == task.id:
+        return _candidate_problem(factory, task, payload, target)
     if payload.get("manager_task_id") != task.id:
         return "This watcher is no longer current; polling is stopped."
     if payload.get("desired_state", "active") != "active":
@@ -311,6 +315,20 @@ def _binding_problem(
 
 # The binding marks the one watcher whose first start creates its session on its first fire.
 INITIALIZING_FIELD = "manager_initializing"
+
+
+def _candidate_problem(
+    factory: FactoryRuntime, task: ScheduledTask, payload: dict[str, Any], target: tuple[str, str]
+) -> str | None:
+    """A Repair replacement starts only while the flag is on and its link still wants it."""
+    lazy_start = factory.slack_manager_lazy_start
+    if lazy_start is None or not lazy_start():
+        return "Slack manager lazy start is off; the replacement was removed."
+    if payload.get("desired_state", "active") != "active":
+        return "This Slack link is paused in Connections."
+    if not matches(task, target[0], {**payload, "id": target[1]}):
+        return "Use Connections to repair this Slack watcher."
+    return _manager_sharing_problem(factory, task)
 
 
 def _first_start_refusal(factory: FactoryRuntime, task: ScheduledTask) -> str | None:
@@ -377,6 +395,8 @@ def pause_unbound_manager(
         binding = factory.beta.get_doc_after_gate(project_id, BINDING_KIND, binding_id)
         if loaded is not None and binding is not None:
             loaded["binding"] = binding.payload
+        if binding is not None and binding.payload.get("manager_candidate_task_id") == task.id:
+            return _candidate_preflight(factory, task, target, binding.payload)
 
         if binding is not None and binding.payload.get("v") == 1:
             generated = (
@@ -425,6 +445,25 @@ def pause_unbound_manager(
 
     _pause_unbound_task(tasks, task, target)
     return reason
+
+
+def _candidate_preflight(
+    factory: FactoryRuntime, task: ScheduledTask, target: tuple[str, str], payload: dict[str, Any]
+) -> str | None:
+    """Hold a replacement's start during a link change; remove one its link no longer wants."""
+    if payload.get("manager_operation") is not None:
+        return "The Slack link is being changed; polling is held."
+    problem = _binding_problem(factory, task, payload, target)
+    if problem is None:
+        return None
+    try:
+        with manager_operation(factory.beta, target[0], target[1], deleting=True):
+            _discard_candidate(factory, target[0], target[1], task.id, None)
+    except OmnigentError as error:
+        if error.code != ErrorCode.CONFLICT:
+            raise
+        return "The Slack link is being changed; polling is held."
+    return problem
 
 
 def _pause_unbound_task(
@@ -1191,11 +1230,15 @@ def repair_manager_lazily(
         candidate_id = tasks.allocate_scheduled_task_id(
             user_id=scheduled_task_owner_id(project.user_id), name="Slack watcher"
         )
+        sandbox = placement.execution_target == "managed_sandbox"
         if not factory.beta.update_claim_metadata(
             project.id,
             BINDING_KIND,
             binding_id,
-            {"manager_candidate_task_id": candidate_id},
+            {
+                "manager_candidate_task_id": candidate_id,
+                **({INITIALIZING_FIELD: candidate_id} if sandbox else {}),
+            },
             claim_kind=CLAIM_KIND,
             expected_metadata={
                 "manager_task_id": previous_id,
@@ -1220,10 +1263,20 @@ def repair_manager_lazily(
                 "UTC",
                 session_mode="continue",
                 kind="automation",
-                state="paused",
+                state="active" if sandbox else "paused",
                 host_id=placement.host_id,
                 execution_target=placement.execution_target,
             )
+            if sandbox:
+                # No session is prepared here: the replacement's own fire attaches its sandbox.
+                return _link_json(
+                    binding_id,
+                    {
+                        **payload,
+                        "manager_candidate_task_id": candidate_id,
+                        INITIALIZING_FIELD: candidate_id,
+                    },
+                )
             # Preparation attaches the session and host without sending the prompt.
             prepared_session = _prepare_manager_session(factory, created, target)
             attached = tasks.update(
@@ -1238,50 +1291,16 @@ def repair_manager_lazily(
             _require_repair_operation(
                 factory, project.id, binding_id, payload["manager_operation"]
             )
-            current = factory.beta.get_doc(project.id, BINDING_KIND, binding_id)
-            if current is None:
-                raise OmnigentError(
-                    "The Slack link changed; retry repair", code=ErrorCode.CONFLICT
-                )
-            desired_now = current.payload.get("desired_state")
-            swap: dict[str, Any] = {
-                "manager_task_id": candidate_id,
-                "created_manager_task_id": candidate_id,
-                "manager_candidate_task_id": None,
-                PENDING_MANAGER_RETIREMENT: (
-                    pending_manager_retirement(previous_id)
-                    if previous_id is not None and generated
-                    else None
-                ),
-            }
-            if desired_now is None:
-                swap["desired_state"] = (
-                    "paused" if previous is not None and previous.state == "paused" else "active"
-                )
-            checkpoint = carried_checkpoint(
-                factory, previous, current.payload.get(CHECKPOINT_FIELD), datetime.now(UTC)
-            )
-            carried = checkpoint
-            if checkpoint is not None:
-                swap[CHECKPOINT_FIELD] = checkpoint
-                swap[CHECKPOINT_TASK_FIELD] = candidate_id
-            if not factory.beta.update_claim_metadata(
+            swap, carried = _swap_in_candidate(
+                factory,
                 project.id,
-                BINDING_KIND,
                 binding_id,
-                swap,
-                claim_kind=CLAIM_KIND,
-                expected_metadata={
-                    "manager_task_id": previous_id,
-                    "manager_candidate_task_id": candidate_id,
-                    "manager_operation": payload["manager_operation"],
-                    "desired_state": desired_now,
-                    PENDING_MANAGER_RETIREMENT: None,
-                },
-            ):
-                raise OmnigentError(
-                    "The Slack link changed; retry repair", code=ErrorCode.CONFLICT
-                )
+                candidate_id,
+                previous_id=previous_id,
+                previous=previous,
+                generated=generated,
+                operation=payload["manager_operation"],
+            )
             swapped = True
             cleanup_pending_manager(
                 factory, project.id, binding_id, {**payload, **swap}, actor=project.user_id
@@ -1298,6 +1317,160 @@ def repair_manager_lazily(
     if carried is not None:
         result["manager_residual"] = CHECKPOINT_RESIDUAL
     return result
+
+
+def _swap_in_candidate(
+    factory: FactoryRuntime,
+    project_id: str,
+    binding_id: str,
+    candidate_id: str,
+    *,
+    previous_id: str | None,
+    previous: ScheduledTask | None,
+    generated: bool,
+    operation: Any,
+    validated: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], str | None]:
+    """Binding-first swap: one CAS makes the replacement current, or raises a conflict.
+
+    *operation* is the held Repair marker, or ``None`` when the replacement's own fire swaps.
+    *validated* is the binding the caller checked; its desired state is the CAS expectation.
+    Returns the swap fields and the checkpoint carried into the replacement, if any.
+    """
+    current = factory.beta.get_doc(project_id, BINDING_KIND, binding_id)
+    if current is None:
+        raise OmnigentError("The Slack link changed; retry repair", code=ErrorCode.CONFLICT)
+    desired_now = (validated or current.payload).get("desired_state")
+    swap: dict[str, Any] = {
+        "manager_task_id": candidate_id,
+        "created_manager_task_id": candidate_id,
+        "manager_candidate_task_id": None,
+        INITIALIZING_FIELD: None,
+        PENDING_MANAGER_RETIREMENT: (
+            pending_manager_retirement(previous_id)
+            if previous_id is not None and generated
+            else None
+        ),
+    }
+    if desired_now is None:
+        swap["desired_state"] = (
+            "paused" if previous is not None and previous.state == "paused" else "active"
+        )
+    checkpoint = carried_checkpoint(
+        factory, previous, current.payload.get(CHECKPOINT_FIELD), datetime.now(UTC)
+    )
+    if checkpoint is not None:
+        swap[CHECKPOINT_FIELD] = checkpoint
+        swap[CHECKPOINT_TASK_FIELD] = candidate_id
+    if not factory.beta.update_claim_metadata(
+        project_id,
+        BINDING_KIND,
+        binding_id,
+        swap,
+        claim_kind=CLAIM_KIND,
+        expected_metadata={
+            "manager_task_id": previous_id,
+            "manager_candidate_task_id": candidate_id,
+            "manager_operation": operation,
+            "desired_state": desired_now,
+            PENDING_MANAGER_RETIREMENT: None,
+        },
+    ):
+        raise OmnigentError("The Slack link changed; retry repair", code=ErrorCode.CONFLICT)
+    return swap, checkpoint
+
+
+def adopt_candidate(
+    factory: FactoryRuntime, project_id: str, binding_id: str, candidate_id: str
+) -> bool:
+    """Swap a replacement in once its own start has bound its sandbox; a lost swap removes it.
+
+    Refused while a link change holds the operation, while the link is paused, or once the
+    binding no longer names this replacement. The old watcher keeps the link until the swap.
+    """
+    tasks = factory.slack_manager_tasks()
+    doc = factory.beta.get_doc(project_id, BINDING_KIND, binding_id)
+    payload = doc.payload if doc is not None and doc.payload.get("v") == 1 else {}
+    previous_id: str | None = payload.get("manager_task_id")
+    previous = tasks.get(previous_id) if tasks is not None and previous_id else None
+    candidate = tasks.get(candidate_id) if tasks is not None else None
+    ids = {"binding_id": binding_id, "candidate_task_id": candidate_id}
+    try:
+        lazy_start = factory.slack_manager_lazy_start
+        if (
+            candidate is None
+            or lazy_start is None
+            or not lazy_start()
+            or payload.get("manager_candidate_task_id") != candidate_id
+            or payload.get("manager_operation") is not None
+            or payload.get("desired_state", "active") != "active"
+        ):
+            raise OmnigentError("The Slack link changed; retry", code=ErrorCode.CONFLICT)
+        swap, _carried = _swap_in_candidate(
+            factory,
+            project_id,
+            binding_id,
+            candidate_id,
+            previous_id=previous_id,
+            previous=previous,
+            generated=previous_id is not None
+            and payload.get("created_manager_task_id") == previous_id,
+            operation=None,
+            validated=payload,
+        )
+    except Exception:
+        _logger.warning("Slack manager replacement was not swapped in: %s", ids, exc_info=True)
+        _discard_candidate(factory, project_id, binding_id, candidate_id, None)
+        return False
+    # The replaced watcher's sandbox goes first; its record is removed by the retirement below.
+    if previous is not None:
+        _best_effort(
+            "tear down the replaced sandbox",
+            ids,
+            lambda: teardown_automation_sandbox(factory, previous),
+        )
+    cleanup_pending_manager(
+        factory, project_id, binding_id, {**payload, **swap}, actor=candidate.user_id
+    )
+    return True
+
+
+def give_up_candidate(
+    factory: FactoryRuntime, project_id: str, binding_id: str, candidate_id: str, reason: str
+) -> bool:
+    """Remove a replacement whose first start used up its attempts; ``False`` if it is not one."""
+    doc = factory.beta.get_doc(project_id, BINDING_KIND, binding_id)
+    if doc is None or doc.payload.get("manager_candidate_task_id") != candidate_id:
+        return False
+    try:
+        with manager_operation(factory.beta, project_id, binding_id, deleting=True):
+            _discard_candidate(factory, project_id, binding_id, candidate_id, None)
+    except OmnigentError as error:
+        if error.code != ErrorCode.CONFLICT:
+            raise
+        return False
+    record(
+        factory.beta,
+        project_id,
+        "manager_start_failed",
+        binding_id=binding_id,
+        manager_task_id=candidate_id,
+        reason=reason,
+    )
+    return True
+
+
+def teardown_automation_sandbox(factory: FactoryRuntime, task: ScheduledTask) -> None:
+    """Terminate the sandbox under a watcher's own automation host; another host is refused."""
+    teardown = factory.slack_manager_teardown
+    if teardown is None:
+        raise OmnigentError("Slack manager cleanup is unavailable; retry", code=ErrorCode.CONFLICT)
+    try:
+        teardown(task)
+    except Exception as error:
+        raise OmnigentError(
+            "Could not stop the Slack manager's sandbox; retry", code=ErrorCode.CONFLICT
+        ) from error
 
 
 def retire_candidate(
@@ -1327,6 +1500,10 @@ def retire_candidate(
     if candidate is not None and (factory_target(candidate.prompt) != target or referenced):
         _logger.warning("Slack manager candidate is no longer a replacement; kept: %s", ids)
         return "released"
+    teardown = factory.slack_manager_teardown
+    if candidate is not None and teardown is not None:
+        if not _best_effort("tear down the sandbox", ids, lambda: teardown(candidate)):
+            return "failed"
     outcome = "removed"
     if prepared_session is not None:
         if not _best_effort("discard the session", ids, prepared_session.discard):
@@ -1380,7 +1557,7 @@ def _discard_candidate(
             project_id,
             BINDING_KIND,
             binding_id,
-            {"manager_candidate_task_id": None},
+            {"manager_candidate_task_id": None, INITIALIZING_FIELD: None},
             claim_kind=CLAIM_KIND,
             expected_metadata={"manager_candidate_task_id": candidate_id},
         ),

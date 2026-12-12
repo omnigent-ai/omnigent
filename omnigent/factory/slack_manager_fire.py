@@ -192,3 +192,41 @@ async def clear_manager_initializing(app_state: Any, task: ScheduledTask) -> Non
         claim_kind=CLAIM_KIND,
         expected_metadata={INITIALIZING_FIELD: task.id},
     )
+
+
+async def is_candidate_fire(app_state: Any, task: ScheduledTask) -> bool:
+    """Whether *task* is a Repair replacement; its start attaches a sandbox, with no prompt."""
+    from omnigent.factory.beta.slack_link import BINDING_KIND
+
+    target = factory_target(task.prompt)
+    factory = getattr(app_state, "factory", None)
+    if target is None or factory is None:
+        return False
+    doc = await asyncio.to_thread(
+        factory.beta.get_doc_after_gate, target[0], BINDING_KIND, target[1]
+    )
+    return doc is not None and doc.payload.get("manager_candidate_task_id") == task.id
+
+
+async def adopt_replacement(app_state: Any, task: ScheduledTask) -> bool:
+    """Swap a bound replacement in as the link's watcher; ``False`` if it was removed instead."""
+    from omnigent.factory.beta.slack_manager import adopt_candidate
+
+    target = factory_target(task.prompt)
+    factory = getattr(app_state, "factory", None)
+    if target is None or factory is None:
+        return False
+    return await asyncio.to_thread(adopt_candidate, factory, target[0], target[1], task.id)
+
+
+async def retire_failed_candidate(app_state: Any, task: ScheduledTask, reason: str) -> bool:
+    """Remove a replacement that gave up; ``False`` when *task* is not a replacement."""
+    from omnigent.factory.beta.slack_manager import give_up_candidate
+
+    target = factory_target(task.prompt)
+    factory = getattr(app_state, "factory", None)
+    if target is None or factory is None:
+        return False
+    return await asyncio.to_thread(
+        give_up_candidate, factory, target[0], target[1], task.id, reason
+    )

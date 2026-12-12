@@ -639,6 +639,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             cleanup_pending_manager,
             retire_candidate,
             retire_manager,
+            teardown_automation_sandbox,
         )
 
         key = parse_id(binding_id)
@@ -696,6 +697,8 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                         "Could not remove a Slack manager replacement; retry Unlink",
                         code=ErrorCode.CONFLICT,
                     )
+                if previous is not None:
+                    teardown_automation_sandbox(request.app.state.factory, previous)
                 retired = "manager_removed"
                 if task_id:
                     # Keep the claim and polling hold until retirement succeeds, so failures retry.

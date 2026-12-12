@@ -109,6 +109,22 @@ def configure_slack_managers(runtime: FactoryRuntime, state: Any) -> None:
 
     runtime.slack_manager_discard_session = discard_manager_session
 
+    def teardown_manager_sandbox(task: ScheduledTask) -> None:
+        """Terminate a watcher's sandbox from a worker thread, on the server loop."""
+        from omnigent.server.scheduled.fire import terminate_watcher_sandbox
+
+        deps = manager_session_deps()
+        loop = runtime.slack_manager_loop
+        try:
+            caller_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            caller_loop = None
+        if loop is None or not loop.is_running() or loop is caller_loop:
+            raise RuntimeError("Manager cleanup requires a worker and the server loop")
+        asyncio.run_coroutine_threadsafe(terminate_watcher_sandbox(deps, task), loop).result()
+
+    runtime.slack_manager_teardown = teardown_manager_sandbox
+
     def lazy_start_enabled() -> bool:
         from omnigent.server.feature_flags import Feature
 

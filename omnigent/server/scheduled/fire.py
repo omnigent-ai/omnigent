@@ -88,11 +88,14 @@ from omnigent.entities.workflow import Workflow
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.slack_manager_fire import (
     MAX_FIRST_START_ATTEMPTS,
+    adopt_replacement,
     clear_manager_checkpoint_after_send,
     clear_manager_initializing,
     initializing_first_start_retry,
+    is_candidate_fire,
     manager_fire_problem,
     record_first_start_failure,
+    retire_failed_candidate,
     skip_disabled_manager_fire,
 )
 from omnigent.factory.slack_trigger import factory_target, manager_marker_policy
@@ -1052,8 +1055,10 @@ async def _run_fire_for_task(
         try:
             task = await _release_replaceable_session(deps, task)
         except _CannotLaunchScheduledFire as exc:
+            # A poll that lands mid-start is not an attempt, so it does not count toward the cap.
+            status = "skipped" if exc.error_code == "first_start_in_progress" else "failed"
             await recorder.finish(
-                "failed",
+                status,
                 conversation_id=task.session_id,
                 error=str(exc),
                 error_code=exc.error_code,
@@ -1440,6 +1445,17 @@ async def _release_replaceable_session(deps: FireDeps, task: ScheduledTask) -> S
     assert session_id is not None  # guarded by the caller
     start_fire_stage("session_validation", session_id=session_id)
     conv = await asyncio.to_thread(deps.conversation_store.get_conversation, session_id)
+    if (
+        conv is not None
+        and factory_target(task.prompt) is not None
+        and (conv.host_id is None or await is_candidate_fire(deps.app_state, task))
+        and await asyncio.to_thread(_first_start_running, deps, conv.id)
+    ):
+        # A poll during a manager's start leaves its session for that start to bind.
+        raise _CannotLaunchScheduledFire(
+            "The Slack manager's sandbox is still starting",
+            error_code="first_start_in_progress",
+        )
     # A marked first start that failed before its host bound starts again with a fresh session.
     retry = (
         conv is not None
@@ -1473,6 +1489,14 @@ async def _release_replaceable_session(deps: FireDeps, task: ScheduledTask) -> S
     if stored is None or stored.state == "deleted":
         return task
     return replace(task, session_id=stored.session_id)
+
+
+def _first_start_running(deps: FireDeps, conversation_id: str) -> bool:
+    """Whether a run that recorded this session is still starting or running."""
+    store = deps.scheduled_task_store
+    return store.get_running_run_by_conversation(
+        conversation_id
+    ) is not None or store.has_starting_run_for_conversation(conversation_id)
 
 
 async def _sandbox_never_started(deps: FireDeps, task: ScheduledTask, conv: Conversation) -> bool:
@@ -3447,6 +3471,9 @@ def _make_managed_sandbox_dispatch(deps: FireDeps) -> LaunchDispatch:
 
         if deps.startup_inputs is None:
             raise RuntimeError("managed sandboxes are not configured")
+        if await is_candidate_fire(deps.app_state, task):
+            # A replacement only attaches its sandbox; its prompt waits for the swap.
+            return
         progress = _PROMPT_SEND_PROGRESS.get()
         if progress is not None:
             # Once saved, the prompt is delivered without this executor.
@@ -3548,6 +3575,8 @@ def _make_managed_sandbox_start(deps: FireDeps) -> ManagedLaunchStart:
                     _launch_error_code(tracker, conv.id, begun, error_codes),
                 )
                 await _end_failed_first_start(deps, task, conv.id)
+            elif await is_candidate_fire(deps.app_state, task):
+                await _settle_candidate_start(deps, task, conv.id)
             else:
                 # Bound and running: the marked first start is usable, so it ends here.
                 await clear_manager_initializing(deps.app_state, task)
@@ -3573,12 +3602,52 @@ async def _end_failed_first_start(deps: FireDeps, task: ScheduledTask, session_i
     runs = await asyncio.to_thread(deps.scheduled_task_store.list_runs, task.id)
     failed = sum(1 for run in runs[0] if run.status == "failed")
     if failed >= MAX_FIRST_START_ATTEMPTS:
+        latest = next((run for run in runs[0] if run.status == "failed"), None)
+        reason = (latest.error if latest else None) or "the sandbox did not start"
+        if await retire_failed_candidate(deps.app_state, task, reason):
+            return
         # The last attempt has failed: the watcher waits for Repair instead of retrying.
         await asyncio.to_thread(deps.scheduled_task_store.update, task.id, state="paused")
-        latest = next((run for run in runs[0] if run.status == "failed"), None)
-        await record_first_start_failure(
-            deps.app_state, task, (latest.error if latest else None) or "the sandbox did not start"
+        await record_first_start_failure(deps.app_state, task, reason)
+
+
+async def _settle_candidate_start(deps: FireDeps, task: ScheduledTask, session_id: str) -> None:
+    """A bound replacement swaps in, and its attach-only run ends; a refused one is removed."""
+    if await adopt_replacement(deps.app_state, task):
+        await _succeed_running_run(deps, session_id)
+    else:
+        await _fail_running_run(
+            deps,
+            session_id,
+            "the Slack manager's replacement was not activated; it was removed",
+            "manager_replacement_refused",
         )
+
+
+async def _succeed_running_run(deps: FireDeps, conversation_id: str) -> None:
+    """Mark a fired session's still-``running`` run succeeded."""
+
+    def _transition() -> None:
+        run = deps.scheduled_task_store.get_running_run_by_conversation(conversation_id)
+        if run is not None:
+            deps.scheduled_task_store.update_run(
+                run.id, status="succeeded", finished_at=int(time.time())
+            )
+
+    await asyncio.to_thread(_transition)
+
+
+async def terminate_watcher_sandbox(deps: FireDeps, task: ScheduledTask) -> bool:
+    """Terminate the sandbox under a watcher's derived host id, if the owner's automation host."""
+    if deps.host_store is None:
+        return False
+    host_id = continued_sandbox_host_id(task.id, task.workspace_id)
+    host = await asyncio.to_thread(deps.host_store.get_host, host_id)
+    owner = task.user_id or RESERVED_USER_LOCAL
+    if host is None or host.sandbox_provider is None or host.user_id != owner:
+        return False
+    await _terminate_run_sandbox(deps, host_id, task.session_id)
+    return True
 
 
 def _never_bound(
