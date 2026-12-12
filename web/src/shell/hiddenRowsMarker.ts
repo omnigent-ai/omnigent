@@ -30,7 +30,7 @@ export function hiddenRowsMarkerState(
       terminalReason ??= state.terminalReason;
     } else if (state?.kind === "running" && !state.background) {
       running = true;
-    } else if (c.id === startingConversationId) {
+    } else if (state?.kind === "starting" || c.id === startingConversationId) {
       starting = true;
     } else if (state?.kind === "running") {
       background = true;

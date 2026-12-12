@@ -8,28 +8,23 @@
 import {
   type MouseEvent,
   type ReactNode,
+  useCallback,
   useContext,
   useLayoutEffect,
   useMemo,
   useRef,
+  useState,
 } from "react";
 import { PanelsTopLeftIcon } from "lucide-react";
 
 import { SessionStateBadge } from "@/components/SessionStateBadge";
 import { Button } from "@/components/ui/button";
 import type { Conversation } from "@/hooks/useConversations";
-import { useSessionBadgeStates } from "@/hooks/useSessionBadgeStates";
 import { useSessionIndicatorState } from "@/hooks/useSessionIndicatorState";
 import type { SessionState } from "@/hooks/useSessionState";
 import { useSidebarDisplayPagination } from "@/hooks/useSidebarDisplayPagination";
 import { SidebarDataContext } from "@/hooks/useSidebarData";
-import {
-  isConversationUnseen,
-  isExplicitlyUnread,
-  useReadStateSnapshot,
-} from "@/hooks/useUnseenConversations";
 import { Link, useLocation, useRebasePath } from "@/lib/routing";
-import { showsUnreadFor, useMutedProjects } from "@/lib/sessionMute";
 import { createStoredPreference } from "@/lib/storedChoicePreference";
 import { cn } from "@/lib/utils";
 import {
@@ -40,7 +35,6 @@ import {
 import { hiddenRowsMarkerState } from "@/shell/hiddenRowsMarker";
 import { PrimaryNavLink } from "@/shell/PrimaryNavLink";
 import { SIDEBAR_HOVER_HIGHLIGHT, SIDEBAR_ROW } from "@/shell/sidebarStyles";
-import { useChatStore } from "@/store/chatStore";
 import type { PinnedSpace } from "@/spaces/api/spaceApi";
 import { sessionIdFromPath, spaceBoardPath } from "@/spaces/host/spacePages";
 import { IN_APP_SPACE_OPEN } from "./spaceNavigation";
@@ -201,15 +195,36 @@ function PinnedSpaceRow({
   );
 }
 
+/** Reports the state a session's own pinned row would show, and renders nothing. */
+function HiddenSessionState({
+  conversation,
+  sessionShowing,
+  onState,
+}: {
+  conversation: Conversation;
+  sessionShowing: boolean;
+  onState: (sessionId: string, state: SessionState | null) => void;
+}) {
+  const { sessionState } = useSessionIndicatorState(conversation, sessionShowing);
+  const key = JSON.stringify(sessionState);
+  useLayoutEffect(() => {
+    onState(conversation.id, JSON.parse(key) as SessionState | null);
+  }, [conversation.id, key, onState]);
+  useLayoutEffect(() => () => onState(conversation.id, null), [conversation.id, onState]);
+  return null;
+}
+
 /**
- * The state the given pins' sessions show together, for a row that stands in for them. Each
- * session counts as its own pinned row would: no unread dot while its chat is on screen, unless
- * the viewer marked it unread.
+ * The state the given pins' sessions show together, on a row that stands in for them. Each
+ * session's state is the one its own pinned row would show, from the same hook.
  */
-function useHiddenPinsMarker(
-  pins: readonly PinnedSpace[],
-  openSessionId: string | null,
-): SessionState | null {
+function HiddenPinsMarker({
+  pins,
+  openSessionId,
+}: {
+  pins: readonly PinnedSpace[];
+  openSessionId: string | null;
+}) {
   const sessionIds = useSpaceSessionIds(pins.map((pin) => pin.id));
   const rows = useContext(SidebarDataContext)?.loadedRows;
   // Spaces can share a session: count it once, or its approvals would add up per pin.
@@ -221,27 +236,35 @@ function useHiddenPinsMarker(
       return row ? [row] : [];
     });
   }, [rows, sessionKey]);
-  const states = useSessionBadgeStates(conversations);
-  const startingConversationId = useChatStore((state) =>
-    state.status === "streaming" || state.terminalPending ? state.conversationId : null,
-  );
-  // Re-reads on read-state writes and mute changes, as each pinned row does.
-  useMutedProjects();
-  const unreadDots = useReadStateSnapshot(() =>
-    conversations
-      .map((row) => {
-        const unread =
-          isConversationUnseen(row.id, row.updated_at, row.status) &&
-          (row.id !== openSessionId || isExplicitlyUnread(row.id));
-        return showsUnreadFor(row, unread) ? "1" : "0";
-      })
-      .join(""),
-  );
-  return hiddenRowsMarkerState(
+  const [reported, setReported] = useState<ReadonlyMap<string, SessionState>>(new Map());
+  const onState = useCallback((sessionId: string, state: SessionState | null) => {
+    setReported((current) => {
+      if (JSON.stringify(current.get(sessionId) ?? null) === JSON.stringify(state)) return current;
+      const next = new Map(current);
+      if (state === null) next.delete(sessionId);
+      else next.set(sessionId, state);
+      return next;
+    });
+  }, []);
+  // The states are final, unread dot included, so the reducer only picks the strongest.
+  const state = hiddenRowsMarkerState(
     conversations,
-    states,
-    startingConversationId,
-    (_row, index) => unreadDots[index] === "1",
+    conversations.map((row) => reported.get(row.id) ?? null),
+    null,
+    () => false,
+  );
+  return (
+    <>
+      {conversations.map((row) => (
+        <HiddenSessionState
+          key={row.id}
+          conversation={row}
+          sessionShowing={row.id === openSessionId}
+          onState={onState}
+        />
+      ))}
+      <PinStateMarker state={state} testId="pinned-spaces-hidden-state" />
+    </>
   );
 }
 
@@ -255,7 +278,6 @@ function PinnedSpacesShowMoreRow({
   openSessionId: string | null;
   onShowMore: () => void;
 }) {
-  const state = useHiddenPinsMarker(hiddenPins, openSessionId);
   return (
     <li className="group/pin relative">
       <button
@@ -272,7 +294,7 @@ function PinnedSpacesShowMoreRow({
       >
         Show more
       </button>
-      <PinStateMarker state={state} testId="pinned-spaces-hidden-state" />
+      <HiddenPinsMarker pins={hiddenPins} openSessionId={openSessionId} />
     </li>
   );
 }
@@ -291,7 +313,6 @@ function SpacesNavRow({
   disclosure: { expanded: boolean; onToggle: () => void } | undefined;
   onNavigate?: (event: MouseEvent<HTMLAnchorElement>) => void;
 }) {
-  const state = useHiddenPinsMarker(hiddenPins, openSessionId);
   return (
     <div className="relative">
       <PrimaryNavLink
@@ -311,7 +332,7 @@ function SpacesNavRow({
           PINNED_LIST_SCROLLBAR,
         )}
       >
-        <PinStateMarker state={state} testId="pinned-spaces-hidden-state" />
+        <HiddenPinsMarker pins={hiddenPins} openSessionId={openSessionId} />
       </div>
     </div>
   );

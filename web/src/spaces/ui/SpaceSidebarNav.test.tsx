@@ -13,6 +13,7 @@ import {
 } from "@/hooks/useUnseenConversations";
 import { SERVER_INFO_OFFLINE_FALLBACK } from "@/lib/bootCapabilities";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
+import { setMutedProjects } from "@/lib/sessionMute";
 import {
   noteSpaceHandoffCover,
   resetSpaceRailRequests,
@@ -27,6 +28,7 @@ import {
 } from "./SpaceSidebarNav";
 import { SPACE_SHELF_KEY, spaceSessionKey, useShowSpaceInSession } from "./spaceQueries";
 import { renderWithSpaces, SPACES_INFO } from "./testUtils";
+import { useChatStore } from "@/store/chatStore";
 import type * as SpaceApiModule from "@/spaces/api/spaceApi";
 
 vi.mock("@/spaces/api/spaceApi", async (importOriginal) => ({
@@ -295,6 +297,53 @@ describe("Space in the sidebar", () => {
         // Unless the viewer marked it unread.
         act(() => markConversationUnread(finished.id, finished.updated_at));
         expect(hiddenState()).toHaveAttribute("data-state", "unseen");
+      });
+
+      it("shows an open chat's live turn over a stale background row, as its pinned row does", async () => {
+        localStorage.setItem(PINNED_SPACES_COLLAPSED_STORAGE_KEY, "true");
+        const background = {
+          ...sharedSession,
+          pending_elicitations_count: 0,
+          background_work_running: true,
+        };
+        const initialChat = useChatStore.getState();
+        try {
+          renderWithSpaces(<Sidebar rows={[background]} />, { path: `/c/${background.id}` });
+          await waitFor(() =>
+            expect(hiddenState()).toHaveAccessibleName("Working in the background"),
+          );
+          // A turn starts from another window: the open chat hears it before the list row.
+          act(() =>
+            useChatStore.setState({ conversationId: background.id, sessionStatus: "running" }),
+          );
+          expect(hiddenState()).toHaveAccessibleName("Session running");
+          act(() => useChatStore.setState({ sessionStatus: "idle" }));
+          expect(hiddenState()).toHaveAccessibleName("Working in the background");
+        } finally {
+          act(() => useChatStore.setState(initialChat, true));
+        }
+      });
+
+      it("drops the unread dot of a session in a project the viewer mutes", async () => {
+        localStorage.setItem(PINNED_SPACES_COLLAPSED_STORAGE_KEY, "true");
+        const filed = {
+          ...sharedSession,
+          pending_elicitations_count: 0,
+          updated_at: 1_700_000_100,
+          project_id: "project-1",
+        };
+        seedRunUnreadBaseline(filed.id, filed.updated_at);
+        try {
+          renderWithSpaces(<Sidebar rows={[filed]} />);
+          await waitFor(() => expect(hiddenState()).toHaveAttribute("data-state", "unseen"));
+          // The session rows stay as they are; only the project's mute changes.
+          act(() => setMutedProjects([{ id: "project-1", name: "Launch", muted: true }], null));
+          expect(screen.queryByTestId("pinned-spaces-hidden-state")).toBeNull();
+          act(() => setMutedProjects([], null));
+          expect(hiddenState()).toHaveAttribute("data-state", "unseen");
+        } finally {
+          act(() => setMutedProjects([], null));
+        }
       });
 
       it("shows on Space while folded, counting a shared session once", async () => {
