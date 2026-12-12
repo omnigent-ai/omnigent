@@ -8432,8 +8432,18 @@ async def test_session_list_maps_children_and_skips_closed() -> None:
     # (no colon) dropped; the ui:-added child surfaces under its bound
     # agent + label.
     assert out["sub_agents"] == [
-        {"agent": "researcher", "title": "auth", "conversation_id": "c1"},
-        {"agent": "claude-native-ui", "title": "1", "conversation_id": "c2"},
+        {
+            "agent": "researcher",
+            "title": "auth",
+            "conversation_id": "c1",
+            "url": "http://server/c/c1",
+        },
+        {
+            "agent": "claude-native-ui",
+            "title": "1",
+            "conversation_id": "c2",
+            "url": "http://server/c/c2",
+        },
     ]
 
 
@@ -8488,8 +8498,18 @@ async def test_session_list_adds_main_and_siblings_for_child_caller() -> None:
     # No own children; gains main (its parent) + the sibling, with itself
     # excluded from the sibling list.
     assert out["sub_agents"] == [
-        {"agent": "main", "title": None, "conversation_id": "conv_main"},
-        {"agent": "researcher", "title": "auth", "conversation_id": "conv_sib"},
+        {
+            "agent": "main",
+            "title": None,
+            "conversation_id": "conv_main",
+            "url": "http://server/c/conv_main",
+        },
+        {
+            "agent": "researcher",
+            "title": "auth",
+            "conversation_id": "conv_sib",
+            "url": "http://server/c/conv_sib",
+        },
     ]
 
 
@@ -9479,6 +9499,7 @@ async def test_session_list_global_sessions_filter_and_connectivity() -> None:
     assert out["sessions"] == [
         {
             "session_id": "s1",
+            "url": "http://server/c/s1",
             "agent_name": "researcher",
             "title": "auth",
             "status": "running",
@@ -9490,6 +9511,7 @@ async def test_session_list_global_sessions_filter_and_connectivity() -> None:
         },
         {
             "session_id": "s2",
+            "url": "http://server/c/s2",
             "agent_name": "researcher",
             "title": "payments",
             "status": "idle",

@@ -470,7 +470,12 @@ async def test_sys_session_list_preserves_small_default_then_pages() -> None:
             conversation_id="conv_caller",
         )
 
-    child = {"agent": "researcher", "title": "catalog", "conversation_id": "conv_child"}
+    child = {
+        "agent": "researcher",
+        "title": "catalog",
+        "conversation_id": "conv_child",
+        "url": "http://server/c/conv_child",
+    }
     assert len(complete["sessions"]) == _ROW_COUNT
     assert complete["sub_agents"] == [child]
     assert "page" not in complete
@@ -780,6 +785,7 @@ async def test_sys_session_list_include_archived_lists_archived_rows_on_every_pa
     assert second["page"]["has_more"] == {"sessions": False}
     assert first["sessions"][0] == {
         "session_id": "conv_0000",
+        "url": "http://server/c/conv_0000",
         "agent_name": "claude",
         "title": "GitHub acme/app#0",
         "status": "idle",
@@ -1394,6 +1400,8 @@ async def test_unusable_server_envelope_remains_retryable(
         ("sys_agent_list", {"limit": 0}, "'limit' must be an integer between 1 and 100"),
         ("sys_agent_list", {"limit": None}, "'limit' must be an integer between 1 and 100"),
         ("sys_session_list", {"cursor": "not-a-cursor"}, "invalid pagination cursor"),
+        ("sys_session_list", {"query": 1}, "query must be a string"),
+        ("sys_session_list", {"query": "x", "scope": "body"}, "scope must be one of"),
     ],
 )
 @pytest.mark.asyncio
@@ -1443,3 +1451,43 @@ async def test_session_project_filter_is_forwarded_and_bound_to_cursor(project):
     assert first["sessions"][0] != second["sessions"][0]
     assert all(query["project"] == project for query in queries)
     assert mismatch == {"error": "sys_session_list: cursor uses different filter arguments"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("arguments", "search"),
+    [
+        ({"query": "pricing"}, {"search_query": "pricing", "search_scope": "all"}),
+        (
+            {"query": " pricing ", "scope": "content"},
+            {"search_query": "pricing", "search_scope": "content"},
+        ),
+        # A blank query lists every session, and a scope alone searches nothing.
+        ({"query": "  ", "scope": "title"}, {}),
+        ({"scope": "title"}, {}),
+    ],
+)
+async def test_session_search_is_forwarded_and_bound_to_cursor(arguments, search):
+    queries = []
+
+    def respond(request):
+        if request.url.path == "/v1/sessions":
+            queries.append(dict(request.url.params))
+            return _server_page(request, _session_rows(large=False))
+        return httpx.Response(200, json={"data": []})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(respond), base_url="http://server"
+    ) as client:
+        first = await _call_session(client, {**arguments, "limit": 1})
+        cursor = first["page"]["next_cursor"]
+        second = await _call_session(client, {**arguments, "limit": 1, "cursor": cursor})
+        other_search = await _call_session(
+            client, {"query": "other", "limit": 1, "cursor": cursor}
+        )
+    assert first["sessions"][0] != second["sessions"][0]
+    assert [
+        {key: value for key, value in query.items() if key.startswith("search_")}
+        for query in queries
+    ] == [search, search]
+    assert other_search == {"error": "sys_session_list: cursor uses different filter arguments"}
