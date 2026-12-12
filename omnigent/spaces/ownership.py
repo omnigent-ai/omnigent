@@ -43,20 +43,21 @@ def routing_key(workspace_id: int | str | None, space_id: str) -> str:
 class SpaceOwnership(ABC):
     """Answers whether this server process owns a space.
 
-    A provider that learns a space has moved away from this process calls :meth:`notify_lost`.
-    Listeners (the owner cache, the push hub) then drop the space's state.
+    A provider calls :meth:`notify_acquired` when this process takes a space and
+    :meth:`notify_lost` when it gives one up. Listeners (the owner cache, the push hub) then
+    act on the change. A provider must report every acquisition, including one after an unknown
+    interval, because the owner serves a newly acquired space uncached for a grace period.
     """
 
-    def _listeners(self) -> list[Callable[[str], None]]:
+    def _listeners(self, name: str) -> list[Callable[[str], None]]:
         # Lazy, so a subclass that does not call super().__init__() still works.
-        listeners: list[Callable[[str], None]] | None = self.__dict__.get("_lost_listeners")
+        listeners: list[Callable[[str], None]] | None = self.__dict__.get(name)
         if listeners is None:
-            listeners = self.__dict__["_lost_listeners"] = []
+            listeners = self.__dict__[name] = []
         return listeners
 
-    def on_lost(self, listener: Callable[[str], None]) -> Callable[[], None]:
-        """Call *listener* with a space ID when this process loses it; returns an unsubscribe."""
-        listeners = self._listeners()
+    def _subscribe(self, name: str, listener: Callable[[str], None]) -> Callable[[], None]:
+        listeners = self._listeners(name)
         listeners.append(listener)
 
         def unsubscribe() -> None:
@@ -65,13 +66,28 @@ class SpaceOwnership(ABC):
 
         return unsubscribe
 
-    def notify_lost(self, space_id: str) -> None:
-        """Tell the listeners that this process no longer owns *space_id*."""
-        for listener in list(self._listeners()):
+    def _notify(self, name: str, space_id: str) -> None:
+        for listener in list(self._listeners(name)):
             try:
                 listener(space_id)
             except Exception:
                 _logger.exception("space ownership listener failed")
+
+    def on_lost(self, listener: Callable[[str], None]) -> Callable[[], None]:
+        """Call *listener* with a space ID when this process loses it; returns an unsubscribe."""
+        return self._subscribe("_lost_listeners", listener)
+
+    def notify_lost(self, space_id: str) -> None:
+        """Tell the listeners that this process no longer owns *space_id*."""
+        self._notify("_lost_listeners", space_id)
+
+    def on_acquired(self, listener: Callable[[str], None]) -> Callable[[], None]:
+        """Call *listener* with a space ID when this process takes it; returns an unsubscribe."""
+        return self._subscribe("_acquired_listeners", listener)
+
+    def notify_acquired(self, space_id: str) -> None:
+        """Tell the listeners that this process has taken *space_id*."""
+        self._notify("_acquired_listeners", space_id)
 
     @abstractmethod
     def owns(self, space_id: str) -> bool | None:

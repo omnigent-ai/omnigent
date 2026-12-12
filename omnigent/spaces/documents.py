@@ -492,13 +492,20 @@ class ImmutableDocumentStore:
         limits: StoreLimits = DEFAULT_LIMITS,
         clock: Callable[[], datetime] | None = None,
         track_changes: bool = False,
+        committed: Callable[[str, str, str, bool], None] | None = None,
     ) -> None:
+        """
+        :param committed: Called as ``committed(collection, record_id, version, deleted)`` after
+            each write that commits a revision. A replay of an earlier write commits nothing and
+            calls nothing.
+        """
         self._files = files
         self._root = _normalize_root(root_path)
         self._limits = limits
         self._clock = clock or (lambda: datetime.now(UTC))
         # Set for the roots a space's data is read and written through (see changes.py).
         self._changes = ChangeLog(files, self._root) if track_changes else None
+        self._committed = committed
 
     @property
     def limits(self) -> StoreLimits:
@@ -1079,22 +1086,21 @@ class ImmutableDocumentStore:
             outcome.created = True
         if kind == _CREATE:
             self._index_create(ref, operation_id, number)
-        revision = self._parse_revision(ref, body, number)
         if self._changes is not None and kind in _CHANGING:
             # Noted once the revision is committed, so a reader never passes a note whose
             # write is still pending. A crash in between is covered by the periodic re-read.
             try:
-                self._changes.note(
-                    ref.collection,
-                    record_id=ref.doc_id,
-                    version=self._version_of(ref, revision),
-                    deleted=kind in _GONE,
-                )
+                self._changes.note(ref.collection)
             except (StoreError, OSError):
                 # The write is committed; its change is left to the periodic re-read.
                 _log.warning(
                     "could not note a committed change in %s", ref.collection, exc_info=True
                 )
+        revision = self._parse_revision(ref, body, number)
+        if self._committed is not None and kind in _CHANGING:
+            self._committed(
+                ref.collection, ref.doc_id, self._version_of(ref, revision), kind in _GONE
+            )
         return self._result(ref, revision)
 
     @contextlib.contextmanager

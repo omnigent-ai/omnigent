@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Callable
 
 from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import Response
@@ -130,8 +131,13 @@ def register_space_permissions_routes(
     space_access: SpaceAccess,
     auth_provider: AuthProvider | None,
     permission_store: PermissionStore | None,
+    on_access_changed: Callable[[str, str], None] | None = None,
 ) -> None:
-    """Register the space share routes on the spaces *router*."""
+    """Register the space share routes on the spaces *router*.
+
+    :param on_access_changed: Called as ``(space_id, user_id)`` after a grant or revoke is
+        committed, so that user's open sockets on the space are told at once.
+    """
 
     def require_sharing(request: Request) -> PermissionStore:
         """Refuse an agent, then a server that cannot keep space grants."""
@@ -282,6 +288,8 @@ def register_space_permissions_routes(
             await asyncio.to_thread(store.delete_for_space, space.id)
             raise NotFound("Space not found")
         add_audit_attrs(target_user_id=grantee, level=grant.level)
+        if on_access_changed is not None:
+            on_access_changed(space.id, grant.user_id)
         # The grant is committed, so a failed name lookup must not fail the request.
         names = await asyncio.to_thread(display_names_or_ids, store, [grant.user_id])
         return _permission_object(grant, names)
@@ -307,4 +315,6 @@ def register_space_permissions_routes(
         grantee = await asyncio.to_thread(_grantee_to_remove, store, space.id, target_user_id)
         add_audit_attrs(target_user_id=grantee)
         await asyncio.to_thread(store.revoke_for_space, grantee, space.id)
+        if on_access_changed is not None:
+            on_access_changed(space.id, grantee)
         return Response(status_code=204)

@@ -44,3 +44,16 @@ def test_losing_a_space_notifies_every_listener_and_a_failing_one_does_not_stop_
     provider.notify_lost("b" * 32)
 
     assert seen == ["a" * 32]
+
+
+def test_acquiring_a_space_notifies_acquisition_listeners_only() -> None:
+    provider = SingleProcessOwnership()
+    acquired: list[str] = []
+    lost: list[str] = []
+    provider.on_acquired(acquired.append)
+    provider.on_lost(lost.append)
+
+    provider.notify_acquired("a" * 32)
+
+    assert acquired == ["a" * 32]
+    assert lost == []

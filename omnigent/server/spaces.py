@@ -57,7 +57,7 @@ from omnigent.spaces.access import (
     workspace_registration,
 )
 from omnigent.spaces.actions import ACTION_STATES
-from omnigent.spaces.changes import CURSOR_PREFIX_V3, ChangeLog, encode_cursor
+from omnigent.spaces.changes import ChangeLog
 from omnigent.spaces.constraints import ConstraintViolation
 from omnigent.spaces.documents import WriteOutcome
 from omnigent.spaces.frame_errors import ReportRateLimiter, frame_error_fields
@@ -74,6 +74,7 @@ from omnigent.stores.space_store import (
     InvalidInput,
     NotFound,
     SpaceStore,
+    StoreError,
     is_space_id,
 )
 from omnigent.stores.space_store.cache import SpaceCache
@@ -100,59 +101,6 @@ MAX_FRAME_ERROR_TRACKED_VIEWERS = 4096
 # ``GET /spaces/{id}/revisions/published``: revision IDs are hex, so this never names one.
 PUBLISHED_REVISION = "published"
 _NO_STORE = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
-# How long a push socket waits after a change before it sends the frame, so a burst is one frame.
-SPACE_UPDATES_COALESCE_SECONDS = 0.25
-# A heartbeat also re-checks read access; a lost grant ends the socket.
-SPACE_UPDATES_HEARTBEAT_SECONDS = 30.0
-# Changed ids one collection may carry in a frame before the frame asks for a re-read.
-SPACE_UPDATES_MAX_IDS_PER_COLLECTION = 256
-_SPACE_UPDATES_ACCEPTED_CLOSE_CODES = frozenset({4403, 4404, CLOSE_MOVED, CLOSE_TOO_MANY})
-
-
-class _Close(Exception):
-    """Ends a push socket with a close code."""
-
-    def __init__(self, code: int) -> None:
-        super().__init__(code)
-        self.code = code
-
-
-def _coalesce(batch: Sequence[tuple[str, Any]], space_id: str) -> list[dict[str, Any]]:
-    """The frames for a batch of hub changes: one per scope, the last version of each record."""
-    cursor_bucket = ChangeLog.current_bucket()
-    cursor = encode_cursor(space_id, cursor_bucket, cursor_bucket, prefix=CURSOR_PREFIX_V3)
-    by_scope: dict[str, dict[str, dict[str, dict[str, Any]]]] = {}
-    for kind, payload in batch:
-        if kind != "change":
-            continue
-        scope = payload["scope"]
-        collection = payload["collection"]
-        records = by_scope.setdefault(scope, {}).setdefault(collection, {})
-        records[payload["id"]] = {
-            "id": payload["id"],
-            "version": payload["version"],
-            "deleted": payload["deleted"],
-        }
-    frames: list[dict[str, Any]] = []
-    for scope, collections in by_scope.items():
-        resync = any(
-            len(records) > SPACE_UPDATES_MAX_IDS_PER_COLLECTION for records in collections.values()
-        )
-        changed = {
-            name: list(records.values())
-            for name, records in collections.items()
-            if len(records) <= SPACE_UPDATES_MAX_IDS_PER_COLLECTION
-        }
-        frames.append(
-            {
-                "type": "changed",
-                "scope": scope,
-                "cursor": cursor,
-                "changed": changed,
-                "resync": resync,
-            }
-        )
-    return frames
 
 
 def _json_body(properties: dict[str, Any], required: Sequence[str]) -> dict[str, Any]:
@@ -300,10 +248,119 @@ class _OwnerDecision:
     routing_key: str | None = None
     # The cache an uncached request may have raced with; checked again once the request is done.
     watched: SpaceCache | None = None
+    # Ownership is unknown: reads go uncached, and writes are refused until it is known again.
+    unknown: bool = False
+    # The space was just acquired and is inside its grace period: served uncached.
+    warming: bool = False
+    # The grace period is over: the space's cache is reset and caught up before this request.
+    catch_up: Callable[[str], None] | None = None
+
+
+# How long a socket waits after a change before it sends the frame, so a burst is one frame.
+SPACE_UPDATES_COALESCE_SECONDS = 0.25
+# Keepalive interval; a heartbeat does no store I/O.
+SPACE_UPDATES_HEARTBEAT_SECONDS = 30.0
+# How often a socket re-reads the feature flag, so it closes soon after the flag turns off.
+SPACE_UPDATES_FLAG_CHECK_SECONDS = 1.0
+# Bounds on what a client may ask for in one subscribe.
+SPACE_UPDATES_MAX_MESSAGE_BYTES = 4096
+SPACE_UPDATES_MAX_COLLECTIONS = 64
+SPACE_UPDATES_MAX_LIMIT = 500
+SPACE_UPDATES_MAX_SNAPSHOT_ITEMS = 2000
+# Changed ids one collection may carry in a frame before the frame asks for a re-read.
+SPACE_UPDATES_MAX_IDS_PER_COLLECTION = 256
+# Events a socket holds while its snapshot is computed; past this it closes and re-reads.
+SPACE_UPDATES_MAX_HELD_EVENTS = 1024
+
+
+class _Close(Exception):
+    """Ends a space update socket with a close code."""
+
+    def __init__(self, code: int) -> None:
+        super().__init__(code)
+        self.code = code
+
+
+def _parse_subscribe(message: dict[str, Any]) -> tuple[str, list[tuple[str, int]]]:
+    """The revision and ``(collection, limit)`` pairs a subscribe asks for.
+
+    :raises _Close: 1008 for a malformed subscribe, 1009 for one asking for too many items.
+    """
+    revision_id = message.get("revision_id")
+    collections = message.get("collections")
+    if not isinstance(revision_id, str) or not 1 <= len(revision_id) <= 128:
+        raise _Close(1008)
+    if (
+        not isinstance(collections, list)
+        or not 1 <= len(collections) <= SPACE_UPDATES_MAX_COLLECTIONS
+    ):
+        raise _Close(1008)
+    parsed: list[tuple[str, int]] = []
+    for item in collections:
+        name = item.get("name") if isinstance(item, dict) else None
+        limit = item.get("limit") if isinstance(item, dict) else None
+        if not isinstance(name, str) or not 1 <= len(name) <= 128:
+            raise _Close(1008)
+        if type(limit) is not int or not 1 <= limit <= SPACE_UPDATES_MAX_LIMIT:
+            raise _Close(1008)
+        parsed.append((name, limit))
+    if sum(limit for _, limit in parsed) > SPACE_UPDATES_MAX_SNAPSHOT_ITEMS:
+        raise _Close(1009)
+    return revision_id, parsed
+
+
+def _coalesce(batch: Sequence[tuple[str, Any]], names: frozenset[str]) -> list[dict[str, Any]]:
+    """The ``changed`` frames for a batch of hub changes to the subscribed collections: one per
+    scope, the last version of each record, and a resync flag where a collection is too large."""
+    by_scope: dict[str, dict[str, dict[str, dict[str, Any]]]] = {}
+    for kind, payload in batch:
+        if kind != "change" or payload["collection"] not in names:
+            continue
+        records = by_scope.setdefault(payload["scope"], {}).setdefault(payload["collection"], {})
+        records[payload["id"]] = {
+            "id": payload["id"],
+            "version": payload["version"],
+            "deleted": payload["deleted"],
+        }
+    frames: list[dict[str, Any]] = []
+    for scope, collections in by_scope.items():
+        resync = any(
+            len(records) > SPACE_UPDATES_MAX_IDS_PER_COLLECTION for records in collections.values()
+        )
+        changed = {
+            name: list(records.values())
+            for name, records in collections.items()
+            if len(records) <= SPACE_UPDATES_MAX_IDS_PER_COLLECTION
+        }
+        frames.append({"type": "changed", "scope": scope, "changed": changed, "resync": resync})
+    return frames
+
+
+def _single_flight(
+    inflight: dict[tuple[Any, ...], asyncio.Task[Any]],
+    key: tuple[Any, ...],
+    load: Callable[[], Any],
+) -> asyncio.Task[Any]:
+    """The shared load for *key*: callers that arrive while it runs await the same task."""
+    task = inflight.get(key)
+    if task is None:
+        task = asyncio.ensure_future(load())
+        inflight[key] = task
+        task.add_done_callback(lambda _done, _key=key: inflight.pop(_key, None))
+    return task
 
 
 def _no_owner_gate(request: Request, space_id: str | None) -> _OwnerDecision:  # noqa: ARG001
     return _OwnerDecision()
+
+
+def _ownership_unknown() -> SpaceError:
+    return SpaceError(
+        "UNAVAILABLE",
+        "Ownership of this space is not known right now; retry shortly",
+        503,
+        details={"reason": "ownership_unknown", "retryable": True},
+    )
 
 
 class _SpaceRoute(APIRoute):
@@ -326,6 +383,11 @@ class _SpaceRoute(APIRoute):
             note(space_caller=_caller(request), space_id=space_id)
             try:
                 decision = self._owner_gate(request, space_id)
+                if decision.unknown and request.method not in {"GET", "HEAD"}:
+                    if not (request.url.path.endswith("/rpc")):
+                        raise _ownership_unknown()
+                if decision.catch_up is not None and space_id is not None:
+                    await asyncio.to_thread(decision.catch_up, space_id)
                 if decision.drop is not None and space_id is not None:
                     # Off the loop: the drop waits for the cache lock, which workers hold.
                     await asyncio.to_thread(decision.drop, space_id)
@@ -337,6 +399,7 @@ class _SpaceRoute(APIRoute):
                         details={"routing_key": decision.routing_key},
                     )
                 request.state.space_owner_cache = decision.cache
+                request.state.space_owner_unknown = decision.unknown
                 try:
                     response = await original(request)
                 finally:
@@ -438,6 +501,9 @@ def _limit(request: Request, default: int) -> int:
     return int(raw)
 
 
+SPACE_OWNER_GRACE_SECONDS = 45.0
+
+
 def create_spaces_router(
     space_store: SpaceStore,
     space_access: SpaceAccess,
@@ -446,6 +512,7 @@ def create_spaces_router(
     auth_provider: AuthProvider | None = None,
     permission_store: PermissionStore | None = None,
     space_ownership: SpaceOwnership | None = None,
+    owner_grace_seconds: float = SPACE_OWNER_GRACE_SECONDS,
 ) -> APIRouter:
     """Build the spaces router, mounted under ``/v1``.
 
@@ -456,37 +523,77 @@ def create_spaces_router(
     :param permission_store: Checks which sessions the caller may read, refuses an
         agent's call from a shared session, and names grantees; ``None`` skips those.
     :param space_ownership: Which spaces this process owns; ``None`` owns them all.
+    :param owner_grace_seconds: How long a newly acquired space is served uncached before its
+        cache is loaded.
     """
     ownership = space_ownership or SingleProcessOwnership()
     owner_cache = SpaceCache()
+    hub = SpaceUpdateHub()
+    inflight_snapshots: dict[tuple[Any, ...], asyncio.Task[Any]] = {}
+    ownership.on_lost(lambda space_id: hub.close_space(space_id, CLOSE_MOVED))
+    # Spaces acquired recently, with when; and those whose grace ended and are catching up.
+    acquired_at: dict[str, float] = {}
+    clock = time.monotonic
+    catching_up: set[str] = set()
+
+    def _forget_acquisition(space_id: str) -> None:
+        acquired_at.pop(space_id, None)
+
+    ownership.on_lost(_forget_acquisition)
     ownership.on_lost(owner_cache.drop_space)
 
-    def _owner_gate(request: Request, space_id: str | None) -> _OwnerDecision:
+    def _decide(enabled: bool, space_id: str | None) -> _OwnerDecision:
         """How a space request meets the owner cache.
 
         Off, this makes no ownership call and reads one dictionary entry, so the off path adds no
-        load. A space whose state was cached before the cache went off, or before ownership
-        became unknown, is dropped first, so no later read trusts state from before a write this
-        process made uncached.
+        load. A space cached before the cache went off, or while ownership is unknown, is dropped,
+        so no later read trusts state from before a write this process made uncached. A space
+        acquired recently is served uncached for its grace period, then caught up once.
         """
         if space_id is None or not is_space_id(space_id):
             return _OwnerDecision()
         dropping = owner_cache.drop_space if owner_cache.holds_or_filling(space_id) else None
-        if not space_owner_cache_enabled(request.app.state):
+        if not enabled:
             return _OwnerDecision(drop=dropping, watched=owner_cache)
         owns = ownership.owns(space_id)
         if owns is False:
             return _OwnerDecision(drop=owner_cache.drop_space, routing_key=_routing_key(space_id))
-        if owns is True:
+        if owns is None:
+            return _OwnerDecision(drop=dropping, watched=owner_cache, unknown=True)
+        acquired = acquired_at.get(space_id)
+        if acquired is None:
             return _OwnerDecision(cache=owner_cache)
-        return _OwnerDecision(drop=dropping, watched=owner_cache)
+        if clock() - acquired < owner_grace_seconds or space_id in catching_up:
+            return _OwnerDecision(drop=dropping, watched=owner_cache, warming=True)
+        catching_up.add(space_id)
+        # The catch-up runs before the handler, which then reads through the loaded cache.
+        return _OwnerDecision(cache=owner_cache, catch_up=_catch_up)
+
+    def _owner_gate(request: Request, space_id: str | None) -> _OwnerDecision:
+        return _decide(space_owner_cache_enabled(request.app.state), space_id)
+
+    def _catch_up(space_id: str) -> None:
+        """Reset a newly owned space's cache and read its change log once to catch late writes."""
+        try:
+            owner_cache.drop_space(space_id)
+            with contextlib.suppress(StoreError):
+                ChangeLog(space_store.space_files(space_id), "data").read(
+                    ChangeLog.current_bucket()
+                )
+        finally:
+            acquired_at.pop(space_id, None)
+            catching_up.discard(space_id)
+
+    def _on_acquired(space_id: str) -> None:
+        acquired_at[space_id] = clock()
+        owner_cache.drop_space(space_id)
+
+    ownership.on_acquired(_on_acquired)
 
     def _routing_key(space_id: str) -> str:
         return ownership.routing_key(current_workspace_id(), space_id)
 
     router = APIRouter(route_class=_space_route_class(_owner_gate))
-    hub = SpaceUpdateHub()
-    ownership.on_lost(lambda space_id: hub.close_space(space_id, CLOSE_MOVED))
     frame_error_limiter = ReportRateLimiter(
         MAX_FRAME_ERROR_REPORTS_PER_MINUTE, 60, MAX_FRAME_ERROR_TRACKED_VIEWERS
     )
@@ -552,7 +659,7 @@ def create_spaces_router(
     async def run(request: Request, operation: Callable[[SpaceService], Any]) -> Any:
         user_id = require_user(request, auth_provider) or RESERVED_USER_LOCAL
         cache: SpaceCache | None = getattr(request.state, "space_owner_cache", None)
-        publishes = space_owner_cache_enabled(request.app.state)
+        pushing = space_owner_cache_enabled(request.app.state)
 
         def call() -> Any:
             viewer = _viewer(user_id)
@@ -573,7 +680,12 @@ def create_spaces_router(
                 _sessions(viewer.user_id),
                 _display_names,
                 cache=cache,
-                publish=hub.publish if publishes else None,
+                publish=hub.publish if pushing else None,
+                denied=(
+                    (lambda space_id: hub.revoke_user(space_id, viewer.user_id))
+                    if pushing
+                    else None
+                ),
             )
             return operation(service)
 
@@ -1037,6 +1149,12 @@ def create_spaces_router(
         if not isinstance(method, str):
             raise InvalidInput("RPC method must be a string")
         note(space_rpc_method=method)
+        if getattr(request.state, "space_owner_unknown", False) and method in {
+            "data.v1.create",
+            "data.v1.replace",
+            "data.v1.delete",
+        }:
+            raise _ownership_unknown()
         params = body.get("params", {})
         try:
             result = await run(
@@ -1080,24 +1198,17 @@ def create_spaces_router(
         )
         return Response(status_code=204, headers=_NO_STORE)
 
-    async def _snapshot(app_id: str, viewer: SpaceViewer, revision_id: Any, since: Any) -> dict:
-        def read() -> dict:
-            service = SpaceService(space_store, space_access, viewer, None, _display_names)
-            return service.watch(app_id, revision_id, since)
-
-        return await asyncio.to_thread(read)
-
     @router.websocket("/spaces/{app_id}/updates")
     async def space_updates(websocket: WebSocket, app_id: str) -> None:
-        """Push a space's data changes to its viewer's socket.
+        """Push a space's changes to its viewer's socket, for the collections it subscribes to.
 
-        Client frames: ``{"type": "subscribe", "revision_id", "since"}`` (``since`` is a cursor
-        or null) and ``{"type": "unsubscribe"}``. Server frames: ``snapshot`` (answers a subscribe
-        from the change log), ``changed`` (a coalesced burst of writes, scope ``shared`` or
-        ``viewer``), ``revoked`` (read access ended), and ``heartbeat``. Close codes: 4404 when
-        the feature is off or the space is unknown, 4403 when read access is refused, 4409 when
-        the space moved (reconnect with the routing key), and 4429 when the viewer has too many
-        sockets open.
+        Client frames: ``{"type": "subscribe", "revision_id", "collections": [{"name", "limit"}]}``
+        (a later subscribe replaces the set), and ``{"type": "unsubscribe"}``. Server frames:
+        ``snapshot`` (the first ``limit`` records of each collection, as ``{id, version}``),
+        ``changed`` (a coalesced burst of writes, scope ``shared`` or ``viewer``), ``revoked``, and
+        ``heartbeat``. Close codes: 4404 when the feature is off, the space is unknown or
+        unreadable, 4403 when read access ends, 4409 when this process loses the space
+        (reconnect with the routing key), and 4429 past the per-viewer socket cap.
         """
         await websocket.accept()
         state = websocket.app.state
@@ -1116,7 +1227,7 @@ def create_spaces_router(
         except OmnigentError:
             await websocket.close(code=4403)
             return
-        subscriber = hub.subscribe(app_id, viewer.key)
+        subscriber = hub.subscribe(app_id, viewer.key, viewer.user_id)
         if subscriber is None:
             await websocket.close(code=CLOSE_TOO_MANY)
             return
@@ -1125,35 +1236,97 @@ def create_spaces_router(
         finally:
             hub.unsubscribe(subscriber)
 
+    async def _until_warm(app_id: str) -> SpaceCache | None:
+        """Waits out the space's grace period, then returns the cache to read through."""
+        while True:
+            decision = _decide(True, app_id)
+            if decision.catch_up is not None:
+                await asyncio.to_thread(decision.catch_up, app_id)
+                return decision.cache
+            if not decision.warming:
+                return decision.cache
+            await asyncio.sleep(0.25)
+
+    async def _listed(
+        app_id: str,
+        viewer: SpaceViewer,
+        revision_id: str,
+        name: str,
+        limit: int,
+        cache: SpaceCache | None,
+    ) -> list[dict[str, Any]]:
+        """The first *limit* records of a collection as ``{id, version}``, loaded once per key."""
+
+        def load() -> list[dict[str, Any]]:
+            service = SpaceService(
+                space_store, space_access, viewer, None, _display_names, cache=cache
+            )
+            items = service.rpc(
+                app_id, revision_id, "data.v1.list", {"collection": name, "limit": limit}
+            )
+            return [{"id": item["id"], "version": item["version"]} for item in items["items"]]
+
+        key = (app_id, viewer.key, revision_id, name, limit)
+        return await asyncio.shield(
+            _single_flight(inflight_snapshots, key, lambda: asyncio.to_thread(load))
+        )
+
     async def _serve_space_updates(
         websocket: WebSocket, app_id: str, viewer: SpaceViewer, subscriber: Subscriber
     ) -> None:
-        subscribed: dict[str, Any] = {"revision_id": None}
+        # What the socket watches: its revision and collections. Changes wait in ``held`` until
+        # the snapshot for a subscribe has been sent, so the snapshot and the live frames fence.
+        watching: dict[str, Any] = {"revision_id": None, "names": frozenset()}
+        live = asyncio.Event()
+        held: list[tuple[str, Any]] = []
 
         async def send(frame: dict[str, Any]) -> None:
             await websocket.send_text(json.dumps(frame))
 
         async def reader() -> None:
             while True:
+                raw = await websocket.receive_text()
+                if len(raw.encode()) > SPACE_UPDATES_MAX_MESSAGE_BYTES:
+                    raise _Close(1009)
                 try:
-                    message = json.loads(await websocket.receive_text())
+                    message = json.loads(raw)
                 except ValueError:
                     continue
                 if not isinstance(message, dict):
                     continue
                 if message.get("type") == "unsubscribe":
-                    subscribed["revision_id"] = None
+                    watching.update(revision_id=None, names=frozenset())
+                    live.set()
                     continue
                 if message.get("type") != "subscribe":
                     continue
+                revision_id, collections = _parse_subscribe(message)
+                # A subscribe replaces the set; changes for the old set are no longer sent.
+                watching.update(revision_id=None, names=frozenset())
+                live.clear()
+                cache = await _until_warm(app_id)
                 try:
-                    answer = await _snapshot(
-                        app_id, viewer, message.get("revision_id"), message.get("since")
+                    results = await asyncio.gather(
+                        *(
+                            _listed(app_id, viewer, revision_id, name, limit, cache)
+                            for name, limit in collections
+                        )
                     )
                 except (NotFound, SpaceError):
                     raise _Close(4404) from None
-                subscribed["revision_id"] = message.get("revision_id")
-                await send({"type": "snapshot", **answer})
+                except InvalidInput:
+                    raise _Close(4404) from None
+                snapshot = {
+                    "type": "snapshot",
+                    "collections": {
+                        name: items for (name, _), items in zip(collections, results, strict=True)
+                    },
+                }
+                watching.update(
+                    revision_id=revision_id, names=frozenset(name for name, _ in collections)
+                )
+                await send(snapshot)
+                live.set()
 
         async def pusher() -> None:
             loop = asyncio.get_running_loop()
@@ -1161,7 +1334,10 @@ def create_spaces_router(
                 kind, payload = await subscriber.queue.get()
                 if kind == "close":
                     raise _Close(payload)
-                batch: list[tuple[str, Any]] = [(kind, payload)]
+                if kind == "revoked":
+                    await send({"type": "revoked"})
+                    raise _Close(4403)
+                held.append((kind, payload))
                 deadline = loop.time() + SPACE_UPDATES_COALESCE_SECONDS
                 while (remaining := deadline - loop.time()) > 0:
                     try:
@@ -1170,24 +1346,32 @@ def create_spaces_router(
                         break
                     if kind == "close":
                         raise _Close(payload)
-                    batch.append((kind, payload))
-                if subscribed["revision_id"] is None:
-                    continue
-                for frame in _coalesce(batch, subscriber.space_id):
+                    if kind == "revoked":
+                        await send({"type": "revoked"})
+                        raise _Close(4403)
+                    held.append((kind, payload))
+                    if len(held) > SPACE_UPDATES_MAX_HELD_EVENTS:
+                        raise _Close(CLOSE_MOVED)
+                await live.wait()
+                for frame in _coalesce(held, watching["names"]):
                     await send(frame)
+                held.clear()
 
         async def keepalive() -> None:
             while True:
                 await asyncio.sleep(SPACE_UPDATES_HEARTBEAT_SECONDS)
-                if subscribed["revision_id"] is not None:
-                    try:
-                        await _snapshot(app_id, viewer, subscribed["revision_id"], None)
-                    except (NotFound, SpaceError):
-                        await send({"type": "revoked"})
-                        raise _Close(4403) from None
                 await send({"type": "heartbeat"})
 
-        tasks = [asyncio.create_task(run()) for run in (reader, pusher, keepalive)]
+        async def flag_watch() -> None:
+            while True:
+                await asyncio.sleep(SPACE_UPDATES_FLAG_CHECK_SECONDS)
+                if not (
+                    spaces_enabled(websocket.app.state)
+                    and space_owner_cache_enabled(websocket.app.state)
+                ):
+                    raise _Close(4404)
+
+        tasks = [asyncio.create_task(run()) for run in (reader, pusher, keepalive, flag_watch)]
         try:
             done, _pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         finally:
@@ -1209,5 +1393,6 @@ def create_spaces_router(
         space_access=space_access,
         auth_provider=auth_provider,
         permission_store=permission_store,
+        on_access_changed=hub.revoke_user,
     )
     return router

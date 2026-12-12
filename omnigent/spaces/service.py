@@ -39,7 +39,7 @@ import time
 import uuid
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime
 from typing import Any, cast
 
@@ -62,7 +62,6 @@ from omnigent.spaces.actions import (
     validate_update,
 )
 from omnigent.spaces.changes import (
-    CURSOR_PREFIX_V3,
     ChangeBatch,
     ChangeLog,
     decode_cursor,
@@ -463,16 +462,6 @@ COLLECTION_SCOPES = ("shared", "viewer")
 VIEWER_DATA_ROOT = "viewer-data"
 
 
-def _watch_answer(
-    space_id: str, shared: int, viewer: int, changed: dict[str, list[dict]], *, resync: bool
-) -> dict:
-    return {
-        "cursor": encode_cursor(space_id, shared, viewer, prefix=CURSOR_PREFIX_V3),
-        "changed": changed,
-        "resync": resync,
-    }
-
-
 def _changes_answer(
     space_id: str, shared: int, viewer: int, moved: set[str], *, resync: bool, more: bool
 ) -> dict:
@@ -847,6 +836,7 @@ class SpaceService:
         display_names: Callable[[Sequence[str]], dict[str, str]] | None = None,
         cache: SpaceCache | None = None,
         publish: Callable[[str, str, dict, str], None] | None = None,
+        denied: Callable[[str], None] | None = None,
     ) -> None:
         """
         :param store: Where spaces are kept.
@@ -868,6 +858,7 @@ class SpaceService:
         self._display_names = display_names
         self._cache = cache
         self._change_publisher = publish
+        self._denied = denied
         self._salts: dict[str, str] = {}
 
     # -- resolving spaces and permissions ------------------------------------
@@ -875,7 +866,7 @@ class SpaceService:
     def _resolve(self, app_id: Any) -> tuple[Space, SpacePermissions]:
         if not is_space_id(app_id):
             raise NotFound("Space not found")
-        space = self.store.get(app_id)
+        space = self._record(app_id)
         if space is None:
             # Deleting a space can't reach the folders other users keep for it; each goes
             # the next time its user asks for the space.
@@ -883,6 +874,8 @@ class SpaceService:
             raise NotFound("Space not found")
         permissions = self.access.permissions(self.viewer.user_id, space)
         if not permissions.read:
+            if self._denied is not None:
+                self._denied(space.id)
             raise NotFound("Space not found")
         return space, permissions
 
@@ -894,7 +887,30 @@ class SpaceService:
             )
 
     def _files(self, space: Space) -> SpaceFiles:
-        return self.store.space_files(space.id)
+        """The space's shared files. Through the owner cache when this process owns the space:
+        that covers its publication, revisions and bookkeeping as well as its data."""
+        return self._cached(space, self.store.space_files(space.id), "shared")
+
+    def _cached(self, space: Space, files: SpaceFiles, scope: str) -> SpaceFiles:
+        if self._cache is None:
+            return files
+        return self._cache.files(files, space.id, scope)
+
+    def _record(self, app_id: str) -> Space | None:
+        """The space's record, from the owner cache when this process owns it. A fill is
+        accepted only if no write to the space landed while the store was read."""
+        cache = self._cache
+        if cache is None:
+            return self.store.get(app_id)
+        cached = cache.record(app_id)
+        if cached is not None:
+            return Space(**cached)
+        with cache.filling(app_id):
+            epoch = cache.epoch(app_id)
+            space = self.store.get(app_id)
+            if space is not None:
+                cache.put_record(app_id, asdict(space), epoch)
+        return space
 
     # -- what the viewer keeps for one space, in their own files ----------------------
 
@@ -915,7 +931,11 @@ class SpaceService:
         files = self._user_files()
         if writing and not owned_by(space, self.viewer.user_id, self.viewer.registration):
             _mark_space_folders(files)
-        return PrefixedFiles(files, f"{USER_SPACES_ROOT}/{space.id}")
+        return self._cached(
+            space,
+            PrefixedFiles(files, f"{USER_SPACES_ROOT}/{space.id}"),
+            f"viewer:{self.viewer.key}",
+        )
 
     def _forget_own(self, space_id: str) -> None:
         """Remove the viewer's folder for a space that no longer exists; best effort, and
@@ -1377,6 +1397,8 @@ class SpaceService:
         with self._lifecycle(space):
             if name != space.name:
                 renamed = self.store.rename(space.id, name)
+                if self._cache is not None:
+                    self._cache.forget_record(space.id)
                 if renamed is None:
                     raise NotFound("Space not found")
                 space = renamed
@@ -1441,6 +1463,8 @@ class SpaceService:
         # than grant rows for a space that's already gone.
         self.access.forget(space.id)
         self.store.delete(space.id)
+        if self._cache is not None:
+            self._cache.drop_space(space.id)
         # The deleter's own folder for it now; everyone else's the next time they ask for it.
         self._forget_own(space.id)
         return {"id": app_id, "deleted": True}
@@ -3015,75 +3039,35 @@ class SpaceService:
         # Viewer records are in the viewer's own files.
         with self._writing_own_files() if viewer_write else contextlib.nullcontext():
             result = self._rpc(space, permissions, revision, publication, method, params)
-        if method in {"data.v1.create", "data.v1.replace", "data.v1.delete"}:
-            self._announce(space, revision, params, result, method)
         return self._for_space_code(space, result)
 
-    def _announce(
-        self, space: Space, revision: dict, params: dict, result: dict, method: str
-    ) -> None:
-        """Push a committed write to watching sockets; a failure never fails the write."""
-        collection = params.get("collection")
-        scope = "viewer" if collection in revision.get("collection_scopes", {}) else "shared"
-        change = {
-            "collection": collection,
-            "id": result.get("id"),
-            "version": result.get("version"),
-            "deleted": method == "data.v1.delete",
-        }
-        publish = self._change_publisher
-        if publish is None:
-            return
-        try:
-            publish(space.id, scope, change, self.viewer.key)
-        except Exception:  # noqa: BLE001 - the write is committed; the push is best effort
-            _log.warning("could not push a committed space change", exc_info=True)
+    def _committed_hook(
+        self, space: Space, revision: dict
+    ) -> Callable[[str, str, str, bool], None] | None:
+        """Pushes each committed record change of a data write to watching sockets.
 
-    def watch(self, app_id: str, revision_id: Any, since: Any) -> dict:
-        """What changed in a published space since *since*, for a push socket's snapshot.
-
-        Each changed collection lists its records as ``{id, version, deleted}``, the latest per
-        record. ``resync`` is true when the cursor is missing, too old, or from an entry without
-        IDs; the client then re-reads everything. Permission is checked as for any read.
+        Called from the document store at its commit point, so it covers cascades and guard writes,
+        and not replays. Off (no publisher) it is ``None``.
         """
-        space, _permissions, revision, _publication = self._active(
-            app_id, _revision_id(revision_id)
-        )
+        publisher = self._change_publisher
+        if publisher is None:
+            return None
         scopes = revision.get("collection_scopes", {})
-        shared_names = set(revision["collections"]) - set(scopes)
-        shared_log = ChangeLog(self._files(space), "data")
-        viewer_log = ChangeLog(self._own(space), VIEWER_DATA_ROOT) if scopes else None
-        now_shared = ChangeLog.current_bucket()
-        now_viewer = now_shared if viewer_log is not None else 0
-        # Only v3 cursors name records; a polling (v2) cursor has no IDs to answer with.
-        from_v3 = isinstance(since, str) and since.startswith(f"{CURSOR_PREFIX_V3}.")
-        positions = decode_cursor(since, space.id) if from_v3 else None
-        if positions is None:
-            return _watch_answer(space.id, now_shared, now_viewer, {}, resync=True)
-        shared_after, viewer_after = positions
-        shared = shared_log.read(shared_after)
-        viewer = (
-            viewer_log.read(viewer_after)
-            if viewer_log is not None
-            else ChangeBatch(frozenset(), viewer_after, more=False, resync=False)
-        )
-        if shared.resync or viewer.resync:
-            return _watch_answer(space.id, shared.last, viewer.last, {}, resync=True)
-        latest: dict[str, dict[str, dict]] = {}
-        resync = False
-        for entry in (*shared.entries, *viewer.entries):
-            if entry.collection not in scopes and entry.collection not in shared_names:
-                continue
-            if entry.id is None or entry.version is None:
-                resync = True  # noted before IDs were kept: the collection needs a re-read
-                break
-            latest.setdefault(entry.collection, {})[entry.id] = {
-                "id": entry.id,
-                "version": entry.version,
-                "deleted": entry.deleted,
+
+        def committed(collection: str, record_id: str, version: str, deleted: bool) -> None:
+            scope = "viewer" if collection in scopes else "shared"
+            change = {
+                "collection": collection,
+                "id": record_id,
+                "version": version,
+                "deleted": deleted,
             }
-        changed = {name: list(records.values()) for name, records in latest.items()}
-        return _watch_answer(space.id, shared.last, viewer.last, changed, resync=resync)
+            try:
+                publisher(space.id, scope, change, self.viewer.key)
+            except Exception:  # noqa: BLE001 - the write is committed; the push is best effort
+                _log.warning("could not push a committed space change", exc_info=True)
+
+        return committed
 
     def _changes(self, space: Space, revision: dict, params: dict) -> dict:
         """Which collections of the published space moved since the cursor in ``since``.
@@ -3167,16 +3151,16 @@ class SpaceService:
             if error is not None:
                 raise _schema_mismatch(collection, error)
         if viewer_scope:
-            # The viewer's own folder for the space: no one else reads it, so its cache is the
-            # viewer's alone.
             files, root = self._own(space, writing=method in writes), VIEWER_DATA_ROOT
-            scope = f"viewer:{self.viewer.key}"
         else:
             files, root = self._files(space), "data"
-            scope = "shared"
-        if self._cache is not None:
-            files = self._cache.files(files, space.id, scope)
-        store = ImmutableDocumentStore(files, root, limits=_DATA_STORE_LIMITS, track_changes=True)
+        store = ImmutableDocumentStore(
+            files,
+            root,
+            limits=_DATA_STORE_LIMITS,
+            track_changes=True,
+            committed=self._committed_hook(space, revision),
+        )
         # Each scope's rules are enforced over that scope's records: a viewer's unique values
         # and limits count only their own.
         rules = [
