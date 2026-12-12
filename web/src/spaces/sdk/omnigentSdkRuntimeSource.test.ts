@@ -2717,6 +2717,38 @@ describe("omnigent SDK runtime", () => {
         watch.dispose();
       });
 
+      it("delivers a collection read that answers while the page is hidden", async () => {
+        const hiddenLater = {
+          visibilityState: "visible",
+          listeners: [] as (() => void)[],
+          addEventListener(type: string, listener: () => void) {
+            if (type === "visibilitychange") this.listeners.push(listener);
+          },
+        };
+        const runtime = await connected(
+          loadRuntime({ document: hiddenLater as unknown as Document }),
+        );
+        const cardSnapshots: { items: { id: string }[] }[] = [];
+        runtime.client.data
+          .collection("cards")
+          .watch((snapshot) => cardSnapshots.push(snapshot), { intervalMs: 1_000 });
+        await answerChangeCheck(runtime.hostPort);
+        const readId = outstandingRequestId(runtime.hostPort, "data.v1.list");
+        const readsBefore = requestsWithMethod(runtime.hostPort, "data.v1.list").length;
+
+        hiddenLater.visibilityState = "hidden";
+        hiddenLater.listeners.forEach((listener) => listener());
+        respond(runtime.hostPort, {
+          id: readId,
+          ok: true,
+          result: { items: [{ id: "card-2", version: "1", value: {} }], nextCursor: null },
+        });
+        await vi.advanceTimersByTimeAsync(0);
+
+        expect(cardSnapshots.at(-1)?.items.map((item) => item.id)).toEqual(["card-2"]);
+        expect(requestsWithMethod(runtime.hostPort, "data.v1.list")).toHaveLength(readsBefore);
+      });
+
       it("delivers a successful action read that answers while the page is hidden", async () => {
         const hiddenLater = {
           visibilityState: "visible",

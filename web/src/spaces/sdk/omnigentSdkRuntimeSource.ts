@@ -753,7 +753,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
 
   function releaseWatches(changed, resync) {
     feedWatchers.forEach(function (record) {
-      if (record.deferred || record.pendingWhileHidden || resync || (changed && changed.indexOf(record.collection) !== -1)) {
+      if (record.deferred || resync || (changed && changed.indexOf(record.collection) !== -1)) {
         record.deferred = false;
         record.poll();
       }
