@@ -2347,3 +2347,12 @@ def test_claude_terminal_env_keeps_a_user_api_timeout(
         assert terminal_env["API_TIMEOUT_MS"] == "600000"
     else:
         assert "API_TIMEOUT_MS" not in terminal_env
+
+
+def test_claude_terminal_env_keeps_a_user_stream_watchdog_setting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A user's own CLAUDE_ENABLE_STREAM_WATCHDOG=0 reaches Claude Code unchanged."""
+    monkeypatch.setenv("CLAUDE_ENABLE_STREAM_WATCHDOG", "0")
+
+    assert "CLAUDE_ENABLE_STREAM_WATCHDOG" not in build_native_claude_terminal_env(None)

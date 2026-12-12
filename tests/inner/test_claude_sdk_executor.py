@@ -2793,17 +2793,21 @@ async def test_hermetic_turn_carries_user_settings_env_under_omnigent_env(
         "ANTHROPIC_BEDROCK_BASE_URL": "https://gateway.example",
         "CLAUDE_CODE_ENTRYPOINT": "user-settings-entrypoint",
         "CLAUDE_CODE_MAX_OUTPUT_TOKENS": "64000",
+        "CLAUDE_ENABLE_STREAM_WATCHDOG": "0",
     }
     (config_dir / "settings.json").write_text(json.dumps({"env": user_env}))
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(config_dir))
     monkeypatch.setenv("OMNIGENT_CLAUDE_CODE_ENTRYPOINT", "omnigent-entrypoint")
+    monkeypatch.delenv("CLAUDE_ENABLE_STREAM_WATCHDOG", raising=False)
     executor = make_executor(skills_filter=skills_filter)
 
     options = await _turn_options(executor, ExecutorConfig(extra={"max_tokens": 32}))
 
+    settings_passed = expected_base_url is not None
     assert options.env.get("ANTHROPIC_BEDROCK_BASE_URL") == expected_base_url
     assert options.env["CLAUDE_CODE_ENTRYPOINT"] == "omnigent-entrypoint"
     assert options.env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] == "32"
+    assert options.env["CLAUDE_ENABLE_STREAM_WATCHDOG"] == ("0" if settings_passed else "1")
 
 
 async def test_hermetic_turn_reads_relative_config_dir_from_cli_cwd(
@@ -2853,15 +2857,23 @@ async def test_output_token_cap_reaches_cli_and_keeps_thinking_when_a_budget_fit
     assert options.thinking == expected_thinking
 
 
-async def test_retry_policy_reaches_cli_options() -> None:
+@pytest.mark.parametrize(("user_watchdog", "expected_watchdog"), [(None, "1"), ("0", "0")])
+async def test_retry_policy_reaches_cli_options(
+    monkeypatch: pytest.MonkeyPatch, user_watchdog: str | None, expected_watchdog: str
+) -> None:
     from omnigent.spec.types import RetryPolicy
 
+    if user_watchdog is None:
+        monkeypatch.delenv("CLAUDE_ENABLE_STREAM_WATCHDOG", raising=False)
+    else:
+        monkeypatch.setenv("CLAUDE_ENABLE_STREAM_WATCHDOG", user_watchdog)
     options = await _turn_options(
         _default_executor(retry_policy=RetryPolicy(max_retries=2, timeout_per_request_s=45.5))
     )
 
     assert options.env["CLAUDE_CODE_MAX_RETRIES"] == "2"
     assert options.env["API_TIMEOUT_MS"] == "45500"
+    assert options.env["CLAUDE_ENABLE_STREAM_WATCHDOG"] == expected_watchdog
     assert "ANTHROPIC_MAX_RETRIES" not in options.env
     assert "ANTHROPIC_REQUEST_TIMEOUT_SECONDS" not in options.env
 
@@ -2881,6 +2893,26 @@ def test_sandboxed_retry_policy_reaches_relay_header_deadline(monkeypatch) -> No
 
     assert executor._extra_env["API_TIMEOUT_MS"] == "45500"
     assert prepare.call_args.kwargs["response_header_timeout_seconds"] == 75.5
+
+
+def test_sandboxed_launch_keeps_a_user_settings_stream_watchdog(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.inner import claude_sdk_executor as claude
+    from omnigent.inner.datamodel import OSEnvSpec
+
+    (tmp_path / "settings.json").write_text(
+        json.dumps({"env": {"CLAUDE_ENABLE_STREAM_WATCHDOG": "0"}})
+    )
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
+    monkeypatch.delenv("CLAUDE_ENABLE_STREAM_WATCHDOG", raising=False)
+    monkeypatch.setattr(claude, "_find_system_claude", lambda: "/bin/claude")
+    prepared = claude.PreparedClaudeCli("/bin/wrapped", True, sandboxed=True)
+    monkeypatch.setattr(claude, "prepare_claude_cli_path", Mock(return_value=prepared))
+
+    executor = claude.ClaudeSDKExecutor(os_env=OSEnvSpec())
+
+    assert executor._extra_env["CLAUDE_ENABLE_STREAM_WATCHDOG"] == "0"
 
 
 async def test_turn_without_output_cap_keeps_cli_defaults() -> None:

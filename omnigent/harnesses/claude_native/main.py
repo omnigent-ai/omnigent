@@ -281,6 +281,9 @@ _CLAUDE_TOOL_ENV_SCRIPT = "claude_tool_env.sh"
 # Claude Code waits 10 minutes by default for response headers, so a request
 # whose connection died silently (e.g. across host sleep) stalls the turn.
 _CLAUDE_CODE_API_TIMEOUT_ENV = "API_TIMEOUT_MS"
+# Claude Code before 2.1.212 aborts a stream that stops sending events only
+# when this is set; without it a stalled gateway stream hangs the turn.
+_CLAUDE_CODE_STREAM_WATCHDOG_ENV = "CLAUDE_ENABLE_STREAM_WATCHDOG"
 # Claude Code env vars that pin each model-tier alias to a provider-specific
 # model ID.  When set, the /model picker shows these IDs as options rather
 # than normalising to canonical Anthropic names (which the Databricks gateway
@@ -1730,7 +1733,9 @@ def build_native_claude_terminal_env(
     endpoints keep the selected model when it refuses, since their catalogs
     may not serve Claude Code's canonical refusal-fallback target. Model
     requests default to :class:`RetryPolicy`'s per-request timeout so an
-    unanswered request is retried (see :data:`_CLAUDE_CODE_API_TIMEOUT_ENV`).
+    unanswered request is retried (see :data:`_CLAUDE_CODE_API_TIMEOUT_ENV`),
+    and to Claude Code's stream idle watchdog so a stalled response stream is
+    retried (see :data:`_CLAUDE_CODE_STREAM_WATCHDOG_ENV`).
 
     :param claude_config: Optional provider/ucode launch config, e.g.
         one carrying ``{"ANTHROPIC_BASE_URL": "https://example.com"}``.
@@ -1769,13 +1774,12 @@ def build_native_claude_terminal_env(
         _CLAUDE_CODE_ENV_FILE_ENV
     ):
         terminal_env[_CLAUDE_CODE_ENV_FILE_ENV] = claude_tool_env_file()
-    if _CLAUDE_CODE_API_TIMEOUT_ENV not in terminal_env and not os.environ.get(
-        _CLAUDE_CODE_API_TIMEOUT_ENV
-    ):
-        from omnigent.spec.types import RetryPolicy
+    from omnigent.spec.types import RetryPolicy
 
-        retry_env = RetryPolicy().claude_cli.env()
-        terminal_env[_CLAUDE_CODE_API_TIMEOUT_ENV] = retry_env[_CLAUDE_CODE_API_TIMEOUT_ENV]
+    retry_env = RetryPolicy().claude_cli.env()
+    for name in (_CLAUDE_CODE_API_TIMEOUT_ENV, _CLAUDE_CODE_STREAM_WATCHDOG_ENV):
+        if name not in terminal_env and not os.environ.get(name):
+            terminal_env[name] = retry_env[name]
     # A raw credential can override the helper or open Claude's API-key menu.
     for name in native_claude_auth_env_unset(claude_config):
         if name in terminal_env:

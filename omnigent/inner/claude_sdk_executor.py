@@ -152,6 +152,7 @@ logger = logging.getLogger(__name__)
 _GATEWAY_AUTH_REFRESH_MS = 900_000
 _CLAUDE_CODE_ENABLE_TOOL_SEARCH_ENV = "ENABLE_TOOL_SEARCH"
 _CLAUDE_CODE_ENABLE_CLAUDEAI_MCP_ENV = "ENABLE_CLAUDEAI_MCP_SERVERS"
+_CLAUDE_CODE_STREAM_WATCHDOG_ENV = "CLAUDE_ENABLE_STREAM_WATCHDOG"
 # Claude Code floors a thinking budget at this size and requires max_tokens above it.
 _CLAUDE_CODE_MIN_THINKING_BUDGET_TOKENS = 1024
 
@@ -1962,6 +1963,16 @@ def _claude_user_settings_env_with_sources(
     )
 
 
+def _over_user_settings_env(
+    settings_env: Mapping[str, str], env: Mapping[str, str]
+) -> dict[str, str]:
+    """Layer Omnigent's env over user settings env, keeping a user's stream watchdog setting."""
+    merged = {**settings_env, **env}
+    if user_watchdog := settings_env.get(_CLAUDE_CODE_STREAM_WATCHDOG_ENV):
+        merged[_CLAUDE_CODE_STREAM_WATCHDOG_ENV] = user_watchdog
+    return merged
+
+
 def _resolve_gateway_env(
     profile: str | None = None,
     *,
@@ -2829,9 +2840,11 @@ class ClaudeSDKExecutor(Executor):
         if entrypoint := os.environ.get("OMNIGENT_CLAUDE_CODE_ENTRYPOINT"):
             self._extra_env["CLAUDE_CODE_ENTRYPOINT"] = entrypoint
 
-        # Pass the retry budget and response-header timeout to the Claude CLI.
+        # Pass the retry budget, response-header timeout, and stream watchdog to the Claude CLI.
         self._retry_policy = retry_policy if retry_policy is not None else RetryPolicy()
         self._extra_env.update(self._retry_policy.claude_cli.env())
+        if user_watchdog := os.environ.get(_CLAUDE_CODE_STREAM_WATCHDOG_ENV):
+            self._extra_env[_CLAUDE_CODE_STREAM_WATCHDOG_ENV] = user_watchdog
 
         # api_key_helper: shell command the Claude CLI invokes to retrieve a
         # bearer token (``executor.auth: {type: api_key, …}`` path).  Must
@@ -2884,10 +2897,7 @@ class ClaudeSDKExecutor(Executor):
                     settings_env, user_settings_source_paths, user_settings_has_api_key_helper = (
                         _claude_user_settings_env_with_sources(str(effective_cwd))
                     )
-                    self._extra_env = {
-                        **settings_env,
-                        **self._extra_env,
-                    }
+                    self._extra_env = _over_user_settings_env(settings_env, self._extra_env)
                 prepared = prepare_claude_cli_path(
                     self._cli_path,
                     self._os_env_spec,
@@ -4644,7 +4654,7 @@ class ClaudeSDKExecutor(Executor):
         if plugin_dir is not None and (plugin_dir / "skills").is_dir():
             bundle_plugins.append({"type": "local", "path": str(plugin_dir)})
         if resolved.setting_sources == [] and not self._gateway and not brokered:
-            env = {**_claude_user_settings_env(self._cwd), **env}
+            env = _over_user_settings_env(_claude_user_settings_env(self._cwd), env)
         max_output_tokens = cfg.extra.get("max_tokens")
         if max_output_tokens is not None:
             max_output_tokens = int(max_output_tokens)

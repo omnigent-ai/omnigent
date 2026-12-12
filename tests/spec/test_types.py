@@ -64,7 +64,7 @@ def test_harness_kind(executor: ExecutorSpec, expected: str) -> None:
     ],
 )
 def test_claude_cli_retry_environment(policy: RetryPolicy, expected: dict[str, str]) -> None:
-    assert policy.claude_cli.env() == expected
+    assert policy.claude_cli.env() == {**expected, "CLAUDE_ENABLE_STREAM_WATCHDOG": "1"}
 
 
 def test_retry_policy_to_json_round_trips() -> None:
