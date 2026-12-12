@@ -1101,7 +1101,7 @@ describe("omnigent SDK runtime", () => {
       await write;
       await vi.advanceTimersByTimeAsync(0);
       const settled = snapshots.at(-1);
-      expect(settled?.items.map((item) => item.id)).toEqual(["card-9", "a"]);
+      expect(settled?.items.map((item) => item.id)).toEqual(["a", "card-9"]);
       expect(settled?.pending).toEqual([]);
     });
 
@@ -1147,8 +1147,8 @@ describe("omnigent SDK runtime", () => {
       await outcomes;
       await vi.advanceTimersByTimeAsync(0);
       expect(snapshots.at(-1)?.items.map((item) => [item.id, item.version])).toEqual([
-        ["card-9", "2"],
         ["a", "1"],
+        ["card-9", "2"],
       ]);
     });
 
@@ -1408,8 +1408,8 @@ describe("omnigent SDK runtime", () => {
       await vi.advanceTimersByTimeAsync(0);
       expect(snapshots.at(-1)?.pending).toEqual([]);
       expect(snapshots.at(-1)?.items.map((item) => [item.id, item.version])).toEqual([
-        ["card-9", "2"],
         ["a", "1"],
+        ["card-9", "2"],
       ]);
     });
 
@@ -1431,6 +1431,64 @@ describe("omnigent SDK runtime", () => {
 
       expect(snapshots.at(-1)?.pending).toEqual([]);
       expect(listsOf("cards")).toHaveLength(reads + 1);
+    });
+
+    it("keeps a newer read whichever arrives first, the write's answer or the read that follows it", async () => {
+      await pushEvent({ event: "space.push", live: true });
+      client.data.collection("cards").watch((snapshot) => snapshots.push(snapshot));
+      answerLatestList([{ id: "a", value: {}, version: "1" }]);
+      await vi.advanceTimersByTimeAsync(0);
+      // Replies are delivered as microtasks, so flushing them sends the refresh without firing the settlement timer.
+      const flush = async () => {
+        for (let turn = 0; turn < 10; turn += 1) {
+          // oxlint-disable-next-line no-await-in-loop -- each microtask turn runs in order
+          await Promise.resolve();
+        }
+      };
+
+      // The read after the answer arrives before the settlement: a newer peer version must survive it.
+      const first = client.data
+        .collection("cards")
+        .replace("a", { title: "B" }, { ifVersion: "1" });
+      answerLast("data.v1.replace", {
+        ok: true,
+        result: { id: "a", version: "2", value: { title: "B" } },
+      });
+      await flush();
+      answerLatestList([{ id: "a", value: { title: "peer" }, version: "3" }]);
+      await first;
+      await vi.advanceTimersByTimeAsync(0);
+      expect(snapshots.at(-1)?.items.map((item) => [item.id, item.version])).toEqual([["a", "3"]]);
+
+      // The settlement comes first; the read that follows it replaces the settled record with the newer version.
+      const second = client.data
+        .collection("cards")
+        .replace("a", { title: "C" }, { ifVersion: "3" });
+      answerLast("data.v1.replace", {
+        ok: true,
+        result: { id: "a", version: "4", value: { title: "C" } },
+      });
+      await second;
+      await vi.advanceTimersByTimeAsync(0);
+      expect(snapshots.at(-1)?.items.map((item) => [item.id, item.version])).toEqual([["a", "4"]]);
+      await flush();
+      answerLatestList([{ id: "a", value: { title: "peer2" }, version: "5" }]);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(snapshots.at(-1)?.items.map((item) => [item.id, item.version])).toEqual([["a", "5"]]);
+    });
+
+    it("keeps a full first page at its limit when a create settles into it", async () => {
+      await pushEvent({ event: "space.push", live: true });
+      client.data.collection("cards").watch((snapshot) => snapshots.push(snapshot), { limit: 1 });
+      answerLatestList([{ id: "a", value: {}, version: "1" }]);
+      await vi.advanceTimersByTimeAsync(0);
+
+      const created = client.data.collection("cards").create({ title: "New" });
+      answerLast("data.v1.create", { ok: true, result: { id: "card-9", version: "1", value: {} } });
+      await created;
+      await vi.advanceTimersByTimeAsync(0);
+      expect(snapshots.at(-1)?.items.map((item) => item.id)).toEqual(["a"]);
+      expect(snapshots.at(-1)?.pending).toEqual([]);
     });
 
     it("rolls a failed write back and re-reads its collection", async () => {

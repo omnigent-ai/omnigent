@@ -860,9 +860,9 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     });
   }
 
-  function settleOptimistic(name, write, settled) {
+  function settleOptimistic(name, write, settled, answeredAt) {
     watchesOf(name).forEach(function (record) {
-      record.endWrite(write, settled, false);
+      record.endWrite(write, settled, false, answeredAt);
     });
   }
 
@@ -879,6 +879,8 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
 
   // The latest write queued on each record a page has created but the server has not answered yet.
   var writeChains = new Map();
+  // Orders write answers against reads: a read sent after an answer reflects it.
+  var operationSeq = 0;
   function chainKey(name, id) {
     return JSON.stringify([name, id]);
   }
@@ -926,9 +928,10 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
       });
     }
     if (write.kind === 'create') {
-      return [write.item].concat(items.filter(function (item) {
+      // The server lists records oldest first, so a new record goes last.
+      return items.filter(function (item) {
         return item.id !== write.item.id;
-      }));
+      }).concat([write.item]);
     }
     // A settled replace is the server's record. A pending one keeps the record's version and metadata.
     return items.map(function (item) {
@@ -981,9 +984,10 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
       }
       done.resolve(result);
       var settled = write.kind === 'delete' ? { kind: 'delete', id: write.id } : { kind: write.kind, id: write.kind === 'create' ? result.id : write.id, item: result, settled: true };
+      var answeredAt = ++operationSeq;
       // Watches show the answer after the caller has it, so the caller can act on it before a watch does.
       setTimeout(function () {
-        settleOptimistic(name, write, settled);
+        settleOptimistic(name, write, settled, answeredAt);
       }, 0);
       return afterOwnWrite(name)(result);
     }, function (error) {
@@ -1199,6 +1203,8 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
         var remembered = takeSeed(name, limit);
         // The records as the last read saw them, and this page's writes the server has not answered yet.
         var baseItems = remembered !== null ? remembered.items : [];
+        // The send time of the last read applied; a write answered before it is already reflected.
+        var completedReadSent = 0;
         var pendingWrites = [];
         if (remembered !== null) {
           snapshot = { status: 'live', items: remembered.items, nextCursor: remembered.nextCursor, updatedAt: remembered.readAt, error: null, cached: true };
@@ -1286,12 +1292,14 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
           dirty = false;
           inFlight = true;
           controller = new AbortController();
+          var sentAt = ++operationSeq;
           pollCall('data.v1.list', { collection: name, limit: limit }, { signal: controller.signal }, true).then(
             function (page) {
               inFlight = false;
               if (!active) {
                 return;
               }
+              completedReadSent = sentAt;
               failures = 0;
               lastReadAt = Date.now();
               // Under live push the stream reconciles the watch, so it sets no safety read.
@@ -1406,18 +1414,26 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
             }
           },
           // Ends a pending write. A settled write lands in the records; a rolled-back one re-reads them.
-          endWrite: function (write, settled, rollback) {
+          endWrite: function (write, settled, rollback, answeredAt) {
             var at = pendingWrites.indexOf(write);
             if (at !== -1) {
               pendingWrites.splice(at, 1);
             }
+            var reread = Boolean(rollback);
             if (settled) {
-              baseItems = applyWriteToItems(baseItems, settled);
+              if (completedReadSent > answeredAt) {
+                // A read sent after the answer already reflects it; applying the answer now would undo that read.
+              } else if (settled.kind === 'create' && baseItems.length >= limit) {
+                // A full first page cannot take the record; a read brings the page up to date.
+                reread = true;
+              } else {
+                baseItems = applyWriteToItems(baseItems, settled);
+              }
             }
             if (active && !stopped && snapshot.status === 'live') {
               emit();
             }
-            if (rollback) {
+            if (reread) {
               record.poll();
             }
           },
