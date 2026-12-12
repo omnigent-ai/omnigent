@@ -102,15 +102,16 @@ class SysScheduledTaskCreateTool(Tool):
     def description(cls) -> str:
         """:returns: Human-readable description of the tool."""
         return (
-            "Create a scheduled task: a saved prompt that runs an agent session "
-            "on a recurring schedule (RRULE). Provide the agent to run, the "
-            "prompt to send it, and the recurrence rule. The workspace is optional: "
-            "a connected-host directory (defaulting to its home), or a repository URL "
-            "for managed_sandbox (defaulting to the provider's repository). With "
+            "Create an automation: a saved prompt that runs an agent session on a "
+            "recurring schedule (rrule) or on Omnigent events (trigger_config). "
+            "Provide the agent to run, the prompt to send it, and either an rrule "
+            "or a trigger_config. The workspace is optional: a connected-host "
+            "directory (defaulting to its home), or a repository URL for "
+            "managed_sandbox (defaulting to the provider's repository). With "
             "connected_host, optionally pin a host and/or a workspace on it; with no "
             "pinned host it runs on your live host at fire time (the owner must have an online "
             "host then, else the run is recorded as failed). The task fires "
-            "automatically on its schedule until deleted."
+            "automatically until paused or deleted."
         )
 
     def get_schema(self) -> dict[str, Any]:
@@ -135,6 +136,22 @@ class SysScheduledTaskCreateTool(Tool):
                             ),
                         },
                         "rrule": {"type": "string", "description": _RRULE_DESC},
+                        "trigger_config": {
+                            "type": "object",
+                            "description": (
+                                "Event trigger config in place of rrule; each matching event "
+                                "starts one run whose prompt lists the event. For Omnigent "
+                                "session and Factory events, pass "
+                                "{'provider': 'omnigent', 'events': [...]} with "
+                                "optional filters: agent_id, agent_ids, project_id, project_ids, "
+                                "session_ids, created_by_session_id, labels, title_contains, "
+                                "muted_session_ids, include_own_sessions. Events: "
+                                "session.created, session.renamed, session.archived, "
+                                "session.unarchived, turn.completed, "
+                                "turn.failed, input.requested, input.resolved, comment.created, "
+                                "ticket.created, ticket.updated, ticket.ask, ticket.comment."
+                            ),
+                        },
                         "agent_id": {
                             "type": "string",
                             "description": (
@@ -281,7 +298,6 @@ class SysScheduledTaskCreateTool(Tool):
                     },
                     "required": [
                         "name",
-                        "rrule",
                         "agent_id",
                         "permission_mode",
                     ],
@@ -370,6 +386,15 @@ class SysScheduledTaskUpdateTool(Tool):
                             ),
                         },
                         "rrule": {"type": "string", "description": _RRULE_DESC},
+                        "trigger_config": {
+                            "type": ["object", "null"],
+                            "description": (
+                                "Replace the task's event trigger, in the shape "
+                                "sys_scheduled_task_create takes; the task then runs on "
+                                "events instead of a schedule. Send null with an rrule to "
+                                "turn an event-triggered task back into a scheduled one."
+                            ),
+                        },
                         "agent_id": {
                             "type": "string",
                             "description": (

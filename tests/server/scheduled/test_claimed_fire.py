@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import contextvars
+import json
 import logging
 import threading
 import time
@@ -3480,3 +3481,111 @@ async def test_recovery_fails_an_interrupted_timer_firing_without_inspecting_it(
     )
     # Recording the result removes the spent one-shot timer.
     assert store.get(claimed.task.id) is None
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_an_event_run_sends_the_prompt_with_its_event(store, enabled: bool) -> None:
+    from omnigent.server.scheduled import session_triggers
+    from omnigent.server.scheduled.schedule import event_trigger_key
+
+    created = store.create(
+        uuid.uuid4().hex,
+        "watcher",
+        "Review the finished session.",
+        session_triggers.EVENT_TRIGGER_RULE,
+        None,
+        _AGENT_ID,
+        "UTC",
+        workspace="/repo",
+        host_id=_HOST_ID,
+        trigger_config={"provider": "omnigent", "events": ["turn.completed"]},
+    )
+    key = event_trigger_key("omnigent", "s1:turn.completed:resp_1")
+    assert (
+        store.record_event_run(
+            created, now=1_000, trigger_key=key, host_id=_HOST_ID, max_runs_per_minute=10
+        )
+        == "recorded"
+    )
+    [pending] = store.list_pending_runs()
+    claimed = store.claim_pending_run(pending, now=1_001, lease_seconds=_LEASE_SECONDS)
+    assert claimed is not None
+    task, run = claimed
+    clock = FakeClock(1_001)
+    prompts: list[str] = []
+
+    async def dispatch(conv: Any, fired: ScheduledTask) -> None:
+        prompts.append(fired.prompt)
+
+    deps = _deps(store)
+    session_triggers.configure(store, deps.conversation_store, None, is_enabled=lambda: enabled)
+    try:
+        executor = ClaimedRunExecutor(deps, launch_dispatch=dispatch)
+        await executor.fire(
+            task, StartupLease(store, run, now=clock.now, lease_seconds=_LEASE_SECONDS)
+        )
+    finally:
+        session_triggers.configure(None)
+
+    if not enabled:
+        # Turned off after the event was recorded: the run is skipped, not sent.
+        assert prompts == []
+        [finished] = store.list_runs(task.id)[0]
+        assert (finished.status, finished.error_code) == ("skipped", "session_triggers_off")
+        return
+    [prompt] = prompts
+    assert prompt.startswith("Review the finished session.\n\n<omnigent-trigger-events>\n")
+    event = json.loads(prompt.split("\n")[-2])
+    assert (event["provider"], event["session_id"], event["type"]) == (
+        "omnigent",
+        "s1",
+        "turn.completed",
+    )
+    # The saved task keeps its own prompt.
+    assert store.get(task.id).prompt == "Review the finished session."
+
+
+async def test_an_event_run_out_of_its_tasks_project_is_skipped(
+    store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.server.scheduled import session_triggers
+    from omnigent.server.scheduled.schedule import event_trigger_key
+
+    created = store.create(
+        uuid.uuid4().hex,
+        "watcher",
+        "Review the finished session.",
+        session_triggers.EVENT_TRIGGER_RULE,
+        None,
+        _AGENT_ID,
+        "UTC",
+        workspace="/repo",
+        host_id=_HOST_ID,
+        trigger_config={"provider": "omnigent", "events": ["turn.completed"]},
+    )
+    key = event_trigger_key("omnigent", "s1:turn.completed:resp_1")
+    store.record_event_run(
+        created, now=1_000, trigger_key=key, host_id=_HOST_ID, max_runs_per_minute=10
+    )
+    [pending] = store.list_pending_runs()
+    claimed = store.claim_pending_run(pending, now=1_001, lease_seconds=_LEASE_SECONDS)
+    assert claimed is not None
+    task, run = claimed
+
+    def out_of_scope(*_args: Any, **_kwargs: Any) -> str:
+        raise session_triggers.EventOutOfScope("its project moved")
+
+    monkeypatch.setattr(session_triggers, "render_event_prompt", out_of_scope)
+    dispatch = AsyncMock()
+    deps = _deps(store)
+    session_triggers.configure(store, deps.conversation_store, None, is_enabled=lambda: True)
+    try:
+        executor = ClaimedRunExecutor(deps, launch_dispatch=dispatch)
+        await executor.fire(
+            task, StartupLease(store, run, now=FakeClock(1_001).now, lease_seconds=_LEASE_SECONDS)
+        )
+    finally:
+        session_triggers.configure(None)
+    dispatch.assert_not_awaited()
+    [finished] = store.list_runs(task.id)[0]
+    assert (finished.status, finished.error_code) == ("skipped", "event_out_of_scope")

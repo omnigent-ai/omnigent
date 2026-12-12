@@ -243,6 +243,28 @@ Firing is fire-and-forget: the guard steps run synchronously so a dead fire cost
 
 The transcript hides only the exact tagged unattended-run note appended by the scheduler. The agent still receives it, and stored messages retain it. Modified notes, other text inside the tags, and older untagged messages remain visible and copyable.
 
+## Running on Omnigent events
+
+An automation can run when something happens in Omnigent instead of on a schedule. Send `trigger_config` in place of `rrule` to `POST /v1/scheduled-tasks`. This needs the database scheduler (`automations_v2`) and the `session_triggers` feature (off by default), and the server advertises `scheduled_task_session_triggers` in `/v1/info` when it accepts the field. The server gives the automation a weekly `rrule` of its own, which a server with event triggers skips, and keeps the trigger as a hidden first line of the stored prompt; responses return the prompt without it and the trigger as `trigger_config`. To switch an automation back to a schedule, `PATCH` it with `trigger_config: null` and an `rrule`.
+
+A server or client without event triggers sees an ordinary weekly automation whose prompt starts with that line: it runs the prompt on the rule, and it can pick up an event's waiting run and send the prompt without the event. Turn `session_triggers` on only once every server on the database runs a release with it, and before rolling a server back, turn the feature off and pause or delete the event-triggered automations.
+
+```json
+{"provider": "omnigent",
+ "events": ["turn.completed", "turn.failed", "input.requested", "ticket.ask"],
+ "project_ids": ["..."], "muted_session_ids": ["..."]}
+```
+
+- Session events: `session.created`, `session.renamed`, `session.archived`, `session.unarchived`, `turn.completed`, `turn.failed`, `input.requested` (an approval or question), `input.resolved`, and `comment.created`.
+- Project ticket events (Factory): `ticket.created`, `ticket.updated`, `ticket.ask` and `ticket.comment`.
+- Optional filters: `agent_id`/`agent_ids`, `project_id`/`project_ids`, `session_ids`, `created_by_session_id`, `labels`, `title_contains`, and `muted_session_ids`. A muted session no longer starts runs for routine events; `input.requested`, `turn.failed` and `ticket.ask` are never muted. `include_own_sessions` (default `false`) keeps the task's own sessions from triggering it.
+- Only events on sessions the owner holds a grant on, and tickets in projects the owner can read, start runs. An automation that continues a session filed in a project hears only that project. Both are checked again when a run starts: an event whose session has moved out of the trigger's projects, or out of the project of the session the automation continues, is skipped (`event_out_of_scope`) instead of delivered.
+- Each event starts one run, within the scheduler's poll (15 seconds by default). Its prompt lists the event after the task's prompt inside `<omnigent-trigger-events>`, with the session title, status, failure or question summary, or ticket title and stage the owner can read when the run starts. The run stores no event data; its trigger key names the event.
+- A task that continues one session gets each event as a message in that session, also while the session is busy; the session takes it when its turn allows.
+- A task starts at most 10 event runs a minute; dropped events are recorded as one `skipped` run (`rate_limited`) per minute.
+
+Agents create such a task with `sys_scheduled_task_create` and its `trigger_config` argument.
+
 ## Telling tools whether a session is automated
 
 Every harness the runner launches for a session gets `OMNIGENT_EXECUTION_SOURCE` in its environment, so a CLI or script the session runs can check how the session came to exist. It has one of three values:
@@ -336,7 +358,7 @@ A create request may also set `first_run_at` (epoch seconds) when the server adv
 
 `kind` is `automation` (the default), `reminder`, or `timer` (see Timers above; only `sys_timer_set` creates timers, and they can be deleted but not updated or run now). A reminder is a one-time (`COUNT=1`) task that continues a given `session_id`; the create is rejected otherwise, so the marker can't set a recurring automation apart from the others. It labels the task for clients and does not change how it runs, except that a reminder in a managed sandbox session runs in that session's sandbox (see Reminders). `GET /v1/scheduled-tasks` lists automations only, so reminders stay off the Automations page; pass `kind=all` to include reminders and timers (other values are a 422). `GET /v1/scheduled-tasks/{id}` returns either, so links to a reminder, such as one from the Inbox, still open. `sys_scheduled_task_list` asks for `all`, so an agent can still find a reminder to cancel. An update can't set `kind`, but an update that gives a reminder a recurring rule, clears its `session_id`, or switches it to `session_mode: "new"` makes it an `automation` for good, except for a reminder in its session's sandbox, which refuses it (see Reminders). `sys_reminder_set` creates reminders. A server that doesn't advertise `scheduled_task_one_time` can't create one: servers older than the field reject it, and the others reject the one-time rule.
 
-A task response carries `id`, `name`, `prompt`, `rrule`, `owner_user_id`, `agent_id`, `timezone`, `created_at`, `model_override`, `reasoning_effort`, `permission_mode`, `max_cost_usd`, `max_retries`, `overlap_mode`, `session_mode`, `session_id`, `source_session_id`, `kind`, `workspace`, `host_id`, `execution_target`, `project_id`, `state`, `last_run_at`, `last_run_status`, `last_run_conversation_id`, `next_run_at`, `updated_at`, `viewer_role` (`owner`, or `viewer` for someone it is shared with), `owner_display_name` (the owner's name for a viewer, `null` for the owner), and `shareable`. With automations v2, a trigger automation's `rrule` is `null`: the server decides when it polls, though a saved `COUNT` or `UNTIL` still ends it. The legacy scheduler polls a trigger on its saved rule and returns it.
+A task response carries `id`, `name`, `prompt`, `rrule`, `trigger_config` (null for a scheduled task), `owner_user_id`, `agent_id`, `timezone`, `created_at`, `model_override`, `reasoning_effort`, `permission_mode`, `max_cost_usd`, `max_retries`, `overlap_mode`, `session_mode`, `session_id`, `source_session_id`, `kind`, `workspace`, `host_id`, `execution_target`, `project_id`, `state`, `last_run_at`, `last_run_status`, `last_run_conversation_id`, `next_run_at`, `updated_at`, `viewer_role` (`owner`, or `viewer` for someone it is shared with), `owner_display_name` (the owner's name for a viewer, `null` for the owner), and `shareable`. With automations v2, a trigger automation's `rrule` is `null`: the server decides when it polls, though a saved `COUNT` or `UNTIL` still ends it. The legacy scheduler polls a trigger on its saved rule and returns it.
 
 ## Current limits
 

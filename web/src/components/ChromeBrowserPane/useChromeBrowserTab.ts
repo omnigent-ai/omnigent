@@ -7,7 +7,7 @@ import {
 } from "@/lib/chromeBrowserCommands";
 import { randomUUID } from "@/lib/randomUUID";
 import { readSessionWorkspaceState, writeSessionWorkspaceState } from "@/lib/sessionWorkspaceState";
-import type { ChromeBrowserTab } from "./chromeBrowserProtocol";
+import { type ChromeBrowserTab, isNewTabUrl } from "./chromeBrowserProtocol";
 
 export const CHROME_BROWSER_LABEL = "Chrome browser";
 
@@ -119,7 +119,7 @@ function sameAddress(a: string, b: string): boolean {
 
 /** A tab showing nothing yet, as the host opens one. */
 function isBlankTab(tab: ChromeBrowserTab): boolean {
-  return tab.url === "about:blank" || tab.url === "";
+  return isNewTabUrl(tab.url);
 }
 
 function sameRail(a: RailState, b: RailState): boolean {

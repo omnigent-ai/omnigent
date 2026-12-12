@@ -3337,3 +3337,47 @@ async def test_a_busy_session_never_holds_back_a_timer(store, repeat: bool) -> N
     await _drain(scheduler)
     busy.assert_not_awaited()
     fire.assert_awaited_once()
+
+
+async def test_an_event_task_skips_its_rule_and_runs_its_event_runs(store) -> None:
+    from omnigent.server.scheduled.schedule import event_trigger_key
+    from omnigent.server.scheduled.session_triggers import EVENT_TRIGGER_RULE
+
+    clock = FakeClock(1_800_000_000)
+    task = store.create(
+        uuid.uuid4().hex,
+        "watcher",
+        "prompt",
+        EVENT_TRIGGER_RULE,
+        None,
+        uuid.uuid4().hex,
+        "UTC",
+        trigger_config={"provider": "omnigent", "events": ["turn.completed"]},
+    )
+    assert task.next_run_at is not None
+    fire = AsyncMock()
+    scheduler = PersistentTaskScheduler(store, fire, AsyncMock(), now=clock.now)
+    # The rule's occurrence comes due: it is passed over without a run.
+    clock.advance(task.next_run_at - int(clock.now()) + 1)
+    await scheduler.poll_once()
+    await _drain(scheduler)
+    fire.assert_not_awaited()
+    stored = store.get(task.id)
+    assert stored.next_run_at > task.next_run_at
+    assert store.list_runs(task.id)[0] == []
+    # An event's run starts like a Run now request.
+    key = event_trigger_key("omnigent", "s1")
+    assert (
+        store.record_event_run(
+            stored,
+            now=int(clock.now()),
+            trigger_key=key,
+            host_id=occurrence_host_id(stored, key),
+            max_runs_per_minute=10,
+        )
+        == "recorded"
+    )
+    await scheduler.poll_once()
+    await _drain(scheduler)
+    [(_, lease)] = [call.args for call in fire.await_args_list]
+    assert lease.run.trigger_key == key

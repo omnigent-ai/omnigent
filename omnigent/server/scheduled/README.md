@@ -511,6 +511,116 @@ wrong:
 - Teardown only applies to server-managed sandbox hosts, and is safe to repeat, so
   two replicas can recover the same run.
 
+## Event triggers
+
+A task with a `trigger_config` runs on events. No column holds the trigger: the
+store keeps it as the stored prompt's first line,
+`<!-- omnigent-event-trigger v1 {json} -->`, with `<` and `>` escaped, and splits
+it off when it reads a task (`split_event_trigger`), so a task's `prompt` is what
+the agent receives and its `trigger_config` is the trigger. A prompt edit keeps
+the trigger; `trigger_config: null` removes it. The JSON names a `provider`; each
+provider validates its own shape, and its encoded size is capped at 12,000
+characters (a larger one is a 400). The task keeps an `rrule`
+(`EVENT_TRIGGER_RULE`, weekly): this server computes its next run as usual but
+passes over each due occurrence without a run (`skip_scheduled_occurrence`), and
+legacy timers never arm it.
+
+Finding a workspace's event-triggered tasks reads its tasks in primary-key pages
+of 500 (`list_event_triggered_tasks`) and keeps the active ones whose prompt
+carries a trigger for the provider, since nothing indexed marks them. Each
+replica does this once per workspace when its 15-second cache expires and an
+event arrives, so the cost grows with the workspace's tasks of every kind.
+
+Each matching event records one `scheduled` run keyed
+`event:<provider>:<occurrence>` in `trigger_key`. The run stores nothing else
+about the event: the key names it, and runs are unique per key, so a repeated
+event records nothing. The host owner claims the run on a later poll like a Run
+now request (within `poll_seconds`, 15 s by default). When it fires,
+`render_event_prompt` rebuilds the event from the key, a retry's from the key it
+retries, and appends it to the task's prompt as a JSON line, with details the
+owner can read then. A run whose task was paused, or lost its trigger, before
+the claim is recorded as `skipped` (`trigger_inactive`); one claimed while the
+`session_triggers` feature is off is skipped as `session_triggers_off`.
+
+Event triggers need the database scheduler and the `session_triggers` feature;
+the API rejects them otherwise and advertises `scheduled_task_session_triggers`
+when it accepts them. A server without this code reads an event-triggered task as
+an ordinary weekly automation whose prompt starts with the header: it runs the
+task on its rule, and it can claim a waiting event run and send the prompt
+without its event. So turn `session_triggers` on only once every server on the
+database runs this release, and before rolling a server back, turn it off and
+pause or delete the event-triggered automations.
+
+### Session triggers
+
+The `omnigent` provider ([session_triggers.py](session_triggers.py)) fires on
+the server's own session events: `session.created`, `session.renamed`,
+`session.archived`, `session.unarchived`, `turn.completed`,
+`turn.failed`, `input.requested` (an approval or a question), `input.resolved`
+and `comment.created`; and, when Factory runs, on project ticket activity:
+`ticket.created`, `ticket.updated`, `ticket.ask` and `ticket.comment`.
+
+```json
+{"provider": "omnigent", "events": ["turn.completed", "ticket.ask"],
+ "agent_ids": ["..."], "project_ids": ["..."], "session_ids": ["..."],
+ "created_by_session_id": "...", "labels": {"k": "v"}, "title_contains": "deploy",
+ "muted_session_ids": ["..."], "include_own_sessions": false}
+```
+
+- `muted_session_ids` drops routine events from those sessions;
+  `input.requested`, `turn.failed` and `ticket.ask` (`UNMUTABLE_EVENTS`) always
+  fire. `session_triggers` is read live from the feature flags, so turning it
+  off stops recording at once.
+- Ticket events come from `FactoryRuntime.on_ticket_events`, which runs on the
+  replica that wrote the ticket. The worker reads the event at that position,
+  maps its kind, and records a run for each matching task whose owner can read
+  the project (`project_level`). A ticket event written by the task's own
+  continued session is ignored unless `include_own_sessions` is set.
+- At fire time the event must still be within the task's projects: the
+  trigger's project filter and the project of the session the task continues are
+  checked again against where the event's session or ticket is now. A session
+  moved out, or a task rebound to another project's session, since the event was
+  recorded ends the run `skipped` (`event_out_of_scope`) before any detail is read.
+- At fire time `render_event_prompt` adds what the owner can read then: a
+  session's title, live status, agent, project, parent, and the last error or
+  the pending question; a ticket's title, stage, assignee, `needs-human` label,
+  and who wrote the event and what it changed or asked. A session or project the
+  owner cannot read is listed by ID only.
+
+- The server queues each event where it happens; one background worker matches
+  it and records runs, so matching and recording happen off the request path
+  (only resolving a native session's harness is read there). Turning the
+  feature off stops the worker before its next page of tasks and before each
+  task's write. A run
+  survives a replica restart once it is recorded; an event still queued when
+  the replica stops is lost. A turn the runner drives ends at its
+  `response.completed`. A native turn ends when its forwarder reports it
+  (Claude's `Stop` hook, Codex's turn end), by the rule a sub-agent's return
+  uses, including a confirmed completion after a previous turn's late failure.
+  An idle edge alone (a transcript lull, PTY quiet, a stop) is not a turn end.
+- Only sessions the owner holds a grant on (their own, or shared with them)
+  fire; admin access and public sessions don't count. A sub-agent session is
+  checked through its root.
+- A task that continues a session filed in a project (or whose root is) hears
+  only that project's sessions and tickets, whatever its trigger says. A
+  project-scoped agent must also set `project_ids` to its own projects when it
+  creates or edits a trigger. A sub-agent filed nowhere counts as its root's
+  project.
+- By default a task ignores the sessions it created or continues, and their
+  sub-agents, so its own turns cannot trigger it again. Routine events from a
+  session any event automation created or continues are ignored too, so two
+  orchestrators cannot keep waking each other; `input.requested`, `turn.failed`
+  and `ticket.ask` from such a session still fire.
+- A task records a run only while it has fewer than 10 event runs from the last
+  minute. The check reads at most the task's 20 newest runs of that minute through
+  the scheduled-at index, and 20 runs of any kind in a minute count as over the cap.
+  An event past the cap is dropped, and one `skipped` run (`rate_limited`) per
+  minute records the drop.
+- A task that continues one session sends each event's run into that session
+  as it is claimed, also while the session is busy: a native CLI holds the
+  message until its turn ends, and other harnesses take it into the running
+  turn. Nothing batches events on the server.
+
 ## Run states and interruptions
 
 These diagrams cover the database scheduler with the built-in executor. They show

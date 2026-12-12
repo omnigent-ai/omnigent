@@ -25,6 +25,7 @@ from omnigent.server.routes._auth_helpers import (
     require_access,
 )
 from omnigent.server.routes._errors import session_not_found
+from omnigent.server.scheduled import session_triggers
 from omnigent.stores import ConversationStore
 from omnigent.stores.comment_store import (
     MAX_COMMENT_PAGE_SIZE,
@@ -265,6 +266,7 @@ def create_comments_router(
             # client's Edit/Delete affordances key off ``created_by is None``.
             created_by=attribution_user(user_id),
         )
+        session_triggers.notify("comment.created", session_id, occurrence=comment.id)
         return asdict(comment)
 
     @router.get("/sessions/{session_id}/comments")
