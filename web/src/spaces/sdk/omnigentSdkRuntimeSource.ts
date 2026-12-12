@@ -15,6 +15,7 @@ import {
   SPACE_LIMITS,
   SPACE_METHOD_CAPABILITY,
   SPACE_MUTATING_METHODS,
+  SPACE_PROJECT_ID_PATTERN,
   SPACE_PROTOCOL_VERSION,
   SPACE_REPORT_MESSAGE_TYPE,
 } from "./spaceProtocol";
@@ -34,6 +35,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
   var PROTOCOL = config.protocol;
   var METHOD_CAPABILITY = config.methodCapability;
   var MUTATING = config.mutatingMethods;
+  var PROJECT_ID_PATTERN = new RegExp(config.projectIdPattern);
   var KEY_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.:-]*$/;
   var RETRYABLE_CODES = ['UNAVAILABLE', 'DEADLINE_EXCEEDED', 'RESOURCE_EXHAUSTED'];
   var MAY_HAVE_APPLIED = ' The change may still have been applied; retry with the same idempotency key.';
@@ -1884,11 +1886,26 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
       tickets: Object.freeze({
         // Only a Home space of a Factory project has a project to read; it is bound by the host.
         canRead: hasCapability('tickets.read') && context.ticketsAvailable === true,
+        // A space may name any project it knows the ID of; the viewer decides for each one.
+        canReadProjects: hasCapability('tickets.read') && context.ticketProjectsAvailable === true,
         summary: function (options) {
           return call('tickets.v1.summary', {}, options);
         },
         list: function (params, options) {
           return call('tickets.v1.list', params || {}, options);
+        },
+        forProject: function (projectId) {
+          if (typeof projectId !== 'string' || !PROJECT_ID_PATTERN.test(projectId)) {
+            throw new OmnigentError('INVALID_ARGUMENT', 'projectId must be 1-128 characters of A-Z, a-z, 0-9, _ . : -');
+          }
+          return Object.freeze({
+            summary: function (options) {
+              return call('tickets.v1.summary', { projectId: projectId }, options);
+            },
+            list: function (params, options) {
+              return call('tickets.v1.list', Object.assign({}, params || {}, { projectId: projectId }), options);
+            },
+          });
         },
       }),
       sessions: Object.freeze({
@@ -2104,6 +2121,7 @@ export function buildOmnigentSdkBootstrapScript({
     limits: SPACE_LIMITS,
     methodCapability: SPACE_METHOD_CAPABILITY,
     mutatingMethods: Array.from(SPACE_MUTATING_METHODS),
+    projectIdPattern: SPACE_PROJECT_ID_PATTERN.source,
     themeTokens: SPACE_THEME_TOKEN_NAMES,
   };
   return `${OMNIGENT_SDK_RUNTIME_SOURCE}(${toInlineScriptJson(config)});`;

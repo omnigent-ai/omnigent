@@ -482,6 +482,13 @@ const APP_BINDINGS = {
     label: "Stop response",
     chords: () => [{ key: "Escape" }],
   },
+  // Literal Control on macOS too, as Claude Code's terminal reads it.
+  "response.runInBackground": {
+    handler: elsewhere("The composer's Ctrl+B while a Claude Code native task runs."),
+    group: "chats",
+    label: "Run task in background",
+    chords: () => [{ ctrl: true, key: "b" }],
+  },
   "message.previous": {
     handler: app("hooks/useMessageNavHotkeys.ts"),
     group: "chats",

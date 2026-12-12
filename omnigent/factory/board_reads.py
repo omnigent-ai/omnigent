@@ -128,10 +128,9 @@ def authorize_lead(
     for project in (own, target):
         if not factory.project_active(project):
             raise not_found()
-        if (factory.project_level(project, user_id) or 0) < LEVEL_READ:
+        if (factory.project_level(project, own.user_id) or 0) < LEVEL_READ:
             raise not_found()
-    if reading:
-        require_reader(own, target)
+    require_reader(own, target)
     factory.require_coordination(
         source.id,
         "Reading another project's board" if reading else "Filing in another project",
