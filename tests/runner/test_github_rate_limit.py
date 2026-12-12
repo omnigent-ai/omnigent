@@ -238,6 +238,14 @@ def test_a_zero_exit_rate_limited_account_check_answers_nothing(
     assert answer == github_resource._NO_ACCOUNTS
     assert started == [["auth", "status", "--json", "hosts"]]
 
+    # With the flag off, the check reads as a failing sign-in, as before.
+    github_resource._forget_gh_accounts()
+    with pr_resource.github_read_budget_scope(False):
+        off = github_resource._read_accounts("/root")
+    assert not off.authenticated and not off.unanswered
+    assert [account["state"] for account in off.accounts] == ["error"]
+    assert "_error" not in off.accounts[0]
+
 
 def _workspace_checkout(tmp_path: Path) -> Path:
     """A git checkout on a branch with one commit, whose ``origin`` is on the held host."""
