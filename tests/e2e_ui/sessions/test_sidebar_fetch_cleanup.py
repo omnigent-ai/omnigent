@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from datetime import UTC, datetime, timedelta
 from urllib.parse import parse_qs, urlparse
 
@@ -573,7 +574,7 @@ def test_opaque_cursor_survives_removing_last_visible_session(
         f"**/v1/sessions/{target}/events", lambda route: route.fulfill(json={"queued": True})
     )
     page.route(
-        f"**/v1/sessions/{target}",
+        re.compile(rf"/v1/sessions/{target}(\?[^/]*)?$"),
         lambda route: route.fulfill(
             json={
                 "id": target,

@@ -30,7 +30,13 @@ import {
 } from "@tanstack/react-query";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { currentPendingOrder, streamPendingStateSince } from "@/lib/pendingStateLedger";
-import { authenticatedFetch, getCurrentUserId } from "@/lib/identity";
+import {
+  authenticatedFetch,
+  getCurrentUserId,
+  releaseReplacementWrite,
+  reserveReplacementWrite,
+  type ReplacementWrite,
+} from "@/lib/identity";
 import { isSupersededWrite, supersededWriteLanded } from "@/lib/supersededWrite";
 import { filterSessionScope, sessionVisibility } from "@/lib/sessionVisibility";
 import { startTimedInteraction } from "@/lib/analyticsEmit";
@@ -236,6 +242,73 @@ export interface UseConversationsOptions {
    * any observed field.
    */
   notifyOnChangeProps?: readonly (keyof ReturnType<typeof useInfiniteQuery>)[];
+}
+
+/** At most this many per-session requests of a bulk or project action run at once. */
+const SESSION_FANOUT_CONCURRENCY = 8;
+
+/**
+ * Wrap tasks so at most `limit` run at once, starting in call order. A finished task hands
+ * its slot straight to the next waiter, so a new caller can't slip in ahead of it.
+ */
+function limitConcurrency(limit: number): <T>(task: () => Promise<T>) => Promise<T> {
+  let active = 0;
+  const waiting: (() => void)[] = [];
+  return async (task) => {
+    if (active < limit) active++;
+    else
+      await new Promise<void>((resolve) => {
+        waiting.push(resolve);
+      });
+    try {
+      return await task();
+    } finally {
+      const next = waiting.shift();
+      if (next) next();
+      else active--;
+    }
+  };
+}
+
+// Callers never read usage from these PATCH responses, so skip the spawn-tree usage roll-up.
+const SKIP_USAGE_QUERY = "?include_usage=false";
+
+const archiveReplacesKey = (id: string) => `session:${id}:archived`;
+const projectReplacesKey = (id: string) => `session:${id}:project`;
+
+// Each session's archive and filing writes, chained in the order they were asked for.
+const sessionWrites = new Map<string, Promise<void>>();
+
+/**
+ * Run `write` after every earlier archive or filing write for the same session, even one
+ * still waiting in a queue, so a later click (Undo, a single unarchive or move) lands last.
+ * When `replacesKey` is given, claim the replacement slot before queuing so any earlier
+ * write of that field — whether already waiting out a 429 or still queued — is superseded
+ * on 429 rather than delaying the newer write.
+ */
+function inSessionWriteOrder<T>(
+  sessionId: string,
+  write: (replacement?: ReplacementWrite) => Promise<T>,
+  replacesKey?: string,
+): Promise<T> {
+  const replacement = replacesKey === undefined ? undefined : reserveReplacementWrite(replacesKey);
+  const previous = sessionWrites.get(sessionId) ?? Promise.resolve();
+  const result = previous.then(async () => {
+    try {
+      return await write(replacement);
+    } finally {
+      if (replacement !== undefined) releaseReplacementWrite(replacement);
+    }
+  });
+  const settled = result.then(
+    () => undefined,
+    () => undefined,
+  );
+  sessionWrites.set(sessionId, settled);
+  void settled.then(() => {
+    if (sessionWrites.get(sessionId) === settled) sessionWrites.delete(sessionId);
+  });
+  return result;
 }
 
 export class BulkConversationMutationError extends Error {
@@ -1054,18 +1127,22 @@ export async function archiveConversation(
   id: string,
   archived: boolean,
   deleteWorktree = false,
+  replacement?: ReplacementWrite,
 ): Promise<Conversation> {
-  const res = await authenticatedFetch(`/v1/sessions/${encodeURIComponent(id)}`, {
-    method: "PATCH",
-    // An Undo (or any newer archive/unarchive) supersedes this one's rate-limited retry,
-    // which would otherwise archive the session again after it.
-    retryRateLimited: true,
-    replaces: `session:${id}:archived`,
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(
-      archived && deleteWorktree ? { archived, delete_worktree: true } : { archived },
-    ),
-  });
+  const res = await authenticatedFetch(
+    `/v1/sessions/${encodeURIComponent(id)}${SKIP_USAGE_QUERY}`,
+    {
+      method: "PATCH",
+      // An Undo (or any newer archive/unarchive) supersedes this one's rate-limited retry,
+      // which would otherwise archive the session again after it.
+      retryRateLimited: true,
+      replaces: replacement ?? archiveReplacesKey(id),
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(
+        archived && deleteWorktree ? { archived, delete_worktree: true } : { archived },
+      ),
+    },
+  );
   if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
   return (await res.json()) as Conversation;
 }
@@ -1384,7 +1461,12 @@ export function useArchiveConversation() {
       id: string;
       archived: boolean;
       deleteWorktree?: boolean;
-    }) => archiveConversation(id, archived, deleteWorktree),
+    }) =>
+      inSessionWriteOrder(
+        id,
+        (replacement) => archiveConversation(id, archived, deleteWorktree, replacement),
+        archiveReplacesKey(id),
+      ),
     onMutate: ({ id, archived }) => paintConversationsArchived(queryClient, [id], archived),
     onError: (err, { id, archived }, context) => {
       if (archived && context?.marked !== undefined) {
@@ -1741,8 +1823,18 @@ export function useBulkArchiveConversations() {
       /** Archived sessions whose worktree should also be removed. */
       deleteWorktreeIds?: ReadonlySet<string>;
     }) => {
+      const limit = limitConcurrency(SESSION_FANOUT_CONCURRENCY);
       const results = await Promise.allSettled(
-        ids.map((id) => archiveConversation(id, archived, deleteWorktreeIds?.has(id) === true)),
+        ids.map((id) =>
+          inSessionWriteOrder(
+            id,
+            (replacement) =>
+              limit(() =>
+                archiveConversation(id, archived, deleteWorktreeIds?.has(id) === true, replacement),
+              ),
+            archiveReplacesKey(id),
+          ),
+        ),
       );
       const failed: string[] = [];
       for (let i = 0; i < results.length; i++) {
@@ -1861,7 +1953,16 @@ export async function undoArchiveConversations(
   // unarchive, so a lagging refetch can't drop them.
   void queryClient.invalidateQueries({ queryKey: ["conversations"] });
   try {
-    const results = await Promise.allSettled(ids.map((id) => archiveConversation(id, false)));
+    const limit = limitConcurrency(SESSION_FANOUT_CONCURRENCY);
+    const results = await Promise.allSettled(
+      ids.map((id) =>
+        inSessionWriteOrder(
+          id,
+          (replacement) => limit(() => archiveConversation(id, false, false, replacement)),
+          archiveReplacesKey(id),
+        ),
+      ),
+    );
     const failed: string[] = [];
     for (let i = 0; i < results.length; i++) {
       const result = results[i];
@@ -2005,8 +2106,15 @@ export function useBulkMoveToProject() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: async ({ ids, project }: { ids: string[]; project: string }) => {
+      const limit = limitConcurrency(SESSION_FANOUT_CONCURRENCY);
       const results = await Promise.allSettled(
-        ids.map((id) => moveConversationToProject(id, project)),
+        ids.map((id) =>
+          inSessionWriteOrder(
+            id,
+            (replacement) => limit(() => moveConversationToProject(id, project, replacement)),
+            projectReplacesKey(id),
+          ),
+        ),
       );
       const failed: string[] = [];
       for (let i = 0; i < results.length; i++) {
@@ -2907,18 +3015,22 @@ export function useResolveOrCreateProjectId(): (name: string) => Promise<string>
 export async function moveConversationToProject(
   id: string,
   project: string,
+  replacement?: ReplacementWrite,
 ): Promise<Conversation> {
   const projectId = project === "" ? "" : await resolveOrCreateProjectId(project);
-  const res = await authenticatedFetch(`/v1/sessions/${encodeURIComponent(id)}`, {
-    method: "PATCH",
-    // A newer move supersedes this one's rate-limited retry, which would undo it.
-    retryRateLimited: true,
-    replaces: `session:${id}:project`,
-    headers: { "Content-Type": "application/json" },
-    // "" clears membership (unfile); a non-empty id files into that project.
-    // Clear the legacy label either way so the two representations don't diverge.
-    body: JSON.stringify({ project_id: projectId, labels: { [PROJECT_LABEL_KEY]: "" } }),
-  });
+  const res = await authenticatedFetch(
+    `/v1/sessions/${encodeURIComponent(id)}${SKIP_USAGE_QUERY}`,
+    {
+      method: "PATCH",
+      // A newer move supersedes this one's rate-limited retry, which would undo it.
+      retryRateLimited: true,
+      replaces: replacement ?? projectReplacesKey(id),
+      headers: { "Content-Type": "application/json" },
+      // "" clears membership (unfile); a non-empty id files into that project.
+      // Clear the legacy label either way so the two representations don't diverge.
+      body: JSON.stringify({ project_id: projectId, labels: { [PROJECT_LABEL_KEY]: "" } }),
+    },
+  );
   // Typed, so a failure message can tell a rate limit from other refusals.
   if (!res.ok) throw await apiErrorFromResponse(res);
   return (await res.json()) as Conversation;
@@ -3141,7 +3253,11 @@ export function useMoveToProject() {
 
   return useMutation({
     mutationFn: ({ id, project }: { id: string; project: string }) =>
-      moveConversationToProject(id, project),
+      inSessionWriteOrder(
+        id,
+        (replacement) => moveConversationToProject(id, project, replacement),
+        projectReplacesKey(id),
+      ),
     onMutate: async ({ id, project }) => {
       // `""` unfiles (no id needed); a file target must exist in the cached
       // projects list for the overlay to be truthful about the outcome — an
@@ -3382,13 +3498,16 @@ export function useProjectSessions(
 /** Archive a session AND detach it from its project (clear project_id + the
  * legacy omni_project label) in a single PATCH — used by "Delete project". */
 async function archiveAndUnfileConversation(id: string): Promise<Conversation> {
-  const res = await authenticatedFetch(`/v1/sessions/${encodeURIComponent(id)}`, {
-    method: "PATCH",
-    headers: { "Content-Type": "application/json" },
-    // project_id="" clears first-class membership; the empty omni_project label
-    // value removes the legacy label row, so the session is fully detached.
-    body: JSON.stringify({ archived: true, project_id: "", labels: { [PROJECT_LABEL_KEY]: "" } }),
-  });
+  const res = await authenticatedFetch(
+    `/v1/sessions/${encodeURIComponent(id)}${SKIP_USAGE_QUERY}`,
+    {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      // project_id="" clears first-class membership; the empty omni_project label
+      // value removes the legacy label row, so the session is fully detached.
+      body: JSON.stringify({ archived: true, project_id: "", labels: { [PROJECT_LABEL_KEY]: "" } }),
+    },
+  );
   if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
   return (await res.json()) as Conversation;
 }
@@ -3437,13 +3556,19 @@ export function useDeleteProject() {
         return { status: "needs_ticket_confirmation", ticketCount: preview.remaining };
       }
       const ids = members.map((member) => member.id);
+      const limit = limitConcurrency(SESSION_FANOUT_CONCURRENCY);
       const representatives = new Map(
         members
           .filter(
             (member) =>
               !member.family?.representative_id || member.family.representative_id === member.id,
           )
-          .map((member) => [member.id, archiveAndUnfileConversation(member.id)]),
+          .map((member) => [
+            member.id,
+            inSessionWriteOrder(member.id, () =>
+              limit(() => archiveAndUnfileConversation(member.id)),
+            ),
+          ]),
       );
       const results = await Promise.allSettled(
         members.map(async (member) => {
@@ -3453,7 +3578,12 @@ export function useDeleteProject() {
           const representative = await unfile;
           return member.id === representativeId
             ? representative
-            : archiveConversation(member.id, true);
+            : inSessionWriteOrder(
+                member.id,
+                (replacement) =>
+                  limit(() => archiveConversation(member.id, true, false, replacement)),
+                archiveReplacesKey(member.id),
+              );
         }),
       );
       const succeeded: string[] = [];
@@ -3577,6 +3707,7 @@ export function useRenameProject() {
         );
       };
       const members = await fetchAllProjectSessions(oldName).catch(membersNotMoved);
+      const limit = limitConcurrency(SESSION_FANOUT_CONCURRENCY);
       await Promise.all(
         members
           .filter(
@@ -3584,14 +3715,18 @@ export function useRenameProject() {
               !member.family?.representative_id || member.family.representative_id === member.id,
           )
           .map(async ({ id: sid }) => {
-            const res = await authenticatedFetch(`/v1/sessions/${encodeURIComponent(sid)}`, {
-              method: "PATCH",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({
-                project_id: projectId,
-                labels: { [PROJECT_LABEL_KEY]: "" },
-              }),
-            });
+            const res = await inSessionWriteOrder(sid, () =>
+              limit(() =>
+                authenticatedFetch(`/v1/sessions/${encodeURIComponent(sid)}${SKIP_USAGE_QUERY}`, {
+                  method: "PATCH",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({
+                    project_id: projectId,
+                    labels: { [PROJECT_LABEL_KEY]: "" },
+                  }),
+                }),
+              ),
+            );
             // Surface a failed re-file: a resolved-but-4xx/5xx response would
             // otherwise report success while leaving members behind.
             if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);

@@ -363,6 +363,28 @@ describe("authenticatedFetch rate-limited writes", () => {
 
       expect(fetchMock.mock.calls[0]![1]).not.toHaveProperty("replaces");
     });
+
+    it("lets a pre-reserved replacement handle prevent a queued write from entering a 429 retry loop", async () => {
+      answers(() => refused("30"));
+      const { authenticatedFetch, releaseReplacementWrite, reserveReplacementWrite } =
+        await import("./identity");
+      const { isSupersededWrite } = await import("./supersededWrite");
+      // Older write reserves before waiting in a queue; newer write reserves before older sends.
+      const olderSlot = reserveReplacementWrite("session:s1:archived");
+      const newerSlot = reserveReplacementWrite("session:s1:archived");
+
+      const older = authenticatedFetch("/v1/sessions/s1", {
+        method: "PATCH",
+        retryRateLimited: true,
+        replaces: olderSlot,
+        body: '{"archived":true}',
+      }).catch((error: unknown) => error);
+      await vi.runAllTimersAsync();
+      releaseReplacementWrite(newerSlot);
+
+      expect(isSupersededWrite(await older)).toBe(true);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
   });
 
   it("gives up rather than wait past the minute", async () => {

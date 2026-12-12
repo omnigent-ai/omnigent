@@ -24,6 +24,7 @@ import {
   useArchiveConversation,
   useArchivedProjectNames,
   useBulkArchiveConversations,
+  useBulkMoveToProject,
   useBulkDeleteConversations,
   useBulkStopSessions,
   undoArchiveConversations,
@@ -3246,6 +3247,82 @@ describe("useBulkArchiveConversations", () => {
     return { queryClient, invalidateSpy, rendered };
   }
 
+  it("never lets an Undo overtake an archive still waiting for a slot", async () => {
+    const ids = Array.from({ length: 9 }, (_, index) => `conv_${index}`);
+    const writes: [string, boolean][] = [];
+    const held: (() => void)[] = [];
+    fetchMock.mockImplementation((url: string, init?: RequestInit) => {
+      const id = url.split("/v1/sessions/")[1]?.split("?")[0] ?? "";
+      if (init?.method !== "PATCH") return Promise.resolve(mockResponse({}));
+      const { archived } = JSON.parse(init.body as string) as { archived: boolean };
+      writes.push([id, archived]);
+      const respond = () => mockResponse(conversation({ id, archived, updated_at: 1 }));
+      if (!archived) return Promise.resolve(respond());
+      return new Promise((resolve) => {
+        held.push(() => resolve(respond()));
+      });
+    });
+
+    const { queryClient, rendered } = renderBulkArchiveHook();
+    rendered.result.current.mutate({ ids, archived: true });
+    await waitFor(() => expect(held.length).toBeGreaterThanOrEqual(8));
+    // Undo while eight archives await their responses and the ninth still waits for a slot.
+    const undo = undoArchiveConversations(
+      queryClient,
+      ids.map((id) => conversation({ id, archived: true })),
+    );
+    await new Promise((resolve) => {
+      setTimeout(resolve, 20);
+    });
+    for (let released = 0; released < ids.length; released++) {
+      // oxlint-disable-next-line no-await-in-loop -- release each held archive in turn
+      await waitFor(() => expect(held.length).toBeGreaterThan(released));
+      held[released]!();
+    }
+    await undo;
+    await waitFor(() => expect(rendered.result.current.isSuccess).toBe(true));
+
+    for (const id of ids) {
+      expect(writes.filter(([written]) => written === id)).toEqual([
+        [id, true],
+        [id, false],
+      ]);
+    }
+  });
+
+  it("keeps at most 8 archive PATCHes in flight and skips their usage totals", async () => {
+    let inFlight = 0;
+    let peak = 0;
+    const releases: (() => void)[] = [];
+    fetchMock.mockImplementation((url: string) => {
+      inFlight++;
+      peak = Math.max(peak, inFlight);
+      const id = url.split("/").pop()!.split("?")[0];
+      return new Promise((resolve) => {
+        releases.push(() => {
+          inFlight--;
+          resolve(mockResponse({ id, object: "conversation", created_at: 0, updated_at: 1 }));
+        });
+      });
+    });
+    const ids = Array.from({ length: 20 }, (_, index) => `conv_${index}`);
+
+    const { rendered } = renderBulkArchiveHook();
+    rendered.result.current.mutate({ ids, archived: true });
+    for (let sent = 0; sent < ids.length; sent++) {
+      // oxlint-disable-next-line no-await-in-loop -- release one response at a time
+      await waitFor(() => expect(releases.length).toBeGreaterThan(sent));
+      releases[sent]!();
+    }
+    await waitFor(() => expect(rendered.result.current.isSuccess).toBe(true));
+
+    expect(fetchMock).toHaveBeenCalledTimes(ids.length);
+    expect(peak).toBe(8);
+    for (const [url] of fetchMock.mock.calls as [string][]) {
+      expect(url).toMatch(/^\/v1\/sessions\/conv_\d+\?include_usage=false$/);
+    }
+  });
+
   it("PATCHes each session and refreshes projects (not conversations) on success", async () => {
     fetchMock
       .mockResolvedValueOnce(
@@ -3285,6 +3362,45 @@ describe("useBulkArchiveConversations", () => {
     expect(invalidateSpy).not.toHaveBeenCalledWith({ queryKey: ["conversations"] });
   });
 
+  it("lets a single-session unarchive land after that session's queued bulk archive", async () => {
+    const ids = Array.from({ length: 9 }, (_, index) => `conv_${index}`);
+    const writes: [string, boolean][] = [];
+    const held: (() => void)[] = [];
+    fetchMock.mockImplementation((url: string, init?: RequestInit) => {
+      const id = url.split("/v1/sessions/")[1]?.split("?")[0] ?? "";
+      if (init?.method !== "PATCH") return Promise.resolve(mockResponse({}));
+      const { archived } = JSON.parse(init.body as string) as { archived: boolean };
+      writes.push([id, archived]);
+      const respond = () => mockResponse(conversation({ id, archived, updated_at: 1 }));
+      if (!archived) return Promise.resolve(respond());
+      return new Promise((resolve) => {
+        held.push(() => resolve(respond()));
+      });
+    });
+
+    const { queryClient, rendered } = renderBulkArchiveHook();
+    const wrapper = ({ children }: { children: ReactNode }) =>
+      createElement(QueryClientProvider, { client: queryClient }, children);
+    const single = renderHook(() => useArchiveConversation(), { wrapper });
+    rendered.result.current.mutate({ ids, archived: true });
+    await waitFor(() => expect(held.length).toBeGreaterThanOrEqual(8));
+    // Unarchive the last session from its own menu while the bulk archive still runs.
+    single.result.current.mutate({ id: "conv_8", archived: false });
+    await new Promise((resolve) => {
+      setTimeout(resolve, 20);
+    });
+    for (let released = 0; released < ids.length; released++) {
+      // oxlint-disable-next-line no-await-in-loop -- release each held archive in turn
+      await waitFor(() => expect(held.length).toBeGreaterThan(released));
+      held[released]!();
+    }
+    await waitFor(() => expect(rendered.result.current.isSuccess).toBe(true));
+    await waitFor(() => expect(single.result.current.isSuccess).toBe(true));
+
+    // Asked last, so it lands last: the session ends unarchived.
+    expect(writes.filter(([id]) => id === "conv_8").at(-1)).toEqual(["conv_8", false]);
+  });
+
   it("throws with failed ids when some archives fail", async () => {
     fetchMock
       .mockResolvedValueOnce(
@@ -3312,11 +3428,47 @@ describe("useBulkArchiveConversations", () => {
     });
   });
 
+  it("still archives the rest of a large batch whose first eight archives fail", async () => {
+    const failing = new Set([
+      "conv_0",
+      "conv_1",
+      "conv_2",
+      "conv_3",
+      "conv_4",
+      "conv_5",
+      "conv_6",
+      "conv_7",
+      "conv_15",
+    ]);
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      const id = url.split("/").pop()!.split("?")[0]!;
+      if (init?.method === "PATCH" && failing.has(id)) {
+        return mockResponse({}, { ok: false, status: 500 });
+      }
+      return mockResponse({ id, object: "conversation", created_at: 0, updated_at: 1 });
+    });
+    const ids = Array.from({ length: 20 }, (_, index) => `conv_${index}`);
+
+    const { rendered } = renderBulkArchiveHook();
+    rendered.result.current.mutate({ ids, archived: true });
+    await waitFor(() => expect(rendered.result.current.isError).toBe(true));
+
+    const patched = (fetchMock.mock.calls as [string, RequestInit | undefined][])
+      .filter(([, init]) => init?.method === "PATCH")
+      .map(([url]) => url.split("/").pop()!.split("?")[0]);
+    expect([...patched].sort()).toEqual([...ids].sort());
+    expect(rendered.result.current.error).toMatchObject({
+      message: "Failed to archive 9 of 20 conversations",
+      failed: ids.filter((id) => failing.has(id)),
+      total: 20,
+    });
+  });
+
   it("keeps successful archives and reverts only failed ids on partial failure", async () => {
     // conv_a archives OK; conv_b fails.
     fetchMock.mockImplementation((url: string) =>
       Promise.resolve(
-        url.endsWith("/conv_a")
+        url.endsWith("/conv_a?include_usage=false")
           ? mockResponse({
               id: "conv_a",
               object: "conversation",
@@ -4077,6 +4229,61 @@ describe("useMoveToProject", () => {
     expect(creates).toBe(1);
   });
 
+  it("lets a single move land after that session's queued bulk move", async () => {
+    const ids = Array.from({ length: 9 }, (_, index) => `conv_${index}`);
+    const writes: [string, string][] = [];
+    const held: (() => void)[] = [];
+    fetchMock.mockImplementation((url: string, init?: RequestInit) => {
+      if (init?.method !== "PATCH") {
+        return Promise.resolve(
+          mockResponse({
+            object: "list",
+            data: [
+              { id: "p_alpha", name: "Alpha" },
+              { id: "p_beta", name: "Beta" },
+            ],
+          }),
+        );
+      }
+      const id = url.split("/v1/sessions/")[1]!.split("?")[0]!;
+      const { project_id: projectId } = JSON.parse(init.body as string) as { project_id: string };
+      writes.push([id, projectId]);
+      const respond = () =>
+        mockResponse(conversation({ id, project_id: projectId, updated_at: 1 }));
+      if (projectId === "p_beta") return Promise.resolve(respond());
+      return new Promise((resolve) => {
+        held.push(() => resolve(respond()));
+      });
+    });
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const wrapper = ({ children }: { children: ReactNode }) =>
+      createElement(QueryClientProvider, { client: queryClient }, children);
+    const { result } = renderHook(
+      () => ({ bulk: useBulkMoveToProject(), single: useMoveToProject() }),
+      { wrapper },
+    );
+
+    result.current.bulk.mutate({ ids, project: "Alpha" });
+    await waitFor(() => expect(held.length).toBeGreaterThanOrEqual(8));
+    // Move the ninth on its own while its bulk move still waits for a slot.
+    result.current.single.mutate({ id: "conv_8", project: "Beta" });
+    await new Promise((resolve) => {
+      setTimeout(resolve, 20);
+    });
+    for (let released = 0; released < ids.length; released++) {
+      // oxlint-disable-next-line no-await-in-loop -- release each held move in turn
+      await waitFor(() => expect(held.length).toBeGreaterThan(released));
+      held[released]!();
+    }
+    await waitFor(() => expect(result.current.bulk.isSuccess).toBe(true));
+    await waitFor(() => expect(result.current.single.isSuccess).toBe(true));
+
+    expect(writes.filter(([id]) => id === "conv_8")).toEqual([
+      ["conv_8", "p_alpha"],
+      ["conv_8", "p_beta"],
+    ]);
+  });
+
   it("resolves the project name to an id, then PATCHes project_id", async () => {
     // Filing by name first lists projects to resolve the id, then PATCHes.
     fetchMock
@@ -4106,7 +4313,7 @@ describe("useMoveToProject", () => {
 
     expect(fetchMock.mock.calls[0][0]).toBe("/v1/projects");
     const [url, init] = fetchMock.mock.calls[1] as [string, RequestInit];
-    expect(url).toBe("/v1/sessions/conv_move");
+    expect(url).toBe("/v1/sessions/conv_move?include_usage=false");
     expect(init.method).toBe("PATCH");
     expect(JSON.parse(init.body as string)).toEqual({
       project_id: "p_sprint",
@@ -4144,7 +4351,7 @@ describe("useMoveToProject", () => {
     expect(createInit.method).toBe("POST");
     expect(JSON.parse(createInit.body as string)).toEqual({ name: "Fresh" });
     const [patchUrl, patchInit] = fetchMock.mock.calls[2] as [string, RequestInit];
-    expect(patchUrl).toBe("/v1/sessions/conv_move");
+    expect(patchUrl).toBe("/v1/sessions/conv_move?include_usage=false");
     expect(JSON.parse(patchInit.body as string)).toEqual({
       project_id: "p_new",
       labels: { omni_project: "" },
@@ -4173,7 +4380,7 @@ describe("useMoveToProject", () => {
     await waitFor(() => expect(result.current.isSuccess).toBe(true));
 
     const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
-    expect(url).toBe("/v1/sessions/conv_move");
+    expect(url).toBe("/v1/sessions/conv_move?include_usage=false");
     expect(JSON.parse(init.body as string)).toEqual({
       project_id: "",
       labels: { omni_project: "" },
@@ -4810,7 +5017,7 @@ describe("useMoveToProject", () => {
       result.current.mutate({ id: "conv_move", project: "New" });
       await waitFor(() =>
         expect(fetchMock).toHaveBeenCalledWith(
-          "/v1/sessions/conv_move",
+          "/v1/sessions/conv_move?include_usage=false",
           expect.objectContaining({ method: "PATCH" }),
         ),
       );
@@ -4829,7 +5036,7 @@ describe("useMoveToProject", () => {
       result.current.mutate({ id: "conv_move", project: "New" });
       await waitFor(() =>
         expect(fetchMock).toHaveBeenCalledWith(
-          "/v1/sessions/conv_move",
+          "/v1/sessions/conv_move?include_usage=false",
           expect.objectContaining({ method: "PATCH" }),
         ),
       );
@@ -4906,6 +5113,128 @@ describe("useArchiveConversation", () => {
     expect(toasts).toEqual([]);
   });
 
+  it("supersedes a queued middle archive write that hits 429 when a third write is already queued", async () => {
+    resetRateLimitWindowForTests();
+    const random = vi.spyOn(Math, "random").mockReturnValue(0);
+    onTestFinished(() => {
+      random.mockRestore();
+      resetRateLimitWindowForTests();
+    });
+    const writes: boolean[] = [];
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    fetchMock.mockReset();
+    fetchMock.mockImplementation(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method !== "PATCH") return mockResponse(staleListPage);
+      const { archived } = JSON.parse(String(init.body)) as { archived: boolean };
+      writes.push(archived);
+      if (writes.length === 1) await firstGate;
+      if (archived === false) {
+        // Middle write (unarchive) hits a 429: it is already superseded by the third write.
+        return mockResponse(
+          { error: { code: "rate_limited", message: "slow down" } },
+          { ok: false, status: 429 },
+        );
+      }
+      return mockResponse({
+        id: "conv_a",
+        object: "conversation",
+        title: "A",
+        created_at: 0,
+        updated_at: 20,
+        labels: {},
+        archived,
+      });
+    });
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const wrapper = ({ children }: { children: ReactNode }) =>
+      createElement(QueryClientProvider, { client: queryClient }, children);
+    const { result } = renderHook(() => useArchiveConversation(), { wrapper });
+
+    // A (archive) in flight; B (unarchive) and C (archive) both queued before A finishes.
+    result.current.mutate({ id: "conv_a", archived: true });
+    await waitFor(() => expect(writes).toEqual([true]));
+    result.current.mutate({ id: "conv_a", archived: false });
+    result.current.mutate({ id: "conv_a", archived: true });
+    releaseFirst();
+
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+    // Wait past B's 0.5 s retry delay: B must NOT retry after being superseded by C.
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 1_000);
+    });
+    // On base, B runs once and gets 429 then is superseded (no retry); on fix, B either
+    // is skipped or runs once without retrying — never two `false` writes!
+    expect(writes.filter((v) => v === false).length).toBeLessThanOrEqual(1);
+    expect(writes.at(-1)).toBe(true);
+    expect(result.current.data?.archived).toBe(true);
+  });
+
+  it("supersedes a queued bulk-archive row that hits 429 after Undo was already clicked", async () => {
+    resetRateLimitWindowForTests();
+    const random = vi.spyOn(Math, "random").mockReturnValue(0);
+    onTestFinished(() => {
+      random.mockRestore();
+      resetRateLimitWindowForTests();
+    });
+    const ids = Array.from({ length: 9 }, (_, i) => `conv_${i}`);
+    const ninthWrites: boolean[] = [];
+    const held: (() => void)[] = [];
+    fetchMock.mockReset();
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method !== "PATCH") return mockResponse(staleListPage);
+      const id = String(input).split("/v1/sessions/")[1]!.split("?")[0]!;
+      const { archived } = JSON.parse(String(init.body)) as { archived: boolean };
+      if (id === "conv_8") {
+        ninthWrites.push(archived);
+        if (archived === true) {
+          // The 9th row's stale archive hits 429 after Undo was already requested.
+          return mockResponse(
+            { error: { code: "rate_limited", message: "slow down" } },
+            { ok: false, status: 429 },
+          );
+        }
+      } else if (archived === true) {
+        await new Promise<void>((resolve) => {
+          held.push(resolve);
+        });
+      }
+      return mockResponse({
+        id,
+        object: "conversation",
+        title: id,
+        created_at: 0,
+        updated_at: 20,
+        labels: {},
+        archived,
+      });
+    });
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const wrapper = ({ children }: { children: ReactNode }) =>
+      createElement(QueryClientProvider, { client: queryClient }, children);
+    const { result } = renderHook(() => useBulkArchiveConversations(), { wrapper });
+
+    const bulk = result.current.mutateAsync({ ids, archived: true }).catch(() => undefined);
+    await waitFor(() => expect(held).toHaveLength(8));
+
+    // Undo while conv_8 is still queued behind the first eight archive slots.
+    const undo = undoArchiveConversations(
+      queryClient,
+      ids.map((id) => conversation({ id, title: id, created_at: 0, updated_at: 10 })),
+    );
+    for (const release of held) release();
+    await Promise.all([bulk, undo]);
+
+    // Wait past a 0.5 s retry delay: conv_8's superseded archive must not retry.
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 1_000);
+    });
+    expect(ninthWrites.filter((v) => v === true).length).toBeLessThanOrEqual(1);
+    expect(ninthWrites.at(-1)).toBe(false);
+  });
+
   it("PATCHes archived, overlays the flag optimistically, and doesn't race the reindex", async () => {
     fetchMock.mockResolvedValueOnce(
       mockResponse({
@@ -4965,7 +5294,7 @@ describe("useArchiveConversation", () => {
     expect(settled.pages[0].data[0].updated_at).toBe(10);
 
     const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
-    expect(url).toBe("/v1/sessions/conv_a");
+    expect(url).toBe("/v1/sessions/conv_a?include_usage=false");
     expect(init.method).toBe("PATCH");
     expect(JSON.parse(init.body as string)).toEqual({ archived: true });
     // Projects refresh (DB-direct, no lag). Conversations is NOT refetched on
@@ -5481,8 +5810,8 @@ describe("useDeleteProject", () => {
       ([url, init]) => ({ url, init }),
     );
     expect(patches.map((p) => p.url).sort()).toEqual([
-      "/v1/sessions/conv_a",
-      "/v1/sessions/conv_b",
+      "/v1/sessions/conv_a?include_usage=false",
+      "/v1/sessions/conv_b?include_usage=false",
     ]);
     for (const { init } of patches) {
       expect(init.method).toBe("PATCH");
@@ -5523,13 +5852,13 @@ describe("useDeleteProject", () => {
     const { result } = renderHook(() => useDeleteProject(), { wrapper });
     result.current.mutate({ id: "p_1", name: "Sprint 42" });
     await waitFor(() => expect(result.current.isSuccess).toBe(true));
-    expect(fetchMock.mock.calls[1][0]).toBe("/v1/sessions/a");
+    expect(fetchMock.mock.calls[1][0]).toBe("/v1/sessions/a?include_usage=false");
     expect(JSON.parse((fetchMock.mock.calls[1][1] as RequestInit).body as string)).toEqual({
       archived: true,
       project_id: "",
       labels: { omni_project: "" },
     });
-    expect(fetchMock.mock.calls[2][0]).toBe("/v1/sessions/b");
+    expect(fetchMock.mock.calls[2][0]).toBe("/v1/sessions/b?include_usage=false");
     expect(JSON.parse((fetchMock.mock.calls[2][1] as RequestInit).body as string)).toEqual({
       archived: true,
     });
@@ -5588,10 +5917,59 @@ describe("useDeleteProject", () => {
       succeeded: ["conv_busy"],
       failed: [],
     });
-    expect(fetchMock.mock.calls[1][0]).toBe("/v1/sessions/conv_busy");
+    expect(fetchMock.mock.calls[1][0]).toBe("/v1/sessions/conv_busy?include_usage=false");
     expect((fetchMock.mock.calls[1][1] as RequestInit).method).toBe("PATCH");
     expect(fetchMock.mock.calls[2][0]).toBe("/v1/projects/p_1");
     expect((fetchMock.mock.calls[2][1] as RequestInit).method).toBe("DELETE");
+  });
+
+  it("settles a large partly failing delete member by member, families through their representative", async () => {
+    const singles = Array.from({ length: 9 }, (_, index) => ({ id: `s${index}` }));
+    const failed = { id: "f_rep", representative_id: "r1", pinned: false };
+    const kept = { id: "k_rep", representative_id: "r2", pinned: false };
+    const members = [
+      ...singles.slice(0, 8),
+      { id: "p1a", family: failed },
+      { id: "r1", family: failed },
+      { id: "p1b", family: failed },
+      { id: "r2", family: kept },
+      { id: "p2a", family: kept },
+      singles[8]!,
+    ];
+    const failing = new Set(["s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "r1"]);
+    const patched: string[] = [];
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (init?.method === "PATCH") {
+        const id = url.split("/").pop()!.split("?")[0]!;
+        patched.push(id);
+        return failing.has(id) ? mockResponse({}, { ok: false, status: 500 }) : archivedConv(id);
+      }
+      if (init?.method === "DELETE") return mockResponse({ deleted: true });
+      return mockResponse({ data: members, has_more: false });
+    });
+    const queryClient = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
+    const wrapper = ({ children }: { children: ReactNode }) =>
+      createElement(QueryClientProvider, { client: queryClient }, children);
+    const { result } = renderHook(() => useDeleteProject(), { wrapper });
+
+    result.current.mutate({ id: "p_1", name: "Sprint 42" });
+    await waitFor(() => expect(result.current.isError).toBe(true));
+
+    // A failed representative's peers are never archived; everyone else is, once.
+    expect([...patched].sort()).toEqual(
+      members
+        .map((member) => member.id)
+        .filter((id) => id !== "p1a" && id !== "p1b")
+        .sort(),
+    );
+    expect(patched.indexOf("p2a")).toBeGreaterThan(patched.indexOf("r2"));
+    expect(fetchMock.mock.calls.some(([, init]) => init?.method === "DELETE")).toBe(false);
+    expect(result.current.error).toMatchObject({
+      message: "Failed to archive and unfile 11 of 14 conversations",
+      failed: ["s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "p1a", "r1", "p1b"],
+      succeeded: ["r2", "p2a", "s8"],
+      total: 14,
+    });
   });
 
   it("throws with succeeded/failed split when some archives fail", async () => {
