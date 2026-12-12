@@ -340,3 +340,12 @@ async def test_closing_a_popular_space_closes_its_sockets_in_chunks() -> None:
 
     assert max(closed_per_turn) <= hub_module.WAKE_CHUNK
     assert sum(closed_per_turn) == 200
+
+
+async def test_a_space_refuses_subscribers_past_its_bound() -> None:
+    hub = SpaceUpdateHub(max_per_viewer=1000)
+    hub_module_cap = hub_module.MAX_SUBSCRIBERS_PER_SPACE
+    for index in range(hub_module_cap):
+        assert hub.subscribe(SPACE, f"user-{index}") is not None
+    assert hub.subscribe(SPACE, "one-more") is None
+    assert hub.subscribe(OTHER_SPACE, "one-more") is not None

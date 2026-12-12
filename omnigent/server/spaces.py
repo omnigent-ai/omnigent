@@ -1447,9 +1447,14 @@ def create_spaces_router(
                 # The space has no sockets left: its log is dropped on the loop, where it lives.
                 hub.evict_if_idle(app_id)
 
-    async def _until_warm(app_id: str) -> SpaceCache | None:
-        """Waits out the space's grace period, then returns the cache to read through."""
+    async def _until_warm(app_id: str, feature_on: Callable[[], bool]) -> SpaceCache | None:
+        """Waits out the space's grace period, then returns the cache to read through.
+
+        Checks the feature live at each step, so a snapshot or catch-up stops once it is off.
+        """
         while True:
+            if not feature_on():
+                raise _Close(4404)
             decision = _decide(True, app_id)
             if decision.routing_key is not None:
                 # Another process owns the space now; this socket must reconnect there.
@@ -1582,9 +1587,17 @@ def create_spaces_router(
             await honor_notice()
             raise _Close(CLOSE_MOVED)
 
+        def feature_on() -> bool:
+            return spaces_enabled(websocket.app.state) and space_owner_cache_enabled(
+                websocket.app.state
+            )
+
         async def take_snapshot() -> None:
+            if not feature_on():
+                raise _Close(4404)
+
             async def load() -> tuple[dict[str, Any], Cursor]:
-                cache = await _until_warm(app_id)
+                cache = await _until_warm(app_id, feature_on)
                 return await _snapshot_of(
                     app_id,
                     viewer,

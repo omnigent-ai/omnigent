@@ -32,6 +32,7 @@ __all__ = [
     "CLOSE_MOVED",
     "CLOSE_TOO_MANY",
     "MAX_LOGGED_SPACES",
+    "MAX_SUBSCRIBERS_PER_SPACE",
     "MAX_SUBSCRIPTIONS_PER_VIEWER",
     "RING_SIZE",
     "WAKE_CHUNK",
@@ -53,6 +54,9 @@ RING_SIZE: Final = 1024
 MAX_LOGGED_SPACES: Final = 256
 # Waiters woken, and sockets closed, per loop turn.
 WAKE_CHUNK: Final = 64
+# Sockets one space may hold in this process. A close or revocation walks them, so the bound keeps
+# that walk to a fixed size; a socket past it is refused with 4429.
+MAX_SUBSCRIBERS_PER_SPACE: Final = 1024
 
 
 class HubBusy(Exception):
@@ -178,6 +182,9 @@ class SpaceUpdateHub:
         """Register a socket; ``None`` when the user is at their cap."""
         self._loop = asyncio.get_running_loop()
         if self._per_user.get(user_id, 0) >= self._max_per_viewer:
+            return None
+        if len(self._by_space.get(space_id, ())) >= MAX_SUBSCRIBERS_PER_SPACE:
+            # Bounds the sockets one close or revocation walks.
             return None
         subscriber = Subscriber(space_id, user_id)
         self._by_space.setdefault(space_id, set()).add(subscriber)
