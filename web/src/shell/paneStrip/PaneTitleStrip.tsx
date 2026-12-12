@@ -353,13 +353,13 @@ export function PaneTitleStrip({
             <span aria-hidden data-pane-strip-window-inset="" className="pane-strip-window-inset" />
           ) : null}
           {focused && focusLine ? (
-            // The split's focused pane: a 2 px accent line along its toolbar's top, drawn over the
-            // session header's glass (z-30), which reaches down over the top row, and under the
-            // surfaces that float above the page.
+            // The split's focused pane: a faint neutral line along its toolbar's top, drawn over
+            // the session header's glass (z-30), which reaches down over the top row, and under
+            // the surfaces that float above the page. The other panes' dimming does the rest.
             <span
               aria-hidden
               data-pane-strip-focus-line=""
-              className="pointer-events-none absolute inset-x-0 top-0 z-[31] h-0.5 bg-primary"
+              className="pointer-events-none absolute inset-x-0 top-0 z-[31] h-px bg-foreground/20"
             />
           ) : null}
           <span
