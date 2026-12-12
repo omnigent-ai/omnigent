@@ -21,10 +21,10 @@ import copy
 import json
 import threading
 from collections import OrderedDict
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from typing import Any, Final
 
-from omnigent.stores.space_store import NotFound, SpaceFiles
+from omnigent.stores.space_store import BatchResult, NotFound, SpaceFiles
 from omnigent.stores.space_store.group_commit import GroupCommit
 
 __all__ = ["DEFAULT_MAX_BYTES", "DEFAULT_PER_SPACE_BYTES", "CachedSpaceFiles", "SpaceCache"]
@@ -40,7 +40,6 @@ _MISS: Final = object()
 _ABSENT: Final = object()
 # Attributes of the wrapped store that callers may probe with getattr. They are forwarded
 # uncached: the cache serves only the read methods it wraps.
-_FORWARDED_UNCACHED: Final = frozenset({"read_json_batch", "list_paths_batch", "batches_reads"})
 # Retained Python objects are several times their JSON size; estimates stay conservative.
 _RETAINED_FACTOR: Final = 3
 _OVERHEAD_BYTES: Final = 128
@@ -260,6 +259,14 @@ class SpaceCache:
             if key in self._entries:
                 self._evict(key)
 
+    def drop_all(self) -> None:
+        """Forget every cached space, and invalidate every fill in flight."""
+        with self._lock:
+            for space_id in set(self._space_entries) | set(self._filling):
+                self._bump(space_id)
+            for space_id in list(self._space_entries):
+                self.drop_space(space_id)
+
     def cached_bytes(self) -> int:
         with self._lock:
             return self._bytes
@@ -273,6 +280,7 @@ class CachedSpaceFiles(SpaceFiles):
         self._cache = cache
         self._space_id = space_id
         self._scope = scope
+        self.batches_reads = inner.batches_reads
         # Reads inside a store lock go to the store: a cached value may predate a write that
         # the lock holder must see (a tombstone reclaimed by another writer, for one).
         self._locked = threading.local()
@@ -287,10 +295,60 @@ class CachedSpaceFiles(SpaceFiles):
     def supports_delete(self) -> bool:  # type: ignore[override]
         return self._inner.supports_delete
 
-    def __getattr__(self, name: str) -> Any:
-        if name in _FORWARDED_UNCACHED:
-            return getattr(self._inner, name)
-        raise AttributeError(name)
+    def read_json_batch(self, paths: Sequence[str]) -> list[BatchResult]:
+        """Hits are answered from the cache; the misses go to the store as one batch."""
+        normalized = [_normalized(path) for path in paths]
+        results: list[BatchResult | None] = [None] * len(normalized)
+        misses: list[int] = []
+        for index, path in enumerate(normalized):
+            directory, name = _split(path)
+            hit = (
+                None if self._inside_lock() else self._cache.get(self._key(directory, _FILE, name))
+            )
+            if hit is _ABSENT:
+                results[index] = BatchResult(error=NotFound("Space file not found"))
+            elif hit is not _MISS and hit is not None:
+                results[index] = BatchResult(value=_private(hit))
+            else:
+                misses.append(index)
+        if misses:
+            with self._cache.filling(self._space_id):
+                epoch = self._cache.epoch(self._space_id)
+                fetched = self._inner.read_json_batch([normalized[i] for i in misses])
+                for index, outcome in zip(misses, fetched, strict=True):
+                    results[index] = outcome
+                    directory, name = _split(normalized[index])
+                    key = self._key(directory, _FILE, name)
+                    if outcome.error is None:
+                        self._cache.put(key, _private(outcome.value), epoch)
+                    elif isinstance(outcome.error, NotFound):
+                        self._cache.put(key, _ABSENT, epoch)
+        return [result for result in results if result is not None]
+
+    def list_paths_batch(self, paths: Sequence[str]) -> list[BatchResult]:
+        """Cached listings are answered from memory; the rest go to the store as one batch."""
+        normalized = [_normalized(path) for path in paths]
+        results: list[BatchResult | None] = [None] * len(normalized)
+        misses: list[int] = []
+        for index, path in enumerate(normalized):
+            hit = None if self._inside_lock() else self._cache.get(self._key(path, _LISTING, ""))
+            if hit is not _MISS and hit is not None:
+                results[index] = BatchResult(value=list(hit))  # type: ignore[call-overload]
+            else:
+                misses.append(index)
+        if misses:
+            with self._cache.filling(self._space_id):
+                epoch = self._cache.epoch(self._space_id)
+                fetched = self._inner.list_paths_batch([normalized[i] for i in misses])
+                for index, outcome in zip(misses, fetched, strict=True):
+                    results[index] = outcome
+                    if outcome.error is None:
+                        self._cache.put(
+                            self._key(normalized[index], _LISTING, ""),
+                            tuple(outcome.value),
+                            epoch,
+                        )
+        return [result for result in results if result is not None]
 
     @contextlib.contextmanager
     def exclusive(self, name: str) -> Iterator[bool]:

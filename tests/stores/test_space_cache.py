@@ -442,3 +442,24 @@ def test_a_global_eviction_of_a_spaces_last_entry_keeps_later_entries_reachable(
     assert counting.reads == 0
     cache.drop_space(other)
     assert cache.cached_bytes() == 0
+
+
+def test_a_batched_read_answers_hits_from_memory_and_sends_only_misses_to_the_store(
+    scope: LocalSpaceFiles,
+) -> None:
+    _write(scope, "data/cards/a.json", {"name": "a"})
+    _write(scope, "data/cards/b.json", {"name": "b"})
+    counting = CountingFiles(scope)
+    files = _cache().files(counting, SPACE, SHARED)
+    files.read_json("data/cards/a.json")
+    reads = counting.reads
+
+    results = files.read_json_batch(
+        ["data/cards/a.json", "data/cards/b.json", "data/cards/gone.json"]
+    )
+
+    assert [r.value for r in results[:2]] == [{"name": "a"}, {"name": "b"}]
+    assert isinstance(results[2].error, NotFound)
+    assert counting.reads - reads == 2  # b and the missing file; a came from memory
+    assert files.read_json_batch(["data/cards/b.json"])[0].value == {"name": "b"}
+    assert counting.reads - reads == 2  # the second batch is answered from memory entirely

@@ -101,6 +101,10 @@ class SkillSourceContext:
         (``$CODEX_HOME``), else ``None`` for the ``home/.codex`` default;
         injected so tests can pin it. Used only for native codex, mirroring
         the terminal, which honors ``$CODEX_HOME`` for its skills.
+    :param pi_agent_dir: Pi's resolved agent directory when configured
+        (``$PI_CODING_AGENT_DIR``), else ``None`` for the ``home/.pi/agent``
+        default; injected so tests can pin it. Relative values resolve against
+        the primary workspace root, matching Pi's runtime behavior.
     :param is_native: Whether the session's harness is a native CLI harness.
         Set by :func:`resolve_harness_skills` from the harness id. Gates the
         terminal-matching resolution (including config-home tiers)
@@ -119,6 +123,7 @@ class SkillSourceContext:
     codex_home: Path | None = None
     is_native: bool = False
     warnings: list[str] | None = None
+    pi_agent_dir: Path | None = None
 
 
 SkillSource = Callable[[SkillSourceContext], list[SkillSpec]]
@@ -134,12 +139,18 @@ def skill_source_context_from_env(
 ) -> SkillSourceContext:
     """Use the same ambient harness configuration for host and runner discovery."""
     configured_claude_dir = os.environ.get("CLAUDE_CONFIG_DIR")
+    family = _harness_family(harness)
     codex_home: Path | None = None
-    if _harness_family(harness) == "codex":
+    if family == "codex":
         from omnigent.inner.codex_executor import _codex_home_config_source_from_env
 
         # Nested runners can inherit a private Codex home; use its original source.
         codex_home = _codex_home_config_source_from_env()
+    pi_agent_dir: Path | None = None
+    if family == "pi":
+        from omnigent.harnesses.pi_native.credentials import global_pi_agent_dir
+
+        pi_agent_dir = global_pi_agent_dir(workspace=roots[0] if roots else None)
     return SkillSourceContext(
         roots=roots,
         home=Path.home(),
@@ -149,6 +160,7 @@ def skill_source_context_from_env(
             Path(configured_claude_dir).expanduser() if configured_claude_dir else None
         ),
         codex_home=codex_home,
+        pi_agent_dir=pi_agent_dir,
         warnings=warnings,
     )
 
@@ -1181,31 +1193,26 @@ def antigravity_host_skills(ctx: SkillSourceContext) -> list[SkillSpec]:
 
 
 def pi_host_skills(ctx: SkillSourceContext) -> list[SkillSpec]:
+    """Discover enabled Pi host skills using Pi's own offline resource loader.
+
+    Pi loads bundled skills via ``--skill`` (already carried by ``spec.skills``)
+    and auto-discovers global, workspace, configured-path, and installed-package
+    skills at runtime when ``skills_filter == "all"``. For ``"none"`` and
+    named-list filters, the Pi executor passes ``--no-skills`` so host
+    auto-discovery is suppressed; this provider matches that boundary by
+    returning ``[]`` for those filters.
+
+    Returned entries are named ``skill:<pi_name>`` so selecting a skill in the
+    composer emits ``/skill:<pi_name>`` matching Pi's invocation syntax and
+    preserving Pi's frontmatter naming and precedence rules.
+
+    :param ctx: Session discovery context.
+    :returns: Enabled Pi host skills in Pi precedence order, or ``[]`` (with a
+        warning appended to ``ctx.warnings`` when discovery is unavailable).
     """
-    Pi exposes no *extra* discoverable skills to the menu.
+    from omnigent.spec.pi_skill_sources import discover_pi_host_skills
 
-    Pi has its **own** host-skill mechanism: it loads bundle skills via
-    ``--skill`` (already carried by ``spec.skills``, which the runner
-    unions in separately) and runs its own auto-discovery at runtime,
-    sourcing from Pi's internal extension layout. omnigent can't enumerate
-    that layout to name/resolve those skills for the menu, so listing any
-    would risk surfacing a command Pi can't invoke. Hence the explicit
-    no-op (under-report when unsure).
-
-    This is why Pi gets a dedicated provider rather than the generic
-    ``~/.claude/skills`` fallback: the fallback's skills are resolvable by
-    omnigent on harnesses that have *no* host-skill mechanism of their own
-    (the unregistered SDK/CLI harnesses — antigravity, qwen — which route a
-    typed skill through omnigent's own resolve+inject), but Pi's competing,
-    unenumerable mechanism makes that fallback unsafe. The distinction is
-    "does the harness own an unenumerable host-skill mechanism", not the
-    vendor.
-
-    :param ctx: Session discovery context (unused).
-    :returns: Always an empty list.
-    """
-    del ctx
-    return []
+    return discover_pi_host_skills(ctx)
 
 
 def devin_host_skills(ctx: SkillSourceContext) -> list[SkillSpec]:
@@ -1275,17 +1282,16 @@ def devin_host_skills(ctx: SkillSourceContext) -> list[SkillSpec]:
 # _generic_host_skills in resolve_harness_skills — the ~/.claude/skills walk,
 # whose skills omnigent resolves+injects regardless of vendor.
 #
-# The dividing line is whether the harness owns a host-skill mechanism, and if
-# so whether omnigent can enumerate it:
+# The dividing line is whether the harness owns a host-skill mechanism:
 #
-#   no mechanism            -> generic walk (omnigent injects the skill text)
-#   mechanism, enumerable   -> dedicated provider listing what the agent has
-#                              (claude, codex, cursor, antigravity/agy)
-#   mechanism, unenumerable -> explicit no-op (pi) — listing anything would
-#                              risk surfacing a command the harness can't run
+#   no mechanism -> generic walk (omnigent injects the skill text)
+#   mechanism    -> dedicated provider listing what the agent actually loads
+#                   (claude, codex, cursor, devin, pi, antigravity/agy)
 #
 # agy moved from the first row to the second when it gained plugin + builtin
 # skills; it is enumerable (see antigravity_host_skills), so it lists its own.
+# pi uses the installed Pi package's offline resource resolver so discovery
+# matches Pi's own settings, packages, frontmatter naming, and precedence.
 _SKILL_SOURCES: dict[str | None, SkillSource] = {
     "claude": claude_host_skills,
     "codex": codex_host_skills,

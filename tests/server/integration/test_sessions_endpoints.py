@@ -61,6 +61,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import (
 from omnigent.stores.host_store import HostStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from omnigent.tools.builtins.load_skill import format_skill_meta_text
+from tests._helpers.statements import recorded_statements
 from tests.debug_log_helpers import capture_debug_rows
 from tests.server.helpers import create_test_agent, register_test_runner
 
@@ -492,6 +493,33 @@ async def test_a_user_message_keeps_the_origin_its_client_set(
     assert message["content"] == [{"type": "input_text", "text": "check CI"}]
     assert (message["origin"], message["user_authored"]) == ("loop", True)
     assert not message.get("is_meta")
+
+
+async def test_a_posted_message_reads_its_agent_row_once(
+    client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every check that needs the bound agent shares one read of its row."""
+    agent = await create_test_agent(client)
+    session = await _create_session(client, agent["id"], title="already titled")
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _request: httpx.Response(202, json={"queued": True})),
+        base_url="http://runner",
+    ) as fake_runner:
+        _route_to_runner(monkeypatch, fake_runner)
+        with recorded_statements(db_uri) as statements:
+            response = await client.post(
+                f"/v1/sessions/{session['id']}/events",
+                json={
+                    "type": "message",
+                    "data": {
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": "hello"}],
+                    },
+                },
+            )
+    assert response.status_code == 202, response.text
+    agent_row_reads = [statement for statement in statements if "FROM agents" in statement]
+    assert len(agent_row_reads) == 1
 
 
 async def test_sidebar_rename_wins_in_flight_background_title(

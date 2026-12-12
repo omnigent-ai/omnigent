@@ -280,7 +280,11 @@ async def test_lifespan_database_switch_dispatches_claim_and_drains(
         scheduler = app.state.scheduled_task_scheduler
         assert isinstance(scheduler, PersistentTaskScheduler)
         for name, value in settings.model_dump(
-            exclude={"startup_retry_seconds", "host_reconnect_grace_seconds"}
+            exclude={
+                "startup_retry_seconds",
+                "host_reconnect_grace_seconds",
+                "automation_idle_archive_seconds",
+            }
         ).items():
             assert getattr(scheduler, f"_{name}") == value
         new_task = store.create(
@@ -859,3 +863,76 @@ async def test_shutdown_during_legacy_read_does_not_wait_or_arm_late_timers(
     assert not scheduler.is_started
     assert scheduler.job_count == 0
     assert scheduler.next_run_at(task.id) is None
+
+
+async def test_lifespan_wires_idle_automation_retention_to_the_scheduler_poll(
+    runtime_init: None,
+    db_uri: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The idle-archive sweep is attached only when the server config sets a window.
+
+    The archiver keeps no timer: the database scheduler's poll loop drives it,
+    and the live flag (default off) gates every sweep, so a set window with the
+    flag closed attaches the archiver but starts nothing.
+    """
+    store = SqlAlchemyScheduledTaskStore(db_uri)
+    app = _build_app(db_uri, tmp_path, scheduled_task_store=store)
+    async with app.router.lifespan_context(app):
+        assert getattr(app.state, "automation_idle_archiver", None) is None
+
+    config_path = tmp_path / "server.yaml"
+    config_path.write_text("scheduled_task_scheduler:\n  automation_idle_archive_seconds: 3600\n")
+    monkeypatch.setenv("OMNIGENT_CONFIG", str(config_path))
+    app = _build_app(db_uri, tmp_path, scheduled_task_store=store)
+    async with app.router.lifespan_context(app) as _:
+        archiver = app.state.automation_idle_archiver
+        assert archiver is not None
+        # The flag defaults to off: the poll trigger reads nothing and starts
+        # no sweep task.
+        for _ in range(3):
+            await archiver.poll_due()
+        assert not any(
+            task.get_name() == "automation-idle-archive" for task in asyncio.all_tasks()
+        )
+
+    monkeypatch.setenv("OMNIGENT_FEATURES", "automation_idle_archive")
+    app = _build_app(db_uri, tmp_path, scheduled_task_store=store)
+    async with app.router.lifespan_context(app):
+        archiver = app.state.automation_idle_archiver
+        assert archiver is not None
+        assert app.state.feature_flags.enabled("automation_idle_archive")
+        await archiver.poll_due()  # Arms the interval; the sweep follows the next due poll.
+        # A sweep that already failed with a database error must not stop the
+        # lifespan's remaining cleanup when the archiver shuts down.
+        scheduler = app.state.scheduled_task_scheduler
+
+        async def failed_sweep() -> int:
+            raise RuntimeError("database is down")
+
+        archiver._sweep_task = asyncio.create_task(failed_sweep())
+        await asyncio.sleep(0)
+    # The lifespan exited cleanly and the downstream scheduler still stopped.
+    assert scheduler.is_started is False
+    assert not any(task.get_name() == "automation-idle-archive" for task in asyncio.all_tasks())
+
+
+async def test_lifespan_legacy_scheduler_has_no_idle_retention(
+    runtime_init: None,
+    legacy_timers: None,
+    db_uri: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The timer scheduler has no poll loop to drive retention, so it attaches none."""
+    config_path = tmp_path / "server.yaml"
+    config_path.write_text("scheduled_task_scheduler:\n  automation_idle_archive_seconds: 3600\n")
+    monkeypatch.setenv("OMNIGENT_CONFIG", str(config_path))
+    # Keep the timer scheduler selected while the retention flag itself is on.
+    monkeypatch.setenv("OMNIGENT_FEATURES", "-automations_v2,automation_idle_archive")
+    store = SqlAlchemyScheduledTaskStore(db_uri)
+    app = _build_app(db_uri, tmp_path, scheduled_task_store=store)
+    async with app.router.lifespan_context(app):
+        assert getattr(app.state, "automation_idle_archiver", None) is None
+        assert isinstance(app.state.scheduled_task_scheduler, ScheduledTaskScheduler)

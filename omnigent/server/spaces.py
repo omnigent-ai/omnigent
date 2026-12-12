@@ -253,6 +253,8 @@ class _OwnerDecision:
     unknown: bool = False
     # The space was just acquired and is inside its grace period: served uncached.
     warming: bool = False
+    # The feature was just turned on here: served uncached now, without waiting for the warm-up.
+    flag_warming: bool = False
     # The grace period is over: the space's cache is reset and caught up before this request.
     catch_up: Callable[[str], bool] | None = None
 
@@ -511,6 +513,9 @@ def _limit(request: Request, default: int) -> int:
 
 
 SPACE_OWNER_GRACE_SECONDS = 45.0
+# How long the feature must have been on in this process before its cache is filled or served:
+# longer than the time for a flag change to reach every process.
+SPACE_OWNER_FLAG_WARMUP_SECONDS = 300.0
 
 
 def create_spaces_router(
@@ -522,6 +527,7 @@ def create_spaces_router(
     permission_store: PermissionStore | None = None,
     space_ownership: SpaceOwnership | None = None,
     owner_grace_seconds: float = SPACE_OWNER_GRACE_SECONDS,
+    flag_warmup_seconds: float | None = None,
 ) -> APIRouter:
     """Build the spaces router, mounted under ``/v1``.
 
@@ -534,13 +540,20 @@ def create_spaces_router(
     :param space_ownership: Which spaces this process owns; ``None`` owns them all.
     :param owner_grace_seconds: How long a newly acquired space is served uncached before its
         cache is loaded.
+    :param flag_warmup_seconds: How long the feature must have been on in this process before
+        the cache is filled or served.
     """
     ownership = space_ownership or SingleProcessOwnership()
+    warmup_seconds = (
+        SPACE_OWNER_FLAG_WARMUP_SECONDS if flag_warmup_seconds is None else flag_warmup_seconds
+    )
     owner_cache = SpaceCache()
     hub = SpaceUpdateHub()
     inflight_snapshots: dict[tuple[Any, ...], asyncio.Task[Any]] = {}
     ownership.on_lost(lambda space_id: hub.close_space(space_id, CLOSE_MOVED))
     # Spaces acquired recently, with when; and those whose grace ended and are catching up.
+    # When this process first saw the feature on (None while it is off).
+    flag_on_since: list[float | None] = [None]
     # A generation per acquisition: a catch-up clears only the acquisition it was started for.
     acquired_at: dict[str, tuple[int, float]] = {}
     generations = itertools.count(1)
@@ -563,14 +576,31 @@ def create_spaces_router(
         """
         if space_id is None or not is_space_id(space_id):
             return _OwnerDecision()
-        dropping = owner_cache.drop_space if owner_cache.holds_or_filling(space_id) else None
         if not enabled:
-            return _OwnerDecision(drop=dropping, watched=owner_cache)
+            if flag_on_since[0] is not None:
+                # The flag went off here: nothing cached may outlive it.
+                flag_on_since[0] = None
+                return _OwnerDecision(
+                    drop=lambda _space_id: owner_cache.drop_all(), watched=owner_cache
+                )
+            return _OwnerDecision(
+                drop=owner_cache.drop_space if owner_cache.holds_or_filling(space_id) else None,
+                watched=owner_cache,
+            )
+        if flag_on_since[0] is None:
+            flag_on_since[0] = clock()
+        dropping = owner_cache.drop_space if owner_cache.holds_or_filling(space_id) else None
         owns = ownership.owns(space_id)
         if owns is False:
             return _OwnerDecision(drop=owner_cache.drop_space, routing_key=_routing_key(space_id))
         if owns is None:
             return _OwnerDecision(drop=dropping, watched=owner_cache, unknown=True)
+        if clock() - flag_on_since[0] < warmup_seconds:
+            # The flag was just seen on. Other processes may not have it yet, so nothing is
+            # filled or served from the cache until it has been on for the whole warm-up.
+            return _OwnerDecision(
+                drop=dropping, watched=owner_cache, warming=True, flag_warming=True
+            )
         acquired = acquired_at.get(space_id)
         if acquired is None:
             return _OwnerDecision(cache=owner_cache)
@@ -1268,7 +1298,7 @@ def create_spaces_router(
             if decision.catch_up is not None:
                 await asyncio.to_thread(decision.catch_up, app_id)
                 return decision.cache
-            if not decision.warming:
+            if not decision.warming or decision.flag_warming:
                 return decision.cache
             await asyncio.sleep(0.25)
 
