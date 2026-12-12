@@ -2480,7 +2480,7 @@ def create_scheduled_tasks_router(
         if owner == RESERVED_USER_LOCAL or not scheduled_task_sharing_supported(
             request.app.state, permission_store
         ):
-            return {"scheduled_tasks": [], "next_cursor": None}
+            return JSONResponse({"scheduled_tasks": [], "next_cursor": None})
         assert permission_store is not None
         try:
             cursor = uuid.UUID(after).hex if after is not None else None
