@@ -332,9 +332,10 @@ limit.
 **Recommended:** A table kept ready for time partitioning (its `created_at` in
 the primary key, as conversation items do) keeps that column in every unique
 index, since PostgreSQL and MySQL require the partition key in each. A query on
-a partitioned table fixes the partition column, or it probes every partition;
-retention by dropping partitions needs `RANGE` or `LIST` partitions on the time
-column and a job that drops them.
+a partitioned table filters the partition column by equality or by a range that
+prunes to a bounded set of partitions, and is bounded within them; otherwise it
+probes every partition. Retention by dropping partitions needs `RANGE` or `LIST`
+partitions on the time column and a job that drops them.
 
 ## Primary keys
 
@@ -476,8 +477,9 @@ older code; the migration says so. An application enum default does not justify
 
 **Required:** Store instants as integer epoch values, as the models'
 `created_at` and `updated_at` columns do, or as `TIMESTAMP`; not as `DATETIME`.
-Never store or default `0000-00-00 00:00:00`, in a column default or in a
-migration's data.
+MySQL `TIMESTAMP` ends in January 2038, so an instant that can fall later (an
+expiry, a scheduled time) uses an integer epoch. Never store or default
+`0000-00-00 00:00:00`, in a column default or in a migration's data.
 
 **Optional:** A last-updated column, set by application code. Its absence is
 never a finding.
