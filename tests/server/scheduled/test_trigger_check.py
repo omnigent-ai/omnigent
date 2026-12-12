@@ -494,7 +494,9 @@ async def test_session_tools_win_without_asking_the_harness(
     store, monkeypatch, db_uri: str
 ) -> None:
     conversation_store, conversation_id = _real_conversation(db_uri)
-    runner = _Runner(session_id=conversation_id, harness_schemas=[{"name": HARNESS_TOOL, "parameters": {}}])
+    runner = _Runner(
+        session_id=conversation_id, harness_schemas=[{"name": HARNESS_TOOL, "parameters": {}}]
+    )
     _connect(monkeypatch, runner)
     register_trigger_check_adapter("fake", _FakeAdapter(False))
 
