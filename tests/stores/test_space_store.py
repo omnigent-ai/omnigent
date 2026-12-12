@@ -18,6 +18,7 @@ from omnigent.stores.space_store import (
     CorruptData,
     InvalidInput,
     NotFound,
+    PrefixedFiles,
     is_space_id,
 )
 from omnigent.stores.space_store.local import LocalSpaceStore
@@ -745,3 +746,51 @@ def test_a_store_opened_without_maintenance_touches_nothing_until_written(tmp_pa
     files.mkdirs("pending")
     files.create_json("pending/note.json", {"user_id": "alice"})
     assert files.read_json("pending/note.json") == {"user_id": "alice"}
+
+
+def test_batch_reads_answer_each_path_as_reading_it_alone_does(
+    store: LocalSpaceStore,
+) -> None:
+    files = store.space_files(store.create(ALICE, "Board").id)
+    files.mkdirs("data/cards")
+    files.create_json("data/cards/one.json", {"n": 1})
+    files.create_json("data/cards/two.json", {"n": 2})
+
+    results = files.read_json_batch(
+        ["data/cards/one.json", "data/cards/missing.json", "data/cards/two.json"]
+    )
+    assert [(result.value, type(result.error)) for result in results] == [
+        ({"n": 1}, type(None)),
+        (None, NotFound),
+        ({"n": 2}, type(None)),
+    ]
+    # A path the one-at-a-time read refuses is refused the same way.
+    results = files.read_json_batch(["../escape.json"])
+    assert isinstance(results[0].error, InvalidInput)
+
+    listings = files.list_paths_batch(["data/cards", "data/missing", "../escape"])
+    assert [(listing.value, type(listing.error)) for listing in listings] == [
+        (["one.json", "two.json"], type(None)),
+        (None, NotFound),
+        (None, InvalidInput),
+    ]
+
+
+def test_batch_reads_forward_through_a_prefix(store: LocalSpaceStore) -> None:
+    files = store.space_files(store.create(ALICE, "Board").id)
+    files.mkdirs("code/data/cards")
+    files.create_json("code/data/cards/one.json", {"n": 1})
+    scoped = PrefixedFiles(files, "code")
+
+    results = scoped.read_json_batch(["data/cards/one.json", "data/cards/missing.json"])
+    assert [(result.value, type(result.error)) for result in results] == [
+        ({"n": 1}, type(None)),
+        (None, NotFound),  # missing at code/data/cards/missing.json, not data/cards
+    ]
+    listings = scoped.list_paths_batch(["data/cards"])
+    assert [(listing.value, type(listing.error)) for listing in listings] == [
+        (["one.json"], type(None)),
+    ]
+    # A path outside the scope is refused before the inner read, as one at a time.
+    with pytest.raises(InvalidInput):
+        scoped.read_json_batch(["../escape.json"])

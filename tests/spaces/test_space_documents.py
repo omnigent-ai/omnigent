@@ -4,15 +4,21 @@ from __future__ import annotations
 
 import json
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 
 import omnigent.stores.space_store.local as local_module
-from omnigent.spaces.documents import ImmutableDocumentStore, StoreLimits, WriteOutcome
+from omnigent.spaces.documents import (
+    _LIST_BULK_WINDOW,
+    ImmutableDocumentStore,
+    StoreLimits,
+    WriteOutcome,
+)
 from omnigent.stores.space_store import (
+    BatchResult,
     CapacityExceeded,
     Conflict,
     CorruptData,
@@ -736,6 +742,7 @@ class CountingFiles(SpaceFiles):
         self.examined = 0
         self.reads = 0
         self.full_listings: list[str] = []
+        self.read_batches: list[int] = []
 
     def exclusive(self, name: str):  # type: ignore[override]
         # The wrapped store's real lock, so tests exercise its exclusion.
@@ -745,6 +752,7 @@ class CountingFiles(SpaceFiles):
         self.examined = 0
         self.reads = 0
         self.full_listings = []
+        self.read_batches = []
 
     def read_json(self, path: str) -> dict:
         self.examined += 1
@@ -753,6 +761,12 @@ class CountingFiles(SpaceFiles):
 
     def create_json(self, path: str, value: dict) -> None:
         self.inner.create_json(path, value)
+
+    def read_json_batch(self, paths: Sequence[str]) -> list[BatchResult]:
+        # The default reads each path through read_json, so per-path counts stay
+        # comparable; only the batch sizes are recorded here.
+        self.read_batches.append(len(paths))
+        return super().read_json_batch(paths)
 
     def list_paths(self, path: str) -> list[str]:
         names = self.inner.list_paths(path)
@@ -991,3 +1005,304 @@ def test_only_the_write_that_lands_reports_it(env: Env, monkeypatch: pytest.Monk
 
     assert replayed.version == first.version
     assert (landed.created, lost.created) == (True, False)
+
+
+# -- list pages read in bulk ------------------------------------------------------
+
+MIXED = StoreLimits(
+    max_revisions_per_record=12,
+    revisions_per_segment=3,
+    max_records_per_collection=43,
+    max_list_entries=48,
+    max_scan_per_list=12,
+    idempotency_window=2,
+    tombstone_retention_s=60,
+    purge_abandon_s=30,
+)
+
+
+def _mixed_collection(tmp_path: Path) -> Env:
+    """A collection shaped like a busy one: histories of several depths and segments,
+    a record deleted and created again, a tombstone, a record removed to give its
+    capacity back (its order entry stays, naming a record that is gone), and a run
+    of documents big enough to reach a page's byte bound."""
+    env = Env(tmp_path, MIXED)
+    docs = env.docs
+    docs.create("cards", "one-rev", {"n": 1}, "op-1", ACTOR)
+    env.write("two-revs", 2)
+    env.write("three-revs", 3)
+    env.write("two-segments", 4)
+    env.write("four-segments", 12)
+    tombstone = docs.create("cards", "tombstone", {"n": 1}, "op-t", ACTOR)
+    docs.delete("cards", "tombstone", tombstone.version, "del-t", ACTOR)
+    docs.create("cards", "twice", {"n": 1}, "op-w1", ACTOR)
+    first = docs.get("cards", "twice")
+    assert first is not None
+    docs.delete("cards", "twice", first.version, "del-w", ACTOR)
+    docs.create("cards", "twice", {"n": 2}, "op-w2", ACTOR)
+    removed = docs.create("cards", "removed", {"n": 1}, "op-r", ACTOR)
+    docs.delete("cards", "removed", removed.version, "del-r", ACTOR)
+    env.clock.advance(61)
+    # Filling the collection past its capacity reclaims the deleted records'
+    # history; their order entries stay, so pages skip records that are gone.
+    for index in range(33):
+        docs.create("cards", f"fill-{index:02d}", {"n": index}, f"op-f{index}", ACTOR)
+    for index in range(3):
+        docs.create(
+            "cards",
+            f"big-{index}",
+            {"text": "x" * 20_000, "n": index},
+            f"op-b{index}",
+            ACTOR,
+        )
+    return env
+
+
+def _pages(docs: ImmutableDocumentStore, collection: str, limit: int, *, bulk: bool) -> list[list]:
+    """Every page of a whole listing, cursors followed, with each page's cursor."""
+    pages: list[list] = []
+    cursor = None
+    while True:
+        page = docs.list(collection, limit, cursor, bulk=bulk)
+        pages.append([[item.id for item in page.items], page.next_cursor])
+        if page.next_cursor is None:
+            return pages
+        cursor = page.next_cursor
+
+
+def _walk_bulk(docs: ImmutableDocumentStore, collection: str, limit: int) -> list:
+    items: list = []
+    cursor = None
+    while True:
+        page = docs.list(collection, limit, cursor, bulk=True)
+        items.extend(page.items)
+        if page.next_cursor is None:
+            return items
+        cursor = page.next_cursor
+
+
+@pytest.mark.parametrize("limit", [1, 2, 3, 7, 8, 9, 12, 13, 200])
+def test_bulk_pages_read_what_the_one_at_a_time_pages_read(tmp_path: Path, limit: int) -> None:
+    env = _mixed_collection(tmp_path)
+
+    assert _pages(env.docs, "cards", limit, bulk=False) == _pages(
+        env.docs, "cards", limit, bulk=True
+    )
+    # And the pages really did walk everything live the collection holds.
+    assert _list_all(env.docs, "cards") == [
+        "one-rev",
+        "two-revs",
+        "three-revs",
+        "two-segments",
+        "four-segments",
+        "twice",
+        *[f"fill-{index:02d}" for index in range(33)],
+        *[f"big-{index}" for index in range(3)],
+    ]
+
+
+def _damage_order_entry(env: Env, number: int) -> None:
+    (env.root / ".order" / "cards" / "s00000001" / f"{number:08d}.json").write_text(
+        json.dumps({"id": "not-an-id", "first": "no"})
+    )
+
+
+@pytest.mark.parametrize(
+    "damage", ["a damaged order entry", "a damaged record", "past the byte bound"]
+)
+def test_a_bulk_page_raises_nothing_the_one_at_a_time_page_does_not(
+    tmp_path: Path, damage: str
+) -> None:
+    env = Env(tmp_path, MIXED)
+    if damage == "a damaged order entry":
+        for index in range(12):
+            env.docs.create("cards", f"c{index:02d}", {"n": index}, f"op-{index}", ACTOR)
+        # Entry 5 names no valid record; a page that stops before it never reads it.
+        _damage_order_entry(env, 5)
+        limit = 3
+    elif damage == "a damaged record":
+        for index in range(12):
+            env.docs.create("cards", f"c{index:02d}", {"n": index}, f"op-{index}", ACTOR)
+        # Record 5's only revision is unreadable; a page that stops before its
+        # entry never reads the record.
+        (env.root / "cards" / "c05" / "00000001.json").write_text(json.dumps({"tampered": True}))
+        limit = 3
+    else:
+        for index in range(12):
+            env.docs.create(
+                "cards", f"big{index:02d}", {"text": "y" * 20_000}, f"op-b{index}", ACTOR
+            )
+        # Two of these fill a page's byte bound; the damaged entry sits past it.
+        _damage_order_entry(env, 12)
+        limit = 200
+
+    one_at_a_time = env.docs.list("cards", limit)
+    assert one_at_a_time.next_cursor is not None
+    # The page stops before the damage in both modes; neither raises.
+    assert env.docs.list("cards", limit, bulk=True).items == one_at_a_time.items
+
+    if damage == "past the byte bound":
+        return
+    # A page that reaches the damaged entry reports it, identically in both modes.
+    reach = 5 if damage == "a damaged order entry" else 6
+    with pytest.raises(CorruptData):
+        env.docs.list("cards", reach)
+    with pytest.raises(CorruptData):
+        env.docs.list("cards", reach, bulk=True)
+
+
+class _WrittenWhileListing(SpaceFiles):
+    """A scope where a record's next revision lands while a reader lists its directory."""
+
+    def __init__(self, inner: SpaceFiles, on_listing: Callable[[str], None]) -> None:
+        self.inner = inner
+        self.supports_delete = inner.supports_delete
+        self.on_listing = on_listing
+
+    def exclusive(self, name: str):  # type: ignore[override]
+        return self.inner.exclusive(name)
+
+    def read_json(self, path: str) -> dict:
+        return self.inner.read_json(path)
+
+    def create_json(self, path: str, value: dict) -> None:
+        self.inner.create_json(path, value)
+
+    def list_paths(self, path: str) -> list[str]:
+        self.on_listing(path)
+        return self.inner.list_paths(path)
+
+    def list_page(self, path: str, *, after: str | None, limit: int) -> tuple[list[str], bool]:
+        return self.inner.list_page(path, after=after, limit=limit)
+
+    def mkdirs(self, path: str) -> None:
+        self.inner.mkdirs(path)
+
+    def delete_tree(self, path: str) -> None:
+        self.inner.delete_tree(path)
+
+
+@pytest.mark.parametrize("bulk", [False, True])
+def test_a_revision_landing_between_the_probes_and_the_listing_is_not_reported_damaged(
+    env: Env, bulk: bool
+) -> None:
+    env.write("c1", 3)
+    listed: list[str] = []
+
+    def append_now(path: str) -> None:
+        # The reader has just missed revision 4 in its probe; the write lands before
+        # the listing that counts the record's directory, so the two disagree once.
+        if not listed and path.rstrip("/").endswith("/cards/c1"):
+            listed.append(path)
+            current = env.docs.get("cards", "c1")
+            assert current is not None
+            env.docs.replace("cards", "c1", {"n": 4}, current.version, "c1-4", ACTOR)
+
+    docs = ImmutableDocumentStore(
+        _WrittenWhileListing(env.files, append_now), "data", limits=SMALL, clock=env.clock
+    )
+    page = docs.list("cards", 10, bulk=bulk)
+    assert listed
+    assert [item.id for item in page.items] == ["c1"]
+    assert page.items[0].value == {"n": 4}
+
+
+def test_a_bulk_listing_stays_valid_while_another_thread_creates_and_replaces(
+    tmp_path: Path,
+) -> None:
+    _files, docs, _clock = _counting(tmp_path)
+    for index in range(6):
+        docs.create("cards", f"c{index:02d}", {"n": index}, f"op-{index}", ACTOR)
+    # The versions c00 may be replaced into while the listing runs.
+    allowed = {f"c{index:02d}": {index} for index in range(36)}
+    allowed["c00"] |= {100 + index for index in range(7, 36, 7)}
+
+    def writer() -> None:
+        for index in range(6, 36):
+            docs.create("cards", f"c{index:02d}", {"n": index}, f"op-{index}", ACTOR)
+            if index % 7 == 0:
+                current = docs.get("cards", "c00")
+                assert current is not None
+                docs.replace(
+                    "cards", "c00", {"n": 100 + index}, current.version, f"rep-{index}", ACTOR
+                )
+
+    thread = threading.Thread(target=writer)
+    thread.start()
+    try:
+        cursor = None
+        while True:
+            # A page never reports a record the store never held, or a version the
+            # record never had; the same record may answer on two pages.
+            page = docs.list("cards", 5, cursor, bulk=True)
+            for item in page.items:
+                assert item.value["n"] in allowed[item.id]
+            if page.next_cursor is None:
+                break
+            cursor = page.next_cursor
+    finally:
+        thread.join(10)
+    assert not thread.is_alive()
+    # Once the writer is done, the one-at-a-time read agrees on what is live.
+    assert _list_all(docs, "cards") == [f"c{index:02d}" for index in range(36)]
+
+
+def test_a_bulk_listing_of_a_shaped_collection_reads_in_batches_and_little_extra(
+    tmp_path: Path,
+) -> None:
+    # Histories like a busy collection's: most records shallow, a few a segment deep.
+    files, docs, _clock = _counting(
+        tmp_path,
+        StoreLimits(
+            max_revisions_per_record=12,
+            revisions_per_segment=3,
+            max_records_per_collection=1000,
+            max_list_entries=1000,
+            max_scan_per_list=100,
+            idempotency_window=2,
+            tombstone_retention_s=60,
+            purge_abandon_s=30,
+        ),
+    )
+    for index in range(25):
+        depth = 1 if index < 11 else 2 if index < 21 else 3 if index < 24 else 4
+        docs.create("cards", f"f{index:02d}", {"n": 1}, f"op-{index}", ACTOR)
+        for step in range(2, depth + 1):
+            current = docs.get("cards", f"f{index:02d}")
+            assert current is not None
+            docs.replace(
+                "cards",
+                f"f{index:02d}",
+                {"n": step},
+                current.version,
+                f"op-{index}-{step}",
+                ACTOR,
+            )
+
+    files.reset()
+    one_at_a_time = _list_all_with_versions(docs)
+    assert len(one_at_a_time) == 25
+    sequential_reads = files.reads
+    sequential_listings = len(files.full_listings)
+
+    files.reset()
+    bulk = _walk_bulk(docs, "cards", 100)
+    assert [(item.id, item.value) for item in bulk] == one_at_a_time
+    # Every read a bulk page makes rides a batch: the per-path count is the same
+    # work, gathered into multi-path calls a store can answer together.
+    assert files.read_batches and max(files.read_batches) >= _LIST_BULK_WINDOW
+    assert files.reads == sum(files.read_batches)
+    # The look-ahead past where the page stops is the only extra reading.
+    assert sequential_reads <= files.reads <= sequential_reads + _LIST_BULK_WINDOW
+    assert len(files.full_listings) == sequential_listings
+
+
+def _list_all_with_versions(docs: ImmutableDocumentStore) -> list[tuple[str, dict]]:
+    items: list[tuple[str, dict]] = []
+    cursor = None
+    while True:
+        page = docs.list("cards", 100, cursor)
+        items.extend((item.id, item.value) for item in page.items)
+        if page.next_cursor is None:
+            return items
+        cursor = page.next_cursor

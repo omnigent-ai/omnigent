@@ -24,7 +24,7 @@ import bisect
 import contextlib
 import re
 from abc import ABC, abstractmethod
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -34,6 +34,7 @@ __all__ = [
     "MAX_SPACE_NAME_CHARS",
     "OWNS_ANY_PAGES",
     "SPACE_ID_PATTERN",
+    "BatchResult",
     "CapacityExceeded",
     "Conflict",
     "CorruptData",
@@ -171,6 +172,19 @@ class Space:
     owner_registration: str | None = None
 
 
+@dataclass(frozen=True)
+class BatchResult:
+    """One path's outcome from a batched read: its value, or the error it raised.
+
+    A batch hook reports per-path outcomes instead of raising, so its caller can
+    consume them in its own order. ``error`` is the exception the one-at-a-time
+    read of that path would have raised; re-raising it reproduces that read.
+    """
+
+    value: Any = None
+    error: Exception | None = None
+
+
 class SpaceFiles(ABC):
     """Create-only JSON files in one scope (a space's, or one user's shelf).
 
@@ -244,6 +258,38 @@ class SpaceFiles(ABC):
         page = names[start : start + limit]
         return page, start + limit < len(names)
 
+    def read_json_batch(self, paths: Sequence[str]) -> list[BatchResult]:
+        """Read several JSON objects, one :class:`BatchResult` per path, in *paths* order.
+
+        Only the document store's list read uses this (``data.v1.list``); a store
+        that can answer many reads together overrides it, and one that cannot
+        leaves it: the default reads each path with :meth:`read_json` one at a
+        time and captures its outcome, so every path's checks and errors are
+        exactly the one-at-a-time read's.
+        """
+        results: list[BatchResult] = []
+        for path in paths:
+            try:
+                results.append(BatchResult(value=self.read_json(path)))
+            except Exception as error:  # noqa: BLE001 - reported per path
+                results.append(BatchResult(error=error))
+        return results
+
+    def list_paths_batch(self, paths: Sequence[str]) -> list[BatchResult]:
+        """List several directories, one :class:`BatchResult` per path, in *paths* order.
+
+        Each value is what :meth:`list_paths` returns for its path: the directory's
+        sorted child names. As with :meth:`read_json_batch`, only the document
+        store's list read uses this, and the default reads them one at a time.
+        """
+        results: list[BatchResult] = []
+        for path in paths:
+            try:
+                results.append(BatchResult(value=self.list_paths(path)))
+            except Exception as error:  # noqa: BLE001 - reported per path
+                results.append(BatchResult(error=error))
+        return results
+
     @abstractmethod
     def mkdirs(self, path: str) -> None:
         """Create a directory and its missing ancestors within the scope; idempotent.
@@ -287,6 +333,12 @@ class PrefixedFiles(SpaceFiles):
 
     def list_page(self, path: str, *, after: str | None, limit: int) -> tuple[list[str], bool]:
         return self._inner.list_page(self._path(path), after=after, limit=limit)
+
+    def read_json_batch(self, paths: Sequence[str]) -> list[BatchResult]:
+        return self._inner.read_json_batch([self._path(path) for path in paths])
+
+    def list_paths_batch(self, paths: Sequence[str]) -> list[BatchResult]:
+        return self._inner.list_paths_batch([self._path(path) for path in paths])
 
     def mkdirs(self, path: str) -> None:
         self._inner.mkdirs(self._path(path))
