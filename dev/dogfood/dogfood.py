@@ -192,12 +192,13 @@ def read_env_file(path: Path) -> dict[str, str]:
     return values
 
 
-def write_private(path: Path, text: str) -> None:
+def write_private(path: Path, text: str | bytes) -> None:
     """Replace *path* atomically with a file only the user can read, from creation on."""
     path.parent.mkdir(parents=True, exist_ok=True)
     temp = path.with_name(f".{path.name}.tmp")
     temp.unlink(missing_ok=True)
-    with os.fdopen(os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as handle:
+    mode = "wb" if isinstance(text, bytes) else "w"
+    with os.fdopen(os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), mode) as handle:
         handle.write(text)
     os.replace(temp, path)
 
@@ -434,6 +435,26 @@ def existing_host(config: Config, environ: Mapping[str, str]) -> ExistingHost | 
         return ExistingHost(path=other, command=service_command(content), ours=False)
     recorded = read_state(config).get("host_unit")
     return classify_host_service(path, path.read_bytes(), recorded, loaded)
+
+
+def regenerate_host_unit(config: Config, runner: Runner, environ: Mapping[str, str]) -> None:
+    """Run `host enable` and record its unit; on any failure, put dogfood's old unit back.
+
+    `host enable` can fail, or be interrupted, after it has replaced the unit. Setup has
+    checked that the old one is dogfood's, and the recorded hash still names it.
+    """
+    path = host_service_path(environ)
+    previous = path.read_bytes() if path.exists() else None
+    try:
+        enable_host(config, runner, environ)
+        record_host_unit(config, environ)
+    except BaseException:
+        if previous is not None and (not path.exists() or path.read_bytes() != previous):
+            with contextlib.suppress(Exception):
+                write_private(path, previous)
+                runner.run(["systemctl", "--user", "daemon-reload"], timeout=HOST_START_TIMEOUT_S)
+                runner.say(f"put the previous {HOST_SYSTEMD_UNIT} back")
+        raise
 
 
 def record_host_unit(config: Config, environ: Mapping[str, str]) -> None:
@@ -843,8 +864,7 @@ def activate(
     switch_links(config, *links)
     if regenerate:
         # `host enable` starts the stopped unit (`enable --now`).
-        enable_host(config, runner, environ)
-        record_host_unit(config, environ)
+        regenerate_host_unit(config, runner, environ)
     else:
         host_service(runner, "start")
     healthy = wait_for_health(config, runner, environ, old_pid)

@@ -237,6 +237,8 @@ class FakeSystem:
         self.drop_ins: list[str] = []
         self.fragment: str | None = None
         self.on_enable: Callable[[], None] | None = None
+        # Runs once `host enable` has replaced the unit; may raise, or return an exit code.
+        self.after_unit_written: Callable[[], int] | None = None
         # Runs when the host unit is started, before it comes up.
         self.on_start: Callable[[], None] | None = None
         # Runs during the release build, e.g. to install a foreign unit meanwhile.
@@ -331,6 +333,8 @@ class FakeSystem:
                     environment=host_service._clean_environment(environment),
                 )
             )
+            if self.after_unit_written is not None and (code := self.after_unit_written()):
+                return code, ""
             self.host_pid = self.service_pid = self.new_pid()
             self.host_release = self.running_release()
             self.host_data_dir = env.get("OMNIGENT_DATA_DIR")
@@ -881,22 +885,29 @@ def test_a_rollback_that_fails_too_is_reported_as_such(system, tmp_path) -> None
     assert dogfood.read_state(system.config)["last_update"]["result"] == "rollback failed"
 
 
-def test_interrupting_a_setup_rerun_puts_both_links_back(system, tmp_path) -> None:
+@pytest.mark.parametrize("after_unit", [False, True], ids=["before the unit", "after the unit"])
+def test_interrupting_a_setup_rerun_puts_both_links_back(system, tmp_path, after_unit) -> None:
     install(system, tmp_path, "z")
     install(system, tmp_path, "a")
+    installed = system.unit.read_bytes()
 
-    def interrupt_once() -> None:
-        system.on_enable = None
+    def interrupt_once() -> int:
+        system.on_enable = system.after_unit_written = None
         raise KeyboardInterrupt
 
-    system.on_enable = interrupt_once
+    if after_unit:
+        system.after_unit_written = interrupt_once
+    else:
+        system.on_enable = interrupt_once
 
     with pytest.raises(KeyboardInterrupt):
-        install(system, tmp_path, "b")
+        install(system, tmp_path, "b", OMNIGENT_DISABLE_KEYRING="1")
 
     assert links(system.config) == ("a", "z")
     assert system.host_release == "a" * 12
     assert dogfood.read_state(system.config)["setup"]["result"] == "interrupted; rolled back"
+    assert system.unit.read_bytes() == installed
+    assert update(system, tmp_path, "c") == 0
 
 
 def test_an_unexpected_error_after_the_switch_rolls_back(system, tmp_path) -> None:
@@ -1212,24 +1223,30 @@ def test_setup_and_update_refuse_a_remote_url_with_credentials(
     assert not (system.config.home / "repo").exists()
 
 
+@pytest.mark.parametrize("after_unit", [False, True], ids=["before the unit", "after the unit"])
 @pytest.mark.parametrize(
     ("target", "old_healthy", "result"),
     [("b", True, "rolled back"), ("b", False, "rollback failed"), ("a", True, "failed")],
 )
 def test_a_setup_rerun_whose_host_enable_fails_leaves_the_old_host_running(
-    system, tmp_path, capsys, target, old_healthy, result
+    system, tmp_path, capsys, target, old_healthy, result, after_unit
 ) -> None:
     install(system, tmp_path, "z")
     install(system, tmp_path, "a")
+    installed = system.unit.read_bytes()
     # Not release-specific, e.g. an expired sign-in: the old release's enable fails too.
     # With target "a", setup re-runs on the commit that is already current.
-    system.returncodes["enable"] = 1
+    if after_unit:
+        # `host enable` fails once it has written a unit for this run's environment.
+        system.after_unit_written = lambda: 1
+    else:
+        system.returncodes["enable"] = 1
     if not old_healthy:
         system.broken.add("a" * 12)
     system.events.clear()
     capsys.readouterr()
 
-    assert install(system, tmp_path, target) == 1
+    assert install(system, tmp_path, target, OMNIGENT_DISABLE_KEYRING="1") == 1
 
     assert links(system.config) == ("a", "z")
     assert system.host_pid is not None and system.host_release == "a" * 12
@@ -1239,6 +1256,12 @@ def test_a_setup_rerun_whose_host_enable_fails_leaves_the_old_host_running(
     assert dogfood.read_state(system.config)["setup"]["result"] == result
     printed = capsys.readouterr().out
     assert f"on {'a' * 12}" in printed and "b" * 12 not in printed
+    # dogfood's own unit is back, loaded, so it's still dogfood's and an update can use it.
+    assert system.unit.read_bytes() == installed
+    assert system.ran("systemctl", "daemon-reload") == after_unit
+    system.broken.clear()
+    system.after_unit_written = None
+    assert update(system, tmp_path, "c") == 0
 
 
 def test_a_link_flip_that_fails_after_the_stop_still_starts_the_old_host(
