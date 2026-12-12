@@ -191,7 +191,9 @@ class MainActivityTest {
         webView.webViewClient.doUpdateVisitedHistory(webView, root, false)
         assertEquals(View.GONE, activity.switchButton().visibility)
         shadowOf(Looper.getMainLooper()).idle()
+        assertEquals("https://databricks.com/omnigent", shadowOf(webView).lastLoadedUrl)
         webView.webViewClient.onPageStarted(webView, root, null)
+        webView.webViewClient.doUpdateVisitedHistory(webView, root, false)
 
         assertEquals(View.VISIBLE, activity.switchButton().visibility)
     }
@@ -247,7 +249,20 @@ class MainActivityTest {
         webView.webViewClient.doUpdateVisitedHistory(webView, "$origin/?o=42", false)
         assertFalse(activity.isFinishing)
         shadowOf(Looper.getMainLooper()).idle()
+        assertEquals("$origin/omnigent?o=42", shadowOf(webView).lastLoadedUrl)
         webView.webViewClient.onPageStarted(webView, "$origin/?o=42", null)
+        webView.webViewClient.doUpdateVisitedHistory(webView, "$origin/?o=42", false)
+        webView.webViewClient.onReceivedHttpError(
+            webView,
+            request("$origin/omnigent?o=42"),
+            httpError(403),
+        )
+        activity.invoke(
+            "returnToSetup",
+            arrayOf(String::class.java, String::class.java),
+            origin,
+            "Already returning",
+        )
 
         assertTrue(activity.isFinishing)
         val setup = activityShadow.nextStartedActivity
@@ -256,6 +271,7 @@ class MainActivityTest {
             activity.getString(R.string.oauth_recovery_exhausted),
             setup.getStringExtra(ConnectActivity.EXTRA_ERROR),
         )
+        assertNull(activityShadow.nextStartedActivity)
     }
 
     @Test

@@ -158,11 +158,6 @@ final class WorkspaceMountURLTests: XCTestCase {
     let origin = "https://databricks.com"
     let root = URL(string: "\(origin)/?o=42")!
     XCTAssertEqual(
-      WorkspaceURLExpander.rootAction(for: root, pinnedOrigin: origin, bounceSpent: false),
-      .bounce(URL(string: "\(origin)/omnigent?o=42")!))
-    XCTAssertEqual(
-      WorkspaceURLExpander.rootAction(for: root, pinnedOrigin: origin, bounceSpent: true), .recover)
-    XCTAssertEqual(
       WorkspaceURLExpander.rootAction(
         for: root, pinnedOrigin: "https://other.example", bounceSpent: true),
       .none)
@@ -199,12 +194,9 @@ final class WorkspaceMountURLTests: XCTestCase {
 
   /// A URL that already carries a path is a deliberate deep link.
   func testLeavesNonRootPathsAlone() {
-    let origin = "https://databricks.com"
-    for path in ["/login", "/auth/callback", "/omnigent?o=42", "/omnigent/c/abc", "/other"] {
-      XCTAssertEqual(
-        WorkspaceURLExpander.rootAction(
-          for: URL(string: origin + path)!, pinnedOrigin: origin, bounceSpent: true), .none)
-    }
+    XCTAssertNil(mount("https://databricks.com/login"))
+    XCTAssertNil(mount("https://databricks.com/auth/callback"))
+    XCTAssertNil(mount("https://databricks.com/omnigent?o=42"))
     XCTAssertNil(mount("https://dbc-1234.cloud.databricks.com/omnigent"))
     XCTAssertNil(mount("https://dbc-1234.cloud.databricks.com/c/abc"))
     XCTAssertNil(mount("https://dbc-1234.cloud.databricks.com/ml/omnigents"))

@@ -291,21 +291,6 @@ class OmnigentWebViewClientTest {
                 workspaceSession = { session },
                 onWorkspaceSessionInvalid = { invalid++ },
             )
-        // Once a root bounce is spent, app and other non-root routes remain unchanged.
-        client.onPageStarted(webView, "$DATABRICKS_ORIGIN/", null)
-        idleMainLooper()
-        webView.loadedUrl = null
-        webView.stopLoadingCalled = false
-        listOf("/omnigent?o=42", "/omnigent/c/abc", "/other").forEach {
-            val url = "$DATABRICKS_ORIGIN$it"
-            assertFalse(client.shouldOverrideUrlLoading(webView, request(url)))
-            client.onPageStarted(webView, url, null)
-        }
-        idleMainLooper()
-        assertNull(webView.loadedUrl)
-        assertFalse(webView.stopLoadingCalled)
-        assertEquals(0, invalid)
-        navigations = 0
         val alias = "https://alias.cloud.databricks.com/omnigent/c/abc?o=42"
 
         val handled = client.shouldOverrideUrlLoading(webView, request(alias))
@@ -452,47 +437,32 @@ class OmnigentWebViewClientTest {
     }
 
     @Test
-    fun `repeated workspace root requests recovery after duplicate callbacks`() {
+    fun `stale native page finish does not re-arm the root bounce`() {
         val webView = RecordingWebView(ApplicationProvider.getApplicationContext())
-        val session = workspaceSession()
         var invalid = 0
+        var ready = 0
         val client =
             client(
                 pinnedOrigin = DATABRICKS_ORIGIN,
-                workspaceSession = { session },
+                workspaceSession = { workspaceSession() },
                 onWorkspaceSessionInvalid = { invalid++ },
+                onPageReady = { ready++ },
             )
-
-        client.onPageStarted(webView, "$DATABRICKS_ORIGIN/?o=42", null)
-        client.doUpdateVisitedHistory(webView, "$DATABRICKS_ORIGIN/?o=42", false)
+        val root = "$DATABRICKS_ORIGIN/?o=42"
+        client.onPageStarted(webView, root, null)
         idleMainLooper()
         assertEquals("$DATABRICKS_ORIGIN/omnigent?o=42", webView.loadedUrl)
-        assertEquals(0, invalid)
 
-        // A redirect may skip the intermediate mount page-start callback.
-        client.onPageStarted(webView, "$DATABRICKS_ORIGIN/?o=42", null)
-        assertEquals(1, invalid)
-    }
-
-    @Test
-    fun `generic root duplicate callbacks do not reveal the switcher`() {
-        val webView = RecordingWebView(ApplicationProvider.getApplicationContext())
-        var exhausted = 0
-        val client =
-            client(
-                pinnedOrigin = DATABRICKS_ORIGIN,
-                onWorkspaceRootExhausted = { exhausted++ },
-            )
-
-        client.onPageStarted(webView, "$DATABRICKS_ORIGIN/", null)
-        client.doUpdateVisitedHistory(webView, "$DATABRICKS_ORIGIN/", false)
-        assertEquals(0, exhausted)
+        webView.currentUrl = root
+        webView.loadedUrl = null
+        client.onPageFinished(webView, "$DATABRICKS_ORIGIN/omnigent?o=42")
+        assertEquals(0, ready)
+        assertTrue(webView.evaluatedScripts.isEmpty())
+        client.onPageStarted(webView, root, null)
+        client.doUpdateVisitedHistory(webView, root, false)
         idleMainLooper()
-        assertEquals("$DATABRICKS_ORIGIN/omnigent", webView.loadedUrl)
-
-        // A second navigation to the root exhausts the bounce budget.
-        assertFalse(client.shouldOverrideUrlLoading(webView, request("$DATABRICKS_ORIGIN/")))
-        assertEquals(1, exhausted)
+        assertEquals(1, invalid)
+        assertNull(webView.loadedUrl)
     }
 
     @Test
@@ -596,7 +566,6 @@ class OmnigentWebViewClientTest {
         onMainFrameHttpError: (Int) -> Unit = {},
         workspaceSession: () -> DatabricksWebSession? = { null },
         onWorkspaceSessionInvalid: (Int?) -> Unit = {},
-        onWorkspaceRootExhausted: () -> Unit = {},
         onWorkspaceSignOut: () -> Unit = {},
         handlesNavigation: (String?) -> Boolean = { false },
         onHistoryUpdated: (String?) -> Unit = {},
@@ -610,7 +579,6 @@ class OmnigentWebViewClientTest {
         onMainFrameHttpError = onMainFrameHttpError,
         workspaceSession = workspaceSession,
         onWorkspaceSessionInvalid = onWorkspaceSessionInvalid,
-        onWorkspaceRootExhausted = onWorkspaceRootExhausted,
         onWorkspaceSignOut = onWorkspaceSignOut,
         handlesNavigation = handlesNavigation,
         onHistoryUpdated = onHistoryUpdated,

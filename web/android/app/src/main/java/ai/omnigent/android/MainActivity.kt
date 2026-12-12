@@ -689,6 +689,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun handleWorkspaceSessionInvalid(status: Int?) {
+        if (isFinishing || isDestroyed) return
         if (status == 403) {
             returnToSetup(
                 workspaceContext?.pageUri?.toString(),
@@ -763,6 +764,7 @@ class MainActivity : AppCompatActivity() {
         serverUrl: String?,
         error: String?,
     ) {
+        if (isFinishing || isDestroyed) return
         ServerStore(this).clearCurrent()
         startActivity(
             Intent(this, ConnectActivity::class.java).apply {

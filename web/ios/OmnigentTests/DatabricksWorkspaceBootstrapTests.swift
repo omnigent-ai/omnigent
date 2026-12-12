@@ -747,6 +747,9 @@ final class DatabricksLifecycleTests: XCTestCase {
     h.view.simulatedIsLoading = false
     let requestCount = h.view.requests.count
     h.coordinator.webView(h.view, didFinish: nil)
+    let queueDrained = expectation(description: "posted navigation work drained")
+    DispatchQueue.main.async { queueDrained.fulfill() }
+    await fulfillment(of: [queueDrained], timeout: 2)
     XCTAssertEqual(h.view.requests.count, requestCount)
     h.coordinator.detach()
     h.view.removeFromSuperview()

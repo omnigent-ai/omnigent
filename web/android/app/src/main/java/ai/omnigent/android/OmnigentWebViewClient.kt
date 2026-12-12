@@ -312,6 +312,7 @@ internal class OmnigentWebViewClient(
         val target = databricksWorkspaceUiUrl(url) ?: return null
         if (rootBouncePending) return null
         if (rootBounces >= MAX_ROOT_BOUNCES) {
+            rootBouncePending = true
             if (workspaceSession() != null) {
                 onWorkspaceSessionInvalid(null)
             } else {
