@@ -757,7 +757,7 @@ function useActiveNavItem(): {
   // /space (list), /space/new and /space/:spaceId.
   const isSpacePage = !isExtensionRoute && (leaf === "space" || segments.at(-2) === "space");
   const isUsagePage = !isExtensionRoute && leaf === "usage";
-  // The Main session's setup page; its own sidebar row marks it.
+  // The Main page isn't New session, though it has no conversation id either.
   const isMainSessionPage = location.pathname === rebasePath("/main");
   const activeExtensionPageId =
     resolveExtensionPageFromPath(extensions, location.pathname)?.page.id ?? null;
@@ -1813,11 +1813,8 @@ function SidebarImpl({
           keep the standard single row. */}
             {/* Mobile Search shares the floating chat controls' 16px edge inset. */}
             <div className="sidebar-header-row flex shrink-0 items-center justify-between p-4 md:h-12 md:py-0 md:pr-3">
-              {/* Brand mark doubles as the "home" affordance: the viewer's Main
-            session where the server offers Main (its setup page before they
-            have one), else `/`, the new-session composer. Reuses onNavClick
-            so a plain primary click closes the sidebar on mobile (where it's
-            a full-screen overlay) but modifier/middle clicks open a new tab. */}
+              {/* Opens Main where offered, else New session; onNavClick keeps the
+            mobile close and modified-click behavior. */}
               <Link
                 to={mainSessionLink?.to ?? "/"}
                 onClick={onNavClick}

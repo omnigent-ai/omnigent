@@ -133,6 +133,11 @@ async def test_each_user_has_one_main_session_until_they_archive_it(
         chosen = await client.put(ROUTE, headers=_as(ALICE), json={"session_id": first})
         assert chosen.status_code == 200, chosen.text
         assert chosen.json() == {"session_id": first}
+        # Reading it checks where the session sits, never its metadata or session state.
+        server.conversations.set_session_state(first, {"notes": ["x" * 1000] * 50})
+        with recorded_statements(db_uri) as statements:
+            assert (await _state(client, ALICE))["session_id"] == first
+        assert not [s for s in statements if "omnigent_conversation_metadata" in s], statements
         # Naming it again is a no-op; naming another is refused while it is open.
         again = await client.put(ROUTE, headers=_as(ALICE), json={"session_id": first})
         assert again.status_code == 200
@@ -171,3 +176,26 @@ async def test_only_the_callers_own_open_top_level_session_can_be_chosen(
             response = await client.put(ROUTE, headers=_as(ALICE), json={"session_id": session_id})
             assert response.status_code == 400, (session_id, response.text)
         assert (await _state(client, ALICE))["session_id"] is None
+
+
+def test_a_sessions_placement_is_read_from_its_row(db_uri: str) -> None:
+    server = _Server(db_uri)
+    root = server.session(ALICE)
+    child = server.session(ALICE, parent=root)
+    server.conversations.update_conversation(child, archived=True)
+
+    root_placement = server.conversations.get_conversation_placement(root)
+    child_placement = server.conversations.get_conversation_placement(child)
+
+    assert root_placement is not None and child_placement is not None
+    assert (root_placement.root_conversation_id, root_placement.parent_conversation_id) == (
+        root,
+        None,
+    )
+    assert not root_placement.archived
+    assert (child_placement.root_conversation_id, child_placement.parent_conversation_id) == (
+        root,
+        root,
+    )
+    assert child_placement.archived
+    assert server.conversations.get_conversation_placement(uuid4().hex) is None

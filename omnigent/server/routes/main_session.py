@@ -14,11 +14,11 @@ from collections.abc import Callable
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
 
-from omnigent.entities import Conversation
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import AuthProvider
-from omnigent.server.routes._auth_helpers import is_session_owner, require_user
+from omnigent.server.routes._auth_helpers import is_root_owner, require_user
 from omnigent.stores import ConversationStore, PermissionStore
+from omnigent.stores.conversation_store import ConversationPlacement
 from omnigent.stores.user_settings_store import UserSettingsStore
 from omnigent.util.uuid import normalize_uuid
 
@@ -67,19 +67,21 @@ def create_main_session_router(
 
     router = APIRouter(dependencies=[Depends(require_offered)])
 
-    def _usable(user_id: str | None, session_id: str) -> Conversation | None:
-        """The caller's own, unarchived, top-level session *session_id*, or ``None``."""
-        conversation = conversation_store.get_conversation(session_id, label_keys=())
-        if (
-            conversation is None
-            or conversation.archived
-            or conversation.parent_conversation_id is not None
-        ):
+    def _usable(user_id: str | None, session_id: str) -> ConversationPlacement | None:
+        """The caller's own, unarchived, top-level session *session_id*, or ``None``.
+
+        Reads only where the session sits, never its metadata or session state.
+        """
+        placement = conversation_store.get_conversation_placement(session_id)
+        if placement is None or placement.archived or placement.parent_conversation_id is not None:
             return None
-        owned = is_session_owner(
-            user_id, conversation, auth_provider=auth_provider, permission_store=permission_store
+        owned = is_root_owner(
+            user_id,
+            placement.root_conversation_id,
+            auth_provider=auth_provider,
+            permission_store=permission_store,
         )
-        return conversation if owned else None
+        return placement if owned else None
 
     def _state(user_id: str | None) -> MainSessionState:
         session_id = store.read_main_session(user_id=user_id)

@@ -102,11 +102,30 @@ def is_session_owner(
     :param permission_store: Store for grant lookups, or ``None``.
     :returns: ``True`` for the owner of the session's root.
     """
+    return is_root_owner(
+        user_id,
+        conversation.root_conversation_id,
+        auth_provider=auth_provider,
+        permission_store=permission_store,
+    )
+
+
+def is_root_owner(
+    user_id: str | None,
+    root_conversation_id: str,
+    *,
+    auth_provider: AuthProvider | None,
+    permission_store: PermissionStore | None,
+) -> bool:
+    """Whether *user_id* holds the owner grant on the top-level session *root_conversation_id*.
+
+    :func:`is_session_owner` for a caller that has only the root's id.
+    """
     if auth_provider is None or permission_store is None:
         return True
     if user_id is None:
         return False
-    grant = permission_store.get(user_id, conversation.root_conversation_id)
+    grant = permission_store.get(user_id, root_conversation_id)
     return grant is not None and grant.level >= LEVEL_OWNER
 
 
