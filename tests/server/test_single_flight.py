@@ -49,7 +49,7 @@ async def test_default_startup_preserves_other_middleware(
                 "ProjectSessionAccessMiddleware",
                 "PublicSharingPolicyMiddleware",
                 "AccountAuthorityMiddleware",
-                "BaseHTTPMiddleware",
+                "_HttpMetricsMiddleware",
                 "WebSocketOriginMiddleware",
                 "_WebSocketMetricsMiddleware",
                 "PollSingleFlightMiddleware",

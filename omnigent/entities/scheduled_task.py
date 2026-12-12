@@ -92,7 +92,9 @@ class ScheduledTask:
     """
     A scheduled task persisted in the ``scheduled_tasks`` table.
 
-    A task's trigger is a required recurring ``rrule``.
+    A task runs on a recurring ``rrule``, or on events when it has a
+    ``trigger_config``. An event-triggered task keeps a rule too: servers that
+    read ``trigger_config`` skip its occurrences, and older ones still run them.
 
     :param id: Primary key from the store's allocator; by default a bare 32-char hex UUID.
     :param workspace_id: Tenant partition key that owns this row.
@@ -167,6 +169,9 @@ class ScheduledTask:
         firing, or ``None``.
     :param updated_at: Unix epoch seconds of the last write, or ``None`` if the
         row has never been updated.
+    :param trigger_config: The event trigger, e.g. ``{"provider": "omnigent",
+        "events": ["turn.completed"]}``, or ``None`` for a scheduled task. Each
+        provider validates its own shape.
     :param kind: ``"automation"``, ``"reminder"`` for a one-time message an
         agent set for its own session, or ``"timer"`` for a wake an agent set with
         ``sys_timer_set``. Clients list both apart from automations, and only a
@@ -208,6 +213,7 @@ class ScheduledTask:
     next_run_at: int | None = None
     project_id: str | None = None
     delegation_ref: str | None = None
+    trigger_config: dict[str, Any] | None = None
 
     @property
     def continues_session(self) -> bool:

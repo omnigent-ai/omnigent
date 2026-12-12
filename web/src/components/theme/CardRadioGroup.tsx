@@ -96,7 +96,7 @@ function SelectedBadge() {
 
 function themeCardClass(selected: boolean, compact: boolean, layout?: string) {
   return cn(
-    "relative flex rounded-lg border transition-[color,background-color,border-color,box-shadow]",
+    "relative flex cursor-pointer rounded-lg border transition-[color,background-color,border-color,box-shadow]",
     compact
       ? "h-9 flex-1 flex-row items-center justify-center gap-2 px-3 whitespace-nowrap outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50"
       : "flex-col",

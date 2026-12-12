@@ -1,3 +1,4 @@
+import { useProjectFileScope } from "@/projectHome/projectFileViewerScope";
 // Syntax-highlighted file body with find-in-file, text-selection comments,
 // and interleaved comment indicators.
 //
@@ -14,6 +15,7 @@ import { useFileViewer, type FilePosition } from "./FileViewerContext";
 import { isFilePositionPending } from "./filePositionState";
 import { createPortal } from "react-dom";
 import { ADD_COMMENT_BUTTON_CLASS_NAME } from "./addCommentButtonStyles";
+import { Button } from "@/components/ui/button";
 import {
   createContext,
   isValidElement,
@@ -78,7 +80,6 @@ import {
   isModelFile,
   isNotebookPath,
   isPdfFile,
-  lineOverlapsSelection,
   rehypeChunkBlocks,
 } from "./codeViewerHelpers";
 import { NotebookPreview } from "./NotebookPreview";
@@ -106,6 +107,9 @@ const MonacoCodeEditor = lazy(() =>
 
 // react-pdf + pdf.js (worker) is heavy; load it only when a PDF is actually
 // viewed so it never enters the initial bundle.
+const ProjectPdfViewer = lazy(() =>
+  import("./PdfViewer").then((module) => ({ default: module.PdfDocumentViewer })),
+);
 const PdfViewer = lazy(() => import("./PdfViewer").then((m) => ({ default: m.PdfViewer })));
 
 // three.js (+ its loaders) is heavy; load the 3D model viewer only when a
@@ -381,7 +385,9 @@ function PreviewWithSearch({
   onTocOpenChange,
   commentHint,
   deferOffscreen,
+  renderedContent,
 }: {
+  renderedContent?: ReactNode;
   content: string;
   deferOffscreen?: boolean;
   /** Workspace path of the previewed file, for resolving relative links. */
@@ -487,7 +493,15 @@ function PreviewWithSearch({
           onSwitchToEdit={commentHint.onSwitchToEdit}
         />
       )}
-      <div className="min-h-0 flex-1">{preview}</div>
+      <div className="min-h-0 flex-1">
+        {renderedContent ? (
+          <div ref={previewRef} className="h-full overflow-auto p-6" onScroll={handleScroll}>
+            {renderedContent}
+          </div>
+        ) : (
+          preview
+        )}
+      </div>
     </div>
   );
 }
@@ -567,11 +581,18 @@ function ImageViewer({ data, path }: { data: FileContentResponse; path: string }
 // CodeViewer — syntax-highlighted file body with interleaved comment threads
 // ---------------------------------------------------------------------------
 
+const ProjectMarkdown = lazy(() =>
+  import("@/projectHome/FactoryTicketMarkdown").then((module) => ({
+    default: module.TicketMarkdown,
+  })),
+);
+
 export interface CodeViewerProps {
   position?: FilePosition;
   conversationId: string;
   path: string;
   fileQuery: ReturnType<typeof useFileContent>;
+  onPdfTextLayerReady?: (page: number, element: HTMLElement) => void;
   comments: Comment[];
   /** Addressed comments are available for temporarily revealing a selected anchor. */
   addressedComments?: Comment[];
@@ -635,7 +656,23 @@ function chartDownloadName(path: string): string {
   return name.replace(/\.(vl|vega-lite)\.json$/i, "") || "chart";
 }
 
-export function CodeViewer({
+export function CodeViewer(props: CodeViewerProps) {
+  const projectFile = useProjectFileScope(props.conversationId);
+  return projectFile ? (
+    <CodeViewerBody {...props} canEdit={projectFile.level >= 2} />
+  ) : (
+    <SessionCodeViewer {...props} />
+  );
+}
+
+function SessionCodeViewer(props: CodeViewerProps) {
+  const canEdit = useCanEdit(props.conversationId);
+  return <CodeViewerBody {...props} canEdit={canEdit} />;
+}
+
+function CodeViewerBody({
+  canEdit,
+  onPdfTextLayerReady,
   position,
   conversationId,
   path,
@@ -661,8 +698,35 @@ export function CodeViewer({
   onTocToggle,
   onRequestEditMode,
   attachToAgent = false,
-}: CodeViewerProps) {
-  const canEdit = useCanEdit(conversationId);
+}: CodeViewerProps & { canEdit: boolean }) {
+  const projectFile = useProjectFileScope(conversationId);
+  const projectPdf = useMemo(
+    () =>
+      projectFile && fileQuery.data && isPdfFile(path, fileQuery.data.content_type)
+        ? fileContentToBlob(fileQuery.data)
+        : null,
+    [projectFile, fileQuery.data, path],
+  );
+  const projectMedia = useMemo(
+    () =>
+      projectFile &&
+      fileQuery.data &&
+      !fileQuery.isError &&
+      isVideoFile(path, fileQuery.data.content_type)
+        ? fileContentToBlob(fileQuery.data)
+        : null,
+    [projectFile, fileQuery.data, fileQuery.isError, path],
+  );
+  const [projectVideoUrl, setProjectVideoUrl] = useState<string | null>(null);
+  useEffect(() => {
+    if (!projectMedia) {
+      setProjectVideoUrl(null);
+      return;
+    }
+    const url = URL.createObjectURL(projectMedia);
+    setProjectVideoUrl(url);
+    return () => URL.revokeObjectURL(url);
+  }, [projectMedia]);
   const activeCommentId = activeSelection?.comment_id;
   const previewComments = useMemo(
     () => [...comments, ...addressedComments.filter((c) => c.id === activeCommentId)],
@@ -711,7 +775,8 @@ export function CodeViewer({
   const truncated = fileQuery.data?.truncated ?? false;
   const lang = detectLang(path);
   // Large Markdown edits in the virtualized code editor and shares its save/permission rules.
-  const showMonaco = viewMode !== "preview" && (markdownSourceFallback || lang !== "markdown");
+  const showMonaco =
+    !projectFile && viewMode !== "preview" && (markdownSourceFallback || lang !== "markdown");
   // HTML, markdown, and notebook previews render through their own surfaces and
   // never read the Shiki tokens, so skipping them avoids a wasted full-file pass.
   const isHtmlPreview = viewMode === "preview" && lang === "html";
@@ -817,7 +882,8 @@ export function CodeViewer({
     matchLineRefs.current.get(idx)?.scrollIntoView({ block: "center", behavior: "smooth" });
   }, [searchQuery, currentMatchIdx]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const isMarkdownEditor = viewMode === "editor" && lang === "markdown" && !markdownSourceFallback;
+  const isMarkdownEditor =
+    !projectFile && viewMode === "editor" && lang === "markdown" && !markdownSourceFallback;
 
   // Markdown editor mode has its own find bar (MarkdownSearchBar), driven by the
   // shared `searchOpen` toggle. Cmd+F opens it and Escape closes it; the bar
@@ -947,7 +1013,7 @@ export function CodeViewer({
     };
     container.addEventListener("mouseup", handleMouseUp);
     return () => container.removeEventListener("mouseup", handleMouseUp);
-  }, [rawLines]);
+  }, [rawLines, viewMode]);
 
   // Dismiss the floating buttons on any mousedown outside of them, or on any
   // scroll. Both the "Add comment" and "Attach to agent" buttons must be
@@ -1003,6 +1069,28 @@ export function CodeViewer({
     };
   }, [content]);
 
+  if (projectFile && fileQuery.isError)
+    return (
+      <div role="alert">
+        {fileQuery.error instanceof Error ? fileQuery.error.message : String(fileQuery.error)}
+        <Button
+          variant="outline"
+          disabled={fileQuery.isFetching}
+          onClick={() => void fileQuery.refetch()}
+        >
+          Retry preview
+        </Button>
+      </div>
+    );
+  if (projectFile && isVideoFile(path, fileQuery.data?.content_type))
+    return projectVideoUrl && mediaActive ? (
+      <video
+        src={projectVideoUrl}
+        controls
+        aria-label={projectFile.file.title || path}
+        className="max-h-full max-w-full"
+      />
+    ) : null;
   if (isVideoFile(path, fileQuery.data?.content_type)) {
     if (!mediaActive) return null;
     return (
@@ -1032,7 +1120,7 @@ export function CodeViewer({
     );
   }
   if (fileQuery.data && isImageFile(path, fileQuery.data.content_type)) {
-    return <ImageViewer data={fileQuery.data} path={path} />;
+    return <ImageViewer data={fileQuery.data} path={projectFile?.file.title || path} />;
   }
   if (fileQuery.data && isPdfFile(path, fileQuery.data.content_type)) {
     return (
@@ -1043,13 +1131,25 @@ export function CodeViewer({
           </div>
         }
       >
-        <PdfViewer
-          data={fileQuery.data}
-          conversationId={conversationId}
-          comments={previewComments}
-          activeSelection={activeSelection}
-          onSetActiveSelection={onSetActiveSelection}
-        />
+        {projectPdf ? (
+          <ProjectPdfViewer
+            data={projectPdf}
+            selectionActionContainer={projectFile?.portalContainer}
+            onTextLayerReady={onPdfTextLayerReady}
+            canComment={canEdit}
+            comments={previewComments}
+            activeSelection={activeSelection}
+            onSetActiveSelection={canEdit ? onSetActiveSelection : undefined}
+          />
+        ) : (
+          <PdfViewer
+            data={fileQuery.data}
+            conversationId={conversationId}
+            comments={previewComments}
+            activeSelection={activeSelection}
+            onSetActiveSelection={onSetActiveSelection}
+          />
+        )}
       </Suspense>
     );
   }
@@ -1064,6 +1164,14 @@ export function CodeViewer({
       >
         <ModelViewer data={fileQuery.data} path={path} />
       </Suspense>
+    );
+  }
+  // Project binary bytes are held in a Blob, not the table decoder's base64 string.
+  if (projectFile && isDataTablePreview && fileQuery.data?.encoding === "base64") {
+    return (
+      <div className="flex items-center justify-center p-8 text-muted-foreground text-ui">
+        Preview not available for binary files.
+      </div>
     );
   }
   // Before the binary notice: a data file in another encoding, or a workbook or
@@ -1091,10 +1199,10 @@ export function CodeViewer({
     return (
       <PreviewWithSearch
         key={`${conversationId}:${path}`}
-        content={content}
+        content={fileQuery.data.tableContent ?? content}
         path={path}
         kind="table"
-        encoding={fileQuery.data.encoding}
+        encoding={fileQuery.data.tableContent === undefined ? fileQuery.data.encoding : "base64"}
         truncated={truncated}
         searchOpen={searchOpen}
         onSearchHandled={handleSearchHandled}
@@ -1125,7 +1233,7 @@ export function CodeViewer({
         isSettled={fileQuery.data !== undefined}
         truncated={truncated}
         onDirtyChange={onDirtyChange}
-        comments={comments}
+        comments={projectFile ? previewComments : comments}
         activeSelection={activeSelection}
         onSetActiveSelection={onSetActiveSelection}
         pendingBodyRef={pendingBodyRef}
@@ -1185,8 +1293,15 @@ export function CodeViewer({
         tocOpen={tocOpen}
         onTocOpenChange={(open) => !open && onTocToggle?.()}
         deferOffscreen={markdownSourceFallback}
+        renderedContent={
+          projectFile ? (
+            <Suspense fallback={<p>Loading Markdown…</p>}>
+              <ProjectMarkdown>{content}</ProjectMarkdown>
+            </Suspense>
+          ) : undefined
+        }
         commentHint={
-          !isNotebook && onRequestEditMode
+          !projectFile && !isNotebook && onRequestEditMode
             ? { conversationId, onSwitchToEdit: onRequestEditMode }
             : undefined
         }
@@ -1328,18 +1443,15 @@ export function CodeViewer({
             rawLines[idx].toLowerCase().includes(searchQuery.toLowerCase());
           const isCurrentMatch = isMatchLine && matches[safeMatchIdx] === idx;
           const commentOnLine = commentByLine.get(lineNum);
+          const lineAbsStart = lineStarts[idx] ?? 0;
+          const overlapsSelection = (start: number, end: number) =>
+            start <= lineAbsStart + rawLine.length && end > lineAbsStart;
           const isActiveRange =
             activeSelection != null &&
-            lineOverlapsSelection(
-              idx,
-              rawLines,
-              activeSelection.start_index,
-              activeSelection.end_index,
-            );
+            overlapsSelection(activeSelection.start_index, activeSelection.end_index);
           const tokens = tokenLines?.[idx] ?? null;
 
           // Column offsets within this line for character-level highlight overlay.
-          const lineAbsStart = lineStarts[idx] ?? 0;
           const selStartCol = isActiveRange
             ? Math.max(0, activeSelection!.start_index - lineAbsStart)
             : 0;
@@ -1349,7 +1461,7 @@ export function CodeViewer({
 
           // Per-comment overlays for this line (shown whenever comments exist).
           const commentOverlays = comments
-            .filter((c) => lineOverlapsSelection(idx, rawLines, c.start_index, c.end_index))
+            .filter((c) => overlapsSelection(c.start_index, c.end_index))
             .map((c) => ({
               id: c.id,
               startCol: Math.max(0, c.start_index - lineAbsStart),
@@ -1518,7 +1630,7 @@ export function CodeViewer({
               </button>
             )}
           </div>,
-          getEmbedRoot() ?? document.body,
+          projectFile?.portalContainer ?? getEmbedRoot() ?? document.body,
         )}
     </>
   );

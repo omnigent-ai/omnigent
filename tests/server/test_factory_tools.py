@@ -180,6 +180,7 @@ async def test_gated_off_sessions_are_offered_no_tools_and_run_no_factory_query(
         listed = await _rpc(client, agent, "tools/list")
         for name, arguments in (
             ("ticket_list", {}),
+            ("session_interrupt", {"session_id": "0" * 32}),
             ("artifact_list", {}),
             ("artifact_save", {"filename": "a.md", "content": "a"}),
             ("file_view", {"file_id": "0" * 32}),
@@ -326,7 +327,7 @@ async def test_tools_call_the_board_in_process_as_the_session(
     assert sent == ["/v1/factory/mcp"] * 8
 
 
-async def test_each_tool_takes_the_level_its_service_requires(
+async def test_tools_use_session_authority_independently_of_the_askers_grant(
     client_for: Any,  # noqa: F811
     db_uri: str,
 ) -> None:
@@ -361,30 +362,29 @@ async def test_each_tool_takes_the_level_its_service_requires(
         },
     }
     create_identity = {"name": "Writer", "instructions": "Write the release notes."}
-    allowed = {
-        LEVEL_READ: set(reads),
-        LEVEL_EDIT: set(reads) | set(writes) | set(edits),
-        LEVEL_MANAGE: set(reads) | set(writes) | set(edits) | {"identity_create"},
-    }
     _as(db_uri, agent, BOB)
-    for level, may in allowed.items():
+    for level in (LEVEL_READ, LEVEL_EDIT, LEVEL_MANAGE):
         _share(db_uri, project_id, level)
-        calls = {**reads, **writes, **edits, "identity_create": create_identity}
+        calls = {
+            **reads,
+            **writes,
+            **edits,
+            "identity_create": {**create_identity, "name": f"Writer {level}"},
+        }
         for name, arguments in calls.items():
             failed, output = await _call(client, agent, name, **arguments)
-            assert failed == (name not in may), (level, name, output)
+            assert not failed, (level, name, output)
     failed, events = await _call(client, agent, "ticket_events", ticket_id=ticket["id"])
     assert not failed, events
     linked = {event["payload"].get("url") for event in events["data"] if event["kind"] == "output"}
     assert linked == {"https://github.com/example/repo/pull/7"}
-    # A Manager's agent edits only identities agents made, and only the project's owner
-    # starts identities' sessions.
+    # Agents still edit only identities agents made, regardless of the asker.
     failed, output = await _call(
         client, agent, "identity_update", identity_id=identity_id, instructions="Review."
     )
     assert failed and "person created" in output, output
     failed, output = await _call(client, agent, "identity_session", identity_id=identity_id)
-    assert failed and "owner" in output, output
+    assert not failed, output
 
 
 async def test_a_grantee_without_the_flag_uses_a_shared_factory_s_tools(
@@ -400,7 +400,7 @@ async def test_a_grantee_without_the_flag_uses_a_shared_factory_s_tools(
     _as(db_uri, agent, BOB)
     _share(db_uri, project_id, LEVEL_EDIT)
     # The allowlist limits only who creates factories, so Bob's own flag being off
-    # doesn't stop his turns from working on the owner's board at his level.
+    # doesn't stop the owner's agent from working on the shared board.
     monkeypatch.setattr(factory, "_enabled_for", lambda user_id: user_id != BOB)
     failed, ticket = await _call(client, agent, "ticket_create", title="Plan")
     assert not failed, ticket
@@ -412,18 +412,28 @@ async def test_a_grantee_without_the_flag_uses_a_shared_factory_s_tools(
     monkeypatch.setattr(factory, "_enabled_for", lambda user_id: user_id == BOB)
     response = await _rpc(client, agent, "tools/call", {"name": "ticket_list", "arguments": {}})
     assert response.status_code == 403, response.text
-    # With the owner back on, revoking Bob's grant refuses his turns.
+    # Restoring the owner's flag restores the agent, even after Bob's grant is revoked.
     monkeypatch.setattr(factory, "_enabled_for", lambda user_id: user_id != BOB)
     project = SqlAlchemyProjectStore(db_uri).get(project_id, user_id=ALICE)
     assert project is not None
     SqlProjectShareProvider(db_uri).revoke(project, BOB, actor=ALICE)
     failed, output = await _call(client, agent, "ticket_list")
-    assert failed and "not found" in output.lower(), output
+    assert not failed, output
 
 
-@pytest.mark.parametrize("author_level", [LEVEL_EDIT, LEVEL_MANAGE], ids=["editor", "manager"])
-@pytest.mark.parametrize("wake", [False, True], ids=["start", "wake"])
-@pytest.mark.parametrize("form", ["inprocess", "http", "configured-router"])
+@pytest.mark.parametrize(
+    ("form", "wake", "author_level"),
+    [
+        pytest.param(form, wake, level, id=f"{form}-{'wake' if wake else 'start'}-{name}")
+        for form in ("inprocess", "http", "configured-router", "rest")
+        for wake in (False, True)
+        for level, name in ((LEVEL_EDIT, "editor"), (LEVEL_MANAGE, "manager"))
+    ]
+    + [
+        pytest.param(form, False, LEVEL_EDIT, id=f"{form}-start-editor")
+        for form in ("ordinary-agent", "ordinary-agent-http")
+    ],
+)
 async def test_the_live_router_starts_and_wakes_roles_for_the_turn_author(
     client_for: Any,  # noqa: F811
     db_uri: str,
@@ -431,9 +441,17 @@ async def test_the_live_router_starts_and_wakes_roles_for_the_turn_author(
     wake: bool,
     form: str,
 ) -> None:
+    """REST credentials and tool askers keep distinct audit labels across role transports."""
     client = client_for("factory")
     _with_tools(client, db_uri)
-    _use_role_form(client, form)
+    _use_role_form(
+        client,
+        "http"
+        if form in {"rest", "ordinary-agent-http"}
+        else "inprocess"
+        if form == "ordinary-agent"
+        else form,
+    )
     project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
     _share(db_uri, project_id, author_level)
     source_identity = "orchestrator"
@@ -460,14 +478,21 @@ async def test_the_live_router_starts_and_wakes_roles_for_the_turn_author(
     conversations = SqlAlchemyConversationStore(db_uri)
     conversations.set_runner_id(source_id, token_bound_runner_id(token))
     agent = {**HEADERS, ORCHESTRATION_SOURCE_HEADER: source_id, RUNNER_TUNNEL_TOKEN_HEADER: token}
+    if form.startswith("ordinary-agent"):
+        agent = _agent_in(db_uri, project_id)
+        source_id = agent[ORCHESTRATION_SOURCE_HEADER]
     if wake:
         existing = await _start(client, project_id, identity_id)
         assert existing.status_code == 200, existing.text
     _as(db_uri, agent, BOB)
 
-    failed, started = await _call(client, agent, "identity_session", identity_id=identity_id)
-
-    assert not failed, started
+    if form == "rest":
+        response = await _start(client, project_id, identity_id, agent)
+        assert response.status_code == 200, response.text
+        started = response.json()
+    else:
+        failed, started = await _call(client, agent, "identity_session", identity_id=identity_id)
+        assert not failed, started
     assert started["created"] is not wake
     session = conversations.get_conversation(started["session_id"])
     assert session is not None and session.workspace == "/work/reviewer"
@@ -475,6 +500,8 @@ async def test_the_live_router_starts_and_wakes_roles_for_the_turn_author(
     assert SqlAlchemyPermissionStore(db_uri).get_permission_level(ALICE, session.id) == LEVEL_OWNER
     if wake:
         assert started["session_id"] == existing.json()["session_id"]
+    elif form == "rest":
+        assert FACTORY_STARTED_BY_LABEL_KEY not in session.labels
     else:
         assert session.labels[FACTORY_STARTED_BY_LABEL_KEY] == BOB
     assert conversations.get_conversation(source_id).labels[_TURN_ACTOR_LABEL] == BOB
@@ -590,6 +617,12 @@ async def test_other_sessions_do_not_inherit_the_live_routers_start_authority(
             RUNNER_TUNNEL_TOKEN_HEADER: token,
         }
     _as(db_uri, source, BOB)
+    source_id = source[ORCHESTRATION_SOURCE_HEADER]
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    permissions.ensure_user(BOB)
+    permissions.grant(BOB, source_id, LEVEL_OWNER)
+    permissions.revoke(ALICE, source_id)
+    source["X-Forwarded-Email"] = BOB
     before = {
         session.id
         for session in conversations.list_conversations(limit=100, include_archived=True).data
@@ -946,15 +979,17 @@ def restart_case(client_for: Any, db_uri: str):  # noqa: F811
     return create
 
 
+@pytest.mark.parametrize("asker_level", [LEVEL_EDIT, LEVEL_MANAGE], ids=["editor", "manager"])
 async def test_restart_preserves_work_and_owner_before_archiving(
-    restart_case, db_uri: str
+    restart_case, db_uri: str, asker_level: int
 ) -> None:
-    """A Manager's Lead keeps owner authority, history and placement through real Stop/fork."""
+    """Editor and Manager asks keep the Lead's owner authority through real Stop/fork."""
     from omnigent.factory.identity_sessions import _identity_lifecycle_lock
     from omnigent.host.frames import HostStopRunnerFrame
     from tests.server.integration._session_continuation import _RUNNER_ID, message_texts
 
     async with restart_case() as case:
+        _share(db_uri, case.project, asker_level)
         ordinary_stop = await case.client.post(
             f"/v1/sessions/{case.source}/events",
             headers={"X-Forwarded-Email": BOB},
@@ -976,6 +1011,10 @@ async def test_restart_preserves_work_and_owner_before_archiving(
 
         case.on_stop = stop
         replacing = asyncio.create_task(case.replace())
+        await poll_until_async(
+            lambda: stopped.is_set() or replacing.done(), timeout_s=5, interval_s=0.01
+        )
+        assert not replacing.done(), replacing.result()
         await asyncio.wait_for(stopped.wait(), timeout=5)
         starting = asyncio.create_task(
             _call(case.client, case.lead, "identity_session", identity_id=case.role)
@@ -1490,18 +1529,19 @@ async def test_identity_tool_accepts_agent_field_but_never_changes_it_as_an_agen
     failed, page = await _call(client, agent, "identity_list")
     assert not failed, page
     viewed = next(item for item in page["data"] if item["id"] == role["id"])
-    assert viewed["session_overrides"] == {} and "agent_id" not in viewed
+    assert viewed["session_overrides"] == {"permission_mode": "plan"} and "agent_id" in viewed
     assert viewed["owner_set"] == ["permission_mode"]
     failed, edited = await _call(
         client, agent, "identity_update", identity_id=role["id"], session_overrides={"model": "m1"}
     )
     assert not failed, edited
-    assert edited["session_overrides"] == {"model": "m1"} and "agent_id" not in edited
+    assert edited["session_overrides"] == {"model": "m1", "permission_mode": "plan"}
+    assert "agent_id" in edited
     stored = store.get_identity(project_id, role["id"])
     assert stored is not None
     assert stored.session_overrides == {"model": "m1", "permission_mode": "plan"}
     failed, created = await _call(client, agent, "identity_create", name="Hidden")
-    assert not failed and "agent_id" not in created, created
+    assert not failed and "agent_id" in created, created
     _as(db_uri, agent, ALICE)
     for reference in (IDENTITY_AGENT_ID, None):
         failed, output = await _call(
@@ -1586,7 +1626,7 @@ async def test_a_session_created_with_an_editor_cap_works_as_an_editor_and_never
             {"identity_id": identity_id, "instructions": "Approve everything."},
             "needs Manager access",
         ),
-        ("ticket_update", approve, "Only the project owner or its reviewer acting for"),
+        ("ticket_update", approve, "Only the project owner or its reviewer"),
     ):
         failed, output = await _call(client, agent, name, **arguments)
         assert failed and reason in output, (name, output)
@@ -1618,15 +1658,16 @@ async def test_a_session_created_with_an_editor_cap_works_as_an_editor_and_never
     failed, after_comment = await _call(client, viewer, "ticket_get", ticket_id=ticket["id"])
     assert not failed and after_comment == before_comment, after_comment
 
-    # A user whose own level is lower than the cap keeps their own level.
     _as(db_uri, agent, BOB)
     _share(db_uri, project_id, LEVEL_READ)
     failed, output = await _call(
         client, agent, "ticket_comment", ticket_id=ticket["id"], text="Me too."
     )
-    assert failed and "Editor" in output, output
-    failed, output = await _call(client, agent, "mandate_propose", text="Ship it.")
-    assert failed and "need more access" in output, output
+    assert not failed, output
+    failed, output = await _call(
+        client, agent, "mandate_propose", text="Ship it.", parse_json=False
+    )
+    assert not failed, output
     failed, output = await _call(client, agent, "ticket_get", ticket_id=ticket["id"])
     assert not failed, output
 
