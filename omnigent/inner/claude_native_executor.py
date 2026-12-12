@@ -13,6 +13,7 @@ import threading
 from collections.abc import AsyncIterator, Callable
 from functools import partial
 from pathlib import Path
+from typing import Any
 
 from omnigent.harnesses.claude_native.bridge import (
     BRIDGE_DIR_ENV_VAR,
@@ -108,6 +109,38 @@ def _can_hold_refusal(
     if isinstance(exc, ClaudeTerminalDialog):
         return isinstance(exc, ClaudeInputBoxOccupied) or exc.awaits_answer
     return True
+
+
+async def _run_blocking_to_completion(func: Callable[..., None], *args: Any) -> None:
+    """Run a blocking queue write, and on cancellation wait for it before re-raising.
+
+    A cancelled thread keeps running, so the caller must not clean up until it ends.
+    If the pool fails to start the job, the job is skipped so it can't run after cleanup.
+    """
+    admitted = threading.Event()
+    rejected = threading.Event()
+
+    def run() -> None:
+        admitted.wait()
+        if not rejected.is_set():
+            func(*args)
+
+    try:
+        worker = asyncio.get_running_loop().run_in_executor(None, run)
+    except BaseException:
+        rejected.set()
+        raise
+    finally:
+        admitted.set()
+    try:
+        await asyncio.shield(worker)
+    except asyncio.CancelledError:
+        while not worker.done():
+            with contextlib.suppress(Exception, asyncio.CancelledError):
+                await asyncio.shield(worker)
+        with contextlib.suppress(Exception, asyncio.CancelledError):
+            worker.result()
+        raise
 
 
 class ClaudeNativeExecutor(Executor):
@@ -359,7 +392,7 @@ class ClaudeNativeExecutor(Executor):
         # someone else can't take this one's note. The hook only runs once Claude takes it.
         entry_id = secrets.token_hex(8)
         try:
-            await asyncio.to_thread(
+            await _run_blocking_to_completion(
                 add_pending_framework_context,
                 self._bridge_dir,
                 text,
@@ -368,8 +401,10 @@ class ClaudeNativeExecutor(Executor):
             )
             await self._inject(partial(inject_user_message, self._bridge_dir, content=text))
         except BaseException:
-            # Also runs when a cancel lands during the write, so the entry is not left behind.
-            await asyncio.to_thread(remove_pending_framework_context, self._bridge_dir, entry_id)
+            # Runs after the write has finished, even when a cancel landed during it.
+            await _run_blocking_to_completion(
+                remove_pending_framework_context, self._bridge_dir, entry_id
+            )
             raise
 
     def _require_active_session(self) -> None:

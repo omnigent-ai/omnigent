@@ -868,6 +868,51 @@ async def test_failed_injection_clears_framework_context(
     assert not (tmp_path / "pending_framework_context.json").exists()
 
 
+# A cancel that lands while the queue write is running must not leave its entry behind. The
+# write holds at a gate, so the cancelled enqueue must wait for it before it cleans up.
+@pytest.mark.asyncio
+async def test_failed_injection_waits_for_a_cancelled_queue_write(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from omnigent.harnesses.claude_native.bridge import CLAUDE_FRAMEWORK_CONTEXT_FILE
+    from omnigent.inner.native_attachments import framework_notice_block
+
+    write_started = threading.Event()
+    write_gate = threading.Event()
+    real_add = claude_native_executor.add_pending_framework_context
+
+    def gated_add(*args: Any) -> None:
+        write_started.set()
+        assert write_gate.wait(timeout=5)
+        real_add(*args)
+
+    typed: list[str] = []
+    monkeypatch.setattr(claude_native_executor, "add_pending_framework_context", gated_add)
+    monkeypatch.setattr(
+        claude_native_executor,
+        "inject_user_message",
+        lambda _bridge_dir, *, content, **_kwargs: typed.append(content),
+    )
+    executor = ClaudeNativeExecutor(tmp_path)
+    content = [
+        {"type": "input_text", "text": "inspect this"},
+        framework_notice_block({"width": 6000, "height": 4000}),
+    ]
+    enqueue = asyncio.create_task(executor.enqueue_session_message("session-key", content))
+    assert await asyncio.to_thread(write_started.wait, 5)
+
+    enqueue.cancel()
+    # Cleanup must wait for the write, so the cancelled call is still running.
+    finished, _ = await asyncio.wait({enqueue}, timeout=0.2)
+    assert not finished
+    write_gate.set()
+    with contextlib.suppress(asyncio.CancelledError):
+        await enqueue
+
+    assert typed == []
+    assert not (tmp_path / CLAUDE_FRAMEWORK_CONTEXT_FILE).exists()
+
+
 @pytest.mark.asyncio
 async def test_run_turn_image_only_no_text_still_injects(
     monkeypatch: pytest.MonkeyPatch,
