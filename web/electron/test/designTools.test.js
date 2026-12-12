@@ -481,6 +481,28 @@ describe("design tools: the overlay", () => {
     });
   });
 
+  it("closes the overlay when the page view has already lost its webContents", () => {
+    const t = openTool();
+    const overlay = t.open();
+    // The page's last event can reach main after the view stops exposing its contents.
+    t.view.webContents = undefined;
+    t.webContents.isDestroyed = () => true;
+    t.webContents.emit("destroyed");
+
+    assert.deepEqual(t.host.contentView.children, [t.view]);
+    assert.equal(overlay.webContents.isDestroyed(), true);
+    assert.deepEqual(t.tools.stop(t.entry, t.session), { ok: true, stopped: false });
+    assert.deepEqual(t.sent, [
+      {
+        channel: "browser-design-tools-event",
+        viewId: "view-1",
+        type: "ended",
+        session: t.session,
+        reason: "gone",
+      },
+    ]);
+  });
+
   it("shows nothing for an opening that ended while its overlay opened", async () => {
     const t = openTool();
     t.start();
