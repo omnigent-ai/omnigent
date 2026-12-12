@@ -1179,6 +1179,17 @@ def refuse_foreign_daemon(
     )
 
 
+def check_ownership(
+    config: Config, runner: Runner, environ: Mapping[str, str], release: Path
+) -> ExistingHost | None:
+    """Refuse a host unit, or a live host, that isn't dogfood's; return the unit if any."""
+    host = existing_host(config, environ)
+    if host is not None and not host.ours:
+        raise DogfoodError(manual_replace_steps(host))
+    refuse_foreign_daemon(config, runner, environ, release)
+    return host
+
+
 def do_setup(config: Config, runner: Runner, environ: Mapping[str, str]) -> int:
     setup_preflight(config, environ)
     write_env_file(config.home / "config.env", saved_settings(config, environ))
@@ -1186,13 +1197,12 @@ def do_setup(config: Config, runner: Runner, environ: Mapping[str, str]) -> int:
     with update_lock(config), record_interruption(config, "setup") as rolling_back:
         sha = fetch(config, runner)
         release = build_release(config, sha, runner, environ)
-        # The build takes minutes; a unit installed meanwhile is checked again here.
-        host = existing_host(config, environ)
-        if host is not None and not host.ours:
-            raise DogfoodError(manual_replace_steps(host))
-        refuse_foreign_daemon(config, runner, environ, release)
+        # The build and the drain take minutes; a unit or host installed meanwhile is
+        # checked again after each, right before the switch.
+        host = check_ownership(config, runner, environ, release)
         if host is not None:
             drain(config, runner, environ, release)
+            check_ownership(config, runner, environ, release)
         healthy, _ = switch_to(
             config, release, runner, environ, regenerate=True, on_rollback=rolling_back
         )

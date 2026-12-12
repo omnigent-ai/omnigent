@@ -596,7 +596,9 @@ def test_rollback_and_update_never_restart_a_host_unit_dogfood_did_not_write(
     assert not system.ran("systemctl", "--user", "restart", dogfood.HOST_SYSTEMD_UNIT)
 
 
-@pytest.mark.parametrize("where", ["per-user", "elsewhere", "during the build"])
+@pytest.mark.parametrize(
+    "where", ["per-user", "elsewhere", "during the build", "during the drain"]
+)
 def test_setup_refuses_a_host_unit_it_did_not_write_and_gives_the_manual_steps(
     system, tmp_path, where
 ) -> None:
@@ -607,11 +609,27 @@ def test_setup_refuses_a_host_unit_it_did_not_write_and_gives_the_manual_steps(
         # file: writing one would shadow it.
         foreign = tmp_path / "etc" / "systemd" / "user" / dogfood.HOST_SYSTEMD_UNIT
         system.fragment = str(foreign)
-    foreign.parent.mkdir(parents=True)
+    if where == "during the drain":
+        # A re-run drains dogfood's own host; meanwhile the user installs their own with
+        # `omnigent host enable --force`, which is idle, so the drain ends.
+        install(system, tmp_path, "a")
+        system.running_sessions.append({"id": "s1", "status": "running"})
+        probes = {"n": 0}
+
+        def replace_during_the_drain() -> None:
+            probes["n"] += 1
+            if probes["n"] == 2:  # the first drain probe, after the live-host check
+                foreign.write_bytes(unit)
+                system.running_sessions.clear()
+
+        system.on_status = replace_during_the_drain
+        system.events.clear()
+        system.commands.clear()
+    foreign.parent.mkdir(parents=True, exist_ok=True)
     if where == "during the build":
         # The user runs their own `omnigent host enable` while setup builds.
         system.on_build = lambda: foreign.write_bytes(unit)
-    else:
+    elif where != "during the drain":
         foreign.write_bytes(unit)
 
     with pytest.raises(dogfood.DogfoodError) as refused:
@@ -624,7 +642,8 @@ def test_setup_refuses_a_host_unit_it_did_not_write_and_gives_the_manual_steps(
     assert foreign.read_bytes() == unit
     assert system.unit.exists() == (where != "elsewhere")
     assert system.events == [] and not system.ran("host", "enable")
-    if where != "during the build":
+    assert links(system.config) == (("a", None) if where == "during the drain" else (None, None))
+    if where in {"per-user", "elsewhere"}:
         # Only read-only probes of what systemd has loaded ran.
         assert all(argv[:3] == ["systemctl", "--user", "show"] for argv in system.commands)
 
