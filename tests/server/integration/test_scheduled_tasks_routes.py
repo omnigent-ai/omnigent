@@ -9925,6 +9925,61 @@ async def test_policies_are_checked_like_a_sessions(
 
 
 @pytest.mark.parametrize("auth_app", ["policies"], indirect=True)
+async def test_a_cancelled_update_finishes_its_session_policies_before_the_next_update(
+    auth_client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    created = (
+        await auth_client.post(
+            "/v1/scheduled-tasks", json=_create_body(policies=[]), headers=_headers()
+        )
+    ).json()
+    session_id = SqlAlchemyConversationStore(db_uri).create_conversation().id
+    SqlAlchemyPermissionStore(db_uri).grant("alice@example.com", session_id, LEVEL_OWNER)
+    SqlAlchemyScheduledTaskStore(db_uri).update(
+        created["id"], session_mode="continue", session_id=session_id
+    )
+    # The first update's write to the session pauses in its thread.
+    started, release = threading.Event(), threading.Event()
+    sync_managed = SqlAlchemyPolicyStore.sync_managed
+
+    def paused_once(store, *args, **kwargs):
+        if not started.is_set():
+            started.set()
+            assert release.wait(timeout=30)
+        return sync_managed(store, *args, **kwargs)
+
+    monkeypatch.setattr(SqlAlchemyPolicyStore, "sync_managed", paused_once)
+
+    def update(policies: list[dict[str, object]]) -> asyncio.Task[httpx.Response]:
+        return asyncio.create_task(
+            auth_client.patch(
+                f"/v1/scheduled-tasks/{created['id']}",
+                json={"policies": policies},
+                headers=_headers(),
+            )
+        )
+
+    first = update([_ASK_POLICY])
+    assert await asyncio.to_thread(started.wait, 30)
+    first.cancel()
+    second = update([_BLOCK_POLICY])
+    # The cancelled update still holds its place: the next one waits for its write.
+    done, _pending = await asyncio.wait({second}, timeout=0.5)
+    assert not done
+    release.set()
+
+    assert (await second).status_code == 200
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    # The session ends with the policies of the update that was saved last.
+    session_policies = SqlAlchemyPolicyStore(db_uri).list_for_session(session_id)
+    assert [policy.name for policy in session_policies] == [_BLOCK_POLICY["name"]]
+    saved = SqlAlchemyScheduledTaskStore(db_uri).get(created["id"])
+    assert saved is not None
+    assert [policy.name for policy in saved.policies] == [_BLOCK_POLICY["name"]]
+
+
+@pytest.mark.parametrize("auth_app", ["policies"], indirect=True)
 @pytest.mark.parametrize("handed_over", [False, True], ids=["sole_owner", "handed_over"])
 async def test_an_update_takes_dropped_policies_off_the_session_the_task_continues(
     auth_client: httpx.AsyncClient, db_uri: str, handed_over: bool

@@ -1373,8 +1373,9 @@ def create_scheduled_tasks_router(
             )
             for policy in policies
         )
-        # Rejects a list too large for the column before anything is written.
-        encode_task_policies(validated)
+        # Rejects a list too large for the column before anything is written. Off the
+        # loop: serializing the arguments takes time that grows with their size.
+        await asyncio.to_thread(encode_task_policies, validated)
         return validated
 
     async def _update_continued_session_policies(
@@ -3336,7 +3337,11 @@ def create_scheduled_tasks_router(
                 scheduler.update(updated)
             session_triggers.invalidate_tasks()
             if policy_store is not None:
-                await _update_continued_session_policies(existing, updated, "policies" in fields)
+                # Joined: a cancelled request must not leave this write running after
+                # the lock is released, where a later update's write could precede it.
+                await await_joined(
+                    _update_continued_session_policies(existing, updated, "policies" in fields)
+                )
             if cancellation is not None:
                 raise cancellation
             latest_status = await asyncio.to_thread(
