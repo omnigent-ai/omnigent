@@ -209,6 +209,18 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
       setHostHidden(data.hidden);
       return;
     }
+    if (data.kind === 'event' && data.event === 'space.push' && typeof data.live === 'boolean') {
+      setPushLive(data.live);
+      return;
+    }
+    if (data.kind === 'event' && data.event === 'space.snapshot' && data.collections && typeof data.collections === 'object') {
+      deliverSnapshot(data.collections);
+      return;
+    }
+    if (data.kind === 'event' && data.event === 'space.changes' && Array.isArray(data.changed)) {
+      deliverChanges(data.changed, data.resync === true, false, data.entries && typeof data.entries === 'object' ? data.entries : null);
+      return;
+    }
     if (data.kind === 'event' && data.event === 'sessions.pendingInput' && Array.isArray(data.items)) {
       deliverPendingInput(data.items, data.answered);
       return;
@@ -696,6 +708,8 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
   var changeFeed = { state: 'idle', cursor: null, timer: null, dueAt: 0, controller: null, failures: 0, generation: 0, periodic: true };
   var changeFastUntil = 0;
   var feedWatchers = new Set();
+  // Whether the host's push stream is live; while it is, the periodic change checks stay off.
+  var pushLive = false;
 
   // Spreads a delay by CADENCE_JITTER either way, so many frames do not check at the same moment.
   function jittered(delayMs) {
@@ -744,6 +758,40 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     changeFeed.timer = null;
   }
 
+  function startPeriodicChangeChecks() {
+    changeFeed.periodic = true;
+    if (feedWatchers.size === 0 || changeFeed.state === 'unsupported') {
+      return;
+    }
+    if (changeFeed.state === 'idle') {
+      changeFeed.state = 'unknown';
+      checkChanges();
+      return;
+    }
+    scheduleChangeCheck(changeCheckDelay());
+  }
+
+  // The host reports whether push delivers this frame's changes. Live push replaces the periodic checks.
+  // While push is live, the stream's snapshots reconcile the watches, so no watch keeps a safety read.
+  function setPushLive(live) {
+    if (live === pushLive) {
+      return;
+    }
+    pushLive = live;
+    if (live) {
+      stopPeriodicChangeChecks();
+      feedWatchers.forEach(function (record) {
+        record.pauseSafety();
+      });
+    } else {
+      startPeriodicChangeChecks();
+      feedWatchers.forEach(function (record) {
+        record.resumeSafety();
+      });
+    }
+  }
+
+
   // Re-reads the watches that are waiting for their first read, and those whose collection moved.
   function rearmWatches() {
     feedWatchers.forEach(function (record) {
@@ -762,7 +810,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
 
   // Every change report, from the periodic check or a later push source, comes through here. The
   // first answer only sets the cursor, so it does not count as a change.
-  function deliverChanges(changed, resync, firstAnswer) {
+  function deliverChanges(changed, resync, firstAnswer, entries) {
     var moved = resync || (changed || []).some(function (name) {
       return Array.from(feedWatchers).some(function (record) {
         return record.collection === name;
@@ -771,9 +819,177 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     if (moved && !firstAnswer) {
       changeFastUntil = Date.now() + CHANGE_FAST_WINDOW_MS;
     }
-    releaseWatches(changed, resync);
+    if (!entries) {
+      releaseWatches(changed, resync);
+    } else {
+      // A push frame names each changed record: a watch whose held records already match needs no read.
+      feedWatchers.forEach(function (record) {
+        var listed = (changed || []).indexOf(record.collection) !== -1;
+        if (resync || record.deferred || record.pendingWhileHidden || (listed && record.differs(entries[record.collection]))) {
+          record.deferred = false;
+          record.poll();
+        }
+      });
+    }
     feedWatchers.forEach(function (record) {
       record.safetyDue();
+    });
+  }
+
+  // A push snapshot names each subscribed collection's first records. A watch re-reads only when its
+  // own first page differs; until then it keeps showing what it has.
+  function deliverSnapshot(collections) {
+    feedWatchers.forEach(function (record) {
+      if (record.deferred || record.pendingWhileHidden || record.differsFromSnapshot(collections[record.collection])) {
+        record.deferred = false;
+        record.poll();
+      }
+    });
+  }
+
+  function watchesOf(name) {
+    return Array.from(feedWatchers).filter(function (record) {
+      return record.collection === name;
+    });
+  }
+
+  // A write from this page shows at once in each watch of its collection until the server answers.
+  function beginOptimistic(name, write) {
+    watchesOf(name).forEach(function (record) {
+      record.beginWrite(write);
+    });
+  }
+
+  function settleOptimistic(name, write, settled) {
+    watchesOf(name).forEach(function (record) {
+      record.endWrite(write, settled, false);
+    });
+  }
+
+  function rollbackOptimistic(name, write) {
+    watchesOf(name).forEach(function (record) {
+      record.endWrite(write, null, true);
+    });
+  }
+
+  // The write's pending view of a record, which the server's answer replaces. Its version is unknown until then.
+  function pendingItem(id, value) {
+    return { id: id, value: value, version: null };
+  }
+
+  // The latest write queued on each record a page has created but the server has not answered yet.
+  var writeChains = new Map();
+  function chainKey(name, id) {
+    return JSON.stringify([name, id]);
+  }
+
+  function deferredValue() {
+    var out = {};
+    out.promise = new Promise(function (resolve, reject) {
+      out.resolve = resolve;
+      out.reject = reject;
+    });
+    // A failure reaches the writes queued behind it through their own promises.
+    out.promise.catch(function () {});
+    return out;
+  }
+
+  // A queued write goes out with the server's ID and version from the write it waits for.
+  function retargetWrite(write, answer) {
+    write.id = answer.id;
+    if (write.item) {
+      write.item = Object.assign({}, write.item, { id: answer.id });
+    }
+    if (write.kind !== 'create') {
+      write.ifVersion = answer.version;
+    }
+  }
+
+  // Queues a replace or delete behind the pending create of its record, if there is one.
+  function queueBehindPending(name, id, write) {
+    var key = chainKey(name, id);
+    var previous = writeChains.get(key);
+    if (previous === undefined) {
+      return false;
+    }
+    previous.followers = (previous.followers || []).concat([write]);
+    write.waitFor = previous.done.promise;
+    writeChains.set(key, write);
+    return true;
+  }
+
+  // Applies one write to a page of records. Used for the pending view and for the settled server answer.
+  function applyWriteToItems(items, write) {
+    if (write.kind === 'delete') {
+      return items.filter(function (item) {
+        return item.id !== write.id;
+      });
+    }
+    if (write.kind === 'create') {
+      return [write.item].concat(items.filter(function (item) {
+        return item.id !== write.item.id;
+      }));
+    }
+    // A settled replace is the server's record. A pending one keeps the record's version and metadata.
+    return items.map(function (item) {
+      if (item.id !== write.id) return item;
+      return write.settled ? write.item : Object.assign({}, item, { value: write.item.value });
+    });
+  }
+
+  // Dependent writes queued behind this one take the record's settled identity, however deep they sit.
+  function propagateIdentity(write, id) {
+    (write.followers || []).forEach(function (follower) {
+      follower.id = id;
+      if (follower.item) {
+        follower.item = Object.assign({}, follower.item, { id: id });
+      }
+      propagateIdentity(follower, id);
+    });
+  }
+
+  // Sends a write that shows at once in its collection's watches. The answer settles the view; a failure rolls it back.
+  // The start function sends the write; a queued write sends once the write it waits for has answered.
+  function sendOptimistic(name, write, start) {
+    var key = chainKey(name, write.id);
+    // Set before any watch listener runs, since a listener may queue a write behind this one.
+    var done = deferredValue();
+    write.done = done;
+    var pending;
+    try {
+      pending = write.waitFor ? write.waitFor.then(function () {
+        return start();
+      }) : start();
+    } catch (error) {
+      if (writeChains.get(key) === write) {
+        writeChains.delete(key);
+      }
+      done.reject(error);
+      throw error;
+    }
+    // The request is sent before the watches show the pending view, as before optimistic writes.
+    beginOptimistic(name, write);
+    return pending.then(function (result) {
+      (write.followers || []).forEach(function (follower) {
+        retargetWrite(follower, result);
+      });
+      if (result && typeof result.id === 'string') {
+        propagateIdentity(write, result.id);
+      }
+      if (writeChains.get(key) === write) {
+        writeChains.delete(key);
+      }
+      done.resolve(result);
+      var settled = write.kind === 'delete' ? { kind: 'delete', id: write.id } : { kind: write.kind, id: write.kind === 'create' ? result.id : write.id, item: result, settled: true };
+      settleOptimistic(name, write, settled);
+      return afterOwnWrite(name)(result);
+    }, function (error) {
+      if (writeChains.get(key) === write) {
+        writeChains.delete(key);
+      }
+      done.reject(error);
+      rollbackOptimistic(name, write);
+      throw error;
     });
   }
 
@@ -798,7 +1014,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
 
   function checkChanges() {
     changeFeed.timer = null;
-    if (changeFeed.controller !== null || feedWatchers.size === 0 || changeFeed.state === 'unsupported' || pageHidden()) {
+    if (changeFeed.controller !== null || feedWatchers.size === 0 || changeFeed.state === 'unsupported' || pageHidden() || pushLive) {
       return;
     }
     var generation = changeFeed.generation;
@@ -844,7 +1060,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
 
   function startWatchRead(record) {
     feedWatchers.add(record);
-    if (changeFeed.state === 'idle') {
+    if (changeFeed.state === 'idle' && !pushLive) {
       changeFeed.state = 'unknown';
       checkChanges();
     }
@@ -896,35 +1112,53 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
         return guarded(function () {
           var operationId = operationIdFrom(options);
           var params = { collection: name, value: value, operationId: operationId };
+          var localId = options && options.id !== undefined ? requireString(options.id, 'id') : 'pending-' + randomKey();
           if (options && options.id !== undefined) {
-            params.id = requireString(options.id, 'id');
+            params.id = localId;
           }
-          return call('data.v1.create', params, options, operationId).then(afterOwnWrite(name));
+          var write = { kind: 'create', id: localId, item: pendingItem(localId, value) };
+          writeChains.set(chainKey(name, localId), write);
+          return sendOptimistic(name, write, function () {
+            return call('data.v1.create', params, options, operationId);
+          });
         });
       },
       replace: function (id, value, options) {
         return guarded(function () {
           var operationId = operationIdFrom(options);
-          var params = {
-            collection: name,
-            id: requireString(id, 'id'),
-            value: value,
-            ifVersion: requireString(options && options.ifVersion, 'ifVersion', 4096),
-            operationId: operationId,
-          };
-          return call('data.v1.replace', params, options, operationId).then(afterOwnWrite(name));
+          var targetId = requireString(id, 'id');
+          // A record whose create is pending takes its version from that create, so the caller's is not needed.
+          var queued = writeChains.has(chainKey(name, targetId));
+          var ifVersion = queued ? null : requireString(options && options.ifVersion, 'ifVersion', 4096);
+          var write = { kind: 'replace', id: targetId, ifVersion: ifVersion, item: pendingItem(targetId, value) };
+          queueBehindPending(name, targetId, write);
+          return sendOptimistic(name, write, function () {
+            return call('data.v1.replace', {
+              collection: name,
+              id: write.id,
+              value: value,
+              ifVersion: write.ifVersion,
+              operationId: operationId,
+            }, options, operationId);
+          });
         });
       },
       delete: function (id, options) {
         return guarded(function () {
           var operationId = operationIdFrom(options);
-          var params = {
-            collection: name,
-            id: requireString(id, 'id'),
-            ifVersion: requireString(options && options.ifVersion, 'ifVersion', 4096),
-            operationId: operationId,
-          };
-          return call('data.v1.delete', params, options, operationId).then(afterOwnWrite(name));
+          var targetId = requireString(id, 'id');
+          var queued = writeChains.has(chainKey(name, targetId));
+          var ifVersion = queued ? null : requireString(options && options.ifVersion, 'ifVersion', 4096);
+          var write = { kind: 'delete', id: targetId, ifVersion: ifVersion };
+          queueBehindPending(name, targetId, write);
+          return sendOptimistic(name, write, function () {
+            return call('data.v1.delete', {
+              collection: name,
+              id: write.id,
+              ifVersion: write.ifVersion,
+              operationId: operationId,
+            }, options, operationId);
+          });
         });
       },
       watch: function (listener, options) {
@@ -959,10 +1193,19 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
         // A page an earlier frame of this app read with the same arguments shows at once, live
         // and marked cached, until this watch's own first read replaces or discards it.
         var remembered = takeSeed(name, limit);
+        // The records as the last read saw them, and this page's writes the server has not answered yet.
+        var baseItems = remembered !== null ? remembered.items : [];
+        var pendingWrites = [];
         if (remembered !== null) {
           snapshot = { status: 'live', items: remembered.items, nextCursor: remembered.nextCursor, updatedAt: remembered.readAt, error: null, cached: true };
         }
+        function shownItems() {
+          return pendingWrites.reduce(function (items, write) {
+            return applyWriteToItems(items, write);
+          }, baseItems);
+        }
         function emit() {
+          snapshot = Object.assign({}, snapshot, { items: shownItems() });
           var frozen = Object.freeze(Object.assign({}, snapshot));
           try {
             listener(frozen);
@@ -999,7 +1242,9 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
         // While the change feed answers, a watch reads on a change, and at least every CHANGE_SAFETY_MS
         // of its last read, whatever its interval.
         function scheduleSafetyRead() {
-          armAt(safetyAt);
+          if (safetyAt !== null) {
+            armAt(safetyAt);
+          }
         }
         function poll() {
           timer = null;
@@ -1026,7 +1271,9 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
               }
               failures = 0;
               lastReadAt = Date.now();
-              safetyAt = lastReadAt + jittered(CHANGE_SAFETY_MS);
+              // Under live push the stream reconciles the watch, so it sets no safety read.
+              safetyAt = pushLive ? null : lastReadAt + jittered(CHANGE_SAFETY_MS);
+              baseItems = page.items;
               snapshot = {
                 status: 'live',
                 items: page.items,
@@ -1055,6 +1302,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
               var terminal = !error || TERMINAL_WATCH_CODES.indexOf(error.code) !== -1;
               if (snapshot.cached) {
                 // Cached items are not shown as valid once the read they stood in for failed.
+                baseItems = [];
                 snapshot = { status: 'loading', items: [], nextCursor: null, updatedAt: null, error: null };
               }
               snapshot = {
@@ -1084,6 +1332,72 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
         var record = {
           collection: name,
           deferred: false,
+          // Whether a snapshot's records for this collection differ from the first page this watch holds.
+          // The snapshot is the collection's first records for the largest limit any watch asks for, so
+          // this watch compares only the prefix its own limit covers.
+          differsFromSnapshot: function (entries) {
+            if (lastReadAt === null || failures > 0 || !Array.isArray(entries)) {
+              return true;
+            }
+            var own = entries.slice(0, limit);
+            if (own.length !== baseItems.length) {
+              return true;
+            }
+            return own.some(function (entry, index) {
+              return baseItems[index].id !== entry.id || baseItems[index].version !== entry.version;
+            });
+          },
+          // Whether a push frame's entries leave this record's held read out of date.
+          differs: function (entries) {
+            if (lastReadAt === null || failures > 0 || !Array.isArray(entries) || entries.length === 0) {
+              return true;
+            }
+            return entries.some(function (entry) {
+              var held = baseItems.find(function (item) {
+                return item.id === entry.id;
+              });
+              return entry.deleted ? held !== undefined : held === undefined || held.version !== entry.version;
+            });
+          },
+          // Push is live: the watch's safety read stops until push goes down.
+          pauseSafety: function () {
+            if (timer !== null && dueAt !== null && dueAt === safetyAt) {
+              clearTimeout(timer);
+              timer = null;
+              dueAt = null;
+            }
+            safetyAt = null;
+          },
+          // Push went down: the watch's own safety read runs again, five minutes after its last read.
+          resumeSafety: function () {
+            if (!active || stopped || lastReadAt === null) {
+              return;
+            }
+            safetyAt = lastReadAt + jittered(CHANGE_SAFETY_MS);
+            armAtOrEarlier(safetyAt);
+          },
+          beginWrite: function (write) {
+            pendingWrites.push(write);
+            if (active && !stopped && snapshot.status === 'live') {
+              emit();
+            }
+          },
+          // Ends a pending write. A settled write lands in the records; a rolled-back one re-reads them.
+          endWrite: function (write, settled, rollback) {
+            var at = pendingWrites.indexOf(write);
+            if (at !== -1) {
+              pendingWrites.splice(at, 1);
+            }
+            if (settled) {
+              baseItems = applyWriteToItems(baseItems, settled);
+            }
+            if (active && !stopped && snapshot.status === 'live') {
+              emit();
+            }
+            if (rollback) {
+              record.poll();
+            }
+          },
           poll: function () {
             // A read the feed or a write asks for waits for the first answer, which releases it.
             if (stopped || record.deferred) {
@@ -1131,7 +1445,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
           // The watch's own interval, counted from its last read, once the feed stops answering.
           rearm: function () {
             // A watch whose own reads are failing keeps its retry backoff.
-            if (record.deferred || failures > 0) {
+            if (record.deferred || failures > 0 || pushLive) {
               return;
             }
             if (changeFeed.state === 'unsupported') {
@@ -1142,7 +1456,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
           },
           // The safety deadline, counted from the last read, once the feed answers again.
           safetyDue: function () {
-            if (record.deferred || lastReadAt === null || failures > 0) {
+            if (record.deferred || lastReadAt === null || failures > 0 || safetyAt === null) {
               return;
             }
             armAtOrEarlier(safetyAt);

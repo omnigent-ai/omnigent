@@ -2,6 +2,7 @@
 // so the viewer's own authentication and host routing apply as for the rest of the app.
 
 import { authenticatedFetch } from "@/lib/identity";
+import { SLICE_KEY_HEADER } from "@/lib/routingKey";
 import { ApiError, apiErrorFromResponse, SIGN_IN_EXPIRED_CODE } from "@/lib/sessionsApi";
 
 import type {
@@ -191,17 +192,68 @@ async function spaceApiErrorFromResponse(response: Response): Promise<SpaceApiEr
   });
 }
 
+// The owner replica's routing key for each space, as the server named it (see `noteRoutingKey`).
+// Kept for the page's life: a space's owner moves rarely, and a stale key is refused, then replaced.
+const spaceRoutingKeys = new Map<string, string>();
+const ROUTING_KEY_PATTERN = /^[0-9a-f]{32}$/;
+
+/** The owner routing key the server named for a space, or undefined until a response has named one. */
+export function spaceRoutingKey(appId: string): string | undefined {
+  return spaceRoutingKeys.get(appId);
+}
+
+function noteRoutingKey(appId: string, value: unknown): void {
+  if (typeof value === "string" && ROUTING_KEY_PATTERN.test(value)) {
+    spaceRoutingKeys.set(appId, value);
+  }
+}
+
+/** The space a `/v1/spaces/<id>...` path names, or null for a path that names none. */
+function spaceIdOfPath(path: string): string | null {
+  const match = /^\/v1\/spaces\/([^/?]+)/.exec(path);
+  if (match === null) return null;
+  try {
+    return decodeURIComponent(match[1]);
+  } catch {
+    return null;
+  }
+}
+
+/** The owner's key a `wrong_replica` refusal names, or null for any other refusal. */
+function ownerKeyFromRefusal(error: SpaceApiError): string | null {
+  const details = error.details;
+  if (error.code !== "wrong_replica" || !isRecord(details)) return null;
+  const key = details.routing_key;
+  return typeof key === "string" && ROUTING_KEY_PATTERN.test(key) ? key : null;
+}
+
 async function spaceRequest(
   path: string,
   init: RequestInit & { signal?: AbortSignal } = {},
+  attempt = 0,
 ): Promise<unknown> {
+  const appId = spaceIdOfPath(path);
   const headers = new Headers(init.headers);
   if (init.body !== undefined) {
     headers.set("Content-Type", "application/json");
   }
+  // Every request for a space goes to its owner replica once the server has named it. An explicit
+  // header wins, and with no key named yet the request routes as it always did.
+  const key = appId === null ? undefined : spaceRoutingKeys.get(appId);
+  if (key !== undefined && !headers.has(SLICE_KEY_HEADER)) {
+    headers.set(SLICE_KEY_HEADER, key);
+  }
   const response = await authenticatedFetch(path, { ...init, headers });
   if (!response.ok) {
-    throw await spaceApiErrorFromResponse(response);
+    const error = await spaceApiErrorFromResponse(response);
+    // A replica that does not own the key refuses before it runs anything, so the one retry
+    // to the key it names is safe even for a write.
+    const owner = ownerKeyFromRefusal(error);
+    if (appId !== null && owner !== null && owner !== key && attempt === 0) {
+      spaceRoutingKeys.set(appId, owner);
+      return spaceRequest(path, init, attempt + 1);
+    }
+    throw error;
   }
   if (response.status === 204) {
     return undefined;
@@ -215,7 +267,11 @@ async function spaceRequest(
       message: "Your sign-in expired. Reload the page to sign in again.",
     });
   }
-  return readJson(response);
+  const body = await readJson(response);
+  if (appId !== null && isRecord(body)) {
+    noteRoutingKey(appId, body.routing_key);
+  }
+  return body;
 }
 
 function malformed(what: string): SpaceApiError {
@@ -235,6 +291,7 @@ function parseSpace(value: unknown): Space {
     throw malformed("app");
   }
   const { id, name, owner_id, viewer_id, viewer_principal_id, published_revision, version } = value;
+  if (typeof id === "string") noteRoutingKey(id, value.routing_key);
   const createdAt = typeof value.created_at === "number" ? { created_at: value.created_at } : {};
   const permissions = value.permissions;
   if (

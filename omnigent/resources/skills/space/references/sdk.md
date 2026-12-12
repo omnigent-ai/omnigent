@@ -386,6 +386,20 @@ export type SpaceWireErrorCode = SpaceErrorCode | (string & Record<never, never>
   load read: show it at once, and let the fresh read replace it. Do not create or change records because
   something is missing from it. After failed reads `status` is `reconnecting` or `stale`, and the last items stay.
   `watch` is not an async iterator.
+- **Live push.** When the server's push stream covers the space, changes arrive as they happen and the periodic
+  change checks stop. On each (re)connect the stream sends a snapshot of every watched collection's first records,
+  by ID and version. A watch re-reads only when its own first page differs from that snapshot, and it keeps
+  showing its current records while it waits. A change notice names the records that moved, and a watch re-reads
+  only when one of them differs from what it shows. While push is live, no watch runs a periodic safety read; the
+  snapshot on each reconnect is what reconciles a change whose notice was lost. If push drops or is not
+  supported, the checks resume at their usual cadence and each watch re-reads at least every 5 minutes. Nothing
+  changes for your code.
+- **Optimistic writes.** A `create`, `replace` or `delete` from this page shows in each watch of its collection
+  before the server answers. A created record first has a temporary `id` that starts with `pending-` and a `null`
+  `version`. A `replace` or `delete` of that record waits for the create and goes out with the server's `id` and
+  version; any `ifVersion` you pass is ignored, and writes to it run one after another. If the create fails, those
+  writes fail with the same error. On success the server's record replaces the temporary one. On failure the view
+  rolls back and the watch re-reads. These entries live only in the page, never in the cache.
 - **Writes.** `replace` replaces the whole value, it does not merge. `ifVersion` is the record's `version`; a
   stale one fails with `CONFLICT`. Mutations are never `retryable`. To retry a write whose outcome is unknown
   (`DEADLINE_EXCEEDED`, or `UNAVAILABLE`), pass `idempotencyKey: error.operationId`: the server returns the
