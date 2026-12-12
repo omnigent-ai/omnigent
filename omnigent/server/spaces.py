@@ -1272,26 +1272,39 @@ def create_spaces_router(
                 return decision.cache
             await asyncio.sleep(0.25)
 
-    async def _listed(
+    async def _snapshot_of(
         app_id: str,
         viewer: SpaceViewer,
         revision_id: str,
-        name: str,
-        limit: int,
+        collections: list[tuple[str, int]],
         cache: SpaceCache | None,
-    ) -> list[dict[str, Any]]:
-        """The first *limit* records of a collection as ``{id, version}``, loaded once per key."""
+    ) -> dict[str, Any]:
+        """The first records of each collection as ``{id, version}``, loaded once per subscribe.
 
-        def load() -> list[dict[str, Any]]:
+        One service answers every collection, so the viewer's access is resolved once.
+        Concurrent subscribes with the same set share one load.
+        """
+
+        def load() -> dict[str, Any]:
             service = SpaceService(
                 space_store, space_access, viewer, None, _display_names, cache=cache
             )
-            items = service.rpc(
-                app_id, revision_id, "data.v1.list", {"collection": name, "limit": limit}
-            )
-            return [{"id": item["id"], "version": item["version"]} for item in items["items"]]
+            answers: dict[str, list[dict[str, Any]]] = {}
+            errors: dict[str, str] = {}
+            for name, limit in collections:
+                try:
+                    items = service.rpc(
+                        app_id, revision_id, "data.v1.list", {"collection": name, "limit": limit}
+                    )
+                except InvalidInput as error:
+                    errors[name] = error.__class__.__name__
+                    continue
+                answers[name] = [
+                    {"id": item["id"], "version": item["version"]} for item in items["items"]
+                ]
+            return {"collections": answers, "errors": errors}
 
-        key = (app_id, viewer.key, revision_id, name, limit)
+        key = (app_id, viewer.key, revision_id, tuple(collections))
         return await asyncio.shield(
             _single_flight(inflight_snapshots, key, lambda: asyncio.to_thread(load))
         )
@@ -1306,7 +1319,8 @@ def create_spaces_router(
         held: list[tuple[str, Any]] = []
 
         async def send(frame: dict[str, Any]) -> None:
-            await websocket.send_text(json.dumps(frame))
+            # Encoded off the loop: a snapshot can be hundreds of kilobytes.
+            await websocket.send_text(await asyncio.to_thread(json.dumps, frame))
 
         async def reader() -> None:
             while True:
@@ -1331,27 +1345,35 @@ def create_spaces_router(
                 live.clear()
                 cache = await _until_warm(app_id)
                 try:
-                    results = await asyncio.gather(
-                        *(
-                            _listed(app_id, viewer, revision_id, name, limit, cache)
-                            for name, limit in collections
-                        )
-                    )
+                    answer = await _snapshot_of(app_id, viewer, revision_id, collections, cache)
                 except (NotFound, SpaceError):
                     raise _Close(4404) from None
-                except InvalidInput:
-                    raise _Close(4404) from None
-                snapshot = {
-                    "type": "snapshot",
-                    "collections": {
-                        name: items for (name, _), items in zip(collections, results, strict=True)
-                    },
-                }
+                snapshot = {"type": "snapshot", **answer}
                 watching.update(
                     revision_id=revision_id, names=frozenset(name for name, _ in collections)
                 )
                 await send(snapshot)
                 live.set()
+
+        async def hold_until_live() -> None:
+            """Waits for the snapshot to be sent. Revocation and close events still arrive here."""
+            while not live.is_set():
+                getter = asyncio.ensure_future(subscriber.queue.get())
+                waiter = asyncio.ensure_future(live.wait())
+                done, _pending = await asyncio.wait(
+                    {getter, waiter}, return_when=asyncio.FIRST_COMPLETED
+                )
+                if getter not in done:
+                    getter.cancel()
+                    continue
+                waiter.cancel()
+                kind, payload = getter.result()
+                if kind == "close":
+                    raise _Close(payload)
+                if kind == "revoked":
+                    await send({"type": "revoked"})
+                    raise _Close(4403)
+                held.append((kind, payload))
 
         async def pusher() -> None:
             loop = asyncio.get_running_loop()
@@ -1377,7 +1399,7 @@ def create_spaces_router(
                     held.append((kind, payload))
                     if len(held) > SPACE_UPDATES_MAX_HELD_EVENTS:
                         raise _Close(CLOSE_MOVED)
-                await live.wait()
+                await hold_until_live()
                 for frame in _coalesce(held, watching["names"]):
                     await send(frame)
                 held.clear()

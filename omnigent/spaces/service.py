@@ -866,6 +866,20 @@ class SpaceService:
     def _resolve(self, app_id: Any) -> tuple[Space, SpacePermissions]:
         if not is_space_id(app_id):
             raise NotFound("Space not found")
+        if self._cache is not None:
+            # One service may answer several calls of one request; the viewer's access is
+            # resolved once for the space rather than once per call.
+            memo: dict[str, tuple[Space, SpacePermissions]] = self.__dict__.setdefault(
+                "_resolved", {}
+            )
+            if app_id in memo:
+                return memo[app_id]
+            resolved = self._resolve_uncached(app_id)
+            memo[app_id] = resolved
+            return resolved
+        return self._resolve_uncached(app_id)
+
+    def _resolve_uncached(self, app_id: str) -> tuple[Space, SpacePermissions]:
         space = self._record(app_id)
         if space is None:
             # Deleting a space can't reach the folders other users keep for it; each goes

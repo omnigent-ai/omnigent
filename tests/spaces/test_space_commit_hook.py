@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from omnigent.spaces.documents import ImmutableDocumentStore, StoreLimits
 from omnigent.stores.space_store.local import LocalSpaceFiles
 
@@ -36,3 +38,25 @@ def test_each_committed_change_is_reported_once_and_a_replay_reports_nothing(
     assert [(c, r, d) for c, r, _v, d in calls] == [("cards", "c1", False), ("cards", "c1", True)]
     assert calls[0][2] == created.version
     assert calls[1][2] == deleted.version
+
+
+def test_a_committed_create_is_reported_even_when_its_index_write_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[str] = []
+    files = _files(tmp_path)
+    store = ImmutableDocumentStore(
+        files,
+        "data",
+        limits=StoreLimits(),
+        committed=lambda collection, record_id, version, deleted: calls.append(record_id),
+    )
+
+    def broken_index(*args, **kwargs):  # type: ignore[no-untyped-def]
+        raise OSError("index write stopped")
+
+    monkeypatch.setattr(store, "_index_create", broken_index)
+    with pytest.raises(OSError):
+        store.create("cards", "c1", {"title": "Ship"}, "op-1", "alice")
+
+    assert calls == ["c1"]

@@ -1084,6 +1084,13 @@ class ImmutableDocumentStore:
         if outcome is not None:
             # Only the create-only write above can make the document; a replay never does.
             outcome.created = True
+        revision = self._parse_revision(ref, body, number)
+        if self._committed is not None and kind in _CHANGING:
+            # Right after the commit, before the index write: a failure of that write must not
+            # hide a change that already committed.
+            self._committed(
+                ref.collection, ref.doc_id, self._version_of(ref, revision), kind in _GONE
+            )
         if kind == _CREATE:
             self._index_create(ref, operation_id, number)
         if self._changes is not None and kind in _CHANGING:
@@ -1096,11 +1103,6 @@ class ImmutableDocumentStore:
                 _log.warning(
                     "could not note a committed change in %s", ref.collection, exc_info=True
                 )
-        revision = self._parse_revision(ref, body, number)
-        if self._committed is not None and kind in _CHANGING:
-            self._committed(
-                ref.collection, ref.doc_id, self._version_of(ref, revision), kind in _GONE
-            )
         return self._result(ref, revision)
 
     @contextlib.contextmanager

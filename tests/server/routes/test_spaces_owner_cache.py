@@ -808,3 +808,39 @@ async def test_an_old_catch_up_does_not_end_a_newer_acquisitions_grace_period(
         )
 
     assert cached == []  # the new acquisition is still inside its own grace period
+
+
+def test_losing_the_space_closes_a_socket_whose_snapshot_is_still_held(
+    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    from omnigent.spaces.service import SpaceService
+
+    original_rpc = SpaceService.rpc
+    listing = threading.Event()
+    release = threading.Event()
+
+    def held_list(self, app_id, revision_id, method, params):  # type: ignore[no-untyped-def]
+        if method == "data.v1.list":
+            listing.set()
+            release.wait(10)
+        return original_rpc(self, app_id, revision_id, method, params)
+
+    monkeypatch.setattr(SpaceService, "rpc", held_list)
+    owner = _Ownership(True)
+    with _client_for(
+        stores, tmp_path, features="spaces,space_owner_cache", ownership=owner
+    ) as client:
+        space = _published_sync(client)
+        try:
+            with pytest.raises(WebSocketDisconnect) as closed:
+                with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as socket:
+                    socket.send_json(_subscribe(space))
+                    assert listing.wait(10)
+                    owner.notify_lost(space["id"])
+                    socket.receive_json()
+        finally:
+            release.set()
+
+    assert closed.value.code == 4409
