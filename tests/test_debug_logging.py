@@ -34,9 +34,11 @@ def _configured_env(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.fixture(autouse=True)
 def _linger_not_ended(monkeypatch: pytest.MonkeyPatch) -> None:
-    # A server shutdown mark ends the linger for the rest of the process; start
-    # each test as a fresh process would.
+    # A server shutdown ends the linger for the rest of the process, and an
+    # integration may install a linger provider; start each test as a fresh
+    # process would.
     monkeypatch.setattr(dl, "_linger_ended", False, raising=False)
+    monkeypatch.setattr(dl, "_linger_provider", None, raising=False)
 
 
 @pytest.fixture(autouse=True)
@@ -2247,27 +2249,137 @@ def test_ending_the_linger_never_waits_on_an_upload() -> None:
     assert elapsed < 1.0, elapsed
 
 
-def test_server_shutdown_mark_ships_a_waiting_batch(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A server marking its shutdown, on its own, sends rows still waiting for a batch."""
+def test_server_shutdown_ships_a_waiting_batch(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The server's shutdown, on its own, sends rows still waiting for a batch."""
+    import uvicorn
+    import uvicorn.server
+
+    from omnigent.runtime import session_stream
     from omnigent.server import shutdown_state
+    from omnigent.server.graceful_shutdown import ShutdownSignalingServer
+
+    async def _app(scope: object, receive: object, send: object) -> None:
+        pass
+
+    async def _base_shutdown(self: uvicorn.server.Server, sockets: object = None) -> None:
+        pass
 
     monkeypatch.setattr(dl, "_BATCH_LINGER_S", _LONG_LINGER_S)
     monkeypatch.setattr(shutdown_state, "_marked_at", None)
+    monkeypatch.setattr(session_stream, "shutdown_all", lambda: None)
+    monkeypatch.setattr(uvicorn.server.Server, "shutdown", _base_shutdown)
     recorder = _Recorder()
     sink = dl.DebugLogHandler("server", recorder)
-    logger = _sink_logger("test.debug_logging.linger_shutdown_mark", sink)
+    logger = _sink_logger("test.debug_logging.linger_server_shutdown", sink)
     try:
         logger.info("waiting 0")
         logger.info("waiting 1")
         time.sleep(0.1)
         assert recorder.messages() == [], "the rows should still be waiting for a batch"
-        shutdown_state.mark_server_shutting_down()
+        asyncio.run(ShutdownSignalingServer(uvicorn.Config(_app)).shutdown())
         recorder.wait_for(2)
     finally:
         logger.removeHandler(sink)
         sink.close(timeout=5.0)
 
     assert recorder.messages() == ["waiting 0", "waiting 1"]
+
+
+def test_a_tunnel_close_code_does_not_end_the_linger(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A peer's 1012 close marks the shutdown window but leaves batching on.
+
+    Any runner can send that close code, and the mark expires; only the server's
+    own shutdown ends the linger.
+    """
+    from omnigent.server import shutdown_state
+
+    monkeypatch.setattr(shutdown_state, "_marked_at", None)
+    assert shutdown_state.note_tunnel_close_code(1012) is True
+    assert shutdown_state.server_shutting_down()
+    assert dl._linger_ended is False
+    assert dl._batch_linger() == dl._BATCH_LINGER_S
+
+
+def test_a_linger_provider_of_zero_sends_each_row_on_its_own() -> None:
+    """With a provider returning 0, rows go out as soon as they're queued, as without a linger."""
+    dl.set_debug_log_linger_provider(lambda: 0.0)
+    recorder = _Recorder()
+    sink = dl.DebugLogHandler("server", recorder)
+    logger = _sink_logger("test.debug_logging.linger_provider_zero", sink)
+    try:
+        for i in range(3):
+            logger.info("row %d", i)
+            recorder.wait_for(i + 1)
+    finally:
+        logger.removeHandler(sink)
+        sink.close(timeout=5.0)
+
+    assert [batch for _, batch in recorder.batches] == [["row 0"], ["row 1"], ["row 2"]]
+
+
+def _raising_linger() -> float:
+    raise RuntimeError("linger provider failed")
+
+
+@pytest.mark.parametrize(
+    "provider",
+    [_raising_linger, lambda: float("nan"), lambda: float("inf")],
+    ids=["raises", "nan", "inf"],
+)
+def test_a_broken_linger_provider_falls_back_to_the_default(provider: object) -> None:
+    """A provider that raises or returns a non-finite value leaves the default in place."""
+    dl.set_debug_log_linger_provider(provider)  # type: ignore[arg-type]
+    assert dl._batch_linger() == dl._BATCH_LINGER_S
+
+
+def test_a_changed_linger_takes_effect_from_the_next_batch() -> None:
+    """The provider is read once per batch, so a new value applies to the next one."""
+    value = [0.0]
+    dl.set_debug_log_linger_provider(lambda: value[0])
+    recorder = _Recorder()
+    sink = dl.DebugLogHandler("server", recorder)
+    logger = _sink_logger("test.debug_logging.linger_provider_change", sink)
+    try:
+        logger.info("alone")
+        recorder.wait_for(1)
+        value[0] = 1.0
+        for i in range(3):
+            logger.info("grouped %d", i)
+            time.sleep(0.02)
+        recorder.wait_for(4)
+    finally:
+        logger.removeHandler(sink)
+        sink.close(timeout=5.0)
+
+    assert [batch for _, batch in recorder.batches] == [
+        ["alone"],
+        ["grouped 0", "grouped 1", "grouped 2"],
+    ]
+
+
+def test_clearing_the_linger_provider_restores_the_default() -> None:
+    """set_debug_log_linger_provider(None) goes back to _BATCH_LINGER_S."""
+    dl.set_debug_log_linger_provider(lambda: 3.0)
+    assert dl._batch_linger() == 3.0
+    dl.set_debug_log_linger_provider(lambda: -1.0)
+    assert dl._batch_linger() == 0.0
+    dl.set_debug_log_linger_provider(None)
+    assert dl._batch_linger() == dl._BATCH_LINGER_S
+
+
+def test_a_sink_is_registered_before_its_worker_starts(monkeypatch: pytest.MonkeyPatch) -> None:
+    """end_debug_log_linger() reaches a sink from the moment its worker can wait on a batch."""
+    seen: list[bool] = []
+    start = dl.DebugLogHandler._start_worker
+
+    def recording_start(self: dl.DebugLogHandler) -> None:
+        seen.append(self in dl._live_sinks)
+        start(self)
+
+    monkeypatch.setattr(dl.DebugLogHandler, "_start_worker", recording_start)
+    sink = dl.DebugLogHandler("server", lambda batch: None)
+    sink.close(timeout=5.0)
+    assert seen[:1] == [True]
 
 
 def test_lingering_batches_stay_within_the_record_cap() -> None:

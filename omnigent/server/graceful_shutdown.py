@@ -48,9 +48,13 @@ class ShutdownSignalingServer(uvicorn.server.Server):
     async def shutdown(self, sockets: list[socket.socket] | None = None) -> None:
         import asyncio
 
+        from omnigent.debug_logging import end_debug_log_linger
         from omnigent.runtime import session_stream
         from omnigent.server import shutdown_state
 
+        # Rows logged from here on must not wait for a batch: uvicorn re-raises
+        # SIGTERM once shutdown ends, an exit that skips the debug-log drain.
+        end_debug_log_linger()
         # The runner tunnels close next; their disconnect handlers must
         # read that loss as ours, not as the runners dying.
         shutdown_state.mark_server_shutting_down()

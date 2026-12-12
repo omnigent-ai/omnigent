@@ -21,6 +21,7 @@ import atexit
 import contextlib
 import json
 import logging
+import math
 import os
 import queue
 import shlex
@@ -114,7 +115,8 @@ _BATCH_MAX_RECORDS = 100
 _FLUSH_INTERVAL_S = 2.0
 # After a batch's first row, wait up to this long for more rows before uploading,
 # so a steady trickle shares one POST instead of paying one per row. close() and
-# the shutdown drain never wait.
+# the shutdown drain never wait. An integration can choose another value at
+# runtime with set_debug_log_linger_provider().
 _BATCH_LINGER_S = 0.25
 _QUEUE_MAX_RECORDS = 10_000
 _TOKEN_REFRESH_SKEW_S = 300.0
@@ -967,6 +969,9 @@ _linger_ended = False
 _live_sinks: weakref.WeakSet[DebugLogHandler] = weakref.WeakSet()
 _live_sinks_lock = threading.Lock()
 
+# Set by set_debug_log_linger_provider(); called once per batch.
+_linger_provider: Callable[[], float] | None = None
+
 
 def _remaining(deadline: float | None) -> float | None:
     return None if deadline is None else deadline - time.monotonic()
@@ -1006,6 +1011,26 @@ def _linger_deadline(row: DebugLogRow, linger: float) -> float:
     return now + linger - min(max(age, 0.0), linger)
 
 
+def _batch_linger() -> float:
+    """Seconds a new batch may wait for more rows: the provider's, else the default.
+
+    No wait once end_debug_log_linger() has run. A provider that raises or returns
+    a non-finite value leaves the default in place; 0 or less means no wait.
+    """
+    if _linger_ended:
+        return 0.0
+    provider = _linger_provider
+    if provider is None:
+        return _BATCH_LINGER_S
+    try:
+        linger = float(provider())
+    except Exception:  # noqa: BLE001 — a broken provider must not change delivery
+        return _BATCH_LINGER_S
+    if not math.isfinite(linger):
+        return _BATCH_LINGER_S
+    return max(linger, 0.0)
+
+
 def _bounded_sleep(seconds: float, deadline: float | None) -> None:
     remaining = _remaining(deadline)
     time.sleep(seconds if remaining is None else max(0.0, min(seconds, remaining)))
@@ -1025,9 +1050,11 @@ class DebugLogHandler(logging.Handler):
         self._send = send
         self._closed = False
         self._terminal = False
-        self._start_worker()
+        # Registered before the worker starts, so end_debug_log_linger() can't
+        # miss a worker that is already waiting on a batch.
         with _live_sinks_lock:
             _live_sinks.add(self)
+        self._start_worker()
         atexit.register(self.shutdown)
 
     def _start_worker(self) -> None:
@@ -1097,9 +1124,9 @@ class DebugLogHandler(logging.Handler):
         try:
             while not self._stop.is_set():
                 try:
-                    # A process shutting down, or rows held for a token retry,
-                    # don't wait for more rows.
-                    linger = 0.0 if _linger_ended or self._has_held_rows() else _BATCH_LINGER_S
+                    # Rows held for a token retry don't wait for more rows; otherwise
+                    # the linger is chosen when the batch's first row arrives.
+                    linger = 0.0 if self._has_held_rows() else _batch_linger
                     batch = self._collect_batch(self._FLUSH_WAIT, linger)
                     if batch or self._has_held_rows():
                         self._send(batch)
@@ -1143,11 +1170,14 @@ class DebugLogHandler(logging.Handler):
         """
         return False
 
-    def _collect_batch(self, wait: float, linger: float = 0.0) -> list[DebugLogRow]:
+    def _collect_batch(
+        self, wait: float, linger: float | Callable[[], float] = 0.0
+    ) -> list[DebugLogRow]:
         """Take up to ``_BATCH_MAX_RECORDS`` rows, waiting up to *wait* for the first.
 
-        With *linger*, rows arriving within that many seconds of when the first
-        row was logged join the batch too (see :func:`_linger_deadline`). A
+        With *linger* (seconds, or a function returning them, called once when the
+        first row arrives), rows arriving within that many seconds of when the
+        first row was logged join the batch too (see :func:`_linger_deadline`). A
         wakeup from close() or end_debug_log_linger(), or a set drain deadline,
         ends the linger; rows already queued still join.
         """
@@ -1159,8 +1189,9 @@ class DebugLogHandler(logging.Handler):
         linger_until = None
         if first is not _CLOSE_WAKEUP:
             batch.append(first)
-            if linger > 0:
-                linger_until = _linger_deadline(first, linger)
+            seconds = linger() if callable(linger) else linger
+            if seconds > 0:
+                linger_until = _linger_deadline(first, seconds)
         while len(batch) < _BATCH_MAX_RECORDS:
             left = 0.0
             if linger_until is not None and self._drain_deadline is None:
@@ -1696,6 +1727,20 @@ def close_debug_log_sink(timeout: float = 5.0) -> None:
     sink = _active_sink
     if sink is not None:
         sink.shutdown(timeout=timeout)
+
+
+def set_debug_log_linger_provider(provider: Callable[[], float] | None) -> None:
+    """Let an integration choose the batching linger at runtime, e.g. from a live setting.
+
+    *provider* runs on the uploader thread once per batch, when its first row
+    arrives, and returns seconds; a value of 0 or less uploads each batch as soon
+    as its first row is queued. If it
+    raises or returns a non-finite value, the default (``_BATCH_LINGER_S``) applies.
+    ``None`` restores the default. Once :func:`end_debug_log_linger` has run, no
+    batch waits, whatever the provider returns.
+    """
+    global _linger_provider
+    _linger_provider = provider
 
 
 def end_debug_log_linger() -> None:
