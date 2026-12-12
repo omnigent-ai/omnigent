@@ -445,8 +445,8 @@ describe("when a refresh is done", () => {
   it("doesn't wait for readers nothing shows, such as a closed picker", async () => {
     const client = new QueryClient();
     mount(client, ["pr-page-github-info", SESSION, PR], async () => overviewOf("h1"));
-    // Cached, with no observer: read when a picker last opened.
-    client.setQueryData(["pr-page-github-reviewers", SESSION, PR], []);
+    // Cached, with no observer: read when its menu last opened.
+    client.setQueryData(["pr-page-github-merge-options", SESSION, PR], []);
     await settle();
     expect(await refreshPullRequest(client, TARGET, { deadlineMs: 2_000 })).toEqual({ kind: "ok" });
   });

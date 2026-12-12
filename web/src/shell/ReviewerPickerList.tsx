@@ -3,6 +3,7 @@
 
 import { useHostReviewerSearch } from "@/hooks/useHostReviewerSearch";
 import { type ReactNode, useMemo, useState } from "react";
+import { type QueryClient, useQueryClient } from "@tanstack/react-query";
 import { Loader2Icon } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
@@ -16,11 +17,12 @@ import {
 import {
   pullRequestReviewerKey,
   usePullRequestReviewCandidates,
+  type PullRequestInfo,
   type PullRequestReviewCandidate,
   type PullRequestReviewerTarget,
 } from "@/newPullRequestPage/hooks/usePullRequests";
 import { useRequestedReviewers } from "@/lib/requestedReviewers";
-import { parseCodeHostPullRequestUrl } from "@/lib/codeHosts";
+import { parseCodeHostPullRequestUrl, pullRequestLinkParts } from "@/lib/codeHosts";
 import {
   type Person,
   type PreparedPerson,
@@ -71,7 +73,10 @@ export interface ReviewerPickerNote {
 export interface ReviewerPeopleSource {
   /** The repository's users and teams that can be asked; teams by slug. */
   assignable: readonly PullRequestReviewCandidate[];
-  /** Who this user requested reviews from on this device, most recent first. */
+  /**
+   * Who this user requested reviews from on this device, most recent first, then who was asked
+   * on the same author's other PRs in this organization that this app has already read.
+   */
   requested: readonly Person[];
   /** Nothing has answered yet, so an empty list means "still reading". */
   pending: boolean;
@@ -84,6 +89,40 @@ function candidatesFailureNote(prUrl: string): string {
   return reviewCandidatesFailureNote(parseCodeHostPullRequestUrl(prUrl)?.repository ?? null);
 }
 
+/** How many reviewers the PRs already read add to the recent ones. */
+const MAX_SEEN_REVIEWERS = 10;
+
+/**
+ * Who was asked on other PRs by `prUrl`'s author in its organization, from the PR reads already
+ * cached, latest read first. Covers reviews asked elsewhere, such as by an agent; no new calls.
+ */
+export function reviewersSeenNear(queryClient: QueryClient, prUrl: string): Person[] {
+  const here = pullRequestLinkParts(prUrl);
+  if (!here) return [];
+  const organizationOf = (url: string) => {
+    const parts = pullRequestLinkParts(url);
+    return parts && `${parts.host}/${parts.repository.split("/")[0]}`.toLowerCase();
+  };
+  const organization = organizationOf(prUrl);
+  const reads = queryClient
+    .getQueryCache()
+    .findAll({ queryKey: ["pr-page-github-info"] })
+    .sort((left, right) => right.state.dataUpdatedAt - left.state.dataUpdatedAt)
+    .map((query) => (query.state.data as PullRequestInfo | undefined)?.pr)
+    .filter((pr) => pr?.url && organizationOf(pr.url) === organization);
+  const author = reads.find((pr) => pr?.url === prUrl)?.author?.toLowerCase();
+  if (!author) return [];
+  const seen = new Map<string, Person>();
+  for (const pr of reads) {
+    if (pr?.url === prUrl || pr?.author?.toLowerCase() !== author) continue;
+    for (const { login, kind } of pr.reviewers ?? []) {
+      if (kind === "user" && login.toLowerCase() === author) continue;
+      seen.set(pullRequestReviewerKey({ login, kind }), { login, kind, name: null });
+    }
+  }
+  return [...seen.values()].slice(0, MAX_SEEN_REVIEWERS);
+}
+
 /** The people `prUrl`'s picker offers, read while `open`. */
 export function useReviewerPeopleSource(
   conversationId: string,
@@ -94,7 +133,17 @@ export function useReviewerPeopleSource(
   const candidates = usePullRequestReviewCandidates(conversationId, prUrl, open);
   // The host searches for the typed text beyond the listed candidates.
   const hostSearch = useHostReviewerSearch(conversationId, prUrl, query, open);
-  const requested = useRequestedReviewers(prUrl);
+  const recent = useRequestedReviewers(prUrl);
+  const queryClient = useQueryClient();
+  // Read as the picker opens: the PRs read while it's open don't move its rows.
+  const seen = useMemo(
+    () => (open ? reviewersSeenNear(queryClient, prUrl) : []),
+    [open, queryClient, prUrl],
+  );
+  const requested = useMemo(
+    () => (seen.length > 0 ? [...recent, ...seen] : recent),
+    [recent, seen],
+  );
   const notes: ReviewerPickerNote[] = [];
   // The account the list was read as can't see the repository's teams: say whose list it is.
   if (candidates.data?.teams_unavailable) {
@@ -294,7 +343,11 @@ export function ReviewerPickerList({
   const leading = (person: Person) =>
     query.trim() === "" && checkedAtOpen.has(pullRequestReviewerKey(person));
   const requestedRows = ranked.map(({ person }) => person).filter(leading);
-  const rest = ranked.filter(({ person }) => !leading(person));
+  // Unfiltered, the people this user asked before come next, ahead of the repository's list.
+  const recent = ({ person, source }: PreparedPerson) =>
+    query.trim() === "" && source === "requested" && !leading(person);
+  const recentRows = ranked.filter(recent).map(({ person }) => person);
+  const rest = ranked.filter((entry) => !leading(entry.person) && !recent(entry));
   const users = rest.filter(({ person }) => person.kind === "user").map(({ person }) => person);
   const teams = rest.filter(({ person }) => person.kind === "team").map(({ person }) => person);
   const typedTarget = typed(query);
@@ -361,6 +414,11 @@ export function ReviewerPickerList({
                 {requestedRows.map((person) => item(person, true))}
               </CommandGroup>
             )}
+            {recentRows.length > 0 && (
+              <CommandGroup heading="Recent">
+                {recentRows.map((person) => item(person, true))}
+              </CommandGroup>
+            )}
             {users.length + unlistedUsers.length > 0 && (
               <CommandGroup heading="People" forceMount={unlistedUsers.length > 0}>
                 {users.map((person) => item(person))}
@@ -376,6 +434,14 @@ export function ReviewerPickerList({
           </>
         )}
       </CommandList>
+      {pending && people.length > 0 && query.trim() === "" && (
+        <p
+          role="status"
+          className="border-t border-border px-3 py-1.5 text-xs text-muted-foreground"
+        >
+          Loading the rest of the reviewers…
+        </p>
+      )}
       {summary && (
         <p
           aria-live="polite"

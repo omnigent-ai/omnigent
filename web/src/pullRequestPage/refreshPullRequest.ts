@@ -31,7 +31,6 @@ const SESSION_READS = [
   "pr-page-github-changed-files",
   "pr-page-github-pr-diff",
   "pr-page-github-merge-options",
-  "pr-page-github-reviewers",
 ] as const;
 type SessionRead = (typeof SESSION_READS)[number];
 
