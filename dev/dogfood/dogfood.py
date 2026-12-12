@@ -428,6 +428,8 @@ class Runner:
             cwd=cwd,
             env=dict(env) if env is not None else None,
             text=True,
+            # A stray non-UTF-8 byte from a build tool must not fail the step.
+            errors="replace",
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE if capture else subprocess.STDOUT,

@@ -632,6 +632,13 @@ def test_logs_are_private_and_hide_credentials_in_urls(tmp_path) -> None:
     runner.run([sys.executable, "-I", "-c", child])
     captured = runner.run([sys.executable, "-I", "-c", child], capture=True)
     assert "hunter3" in captured.stdout
+    # A byte that isn't UTF-8, streamed or on captured stderr, is logged rather than raised.
+    invalid = (
+        "import sys; sys.stdout.buffer.write(b'odd \\xff out\\n'); "
+        "sys.stderr.buffer.write(b'odd \\xff err\\n')"
+    )
+    runner.run([sys.executable, "-I", "-c", invalid])
+    runner.run([sys.executable, "-I", "-c", invalid], capture=True)
     log.flush()
 
     (path,) = config.logs.glob("update-*.log")
@@ -642,6 +649,7 @@ def test_logs_are_private_and_hide_credentials_in_urls(tmp_path) -> None:
     lines = text.splitlines()
     assert lines.count("warn https://***@mirror.example.com/b") == 2
     assert lines.count("fetch https://***@mirror.example.com/a") == 1
+    assert lines.count("odd \ufffd out") == 1 and lines.count("odd \ufffd err") == 2
 
 
 def test_a_rollback_that_fails_too_is_reported_as_such(system, tmp_path) -> None:
