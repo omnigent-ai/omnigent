@@ -10526,7 +10526,7 @@ def _note_forward_failure(event_type: str, result: _PostResult, session_id: str)
 async def _replay_dead_letters_before_resume(
     ap_client: httpx.AsyncClient,
     bridge_dir: Path,
-) -> None:
+) -> list[dict[str, object]]:
     """
     Re-POST proven-undelivered dead letters before rebuilding a resume rollout.
 
@@ -10541,8 +10541,12 @@ async def _replay_dead_letters_before_resume(
 
     :param ap_client: HTTP client for Omnigent event posts.
     :param bridge_dir: Native Codex bridge directory holding the dead-letter files.
-    :returns: None.
+    :returns: The delivered records' payloads (``item_type``, ``item_data``,
+        ``response_id``). Each is appended at the conversation's current end,
+        so callers paging newest-first can recognize these late members of
+        older response groups.
     """
+    delivered_payloads: list[dict[str, object]] = []
 
     async def _repost(record: dict[str, object]) -> RepostResult:
         session_id = record["session_id"]
@@ -10567,6 +10571,8 @@ async def _replay_dead_letters_before_resume(
                 http_status=None,
             )
         delivered = response.status_code < 400
+        if delivered:
+            delivered_payloads.append(payload)
         return RepostResult(
             delivered=delivered,
             delivered_ambiguous=False,
@@ -10584,6 +10590,7 @@ async def _replay_dead_letters_before_resume(
         )
     except Exception:  # replay must never block resume.
         _logger.warning("Codex dead-letter replay before resume failed", exc_info=True)
+    return delivered_payloads
 
 
 @dataclass(frozen=True)

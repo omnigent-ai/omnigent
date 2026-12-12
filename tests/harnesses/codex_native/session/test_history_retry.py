@@ -58,6 +58,59 @@ async def test_history_retries_only_the_failed_page(
     assert retry_sleeps == ([0.75] if failure == "transport" else [2.25])
 
 
+@pytest.mark.parametrize("failure", [503, "transport"])
+async def test_tail_fetch_retries_only_the_failed_descending_page(
+    retry_sleeps: list[float], failure: int | str
+) -> None:
+    """A failed newest-first page is retried at the same cursor, without duplicates."""
+    from tests.harnesses.codex_native.session._support import _resume_items_page
+
+    items = [
+        {"id": f"item_{i}", "type": "message", "response_id": f"codex_turn_{i // 4}"}
+        for i in range(1400)
+    ]
+    # The snapshot sits on the second descending page (399..0), so the fetch
+    # must complete that page to find its stop anchor.
+    items[300] = {
+        "id": "item_300",
+        "type": "compaction",
+        "response_id": "codex_turn_75",
+        "summary": "compacted",
+        "compacted_messages": [{"type": "message", "role": "user", "content": []}],
+    }
+    requests: list[httpx.Request] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        served = _resume_items_page(items, dict(request.url.params))
+        # The second descending page (cursor item_400) fails once, then the
+        # retry is served at the same cursor.
+        if len(requests) == 2:
+            if failure == "transport":
+                raise httpx.ReadError("connection dropped", request=request)
+            assert isinstance(failure, int)
+            return httpx.Response(failure, headers={"Retry-After": "2"})
+        return httpx.Response(200, json=served)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handle), base_url="http://test"
+    ) as client:
+        fetched = await codex_native._fetch_all_session_items_for_codex_resume(
+            client, "conv_codex", stop_after_latest_compaction=True
+        )
+
+    assert [item["id"] for item in fetched] == [f"item_{i}" for i in range(1400)]
+    cursors = [r.url.params.get("after") for r in requests]
+    assert cursors == [None, "item_400", "item_400"]
+    assert all(
+        r.url.path == "/v1/sessions/conv_codex/items"
+        and r.url.params.get("order") == "desc"
+        and r.url.params.get("limit") == "1000"
+        for r in requests
+    )
+    assert retry_sleeps == ([0.75] if failure == "transport" else [2.25])
+
+
 async def test_transport_exhaustion_preserves_the_last_cause(retry_sleeps: list[float]) -> None:
     calls = 0
 

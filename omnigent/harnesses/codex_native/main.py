@@ -15,7 +15,7 @@ import subprocess
 import time
 import uuid
 from collections import Counter
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -1975,7 +1975,11 @@ async def _ensure_local_codex_resume_rollout(
     keeps the server transcript authoritative when a previous local rollout
     has diverged. Before fetching that transcript, we best-effort replay any
     proven-undelivered dead letters so successful recovery is reflected in the
-    same snapshot. If server history is temporarily unavailable, a valid local
+    same snapshot. The fetch pages newest-first and stops once the window
+    holds the compaction snapshot the rollout builder keeps and every tool
+    output stored after it can be paired with its call, so a long compacted
+    session does not page history the rebuilt rollout discards. If server
+    history is temporarily unavailable, a valid local
     rollout remains a best-effort fallback. A successful server fetch wins even
     when its committed history is empty or shorter than the local file;
     local-only records are intentionally discarded.
@@ -2012,9 +2016,14 @@ async def _ensure_local_codex_resume_rollout(
             f"Cannot resume Codex session {session_id!r}: persisted thread id "
             f"{external_session_id!r} is not a safe Codex rollout id."
         )
-    await _replay_dead_letters_before_resume(client, codex_home.parent)
+    replayed_payloads = await _replay_dead_letters_before_resume(client, codex_home.parent)
     try:
-        items = await _fetch_all_session_items_for_codex_resume(client, session_id)
+        items = await _fetch_all_session_items_for_codex_resume(
+            client,
+            session_id,
+            stop_after_latest_compaction=True,
+            replayed_payloads=replayed_payloads,
+        )
     except _CodexResumeHistoryUnavailableError:
         existing = _find_codex_rollout(codex_home, external_session_id)
         if existing is not None and _is_resumable_codex_rollout(
@@ -2155,15 +2164,207 @@ async def _codex_history_retry_sleep(delay: float) -> None:
     await asyncio.sleep(delay)
 
 
+def _is_rollout_resetting_compaction_item(item: _JsonObject) -> bool:
+    """
+    Whether a compaction item resets the rebuilt rollout's prior records.
+
+    Rollout synthesis replaces every record before a compaction that carries
+    a non-empty ``compacted_messages`` snapshot. A compaction without one is
+    informational and must not bound a history read, matching the builder.
+
+    :param item: Flat API item dict, e.g.
+        ``{"type": "compaction", "compacted_messages": [...]}``.
+    :returns: ``True`` when the item resets the rollout baseline.
+    """
+    compacted = item.get("compacted_messages")
+    return item.get("type") == "compaction" and isinstance(compacted, list) and bool(compacted)
+
+
+def _codex_tail_window_anchor(
+    items: Sequence[_JsonObject],
+) -> tuple[int, _JsonObject, frozenset[str]]:
+    """
+    Return the newest compaction in *items* that the rollout builder keeps.
+
+    The builder drops items of interrupted response groups before it processes
+    compactions, so a snapshot whose response id is marked interrupted never
+    becomes the baseline. Such a snapshot must not bound a tail read either:
+    the anchor is the newest snapshot the builder would actually apply.
+
+    :param items: Flat API item dicts in fetch order (newest first).
+    :returns: ``(index, item, interrupted_ids)`` — the index and item of the
+        newest builder-kept snapshot compaction in *items* plus the response
+        ids marked interrupted within the window; ``index`` is ``-1`` when the
+        window holds no builder-kept snapshot.
+    """
+    interrupted = frozenset(
+        response_id
+        for response_id in (
+            _session_item_response_id(item)
+            for item in items
+            if _is_interrupted_assistant_session_item(item)
+        )
+        if response_id is not None
+    )
+    for index, item in enumerate(items):
+        if _is_rollout_resetting_compaction_item(item):
+            response_id = _session_item_response_id(item)
+            if response_id is not None and response_id in interrupted:
+                continue
+            return index, item, interrupted
+    return -1, {}, interrupted
+
+
+def _replayed_payload_fingerprints(
+    payloads: Sequence[_JsonObject],
+) -> dict[str, list[dict[str, object]]]:
+    """
+    Group dead-letter replay payloads by response id for copy recognition.
+
+    Each replayed record is appended at the conversation's current end, so
+    its ``item_data`` reappears as a late member of an older response group.
+    Matching the appended item against the payload's fields identifies which
+    window items are those late copies.
+
+    :param payloads: Delivered dead-letter payloads, each with ``item_type``,
+        ``item_data`` and ``response_id`` keys.
+    :returns: Response id -> list of ``item_data`` dicts for that group.
+    """
+    by_response: dict[str, list[dict[str, object]]] = {}
+    for payload in payloads:
+        if not isinstance(payload, dict):
+            continue
+        response_id = payload.get("response_id")
+        item_data = payload.get("item_data")
+        if not isinstance(response_id, str) or not isinstance(item_data, dict):
+            continue
+        by_response.setdefault(response_id, []).append(item_data)
+    return by_response
+
+
+def _item_is_replayed_copy(
+    item: _JsonObject, replayed_by_response: Mapping[str, list[dict[str, object]]]
+) -> bool:
+    """
+    Whether *item* matches a dead-letter payload replayed into this session.
+
+    :param item: Flat API item dict from the items endpoint.
+    :param replayed_by_response: Response id -> ``item_data`` payloads, as
+        returned by :func:`_replayed_payload_fingerprints`.
+    :returns: ``True`` when the item's own fields equal a replayed payload.
+    """
+    response_id = item.get("response_id")
+    if not isinstance(response_id, str):
+        return False
+    for item_data in replayed_by_response.get(response_id, ()):
+        if all(item.get(key) == value for key, value in item_data.items()):
+            return True
+    return False
+
+
+def _codex_tail_window_is_self_contained(
+    items: Sequence[_JsonObject],
+    replayed_by_response: Mapping[str, list[dict[str, object]]] | None = None,
+) -> bool:
+    """
+    Whether older pages cannot change the rollout rebuilt from *items*.
+
+    The window is self-contained when all of the following hold:
+
+    - it contains a builder-kept snapshot compaction (one whose response
+      group is not marked interrupted);
+    - every function_call_output stored after that compaction has its
+      original function_call item in the window — synthesis pairs the output,
+      moves it back to its call's exchange and sorts parallel outputs into
+      call order against the original item, so a call that exists only inside
+      the snapshot cannot provide that ordering;
+    - the interruption state of every retained response group is visible:
+      either the group's interrupted marker is in the window, or the window
+      holds one of the group's original items (the marker, when it exists, is
+      written after those items, so it lies inside the window's suffix). A
+      group present only through a dead-letter copy replayed at the end has
+      its original items below the window, so older pages are read until one
+      of them (or the marker) appears.
+
+    Older pages are read until all three hold, so a fetch that stops
+    rebuilds the same rollout as a full read.
+
+    :param items: Flat API item dicts in fetch order (newest first).
+    :param replayed_by_response: Response id -> ``item_data`` payloads of
+        dead letters replayed into this session just before the fetch, as
+        returned by :func:`_replayed_payload_fingerprints`. ``None`` when the
+        resume replayed nothing.
+    :returns: ``True`` when the window is sufficient for rollout synthesis.
+    """
+    replayed = replayed_by_response or {}
+    anchor_index, _anchor, interrupted = _codex_tail_window_anchor(items)
+    if anchor_index < 0:
+        return False
+    known_calls = {
+        item.get("call_id")
+        for item in items
+        if item.get("type") == "function_call" and isinstance(item.get("call_id"), str)
+    }
+    for item in items[:anchor_index]:
+        call_id = item.get("call_id")
+        if (
+            item.get("type") == "function_call_output"
+            and isinstance(call_id, str)
+            and call_id
+            and call_id not in known_calls
+        ):
+            return False
+    replayed_groups = set(replayed)
+    if replayed_groups:
+        for item in items[:anchor_index]:
+            response_id = item.get("response_id")
+            if (
+                not isinstance(response_id, str)
+                or response_id in interrupted
+                or response_id not in replayed_groups
+                or not _item_is_replayed_copy(item, replayed)
+            ):
+                continue
+            has_original = any(
+                window_item.get("response_id") == response_id
+                and not _item_is_replayed_copy(window_item, replayed)
+                for window_item in items
+            )
+            if not has_original:
+                return False
+    return True
+
+
 async def _fetch_all_session_items_for_codex_resume(
     client: httpx.AsyncClient,
     session_id: str,
+    *,
+    stop_after_latest_compaction: bool = False,
+    replayed_payloads: Sequence[_JsonObject] | None = None,
 ) -> list[_JsonObject]:
     """
     Fetch committed Omnigent session items in chronological order.
 
     :param client: HTTP client pointed at the Omnigent server.
     :param session_id: Omnigent conversation id, e.g. ``"conv_abc123"``.
+    :param stop_after_latest_compaction: Page newest-first and stop once the
+        window holds a builder-kept compaction snapshot, every tool output
+        stored after it can be paired with its call, and the interruption
+        state of every retained response group is visible. Rollout synthesis
+        drops every record before that compaction — its ``compacted_messages``
+        becomes the context baseline — so on a long compacted session a
+        chronological fetch pages history the rebuilt rollout never uses
+        while cold resume waits. Older pages are read only while a
+        post-snapshot output's call is still missing, the newest snapshot
+        belongs to an interrupted group the builder would drop, or a
+        response group is present only through a dead-letter copy replayed
+        just before this fetch, so a fetch that stops rebuilds the same
+        rollout as a full read. Without a usable compaction the whole history
+        is read, newest page first.
+    :param replayed_payloads: Delivered dead-letter payloads from the replay
+        that ran immediately before this fetch (see
+        :func:`_replay_dead_letters_before_resume`), used to recognize late
+        members of older response groups. ``None`` when nothing was replayed.
     :returns: Flat API item dicts from
         ``GET /v1/sessions/{id}/items``.
     :raises _CodexResumeHistoryUnavailableError: If transport or server errors,
@@ -2174,7 +2375,10 @@ async def _fetch_all_session_items_for_codex_resume(
     items: list[_JsonObject] = []
     after: str | None = None
     while True:
-        params: dict[str, str | int] = {"limit": 1000, "order": "asc"}
+        params: dict[str, str | int] = {
+            "limit": 1000,
+            "order": "desc" if stop_after_latest_compaction else "asc",
+        }
         if after is not None:
             params["after"] = after
         resp: httpx.Response | None = None
@@ -2240,7 +2444,14 @@ async def _fetch_all_session_items_for_codex_resume(
                     f"item at index {index}."
                 )
             items.append(item)
+        if stop_after_latest_compaction and _codex_tail_window_is_self_contained(
+            items, _replayed_payload_fingerprints(replayed_payloads or ())
+        ):
+            items.reverse()
+            return items
         if not payload.get("has_more"):
+            if stop_after_latest_compaction:
+                items.reverse()
             return items
         last_id = payload.get("last_id")
         if not isinstance(last_id, str) or not last_id:

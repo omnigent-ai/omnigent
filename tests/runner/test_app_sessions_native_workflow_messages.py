@@ -2132,12 +2132,12 @@ async def test_history_load_paginates_beyond_100_items() -> None:
     """_load_history_as_input must paginate when history exceeds one page.
 
     Breakage this catches: if the history loader fetches only one page
-    (limit=100) and doesn't follow has_more, conversations with >100
+    (limit=1000) and doesn't follow has_more, conversations with >1000
     items would silently lose early history.
     """
     import asyncio as _aio
 
-    # 150 items — requires 2 pages at limit=100.
+    # 1500 items — requires 2 pages at limit=1000.
     history = [
         {
             "id": f"item_{i}",
@@ -2145,7 +2145,7 @@ async def test_history_load_paginates_beyond_100_items() -> None:
             "role": "user" if i % 2 == 0 else "assistant",
             "content": [{"type": "input_text", "text": f"msg {i}"}],
         }
-        for i in range(150)
+        for i in range(1500)
     ]
     # Last item is assistant (i=149, odd) so no recovery turn —
     # we're testing pagination, not recovery.
@@ -2196,27 +2196,32 @@ async def test_history_load_paginates_beyond_100_items() -> None:
         await _aio.sleep(0.5)
 
     # The server_client should have been called multiple times
-    # (pagination). 2 pages for 150 items at limit=100.
+    # (pagination). 2 pages for 1500 items at limit=1000.
     # get_calls[0] has no after cursor (first page).
-    # get_calls[1] has after=item_99 (second page).
+    # get_calls[1] has after=item_999 (second page).
     assert len(server_client.get_calls) >= 2, (
         f"Expected at least 2 GET calls (pagination), "
         f"got {len(server_client.get_calls)}. "
         f"1 = pagination broken, loader only fetched first page."
     )
+    items_calls = [call for call in server_client.get_calls if "limit" in call]
+    assert items_calls[0].get("after") is None
+    assert any(call.get("after") == "item_999" for call in items_calls), (
+        f"No second page cursor in {items_calls!r}"
+    )
     # The harness received the turn with all history in content.
     assert len(hc.posted_bodies) >= 1
     body_content = hc.posted_bodies[0].get("content", [])
-    # Must have at least 150 items from the server (the paginated
-    # history) plus the new user message. If only 100, pagination
+    # Must have at least 1500 items from the server (the paginated
+    # history) plus the new user message. If only 1000, pagination
     # stopped at the first page.
-    assert len(body_content) > 100, (
-        f"Expected >100 history items (all 150 paginated + new "
-        f"user msg), got {len(body_content)}. If <=100, pagination "
+    assert len(body_content) > 1000, (
+        f"Expected >1000 history items (all 1500 paginated + new "
+        f"user msg), got {len(body_content)}. If <=1000, pagination "
         f"broke and only one page was loaded."
     )
-    assert len(body_content) >= 151, (
-        f"Expected at least 151 items (150 server + 1 new), "
+    assert len(body_content) >= 1501, (
+        f"Expected at least 1501 items (1500 server + 1 new), "
         f"got {len(body_content)}. Some server items were dropped."
     )
 

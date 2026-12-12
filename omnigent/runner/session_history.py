@@ -121,7 +121,7 @@ def build_session_history(
         after_cursor: str | None = None
         while True:
             params: dict[str, str] = {
-                "limit": "100",
+                "limit": "1000",
                 "order": "asc",
             }
             if after_cursor is not None:

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -373,3 +373,31 @@ def _write_source_rollout(*, codex_home: Path, thread_id: str, source_cwd: str) 
         for record in records:
             handle.write(json.dumps(record) + "\n")
     return rollout
+
+
+def _resume_items_page(
+    items: Sequence[Mapping[str, Any]], params: Mapping[str, str]
+) -> dict[str, Any]:
+    """
+    Serve one page of session items like ``GET /v1/sessions/{id}/items``.
+
+    :param items: Items in ascending (chronological) order, each with an
+        ``"id"``.
+    :param params: Items query params — ``order`` (``"asc"`` by default,
+        ``"desc"`` reverses), ``after`` (an item id; the page starts after it
+        in sort order) and ``limit`` (default ``"100"``) are honored.
+    :returns: Response body with ``data``, ``first_id``, ``last_id`` and
+        ``has_more``, matching the real endpoint's cursor contract.
+    """
+    ordered = list(reversed(items)) if params.get("order") == "desc" else list(items)
+    start = 0
+    if after := params.get("after"):
+        start = [item["id"] for item in ordered].index(after) + 1
+    limit = int(params.get("limit", "100"))
+    page = ordered[start : start + limit]
+    return {
+        "data": page,
+        "first_id": page[0]["id"] if page else None,
+        "last_id": page[-1]["id"] if page else None,
+        "has_more": start + limit < len(ordered),
+    }
