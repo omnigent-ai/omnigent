@@ -86,7 +86,7 @@ def test_input_policy_deny_persists_item_readable_from_items_api(
         reason=reason,
     )
 
-    async def _eval(_ctx: Any) -> PolicyResult:
+    async def _eval(_ctx: Any, **_kwargs: object) -> PolicyResult:
         if evaluation_error:
             raise RuntimeError(private_message)
         return deny_result
