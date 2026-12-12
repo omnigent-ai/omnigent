@@ -911,14 +911,14 @@ async def test_a_link_paused_and_resumed_before_its_first_fire_still_starts(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("evidence", ["reply", "finished_run"])
+@pytest.mark.parametrize("evidence", ["reply", "tool_call"])
 async def test_a_marker_left_after_the_bind_never_discards_a_used_session(
     make: Any,  # noqa: F811
     monkeypatch: pytest.MonkeyPatch,
     evidence: str,
 ) -> None:
     """A watcher that ran keeps its session and transcript once its host is detached."""
-    from omnigent.entities import MessageData, NewConversationItem
+    from omnigent.entities import FunctionCallData, MessageData, NewConversationItem
     from omnigent.server.routes import sessions
     from tests.server.test_factory_beta_slack_link import _fire
 
@@ -951,26 +951,26 @@ async def test_a_marker_left_after_the_bind_never_discards_a_used_session(
         agent="manager",
         content=[{"type": "output_text", "text": "CHECKED_THROUGH: 2026-12-12T10:00:00Z"}],
     )
-    if evidence == "reply":
-        conversations.append(
-            session_id, [NewConversationItem(type="message", response_id="turn", data=reply)]
-        )
-    # The first start's run has ended: with its turn, or force-failed with only a reply kept.
+    # The first turn got as far as a reply, or only as far as a tool call, then failed.
+    call = FunctionCallData(
+        agent="manager", name="sys_session_message", arguments="{}", call_id="c"
+    )
+    item = (
+        NewConversationItem(type="message", response_id="turn", data=reply)
+        if evidence == "reply"
+        else NewConversationItem(type="function_call", response_id="turn", data=call)
+    )
+    conversations.append(session_id, [item])
     for run in tasks.list_runs(task.id)[0]:
         if run.status in ("starting", "running"):
-            tasks.update_run(
-                run.id,
-                status="succeeded" if evidence == "finished_run" else "failed",
-                finished_at=int(time.time()),
-            )
+            tasks.update_run(run.id, status="failed", finished_at=int(time.time()))
     bound = conversations.get_conversation(session_id)
     conversations.clear_host_binding(session_id, expected_host_id=bound.host_id)
     await _fire(app, tasks.get(task.id))
     assert tasks.get(task.id).session_id == session_id
     assert conversations.get_conversation(session_id) is not None
-    if evidence == "reply":
-        kept = conversations.list_items(session_id, limit=10, order="desc", type="message").data
-        assert any(item.data.role == "assistant" for item in kept)
+    # Its transcript is kept, including the first turn's reply or tool call.
+    assert item.type in [kept.type for kept in conversations.list_items(session_id).data]
     # A continuing run never carries the Repair record, even while the marker remains.
     conversations.set_host_id(session_id, bound.host_id, workspace="/home/u")
     prompts: list[str] = []
