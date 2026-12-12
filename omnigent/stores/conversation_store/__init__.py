@@ -1537,12 +1537,17 @@ class ConversationStore(ABC):
         expected_runner: Conversation,
         expected_identity: tuple[str, str] | None = None,
         stopped_by: str | None = None,
+        idle_before: int | None = None,
+        keep_if_labelled: tuple[str, ...] = (),
     ) -> Conversation | None:
         """Archive only while the observed runner/host binding still matches.
 
         The comparison and archive commit share the runner-binding lock. Return
         None on a changed or missing session; callers must not schedule teardown
-        then. A matching already archived session is an idempotent success.
+        then. A matching already archived session is an idempotent success,
+        unless *idle_before* is given: then only a session not yet archived whose
+        ``updated_at`` is at or before that epoch second is archived. A session
+        carrying any *keep_if_labelled* key when the archive commits is kept.
         Stores supporting conditional role Stop must implement this operation,
         including the ordinary archive labels.
         """
@@ -1930,8 +1935,13 @@ class ConversationStore(ABC):
         """Return family members in stable creation order, including archived members."""
         raise NotImplementedError
 
-    def get_session_families(self, family_ids: list[str]) -> dict[str, list[Conversation]]:
-        """Batch-load bounded families in stable creation order, including archived members."""
+    def get_session_families(
+        self, family_ids: list[str], *, label_keys: tuple[str, ...] | None = None
+    ) -> dict[str, list[Conversation]]:
+        """Batch-load bounded families in stable creation order, including archived members.
+
+        :param label_keys: Exact label keys to hydrate; ``None`` loads all labels.
+        """
         raise NotImplementedError
 
     def set_family_pin(self, session_id: str, value: str, *, user_id: str | None) -> None:

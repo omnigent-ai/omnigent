@@ -56,6 +56,7 @@ import { ComposerAgentIcon } from "@/components/ComposerAgentIcon";
 import { ComposerHarnessTrigger } from "@/components/composer/ComposerControls";
 import { PickerSectionHeader } from "@/components/composer/HarnessMenuRow";
 import { AutomationOverlapField } from "@/components/scheduled/AutomationOverlapField";
+import { AutomationIdleArchiveField } from "@/components/scheduled/AutomationIdleArchiveField";
 import { AutomationRetryField } from "@/components/scheduled/AutomationRetryField";
 import {
   TriggerTemplateFields,
@@ -358,6 +359,7 @@ function ScheduledTaskDialogContent({
   const notificationsSupported = info !== "loading" && info.scheduled_task_notifications === true;
   const sessionModesSupported = info !== "loading" && info.scheduled_task_session_modes === true;
   const retriesSupported = info !== "loading" && info.scheduled_task_retries === true;
+  const idleArchiveShown = info !== "loading" && info.scheduled_task_idle_archive === true;
   const overlapModes = OVERLAP_MODES.filter(
     (mode) => info !== "loading" && info.scheduled_task_overlap_modes?.includes(mode),
   );
@@ -600,6 +602,7 @@ function ScheduledTaskDialogContent({
   const [notifications, setNotifications] = useState(true);
   const [maxRetries, setMaxRetries] = useState(DEFAULT_SCHEDULED_TASK_RETRIES);
   const [overlapMode, setOverlapMode] = useState<ScheduledTaskOverlapMode>("allow");
+  const [idleArchiveMinutes, setIdleArchiveMinutes] = useState<number | null>(null);
   // When on, each fire runs in a FRESH managed sandbox (execution_target =
   // "managed_sandbox") instead of a connected host. Catalog-backed providers
   // offer repository selection instead of browsing a connected host.
@@ -733,6 +736,7 @@ function ScheduledTaskDialogContent({
       setCostLimit(editingTask?.maxCostUsd == null ? "" : String(editingTask.maxCostUsd));
       setMaxRetries(editingTask ? (editingTask.maxRetries ?? 0) : DEFAULT_SCHEDULED_TASK_RETRIES);
       setOverlapMode(editingTask?.overlapMode ?? "allow");
+      setIdleArchiveMinutes(editingTask?.idleArchiveMinutes ?? null);
       if (editingTask) {
         const parsedSchedule = savedSchedule;
         setName(editingTask.name);
@@ -1889,6 +1893,9 @@ function ScheduledTaskDialogContent({
         ...(overlapShown && overlapMode !== (editingTask?.overlapMode ?? "allow")
           ? { overlapMode }
           : {}),
+        ...(idleArchiveShown && idleArchiveMinutes !== (editingTask?.idleArchiveMinutes ?? null)
+          ? { idleArchiveMinutes }
+          : {}),
         ...(executionTargetChanged ? { executionTarget } : {}),
         ...(worktreesSupported && baseBranch !== (editingTask?.baseBranch ?? null)
           ? { baseBranch }
@@ -2778,6 +2785,14 @@ function ScheduledTaskDialogContent({
                               overlapMode={overlapMode}
                               modes={overlapModes}
                               onChange={setOverlapMode}
+                              triggerClassName={AUTOMATION_ADVANCED_CONTROL_TRIGGER_CLASS_NAME}
+                            />
+                          )}
+
+                          {idleArchiveShown && (
+                            <AutomationIdleArchiveField
+                              minutes={idleArchiveMinutes}
+                              onMinutesChange={setIdleArchiveMinutes}
                               triggerClassName={AUTOMATION_ADVANCED_CONTROL_TRIGGER_CLASS_NAME}
                             />
                           )}

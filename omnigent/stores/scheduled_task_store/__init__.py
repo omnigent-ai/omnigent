@@ -152,6 +152,7 @@ class ScheduledTaskStore(ABC):
         notifications: bool = True,
         max_retries: int = 0,
         overlap_mode: str = "allow",
+        idle_archive_minutes: int | None = None,
         session_mode: str = "new",
         session_id: str | None = None,
         source_session_id: str | None = None,
@@ -193,6 +194,9 @@ class ScheduledTaskStore(ABC):
         :param overlap_mode: What a due occurrence does while the previous run
             is still going: ``"allow"`` starts it anyway, ``"skip"`` skips it, and
             ``"queue"`` starts it once the previous run finishes (at most one waits).
+        :param idle_archive_minutes: How long a session the task's runs started
+            may go without activity before the task's next run archives it;
+            ``None`` never archives.
         :param session_mode: ``"new"`` (default) starts a new session per
             firing; ``"continue"`` sends each firing's prompt into one session.
         :param session_id: The existing session a ``"continue"`` task sends
@@ -349,6 +353,7 @@ class ScheduledTaskStore(ABC):
         notifications: bool | None = None,
         max_retries: int | None = None,
         overlap_mode: str | None = None,
+        idle_archive_minutes: int | None = _UNSET,
         session_mode: str | None = None,
         session_id: str | None = _UNSET,
         workflow_id: str | None = _UNSET,
@@ -368,8 +373,9 @@ class ScheduledTaskStore(ABC):
 
         Most parameters use ``None`` to mean "leave unchanged". For the per-task overrides
         (``model_override``, ``reasoning_effort``, ``permission_mode``), ``base_branch``,
-        ``host_id``, ``project_id``, ``max_cost_usd``, ``session_id``, ``workflow_id``, and
-        ``last_run_conversation_id``, the sentinel default means "not provided / leave unchanged";
+        ``host_id``, ``project_id``, ``max_cost_usd``, ``idle_archive_minutes``, ``session_id``,
+        ``workflow_id``, and ``last_run_conversation_id``, the sentinel default means
+        "not provided / leave unchanged";
         passing ``None`` explicitly sets the column to NULL — so resetting an override to the agent
         default actually clears it (e.g. turning a set ``bypassPermissions`` back off), and
         clearing a host binding or nulling out a deleted last-run conversation.

@@ -122,6 +122,7 @@ def _build_app(
     retries: bool = False,
     overlap: bool = False,
     queue: bool = False,
+    idle_archive: bool = False,
     timers: bool = False,
     loops: bool = False,
     local_single_user: bool = False,
@@ -158,6 +159,7 @@ def _build_app(
                     + (",automation_retries" if retries else "")
                     + (",automation_overlap_mode" if overlap else "")
                     + (",automation_overlap_queue" if queue else "")
+                    + (",automation_idle_archive" if idle_archive else "")
                     + (",session_timers" if timers else "")
                     + (",session_loops" if loops else "")
                     + (",workflows" if workflows else ",-workflows")
@@ -177,12 +179,12 @@ def _build_app(
 def auth_app(
     runtime_init: None, db_uri: str, tmp_path: Path, request: pytest.FixtureRequest
 ) -> FastAPI:
-    # ``True`` turns on the database scheduler, with timers; ``"one_time"`` also
-    # enables one-time automations on it; ``"one_time_without_dispatch"`` enables
-    # only that release feature, which needs the database scheduler to take effect.
-    # ``"retries"`` and ``"retries_without_dispatch"`` do the same for retries, and
-    # ``"overlap"`` and ``"overlap_without_dispatch"`` for overlap modes. ``"queue"``
-    # adds queuing to them, and ``"queue_without_overlap"`` enables only its feature.
+    """An app whose ``request.param`` picks the scheduler features to turn on.
+
+    ``True`` turns on the database scheduler with timers. A feature name such as
+    ``"retries"`` also enables it on that scheduler, and ``"queue"`` adds overlap.
+    A ``*_without_dispatch`` value enables only the release feature.
+    """
     param = getattr(request, "param", False)
     app = _build_app(
         db_uri,
@@ -196,11 +198,13 @@ def auth_app(
             "retries_and_overlap",
             "queue",
             "queue_without_overlap",
+            "idle_archive",
         ),
         one_time=param in ("one_time", "one_time_without_dispatch"),
         retries=param in ("retries", "retries_without_dispatch", "retries_and_overlap"),
         overlap=param in ("overlap", "overlap_without_dispatch", "retries_and_overlap", "queue"),
         queue=param in ("queue", "queue_without_overlap"),
+        idle_archive=param == "idle_archive",
         timers=param in (True, "one_time"),
         loops=param in (True, "one_time"),
     )
@@ -9539,12 +9543,15 @@ async def test_clone_copies_no_setting_whose_release_feature_is_off(
         await auth_client.post("/v1/scheduled-tasks", json=_create_body(), headers=_headers())
     ).json()
     # Saved while the features were on.
-    SqlAlchemyScheduledTaskStore(db_uri).update(created["id"], max_retries=2, overlap_mode="skip")
+    SqlAlchemyScheduledTaskStore(db_uri).update(
+        created["id"], max_retries=2, overlap_mode="skip", idle_archive_minutes=30
+    )
 
     resp = await auth_client.post(f"/v1/scheduled-tasks/{created['id']}/clone", headers=_headers())
 
     assert resp.status_code == 200, resp.text
-    assert (resp.json()["max_retries"], resp.json()["overlap_mode"]) == (0, "allow")
+    settings = ("max_retries", "overlap_mode", "idle_archive_minutes")
+    assert tuple(resp.json()[name] for name in settings) == (0, "allow", None)
 
 
 @pytest.mark.parametrize("auth_app", ["retries"], indirect=True)
@@ -9661,6 +9668,58 @@ async def test_an_overlap_mode_needs_the_database_scheduler_and_its_release_feat
     assert created.json()["overlap_mode"] == mode
     assert patched.status_code == 200, patched.text
     assert patched.json()["overlap_mode"] == mode
+
+
+@pytest.mark.parametrize(
+    ("auth_app", "enabled"),
+    [(True, False), ("idle_archive", True)],
+    indirect=["auth_app"],
+    ids=["no_release_feature", "enabled"],
+)
+async def test_idle_archive_minutes_needs_its_release_feature(
+    auth_client: httpx.AsyncClient, enabled: bool
+) -> None:
+    info = (await auth_client.get("/v1/info", headers=_headers())).json()
+    assert info["scheduled_task_idle_archive"] is enabled
+
+    defaults = (
+        await auth_client.post("/v1/scheduled-tasks", json=_create_body(), headers=_headers())
+    ).json()
+    assert defaults["idle_archive_minutes"] is None
+    url = f"/v1/scheduled-tasks/{defaults['id']}"
+    for out_of_range in (4, 43201):
+        rejected = await auth_client.patch(
+            url, json={"idle_archive_minutes": out_of_range}, headers=_headers()
+        )
+        assert rejected.status_code == 422, rejected.text
+    created = await auth_client.post(
+        "/v1/scheduled-tasks", json=_create_body(idle_archive_minutes=30), headers=_headers()
+    )
+    patched = await auth_client.patch(url, json={"idle_archive_minutes": 60}, headers=_headers())
+
+    if not enabled:
+        assert created.status_code == 400, created.text
+        assert patched.status_code == 400, patched.text
+        assert "idle_archive_minutes needs automation idle archiving" in created.text
+        # Turning it off is never refused.
+        cleared = await auth_client.patch(
+            url, json={"idle_archive_minutes": None}, headers=_headers()
+        )
+        assert cleared.status_code == 200, cleared.text
+        return
+    assert created.status_code == 200, created.text
+    assert created.json()["idle_archive_minutes"] == 30
+    assert patched.status_code == 200, patched.text
+    assert patched.json()["idle_archive_minutes"] == 60
+    # An update that leaves it out keeps it; null turns it off.
+    renamed = await auth_client.patch(url, json={"name": "renamed"}, headers=_headers())
+    assert renamed.json()["idle_archive_minutes"] == 60
+    cloned = await auth_client.post(f"{url}/clone", headers=_headers())
+    assert cloned.json()["idle_archive_minutes"] == 60
+    cleared = await auth_client.patch(url, json={"idle_archive_minutes": None}, headers=_headers())
+    assert cleared.json()["idle_archive_minutes"] is None
+    fetched = (await auth_client.get(url, headers=_headers())).json()
+    assert fetched["idle_archive_minutes"] is None
 
 
 @pytest.mark.parametrize("auth_app", ["overlap"], indirect=True)

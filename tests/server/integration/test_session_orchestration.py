@@ -35,7 +35,7 @@ from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissi
 from omnigent.tools.builtins.session_message import SESSION_MESSAGE_MAX_CHARS
 from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, CLOSED_LABEL_VALUE
 from tests.debug_log_helpers import capture_debug_rows
-from tests.server.integration.conversation_helpers import set_created_at
+from tests.server.integration.conversation_helpers import set_created_at, set_updated_at
 from tests.server.integration.test_managed_startup_inputs import auth_app as auth_app
 from tests.server.integration.test_managed_startup_inputs import (
     startup_permissions as startup_permissions,
@@ -2073,6 +2073,59 @@ async def test_launches_from_a_run_tree_are_shared_with_the_automation_grantees(
     assert conversations.get_conversation(worker.id).labels[SCHEDULED_TASK_LAUNCH_LABEL_KEY] == (
         task.id
     )
+
+
+async def test_an_automation_run_archives_the_idle_sessions_its_runs_launched(
+    auth_client, auth_app, peers, db_uri, monkeypatch
+):
+    from omnigent.server.scheduled.idle_archive import archive_idle_launched_sessions
+
+    source, _target, _captured = peers
+    task = _shared_automation(auth_app, db_uri, monkeypatch, source["agent_id"], ["bob"])
+    _as_run_session(db_uri, source["id"], task, ["bob"])
+    schedules = auth_app.state.scheduled_task_store
+    schedules.create_run(uuid4().hex, task.id, "succeeded", 0, conversation_id=source["id"])
+    task = schedules.update(task.id, idle_archive_minutes=30)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    idle, recent = [
+        (await _launch_worker(auth_client, source["agent_id"], source["id"]))["conversation_id"]
+        for _ in range(2)
+    ]
+    assert {member.id for member in conversations.get_session_family(idle)} >= {
+        source["id"],
+        idle,
+        recent,
+    }
+    now = conversations.get_conversation(recent).updated_at + 3600
+    for session_id in (source["id"], idle):
+        set_updated_at(db_uri, session_id, now - 31 * 60)
+    set_updated_at(db_uri, recent, now - 29 * 60)
+
+    async def archive():
+        return await archive_idle_launched_sessions(
+            task,
+            app_state=auth_app.state,
+            scheduled_task_store=schedules,
+            conversation_store=conversations,
+            now=now,
+        )
+
+    # Off by default: nothing is archived.
+    assert await archive() == 0
+    auth_app.state.feature_flags = FeatureFlags(
+        auth_app.state.feature_flags.enabled_features | {Feature.AUTOMATION_IDLE_ARCHIVE}
+    )
+    assert await archive() == 1
+    archived = {
+        session_id: conversations.get_conversation(session_id).archived
+        for session_id in (source["id"], idle, recent)
+    }
+    # The run's own session stays, as does the launch still within its idle time.
+    assert archived == {source["id"]: False, idle: True, recent: False}
+    # Archived like a hand archive, so the owner can restore it.
+    response = await auth_client.patch(f"/v1/sessions/{idle}", json={"archived": False})
+    assert response.status_code == 200, response.text
+    assert conversations.get_conversation(idle).archived is False
 
 
 @pytest.mark.parametrize("case", ["continued_by_another_automation", "revoked_by_hand"])

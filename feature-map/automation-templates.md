@@ -269,6 +269,17 @@ to customize.
   while another was queued with "Another run was already queued behind the
   previous run." Run now always starts. A trigger has no such row. The detail
   page's Configuration lists the setting when it isn't the default.
+- **Archive idle sessions:** when `/v1/info` reports
+  `scheduled_task_idle_archive`, which needs the `automation_idle_archive`
+  release feature, Advanced has an Archive idle sessions row for schedules and
+  triggers alike: Off, the default, or an idle time from 15 minutes to 7 days
+  (a time set through the API, 5 minutes to 30 days, is listed too). Each run
+  then first archives the sessions earlier runs launched, such as per-item
+  workers, that have been idle that long; busy and pinned sessions and the run
+  sessions themselves stay. They move to the sidebar's Archived list and can be
+  restored. The detail page's Configuration lists the setting when it is on.
+  Agents set the same `idle_archive_minutes` through `sys_scheduled_task_create`
+  and `sys_scheduled_task_update`.
 - **Run history chart:** with the `automation_run_history_chart` release
   feature, the detail page of an automation that has run shows a chart above
   its Runs list: one column per day stacked by outcome (Succeeded, Failed,

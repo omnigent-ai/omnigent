@@ -564,6 +564,40 @@ async def test_max_retries_reaches_only_a_server_that_takes_it(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ("advertised", "minutes", "refusal"),
+    [
+        ({"scheduled_task_idle_archive": True}, 60, None),
+        ({"scheduled_task_idle_archive": True}, None, None),
+        # Turned off: null still goes through, to clear a setting saved while it was on.
+        ({"scheduled_task_idle_archive": False}, None, None),
+        ({"scheduled_task_idle_archive": False}, 60, "has idle archiving turned off"),
+        # A server from before the setting rejects the field itself, whatever its value.
+        ({}, None, "does not support idle_archive_minutes; omit it"),
+        ({}, 60, "does not support idle_archive_minutes; omit it"),
+    ],
+    ids=["on-60", "on-null", "off-null", "off-60", "absent-null", "absent-60"],
+)
+async def test_idle_archive_minutes_reaches_only_a_server_that_takes_it(
+    advertised: dict[str, bool], minutes: int | None, refusal: str | None
+) -> None:
+    client = _RecordingClient(_Resp(body={"id": "t1"}), info=_Resp(body=advertised))
+    out = await _execute_scheduled_task_tool(
+        "sys_scheduled_task_update",
+        json.dumps(
+            {**_REVIEW_FIELDS, "scheduled_task_id": _TASK_ID, "idle_archive_minutes": minutes}
+        ),
+        server_client=client,
+    )
+    if refusal is not None:
+        assert [url for _, url, _ in client.calls] == ["/v1/info"]
+        assert refusal in json.loads(out)["error"]
+        return
+    verb, _url, body = client.calls[-1]
+    assert (verb, body["idle_archive_minutes"]) == ("PATCH", minutes)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     ("advertised", "mode", "refusal"),
     [
         (["allow", "skip"], "skip", None),

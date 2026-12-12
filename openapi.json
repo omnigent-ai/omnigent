@@ -2799,6 +2799,20 @@
             ],
             "title": "Host Id"
           },
+          "idle_archive_minutes": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "maximum": 43200.0,
+                "minimum": 5.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Idle Archive Minutes"
+          },
           "kind": {
             "default": "automation",
             "enum": [
@@ -8916,6 +8930,11 @@
           "scheduled_task_harness_settings": {
             "default": true,
             "title": "Scheduled Task Harness Settings",
+            "type": "boolean"
+          },
+          "scheduled_task_idle_archive": {
+            "default": false,
+            "title": "Scheduled Task Idle Archive",
             "type": "boolean"
           },
           "scheduled_task_inbox": {
@@ -17001,6 +17020,20 @@
               }
             ],
             "title": "Host Id"
+          },
+          "idle_archive_minutes": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "maximum": 43200.0,
+                "minimum": 5.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Idle Archive Minutes"
           },
           "max_cost_usd": {
             "anyOf": [

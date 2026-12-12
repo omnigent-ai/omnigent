@@ -502,6 +502,11 @@ export interface ServerInfo {
    */
   scheduled_task_retries?: boolean;
   /**
+   * True when scheduled tasks accept `idle_archive_minutes`, which needs the
+   * `automation_idle_archive` release feature; absent on older servers (off).
+   */
+  scheduled_task_idle_archive?: boolean;
+  /**
    * The `overlap_mode` values scheduled tasks accept. More than `allow` needs the database
    * scheduler and the `automation_overlap_mode` release feature; absent or empty on older
    * servers, which reject the field.
@@ -994,6 +999,7 @@ async function readServerInfo(failures: number): Promise<ServerInfo> {
         chrome_browser_profile_setup: data.chrome_browser_profile_setup === true,
         scheduled_task_clone: data.scheduled_task_clone === true,
         scheduled_task_retries: data.scheduled_task_retries === true,
+        scheduled_task_idle_archive: data.scheduled_task_idle_archive === true,
         scheduled_task_overlap_modes: Array.isArray(data.scheduled_task_overlap_modes)
           ? data.scheduled_task_overlap_modes.filter(
               (mode): mode is string => typeof mode === "string",

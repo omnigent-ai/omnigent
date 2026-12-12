@@ -53,6 +53,7 @@ class Feature(StrEnum):
     AUTOMATION_DEFERRED_STARTS = "automation_deferred_starts"
     AUTOMATION_OVERLAP_MODE = "automation_overlap_mode"
     AUTOMATION_OVERLAP_QUEUE = "automation_overlap_queue"
+    AUTOMATION_IDLE_ARCHIVE = "automation_idle_archive"
     AUTOMATION_RUN_HISTORY_CHART = "automation_run_history_chart"
     SESSION_TIMERS = "session_timers"
     SESSION_LOOPS = "session_loops"
@@ -290,6 +291,19 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         ),
         owner="server",
         review_by_release="0.27.0",
+        frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.AUTOMATION_IDLE_ARCHIVE,
+        description=(
+            "Save idle_archive_minutes on automations, and archive the sessions an "
+            "automation's runs started once they have been idle that long, each time the "
+            "automation runs. Read on every run: turning it off stops new settings and "
+            "archiving, and keeps saved settings for when it is back on. An older server "
+            "runs an automation without archiving"
+        ),
+        owner="server",
+        review_by_release="0.29.0",
         frontend_visible=False,
     ),
     FeatureDefinition(

@@ -40,6 +40,7 @@ import { showToast } from "@/components/ui/toast";
 import { showActionFailed } from "@/lib/actionFailedToast";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { AutomationPaletteCommands } from "@/components/scheduled/AutomationPaletteCommands";
+import { idleArchiveSummary } from "@/components/scheduled/AutomationIdleArchiveField";
 import { OVERLAP_MODE_LABELS } from "@/components/scheduled/AutomationOverlapField";
 import { retrySummary } from "@/components/scheduled/AutomationRetryField";
 import { CreateScheduledTaskDialog } from "@/components/scheduled/CreateScheduledTaskDialog";
@@ -830,6 +831,13 @@ function TaskDetailContent({
                 label="Overlapping runs"
                 value={OVERLAP_MODE_LABELS[task.overlapMode ?? "allow"]}
                 testId="task-detail-overlap"
+              />
+            )}
+            {task.idleArchiveMinutes != null && (
+              <ConfigField
+                label="Archive idle sessions"
+                value={idleArchiveSummary(task.idleArchiveMinutes)}
+                testId="task-detail-idle-archive"
               />
             )}
           </dl>

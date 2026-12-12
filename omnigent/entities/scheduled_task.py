@@ -29,6 +29,11 @@ from pydantic import BaseModel, ConfigDict
 MAX_SCHEDULED_TASK_RETRIES = 5
 DEFAULT_SCHEDULED_TASK_RETRIES = 2
 
+# The shortest and longest idle time after which an automation archives the sessions
+# its runs started: five minutes and 30 days.
+MIN_IDLE_ARCHIVE_MINUTES = 5
+MAX_IDLE_ARCHIVE_MINUTES = 30 * 24 * 60
+
 # The project an agent-created automation's new sessions are filed into when the
 # call names none; the web dialog's DEFAULT_AUTOMATION_PROJECT uses the same name.
 DEFAULT_AUTOMATION_PROJECT_NAME = "Omnigent Automation"
@@ -109,6 +114,9 @@ class ScheduledTask:
         run is still going: ``"allow"`` (default) starts it anyway, ``"skip"``
         records it as a skipped run, and ``"queue"`` starts it once the previous
         run finishes, keeping at most one queued.
+    :param idle_archive_minutes: How long a session the task's runs started
+        may go without activity before the task's next run archives it, e.g.
+        ``60``. ``None`` (the default) never archives.
     :param session_mode: ``"new"`` (default) starts a new session per firing;
         ``"continue"`` sends each firing's prompt into ``session_id``.
     :param session_id: The session a ``"continue"`` task sends its prompt to.
@@ -162,6 +170,7 @@ class ScheduledTask:
     notifications: bool = True
     max_retries: int = 0
     overlap_mode: str = "allow"
+    idle_archive_minutes: int | None = None
     session_mode: str = "new"
     kind: str = "automation"
     session_id: str | None = None

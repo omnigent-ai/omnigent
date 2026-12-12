@@ -38,7 +38,9 @@ from omnigent.db.account_authority import account_generation, current_account_us
 from omnigent.entities import Agent, Conversation, ScheduledTask, ScheduledTaskRun
 from omnigent.entities.scheduled_task import (
     DEFAULT_SCHEDULED_TASK_RETRIES,
+    MAX_IDLE_ARCHIVE_MINUTES,
     MAX_SCHEDULED_TASK_RETRIES,
+    MIN_IDLE_ARCHIVE_MINUTES,
     ScheduledTaskOverlapMode,
 )
 from omnigent.entities.workflow import Workflow
@@ -286,6 +288,11 @@ class CreateScheduledTaskRequest(BaseModel):
     # What a due occurrence does while the previous run is still going; a mode must
     # be in ``scheduled_task_overlap_modes`` in ``/v1/info``.
     overlap_mode: ScheduledTaskOverlapMode = "allow"
+    # Archives the sessions the task's runs started once idle this long; null never does.
+    # Needs ``scheduled_task_idle_archive`` in ``/v1/info``.
+    idle_archive_minutes: int | None = Field(
+        default=None, ge=MIN_IDLE_ARCHIVE_MINUTES, le=MAX_IDLE_ARCHIVE_MINUTES
+    )
     # "continue" sends every run's prompt into one session: ``session_id`` when
     # given, else the session the first run creates. A prompt that runs a saved
     # workflow needs "new" (see ``workflow_session_reuse_error``).
@@ -374,6 +381,10 @@ class UpdateScheduledTaskRequest(BaseModel):
     notifications: bool | None = None
     max_retries: int | None = Field(default=None, ge=0, le=MAX_SCHEDULED_TASK_RETRIES)
     overlap_mode: ScheduledTaskOverlapMode | None = None
+    # Null turns idle archiving off.
+    idle_archive_minutes: int | None = Field(
+        default=None, ge=MIN_IDLE_ARCHIVE_MINUTES, le=MAX_IDLE_ARCHIVE_MINUTES
+    )
     session_mode: Literal["new", "continue"] | None = None
     # Null makes a continue-mode task's next run start a new session.
     session_id: str | None = Field(default=None, min_length=1)
@@ -468,6 +479,24 @@ def _require_overlap_mode_support(request: Request, overlap_mode: str) -> None:
         )
 
 
+def idle_archive_supported(request: Request) -> bool:
+    """Whether tasks may save ``idle_archive_minutes``, per ``automation_idle_archive``.
+
+    Read on each request, so turning the feature off refuses new settings at once.
+    """
+    flags = getattr(request.app.state, "feature_flags", None)
+    return flags is not None and flags.enabled(Feature.AUTOMATION_IDLE_ARCHIVE)
+
+
+def _require_idle_archive_support(request: Request, idle_archive_minutes: int | None) -> None:
+    if idle_archive_minutes is not None and not idle_archive_supported(request):
+        raise OmnigentError(
+            "idle_archive_minutes needs automation idle archiving, which this server does "
+            "not enable",
+            code=ErrorCode.INVALID_INPUT,
+        )
+
+
 def _validate_worktree_target(
     base_branch: str | None, execution_target: str, host_id: str | None, workspace: str | None
 ) -> None:
@@ -555,6 +584,7 @@ def _to_response(
         "notifications": task.notifications,
         "max_retries": task.max_retries,
         "overlap_mode": task.overlap_mode,
+        "idle_archive_minutes": task.idle_archive_minutes,
         "session_mode": task.session_mode,
         "session_id": task.session_id,
         "source_session_id": task.source_session_id,
@@ -826,6 +856,7 @@ def _clone_request(task: ScheduledTask) -> CreateScheduledTaskRequest:
         max_retries=task.max_retries,
         # The request model rejects a mode this release doesn't accept.
         overlap_mode=cast(ScheduledTaskOverlapMode, task.overlap_mode),
+        idle_archive_minutes=task.idle_archive_minutes,
         session_mode="continue" if task.session_mode == "continue" else "new",
         workspace=task.workspace,
         base_branch=task.base_branch,
@@ -1714,6 +1745,8 @@ def create_scheduled_tasks_router(
             create.overlap_mode == "queue" and not queue_mode_supported(request)
         ):
             create = create.model_copy(update={"overlap_mode": "allow"})
+        if not idle_archive_supported(request):
+            create = create.model_copy(update={"idle_archive_minutes": None})
         return await _create_task(request, create, cloned_from=task)
 
     async def _create_task(
@@ -1757,6 +1790,7 @@ def create_scheduled_tasks_router(
             )
         max_retries = _new_task_max_retries(request, body)
         _require_overlap_mode_support(request, body.overlap_mode)
+        _require_idle_archive_support(request, body.idle_archive_minutes)
         owner_id = None if owner == RESERVED_USER_LOCAL else owner
         timezone = await asyncio.to_thread(_resolve_create_timezone, body, store, owner_id)
         permission_mode = validate_scheduled_permission_mode(body.permission_mode)
@@ -1891,6 +1925,7 @@ def create_scheduled_tasks_router(
                         notifications=body.notifications,
                         max_retries=max_retries,
                         overlap_mode=body.overlap_mode,
+                        idle_archive_minutes=body.idle_archive_minutes,
                         session_mode=body.session_mode,
                         session_id=body.session_id,
                         source_session_id=source_copy.id if source_copy is not None else None,
@@ -2598,6 +2633,7 @@ def create_scheduled_tasks_router(
                 fields.pop(name, None)
         _require_retry_support(request, fields.get("max_retries", 0))
         _require_overlap_mode_support(request, fields.get("overlap_mode", "allow"))
+        _require_idle_archive_support(request, fields.get("idle_archive_minutes"))
         derives_workflow_prompt = await _apply_workflow_update(request, existing, fields, owner)
         if await asyncio.to_thread(_align_stored_workflow, existing, fields):
             derives_workflow_prompt = True

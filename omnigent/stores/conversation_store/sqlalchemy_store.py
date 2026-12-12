@@ -2306,7 +2306,12 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         def write(session: Session) -> None:
             closing = stable_updates.get("omnigent.closed") == "true"
-            if closing or LOOP_TIMER_SUPERSEDED_LABEL_KEY in stable_updates:
+            # A pin waits on the row lock a conditional archive holds, so it can't slip past one.
+            pinning = any(
+                value and key.startswith(PINNED_LABEL_KEY + ".")
+                for key, value in stable_updates.items()
+            )
+            if closing or pinning or LOOP_TIMER_SUPERSEDED_LABEL_KEY in stable_updates:
                 self._lock_conversation(session, conversation_id)
             if closing:
                 recovery = _read_session_recovery(session, conversation_id)
@@ -2500,7 +2505,9 @@ class SqlAlchemyConversationStore(ConversationStore):
             return [source]
         return self.get_session_families([family_id])[family_id]
 
-    def get_session_families(self, family_ids: list[str]) -> dict[str, list[Conversation]]:
+    def get_session_families(
+        self, family_ids: list[str], *, label_keys: tuple[str, ...] | None = None
+    ) -> dict[str, list[Conversation]]:
         families: dict[str, list[Conversation]] = {family_id: [] for family_id in family_ids}
         if not families:
             return families
@@ -2515,7 +2522,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                     .order_by(SqlConversationMetadata.family_id, SqlConversationMetadata.id)
                     .limit(len(family_batch) * MAX_SESSION_FAMILY_MEMBERS + 1)
                 ).all()
-            members = self.get_conversations([row.id for row in rows])
+            members = self.get_conversations([row.id for row in rows], label_keys=label_keys)
             for row in rows:
                 if row.id in members:
                     families[row.family_id].append(members[row.id])
@@ -6191,20 +6198,28 @@ class SqlAlchemyConversationStore(ConversationStore):
         expected_runner: Conversation,
         expected_identity: tuple[str, str] | None = None,
         stopped_by: str | None = None,
+        idle_before: int | None = None,
+        keep_if_labelled: tuple[str, ...] = (),
     ) -> Conversation | None:
         """Commit archive under the runner lock, returning only Factory lifecycle labels."""
         now = now_epoch()
 
+        family_id = expected_runner.family_id if keep_if_labelled else None
+
         def write(metadata_session: Session) -> Conversation | None:
             if expected_identity is not None:
                 require_active_account(metadata_session, None)
+            if family_id is not None:
+                # Family pinning holds this lock while it labels the members.
+                self._lock_session_family(metadata_session, family_id)
             metadata = metadata_session.get(
                 SqlConversationMetadata,
                 (current_workspace_id(), conversation_id),
                 with_for_update=True,
             )
             if metadata is None or (
-                metadata.runner_id != expected_runner.runner_id
+                (keep_if_labelled and metadata.family_id != family_id)
+                or metadata.runner_id != expected_runner.runner_id
                 or metadata.host_id != expected_runner.host_id
                 or metadata.project_id != expected_runner.project_id
                 or (expected_identity is not None and metadata.project_id != expected_identity[0])
@@ -6223,7 +6238,19 @@ class SqlAlchemyConversationStore(ConversationStore):
                     (current_workspace_id(), conversation_id),
                     with_for_update=True,
                 )
-                if row is None:
+                if row is None or (
+                    idle_before is not None and (row.archived or row.updated_at > idle_before)
+                ):
+                    return None
+                if keep_if_labelled and session.scalar(
+                    select(SqlConversationLabel.key)
+                    .where(
+                        SqlConversationLabel.workspace_id == current_workspace_id(),
+                        SqlConversationLabel.conversation_id == conversation_id,
+                        SqlConversationLabel.key.in_(keep_if_labelled),
+                    )
+                    .limit(1)
+                ):
                     return None
                 identity = session.scalar(
                     select(SqlConversationLabel.value)

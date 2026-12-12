@@ -64,6 +64,8 @@ _SMART_ROUTING_REVISION = "5ab01aaca219"
 _TIMER_KIND_REVISION = "bf30d7cbda61"
 _RUN_SETTINGS_PREVIOUS = "3fd40a1aedd8"
 _RUN_SETTINGS_REVISION = "130b0e8d0e13"
+_IDLE_ARCHIVE_PREVIOUS = "oe1a2b3c4d5f"
+_IDLE_ARCHIVE_REVISION = "fe0823782d9b"
 _TIMER_KIND_MIGRATION = "omnigent.db.migrations.versions.bf30d7cbda61_allow_scheduled_task_timers"
 _WORKFLOW_ID_REVISION = "47d3e8fc3e25"
 _NOTIFICATIONS_REVISION = "8e1a06fad781"
@@ -127,6 +129,7 @@ def test_scheduled_tasks_columns(db_engine: Engine) -> None:
     assert columns["notifications"]["nullable"] is False
     for name in ("max_retries", "overlap_mode"):
         assert columns[name]["nullable"] is False
+    assert columns["idle_archive_minutes"]["nullable"] is True
     cols = set(columns)
     assert cols == {
         "workspace_id",
@@ -164,6 +167,7 @@ def test_scheduled_tasks_columns(db_engine: Engine) -> None:
         "notifications",
         "max_retries",
         "overlap_mode",
+        "idle_archive_minutes",
     }
 
 
@@ -1676,6 +1680,80 @@ def test_retry_and_overlap_migration_defaults_existing_tasks_and_round_trips(
     with engine.begin() as conn:
         assert conn.execute(sa.select(*settings)).all() == [(0, 1)] * 2
         assert conn.execute(sa.select(*history)).all() == [(4, 7, None, None)]
+
+
+@pytest.mark.parametrize("db_engine", _SCHEMA_PATHS, indirect=True)
+@pytest.mark.parametrize("bad_value", [0, -5, "thirty"])
+def test_idle_archive_minutes_rejects_non_positive_and_non_integers(
+    db_engine: Engine, bad_value: object
+) -> None:
+    """A stored idle time is a positive integer, even where SQLite would store anything."""
+    tasks = sa.Table("scheduled_tasks", sa.MetaData(), autoload_with=db_engine)
+    row = {
+        "name": "idle archive",
+        "prompt": b"p",
+        "rrule": "FREQ=DAILY;BYHOUR=9",
+        "agent_id": b"g" * 16,
+        "timezone": "UTC",
+        "created_at": 1,
+    }
+    with db_engine.begin() as conn:
+        conn.execute(tasks.insert().values(id=b"i" * 16, idle_archive_minutes=None, **row))
+        conn.execute(tasks.insert().values(id=b"j" * 16, idle_archive_minutes=43200, **row))
+    with pytest.raises(DBAPIError), db_engine.begin() as conn:
+        conn.execute(tasks.insert().values(id=b"k" * 16, idle_archive_minutes=bad_value, **row))
+
+
+@pytest.mark.parametrize("dispatch_migration_engine", [_IDLE_ARCHIVE_PREVIOUS], indirect=True)
+def test_idle_archive_migration_leaves_existing_tasks_off_and_round_trips(
+    dispatch_migration_engine: Engine,
+) -> None:
+    engine = dispatch_migration_engine
+    config = _build_alembic_config(engine.url.render_as_string(hide_password=False))
+    values = {
+        "name": "nightly",
+        "prompt": b"p",
+        "rrule": "FREQ=DAILY;BYHOUR=9",
+        "agent_id": b"g" * 16,
+        "timezone": "UTC",
+        "created_at": 1,
+    }
+    before = sa.Table("scheduled_tasks", sa.MetaData(), autoload_with=engine)
+    with engine.begin() as conn:
+        conn.execute(before.insert().values(id=b"a" * 16, **values))
+    with engine.begin() as conn:
+        config.attributes["connection"] = conn
+        command.upgrade(config, _IDLE_ARCHIVE_REVISION)
+    tasks = sa.Table("scheduled_tasks", sa.MetaData(), autoload_with=engine)
+    with engine.begin() as conn:
+        # A task saved before the migration never archives idle sessions.
+        assert conn.execute(sa.select(tasks.c.idle_archive_minutes)).scalar_one() is None
+        conn.execute(tasks.insert().values(id=b"b" * 16, idle_archive_minutes=30, **values))
+        saved = dict(
+            conn.execute(sa.select(tasks.c.id, tasks.c.idle_archive_minutes)).tuples().all()
+        )
+    assert saved == {b"a" * 16: None, b"b" * 16: 30}
+    with engine.begin() as conn:
+        config.attributes["connection"] = conn
+        command.downgrade(config, _IDLE_ARCHIVE_PREVIOUS)
+    columns = {c["name"] for c in sa.inspect(engine).get_columns("scheduled_tasks")}
+    assert "idle_archive_minutes" not in columns
+    with engine.begin() as conn:
+        assert conn.execute(sa.select(sa.func.count()).select_from(before)).scalar_one() == 2
+        config.attributes["connection"] = conn
+        command.upgrade(config, _IDLE_ARCHIVE_REVISION)
+    with engine.begin() as conn:
+        assert conn.execute(sa.select(tasks.c.idle_archive_minutes)).scalars().all() == [None] * 2
+        conn.execute(tasks.update().where(tasks.c.id == b"b" * 16).values(idle_archive_minutes=45))
+        # A rerun over a schema that already has the column keeps it and its values.
+        config.attributes["connection"] = conn
+        command.stamp(config, _IDLE_ARCHIVE_PREVIOUS)
+        command.upgrade(config, _IDLE_ARCHIVE_REVISION)
+    with engine.begin() as conn:
+        saved = dict(
+            conn.execute(sa.select(tasks.c.id, tasks.c.idle_archive_minutes)).tuples().all()
+        )
+    assert saved == {b"a" * 16: None, b"b" * 16: 45}
 
 
 def test_timer_kind_downgrade_requires_live_connection() -> None:

@@ -426,6 +426,7 @@ def _require_snapshot(current: ScheduledTask, previous: ScheduledTask, state: st
             "notifications",
             "max_retries",
             "overlap_mode",
+            "idle_archive_minutes",
             "source_session_id",
             "workflow_id",
             "delegation_ref",

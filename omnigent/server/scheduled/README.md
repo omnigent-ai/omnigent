@@ -335,6 +335,31 @@ one without `queue`, turn the feature off and move every `queue` task to
 to `allow` instead leaves the queued run to start on a following poll, so wait
 until the task has none left before the older scheduler starts.
 
+## Idle archive
+
+A task with `idle_archive_minutes` set runs `idle_archive.archive_idle_launched_sessions`
+in `_run_fire_for_task`, before it creates or wakes the run's session, so the archives
+free room in the family the run's workers join. The gate is the
+`automation_idle_archive` release feature, read on each run; with it off, or the
+field unset, the pass returns before any read. A session can't be idle since before
+its run was scheduled, so a pass lists the task's newest 10 runs scheduled at or
+before the idle cutoff (the task/time index), not its newest 10 runs. It then reads
+their sessions without labels (plus a continue task's kept session) and those
+sessions' families (at most 100 members each) with only the launch, project
+identity and pin labels. Each store read is a few batched statements: rows,
+metadata and the selected labels. It picks unpinned members labelled
+`omnigent.scheduled_task_launch` with the task id whose runner no other live family
+member uses. It archives at most 25 per run through the routes' owner archive
+(`app.state.session_archive`), which checks owner access and the runner replica,
+archives only if the session is still on the same runner and has had no activity
+since the cutoff and still has no pin, and stops it like a hand archive. Unlike a
+hand archive, it keeps a pin written after the selection. A session whose runner is
+attached to another replica is refused there and left for a later run, which may
+land on that replica; refused sessions keep their place among the 25 oldest, so
+while 25 or more are refused, later candidates wait. Every failure is logged and
+the run goes ahead. Running older servers ignore the column;
+an older build restarts only after the database is downgraded past `fe0823782d9b`.
+
 ## Startup leases
 
 Only the server doing a startup renews its lease. If a renewal fails, it keeps

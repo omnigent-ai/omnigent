@@ -332,6 +332,7 @@ from omnigent.stores.conversation_store import (
     SIDE_CHAT_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
     ConversationNotFoundError,
+    family_pinned_label_key,
     muted_label_key,
     pinned_label_key,
     runner_seen_is_fresh,
@@ -4564,6 +4565,8 @@ def register_core_routes(
         expected_runner: Conversation | None = None,
         expected_identity: tuple[str, str] | None = None,
         stopped_by: str | None = None,
+        idle_before: int | None = None,
+        keep_if_labelled: tuple[str, ...] = (),
     ) -> bool:
         """Persist archive state and schedule teardown only after a successful write."""
         if expected_runner is not None:
@@ -4572,6 +4575,10 @@ def register_core_routes(
                 if expected_identity is not None
                 else {}
             )
+            if idle_before is not None:
+                archive_options["idle_before"] = idle_before
+            if keep_if_labelled:
+                archive_options["keep_if_labelled"] = keep_if_labelled
             updated = await asyncio.to_thread(
                 conversation_store.archive_conversation_if_runner,
                 session_id,
@@ -4625,12 +4632,19 @@ def register_core_routes(
         expected_runner: Conversation | None = None,
         expected_identity: tuple[str, str] | None = None,
         stopped_by: str | None = None,
+        idle_before: int | None = None,
     ) -> bool:
-        """Archive a session for a verified owner through the normal lifecycle path."""
+        """Archive a session for a verified owner through the normal lifecycle path.
+
+        With *idle_before*, which needs *expected_runner*, archive only a session that is
+        not yet archived, has had no activity since that epoch second, and is not
+        pinned by the owner on its own or with its family when the archive commits.
+        """
         await _require_access(
             user_id, session_id, LEVEL_OWNER, permission_store, conversation_store
         )
         await _require_archive_teardown_replica(request, session_id, conversation_store)
+        pin_key = pinned_label_key(user_id)
         if not await _set_session_archived(
             request,
             session_id,
@@ -4638,11 +4652,15 @@ def register_core_routes(
             expected_runner=expected_runner,
             expected_identity=expected_identity,
             stopped_by=stopped_by,
+            idle_before=idle_before,
+            keep_if_labelled=(
+                () if idle_before is None else (pin_key, family_pinned_label_key(user_id))
+            ),
         ):
             return False
-        await asyncio.to_thread(
-            conversation_store.delete_label, session_id, pinned_label_key(user_id)
-        )
+        # An idle archive found no pin, so it leaves one written since in place.
+        if idle_before is None:
+            await asyncio.to_thread(conversation_store.delete_label, session_id, pin_key)
         return True
 
     if register_session_archive is not None:
