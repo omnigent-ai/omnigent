@@ -173,6 +173,7 @@ from omnigent.server.scheduled.schedule import (
     timer_origin,
 )
 from omnigent.server.scheduled.source_session import (
+    MANAGER_RECOVERY,
     SourceCopyIncompleteError,
     SourceHistoryUnsupportedError,
     carries_native_history,
@@ -1543,6 +1544,8 @@ async def _continue_session(
     """
     session_id = task.session_id
     assert session_id is not None  # guarded by the caller
+    # Only a first start's prompt carries a Repair record; a continuing run never does.
+    MANAGER_RECOVERY.set(None)
     start_fire_stage("session_validation", session_id=session_id)
     conv = await asyncio.to_thread(deps.conversation_store.get_conversation, session_id)
     problem = await continued_session_problem(

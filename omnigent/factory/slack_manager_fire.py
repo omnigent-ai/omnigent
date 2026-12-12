@@ -163,7 +163,25 @@ async def initializing_first_start_retry(app_state: Any, task: ScheduledTask) ->
     doc = await asyncio.to_thread(
         factory.beta.get_doc_after_gate, target[0], BINDING_KIND, target[1]
     )
-    return doc is not None and doc.payload.get(INITIALIZING_FIELD) == task.id
+    if doc is None or doc.payload.get(INITIALIZING_FIELD) != task.id:
+        return False
+    # A marker can outlive a start that bound; a session that ever ran is never discarded.
+    return task.session_id is None or not await asyncio.to_thread(
+        _session_started, app_state, factory, task
+    )
+
+
+def _session_started(app_state: Any, factory: Any, task: ScheduledTask) -> bool:
+    """A reply or a finished run in the session; a running run may be the start itself."""
+    from omnigent.entities import MessageData
+
+    page = factory.conversation_store.list_items(task.session_id, limit=10, type="message")
+    runs, _cursor = app_state.scheduled_task_store.list_runs(task.id, limit=10)
+    replied = any(
+        isinstance(m.data, MessageData) and m.data.role == "assistant" for m in page.data
+    )
+    ran = any(run.conversation_id == task.session_id and run.status == "succeeded" for run in runs)
+    return replied or ran
 
 
 async def record_first_start_failure(app_state: Any, task: ScheduledTask, reason: str) -> None:

@@ -1180,58 +1180,69 @@ def repair_sandbox_manager(
         raise OmnigentError("Automations are unavailable", code=ErrorCode.CONFLICT)
     if callable(agent_id):
         agent_id, _services = agent_id(None)
-    target = (project.id, binding_id)
-    with manager_operation(factory.beta, project.id, binding_id) as payload:
-        cleanup_pending_manager(factory, project.id, binding_id, payload, actor=project.user_id)
-        operation = payload["manager_operation"]
-        task_id: str | None = payload.get("manager_task_id")
-        task = tasks.get(task_id) if task_id else None
-        if placement.guard is not None:
-            placement.guard(task)
-        if task is not None:
-            _require_owner(task, project.user_id)
-        live = (
-            task is not None
-            and task.state != "deleted"
-            and payload.get("created_manager_task_id") == task.id
-            and factory_target(task.prompt) == target
-        )
-        saved = payload.get(RECOVERY_FIELD)
-        recovery = saved if isinstance(saved, dict) else None
-        if live:
-            assert task is not None
-            if payload.get(INITIALIZING_FIELD) == task.id:
-                _refuse_a_start_in_flight(tasks, task)
-            # The watcher still exists, so its own transcript is the newest state.
-            recovery = _settle_and_read(factory, tasks, task, payload, interrupt, recovery)
-        elif recovery is None:
-            recovery = fallback_record(
-                payload["channel_id"], payload.get(CHECKPOINT_FIELD), payload.get("linked_at")
+    try:
+        target = (project.id, binding_id)
+        with manager_operation(factory.beta, project.id, binding_id) as payload:
+            cleanup_pending_manager(
+                factory, project.id, binding_id, payload, actor=project.user_id
             )
-        changes: dict[str, Any] = {RECOVERY_FIELD: recovery}
-        if recovery.get("complete") and recovery.get("checked_through"):
-            changes[CHECKPOINT_FIELD] = recovery["checked_through"]
-        if not factory.beta.update_claim_metadata(
-            project.id,
-            BINDING_KIND,
-            binding_id,
-            changes,
-            claim_kind=CLAIM_KIND,
-            expected_metadata={"manager_task_id": task_id, "manager_operation": operation},
-        ):
-            raise OmnigentError("The Slack link changed; retry Repair", code=ErrorCode.CONFLICT)
-        payload.update(changes)
-        if task_id is not None:
-            _delete_watcher(factory, tasks, task, payload, target, owner=project.user_id)
-        # The guard checked the old watcher above; the new one starts on a clear pointer.
-        found = ensure_manager(
-            factory,
-            project,
-            binding_id,
-            agent_id,
-            placement=replace(placement, guard=None),
-            held=payload,
-        )
+            operation = payload["manager_operation"]
+            task_id: str | None = payload.get("manager_task_id")
+            task = tasks.get(task_id) if task_id else None
+            if placement.guard is not None:
+                placement.guard(task)
+            if task is not None:
+                _require_owner(task, project.user_id)
+            live = (
+                task is not None
+                and task.state != "deleted"
+                and payload.get("created_manager_task_id") == task.id
+                and factory_target(task.prompt) == target
+            )
+            saved = payload.get(RECOVERY_FIELD)
+            recovery = saved if isinstance(saved, dict) else None
+            if live:
+                assert task is not None
+                if payload.get(INITIALIZING_FIELD) == task.id:
+                    _refuse_a_start_in_flight(tasks, task)
+                # The watcher still exists, so its own transcript is the newest state.
+                recovery = _settle_and_read(factory, tasks, task, payload, interrupt, recovery)
+            elif recovery is None:
+                recovery = fallback_record(
+                    payload["channel_id"], payload.get(CHECKPOINT_FIELD), payload.get("linked_at")
+                )
+            changes: dict[str, Any] = {RECOVERY_FIELD: recovery}
+            if recovery.get("complete") and recovery.get("checked_through"):
+                changes[CHECKPOINT_FIELD] = recovery["checked_through"]
+            if not factory.beta.update_claim_metadata(
+                project.id,
+                BINDING_KIND,
+                binding_id,
+                changes,
+                claim_kind=CLAIM_KIND,
+                expected_metadata={"manager_task_id": task_id, "manager_operation": operation},
+            ):
+                raise OmnigentError(
+                    "The Slack link changed; retry Repair", code=ErrorCode.CONFLICT
+                )
+            payload.update(changes)
+            if task_id is not None:
+                _delete_watcher(factory, tasks, task, payload, target, owner=project.user_id)
+            # The guard checked the old watcher above; the new one starts on a clear pointer.
+            found = ensure_manager(
+                factory,
+                project,
+                binding_id,
+                agent_id,
+                placement=replace(placement, guard=None),
+                held=payload,
+            )
+    finally:
+        # A Pause or Resume written while the operation was held is applied once it is released.
+        try:
+            synchronize_manager_state(factory, project.id, binding_id, owner=project.user_id)
+        except Exception:  # the Repair's own result or error stands
+            _logger.warning("Could not apply Slack link %s's state", binding_id, exc_info=True)
     found["manager_residual"] = recovery_residual(recovery)
     return found
 

@@ -908,3 +908,71 @@ async def test_a_link_paused_and_resumed_before_its_first_fire_still_starts(
     session_id = tasks.get(watcher.id).session_id
     assert session_id is not None
     assert [item["session_id"] for item in startup.enqueued] == [session_id]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("evidence", ["reply", "finished_run"])
+async def test_a_marker_left_after_the_bind_never_discards_a_used_session(
+    make: Any,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+    evidence: str,
+) -> None:
+    """A watcher that ran keeps its session and transcript once its host is detached."""
+    from omnigent.entities import MessageData, NewConversationItem
+    from omnigent.server.routes import sessions
+    from tests.server.test_factory_beta_slack_link import _fire
+
+    fake = _fake_launcher()
+    app, project, task, binding_id = await _sandbox_first_start_watcher(make)
+    beta = app.state.factory.beta
+    update = beta.update_claim_metadata
+
+    def marker_clear_fails(*args: Any, **kwargs: Any) -> Any:
+        if args[3].get("manager_initializing", "kept") is None:
+            raise RuntimeError("the database is unavailable")
+        return update(*args, **kwargs)
+
+    monkeypatch.setattr(beta, "update_claim_metadata", marker_clear_fails)
+    monkeypatch.setattr(sessions, "_run_managed_launch", _Launches(app, fake))
+    await _fire_on_sandbox(app, task, fake=fake, startup=FakeStartupInputs())
+    conversations = app.state.factory.conversation_store
+    tasks = app.state.scheduled_task_store
+    session_id = tasks.get(task.id).session_id
+    assert _binding_payload(app, project, binding_id)["manager_initializing"] == task.id
+    update(
+        project,
+        slack_link.BINDING_KIND,
+        binding_id,
+        {"slack_recovery": {"v": 1, "complete": False, "channel_id": "C0FIRSTSTART"}},
+        claim_kind=slack_link.CLAIM_KIND,
+    )
+    reply = MessageData(
+        role="assistant",
+        agent="manager",
+        content=[{"type": "output_text", "text": "CHECKED_THROUGH: 2026-12-12T10:00:00Z"}],
+    )
+    if evidence == "reply":
+        conversations.append(
+            session_id, [NewConversationItem(type="message", response_id="turn", data=reply)]
+        )
+    # The first start's run has ended: with its turn, or force-failed with only a reply kept.
+    for run in tasks.list_runs(task.id)[0]:
+        if run.status in ("starting", "running"):
+            tasks.update_run(
+                run.id,
+                status="succeeded" if evidence == "finished_run" else "failed",
+                finished_at=int(time.time()),
+            )
+    bound = conversations.get_conversation(session_id)
+    conversations.clear_host_binding(session_id, expected_host_id=bound.host_id)
+    await _fire(app, tasks.get(task.id))
+    assert tasks.get(task.id).session_id == session_id
+    assert conversations.get_conversation(session_id) is not None
+    if evidence == "reply":
+        kept = conversations.list_items(session_id, limit=10, order="desc", type="message").data
+        assert any(item.data.role == "assistant" for item in kept)
+    # A continuing run never carries the Repair record, even while the marker remains.
+    conversations.set_host_id(session_id, bound.host_id, workspace="/home/u")
+    prompts: list[str] = []
+    await _fire(app, tasks.get(task.id), prompts=prompts)
+    assert prompts and "<omnigent-slack-recovery>" not in prompts[0]

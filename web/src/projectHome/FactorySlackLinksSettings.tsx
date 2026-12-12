@@ -53,7 +53,6 @@ function slackChannelInput(value: string, teamInferred: boolean) {
   };
 }
 
-/** Mount Slack-link requests only for an owner whose Factory rollout and project are on. */
 const deliveryLists = [
   [
     "unknown",
@@ -92,6 +91,7 @@ function RepairNotice({ recovery }: { recovery: SlackManagerRecovery }) {
   );
 }
 
+/** Mount Slack-link requests only for an owner whose Factory rollout and project are on. */
 export function FactorySlackLinksSettings({ projectId }: { projectId: string }) {
   const featureOn = isFeatureEnabled(useServerInfo(), "factory");
   const projects = useProjects({ enabled: featureOn });
