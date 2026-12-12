@@ -968,6 +968,39 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             rows = session.execute(stmt).scalars().all()
             return [_to_entity(r) for r in rows]
 
+    def scan_tasks_page(
+        self,
+        *,
+        after: tuple[int, str] | None = None,
+        limit: int = 100,
+    ) -> builtins.list[tuple[int, str, str | None, str]]:
+        """See base class. Raw primary-key batches; the caller filters."""
+        if not 1 <= limit <= 500:
+            raise ValueError("limit must be between 1 and 500")
+        stmt = (
+            select(
+                SqlScheduledTask.workspace_id,
+                SqlScheduledTask.id,
+                SqlScheduledTask.session_id,
+                SqlScheduledTask.state,
+            )
+            .order_by(asc(SqlScheduledTask.workspace_id), asc(SqlScheduledTask.id))
+            .limit(limit)
+        )
+        if after is not None:
+            stmt = stmt.where(
+                keyset_after(
+                    self._engine.dialect.name,
+                    (SqlScheduledTask.workspace_id, SqlScheduledTask.id),
+                    after,
+                )
+            )
+        with self._session("scan_tasks") as session:
+            return [
+                (row.workspace_id, row.id, row.session_id, decode_scheduled_task_state(row.state))
+                for row in session.execute(stmt).all()
+            ]
+
     def list_for_agent(
         self, agent_id: str, *, after: str | None = None, limit: int = 100
     ) -> tuple[builtins.list[ScheduledTask], str | None]:
