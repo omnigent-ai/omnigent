@@ -23,7 +23,6 @@ from omnigent.stores.space_store import (
     CorruptData,
     InvalidInput,
     NotFound,
-    SpaceFiles,
 )
 from omnigent.stores.space_store.local import LocalSpaceFiles
 from tests.spaces.conftest import DATA_EDIT, EDIT, READ, Fixture, HookedFiles, person
@@ -4901,17 +4900,18 @@ def test_data_list_rides_the_batch_reads_and_the_other_reads_do_not(
         )
 
     batched: list[int] = []
-    original = SpaceFiles.read_json_batch
+    original = HookedFiles.read_json_batch
 
     def counting(self, paths, *args, _original=original, **kwargs):  # type: ignore[no-untyped-def]
         batched.append(len(paths))
         return _original(self, paths, *args, **kwargs)
 
-    # The service reads through wrapping scopes (the fixture's HookedFiles does
-    # not itself declare the capability), so the hook's default is what runs and
-    # the store is declared native for the page, as a remote-call one is.
-    monkeypatch.setattr(SpaceFiles, "read_json_batch", counting)
-    monkeypatch.setattr(SpaceFiles, "batches_reads", True)
+    # The service constructs the fixture's wrapping scope (HookedFiles) for
+    # every read, so the capability and the counting are declared on exactly
+    # that class — the one the page's real construction goes through — rather
+    # than on every SpaceFiles.
+    monkeypatch.setattr(HookedFiles, "read_json_batch", counting)
+    monkeypatch.setattr(HookedFiles, "batches_reads", True)
 
     listed = rpc(service, app, "list", limit=100)["items"]
     assert [item["id"] for item in listed] == [f"c{index:02d}" for index in range(10)]
@@ -4926,7 +4926,7 @@ def test_data_list_rides_the_batch_reads_and_the_other_reads_do_not(
     assert batched == []
 
     # A store that does not declare batching reads its list page as it always has.
-    monkeypatch.setattr(SpaceFiles, "batches_reads", False)
+    monkeypatch.setattr(HookedFiles, "batches_reads", False)
     batched.clear()
     listed = rpc(service, app, "list", limit=100)["items"]
     assert [item["id"] for item in listed] == [f"c{index:02d}" for index in range(10)]

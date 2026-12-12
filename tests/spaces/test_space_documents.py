@@ -1414,10 +1414,11 @@ def test_a_bulk_listing_of_a_shaped_collection_reads_in_batches_and_little_extra
             )
 
     files.reset()
-    # A page of one answers one record, reading no wider than its own budget.
+    # A page of one answers one record, reading no wider than its own budget:
+    # every batch it made — order entries and heads alike — is one path wide.
     one = docs.list("cards", 1, bulk=True)
     assert [item.id for item in one.items] == ["f00"]
-    assert files.read_batches[-1:] and max(files.read_batches[-1:]) <= 1
+    assert files.read_batches and max(files.read_batches) <= 1
 
     files.reset()
     sequential = _pages(docs, "cards", 100)

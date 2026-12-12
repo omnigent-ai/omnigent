@@ -1506,13 +1506,12 @@ class ImmutableDocumentStore:
     def _load_heads(self, refs: Sequence[_Ref]) -> _AnyList:
         """Each record's head, or the error reading it raised, in *refs* order.
 
-        Drives every record's :meth:`_head_steps` one step at a time and answers each
-        round's requests together through the files' batch hooks, so a record's own
-        reads — which paths, in which order — are exactly the ones reading it alone
-        makes; only which reads are in flight at once differs. A record whose steps
-        raise keeps the error as its outcome, for its caller to raise where the
-        one-at-a-time read would; :class:`_BulkListReader` retries a :class:`CorruptData`
-        one under the record's lock, as :meth:`_load_head` does
+        Drives every record's :meth:`_head_steps` one step at a time and answers
+        each round's requests together through the files' batch hooks, so each
+        record keeps its own reads (see :meth:`_head_steps`). A record whose
+        steps raise keeps the error as its outcome, for its caller to raise
+        where the one-at-a-time read would; :class:`_BulkListReader` retries a
+        :class:`CorruptData` one under the record's lock
         (:meth:`_retry_head_under_lock`).
         """
         steps: dict[int, _HeadSteps] = {}
