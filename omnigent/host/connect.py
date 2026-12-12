@@ -5179,6 +5179,24 @@ class HostProcess:
                 ),
                 routable_models=[model.id for model in listing.models],
             )
+        if harness == "copilot":
+            # The Copilot SDK lists the signed-in account's models; without it
+            # the picker offers only "Default".
+            from omnigent.inner.copilot_models import copilot_model_listing
+
+            copilot_rows, copilot_error = await copilot_model_listing()
+            if copilot_rows:
+                return HostModelOptionsResultFrame(
+                    request_id=frame.request_id,
+                    status="ok",
+                    models=with_source(copilot_rows),
+                    routable_models=[str(row["id"]) for row in copilot_rows],
+                )
+            return HostModelOptionsResultFrame(
+                request_id=frame.request_id,
+                status="failed",
+                error=copilot_error or "the copilot model listing failed — see the host log",
+            )
         if harness != "claude-native":
             return HostModelOptionsResultFrame(
                 request_id=frame.request_id,
