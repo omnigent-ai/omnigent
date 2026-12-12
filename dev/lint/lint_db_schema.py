@@ -101,7 +101,10 @@ _JSON_TYPES = frozenset({"JSON", "JSONB"})
 _TIMESTAMP_TYPES = frozenset({"TIMESTAMP", "DATETIME"})
 _CURRENT_TIMESTAMP = re.compile(r"^\s*(CURRENT_TIMESTAMP|now)\s*(\(\s*\d*\s*\))?\s*$", re.I)
 _ZERO_DATE = re.compile(r"0000-00-00")
-_TEXT_KEY_PART = re.compile(r'^\s*[`"]?(\w+)[`"]?(?:\s+(ASC|DESC))?\s*$', re.IGNORECASE)
+_TEXT_KEY_PART = re.compile(
+    r'^\s*[`"]?(\w+)[`"]?(?:\s+(ASC|DESC))?(?:\s+NULLS\s+(?:FIRST|LAST))?\s*$', re.IGNORECASE
+)
+_TEXT_DESC = re.compile(r"\bDESC\b", re.IGNORECASE)
 _STORED_ROUTINE = re.compile(
     r"\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:DEFINER\s*=\s*\S+\s+)?"
     r"(PROCEDURE|FUNCTION|TRIGGER|EVENT)\b",
@@ -182,6 +185,14 @@ def _compile_type(column: Any, dialect: Any) -> _SqlType | None:
     if charset:
         return _SqlType(name, length, scale, charset.group(1))
     return _SqlType(name, length, scale, implied_charset or "utf8mb4")
+
+
+def _effective_type(column: Any, dialect: Any) -> Any:
+    """The SQLAlchemy type ``dialect`` uses for the column, after variants and decorators."""
+    try:
+        return column.type._unwrapped_dialect_impl(dialect)
+    except (AttributeError, TypeError, NotImplementedError):
+        return column.type
 
 
 def _dialects() -> tuple[Any, Any]:
@@ -320,22 +331,28 @@ def _index_entries(table: Any, dialect: Any) -> list[_Index]:
         if not _applies_on(index, dialect):
             continue
         kwargs = index.dialect_kwargs
-        lengths = kwargs.get("mysql_length")
+        # Only MySQL reads `mysql_length`; PostgreSQL indexes the whole column.
+        lengths = kwargs.get("mysql_length") if dialect.name == "mysql" else None
         columns: list[str] = []
         prefixes: list[int | None] = []
         descending = expression = False
+        ordering = (
+            operators.desc_op,
+            operators.asc_op,
+            operators.nulls_first_op,
+            operators.nulls_last_op,
+        )
         for part in index.expressions:
-            if isinstance(part, UnaryExpression) and part.modifier in (
-                operators.desc_op,
-                operators.asc_op,
-            ):
+            # `desc(col).nulls_last()` nests one ordering modifier inside another.
+            while isinstance(part, UnaryExpression) and part.modifier in ordering:
                 descending = descending or part.modifier is operators.desc_op
                 part = part.element
             if isinstance(part, TextClause):
-                # ``text("created_at DESC")``: a column with a direction, as the models write.
+                # ``text("created_at DESC")``: a column with a direction, as the models
+                # write. Any other text naming DESC counts as descending too.
+                descending = descending or bool(_TEXT_DESC.search(part.text))
                 match = _TEXT_KEY_PART.match(part.text)
                 if match and match.group(1) in table.c:
-                    descending = descending or (match.group(2) or "").upper() == "DESC"
                     part = table.c[match.group(1)]
             if isinstance(part, Column):
                 columns.append(part.name)
@@ -350,6 +367,10 @@ def _index_entries(table: Any, dialect: Any) -> list[_Index]:
         if dialect.name == "postgresql":
             ordered = str(kwargs.get("postgresql_using") or "btree").lower() == "btree"
             where = kwargs.get("postgresql_where")
+            # `postgresql_ops` text follows each column in the DDL, so it can carry DESC.
+            ops = kwargs.get("postgresql_ops") or {}
+            if isinstance(ops, dict):
+                descending = descending or any(_TEXT_DESC.search(str(op)) for op in ops.values())
         else:
             prefix_kind = str(kwargs.get("mysql_prefix") or "").upper()
             ordered = prefix_kind not in ("FULLTEXT", "SPATIAL")
@@ -469,7 +490,12 @@ def _column_violations(
             "is a binary floating-point type. Use a scaled integer or a DECIMAL with "
             f"deliberate precision and scale ({GUIDE} > Types and constraints).",
         )
-    native_enum = isinstance(column.type, Enum) and column.type.native_enum
+    # The type each engine creates: `with_variant` and type decorators resolve per
+    # dialect, and a named PostgreSQL ENUM renders as its own name, not "ENUM".
+    effective = [
+        _effective_type(column, dialect) for dialect in (mysql_dialect, postgresql_dialect)
+    ]
+    native_enum = any(isinstance(item, Enum) and item.native_enum for item in effective)
     if native_enum or (on_mysql is not None and on_mysql.name in ("ENUM", "SET")):
         yield violation(
             "db-no-native-enum",
@@ -594,14 +620,21 @@ def _dialect_index_violations(table: Any, dialect: Any) -> Iterator[Violation]:
             )
         if entry.primary or entry.unique or not entry.ordered:
             continue
-        missing = [column for column in primary_columns if column not in entry.columns]
+        # A prefix length (`mysql_length`) indexes only the start of a column, which
+        # is not the full primary key the tie-breaker needs.
+        whole = {
+            column
+            for column, prefix in zip(entry.columns, entry.prefixes, strict=True)
+            if prefix is None
+        }
+        missing = [column for column in primary_columns if column not in whole]
         if missing:
             yield Violation(
                 "db-index-ends-with-primary-key",
                 table.name,
                 item,
-                f"does not contain primary-key column(s) {', '.join(missing)}. Append them "
-                "so the index gives pagination a unique tie-breaker on every engine "
+                f"does not contain primary-key column(s) {', '.join(missing)} in full. "
+                "Append them so the index gives pagination a unique tie-breaker on every engine "
                 f"({GUIDE} > Secondary indexes).",
             )
         covering = _covering_index(entry, entries)
@@ -719,21 +752,29 @@ def _parse_migration(name: str, source: str) -> _Migration:
     return _Migration(name, tree, revision, down)
 
 
-def _module_strings(tree: ast.Module) -> dict[str, str]:
-    """Module-level ``NAME = "literal"`` assignments, to resolve table and SQL constants."""
-    strings: dict[str, str] = {}
+def _module_strings(tree: ast.Module) -> dict[str, str | None]:
+    """Module-level names in assignment order, to resolve table and SQL constants.
+
+    A name bound to a string (a literal, a ``+`` of constants, an f-string of them)
+    maps to it; a name any other module-level statement binds maps to None, so a
+    later non-literal assignment shadows an earlier literal one.
+    """
+    strings: dict[str, str | None] = {}
     for node in tree.body:
-        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant):
-            for target in node.targets:
-                if isinstance(target, ast.Name) and isinstance(node.value.value, str):
-                    strings[target.id] = node.value.value
-        elif (
-            isinstance(node, ast.AnnAssign)
-            and isinstance(node.target, ast.Name)
-            and isinstance(node.value, ast.Constant)
-            and isinstance(node.value.value, str)
-        ):
-            strings[node.target.id] = node.value.value
+        targets: Sequence[ast.expr] = ()
+        value: ast.expr | None = None
+        if isinstance(node, ast.Assign):
+            targets, value = node.targets, node.value
+        elif isinstance(node, ast.AnnAssign):
+            targets, value = [node.target], node.value
+        elif isinstance(node, ast.AugAssign):
+            targets = [node.target]
+        for target in targets:
+            for item in ast.walk(target):
+                if isinstance(item, ast.Name):
+                    single = item is target and isinstance(node, ast.Assign | ast.AnnAssign)
+                    single = single and len(targets) == 1
+                    strings[item.id] = _string(value, strings) if single else None
     return strings
 
 
@@ -773,6 +814,16 @@ def _call_name(node: ast.Call) -> str | None:
         return node.func.attr
     if isinstance(node.func, ast.Name):
         return node.func.id
+    func = node.func
+    if (  # getattr(op, "drop_table")(...)
+        isinstance(func, ast.Call)
+        and isinstance(func.func, ast.Name)
+        and func.func.id == "getattr"
+        and len(func.args) >= 2
+        and isinstance(func.args[1], ast.Constant)
+        and isinstance(func.args[1].value, str)
+    ):
+        return func.args[1].value
     return None
 
 
@@ -794,6 +845,22 @@ _TABLE_ARGUMENT = {
 # Calls whose first argument is SQL that runs.
 _SQL_CALLS = frozenset({"execute", "exec_driver_sql"})
 _SQL_NOISE = re.compile(r"'(?:[^']|'')*'|\"[^\"]*\"|--[^\n]*|/\*.*?\*/", re.DOTALL)
+# String literals and comments only: identifiers may be quoted in DROP statements.
+_SQL_LITERALS = re.compile(r"'(?:[^']|'')*'|--[^\n]*|/\*.*?\*/", re.DOTALL)
+_SQL_IDENTIFIER = r'[`"]?[\w?]+[`"]?(?:\.[`"]?[\w?]+[`"]?)?'
+_SQL_DROP_TABLE = re.compile(
+    rf"\bDROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?({_SQL_IDENTIFIER}(?:\s*,\s*{_SQL_IDENTIFIER})*)",
+    re.IGNORECASE,
+)
+_SQL_ALTER_TABLE = re.compile(
+    rf"\bALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?({_SQL_IDENTIFIER})\s+([^;]*)",
+    re.IGNORECASE,
+)
+_SQL_DROP_COLUMN = re.compile(
+    rf"\bDROP\s+(?:COLUMN\s+)?(?:IF\s+EXISTS\s+)?(?!(?:INDEX|KEY|CONSTRAINT|PRIMARY|FOREIGN|"
+    rf"CHECK|DEFAULT|NOT|PARTITION|EXPRESSION|IDENTITY|SYSTEM)\b)({_SQL_IDENTIFIER})",
+    re.IGNORECASE,
+)
 # A table or column name the lint could not resolve. It never identifies an object:
 # operations on it record nothing, and a drop of it is reported.
 _UNRESOLVED = "?"
@@ -826,24 +893,45 @@ def _operations(migration: _Migration) -> list[_Op]:
 
     A call to a module-level function, or to a function defined in the calling
     function, is followed into its body at the call site, with its parameters bound
-    to the call's literal arguments. A parameter the call doesn't bind to a literal
-    resolves to nothing, so its operations target ``"?"``. A function that nothing
-    on the path calls, and ``downgrade()``, are not followed.
+    to the call's literal arguments. Its other names resolve where Python resolves
+    them: a module-level function sees the module's constants, never its caller's
+    locals; a nested function sees the function that defines it. A parameter the
+    call doesn't bind to a literal resolves to nothing, so its operations target
+    ``"?"``. A function that nothing on the path calls, and ``downgrade()``, are not
+    followed.
     """
     strings = _module_strings(migration.tree)
-    module_functions = {
-        node.name: node
-        for node in migration.tree.body
-        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
-    }
+    # `drop = op.drop_table` (or `from alembic.op import drop_table as drop`) makes a
+    # bare name call an Alembic operation.
+    aliases: dict[str, str] = {}
+    for node in ast.walk(migration.tree):
+        if (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and isinstance(node.value, ast.Attribute)
+            and isinstance(node.value.value, ast.Name)
+            and node.value.value.id == "op"
+        ):
+            aliases[node.targets[0].id] = node.value.attr
+        elif isinstance(node, ast.ImportFrom) and node.module == "alembic.op":
+            for item in node.names:
+                aliases[item.asname or item.name] = item.name
+    # Each callable name maps to its definition, the names it closes over, and the
+    # functions visible where it is defined.
+    module_functions: dict[str, Any] = {}
+    for node in migration.tree.body:
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+            module_functions[node.name] = (node, strings, module_functions)
     found: list[_Op] = []
 
     def run(
         function: ast.FunctionDef | ast.AsyncFunctionDef,
         stack: tuple[str, ...],
         names: Mapping[str, str | None],
+        visible: Mapping[str, Any],
     ) -> None:
-        scope = dict(module_functions)
+        scope: dict[str, Any] = dict(visible)
         batches: dict[str, str] = {}
         body(function.body, scope, batches, stack, dict(names))
 
@@ -866,7 +954,9 @@ def _operations(migration: _Migration) -> list[_Op]:
         names: dict[str, str | None],
     ) -> None:
         if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
-            scope[node.name] = node  # Defined here; followed only when called.
+            # Defined here and followed only when called; it closes over this
+            # function's names (the live mapping, as a Python closure does).
+            scope[node.name] = (node, names, scope)
             return
         if isinstance(node, ast.ClassDef | ast.Lambda):
             return
@@ -913,6 +1003,8 @@ def _operations(migration: _Migration) -> list[_Op]:
         name = _call_name(node)
         if name is None:
             return
+        if isinstance(node.func, ast.Name) and name not in scope:
+            name = aliases.get(name, name)
         receiver = node.func.value if isinstance(node.func, ast.Attribute) else None
         receiver_name = receiver.id if isinstance(receiver, ast.Name) else ""
         if receiver_name in batches:
@@ -924,13 +1016,14 @@ def _operations(migration: _Migration) -> list[_Op]:
             table = _string(_argument(node, position, keyword), names) or _UNRESOLVED
             found.append(_Op(name, node, table, False, statement.lineno, dict(names)))
         if isinstance(node.func, ast.Name) and name not in stack and name != "downgrade":
-            callee = scope.get(name)
-            if callee is not None:
-                run(callee, (*stack, name), _bind(callee, node, names, strings))
+            definition = scope.get(name)
+            if definition is not None:
+                callee, environment, visible = definition
+                run(callee, (*stack, name), _bind(callee, node, names, environment), visible)
 
     upgrade = module_functions.get("upgrade")
     if upgrade is not None:
-        run(upgrade, ("upgrade",), strings)
+        run(upgrade[0], ("upgrade",), strings, module_functions)
     return found
 
 
@@ -938,13 +1031,15 @@ def _bind(
     callee: ast.FunctionDef | ast.AsyncFunctionDef,
     call: ast.Call,
     names: Mapping[str, str | None],
-    strings: Mapping[str, str],
+    environment: Mapping[str, str | None],
 ) -> dict[str, str | None]:
-    """The names inside ``callee`` when ``call`` runs it: each parameter's literal value.
+    """The names inside ``callee`` when ``call`` runs it.
 
-    A parameter the call passes a non-literal to, or leaves to a non-literal default, or
-    that a ``*args``/``**kwargs`` spread might fill, maps to None, shadowing any module
-    constant with the same name.
+    Arguments resolve in the caller's ``names``; everything else in ``environment``,
+    the scope that defines ``callee`` (module constants for a module-level function).
+    A parameter the call passes a non-literal to, or leaves to a non-literal default,
+    or that a ``*args``/``**kwargs`` spread might fill, maps to None, shadowing any
+    outer name.
     """
     arguments = callee.args
     positional = [*arguments.posonlyargs, *arguments.args]
@@ -952,10 +1047,10 @@ def _bind(
     for parameter, default in zip(
         positional[len(positional) - len(arguments.defaults) :], arguments.defaults, strict=True
     ):
-        values[parameter.arg] = _string(default, strings)
+        values[parameter.arg] = _string(default, environment)
     for parameter, default in zip(arguments.kwonlyargs, arguments.kw_defaults, strict=True):
         if default is not None:
-            values[parameter.arg] = _string(default, strings)
+            values[parameter.arg] = _string(default, environment)
     spread = any(isinstance(item, ast.Starred) for item in call.args) or any(
         item.arg is None for item in call.keywords
     )
@@ -966,7 +1061,7 @@ def _bind(
             values[item.arg] = _string(item.value, names)
     every = [parameter.arg for parameter in (*positional, *arguments.kwonlyargs)]
     every += [item.arg for item in (arguments.vararg, arguments.kwarg) if item is not None]
-    bound = {**names}
+    bound = {**environment}
     bound.update({parameter: None if spread else values.get(parameter) for parameter in every})
     return bound
 
@@ -1079,11 +1174,36 @@ def _sql_text(node: ast.AST | None, strings: Mapping[str, str | None]) -> str | 
     if isinstance(node, ast.Call) and _call_name(node) == "text" and node.args:
         node = node.args[0]
     if isinstance(node, ast.JoinedStr):
-        parts = [
-            value.value if isinstance(value, ast.Constant) else " ? " for value in node.values
-        ]
-        return "".join(str(part) for part in parts)
+        parts: list[str] = []
+        for value in node.values:
+            if isinstance(value, ast.Constant):
+                parts.append(str(value.value))
+            elif isinstance(value, ast.FormattedValue) and value.format_spec is None:
+                # A resolvable name splices its value; anything else is unknown text.
+                resolved = _string(value.value, strings) if value.conversion == -1 else None
+                parts.append(resolved if resolved is not None else " ? ")
+            else:
+                parts.append(" ? ")
+        return "".join(parts)
     return _string(node, strings)
+
+
+def _sql_name(identifier: str) -> str:
+    """A table or column name from SQL text: unquoted, schema dropped, ``"?"`` if spliced."""
+    name = identifier.split(".")[-1].strip('`"')
+    return _UNRESOLVED if "?" in name or not name else name
+
+
+def _sql_drops(sql: str) -> Iterator[tuple[str, str]]:
+    """``(table, column)`` for each table (column ``""``) or column the SQL drops."""
+    clean = _SQL_LITERALS.sub(" ", sql)
+    for match in _SQL_DROP_TABLE.finditer(clean):
+        for identifier in match.group(1).split(","):
+            yield _sql_name(identifier.strip()), ""
+    for match in _SQL_ALTER_TABLE.finditer(clean):
+        table = _sql_name(match.group(1))
+        for column in _SQL_DROP_COLUMN.finditer(match.group(2)):
+            yield table, _sql_name(column.group(1))
 
 
 def migration_violations(sources: dict[str, str], checked: Iterable[str]) -> list[Violation]:
@@ -1281,9 +1401,36 @@ def _replay(
                 "declares a foreign key. Keep the relationship in bounded application "
                 f"operations ({GUIDE} > Types and constraints).",
             )
-        elif report and op.name in _SQL_CALLS:
+        elif op.name in _SQL_CALLS:
             sql = _sql_text(_argument(op.call, 0, "statement"), op.names)
-            match = _STORED_ROUTINE.search(_SQL_NOISE.sub(" ", sql)) if sql else None
+            # Raw `DROP TABLE` / `ALTER TABLE ... DROP COLUMN` follow the same staging.
+            for dropped_table, dropped_column in _sql_drops(sql or ""):
+                if dropped_column:
+                    lifetime = columns.pop((dropped_table, dropped_column), _Lifetime())
+                    staged = _resolved(dropped_table, dropped_column) and (
+                        created_here(dropped_table)
+                        or lifetime.created_in == here
+                        or lifetime.retired_before(here)
+                    )
+                else:
+                    lifetime = tables.pop(dropped_table, _Lifetime())
+                    move_columns(dropped_table, None)
+                    staged = _resolved(dropped_table) and (
+                        lifetime.created_in == here or lifetime.retired_before(here)
+                    )
+                if report and not staged:
+                    kind = "column" if dropped_column else "table"
+                    yield violation(
+                        "db-rename-before-drop",
+                        op,
+                        dropped_table,
+                        dropped_column,
+                        f"drops a {kind} in raw SQL that no earlier migration renamed to a "
+                        "deprecated name. Rename it first (to a name containing `deprecated`), "
+                        "observe the deployment, then drop it in a later migration "
+                        f"({GUIDE} > Deployment practices).",
+                    )
+            match = _STORED_ROUTINE.search(_SQL_NOISE.sub(" ", sql)) if report and sql else None
             if match:
                 yield violation(
                     "db-no-stored-procedures",

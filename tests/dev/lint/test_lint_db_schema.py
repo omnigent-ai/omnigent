@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 import sqlalchemy as sa
 import yaml
+from sqlalchemy.dialects import mysql, postgresql
 from sqlalchemy.dialects.mysql import LONGTEXT, VARBINARY
 
 import dev.lint.lint_db_schema as lint
@@ -80,6 +81,29 @@ def test_column_types_and_sizes() -> None:
         sa.Column("precise", sa.Double()),
     )
     assert _findings(multiword) == {("db-column-size", "national"), ("db-no-float", "precise")}
+    # A variant for one engine cannot slip a prohibited type past the rules.
+    variants = sa.Table(
+        "variants",
+        sa.MetaData(),
+        sa.Column("id", Uuid16(), primary_key=True),
+        sa.Column(
+            "state",
+            sa.String(16).with_variant(postgresql.ENUM("a", "b", name="state_enum"), "postgresql"),
+        ),
+        sa.Column("doc", sa.String(64).with_variant(postgresql.JSONB(), "postgresql")),
+        sa.Column("payload", sa.String(64).with_variant(mysql.JSON(), "mysql")),
+        sa.Column("ratio", sa.Integer().with_variant(postgresql.DOUBLE_PRECISION(), "postgresql")),
+        sa.Column("notes", sa.String(64).with_variant(postgresql.TEXT(), "postgresql")),
+        sa.Column("blob", BoundedBinary(100).with_variant(mysql.LONGBLOB(), "mysql")),
+    )
+    assert _findings(variants) == {
+        ("db-no-native-enum", "state"),
+        ("db-no-json", "doc"),
+        ("db-no-json", "payload"),
+        ("db-no-float", "ratio"),
+        ("db-no-text", "notes"),
+        ("db-bounded-binary", "blob"),
+    }
 
 
 def test_keys_constraints_and_defaults() -> None:
@@ -103,6 +127,17 @@ def test_keys_constraints_and_defaults() -> None:
         ("db-no-zero-timestamp", "born"),
     }
     assert ("db-no-default-on-new-table", "count") in _findings(child, new_table=True)
+    # Generated and identity columns carry their own finding, not a database default.
+    generated = sa.Table(
+        "generated",
+        metadata,
+        sa.Column("id", sa.BigInteger, sa.Identity(), primary_key=True),
+        sa.Column("doubled", sa.BigInteger, sa.Computed("id * 2")),
+    )
+    assert _findings(generated, new_table=True) == {
+        ("db-no-auto-increment", "id"),
+        ("db-no-generated-columns", "doubled"),
+    }
 
 
 def test_indexes() -> None:
@@ -127,6 +162,37 @@ def test_indexes() -> None:
         ("db-index-ends-with-primary-key", "ix_indexed_owner"),
         ("db-redundant-index", "ix_indexed_owner"),
         ("db-named-index", "code"),
+    }
+    # A primary-key column indexed by a prefix length is not the full tie-breaker.
+    prefixed = sa.Table(
+        "prefixed",
+        sa.MetaData(),
+        sa.Column("id", sa.String(64), primary_key=True),
+        sa.Column("name", sa.String(64)),
+        sa.Column("title", sa.String(64)),
+        sa.Index("ix_prefixed_name", "name", "id", mysql_length={"id": 1}),
+        # A prefix on a non-key column leaves the primary key whole.
+        sa.Index("ix_prefixed_title", "title", "id", mysql_length={"title": 8}),
+    )
+    assert _findings(prefixed) == {("db-index-ends-with-primary-key", "ix_prefixed_name")}
+    # Every way of writing a descending key part counts as one.
+    descending = sa.Table(
+        "descending",
+        sa.MetaData(),
+        sa.Column("owner", sa.BigInteger, primary_key=True, autoincrement=False),
+        sa.Column("id", Uuid16(), primary_key=True),
+        sa.Column("created", sa.BigInteger),
+        sa.Index(
+            "ix_descending_ops", "owner", "created", "id", postgresql_ops={"created": "DESC"}
+        ),
+        sa.Index("ix_descending_text", "owner", sa.text("created desc nulls last"), "id"),
+        sa.Index("ix_descending_nulls", "owner", sa.desc("created").nulls_last(), "id"),
+        sa.Index("ix_ascending_nulls", "owner", sa.asc("created").nulls_first(), "id"),
+    )
+    assert {item for rule, item in _findings(descending) if rule == "db-no-descending-index"} == {
+        "ix_descending_ops",
+        "ix_descending_text",
+        "ix_descending_nulls",
     }
 
 
@@ -155,19 +221,6 @@ def test_index_options_apply_only_to_their_dialect() -> None:
         ("db-mysql-key-length", "ix_searched_path"),
         ("db-no-descending-index", "ix_searched_created"),
         ("db-no-descending-index", "ix_searched_text_desc"),
-    }
-
-
-def test_generated_and_identity_columns_get_only_their_own_finding() -> None:
-    table = sa.Table(
-        "generated",
-        sa.MetaData(),
-        sa.Column("id", sa.BigInteger, sa.Identity(), primary_key=True),
-        sa.Column("doubled", sa.BigInteger, sa.Computed("id * 2")),
-    )
-    assert _findings(table, new_table=True) == {
-        ("db-no-auto-increment", "id"),
-        ("db-no-generated-columns", "doubled"),
     }
 
 
@@ -251,19 +304,19 @@ def test_migration_rules_use_earlier_migrations_as_history() -> None:
     assert all(item.path == "b2_change.py" and item.line > 0 for item in found)
     # Unchecked migrations are history only: nothing is reported for them.
     assert lint.migration_violations(_HISTORY, []) == []
-
-
-def test_index_appending_columns_is_not_an_in_place_change() -> None:
-    history = dict(_HISTORY)
-    history["b2_change.py"] = _migration(
-        "b2",
-        "a1",
-        """
-        op.drop_index("ix_notes_owner", table_name="notes")
-        op.create_index("ix_notes_owner", "notes", ["owner", "id", "created"])
-        """,
-    )
-    assert lint.migration_violations(history, ["b2_change.py"]) == []
+    # Recreating an index with columns appended keeps every seek it served.
+    appended = {
+        **_HISTORY,
+        "b2_change.py": _migration(
+            "b2",
+            "a1",
+            """
+            op.drop_index("ix_notes_owner", table_name="notes")
+            op.create_index("ix_notes_owner", "notes", ["owner", "id", "created"])
+            """,
+        ),
+    }
+    assert lint.migration_violations(appended, ["b2_change.py"]) == []
 
 
 def test_baseline_grandfathers_model_findings_and_asks_to_remove_fixed_ones() -> None:
@@ -385,6 +438,59 @@ def test_drop_is_staged_only_for_the_object_that_was_renamed() -> None:
         "c3_drop.py": _migration("c3", "b2", 'op.drop_table("notes_deprecated")'),
     }
     assert _rules(history, ["c3_drop.py"]) == {("db-rename-before-drop", "notes_deprecated", "")}
+    # A module-level helper sees module constants, never its caller's locals: this
+    # drops `notes` (the module's `_TABLE`), not the `scratch` table made here.
+    module_scope = _single(
+        '_TABLE = "scratch"\nop.create_table(_TABLE, sa.Column("id", sa.Integer))\n_drop_table()',
+        helpers="""
+        def _drop_table():
+            op.drop_table(_TABLE)
+        """,
+    )
+    assert _rules(module_scope, ["b2_change.py"]) == {("db-rename-before-drop", "notes", "")}
+    # A nested helper sees the function that defines it, so this one drops `scratch`;
+    # a sibling it calls is followed too.
+    nested_scope = _single(
+        """
+        _TABLE = "scratch"
+        op.create_table(_TABLE, sa.Column("id", sa.Integer))
+
+        def _drop_scratch():
+            op.drop_table(_TABLE)
+
+        def _cleanup():
+            _drop_scratch()
+            op.drop_column("notes", "body")
+
+        _cleanup()
+        """
+    )
+    assert _rules(nested_scope, ["b2_change.py"]) == {("db-rename-before-drop", "notes", "body")}
+    # A module constant reassigned to something the lint can't read resolves to nothing.
+    reassigned = _single("op.drop_table(_LATER)")
+    reassigned["b2_change.py"] = reassigned["b2_change.py"].replace(
+        '_TABLE = "notes"', '_TABLE = "notes"\n_LATER = "scratch"\n_LATER = _TABLE.upper()'
+    )
+    assert _rules(reassigned, ["b2_change.py"]) == {("db-rename-before-drop", "?", "")}
+    # Raw SQL, `getattr` and aliased operations drop objects too.
+    for statement, item in (
+        ('op.execute("DROP TABLE IF EXISTS notes")', ""),
+        ('op.execute(f"DROP TABLE {_TABLE}")', ""),
+        ("op.execute(sa.text('ALTER TABLE \"notes\" DROP COLUMN body'))", "body"),
+        ('getattr(op, "drop_table")("notes")', ""),
+        ('drop = op.drop_table\ndrop("notes")', ""),
+    ):
+        assert _rules(_single(statement), ["b2_change.py"]) == {
+            ("db-rename-before-drop", "notes", item)
+        }, statement
+    # Dropping a default, a constraint or an index in SQL drops no column, and SQL text
+    # inside a string literal runs nothing.
+    harmless = _single(
+        'op.execute("ALTER TABLE notes ALTER COLUMN body DROP DEFAULT")\n'
+        'op.execute("ALTER TABLE notes ALTER COLUMN body DROP NOT NULL, DROP INDEX ix_x")\n'
+        "op.execute(\"SELECT 'DROP TABLE notes'\")"
+    )
+    assert _rules(harmless, ["b2_change.py"]) == set()
     # Only a rename to a deprecated name retires a column; an ordinary rename does not.
     renamed = {
         "a1_create.py": _single("pass")["a1_create.py"],
@@ -598,12 +704,23 @@ def test_model_suppression_goes_on_the_first_line_of_the_column(
     assert unexplained == []
 
 
-def test_precommit_hook_runs_when_only_the_baseline_changes() -> None:
+def test_the_rule_stays_wired_into_lint_and_ci() -> None:
+    # Owners review this file, so it pins the wiring that lives in shared files: the
+    # rule is registered, the hook runs on a baseline-only change, and CI fails
+    # without a merge base instead of skipping the baseline and edit checks.
+    from dev.lint import custom_lint
+
+    assert lint.RULE_NAME in {rule.name for rule in custom_lint.RULES}
     config = yaml.safe_load(Path(".pre-commit-config.yaml").read_text())
     hook = next(
         hook for repo in config["repos"] for hook in repo["hooks"] if hook["id"] == "custom-lint"
     )
     assert re.search(hook["files"], lint.BASELINE.relative_to(Path.cwd()).as_posix())
+    workflow = yaml.safe_load(Path(".github/workflows/lint.yml").read_text())
+    steps = [step for job in workflow["jobs"].values() for step in job.get("steps", [])]
+    precommit = next(step for step in steps if "pre-commit run" in str(step.get("run", "")))
+    assert precommit["env"]["DB_SCHEMA_REQUIRE_BASE"] == "1"
+    assert precommit["env"]["DB_SCHEMA_BASE_REF"]
 
 
 def test_baseline_entries_absent_at_the_merge_base_are_reported() -> None:
@@ -631,7 +748,9 @@ def test_edit_to_an_existing_migration_reports_only_what_it_adds() -> None:
     path = "b2_change.py"
     base_source = _HISTORY[path]
     # Unrelated edit: the old findings are not reported again.
-    reworded = {**_HISTORY, path: base_source.replace("pass", "pass  # no-op")}
+    edited = base_source.replace("    _install()\n", "    _install()  # adds the touch trigger\n")
+    assert edited != base_source
+    reworded = {**_HISTORY, path: edited}
     assert lint.edited_migration_violations(reworded, path, base_source) == []
     # A second drop of an unrenamed column is new, even though the file already had one.
     added = base_source.replace(
