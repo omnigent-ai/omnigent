@@ -19,6 +19,7 @@ from omnigent.runner.app_support import (
     _SpecEntry,
 )
 from omnigent.runner.native import _unwrap_resolved_spec
+from omnigent.runtime.prompt import agent_message_content
 from omnigent.util.json_types import JsonObject as _JsonObject
 
 _logger = logging.getLogger("omnigent.runner.app")
@@ -234,7 +235,7 @@ def build_session_history(
                     {
                         "type": "message",
                         "role": item.get("role", "user"),
-                        "content": item.get("content", []),
+                        "content": agent_message_content(item),
                         "id": item.get("id"),
                     }
                 )

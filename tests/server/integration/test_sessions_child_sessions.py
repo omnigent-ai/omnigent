@@ -2631,16 +2631,19 @@ async def test_subagent_message_heals_stale_runner_binding_via_parent(
     assert healed_for == [child["id"]], "heal was not invoked for the stale child"
 
 
-async def test_subagent_message_503s_when_heal_finds_no_live_ancestor(
+async def test_subagent_message_is_rejected_when_heal_finds_no_live_ancestor(
     client: httpx.AsyncClient,
+    db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """
     When both the child's runner and the parent runner are unavailable, the
-    message-send path still returns 503 — recovery must not silently pick an
-    unrelated runner.
+    message is recorded once as a rejected turn — recovery must not silently
+    pick an unrelated runner.
     """
     child = await _create_native_child(client, name="msg-heal-no-ancestor")
+    store = SqlAlchemyConversationStore(db_uri)
+    runner_before = store.get_conversation(child["id"]).runner_id
 
     async def _runner_none(*_args: Any, **_kwargs: Any) -> None:
         return None
@@ -2661,7 +2664,14 @@ async def test_subagent_message_503s_when_heal_finds_no_live_ancestor(
         },
     )
 
-    assert resp.status_code == 503, resp.text
+    assert resp.status_code == 202, resp.text
+    reply = resp.json()
+    assert reply["rejected"] is True, reply
+    items = (await client.get(f"/v1/sessions/{child['id']}/items")).json()["data"]
+    assert [i["id"] for i in items if i["type"] == "message"] == [reply["item_id"]], items
+    assert [i["code"] for i in items if i["type"] == "error"] == ["runner_failed_to_start"], items
+    # Nothing was dispatched elsewhere: the child stays bound to its own runner.
+    assert store.get_conversation(child["id"]).runner_id == runner_before
 
 
 @pytest.mark.parametrize("event_type", ["message", "retry_session"])

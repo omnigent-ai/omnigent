@@ -117,6 +117,7 @@ class _FakeConversation:
     root_conversation_id: str = ""
     terminal_launch_args: list[str] | None = None
     title: str | None = None
+    project_id: str | None = None
 
     def __post_init__(self) -> None:
         self.root_conversation_id = self.root_conversation_id or self.id
@@ -422,7 +423,12 @@ class FakeConversationStore:
         return None
 
     def update_scheduled_run_label(
-        self, conversation_id: str, run_id: str, *, action: str
+        self,
+        conversation_id: str,
+        run_id: str,
+        *,
+        action: str,
+        note_continuation: bool = False,
     ) -> None:
         from omnigent.stores.conversation_store import SCHEDULED_TASK_RUN_LABEL_KEY
 
@@ -4366,7 +4372,12 @@ async def test_a_continued_dispatch_that_fails_keeps_the_label_honest(
             return conv
 
         def update_scheduled_run_label(
-            self, conversation_id: str, run_id: str, *, action: Any
+            self,
+            conversation_id: str,
+            run_id: str,
+            *,
+            action: Any,
+            note_continuation: bool = False,
         ) -> None:
             if action != "begin" and failure in {"settlement_failure", "abandoned_pending"}:
                 raise RuntimeError("settlement storage unavailable")
@@ -4377,7 +4388,7 @@ async def test_a_continued_dispatch_that_fails_keeps_the_label_honest(
                     stamp_entered.set()
                     assert stamp_released.wait(10)
             SqlAlchemyConversationStore(db_uri).update_scheduled_run_label(
-                conversation_id, run_id, action=action
+                conversation_id, run_id, action=action, note_continuation=note_continuation
             )
 
     overlapping = failure.startswith("two_before_send")
@@ -5395,6 +5406,18 @@ def test_new_session_run_titles_carry_the_fire_time_in_the_task_timezone(
 
 
 # ── Runs that start from a copy of a session ───────────────────────────────
+
+
+def test_a_factory_slack_manager_run_sends_the_sender_note_with_its_saved_prompt() -> None:
+    """Sender facts reach a Slack manager at run time, so its saved prompt never changes."""
+    from omnigent.factory.beta.slack_manager import manager_configuration
+    from omnigent.factory.slack_trigger import MANAGER_SENDER_FACTS_NOTE
+
+    saved = manager_configuration("1" * 32, "2" * 32, "C0FORWARD")["prompt"]
+    text = fire_mod._task_event(_task(prompt=saved)).data["content"][0]["text"]
+    assert "omnigent-trigger" not in text
+    assert text.startswith("This automation watches Slack")
+    assert text.index(MANAGER_SENDER_FACTS_NOTE) < text.index("<omnigent-automation-context>")
 
 
 def test_a_run_from_a_session_sends_its_instructions_or_the_opener_when_empty() -> None:

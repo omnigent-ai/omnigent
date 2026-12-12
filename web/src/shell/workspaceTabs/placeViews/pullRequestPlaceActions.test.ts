@@ -85,7 +85,7 @@ describe("pull request tab", () => {
     ).toEqual({ type: "none" });
     expect(pullRequestListShown()).toEqual({
       type: "navigate",
-      place: { kind: "pulls" },
+      place: { kind: "pulls", chosen: true },
       replace: false,
     });
   });
@@ -304,5 +304,29 @@ describe("pullRequestNewTabPlace", () => {
     expect(file).toEqual({ kind: "pull", url: PR, view: "changes", path: "src/a.ts" });
     // The tab shows all of it: the panel opens that file's cursor, with nothing left unshown.
     expect(unshownPullRequestParts(file)).toBeNull();
+  });
+});
+
+describe("the Pull Requests app's tab on its only pull request", () => {
+  const app = {
+    kind: "pull",
+    url: "https://github.com/o/r/pull/7",
+    view: "summary",
+    list: true,
+    app: true,
+  } as const;
+
+  it("stays the app through its sub-views, the list beside it and what it shows", () => {
+    const moved = pullRequestViewChanged(
+      app,
+      { selected: "https://github.com/o/r/pull/7", showingDetails: true, subtab: "changes" },
+      false,
+      samePlace,
+    );
+    expect(moved).toMatchObject({ type: "navigate", place: { view: "changes", app: true } });
+    expect(listedPullRequestChosen(app, "https://github.com/o/r/pull/8")).toMatchObject({
+      place: { url: "https://github.com/o/r/pull/8", list: true, app: true },
+    });
+    expect(shownPullRequestPlace({ ...app, focus: "checks" })).toEqual(app);
   });
 });

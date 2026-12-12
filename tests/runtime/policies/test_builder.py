@@ -1444,8 +1444,10 @@ def test_build_issues_one_read_and_one_tree_scan(
     preloaded: bool,
 ) -> None:
     """
-    One engine build costs one conversation read plus ONE spawn-tree scan,
-    and nothing at all for the read when the caller supplies the row.
+    One engine build costs one conversation read plus ONE spawn-tree read,
+    and nothing at all for the conversation read when the caller supplies the
+    row. The tree read hydrates full rows only for the conversation and its
+    root.
 
     Counts SQL STATEMENTS, not store-method calls: the redundancy this
     change removes was measured in queries, and a store-call count cannot
@@ -1492,18 +1494,21 @@ def test_build_issues_one_read_and_one_tree_scan(
     assert engine._subtree_usage is not None
     assert engine._subtree_usage["total_cost_usd"] == pytest.approx(0.05)
 
-    # The tree scan is one paged listing; the conversation read is a triplet
-    # (row + metadata + labels) and disappears entirely with a preload.
-    # Shape first, then the total. SQLite's connection PRAGMAs are setup, not
-    # work the builder asked for.
+    # The tree scan is one walk of the tree's ids and parents, then full rows
+    # only for the conversation and its root, and usage for the other members;
+    # the conversation read is a triplet (row + metadata + labels) and
+    # disappears entirely with a preload. Shape first, then the total. SQLite's
+    # connection PRAGMAs are setup, not work the builder asked for.
     executed = [" ".join(q.split()) for q in statements if not q.startswith("PRAGMA")]
     tree_scans = [q for q in executed if "root_conversation_id = " in q]
     point_reads = [q for q in executed if "FROM conversations" in q and "conversations.id = " in q]
     assert len(tree_scans) == 1, executed
     assert len(point_reads) == (0 if preloaded else 1), executed
-    # A conversation read is a triplet (row + metadata + labels), and so is the
-    # tree scan; the preload removes one whole triplet.
-    assert len(executed) == (3 if preloaded else 6), [q[:80] for q in executed]
+    # The tree read is four statements, however big the tree's page: the walk
+    # with each member's usage, and the two full rows as one bulk triplet (a
+    # store split across two databases reads the usage separately, five). The
+    # preload removes the conversation read's triplet.
+    assert len(executed) == (4 if preloaded else 7), [q[:80] for q in executed]
 
 
 def test_tree_load_reads_a_wide_tree_in_one_unpaged_scan(
@@ -2052,6 +2057,13 @@ class _MutateOnTreeLoad:
             self._hazard()
         return self._inner.list_conversations(*args, **kwargs)  # type: ignore[attr-defined]
 
+    def list_spawn_tree_for_policy_page(self, *args: object, **kwargs: object) -> object:
+        # The engine's tree scan when the store offers the light read.
+        if not self._fired:
+            self._fired = True
+            self._hazard()
+        return self._inner.list_spawn_tree_for_policy_page(*args, **kwargs)  # type: ignore[attr-defined]
+
     def __getattr__(self, name: str) -> object:
         return getattr(self._inner, name)
 
@@ -2194,12 +2206,14 @@ def test_engine_seeds_the_new_tree_when_a_child_is_recreated_elsewhere(
     )
 
 
+@pytest.mark.parametrize("read", ["light", "full-rows"])
 @pytest.mark.parametrize("preload", [True, False], ids=["preloaded", "no-preload"])
 @pytest.mark.parametrize("mutation", ["switch", "delete"])
 def test_engine_refuses_a_tree_assembled_across_a_change(
     conversation_store: SqlAlchemyConversationStore,
     preload: bool,
     mutation: str,
+    read: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """
@@ -2238,8 +2252,7 @@ def test_engine_refuses_a_tree_assembled_across_a_change(
             self._pages = 0
             self._fired = False
 
-        def list_conversations(self, *args: object, **kwargs: object):
-            page = self._inner.list_conversations(*args, **kwargs)  # type: ignore[arg-type]
+        def _after_page(self, page):
             self._pages += 1
             # Fire once the page holding the evaluated row has been read —
             # which page that is depends on listing order, so keying on "page
@@ -2252,17 +2265,29 @@ def test_engine_refuses_a_tree_assembled_across_a_change(
                     asyncio.run(self._inner.delete_conversation(child.id))
             return page
 
+        def list_conversations(self, *args: object, **kwargs: object):
+            return self._after_page(self._inner.list_conversations(*args, **kwargs))  # type: ignore[arg-type]
+
+        def list_spawn_tree_for_policy_page(self, *args: object, **kwargs: object):
+            if read == "full-rows":
+                return None  # the store declines the light read: full rows are listed
+            return self._after_page(
+                self._inner.list_spawn_tree_for_policy_page(*args, **kwargs)  # type: ignore[arg-type]
+            )
+
         def __getattr__(self, name: str):
             return getattr(self._inner, name)
 
     # One row per page, so the tree genuinely pages. A switch survives the
-    # walk and is caught by the paged-tree guard ("moved"). A delete of the
-    # evaluated row invalidates the page cursor, so the walk restarts and the
-    # clean re-read observes the row is genuinely gone ("disappeared") — a
-    # different guard, same fail-closed refusal.
+    # walk and is caught by the paged-tree guard ("moved"). Listing full rows, a
+    # delete of the evaluated row invalidates the page cursor, so the walk
+    # restarts and the clean re-read observes the row is genuinely gone
+    # ("disappeared"). The light read pages by id, so its cursor never goes
+    # stale: the walk finishes and the paged-tree guard's confirming read finds
+    # the row gone ("moved"). Different guards, the same fail-closed refusal.
     expected = (
         "moved while its spawn tree"
-        if mutation == "switch"
+        if mutation == "switch" or read == "light"
         else "disappeared while building its policy engine"
     )
     original_page_size = builder_mod._SUBTREE_USAGE_PAGE_SIZE

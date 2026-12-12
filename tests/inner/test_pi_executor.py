@@ -7239,6 +7239,126 @@ def test_prompt_that_never_reaches_pi_keeps_interruption_marker_pending() -> Non
     _run(_test())
 
 
+class _ParkedDrainWriter(_FakeStreamWriter):
+    """Stdin whose first ``drain()`` parks until the test releases it (a full pipe)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.parked = asyncio.Event()
+        self.release = asyncio.Event()
+        self._parked_once = False
+
+    async def drain(self) -> None:
+        if not self._parked_once:
+            self._parked_once = True
+            self.parked.set()
+            await self.release.wait()
+
+
+@pytest.mark.parametrize("aborted_message_end", [True, False])
+def test_interrupt_during_stalled_prompt_write_is_kept(aborted_message_end: bool) -> None:
+    """An interrupt that lands while the prompt write is parked must survive it (#15084).
+
+    (a) With an aborted ``message_end``, the abort is the one the user requested:
+        the turn completes and the session is kept.
+    (b) Settled between model calls, the follow-up prompt still carries the
+        interruption marker.
+    """
+
+    async def _test() -> None:
+        aborted = _assistant_message(stop_reason="aborted", error_message="aborted")
+        executor, rpc = _session_executor([])
+        writer = _ParkedDrainWriter()
+        rpc.process.stdin = writer
+        first_message = {
+            "role": "user",
+            "content": "Write a long essay.",
+            "session_id": _SESSION_KEY,
+        }
+
+        async def _consume() -> list:
+            return [event async for event in executor.run_turn([first_message], [], "system")]
+
+        turn = asyncio.create_task(_consume())
+        await asyncio.wait_for(writer.parked.wait(), timeout=5)
+
+        assert await executor.interrupt_session(_SESSION_KEY)
+        writer.release.set()
+        settlement = [
+            _rpc_frame(type="response", success=True),
+            _rpc_frame(type="response", command="abort", success=True),
+        ]
+        if aborted_message_end:
+            settlement += [
+                _rpc_frame(type="message_start", message={"role": "assistant"}),
+                _rpc_frame(type="message_end", message=aborted),
+                _rpc_frame(type="agent_end", messages=[aborted], willRetry=False),
+            ]
+        else:
+            settlement.append(_rpc_frame(type="agent_end", messages=[], willRetry=False))
+        settlement += [_rpc_frame(type="agent_settled", aborted=True), *_plain_answer_frames("OK")]
+        for frame in settlement:
+            rpc._line_queue.put_nowait(frame)
+        first = await asyncio.wait_for(turn, timeout=5)
+
+        history = [
+            first_message,
+            {"role": "user", "content": INTERRUPTION_MARKER_TEXT},
+            {"role": "user", "content": "Summarize instead.", "session_id": _SESSION_KEY},
+        ]
+        follow_up = [event async for event in executor.run_turn(history, [], "system")]
+
+        assert [type(e) for e in first] == [TurnComplete]
+        assert _SESSION_KEY in executor._session_states
+        assert [e.response for e in follow_up if isinstance(e, TurnComplete)] == ["OK"]
+        commands = [json.loads(line) for line in writer.data]
+        assert [command["type"] for command in commands] == ["prompt", "abort", "prompt"]
+        assert commands[2]["message"] == f"{INTERRUPTION_MARKER_TEXT}\n\nSummarize instead."
+
+    _run(_test())
+
+
+def test_prompt_write_failure_keeps_interruption_marker_pending(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A prompt whose write fails never reached Pi, so its marker stays for the next turn."""
+
+    async def _test() -> None:
+        executor, rpc = _session_executor(_plain_answer_frames("OK"))
+        state = executor._session_states[_SESSION_KEY]
+        state._has_sent_prompt = True
+        state.abort_requested = True
+        send = rpc.send_command
+        failures = [BrokenPipeError("test prompt write failed")]
+
+        async def fail_once(command: dict) -> None:
+            if failures:
+                raise failures.pop()
+            await send(command)
+
+        monkeypatch.setattr(rpc, "send_command", fail_once)
+        history = [
+            {"role": "user", "content": "Write a long essay."},
+            {"role": "user", "content": INTERRUPTION_MARKER_TEXT},
+            {"role": "user", "content": "Summarize instead.", "session_id": _SESSION_KEY},
+        ]
+        rejected = [event async for event in executor.run_turn(list(history), [], "system")]
+
+        assert [type(e) for e in rejected] == [ExecutorError]
+        assert state.abort_requested
+
+        answered = [event async for event in executor.run_turn(list(history), [], "system")]
+
+        assert [e.response for e in answered if isinstance(e, TurnComplete)] == ["OK"]
+        commands = [json.loads(line) for line in rpc.process.stdin.data]
+        assert [command["message"] for command in commands] == [
+            f"{INTERRUPTION_MARKER_TEXT}\n\nSummarize instead."
+        ]
+        assert not state.abort_requested
+
+    _run(_test())
+
+
 def test_settled_rejected_prompt_evicts_session() -> None:
     """A prompt pi refuses leaves the session in an unknown state; drop it."""
 
@@ -7459,3 +7579,21 @@ async def test_generic_catalog_discovery_does_not_block_runtime(
             beat.cancel()
             await asyncio.gather(beat, return_exceptions=True)
         await executor.close()
+
+
+def test_models_json_uncatalogued_gpt_without_none_effort_maps_levels() -> None:
+    """A fallback-registered GPT-6 Astra still declares the levels its endpoint rejects."""
+    models = _build_models_json(
+        "https://host.example.com",
+        "tok",
+        model="databricks-gpt-6-2-astra",
+    )
+
+    [entry] = models["providers"]["databricks-openai"]["models"]
+    assert entry["reasoning"] is True
+    assert entry["thinkingLevelMap"] == {
+        "off": None,
+        "minimal": None,
+        "xhigh": "xhigh",
+        "max": "max",
+    }

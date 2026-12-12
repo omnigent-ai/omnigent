@@ -7,7 +7,7 @@ import logging
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any
 
-from omnigent.factory.project_settings import factory_settings
+from omnigent.factory.project_settings import factory_enabled
 from omnigent.factory.slack_trigger import factory_target
 from omnigent.server.routes.scheduled_task_permissions import (
     owns_scheduled_task,
@@ -55,7 +55,7 @@ async def manager_fire_problem(
     if (
         project is None
         or not owns_scheduled_task(task, scheduled_task_owner_id(project.user_id))
-        or factory_settings(project.config).get("enabled") is not True
+        or not factory_enabled(project.config)
     ):
         return "The Slack link or project is unavailable.", "factory_slack_binding_unavailable"
     preflight = factory.slack_manager_preflight
