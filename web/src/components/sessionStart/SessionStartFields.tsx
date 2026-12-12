@@ -394,8 +394,9 @@ export function useSessionStart(scope: string) {
     if (agent === undefined) throw new Error("Choose an agent to start the session.");
     const { text } = request;
     // A sandbox create can carry the first message, which the server sends once the sandbox is up.
+    // A start with no first message sends none.
     const serverSendsText =
-      sandboxSelected && info !== "loading" && info.durable_initial_input === true;
+      text !== "" && sandboxSelected && info !== "loading" && info.durable_initial_input === true;
     const modelOverride = pinnedValue(runConfig.modelOverride);
     const reasoningEffort = pinnedValue(runConfig.reasoningEffort);
     try {

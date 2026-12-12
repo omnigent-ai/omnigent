@@ -48,8 +48,17 @@ function useMainSessionKey() {
   ];
 }
 
-/** Reads the Main session again, after its session may have been archived, restored or deleted. */
-export function refreshMainSession(queryClient: QueryClient): void {
+/**
+ * Reads the Main session again after sessions were archived, restored or deleted. A cached Main
+ * among `retired` (archived or deleted) is dropped at once, so nothing opens it while the read
+ * is in flight or if it fails.
+ */
+export function refreshMainSession(queryClient: QueryClient, retired: readonly string[]): void {
+  if (retired.length > 0) {
+    queryClient.setQueriesData<MainSessionState>({ queryKey: [MAIN_SESSION_QUERY_KEY] }, (old) =>
+      old?.session_id != null && retired.includes(old.session_id) ? { session_id: null } : old,
+    );
+  }
   void queryClient.invalidateQueries({ queryKey: [MAIN_SESSION_QUERY_KEY] });
 }
 
@@ -72,7 +81,9 @@ export function useMainSession({ fresh = false }: { fresh?: boolean } = {}) {
     queryFn: async () => readJson(await authenticatedFetch("/v1/main-session")),
   });
   const available = advertised && !isMainSessionUnsupported(query.error);
-  return { available, state: available ? query.data : undefined, query };
+  // Cached data a failed read left behind may name a session since archived elsewhere.
+  const state = available && !query.isError ? query.data : undefined;
+  return { available, state, query };
 }
 
 /** Makes a session the caller's Main session; refused (409) while another is open. */

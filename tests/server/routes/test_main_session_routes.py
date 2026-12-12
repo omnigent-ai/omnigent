@@ -151,6 +151,9 @@ async def test_each_user_has_one_main_session_until_they_archive_it(
         assert (await _state(client, ALICE))["session_id"] == second
         # Bob's Main session is his own.
         assert (await _state(client, BOB))["session_id"] is None
+        # A Main session whose owner grant is gone is no longer reported.
+        server.permissions.grant(ALICE, second, LEVEL_READ)
+        assert (await _state(client, ALICE))["session_id"] is None
 
 
 async def test_only_the_callers_own_open_top_level_session_can_be_chosen(
@@ -167,16 +170,4 @@ async def test_only_the_callers_own_open_top_level_session_can_be_chosen(
         for session_id in (bobs, shared, child, archived, uuid4().hex):
             response = await client.put(ROUTE, headers=_as(ALICE), json={"session_id": session_id})
             assert response.status_code == 400, (session_id, response.text)
-        assert (await _state(client, ALICE))["session_id"] is None
-
-
-async def test_a_main_session_that_lost_its_owner_grant_is_not_reported(
-    db_uri: str, tmp_path: Path
-) -> None:
-    async with _client(db_uri, tmp_path) as (client, server):
-        session_id = server.session(ALICE)
-        assert (
-            await client.put(ROUTE, headers=_as(ALICE), json={"session_id": session_id})
-        ).status_code == 200
-        server.permissions.grant(ALICE, session_id, LEVEL_READ)
         assert (await _state(client, ALICE))["session_id"] is None

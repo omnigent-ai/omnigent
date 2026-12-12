@@ -1409,7 +1409,7 @@ export function useArchiveConversation() {
     },
     onSuccess: (updated, { archived }, context) => {
       // A Main session that was archived or deleted no longer holds the slot.
-      refreshMainSession(queryClient);
+      refreshMainSession(queryClient, archived ? [updated.id] : []);
       markConversationSeen(updated.id, updated.updated_at);
       queryClient.setQueryData<Session>(["session", updated.id], (old) =>
         old ? { ...old, archived } : old,
@@ -1647,7 +1647,7 @@ export function useStopAndDeleteConversation() {
     },
     onSuccess: (_data, { id }, context) => {
       // A Main session that was archived or deleted no longer holds the slot.
-      refreshMainSession(queryClient);
+      refreshMainSession(queryClient, [id]);
       finalizeDeletedConversations(queryClient, [id], context?.snapshot);
     },
   });
@@ -1790,7 +1790,7 @@ export function useBulkArchiveConversations() {
     },
     onSuccess: (data, { ids, archived }, context) => {
       // A Main session that was archived or deleted no longer holds the slot.
-      refreshMainSession(queryClient);
+      refreshMainSession(queryClient, archived ? data.map((row) => row.id) : []);
       if (archived && context?.marked !== undefined) {
         expireSessionsArchiving(context.marked, ids);
       }
@@ -1953,7 +1953,7 @@ export function useBulkDeleteConversations() {
     onMutate: ({ ids }) => paintConversationsDeleted(queryClient, ids),
     onSuccess: (_data, { ids }, context) => {
       // A Main session that was archived or deleted no longer holds the slot.
-      refreshMainSession(queryClient);
+      refreshMainSession(queryClient, ids);
       finalizeDeletedConversations(queryClient, ids, context);
     },
     onError: (error, { ids }, snapshot) => {

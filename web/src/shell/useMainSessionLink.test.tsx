@@ -31,7 +31,7 @@ function serve(answer: { mainSession: () => Response }) {
 }
 
 function wrapper(features: Record<string, boolean>) {
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false, retryDelay: 1 } } });
   return ({ children }: { children: ReactNode }) => (
     <QueryClientProvider client={client}>
       <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, features }}>
@@ -74,7 +74,11 @@ describe("useMainSessionLink", () => {
 
   it("opens the setup page, then the Main session, and setup again once it's archived", async () => {
     let mainSessionId: string | null = null;
-    serve({ mainSession: () => Response.json({ session_id: mainSessionId }) });
+    let failing = false;
+    serve({
+      mainSession: () =>
+        failing ? Response.json({}, { status: 500 }) : Response.json({ session_id: mainSessionId }),
+    });
     const { result: link } = renderHook(() => useMainSessionLink(), {
       wrapper: wrapper({ main_session: true }),
     });
@@ -88,10 +92,19 @@ describe("useMainSessionLink", () => {
     );
     await waitFor(() => expect(archive.current.link).toEqual({ to: "/c/conv_main" }));
 
-    // Archiving it refreshes Main without waiting for the cache to go stale.
-    mainSessionId = null;
+    // Archiving it drops it at once, even when the read that follows fails.
+    failing = true;
     await act(async () => {
       await archive.current.archive.mutateAsync({ id: "conv_main", archived: true });
+    });
+    // The read fails, and the logo falls back to New session rather than the archived session.
+    await waitFor(() => expect(archive.current.link).toBeNull());
+
+    // Once reads work again, it opens the setup page.
+    failing = false;
+    mainSessionId = null;
+    await act(async () => {
+      await archive.current.archive.mutateAsync({ id: "conv_main", archived: false });
     });
     await waitFor(() => expect(archive.current.link).toEqual({ to: "/main" }));
   });

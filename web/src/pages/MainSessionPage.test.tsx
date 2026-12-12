@@ -12,13 +12,14 @@ import { type Host, useHostModelOptions, useHosts } from "@/hooks/useHosts";
 import { useSandboxModelOptions } from "@/hooks/useSandboxModelOptions";
 import type * as SandboxModelOptionsModule from "@/hooks/useSandboxModelOptions";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
-import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
+import { FALLBACK_SERVER_INFO, type ServerInfo } from "@/lib/capabilities";
 import { authenticatedFetch } from "@/lib/identity";
 import type * as IdentityModule from "@/lib/identity";
 import type * as RoutingModule from "@/lib/routing";
 import { createSession } from "@/lib/sessionsApi";
 import type * as SessionsApiModule from "@/lib/sessionsApi";
 import { testAgent } from "@/test/agentFixtures";
+import { toast } from "sonner";
 
 import { MainSessionPage } from "./MainSessionPage";
 
@@ -61,6 +62,8 @@ interface Server {
   putAnswers: Response[];
   puts: string[];
   archived: string[];
+  /** Whether archiving a session fails. */
+  archiveFails?: boolean;
 }
 
 function serve(server: Server) {
@@ -78,6 +81,7 @@ function serve(server: Server) {
       return Response.json({ session_id: sessionId });
     }
     if (init?.method === "PATCH" && url.includes("/v1/sessions/")) {
+      if (server.archiveFails) return Response.json({}, { status: 500 });
       server.archived.push(decodeURIComponent(url.split("/v1/sessions/")[1]!));
       return Response.json({ id: "conv_new", updated_at: 1 });
     }
@@ -100,10 +104,13 @@ function newServer(overrides: Partial<Server> = {}): Server {
 
 function renderPage(
   client = new QueryClient({ defaultOptions: { queries: { retry: false, retryDelay: 1 } } }),
+  info: Partial<ServerInfo> = {},
 ) {
   const ui = () => (
     <QueryClientProvider client={client}>
-      <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, features: { main_session: true } }}>
+      <CapabilitiesProvider
+        info={{ ...FALLBACK_SERVER_INFO, ...info, features: { main_session: true } }}
+      >
         <TooltipProvider>
           <MemoryRouter>
             <MainSessionPage />
@@ -200,6 +207,43 @@ describe("MainSessionPage", () => {
     );
     expect(server.archived).toEqual(["conv_new"]);
     expect(navigate).not.toHaveBeenCalledWith("/c/conv_new");
+  });
+
+  it("says so when it can't archive its extra session, and still opens the other one", async () => {
+    const toastError = vi.spyOn(toast, "error");
+    const server = newServer({ archiveFails: true });
+    renderPage();
+    const start = await screen.findByTestId("main-session-start");
+    server.mainSessionId = "conv_other_tab";
+    server.putAnswers.push(Response.json({}, { status: 409 }));
+    fireEvent.click(start);
+
+    await waitFor(() =>
+      expect(navigate).toHaveBeenCalledWith("/c/conv_other_tab", { replace: true }),
+    );
+    expect(toastError).toHaveBeenCalledWith(expect.stringContaining("Archive the extra"));
+    toastError.mockRestore();
+  });
+
+  it("starts a sandbox Main without queuing a first message", async () => {
+    newServer();
+    vi.mocked(useHosts).mockReturnValue({ data: [] } as unknown as ReturnType<typeof useHosts>);
+    localStorage.setItem("omnigent:last-host-choice", "sandbox");
+    renderPage(undefined, {
+      managed_sandboxes_enabled: true,
+      sandbox_provider: "modal",
+      sandbox_providers: ["modal"],
+      durable_initial_input: true,
+    });
+
+    const start = await screen.findByTestId("main-session-start");
+    await waitFor(() => expect(start).toBeEnabled());
+    fireEvent.click(start);
+
+    await waitFor(() => expect(navigate).toHaveBeenCalledWith("/c/conv_new"));
+    const options = vi.mocked(createSession).mock.calls[0]![2];
+    expect(options?.sandbox).toBeDefined();
+    expect(options?.initialInput).toBeUndefined();
   });
 
   it("names the session it already started when trying again after a failed naming", async () => {
