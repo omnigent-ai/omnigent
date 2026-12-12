@@ -546,6 +546,7 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
         shell_tool_name="shell",
         shell_tool_prompt=_SHELL_PROMPT,
         instruction_delivery=_ID.NOT_DELIVERED,
+        workspace_file_mentions=True,
     ),
     "kimi-native": _C(
         _IM.NATIVE_TUI,
