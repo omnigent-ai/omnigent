@@ -324,6 +324,9 @@ def _candidate_problem(
     lazy_start = factory.slack_manager_lazy_start
     if lazy_start is None or not lazy_start():
         return "Slack manager lazy start is off; the replacement was removed."
+    refusal = _first_start_refusal(factory, task)
+    if refusal is not None:
+        return refusal
     if payload.get("desired_state", "active") != "active":
         return "This Slack link is paused in Connections."
     if not matches(task, target[0], {**payload, "id": target[1]}):
@@ -765,6 +768,9 @@ def cleanup_pending_manager(
     target = (project_id, binding_id)
     if snapshot is not None:
         _require_owner(snapshot, actor)
+    if snapshot is not None:
+        # Stop the displaced watcher's sandbox before its task goes; a failure keeps it pending.
+        teardown_automation_sandbox(factory, snapshot)
     if clear:
         _require_repair_operation(
             factory, project_id, binding_id, payload.get("manager_operation")
@@ -1422,15 +1428,13 @@ def adopt_candidate(
         _logger.warning("Slack manager replacement was not swapped in: %s", ids, exc_info=True)
         _discard_candidate(factory, project_id, binding_id, candidate_id, None)
         return False
-    # The replaced watcher's sandbox goes first; its record is removed by the retirement below.
-    if previous is not None:
-        _best_effort(
-            "tear down the replaced sandbox",
-            ids,
-            lambda: teardown_automation_sandbox(factory, previous),
-        )
-    cleanup_pending_manager(
-        factory, project_id, binding_id, {**payload, **swap}, actor=candidate.user_id
+    # The swap is committed; a failed retirement stays pending for the next Repair or Unlink.
+    _best_effort(
+        "retire the replaced watcher",
+        ids,
+        lambda: cleanup_pending_manager(
+            factory, project_id, binding_id, {**payload, **swap}, actor=candidate.user_id
+        ),
     )
     return True
 

@@ -19,6 +19,7 @@ from sqlalchemy import (
     asc,
     delete,
     desc,
+    func,
     or_,
     select,
     tuple_,
@@ -2025,6 +2026,32 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             )
 
         return run_write_transaction(self._session_immediate, "fail_stale_task_runs", write)
+
+    def get_in_flight_run_for_conversation(
+        self, conversation_id: str, *, now: int, running_since: int
+    ) -> ScheduledTaskRun | None:
+        """The conversation's run that holds its manager's start, bounded as recovery bounds it."""
+        starting_code = encode_scheduled_task_run_status("starting")
+        running_code = encode_scheduled_task_run_status("running")
+        began = func.coalesce(SqlScheduledTaskRun.fired_at, SqlScheduledTaskRun.scheduled_at)
+        with self._session("select_in_flight_run_by_conversation") as session:
+            stmt = (
+                select(SqlScheduledTaskRun)
+                .where(
+                    SqlScheduledTaskRun.workspace_id == current_workspace_id(),
+                    SqlScheduledTaskRun.conversation_id == conversation_id,
+                    or_(
+                        and_(
+                            SqlScheduledTaskRun.status == starting_code,
+                            SqlScheduledTaskRun.lease_expires_at > now,
+                        ),
+                        and_(SqlScheduledTaskRun.status == running_code, began > running_since),
+                    ),
+                )
+                .limit(1)
+            )
+            row = session.execute(stmt).scalars().first()
+            return _run_to_entity(row) if row is not None else None
 
     def get_running_run_by_conversation(self, conversation_id: str) -> ScheduledTaskRun | None:
         """Return the ``running`` run for a conversation, or ``None``.

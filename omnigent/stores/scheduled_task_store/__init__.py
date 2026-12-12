@@ -729,6 +729,19 @@ class ScheduledTaskStore(ABC):
         ...
 
     @abstractmethod
+    def get_in_flight_run_for_conversation(
+        self, conversation_id: str, *, now: int, running_since: int
+    ) -> ScheduledTaskRun | None:
+        """
+        Return the conversation's run that still holds its manager's start, or ``None``.
+
+        A ``starting`` run holds it while its lease runs past *now*. A ``running`` run holds
+        it when it began after *running_since*, the stale-run cutoff. Older runs are left to
+        lease recovery and the stale-run backstop.
+        """
+        ...
+
+    @abstractmethod
     def get_running_run_by_conversation(self, conversation_id: str) -> ScheduledTaskRun | None:
         """
         Return the ``running`` run for a conversation, or ``None``.

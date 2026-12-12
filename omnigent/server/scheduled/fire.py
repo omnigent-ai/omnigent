@@ -152,6 +152,7 @@ from omnigent.server.scheduled.harness_settings import (
     validate_scheduled_permission_mode,
 )
 from omnigent.server.scheduled.rrule import is_one_time_rule
+from omnigent.server.scheduled.run_reconciler import STALE_RUN_MAX_AGE_SECONDS
 from omnigent.server.scheduled.run_sharing import (
     delete_task_grants,
     is_managed_run_session,
@@ -1449,7 +1450,7 @@ async def _release_replaceable_session(deps: FireDeps, task: ScheduledTask) -> S
         conv is not None
         and factory_target(task.prompt) is not None
         and (conv.host_id is None or await is_candidate_fire(deps.app_state, task))
-        and await asyncio.to_thread(_first_start_running, deps, conv.id)
+        and await asyncio.to_thread(_active_attach_run, deps, conv.id) is not None
     ):
         # A poll during a manager's start leaves its session for that start to bind.
         raise _CannotLaunchScheduledFire(
@@ -1491,12 +1492,12 @@ async def _release_replaceable_session(deps: FireDeps, task: ScheduledTask) -> S
     return replace(task, session_id=stored.session_id)
 
 
-def _first_start_running(deps: FireDeps, conversation_id: str) -> bool:
-    """Whether a run that recorded this session is still starting or running."""
-    store = deps.scheduled_task_store
-    return store.get_running_run_by_conversation(
-        conversation_id
-    ) is not None or store.has_starting_run_for_conversation(conversation_id)
+def _active_attach_run(deps: FireDeps, conversation_id: str) -> Any | None:
+    """The run of this session that still holds its manager's start, if any."""
+    now = int(time.time())
+    return deps.scheduled_task_store.get_in_flight_run_for_conversation(
+        conversation_id, now=now, running_since=now - STALE_RUN_MAX_AGE_SECONDS
+    )
 
 
 async def _sandbox_never_started(deps: FireDeps, task: ScheduledTask, conv: Conversation) -> bool:
@@ -3612,7 +3613,16 @@ async def _end_failed_first_start(deps: FireDeps, task: ScheduledTask, session_i
 
 
 async def _settle_candidate_start(deps: FireDeps, task: ScheduledTask, session_id: str) -> None:
-    """A bound replacement swaps in, and its attach-only run ends; a refused one is removed."""
+    """Swap a bound replacement in and end its attach-only run, once that run is running.
+
+    Either hand-off path may call this first. A run still starting, or a replacement already
+    swapped in, is left for the other call, so the swap happens once.
+    """
+    if not await is_candidate_fire(deps.app_state, task):
+        return
+    run = await asyncio.to_thread(_active_attach_run, deps, session_id)
+    if run is None or run.status != "running":
+        return
     if await adopt_replacement(deps.app_state, task):
         await _succeed_running_run(deps, session_id)
     else:
@@ -3851,6 +3861,9 @@ class _ClaimedRunRecorder:
                 error_code=_launch_error_code(tracker, conv.id, launch, _STAGED_LAUNCH_ERRORS),
             )
             return
+        if await is_candidate_fire(self._deps.app_state, task):
+            # A replacement swaps in only after its runner launch finishes, not at the bind.
+            await asyncio.wait({launch_task})
         await self.finish("running", conversation_id=conv.id)
         # The runner launch after binding can fail before this write commits,
         # while the launch's own check still found no running run to fail.
@@ -3859,6 +3872,9 @@ class _ClaimedRunRecorder:
             await _fail_running_run(
                 self._deps, conv.id, error, _STAGED_LAUNCH_ERRORS.after_binding
             )
+        else:
+            # The launch can finish before this write; then its own settle saw a starting run.
+            await _settle_candidate_start(self._deps, task, conv.id)
 
     async def _fail_saved_prompt(
         self, conversation_id: str, reason: str | Callable[[], Awaitable[str]]

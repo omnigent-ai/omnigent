@@ -863,3 +863,117 @@ async def test_a_pause_between_the_check_and_the_swap_discards_the_replacement(
     assert stored.get("manager_candidate_task_id") is None
     assert app.state.scheduled_task_store.get(candidate.id) is None
     assert launches.provisioned[0] in fake.terminated
+
+
+async def _until_launched(launches: Any, count: int) -> None:
+    """Let background launches run until *count* of them have started."""
+    while len(launches.provisioned) < count:
+        await asyncio.sleep(0.01)
+
+
+class _SkewedClock:
+    """Stands in for the time module in the fire path, reading the real clock shifted forward."""
+
+    def __init__(self, offset_s: float) -> None:
+        self.offset_s = offset_s
+
+    def time(self) -> float:
+        return time.time() + self.offset_s
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(time, name)
+
+
+@pytest.mark.asyncio
+async def test_a_stale_running_start_stops_blocking_the_next_poll(
+    make: Any,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A start whose run is older than the stale-run age no longer holds the watcher."""
+    from omnigent.server.routes import sessions
+    from omnigent.server.scheduled import fire as fire_module
+    from omnigent.server.scheduled.run_reconciler import STALE_RUN_MAX_AGE_SECONDS
+
+    fake = _fake_launcher()
+    app, _project, task, _binding_id = await _sandbox_first_start_watcher(make)
+    _features(app, LAZY_FEATURES)
+    reached, release = asyncio.Event(), asyncio.Event()
+    launches = _Launches(app, fake, before_bind=(reached, release))
+    monkeypatch.setattr(sessions, "_run_managed_launch", launches)
+    startup = FakeStartupInputs()
+    await _poll_sandbox(app, task, fake=fake, startup=startup)
+    await asyncio.wait_for(reached.wait(), 30)
+    await _poll_sandbox(app, task, fake=fake, startup=startup)
+    assert len(launches.provisioned) == 1
+    monkeypatch.setattr(fire_module, "time", _SkewedClock(STALE_RUN_MAX_AGE_SECONDS + 60))
+    await _poll_sandbox(app, task, fake=fake, startup=startup)
+    await asyncio.wait_for(_until_launched(launches, 2), 30)
+    assert len(launches.provisioned) == 2
+    release.set()
+    await _drain_managed_launches()
+
+
+@pytest.mark.asyncio
+async def test_many_polls_during_a_start_still_make_one_attempt(
+    make: Any,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Twelve polls, more than a page of runs, while one start holds: still one launch."""
+    from omnigent.server.routes import sessions
+
+    fake = _fake_launcher()
+    app, _project, task, _binding_id = await _sandbox_first_start_watcher(make)
+    _features(app, LAZY_FEATURES)
+    reached, release = asyncio.Event(), asyncio.Event()
+    launches = _Launches(app, fake, before_bind=(reached, release))
+    monkeypatch.setattr(sessions, "_run_managed_launch", launches)
+    startup = FakeStartupInputs()
+    await _poll_sandbox(app, task, fake=fake, startup=startup)
+    await asyncio.wait_for(reached.wait(), 30)
+    for _ in range(12):
+        await _poll_sandbox(app, task, fake=fake, startup=startup)
+    assert len(launches.provisioned) == 1
+    statuses = [run.status for run in app.state.scheduled_task_store.list_runs(task.id)[0]]
+    assert statuses.count("skipped") == 12 and "failed" not in statuses
+    release.set()
+    await _drain_managed_launches()
+    assert len(launches.provisioned) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_failed_teardown_keeps_the_replaced_watcher_until_a_later_unlink(
+    make: Any,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A swap commits even if the old sandbox fails to stop; the old watcher stays pending."""
+    from omnigent.factory.beta import slack_manager
+    from omnigent.server.routes import sessions
+
+    fake = _fake_launcher()
+    app, client, project = await _sandbox_lead(make, fake)
+    binding, watcher = await _started_watcher(app, client, project, fake, monkeypatch)
+    watcher_sandbox = _sandbox_id_under(app, watcher)
+    assert (await _repair(client, project, binding)).status_code == 200
+    candidate = _candidate_of(app, project, binding["id"])
+    monkeypatch.setattr(sessions, "_run_managed_launch", _Launches(app, fake))
+    real_teardown = slack_manager.teardown_automation_sandbox
+
+    def refuse_once(factory: Any, task: Any) -> None:
+        if task.id == watcher.id:
+            raise slack_manager.OmnigentError(
+                "teardown failed", code=slack_manager.ErrorCode.CONFLICT
+            )
+        real_teardown(factory, task)
+
+    monkeypatch.setattr(slack_manager, "teardown_automation_sandbox", refuse_once)
+    await _fire_on_sandbox(app, candidate, fake=fake, startup=FakeStartupInputs())
+    stored = _binding_payload(app, project, binding["id"])
+    assert stored["manager_task_id"] == candidate.id
+    assert stored.get("manager_pending_retirement") == {"v": 1, "task_id": watcher.id}
+    assert app.state.scheduled_task_store.get(watcher.id) is not None
+    assert watcher_sandbox not in fake.terminated
+    monkeypatch.setattr(slack_manager, "teardown_automation_sandbox", real_teardown)
+    removed = await client.delete(f"{_links(project)}/{binding['id']}")
+    assert removed.status_code == 200, removed.text
+    assert watcher_sandbox in fake.terminated
+    assert app.state.scheduled_task_store.get(watcher.id) is None
