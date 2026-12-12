@@ -53,7 +53,13 @@ from omnigent.server.agent_session_scope import (
     require_automation_scope,
     require_session_scope,
 )
-from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, RESERVED_USER_LOCAL, AuthProvider
+from omnigent.server.auth import (
+    LEVEL_EDIT,
+    LEVEL_OWNER,
+    RESERVED_USER_LOCAL,
+    AuthProvider,
+    effective_admin,
+)
 from omnigent.server.bundles import agent_for_user
 from omnigent.server.feature_flags import DeploymentGate, Feature, deployment_gate_enabled
 from omnigent.server.managed_hosts import parse_repo_workspace
@@ -78,6 +84,7 @@ from omnigent.server.routes._sessions.helpers import (
 from omnigent.server.routes._sessions.orchestration import _list_status_with_starting
 from omnigent.server.routes.scheduled_task_permissions import (
     ScheduledTaskViewerRole,
+    admin_manages_scheduled_task,
     agent_shared_target_guard,
     display_names_or_ids,
     owns_scheduled_task,
@@ -531,9 +538,10 @@ def _to_response(
         ``None`` when the task is paused / not armed. Deliberately server-sourced
         — the client must never recompute next-run (it can't match the server
         anchor for INTERVAL>1 rules).
-    :param viewer_role: ``"owner"``, or ``"viewer"`` for someone it is shared with,
-        who may only read it.
-    :param owner_display_name: The owner's name for a viewer; ``None`` for the owner.
+    :param viewer_role: ``"owner"``, ``"viewer"`` for someone it is shared with,
+        who may only read it, or ``"admin"`` for an admin, who may also pause,
+        resume and delete it.
+    :param owner_display_name: The owner's name for a viewer or admin; ``None`` for the owner.
     """
     workflow_id, workflow_details = _task_workflow(task)
     return {
@@ -1065,24 +1073,91 @@ def create_scheduled_tasks_router(
     async def _require_readable(
         request: Request, scheduled_task_id: str
     ) -> tuple[ScheduledTask, ScheduledTaskViewerRole]:
-        """Load a task its owner or a recipient may read, or raise ``_require_owned``'s 404.
+        """Load a task its owner, a recipient or an admin may read, else ``_require_owned``'s 404.
 
-        Only read routes use this; every change stays owner-only.
+        Only read routes use this; changes stay owner-only, except an admin's pause,
+        resume and delete (see ``_admin_managed_task``).
         """
         owner = _owner(request)
         caller_id = None if owner == RESERVED_USER_LOCAL else owner
         task = await asyncio.to_thread(store.get, scheduled_task_id)
+
+        def role_of(task: ScheduledTask) -> ScheduledTaskViewerRole | None:
+            role = scheduled_task_viewer_role(request, task, caller_id, permission_store)
+            if role is None and admin_manages_scheduled_task(
+                request, task, caller_id, permission_store
+            ):
+                return "admin"
+            return role
+
         # Proactive tasks stay hidden here too, as in ``_require_owned``.
         role = (
-            await asyncio.to_thread(
-                scheduled_task_viewer_role, request, task, caller_id, permission_store
-            )
+            await asyncio.to_thread(role_of, task)
             if task is not None and not is_proactive_task(task)
             else None
         )
         if task is None or role is None:
             raise OmnigentError("Scheduled task not found", code=ErrorCode.NOT_FOUND)
         return task, role
+
+    async def _admin_managed_task(
+        request: Request, scheduled_task_id: str, caller_id: str | None
+    ) -> ScheduledTask | None:
+        """Another user's automation the calling admin may pause, resume or delete, or ``None``."""
+        task = await asyncio.to_thread(store.get, scheduled_task_id)
+        if task is None or is_proactive_task(task):
+            return None
+        allowed = await asyncio.to_thread(
+            admin_manages_scheduled_task, request, task, caller_id, permission_store
+        )
+        return task if allowed else None
+
+    async def _admin_set_state(
+        request: Request,
+        task: ScheduledTask,
+        body: UpdateScheduledTaskRequest,
+        caller_id: str | None,
+    ) -> dict[str, Any]:
+        """Pause or resume another user's automation for an admin; nothing else may change."""
+        if body.model_fields_set != {"state"} or body.state is None:
+            raise OmnigentError(
+                "An admin can only pause, resume or delete another user's automation",
+                code=ErrorCode.FORBIDDEN,
+            )
+        manager_guard = await asyncio.to_thread(manager_mutation_guard, request, task, "edit")
+        async with _task_lock(task.id):
+            updated = await asyncio.to_thread(
+                store.update,
+                task.id,
+                state=body.state,
+                expected_schedule=task,
+                guard=manager_guard,
+            )
+            if updated is None:
+                raise OmnigentError("Scheduled task not found", code=ErrorCode.NOT_FOUND)
+            scheduler = _scheduler(request)
+            if scheduler is not None and not getattr(
+                request.app.state, "scheduled_task_dispatch_enabled", False
+            ):
+                scheduler.update(updated)
+        _logger.info(
+            "Admin %s set automation %s owned by %s to %s",
+            caller_id,
+            task.id,
+            task.user_id,
+            body.state,
+        )
+        latest_status = await asyncio.to_thread(store.list_latest_run_status_for_tasks, [task.id])
+        names = await _owner_display_names([updated])
+        return _to_response(
+            updated,
+            shareable=scheduled_task_shareable(permission_store, updated.id),
+            hide_trigger_rrule=_hides_trigger_rrule(request),
+            last_run_status=latest_status.get(updated.id),
+            next_run_at=_next_run_at(updated, request),
+            viewer_role="admin",
+            owner_display_name=names.get(updated.user_id or "", updated.user_id),
+        )
 
     async def _owner_display_names(tasks: list[ScheduledTask]) -> dict[str, str]:
         """Display names for the owners of tasks shown to a recipient, in one batch."""
@@ -2014,12 +2089,60 @@ def create_scheduled_tasks_router(
             ) from exc
         return {"timezone": body.timezone}
 
+    async def _list_every_users_automations(
+        request: Request, caller_id: str | None
+    ) -> dict[str, list[dict[str, Any]]]:
+        """Every user's live automations for an admin, with the owner's name on others'."""
+        if (
+            caller_id is None
+            or permission_store is None
+            or request_from_agent(request)
+            or not effective_admin(await asyncio.to_thread(permission_store.is_admin, caller_id))
+        ):
+            raise OmnigentError(
+                "Only an admin can list every user's automations", code=ErrorCode.FORBIDDEN
+            )
+        tasks = await asyncio.to_thread(
+            store.list,
+            owner_user_id=None,
+            exclude_agent_ids=PROACTIVE_AGENT_IDS,
+            kinds=("automation",),
+        )
+        task_ids = [t.id for t in tasks]
+        running = await asyncio.to_thread(store.list_running_runs_for_tasks, task_ids)
+        await asyncio.to_thread(force_fail_stale_runs, store, running)
+        latest_status = await asyncio.to_thread(store.list_latest_run_status_for_tasks, task_ids)
+        owned = {t.id for t in tasks if owns_scheduled_task(t, caller_id)}
+        names = await _owner_display_names([t for t in tasks if t.id not in owned])
+        hide_trigger_rrule = _hides_trigger_rrule(request)
+        return {
+            "scheduled_tasks": [
+                _to_response(
+                    t,
+                    shareable=scheduled_task_shareable(permission_store, t.id),
+                    hide_trigger_rrule=hide_trigger_rrule,
+                    last_run_status=latest_status.get(t.id),
+                    next_run_at=_next_run_at(t, request),
+                    viewer_role="owner" if t.id in owned else "admin",
+                    owner_display_name=(
+                        None if t.id in owned else names.get(t.user_id or "", t.user_id)
+                    ),
+                )
+                for t in tasks
+            ]
+        }
+
     @router.get("/scheduled-tasks")
     async def list_scheduled_tasks(
         request: Request,
         kind: Literal["automation", "all"] = Query(default="automation"),
+        owner_scope: Literal["me", "all"] = Query(
+            default="me",
+            alias="owner",
+            description="``all``: every user's automations, for an admin",
+        ),
     ) -> dict[str, list[dict[str, Any]]]:
-        """List the caller's scheduled tasks.
+        """List the caller's scheduled tasks, or every user's automations for an admin.
 
         Lists automations unless *kind* is ``all``, so the reminders and timers agents
         set for their own sessions stay off the Automations page. The kind filter runs
@@ -2034,9 +2157,19 @@ def create_scheduled_tasks_router(
         conversation I/O. Young in-flight runs are untouched, and completion of
         a normal run is handled event-driven (the ``_publish_status`` hook), not
         here.
+
+        With ``owner=all`` an admin gets every user's live automations, reminders and
+        timers left out. Other users' items have ``viewer_role`` ``"admin"`` and the
+        owner's ``owner_display_name``. Anyone else gets 403.
         """
         owner = _owner(request)
         owner_id = None if owner == RESERVED_USER_LOCAL else owner
+        if owner_scope == "all":
+            if kind != "automation":
+                raise OmnigentError(
+                    "owner=all lists automations only", code=ErrorCode.INVALID_INPUT
+                )
+            return await _list_every_users_automations(request, owner_id)
         tasks = [
             t
             for t in await asyncio.to_thread(
@@ -2186,17 +2319,17 @@ def create_scheduled_tasks_router(
         request: Request,
         scheduled_task_id: str,
     ) -> dict[str, Any]:
-        """Fetch a scheduled task the caller owns or that is shared with them.
+        """Fetch a scheduled task the caller owns, that is shared with them, or as an admin.
 
-        Anyone else gets 404. ``viewer_role`` says which, and a recipient also gets the
-        owner's ``owner_display_name``.
+        Anyone else gets 404. ``viewer_role`` says which, and a recipient or admin also
+        gets the owner's ``owner_display_name``.
         """
         task, role = await _require_readable(request, scheduled_task_id)
         running = await asyncio.to_thread(store.list_running_runs_for_tasks, [task.id])
         await asyncio.to_thread(force_fail_stale_runs, store, running)
         latest_status = await asyncio.to_thread(store.list_latest_run_status_for_tasks, [task.id])
         owner_name = None
-        if role == "viewer":
+        if role != "owner":
             owner_name = (await _owner_display_names([task])).get(task.user_id or "", task.user_id)
         return _to_response(
             task,
@@ -2590,6 +2723,9 @@ def create_scheduled_tasks_router(
             permission_store=permission_store,
         )
         owner_id = None if owner == RESERVED_USER_LOCAL else owner
+        admin_task = await _admin_managed_task(request, scheduled_task_id, owner_id)
+        if admin_task is not None:
+            return await _admin_set_state(request, admin_task, body, owner_id)
         stored = await asyncio.to_thread(_require_owned, scheduled_task_id, owner_id)
         await require_automation_scope(
             request, stored.session_id, stored.project_id, rrule=stored.rrule
@@ -2988,11 +3124,19 @@ def create_scheduled_tasks_router(
     ) -> dict[str, Any]:
         """Check ownership, then delete the task and history in a worker thread.
 
-        Remove the timer after deletion.
+        An admin may delete another user's automation too. Remove the timer after deletion.
         """
         owner = _owner(request)
         owner_id = None if owner == RESERVED_USER_LOCAL else owner
-        task = await asyncio.to_thread(_require_owned, scheduled_task_id, owner_id)
+        admin_task = await _admin_managed_task(request, scheduled_task_id, owner_id)
+        if admin_task is not None:
+            _logger.info(
+                "Admin %s deleting automation %s owned by %s",
+                owner_id,
+                admin_task.id,
+                admin_task.user_id,
+            )
+        task = admin_task or await asyncio.to_thread(_require_owned, scheduled_task_id, owner_id)
         await require_automation_scope(request, task.session_id, task.project_id)
         manager_guard = await asyncio.to_thread(manager_mutation_guard, request, task, "delete")
         from omnigent.stores.conversation_store import SCHEDULED_TASK_SOURCE_LABEL_KEY

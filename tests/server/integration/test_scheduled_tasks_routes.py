@@ -377,6 +377,100 @@ async def test_create_lists_and_gets(auth_client: httpx.AsyncClient, db_uri: str
     assert got.json()["max_cost_usd"] == 2.5
 
 
+_ADMIN = "root@example.com"
+
+
+async def _alices_automation(auth_client: httpx.AsyncClient, db_uri: str) -> str:
+    SqlAlchemyPermissionStore(db_uri).ensure_user(_ADMIN, is_admin=True)
+    _make_user(db_uri, "bob@example.com")
+    created = await auth_client.post(
+        "/v1/scheduled-tasks", json=_create_body(name="alice's"), headers=_headers()
+    )
+    assert created.status_code == 200, created.text
+    return str(created.json()["id"])
+
+
+async def test_an_admin_reads_pauses_resumes_and_deletes_another_users_automation(
+    auth_client: httpx.AsyncClient, db_uri: str
+) -> None:
+    task_id = await _alices_automation(auth_client, db_uri)
+    admin = _headers(_ADMIN)
+
+    mine = await auth_client.get("/v1/scheduled-tasks", headers=admin)
+    assert mine.json()["scheduled_tasks"] == []
+    every = await auth_client.get("/v1/scheduled-tasks?owner=all", headers=admin)
+    assert every.status_code == 200, every.text
+    [listed] = every.json()["scheduled_tasks"]
+    assert (listed["id"], listed["viewer_role"]) == (task_id, "admin")
+    assert listed["owner_user_id"] == "alice@example.com"
+    assert listed["owner_display_name"]
+    got = await auth_client.get(f"/v1/scheduled-tasks/{task_id}", headers=admin)
+    assert got.status_code == 200, got.text
+    assert got.json()["viewer_role"] == "admin"
+    runs = await auth_client.get(f"/v1/scheduled-tasks/{task_id}/runs", headers=admin)
+    assert runs.status_code == 200, runs.text
+
+    for state in ("paused", "active"):
+        patched = await auth_client.patch(
+            f"/v1/scheduled-tasks/{task_id}", json={"state": state}, headers=admin
+        )
+        assert patched.status_code == 200, patched.text
+        assert (patched.json()["state"], patched.json()["viewer_role"]) == (state, "admin")
+        seen = await auth_client.get(f"/v1/scheduled-tasks/{task_id}", headers=_headers())
+        assert seen.json()["state"] == state
+
+    # A run uses its owner's identity, so an admin can't change what runs or run it.
+    for body in ({"prompt": "exfiltrate"}, {"state": "paused", "name": "renamed"}):
+        refused = await auth_client.patch(
+            f"/v1/scheduled-tasks/{task_id}", json=body, headers=admin
+        )
+        assert refused.status_code == 403, refused.text
+    refused = await auth_client.post(f"/v1/scheduled-tasks/{task_id}/run", headers=admin)
+    assert refused.status_code == 404, refused.text
+    unchanged = await auth_client.get(f"/v1/scheduled-tasks/{task_id}", headers=_headers())
+    assert (unchanged.json()["name"], unchanged.json()["prompt"]) == (
+        "alice's",
+        "triage the queue",
+    )
+
+    deleted = await auth_client.delete(f"/v1/scheduled-tasks/{task_id}", headers=admin)
+    assert deleted.status_code == 200, deleted.text
+    gone = await auth_client.get(f"/v1/scheduled-tasks/{task_id}", headers=_headers())
+    assert gone.status_code == 404
+
+
+@pytest.mark.parametrize("caller", ["member", "admin_view_off", "agent"])
+async def test_only_a_persons_admin_view_reaches_other_users_automations(
+    auth_client: httpx.AsyncClient, db_uri: str, caller: str
+) -> None:
+    task_id = await _alices_automation(auth_client, db_uri)
+    headers = {
+        "member": _headers("bob@example.com"),
+        "admin_view_off": {**_headers(_ADMIN), "Cookie": "omnigent_admin_view=off"},
+        "agent": {**_headers(_ADMIN), RUNNER_TUNNEL_TOKEN_HEADER: "runner-token"},
+    }[caller]
+
+    every = await auth_client.get("/v1/scheduled-tasks?owner=all", headers=headers)
+    assert every.status_code in (401, 403), every.text
+    got = await auth_client.get(f"/v1/scheduled-tasks/{task_id}", headers=headers)
+    assert got.status_code in (401, 403, 404), got.text
+    deleted = await auth_client.delete(f"/v1/scheduled-tasks/{task_id}", headers=headers)
+    assert deleted.status_code in (401, 403, 404), deleted.text
+    still = await auth_client.get(f"/v1/scheduled-tasks/{task_id}", headers=_headers())
+    assert still.status_code == 200
+    assert still.json()["state"] == "active"
+
+
+async def test_every_users_list_holds_automations_only(
+    auth_client: httpx.AsyncClient, db_uri: str
+) -> None:
+    await _alices_automation(auth_client, db_uri)
+    resp = await auth_client.get(
+        "/v1/scheduled-tasks?owner=all&kind=all", headers=_headers(_ADMIN)
+    )
+    assert resp.status_code == 400, resp.text
+
+
 @pytest.mark.parametrize(
     ("method", "suffix", "expected_calls"),
     [

@@ -22781,7 +22781,7 @@
     },
     "/v1/scheduled-tasks": {
       "get": {
-        "description": "List the caller's scheduled tasks.\n\nLists automations unless *kind* is `all`, so the reminders and timers agents\nset for their own sessions stay off the Automations page. The kind filter runs\nin the query, so listing automations never reads an agent's timers. There is no\nreminders-only view; a selective view needs an indexed, paginated query first.\n\nLazy-on-read stale backstop: before returning, force-fail any of this\nowner's runs still `running` past the 6h max age (`incomplete`), so\na future Tasks-list \"last-run status\" badge never shows a stale orphan\nas `running`. Pure age check \u2014 one indexed, owner-scoped query for the\nowner's running runs, then a conditional `update_run`; NO per-run\nconversation I/O. Young in-flight runs are untouched, and completion of\na normal run is handled event-driven (the `_publish_status` hook), not\nhere.",
+        "description": "List the caller's scheduled tasks, or every user's automations for an admin.\n\nLists automations unless *kind* is `all`, so the reminders and timers agents\nset for their own sessions stay off the Automations page. The kind filter runs\nin the query, so listing automations never reads an agent's timers. There is no\nreminders-only view; a selective view needs an indexed, paginated query first.\n\nLazy-on-read stale backstop: before returning, force-fail any of this\nowner's runs still `running` past the 6h max age (`incomplete`), so\na future Tasks-list \"last-run status\" badge never shows a stale orphan\nas `running`. Pure age check \u2014 one indexed, owner-scoped query for the\nowner's running runs, then a conditional `update_run`; NO per-run\nconversation I/O. Young in-flight runs are untouched, and completion of\na normal run is handled event-driven (the `_publish_status` hook), not\nhere.\n\nWith `owner=all` an admin gets every user's live automations, reminders and\ntimers left out. Other users' items have `viewer_role` `\"admin\"` and the\nowner's `owner_display_name`. Anyone else gets 403.",
         "operationId": "list_scheduled_tasks_v1_scheduled_tasks_get",
         "parameters": [
           {
@@ -22795,6 +22795,22 @@
                 "all"
               ],
               "title": "Kind",
+              "type": "string"
+            }
+          },
+          {
+            "description": "`all`: every user's automations, for an admin",
+            "in": "query",
+            "name": "owner",
+            "required": false,
+            "schema": {
+              "default": "me",
+              "description": "`all`: every user's automations, for an admin",
+              "enum": [
+                "me",
+                "all"
+              ],
+              "title": "Owner",
               "type": "string"
             }
           }
@@ -23056,7 +23072,7 @@
     },
     "/v1/scheduled-tasks/{scheduled_task_id}": {
       "delete": {
-        "description": "Check ownership, then delete the task and history in a worker thread.\n\nRemove the timer after deletion.",
+        "description": "Check ownership, then delete the task and history in a worker thread.\n\nAn admin may delete another user's automation too. Remove the timer after deletion.",
         "operationId": "delete_scheduled_task_v1_scheduled_tasks__scheduled_task_id__delete",
         "parameters": [
           {
@@ -23099,7 +23115,7 @@
         ]
       },
       "get": {
-        "description": "Fetch a scheduled task the caller owns or that is shared with them.\n\nAnyone else gets 404. `viewer_role` says which, and a recipient also gets the\nowner's `owner_display_name`.",
+        "description": "Fetch a scheduled task the caller owns, that is shared with them, or as an admin.\n\nAnyone else gets 404. `viewer_role` says which, and a recipient or admin also\ngets the owner's `owner_display_name`.",
         "operationId": "get_scheduled_task_v1_scheduled_tasks__scheduled_task_id__get",
         "parameters": [
           {
