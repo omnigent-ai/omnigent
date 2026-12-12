@@ -28,6 +28,14 @@ the header menu), and each place is a separate entry point.
   **Remove from nest** target is also available without shifting rows.
   Ordinary forks remain standalone and may reuse the source host.
 
+- `main-session`: with `main_session` (off by default), the sidebar's logo opens
+  the viewer's Main session instead of New session. Before they have one it opens
+  `/main`, a setup page whose host, directory, agent and model start on Claude
+  Code with Opus (where the host offers it) on the last-used host; **Start**
+  creates the session and makes it Main (`PUT /v1/main-session`). A viewer has
+  one: archiving or deleting it sends the logo back to setup, and unarchiving it
+  before another is made restores it.
+
 - `session-grid`: with `grid_sessions_display_ui` (on by default), drag sidebar sessions into a
   conversation to split left/right or top/bottom with a hover preview. Up to four
   independent chats fit in two rows and two columns. Grids live at `/grid/<id>`

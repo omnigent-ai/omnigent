@@ -1,3 +1,5 @@
+// Guards the Main setup page: it opens an existing Main session, starts a new one on Main's
+// defaults once the model list is known, and recovers when naming it is refused or fails.
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
@@ -5,16 +7,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { useAvailableAgents } from "@/hooks/useAvailableAgents";
-import { archiveConversation } from "@/hooks/useConversations";
-import type * as ConversationsModule from "@/hooks/useConversations";
 import { useHostFilesystem } from "@/hooks/useHostFilesystem";
 import { type Host, useHostModelOptions, useHosts } from "@/hooks/useHosts";
-import { MainSessionError, useChooseMainSession, useMainSession } from "@/hooks/useMainSession";
-import type * as MainSessionModule from "@/hooks/useMainSession";
 import { useSandboxModelOptions } from "@/hooks/useSandboxModelOptions";
 import type * as SandboxModelOptionsModule from "@/hooks/useSandboxModelOptions";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
+import { authenticatedFetch } from "@/lib/identity";
+import type * as IdentityModule from "@/lib/identity";
 import type * as RoutingModule from "@/lib/routing";
 import { createSession } from "@/lib/sessionsApi";
 import type * as SessionsApiModule from "@/lib/sessionsApi";
@@ -24,19 +24,14 @@ import { MainSessionPage } from "./MainSessionPage";
 
 vi.mock("@/hooks/useHosts", () => ({ useHosts: vi.fn(), useHostModelOptions: vi.fn() }));
 vi.mock("@/hooks/useAvailableAgents", () => ({ useAvailableAgents: vi.fn() }));
-vi.mock("@/hooks/useConversations", async (importOriginal) => ({
-  ...(await importOriginal<typeof ConversationsModule>()),
-  archiveConversation: vi.fn(),
-}));
 vi.mock("@/hooks/useHostFilesystem", () => ({ useHostFilesystem: vi.fn() }));
 vi.mock("@/hooks/useSandboxModelOptions", async (importOriginal) => ({
   ...(await importOriginal<typeof SandboxModelOptionsModule>()),
   useSandboxModelOptions: vi.fn(),
 }));
-vi.mock("@/hooks/useMainSession", async (importOriginal) => ({
-  ...(await importOriginal<typeof MainSessionModule>()),
-  useMainSession: vi.fn(),
-  useChooseMainSession: vi.fn(),
+vi.mock("@/lib/identity", async (importOriginal) => ({
+  ...(await importOriginal<typeof IdentityModule>()),
+  authenticatedFetch: vi.fn(),
 }));
 vi.mock("@/lib/sessionsApi", async (importOriginal) => ({
   ...(await importOriginal<typeof SessionsApiModule>()),
@@ -56,50 +51,82 @@ const CODEX = testAgent("ag_codex_native", "codex-native-ui", {
   display_name: "Codex",
   harness: "codex-native",
 });
-const chooseMainSession = vi.fn();
 
-function setMainSession(sessionId: string | null) {
-  vi.mocked(useMainSession).mockReturnValue({
-    available: true,
-    state: { session_id: sessionId },
-    query: { isError: false },
-  } as unknown as ReturnType<typeof useMainSession>);
+/** The server's side of `/v1/main-session` and session archiving. */
+interface Server {
+  mainSessionId: string | null;
+  /** Answers each `PUT /v1/main-session`, in order; then it accepts. */
+  putAnswers: Response[];
+  puts: string[];
+  archived: string[];
 }
 
-function setHostModels(ids: string[]) {
-  vi.mocked(useHostModelOptions).mockReturnValue({
-    data: ids.map((id) => ({ id, displayName: id, isDefault: id === "sonnet" })),
-    isLoading: false,
-  } as unknown as ReturnType<typeof useHostModelOptions>);
+function serve(server: Server) {
+  vi.mocked(authenticatedFetch).mockImplementation(async (input, init) => {
+    const url = String(input);
+    if (url.endsWith("/v1/main-session")) {
+      if (init?.method !== "PUT") return Response.json({ session_id: server.mainSessionId });
+      const sessionId = JSON.parse(String(init.body)).session_id as string;
+      server.puts.push(sessionId);
+      const answer = server.putAnswers.shift();
+      if (answer) return answer;
+      server.mainSessionId = sessionId;
+      return Response.json({ session_id: sessionId });
+    }
+    if (init?.method === "PATCH" && url.includes("/v1/sessions/")) {
+      server.archived.push(decodeURIComponent(url.split("/v1/sessions/")[1]!));
+      return Response.json({ id: "conv_new", updated_at: 1 });
+    }
+    return Response.json({ data: [] });
+  });
+}
+
+function newServer(overrides: Partial<Server> = {}): Server {
+  const server = { mainSessionId: null, putAnswers: [], puts: [], archived: [], ...overrides };
+  serve(server);
+  return server;
+}
+
+/** The host's model list: loaded with these ids, or still loading. */
+function setHostModels(ids: string[] | "loading") {
+  vi.mocked(useHostModelOptions).mockReturnValue(
+    (ids === "loading"
+      ? { data: undefined, isLoading: true, isPending: true }
+      : {
+          data: ids.map((id) => ({ id, displayName: id, isDefault: id === "sonnet" })),
+          isLoading: false,
+          isPending: false,
+        }) as unknown as ReturnType<typeof useHostModelOptions>,
+  );
 }
 
 function renderPage() {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  render(
+  const ui = () => (
     <QueryClientProvider client={client}>
-      <CapabilitiesProvider info={FALLBACK_SERVER_INFO}>
+      <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, features: { main_session: true } }}>
         <TooltipProvider>
           <MemoryRouter>
             <MainSessionPage />
           </MemoryRouter>
         </TooltipProvider>
       </CapabilitiesProvider>
-    </QueryClientProvider>,
+    </QueryClientProvider>
   );
+  const view = render(ui());
+  return { rerender: () => view.rerender(ui()) };
 }
+
+const startButton = () => screen.getByTestId("main-session-start");
 
 describe("MainSessionPage", () => {
   beforeEach(() => {
     localStorage.clear();
     navigate.mockClear();
-    chooseMainSession.mockReset();
     vi.mocked(createSession).mockReset();
-    vi.mocked(archiveConversation)
-      .mockReset()
-      .mockResolvedValue({} as never);
-    vi.mocked(useChooseMainSession).mockReturnValue({
-      mutateAsync: chooseMainSession,
-    } as unknown as ReturnType<typeof useChooseMainSession>);
+    vi.mocked(createSession).mockResolvedValue({ id: "conv_new" } as Awaited<
+      ReturnType<typeof createSession>
+    >);
     vi.mocked(useHosts).mockReturnValue({
       data: [{ host_id: "host_1", name: "laptop", owner: "you", status: "online" } as Host],
     } as ReturnType<typeof useHosts>);
@@ -107,10 +134,7 @@ describe("MainSessionPage", () => {
     vi.mocked(useAvailableAgents).mockReturnValue({
       data: [CODEX, CLAUDE_CODE],
     } as unknown as ReturnType<typeof useAvailableAgents>);
-    vi.mocked(useHostModelOptions).mockReturnValue({
-      data: [],
-      isLoading: false,
-    } as unknown as ReturnType<typeof useHostModelOptions>);
+    setHostModels(["sonnet", "opus"]);
     vi.mocked(useHostFilesystem).mockReturnValue({
       data: undefined,
       isLoading: false,
@@ -120,14 +144,14 @@ describe("MainSessionPage", () => {
       isLoading: false,
       isError: false,
     } as unknown as ReturnType<typeof useSandboxModelOptions>);
-    vi.mocked(createSession).mockResolvedValue({ id: "conv_main" } as Awaited<
-      ReturnType<typeof createSession>
-    >);
   });
-  afterEach(cleanup);
+  afterEach(() => {
+    cleanup();
+    vi.mocked(authenticatedFetch).mockReset();
+  });
 
   it("opens the Main session the viewer already has", async () => {
-    setMainSession("conv_existing");
+    newServer({ mainSessionId: "conv_existing" });
     renderPage();
 
     await waitFor(() =>
@@ -136,18 +160,23 @@ describe("MainSessionPage", () => {
     expect(screen.queryByTestId("main-session-setup")).toBeNull();
   });
 
-  it("starts native Claude Code on Opus, whatever the new-session page used last", async () => {
-    setMainSession(null);
-    setHostModels(["sonnet", "opus"]);
+  it("starts Claude Code on Opus once the host's models load, whatever was used last", async () => {
+    const server = newServer();
     // The new-session page last started Codex; Main has its own defaults.
     localStorage.setItem("omnigent:last-agent-id", CODEX.id);
-    chooseMainSession.mockResolvedValue({ session_id: "conv_main" });
-    renderPage();
+    setHostModels("loading");
+    const { rerender } = renderPage();
 
+    await screen.findByTestId("main-session-setup");
     expect(screen.getByTestId("main-session-agent")).toHaveTextContent("Claude Code");
-    fireEvent.click(screen.getByTestId("main-session-start"));
+    // Until the list confirms Opus, starting would fall back to the host default.
+    expect(startButton()).toBeDisabled();
+    setHostModels(["sonnet", "opus"]);
+    rerender();
+    await waitFor(() => expect(startButton()).toBeEnabled());
+    fireEvent.click(startButton());
 
-    await waitFor(() => expect(navigate).toHaveBeenCalledWith("/c/conv_main"));
+    await waitFor(() => expect(navigate).toHaveBeenCalledWith("/c/conv_new"));
     const [agentId, , options] = vi.mocked(createSession).mock.calls[0]!;
     expect(agentId).toBe(CLAUDE_CODE.id);
     expect(options).toMatchObject({
@@ -156,44 +185,66 @@ describe("MainSessionPage", () => {
       workspace: "/srv/app",
       modelOverride: "opus",
     });
-    expect(chooseMainSession).toHaveBeenCalledWith("conv_main");
+    expect(server.mainSessionId).toBe("conv_new");
   });
 
   it("keeps the host's default model where the host doesn't offer Opus", async () => {
-    setMainSession(null);
+    newServer();
     setHostModels(["sonnet"]);
-    chooseMainSession.mockResolvedValue({ session_id: "conv_main" });
     renderPage();
 
-    fireEvent.click(screen.getByTestId("main-session-start"));
+    fireEvent.click(await screen.findByTestId("main-session-start"));
 
-    await waitFor(() => expect(navigate).toHaveBeenCalledWith("/c/conv_main"));
+    await waitFor(() => expect(navigate).toHaveBeenCalledWith("/c/conv_new"));
     expect(vi.mocked(createSession).mock.calls[0]![2]?.modelOverride).toBeUndefined();
   });
 
-  it("archives the new session when another tab made a Main session first", async () => {
-    setMainSession(null);
-    chooseMainSession.mockRejectedValue(new MainSessionError("You already have one", 409));
+  it("archives its session and opens the other one when another tab made Main first", async () => {
+    const server = newServer();
+    renderPage();
+    const start = await screen.findByTestId("main-session-start");
+    // Meanwhile another tab's session became Main.
+    server.mainSessionId = "conv_other_tab";
+    server.putAnswers.push(Response.json({}, { status: 409 }));
+    fireEvent.click(start);
+
+    await waitFor(() =>
+      expect(navigate).toHaveBeenCalledWith("/c/conv_other_tab", { replace: true }),
+    );
+    expect(server.archived).toEqual(["conv_new"]);
+    expect(navigate).not.toHaveBeenCalledWith("/c/conv_new");
+  });
+
+  it("names the session it already started when trying again after a failed naming", async () => {
+    // A request reached a server that doesn't know Main, after the session started.
+    const server = newServer({ putAnswers: [Response.json({}, { status: 404 })] });
     renderPage();
 
-    fireEvent.click(screen.getByTestId("main-session-start"));
+    fireEvent.click(await screen.findByTestId("main-session-start"));
+    expect(await screen.findByTestId("main-session-error")).toHaveTextContent(
+      "couldn’t make it your Main session",
+    );
+    expect(startButton()).toHaveTextContent("Try again");
+    fireEvent.click(startButton());
 
-    await waitFor(() => expect(archiveConversation).toHaveBeenCalledWith("conv_main", true));
-    expect(navigate).not.toHaveBeenCalled();
-    expect(screen.queryByTestId("main-session-error")).toBeNull();
+    await waitFor(() => expect(navigate).toHaveBeenCalledWith("/c/conv_new"));
+    expect(createSession).toHaveBeenCalledOnce();
+    expect(server.puts).toEqual(["conv_new", "conv_new"]);
+    expect(server.archived).toEqual([]);
   });
 
   it("shows why a start failed and keeps the setup open", async () => {
-    setMainSession(null);
+    const server = newServer();
     vi.mocked(createSession).mockRejectedValue(new Error("The host went offline"));
     renderPage();
 
-    fireEvent.click(screen.getByTestId("main-session-start"));
+    fireEvent.click(await screen.findByTestId("main-session-start"));
 
     expect(await screen.findByTestId("main-session-error")).toHaveTextContent(
       "The host went offline",
     );
-    expect(chooseMainSession).not.toHaveBeenCalled();
-    expect(screen.getByTestId("main-session-start")).toBeEnabled();
+    expect(server.puts).toEqual([]);
+    expect(startButton()).toHaveTextContent("Start");
+    expect(startButton()).toBeEnabled();
   });
 });

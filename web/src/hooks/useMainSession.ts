@@ -1,4 +1,4 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { type QueryClient, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { isFeatureEnabled } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { getOmnigentHostGeneration, getOmnigentServerIdentity } from "@/lib/host";
@@ -21,6 +21,11 @@ export class MainSessionError extends Error {
   }
 }
 
+/** Whether *error* says the server that answered doesn't offer Main, such as an older replica. */
+export function isMainSessionUnsupported(error: unknown): boolean {
+  return error instanceof MainSessionError && error.status === 404;
+}
+
 async function readJson(res: Response): Promise<MainSessionState> {
   if (!res.ok) {
     const body = await res.json().catch(() => ({}));
@@ -32,29 +37,41 @@ async function readJson(res: Response): Promise<MainSessionState> {
   return (await res.json()) as MainSessionState;
 }
 
+const MAIN_SESSION_QUERY_KEY = "main-session";
+
 function useMainSessionKey() {
   const viewerId = useViewerId();
   return [
-    "main-session",
+    MAIN_SESSION_QUERY_KEY,
     getOmnigentServerIdentity() ?? `mount:${getOmnigentHostGeneration()}`,
     viewerId,
   ];
 }
 
+/** Reads the Main session again, after its session may have been archived, restored or deleted. */
+export function refreshMainSession(queryClient: QueryClient): void {
+  void queryClient.invalidateQueries({ queryKey: [MAIN_SESSION_QUERY_KEY] });
+}
+
 /**
- * The caller's Main session where the server offers it; ``state`` is undefined while loading
- * or where it is not offered, so callers treat both as off.
+ * The caller's Main session where the server offers it; ``state`` is undefined while loading,
+ * where it is not offered, or where the server that answered doesn't know it (404), so callers
+ * treat all three as off. ``fresh`` reads it again on mount rather than trust the cache.
  */
-export function useMainSession() {
+export function useMainSession({ fresh = false }: { fresh?: boolean } = {}) {
   const info = useServerInfo();
-  const available = isFeatureEnabled(info, "main_session");
+  const advertised = isFeatureEnabled(info, "main_session");
   const queryKey = useMainSessionKey();
   const query = useQuery({
     queryKey,
-    enabled: available,
+    enabled: advertised,
     staleTime: 60_000,
+    refetchOnMount: fresh ? "always" : true,
+    // A 404 is an answer: this server doesn't offer Main.
+    retry: (failures, error) => !isMainSessionUnsupported(error) && failures < 3,
     queryFn: async () => readJson(await authenticatedFetch("/v1/main-session")),
   });
+  const available = advertised && !isMainSessionUnsupported(query.error);
   return { available, state: available ? query.data : undefined, query };
 }
 

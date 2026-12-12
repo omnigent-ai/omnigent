@@ -118,6 +118,7 @@ async def test_info_returns_expected_fields(client: httpx.AsyncClient) -> None:
         "codex_plan_at_launch": True,
         "workspace_direct_access": False,
         "workspace_api_server_access": False,
+        "main_session": False,
         "floating_composer": False,
         "sidebar_saved_views": False,
         "chrome_browser": False,

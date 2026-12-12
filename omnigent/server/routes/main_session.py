@@ -107,7 +107,7 @@ def create_main_session_router(
                 )
             moved = store.replace_main_session(chosen.id, expected=expected, user_id=user_id)
             if moved is None:
-                return _state(user_id)
+                return MainSessionState(session_id=chosen.id)
             expected = moved
         raise OmnigentError(
             "Your Main session changed during the request; try again",

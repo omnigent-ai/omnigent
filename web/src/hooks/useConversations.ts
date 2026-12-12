@@ -30,6 +30,7 @@ import {
 } from "@tanstack/react-query";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { currentPendingOrder, streamPendingStateSince } from "@/lib/pendingStateLedger";
+import { refreshMainSession } from "@/hooks/useMainSession";
 import { authenticatedFetch, getCurrentUserId } from "@/lib/identity";
 import { isSupersededWrite, supersededWriteLanded } from "@/lib/supersededWrite";
 import { filterSessionScope, sessionVisibility } from "@/lib/sessionVisibility";
@@ -1407,6 +1408,8 @@ export function useArchiveConversation() {
       );
     },
     onSuccess: (updated, { archived }, context) => {
+      // A Main session that was archived or deleted no longer holds the slot.
+      refreshMainSession(queryClient);
       markConversationSeen(updated.id, updated.updated_at);
       queryClient.setQueryData<Session>(["session", updated.id], (old) =>
         old ? { ...old, archived } : old,
@@ -1643,6 +1646,8 @@ export function useStopAndDeleteConversation() {
       showToast(deleteFailedToast(context?.label, err), { duration: 0 });
     },
     onSuccess: (_data, { id }, context) => {
+      // A Main session that was archived or deleted no longer holds the slot.
+      refreshMainSession(queryClient);
       finalizeDeletedConversations(queryClient, [id], context?.snapshot);
     },
   });
@@ -1784,6 +1789,8 @@ export function useBulkArchiveConversations() {
       reapplyLiveSessionTombstones(queryClient);
     },
     onSuccess: (data, { ids, archived }, context) => {
+      // A Main session that was archived or deleted no longer holds the slot.
+      refreshMainSession(queryClient);
       if (archived && context?.marked !== undefined) {
         expireSessionsArchiving(context.marked, ids);
       }
@@ -1945,6 +1952,8 @@ export function useBulkDeleteConversations() {
     },
     onMutate: ({ ids }) => paintConversationsDeleted(queryClient, ids),
     onSuccess: (_data, { ids }, context) => {
+      // A Main session that was archived or deleted no longer holds the slot.
+      refreshMainSession(queryClient);
       finalizeDeletedConversations(queryClient, ids, context);
     },
     onError: (error, { ids }, snapshot) => {

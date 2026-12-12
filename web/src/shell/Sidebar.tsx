@@ -246,6 +246,7 @@ import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { isFeatureEnabled, isSingleUserMode, SHARING_OFF_REASON } from "@/lib/capabilities";
 import { useProjectKanbanEnabled } from "@/lib/projectKanbanPreferences";
 import { useBranding } from "@/lib/branding";
+import { useMainSessionLink } from "@/shell/useMainSessionLink";
 import { relativeTime } from "@/lib/relativeTime";
 import { showToast } from "@/components/ui/toast";
 import { getShareableAppLink, getShareableSessionLink } from "@/lib/shareLink";
@@ -378,7 +379,6 @@ import {
   type SidebarViewPreferences,
 } from "@/lib/sidebarViewPreferences";
 import { ExtensionPrimaryNavigation } from "@/extensions/ExtensionPrimaryNavigation";
-import { MainSessionNavLink } from "@/shell/MainSessionNavLink";
 import { PrimaryNavLink } from "@/shell/PrimaryNavLink";
 import { SpaceSidebarNav, useFullScreenSpaceId } from "@/spaces/ui/SpaceSidebarNav";
 import { useExtensions } from "@/extensions/ExtensionProvider";
@@ -965,6 +965,7 @@ function SidebarImpl({
 }: SidebarProps) {
   const sidebarData = useSidebarData();
   const branding = useBranding();
+  const mainSessionLink = useMainSessionLink();
   const serverInfo = useServerInfo();
   // Canvas and Usage: the same gates and destinations for the nav links and ⌘K.
   const navDestinations = useSidebarNavDestinations();
@@ -1812,17 +1813,18 @@ function SidebarImpl({
           keep the standard single row. */}
             {/* Mobile Search shares the floating chat controls' 16px edge inset. */}
             <div className="sidebar-header-row flex shrink-0 items-center justify-between p-4 md:h-12 md:py-0 md:pr-3">
-              {/* Brand mark doubles as the "home" affordance: clicking it
-            returns to `/`, the new-session composer. Without this there
-            is no way back to the landing composer once you're inside a
-            session. Reuses onNavClick so a plain primary click closes
-            the sidebar on mobile (where it's a full-screen overlay) but
-            modifier/middle clicks still open `/` in a new tab. */}
+              {/* Brand mark doubles as the "home" affordance: the viewer's Main
+            session where the server offers Main (its setup page before they
+            have one), else `/`, the new-session composer. Reuses onNavClick
+            so a plain primary click closes the sidebar on mobile (where it's
+            a full-screen overlay) but modifier/middle clicks open a new tab. */}
               <Link
-                to="/"
+                to={mainSessionLink?.to ?? "/"}
                 onClick={onNavClick}
                 data-testid="sidebar-brand"
-                componentId="sidebar.home"
+                componentId={mainSessionLink ? "sidebar.main_session" : "sidebar.home"}
+                aria-label={mainSessionLink ? "Main session" : undefined}
+                title={mainSessionLink ? "Main session" : undefined}
                 className="sidebar-brand rounded-none transition-opacity duration-200 ease-[var(--ease-otto)] hover:opacity-70"
               >
                 {branding.app_name ? (
@@ -1865,7 +1867,6 @@ function SidebarImpl({
               )}
               data-testid="sidebar-primary-nav"
             >
-              <MainSessionNavLink onNavigate={onNavClick} />
               {/* "New session" routes to the home composer ("/"), which now owns
             session creation end-to-end (host/workspace/worktree chips +
             send). Rendered as a Link so cmd/middle-click opens it in a new

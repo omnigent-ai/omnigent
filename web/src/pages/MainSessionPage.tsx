@@ -3,16 +3,25 @@
 import { useEffect, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { HouseIcon, Loader2Icon } from "lucide-react";
+import { toast } from "sonner";
 
 import { PageScroll } from "@/components/PageScroll";
 import {
   SessionStartFields,
   useSessionStart,
+  type SessionStart,
   type SessionStartDefaults,
 } from "@/components/sessionStart/SessionStartFields";
 import { Button } from "@/components/ui/button";
 import { archiveConversation } from "@/hooks/useConversations";
-import { MainSessionError, useChooseMainSession, useMainSession } from "@/hooks/useMainSession";
+import { useHostModelOptions } from "@/hooks/useHosts";
+import {
+  MainSessionError,
+  isMainSessionUnsupported,
+  useChooseMainSession,
+  useMainSession,
+} from "@/hooks/useMainSession";
+import { nativeCodingAgentForAvailableAgent } from "@/lib/nativeCodingAgents";
 import { useNavigate } from "@/lib/routing";
 
 /** Remembers what Main last started with, apart from other start forms. */
@@ -26,38 +35,74 @@ export const MAIN_SESSION_DEFAULTS: SessionStartDefaults = {
 
 export const MAIN_SESSION_TITLE = "Main";
 
+/**
+ * Whether the agent's model list is still loading. The model picker settles on Main's model only
+ * once the list confirms the host offers it, so starting before then would use the host default.
+ */
+function useModelsPending(start: SessionStart): boolean {
+  const { agent } = start;
+  const harness = agent
+    ? (nativeCodingAgentForAvailableAgent(agent)?.harness ?? agent.harness ?? null)
+    : null;
+  const fromHost = harness !== null && !start.sandboxSelected && start.hostOnline;
+  const hostModels = useHostModelOptions(
+    fromHost ? start.hostId : null,
+    harness ?? "claude-native",
+    fromHost,
+    { poll: false },
+  );
+  if (start.sandboxSelected) return start.sandboxModels.isLoading;
+  return fromHost && hostModels.isPending;
+}
+
 function MainSessionSetup() {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const start = useSessionStart(MAIN_SESSION_SCOPE, MAIN_SESSION_DEFAULTS);
+  const modelsPending = useModelsPending(start);
   const choose = useChooseMainSession();
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // A session made by a Start whose naming failed: trying again names it rather than make another.
+  const [created, setCreated] = useState<string | null>(null);
 
   const startMain = async () => {
     setStarting(true);
     setError(null);
     try {
-      const { session } = await start.create({
-        text: "",
-        title: MAIN_SESSION_TITLE,
-        sendsTextOnOpen: false,
-      });
+      const sessionId =
+        created ??
+        (await start.create({ text: "", title: MAIN_SESSION_TITLE, sendsTextOnOpen: false }))
+          .session.id;
+      setCreated(sessionId);
       try {
-        await choose.mutateAsync(session.id);
+        await choose.mutateAsync(sessionId);
       } catch (refused) {
-        // Another tab made one first: this session isn't needed, and the page opens that one.
-        if (refused instanceof MainSessionError && refused.status === 409) {
-          void archiveConversation(session.id, true)
-            .catch(() => undefined)
-            .finally(() => void queryClient.invalidateQueries({ queryKey: ["conversations"] }));
-          return;
+        if (!(refused instanceof MainSessionError) || refused.status !== 409) throw refused;
+        // Another tab made one first. This one isn't needed; the page opens that one once the
+        // refreshed Main state arrives.
+        setCreated(null);
+        // The page leaves for the other one, so a failed cleanup is reported where it stays seen.
+        try {
+          await archiveConversation(sessionId, true);
+        } catch {
+          toast.error(
+            "Another tab already made your Main session. Archive the extra “Main” session in your session list.",
+          );
         }
-        throw refused;
+        void queryClient.invalidateQueries({ queryKey: ["conversations"] });
+        return;
       }
-      navigate(`/c/${encodeURIComponent(session.id)}`);
+      setCreated(null);
+      navigate(`/c/${encodeURIComponent(sessionId)}`);
     } catch (failed) {
-      setError(failed instanceof Error ? failed.message : String(failed));
+      setError(
+        isMainSessionUnsupported(failed)
+          ? "The session started, but the server couldn’t make it your Main session. Try again."
+          : failed instanceof Error
+            ? failed.message
+            : String(failed),
+      );
     } finally {
       setStarting(false);
     }
@@ -75,12 +120,15 @@ function MainSessionSetup() {
           to other sessions. You have one; archive it to start over.
         </p>
       </div>
-      <SessionStartFields
-        start={start}
-        componentIdPrefix="main_session.setup"
-        testIdPrefix="main-session"
-        agentUnavailableText="The agent Main last started with is no longer available. Choose another agent."
-      />
+      {/* A started session keeps the choices it was made with. */}
+      <fieldset disabled={starting || created !== null} className="flex min-w-0 flex-col gap-5">
+        <SessionStartFields
+          start={start}
+          componentIdPrefix="main_session.setup"
+          testIdPrefix="main-session"
+          agentUnavailableText="The agent Main last started with is no longer available. Choose another agent."
+        />
+      </fieldset>
       {error !== null && (
         <p className="text-sm text-destructive" role="alert" data-testid="main-session-error">
           {error}
@@ -90,11 +138,11 @@ function MainSessionSetup() {
         <Button
           type="button"
           onClick={() => void startMain()}
-          disabled={!start.ready || starting}
+          disabled={starting || (created === null && (!start.ready || modelsPending))}
           data-testid="main-session-start"
         >
           {starting && <Loader2Icon className="size-4 animate-spin" aria-hidden />}
-          Start
+          {created === null ? "Start" : "Try again"}
         </Button>
       </div>
     </div>
@@ -103,8 +151,10 @@ function MainSessionSetup() {
 
 export function MainSessionPage() {
   const navigate = useNavigate();
-  const { available, state, query } = useMainSession();
-  const sessionId = state?.session_id ?? null;
+  // A cached Main session may since have been archived; open it only once it's read afresh.
+  const { available, state, query } = useMainSession({ fresh: true });
+  const settled = query.isFetchedAfterMount;
+  const sessionId = settled ? (state?.session_id ?? null) : null;
 
   useEffect(() => {
     if (sessionId !== null) navigate(`/c/${encodeURIComponent(sessionId)}`, { replace: true });
@@ -123,7 +173,7 @@ export function MainSessionPage() {
         Couldn’t load your Main session: {query.error.message}
       </p>
     );
-  } else if (state === undefined || sessionId !== null) {
+  } else if (!settled || sessionId !== null) {
     content = <Loader2Icon className="size-5 animate-spin text-muted-foreground" aria-hidden />;
   } else {
     content = <MainSessionSetup />;

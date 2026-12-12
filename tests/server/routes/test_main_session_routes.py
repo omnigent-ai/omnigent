@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -84,11 +84,10 @@ async def _info_flag(client: httpx.AsyncClient) -> bool:
     return response.json()["features"]["main_session"]
 
 
-@pytest.mark.parametrize("gate", [None, False, lambda: False])
-async def test_the_routes_are_hidden_where_the_deployment_does_not_offer_them(
-    db_uri: str, tmp_path: Path, gate: bool | Callable[[], bool] | None
+async def test_the_routes_are_hidden_where_the_release_flag_is_off(
+    db_uri: str, tmp_path: Path
 ) -> None:
-    async with _client(db_uri, tmp_path, features="", main_session=gate) as (client, server):
+    async with _client(db_uri, tmp_path, features="") as (client, server):
         session_id = server.session(ALICE)
         assert (await client.get(ROUTE, headers=_as(ALICE))).status_code == 404
         put = await client.put(ROUTE, headers=_as(ALICE), json={"session_id": session_id})
@@ -100,12 +99,20 @@ async def test_a_deployment_gate_is_read_on_each_request(db_uri: str, tmp_path: 
     offered = False
     async with _client(db_uri, tmp_path, features="", main_session=lambda: offered) as (
         client,
-        _server,
+        server,
     ):
+        session_id = server.session(ALICE)
         assert (await client.get(ROUTE, headers=_as(ALICE))).status_code == 404
         offered = True
         assert await _state(client, ALICE) == {"session_id": None}
         assert await _info_flag(client) is True
+        # Turned off again, it refuses at once, with nothing stored.
+        offered = False
+        put = await client.put(ROUTE, headers=_as(ALICE), json={"session_id": session_id})
+        assert put.status_code == 404
+        assert await _info_flag(client) is False
+        offered = True
+        assert await _state(client, ALICE) == {"session_id": None}
 
 
 async def test_each_user_has_one_main_session_until_they_archive_it(
