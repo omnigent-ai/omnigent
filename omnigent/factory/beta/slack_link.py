@@ -637,6 +637,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         from omnigent.factory.beta.slack_manager import (
             _require_owner,
             cleanup_pending_manager,
+            retire_candidate,
             retire_manager,
         )
 
@@ -683,6 +684,12 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                     payload,
                     actor=caller.user_id,
                 )
+                candidate_id = payload.get("manager_candidate_task_id")
+                if candidate_id:
+                    # A replacement a crash left before its swap is not the link's manager.
+                    retire_candidate(
+                        request.app.state.factory, caller.project.id, key, candidate_id
+                    )
                 retired = "manager_removed"
                 if task_id:
                     # Keep the claim and polling hold until retirement succeeds, so failures retry.

@@ -1231,6 +1231,10 @@ async def test_lazy_repair_carries_the_checkpoint_into_the_replacement_run(make:
     assert f"CHECKED_THROUGH: {checked}" not in replacement.prompt
     await load_manager_checkpoint(app.state, replacement)
     assert f"CHECKED_THROUGH: {checked}" in run_prompt_text(replacement)
+    # The note is carried once: the first run reads it, and later runs name no checkpoint.
+    await load_manager_checkpoint(app.state, replacement)
+    assert "omnigent-slack-checkpoint" not in run_prompt_text(replacement)
+    assert _stored_binding(app, project, binding["id"])["slack_checked_through"] == checked
 
 
 @pytest.mark.asyncio
@@ -1394,3 +1398,70 @@ async def test_flag_off_a_manager_run_reads_no_checkpoint() -> None:
     prompt = manager_configuration("1" * 32, "2" * 32, CHANNEL)["prompt"]
     await load_manager_checkpoint(app_state, SimpleNamespace(prompt=prompt))
     assert MANAGER_CHECKPOINT.get() is None
+
+
+@pytest.mark.asyncio
+async def test_unlink_removes_a_replacement_a_crash_left_before_its_swap(
+    make: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A crash before the swap leaves a replacement behind; Unlink sweeps it."""
+    from omnigent.factory.beta import slack_manager
+
+    app, client, project, binding, original = await _manager(make)
+    _features(app, LAZY_FEATURES)
+    attached: list[str] = []
+    real_prepare = slack_manager._prepare_manager_session
+
+    def prepare_then_record(factory: Any, task: Any, target: Any) -> Any:
+        prepared = real_prepare(factory, task, target)
+        attached.append(prepared.session_id)
+        return prepared
+
+    def crash(factory: Any, project_id: str, binding_id: str, operation: Any) -> None:
+        raise OmnigentError("The process stopped", code=ErrorCode.CONFLICT)
+
+    monkeypatch.setattr(slack_manager, "_prepare_manager_session", prepare_then_record)
+    monkeypatch.setattr(slack_manager, "_require_repair_operation", crash)
+    # A crash runs no cleanup, so the replacement is left behind.
+    monkeypatch.setattr(slack_manager, "_discard_candidate", lambda *_args, **_kwargs: None)
+    path = f"{_links(project)}/{binding['id']}"
+    assert (await client.post(path + "/repair")).status_code != 200
+    monkeypatch.undo()
+    candidate_id = _stored_binding(app, project, binding["id"])["manager_candidate_task_id"]
+    tasks = app.state.scheduled_task_store
+    assert candidate_id is not None and tasks.get(candidate_id) is not None
+    assert tasks.get(original.id).state == "active"
+
+    removed = await client.delete(path)
+    assert removed.status_code == 200, removed.text
+    assert tasks.get(candidate_id) is None
+    assert app.state.factory.conversation_store.get_conversation(attached[0]) is None
+    assert tasks.get(original.id) is None
+
+
+@pytest.mark.asyncio
+async def test_a_failed_candidate_cleanup_is_logged_with_its_ids(
+    make: Any, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Best-effort cleanup logs a failed step with the binding and task ids."""
+    from omnigent.factory.beta import slack_manager
+
+    app, client, project, binding, _original = await _manager(make)
+    _features(app, LAZY_FEATURES)
+
+    def crash(factory: Any, project_id: str, binding_id: str, operation: Any) -> None:
+        raise OmnigentError("The process stopped", code=ErrorCode.CONFLICT)
+
+    def broken_delete(*_args: Any, **_kwargs: Any) -> bool:
+        raise RuntimeError("the store is unreachable")
+
+    monkeypatch.setattr(slack_manager, "_require_repair_operation", crash)
+    monkeypatch.setattr(app.state.scheduled_task_store, "delete", broken_delete)
+    with caplog.at_level("WARNING", logger=slack_manager.__name__):
+        result = await client.post(f"{_links(project)}/{binding['id']}/repair")
+    assert result.status_code != 200
+    messages = [record.getMessage() for record in caplog.records]
+    assert any(
+        "could not delete the watcher" in message and binding["id"] in message
+        for message in messages
+    ), messages

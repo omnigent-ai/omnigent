@@ -88,6 +88,27 @@ def configure_slack_managers(runtime: FactoryRuntime, state: Any) -> None:
 
     runtime.slack_manager_create_session = create_manager_session
 
+    def discard_manager_session(session_id: str) -> None:
+        """Remove an unattached replacement's session from a worker thread."""
+        from omnigent.server.scheduled.fire import _discard_session
+
+        deps = manager_session_deps()
+        loop = runtime.slack_manager_loop
+        try:
+            caller_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            caller_loop = None
+        if loop is None or not loop.is_running() or loop is caller_loop:
+            raise RuntimeError("Manager cleanup requires a worker and the server loop")
+        conversations = runtime.conversation_store
+        conv = conversations.get_conversation(session_id) if conversations is not None else None
+        if conv is None:
+            return
+        if not asyncio.run_coroutine_threadsafe(_discard_session(deps, conv), loop).result():
+            raise RuntimeError("the replacement session could not be removed")
+
+    runtime.slack_manager_discard_session = discard_manager_session
+
 
 async def check_private_manager_host(
     deps: FireDeps,

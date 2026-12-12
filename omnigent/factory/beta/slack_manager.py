@@ -984,6 +984,8 @@ def ensure_manager(
 
 
 CHECKPOINT_FIELD = "slack_checked_through"
+# The replacement whose first run may name the checkpoint; cleared once that run reads it.
+CHECKPOINT_TASK_FIELD = "slack_checkpoint_task_id"
 CHECKPOINT_RESIDUAL = (
     "Deliveries the replaced manager left uncertain (DELIVERY_PENDING) are not carried over; "
     "check the Lead's threads for them."
@@ -1031,12 +1033,24 @@ def carried_checkpoint(
     return stored
 
 
-def manager_checkpoint(factory: FactoryRuntime, target: tuple[str, str]) -> str | None:
-    """The carried checkpoint a run's prompt names, read with one point read."""
+def consume_manager_checkpoint(
+    factory: FactoryRuntime, target: tuple[str, str], task_id: str
+) -> str | None:
+    """The carried checkpoint for the replacement's first run only; that read clears its marker."""
     project_id, binding_id = target
     doc = factory.beta.get_doc_after_gate(project_id, BINDING_KIND, binding_id)
-    value = doc.payload.get(CHECKPOINT_FIELD) if doc is not None else None
-    return value if isinstance(value, str) else None
+    if doc is None or doc.payload.get(CHECKPOINT_TASK_FIELD) != task_id:
+        return None
+    value = doc.payload.get(CHECKPOINT_FIELD)
+    cleared = factory.beta.update_claim_metadata(
+        project_id,
+        BINDING_KIND,
+        binding_id,
+        {CHECKPOINT_TASK_FIELD: None},
+        claim_kind=CLAIM_KIND,
+        expected_metadata={CHECKPOINT_TASK_FIELD: task_id},
+    )
+    return value if cleared and isinstance(value, str) else None
 
 
 def repair_manager_lazily(
@@ -1089,9 +1103,7 @@ def repair_manager_lazily(
             raise OmnigentError("The Slack link changed; retry repair", code=ErrorCode.CONFLICT)
         if stale_candidate_id is not None and stale_candidate_id != previous_id:
             # An interrupted earlier Repair left this replacement unreferenced.
-            stale = tasks.get(stale_candidate_id)
-            if stale is not None and factory_target(stale.prompt) == target:
-                tasks.delete(stale_candidate_id)
+            retire_candidate(factory, project.id, binding_id, stale_candidate_id)
         configuration = manager_configuration(project.id, binding_id, payload["channel_id"])
         prepared_session = None
         swapped = False
@@ -1147,6 +1159,7 @@ def repair_manager_lazily(
             carried = checkpoint
             if checkpoint is not None:
                 swap[CHECKPOINT_FIELD] = checkpoint
+                swap[CHECKPOINT_TASK_FIELD] = candidate_id
             if not factory.beta.update_claim_metadata(
                 project.id,
                 BINDING_KIND,
@@ -1170,9 +1183,7 @@ def repair_manager_lazily(
             )
         except BaseException:
             if not swapped:
-                _discard_candidate(
-                    factory, tasks, project.id, binding_id, candidate_id, prepared_session
-                )
+                _discard_candidate(factory, project.id, binding_id, candidate_id, prepared_session)
             raise
     # Activation follows the swap, so the replacement is never active before it is current.
     current_payload = synchronize_manager_state(
@@ -1184,29 +1195,63 @@ def repair_manager_lazily(
     return result
 
 
+def retire_candidate(
+    factory: FactoryRuntime,
+    project_id: str,
+    binding_id: str,
+    candidate_id: str,
+    *,
+    prepared_session: PreparedManagerSession | None = None,
+) -> None:
+    """Remove a replacement that never became current, with its session. Best-effort: each failed
+    step is logged with the ids, and the next Repair or Unlink retries from the pointer."""
+    tasks = factory.slack_manager_tasks()
+    target = (project_id, binding_id)
+    ids = {"binding_id": binding_id, "candidate_task_id": candidate_id}
+    candidate = tasks.get(candidate_id) if tasks is not None else None
+    if prepared_session is not None:
+        _best_effort("discard the session", ids, prepared_session.discard)
+    elif candidate is not None and candidate.session_id is not None:
+        discard = factory.slack_manager_discard_session
+        if discard is None:
+            _logger.warning("Slack manager cleanup has no session discard hook: %s", ids)
+        else:
+            _best_effort("discard the session", ids, lambda: discard(candidate.session_id or ""))
+    if tasks is not None and (candidate is None or factory_target(candidate.prompt) == target):
+        _best_effort("delete the watcher", ids, lambda: tasks.delete(candidate_id))
+
+
+def _best_effort(action: str, ids: dict[str, str], step: Callable[[], object]) -> None:
+    try:
+        step()
+    except Exception:  # cleanup must not hide the outcome that triggered it
+        _logger.warning("Slack manager cleanup could not %s: %s", action, ids, exc_info=True)
+
+
 def _discard_candidate(
     factory: FactoryRuntime,
-    tasks: ScheduledTaskStore,
     project_id: str,
     binding_id: str,
     candidate_id: str,
     prepared_session: PreparedManagerSession | None,
 ) -> None:
     """Undo a replacement that never became current; each step tolerates a prior partial undo."""
-    if prepared_session is not None:
-        with suppress(Exception):
-            prepared_session.discard()
-    with suppress(Exception):
-        tasks.delete(candidate_id)
-    with suppress(Exception):
-        factory.beta.update_claim_metadata(
+    retire_candidate(
+        factory, project_id, binding_id, candidate_id, prepared_session=prepared_session
+    )
+    ids = {"binding_id": binding_id, "candidate_task_id": candidate_id}
+    _best_effort(
+        "clear the replacement pointer",
+        ids,
+        lambda: factory.beta.update_claim_metadata(
             project_id,
             BINDING_KIND,
             binding_id,
             {"manager_candidate_task_id": None},
             claim_kind=CLAIM_KIND,
             expected_metadata={"manager_candidate_task_id": candidate_id},
-        )
+        ),
+    )
 
 
 def _require_owner(task: ScheduledTask, owner: str | None) -> None:

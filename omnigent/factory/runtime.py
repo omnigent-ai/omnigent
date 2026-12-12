@@ -335,6 +335,7 @@ class FactoryRuntime:
         self.slack_manager_create_session: (
             Callable[[ScheduledTask, dict[str, str]], PreparedManagerSession] | None
         ) = None
+        self.slack_manager_discard_session: Callable[[str], None] | None = None
         self.slack_manager_session_problem: (
             Callable[[ScheduledTask, Conversation], tuple[str, str] | None] | None
         ) = None

@@ -72,7 +72,7 @@ async def manager_fire_problem(
 
 async def load_manager_checkpoint(app_state: Any, task: ScheduledTask) -> None:
     """Name a replaced manager's checkpoint in this run's prompt; flag-off reads nothing."""
-    from omnigent.factory.beta.slack_manager import manager_checkpoint
+    from omnigent.factory.beta.slack_manager import consume_manager_checkpoint
     from omnigent.server.scheduled.source_session import MANAGER_CHECKPOINT
 
     target = factory_target(task.prompt)
@@ -85,5 +85,5 @@ async def load_manager_checkpoint(app_state: Any, task: ScheduledTask) -> None:
         and flags is not None
         and flags.enabled(Feature.FACTORY_SLACK_MANAGER_LAZY_START)
     ):
-        checkpoint = await asyncio.to_thread(manager_checkpoint, factory, target)
+        checkpoint = await asyncio.to_thread(consume_manager_checkpoint, factory, target, task.id)
     MANAGER_CHECKPOINT.set(checkpoint)
