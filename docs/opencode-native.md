@@ -94,10 +94,24 @@ prompt: |
 Every tool call asks: the runner writes a `permissions` rule
 `{action: "*", resource: "*", effect: "ask"}` into the per-conversation config
 and never passes `--auto`. This routes every call through the Omnigent policy
-engine. Native sessions include only the agent-declared MCP servers and the
-Omnigent relay; ambient MCP servers from your global OpenCode config are not
-inherited. Your providers, default model, and plugins still merge normally.
-The declared servers and relay run with Code Mode off, so each call is asked
+engine. By default, native sessions include only the agent's MCP servers and
+the Omnigent relay. Your providers, default model, and plugins still merge normally.
+
+To include a server named `notes` from your global OpenCode config, add this
+to `~/.omnigent/config.yaml` and start a new session.
+
+```yaml
+harness:
+  opencode-native:
+    mcp:
+      inherit: false
+      allow: [notes]
+```
+
+Only names in `harness.opencode-native.mcp.allow` are imported. A top-level
+`mcp.allow` or `inherit: true` cannot enable other servers. Agent declarations
+take precedence, and `omnigent` is reserved for the relay.
+All servers run with Code Mode off, so each call is asked
 under its own `<server>_<tool>` name and a policy can gate it by name. OpenCode's own MCP
 builtins (`opencode_list_mcp_resources`, `opencode_read_mcp_resource`) can
 still reach any configured server and have no config switch to turn them off.

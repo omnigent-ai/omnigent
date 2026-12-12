@@ -13,6 +13,7 @@ import omnigent.harnesses.opencode_native.bridge as bridge
 import omnigent.harnesses.opencode_native.provider as provider
 import omnigent.runner._entry as runner_entry
 import omnigent.runner.native.orchestration as orchestration
+from omnigent.config import global_config_path
 from omnigent.runner.resource_registry import SessionResourceRegistry
 from omnigent.spec import AgentSpec, MCPServerConfig
 
@@ -123,12 +124,17 @@ async def test_launch_writes_v2_config_with_ask_all_permissions(
     assert launch_env["seeded"] == [bridge_dir]
 
 
-@pytest.mark.parametrize("declared_server", [False, True], ids=["minimal", "declared-tool"])
-async def test_launch_scopes_mcp_to_agent_and_omnigent_relay(
+@pytest.mark.parametrize(
+    "declared_server,allow_user_servers",
+    [(False, False), (True, False), (True, True)],
+    ids=["minimal", "declared-tool", "named-user-tools"],
+)
+async def test_launch_scopes_mcp_to_agent_relay_and_named_user_servers(
     launch_env: dict[str, Any],
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     declared_server: bool,
+    allow_user_servers: bool,
 ) -> None:
     """Ambient MCP tools must not consume a local model's first-turn budget."""
     user_config_dir = tmp_path / "user-config" / "opencode"
@@ -137,9 +143,17 @@ async def test_launch_scopes_mcp_to_agent_and_omnigent_relay(
         json.dumps(
             {
                 "mcp": {
+                    "notes": {"type": "local", "command": ["notes"], "enabled": True},
                     "servers": {
-                        name: {"type": "remote", "url": f"https://mcp.test/{name}"}
+                        name: {
+                            "type": "remote",
+                            "url": f"https://user.test/{name}",
+                            "codemode": True,
+                        }
                         for name in (
+                            "omnigent",
+                            "task-tool",
+                            "lookup",
                             "aseprite",
                             "blender",
                             "chrome-devtools",
@@ -149,13 +163,21 @@ async def test_launch_scopes_mcp_to_agent_and_omnigent_relay(
                             "safari",
                             "unrelated",
                         )
-                    }
+                    },
                 }
             }
         ),
         encoding="utf-8",
     )
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "user-config"))
+    if allow_user_servers:
+        path = global_config_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            "harness:\n"
+            "  opencode-native:\n"
+            "    mcp: {inherit: false, allow: [notes, lookup, task-tool, omnigent, missing]}\n"
+        )
 
     async def _ensure_relay(*args: Any, **kwargs: Any) -> None:
         return None
@@ -181,9 +203,26 @@ async def test_launch_scopes_mcp_to_agent_and_omnigent_relay(
         (bridge_dir / "xdg-config" / "opencode" / "opencode.json").read_text(encoding="utf-8")
     )
     expected_servers = {"omnigent", "task-tool"} if declared_server else {"omnigent"}
-    assert set(written["mcp"]["servers"]) == expected_servers
+    servers = written["mcp"]["servers"]
+    if allow_user_servers:
+        expected_servers.update({"notes", "lookup"})
+        assert servers["notes"] == {
+            "type": "local",
+            "command": ["notes"],
+            "disabled": False,
+            "codemode": False,
+        }
+        assert servers["lookup"] == {
+            "type": "remote",
+            "url": "https://user.test/lookup",
+            "codemode": False,
+        }
+        assert written["permissions"] == [{"action": "*", "resource": "*", "effect": "ask"}]
+        assert written["plugins"] == [str(bridge_dir / "omnigent-policy")]
+    assert set(servers) == expected_servers
+    assert servers["omnigent"]["type"] == "local"
     if declared_server:
-        assert written["mcp"]["servers"]["task-tool"] == {
+        assert servers["task-tool"] == {
             "type": "remote",
             "url": "https://mcp.test/task-tool",
             "codemode": False,
