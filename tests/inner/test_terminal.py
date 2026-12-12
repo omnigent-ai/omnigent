@@ -1204,6 +1204,12 @@ def test_tmux_process_start_error_keeps_permanent_failure_non_transient(
     assert not isinstance(error, terminal_mod._TmuxProcessStartError)
 
 
+_SHELL_INIT_GETCWD_ERROR = (
+    b"shell-init: error retrieving current directory: getcwd: cannot access parent "
+    b"directories: No such file or directory\n"
+)
+
+
 @pytest.fixture(
     params=[
         (b"no server running on /tmp/tmux.sock", False),
@@ -1217,7 +1223,17 @@ def test_tmux_process_start_error_keeps_permanent_failure_non_transient(
         (b"session not found", False),
         (b"no such session", False),
         (b"error connecting to /tmp/tmux.sock (No such file or directory)", False),
+        (
+            _SHELL_INIT_GETCWD_ERROR
+            + b"error connecting to /tmp/tmux.sock (No such file or directory)",
+            False,
+        ),
         (b"error connecting to /tmp/tmux.sock (Connection timed out)", None),
+        (
+            _SHELL_INIT_GETCWD_ERROR
+            + b"error connecting to /tmp/tmux.sock (Connection timed out)",
+            None,
+        ),
         (b"error connecting to socket (transient failure)", None),
         (b"error connecting to /tmp/no such session (Permission denied)", None),
         (b"", None),

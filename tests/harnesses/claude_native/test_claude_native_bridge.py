@@ -7644,6 +7644,12 @@ def test_kill_session_raises_when_tmux_target_never_published(
             "error connecting to /tmp/example/tmux.sock (No such file or directory)",
             id="socket-removed-after-idle-cleanup",
         ),
+        pytest.param(
+            "shell-init: error retrieving current directory: getcwd: cannot access parent "
+            "directories: No such file or directory\n"
+            "error connecting to /tmp/example/tmux.sock (No such file or directory)",
+            id="socket-and-cwd-removed-after-idle-cleanup",
+        ),
     ],
 )
 def test_kill_session_is_idempotent_when_tmux_is_absent(
