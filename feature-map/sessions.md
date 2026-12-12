@@ -1515,6 +1515,16 @@ composer and support interleaved comments and pasted images too. A viewer whose
 composer is read-only (for example a Read grant) gets neither **Reply** nor
 **Ask in side chat** when selecting parent text.
 
+**Shared Google Docs:** with `google_docs` on (`OMNIGENT_FEATURES=google_docs`),
+the classic desktop Workspace rail and grid cells have a **Google Docs** tab. It
+is absent with `workspace_sidebar_v2` and on phones. Owners and editors paste a
+Google Docs editor link to add it to the session's shared list (up to 50) and can
+remove one; viewers open the listed documents but cannot change the list. The
+document opens in an embedded Google editor under each person's own Google
+sign-in and stays loaded while another rail tab is shown. Links to a heading,
+comment or bookmark are not added; **Open in Google Docs** opens the document in
+a new tab. Covered by `web/src/shell/GoogleDocsWorkspacePane.test.tsx`.
+
 **Desktop browser:** choose **+ → Browser** in the Workspace panel or press
 ⌘/Ctrl+T. Agent browser requests and chat links with in-app opening enabled
 create or select a closable Browser soft tab automatically.

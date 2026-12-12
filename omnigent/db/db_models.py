@@ -56,6 +56,9 @@ _CKSUM32 = LargeBinary(32).with_variant(MySQLBinary(32), "mysql")
 # compress past that fail before reaching MySQL. Other dialects keep the uncapped codec.
 _MYSQL_BLOB_TEXT = CompressedText().with_variant(CompressedText(max_stored_bytes=65_535), "mysql")
 
+# Largest framed session_documents value (VARBINARY on MySQL).
+SESSION_DOCUMENTS_MAX_STORED_BYTES = 16_000
+
 
 def _id_bytes_to_hex(value: bytes | memoryview | str | None) -> str | None:
     """Convert a stored 16-byte id to bare hex; see :class:`Uuid16`."""
@@ -898,6 +901,15 @@ class SqlConversationMetadata(OmnigentBase):
     # kept under 16,384 stored bytes by SessionPullRequestStore; NULL = none
     # reported. Deferred so whole-row reads (e.g. the session list) skip it.
     pull_requests: Mapped[str | None] = mapped_column(CompressedText, nullable=True, deferred=True)
+    # Shared explicit references; deferred to keep session-list reads small. Left out
+    # of INSERTs while unset, so this build runs on a database without the column yet.
+    session_documents: Mapped[str | None] = mapped_column(
+        CompressedText(
+            max_stored_bytes=SESSION_DOCUMENTS_MAX_STORED_BYTES, bounded_binary=True
+        ).evaluates_none(),
+        nullable=True,
+        deferred=True,
+    )
     # The session whose Workspace rail lists this side chat; NULL = not a side chat.
     # No DB FK (Rule R032).
     side_chat_parent_id: Mapped[str | None] = mapped_column(Uuid16(), nullable=True)

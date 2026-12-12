@@ -1416,6 +1416,7 @@ function AppShellImpl() {
     () =>
       ({
         files: showFilesPanel,
+        "google-docs": isFeatureEnabled(serverInfo, "google_docs"),
         "content-search":
           showFilesPanel && isFeatureEnabled(serverInfo, "workspace_content_search"),
         // Changes tab shares the Files gate — same on-disk workspace, just the
@@ -1910,7 +1911,8 @@ function AppShellImpl() {
       if (tab === null) return fallbackTab;
       // A space tab is a dynamic mode too; the rail falls back itself when it goes away.
       if (tab === "sidechat" || tab === "space") return tab;
-      if (tab === "content-search" && serverInfo === "loading") return tab;
+      if ((tab === "content-search" || tab === "google-docs") && serverInfo === "loading")
+        return tab;
       if (tab === "chrome-browser" && serverInfo === "loading") return tab;
       if (railTabsAvailable[tab]) return tab;
       return fallbackTab;
@@ -3330,6 +3332,20 @@ function AppShellImpl() {
     [canShare, shareableFilePath, serverConversationId],
   );
   const showsPullRequestTabs = pullRequestsV2 && !!serverConversationId;
+  const revealGoogleDocs = useCallback(
+    (isCurrent: () => boolean) => {
+      guardFileNavigation(null, undefined, () => {
+        if (!isCurrent()) return;
+        handleRightRailTabChange("google-docs");
+        setFilesPanelOpen(false);
+        setRightPanelOpenAnimated(true);
+      });
+    },
+    [guardFileNavigation, handleRightRailTabChange, setRightPanelOpenAnimated],
+  );
+  // The Docs pane lives in the classic desktop rail only.
+  const googleDocsAvailable =
+    isFeatureEnabled(serverInfo, "google_docs") && !tabsSidebar && !mobileViewport;
   const fileViewerContextValue = useMemo(
     () => ({
       openFile: openFileViewer,
@@ -3656,6 +3672,7 @@ function AppShellImpl() {
       }}
       fileViewer={fileViewerContextValue}
       openSessionPage={openSessionPage}
+      revealGoogleDocs={googleDocsAvailable ? revealGoogleDocs : undefined}
     >
       <AppShellListObservers conversationId={conversationId} />
       {/* Covers the page while a space opened from a link in this tab comes up beside its session. */}

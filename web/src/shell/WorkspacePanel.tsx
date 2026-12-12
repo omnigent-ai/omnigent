@@ -1,3 +1,6 @@
+import { GoogleDocsWorkspacePane } from "./GoogleDocsWorkspacePane";
+import { useServerInfo } from "@/lib/CapabilitiesContext";
+import { isFeatureEnabled } from "@/lib/capabilities";
 import { type FilePosition, FileViewerContext, type OpenFileOptions } from "./FileViewerContext";
 import {
   BotIcon,
@@ -1361,6 +1364,11 @@ function WorkspacePanelImpl({
   const sessionOwner = useIsSessionOwner(conversationId);
   const chromeBrowserAllowed = showChromeBrowser && sessionOwner === true;
   const chromeBrowserWaiting = chromeBrowserPending || (showChromeBrowser && sessionOwner === null);
+  // Phones hide the rail, so the Docs pane is desktop-only for now.
+  const showGoogleDocs = isFeatureEnabled(useServerInfo(), "google_docs") && !isMobile;
+  const [docsVisited, setDocsVisited] = useState<string[]>([]);
+  if (showGoogleDocs && rightRailTab === "google-docs" && !docsVisited.includes(conversationId))
+    setDocsVisited([...docsVisited, conversationId]);
   const activeView = resolveWorkspaceActiveView(
     {
       rightRailTab,
@@ -1378,6 +1386,7 @@ function WorkspacePanelImpl({
       showGithubTab,
       showTasksTab: showTasksTab && Boolean(conversationId),
       showContentSearch,
+      showGoogleDocs,
       hasAgentTree: Boolean(rootSessionId),
       mobile: isMobile,
     },
@@ -1893,6 +1902,7 @@ function WorkspacePanelImpl({
   const visiblePermanentTabs = [
     ...availablePanels.filter((tab) => pinnedTabs.includes(tab)),
     ...(showContentSearch && (pending || showFilesPanel) ? ["content-search" as const] : []),
+    ...(showGoogleDocs && !pending ? ["google-docs" as const] : []),
   ];
   const unpinnedTabs = availablePanels.filter((tab) => !pinnedTabs.includes(tab));
   const visibleOpenPanels = openPanels.filter((tab) => unpinnedTabs.includes(tab));
@@ -2092,6 +2102,7 @@ function WorkspacePanelImpl({
       showGithubTab,
       showTasksTab,
       showContentSearch,
+      showGoogleDocs,
       changedCount,
       agentCount,
       subagentsWorking,
@@ -2751,6 +2762,20 @@ function WorkspacePanelImpl({
           tabIndex={-1}
           className="relative flex min-h-0 flex-1 flex-col overflow-hidden focus:outline-none"
         >
+          {/* Stays mounted once visited so switching rail tabs doesn't reload the editor. */}
+          {showGoogleDocs && docsVisited.includes(conversationId) && (
+            <GoogleDocsWorkspacePane
+              sessionId={conversationId}
+              permissionLevel={permissionLevel}
+              visible={
+                rightRailTab === "google-docs" &&
+                frontFilePath === null &&
+                frontTerminalKey === null &&
+                open &&
+                !inert
+              }
+            />
+          )}
           <RenderErrorBoundary
             name="this workspace pane"
             resetKey={JSON.stringify([
@@ -2878,7 +2903,7 @@ function WorkspacePanelImpl({
                 onFocused={clearBrowserFocus}
                 className="min-h-0 flex-1"
               />
-            ) : scopeView === "chrome-browser" ? (
+            ) : scopeView === "google-docs" ? null : scopeView === "chrome-browser" ? (
               <RenderErrorBoundary name="Chrome browser" resetKey={conversationId}>
                 <ChromeBrowserPane
                   key={conversationId}
