@@ -898,6 +898,12 @@ the header menu), and each place is a separate entry point.
   floating new-session composer with its toolbar **Close** control or Escape;
   dismissal returns to the board without starting a session. Phones use the
   existing full-screen composer.
+  Personal project boards show one card per session family by default, in its
+  most urgent member's lane with an "N nested" note. Turn on **Cards for nested
+  sessions** in Settings → General → Projects (per device, off by default) to
+  give each nested session its own card in its own lane, naming its family head;
+  open boards regroup at once (`web/src/projectHome/projectKanban.test.ts`,
+  `tests/e2e_ui/sessions/test_project_kanban_nested_cards.py`).
 
 - For an opted-in Factory project with automations on, choose **Automations** in the
   board's tool rail (`?tool=automations`), or on a phone open the project's ⋯ menu and

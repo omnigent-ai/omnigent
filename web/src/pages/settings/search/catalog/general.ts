@@ -193,6 +193,16 @@ export const PROJECT_KANBAN_BOARD_ENTRY = settingsEntry({
   keywords: ["kanban", "board", "projects", "agents", "view"],
 });
 
+export const PROJECT_KANBAN_NESTED_CARDS_ENTRY = settingsEntry({
+  id: "project-kanban-nested-cards",
+  section: "general",
+  available: (availability) => availability.projectKanban,
+  label: "Cards for nested sessions",
+  description:
+    "Give each nested session its own card on project boards, in the lane for its own status. Off shows one card per session family.",
+  keywords: ["kanban", "board", "projects", "nested", "family", "cards", "automations"],
+});
+
 export const BROWSER_AGENT_TOOLS_ENTRY = settingsEntry({
   id: "browser-agent-tools",
   section: "general",
@@ -327,6 +337,7 @@ export const GENERAL_SETTINGS = [
   PULL_REQUEST_OPEN_DESTINATION_ENTRY,
   ADMIN_VIEW_ENTRY,
   PROJECT_KANBAN_BOARD_ENTRY,
+  PROJECT_KANBAN_NESTED_CARDS_ENTRY,
   BROWSER_AGENT_TOOLS_ENTRY,
   TRUSTED_REMOTE_HOSTS_ENTRY,
   PROACTIVE_AGENT_ENTRY,

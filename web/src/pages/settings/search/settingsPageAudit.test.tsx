@@ -421,6 +421,7 @@ const GENERAL_WEB_HIDES = {
   "trusted-remote-hosts": DESKTOP_ONLY,
   "admin-view": ADMIN_VIEW_NOT_LOADED,
   "project-kanban-board": PROJECT_KANBAN_OFF,
+  "project-kanban-nested-cards": PROJECT_KANBAN_OFF,
   "proactive-agent": PROACTIVE_AGENT_OFF,
   "pull-request-open-destination": PULL_REQUESTS_V2_OFF,
 };
@@ -1504,6 +1505,7 @@ const LEFT_OUT_ENTRIES: Readonly<Record<string, string>> = {
   ),
   "admin-view": ADMIN_VIEW_NOT_LOADED,
   "project-kanban-board": PROJECT_KANBAN_OFF,
+  "project-kanban-nested-cards": PROJECT_KANBAN_OFF,
   "proactive-agent": PROACTIVE_AGENT_OFF,
   // A page with tabs keeps its tab list above its rows, and its MCP list and Credential card in
   // tabs, so none of its rows is audited yet.

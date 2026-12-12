@@ -47,6 +47,66 @@ describe("project kanban", () => {
     expect(ids("Done")).toEqual([["done_a"], ["done_b"]]);
   });
 
+  it("gives every nested session its own card in its own column with nestedCards", () => {
+    const rows = [
+      row("parent", 1, true),
+      row("failed", 2, true),
+      row("working", 3, true),
+      row("lone", 4),
+    ];
+    const column: Record<string, StatusBucket> = {
+      parent: "Done",
+      failed: "Needs attention",
+      working: "Working",
+      lone: "Unread",
+    };
+    const parent = { ...rows[0], title: "Review PRs" };
+    const columns = kanbanColumns([parent, ...rows.slice(1)], (c) => column[c.id], {
+      nestedCards: true,
+    });
+    const cards = (bucket: StatusBucket) =>
+      columns.get(bucket)!.map((card) => ({
+        id: card.conversation.id,
+        members: card.members.map((member) => member.id),
+        familyHeadLabel: card.familyHeadLabel,
+        attention: card.attentionMembers.length,
+      }));
+    expect(cards("Done")).toEqual([
+      { id: "parent", members: ["parent"], familyHeadLabel: undefined, attention: 0 },
+    ]);
+    expect(cards("Needs attention")).toEqual([
+      { id: "failed", members: ["failed"], familyHeadLabel: "Review PRs", attention: 0 },
+    ]);
+    expect(cards("Working")).toEqual([
+      { id: "working", members: ["working"], familyHeadLabel: "Review PRs", attention: 0 },
+    ]);
+    expect(cards("Unread")).toEqual([
+      { id: "lone", members: ["lone"], familyHeadLabel: undefined, attention: 0 },
+    ]);
+    expect(columns.get("Needs attention")![0].column).toBe("Needs attention");
+  });
+
+  it("names an unloaded family head from its representative title", () => {
+    const unloaded = { id: "family", representative_id: "gone", pinned: false };
+    const nested = (id: string, created_at: number, representative_title?: string) =>
+      ({ id, created_at, family: { ...unloaded, representative_title } }) as Conversation;
+    const labels = (...rows: Conversation[]) =>
+      [...kanbanColumns(rows, () => "Done", { nestedCards: true }).values()]
+        .flat()
+        .map((card) => card.familyHeadLabel);
+    expect(labels(nested("a", 1, "Automation job"), nested("b", 2, "Automation job"))).toEqual([
+      "Automation job",
+      "Automation job",
+    ]);
+    // Without a title, a nested card names no head rather than one of its siblings.
+    expect(labels(nested("a", 1), nested("b", 2))).toEqual([undefined, undefined]);
+    // A family without a representative is headed by its earliest loaded session.
+    const leaderless = { id: "family", representative_id: null, pinned: false };
+    const first = { id: "first", title: "First", created_at: 1, family: leaderless };
+    const second = { id: "second", created_at: 2, family: leaderless };
+    expect(labels(first as Conversation, second as Conversation)).toEqual([undefined, "First"]);
+  });
+
   it("drops a nested failure older than the family's latest activity", () => {
     const member = (id: string, fields: Partial<Conversation>) =>
       ({

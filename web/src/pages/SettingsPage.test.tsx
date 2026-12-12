@@ -26,7 +26,10 @@ import type { Conversation } from "@/hooks/useConversations";
 import { BACKGROUND_SESSION_TITLES_STORAGE_KEY } from "@/lib/backgroundSessionTitlesPreferences";
 import { OPEN_SUBAGENTS_IN_PANEL_STORAGE_KEY } from "@/lib/subagentPanelPreferences";
 import { HOLD_NOTIFICATIONS_FOR_BACKGROUND_WORK_STORAGE_KEY } from "@/lib/backgroundWorkNotifications";
-import { PROJECT_KANBAN_BOARD_STORAGE_KEY } from "@/lib/projectKanbanPreferences";
+import {
+  PROJECT_KANBAN_BOARD_STORAGE_KEY,
+  PROJECT_KANBAN_NESTED_CARDS_STORAGE_KEY,
+} from "@/lib/projectKanbanPreferences";
 import { fetchDatabricksStatus } from "@/lib/databricksIntegration";
 import { fetchGithubStatus } from "@/lib/githubIntegration";
 import {
@@ -750,6 +753,27 @@ describe("SettingsPage", () => {
     fireEvent.click(toggle);
     expect(toggle).toBeChecked();
     expect(localStorage.getItem(PROJECT_KANBAN_BOARD_STORAGE_KEY)).toBeNull();
+  });
+
+  it("offers nested-session cards under Projects, off until switched on", () => {
+    mocks.projectKanban = true;
+    renderPage("/settings/general");
+    const projects = screen.getByTestId("settings-group-projects");
+    const toggle = within(projects).getByRole("switch", { name: "Cards for nested sessions" });
+    expect(toggle).not.toBeChecked();
+
+    fireEvent.click(toggle);
+    expect(toggle).toBeChecked();
+    expect(localStorage.getItem(PROJECT_KANBAN_NESTED_CARDS_STORAGE_KEY)).toBe("true");
+    fireEvent.click(toggle);
+    expect(toggle).not.toBeChecked();
+    expect(localStorage.getItem(PROJECT_KANBAN_NESTED_CARDS_STORAGE_KEY)).toBeNull();
+
+    // Turning boards off leaves nothing for the switch to change.
+    fireEvent.click(within(projects).getByRole("switch", { name: "Kanban board views" }));
+    expect(toggle).toBeDisabled();
+    fireEvent.click(within(projects).getByRole("switch", { name: "Kanban board views" }));
+    expect(toggle).toBeEnabled();
   });
 
   it("renders session auto-rename enabled by default", async () => {
