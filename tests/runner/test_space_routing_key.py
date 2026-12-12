@@ -141,3 +141,44 @@ async def test_other_errors_are_not_retried_and_reach_the_caller_unchanged() -> 
 
     assert attempts == 1
     assert denied.value.error == {"code": "INVALID_ARGUMENT", "message": "no"}
+
+
+async def test_a_refusal_key_is_sent_even_when_the_runner_turns_its_routing_header_off(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OMNIGENT_HOST_SLICE_KEY_ENABLED", "0")
+    seen: list[str | None] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        key = request.headers.get(OMNIGENT_SLICE_KEY_HEADER)
+        seen.append(key)
+        if key == SPACE_KEY:
+            return httpx.Response(200, json={"result": {"items": []}})
+        return _refusal(SPACE_KEY)
+
+    async with _client(handler) as client:
+        await _Server(client, "conversation").call("POST", f"/{SPACE}/rpc", body={})
+
+    assert seen[-1] == SPACE_KEY
+
+
+async def test_a_learned_key_stays_with_its_space_and_client() -> None:
+    other_space = "d" * 32
+
+    def learned(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"id": SPACE, "routing_key": SPACE_KEY})
+
+    seen: list[str | None] = []
+
+    def plain(request: httpx.Request) -> httpx.Response:
+        seen.append(request.headers.get(OMNIGENT_SLICE_KEY_HEADER))
+        return httpx.Response(200, json={"id": other_space})
+
+    async with _client(learned) as first:
+        await _Server(first, "conversation").call("GET", f"/{SPACE}")
+    async with _client(plain) as second:
+        await _Server(second, "conversation").call("GET", f"/{other_space}")
+        await _Server(second, "conversation").call("GET", f"/{SPACE}")
+
+    assert seen[0] != SPACE_KEY
+    assert seen[1] != SPACE_KEY

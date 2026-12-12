@@ -19,6 +19,7 @@ from urllib.parse import quote
 
 import httpx
 
+from omnigent.cli_auth import OMNIGENT_SLICE_KEY_HEADER
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.session_host import REQUEST_HOST_EXTENSION
 from omnigent.stores.space_store import is_space_id
@@ -150,9 +151,14 @@ class _Server:
         space_id = _space_of(path)
         for attempt in range(2):
             key = self._routing_keys.get(space_id) if space_id is not None else None
-            # The key travels as the host-key extension: the auth flow reads it to write the
-            # routing header, so a header set here alone would be overwritten.
-            extensions = {REQUEST_HOST_EXTENSION: key} if key is not None else None
+            # The key travels as the host-key extension, which the auth flow turns into the routing
+            # header. The header is also set here, so a key still reaches the server when the
+            # runner's own routing-header emission is turned off.
+            headers = dict(self._headers)
+            extensions = None
+            if key is not None:
+                headers[OMNIGENT_SLICE_KEY_HEADER] = key
+                extensions = {REQUEST_HOST_EXTENSION: key}
             try:
                 response = await self._client.request(
                     method,
@@ -162,7 +168,7 @@ class _Server:
                         key: value for key, value in (params or {}).items() if value is not None
                     }
                     or None,
-                    headers=self._headers,
+                    headers=headers,
                     extensions=extensions,
                     timeout=_TIMEOUT,
                 )
