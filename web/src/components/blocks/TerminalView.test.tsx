@@ -2374,13 +2374,13 @@ describe("first dial on a host-routed attach", () => {
 
   it("does not consult the host resolver when host routing is off", async () => {
     vi.stubEnv("VITE_OMNIGENT_HOST_ROUTING", "false");
-    const resolver = vi.fn(() => Promise.resolve());
-    setSessionHostResolver(resolver);
+    registerProductionHostResolver();
+    const lookups = holdSessionSnapshotLookups();
 
     render(<TerminalView sessionId="conv_host_off" terminalId="terminal_bash_s1" />);
     await act(async () => {});
 
-    expect(resolver).not.toHaveBeenCalled();
+    expect(lookups).toHaveLength(0);
     expect(terminalSessionMock.instances).toHaveLength(1);
     expect(
       new URL(terminalSessionMock.instances[0].url).searchParams.has("omnigent_slice_key"),
@@ -2390,14 +2390,14 @@ describe("first dial on a host-routed attach", () => {
   it("dials keyed at once, without a lookup, when the host is already known", async () => {
     vi.stubEnv("VITE_OMNIGENT_HOST_ROUTING", "true");
     setSessionHost("conv_host_warm", "host_warm");
-    // A lookup that never settles would hold the dial, so any call shows up as a missing dial.
-    const resolver = vi.fn(() => new Promise<void>(() => {}));
-    setSessionHostResolver(resolver);
+    registerProductionHostResolver();
+    // A held lookup never settles on its own, so any lookup would also hold the dial.
+    const lookups = holdSessionSnapshotLookups();
 
     render(<TerminalView sessionId="conv_host_warm" terminalId="terminal_bash_s1" />);
     await act(async () => {});
 
-    expect(resolver).not.toHaveBeenCalled();
+    expect(lookups).toHaveLength(0);
     expect(terminalSessionMock.instances).toHaveLength(1);
     expect(
       new URL(terminalSessionMock.instances[0].url).searchParams.get("omnigent_slice_key"),
