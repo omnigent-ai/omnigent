@@ -5330,6 +5330,13 @@ def create_runner_app(
                 conv_id,
                 extra={"session_id": conv_id},
             )
+        except httpx.TimeoutException:
+            # A harness that already stopped the turn (a refused approval) may not answer in time.
+            _logger.info(
+                "Interrupt forward to harness for %s timed out",
+                conv_id,
+                extra={"session_id": conv_id},
+            )
         except Exception:
             _logger.warning(
                 "Interrupt forward to harness failed for %s",
