@@ -1026,17 +1026,18 @@ describe("omnigent SDK runtime", () => {
     it("reads a watch created after push takes over from a page that started hidden", async () => {
       await pushEvent({ event: "ui.visibility", hidden: true });
       client.data.collection("cards").watch(() => undefined);
+      // Push goes live without a snapshot, as when the frame joins a channel that is already live.
       await pushEvent({ event: "space.push", live: true });
-      await snapshotOf({ cards: [] });
       await pushEvent({ event: "ui.visibility", hidden: false });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(listsOf("cards")).toHaveLength(1);
 
-      const notes: OmnigentWatchSnapshot[] = [];
-      client.data.collection("notes").watch((snapshot) => notes.push(snapshot));
+      const cards: OmnigentWatchSnapshot[] = [];
+      client.data.collection("notes").watch((snapshot) => cards.push(snapshot));
+      answerEveryList([{ id: "n1", value: {}, version: "1" }]);
       await vi.advanceTimersByTimeAsync(0);
-      expect(listsOf("notes")).toHaveLength(1);
-      answerEveryList([]);
-      await vi.advanceTimersByTimeAsync(0);
-      expect(notes.at(-1)?.status).toBe("live");
+      expect(cards.at(-1)?.status).toBe("live");
+      expect(cards.at(-1)?.items.map((item) => item.id)).toEqual(["n1"]);
     });
 
     it("suppresses an unsupported feed's interval reads while push is live, and restores them when push ends", async () => {

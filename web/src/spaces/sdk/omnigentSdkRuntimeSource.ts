@@ -780,6 +780,15 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     pushLive = live;
     if (live) {
       stopPeriodicChangeChecks();
+      // A watch deferred for a bootstrap check that never started would wait forever; the stream now covers it.
+      if (changeFeed.controller === null) {
+        feedWatchers.forEach(function (record) {
+          if (record.deferred) {
+            record.deferred = false;
+            record.poll();
+          }
+        });
+      }
       feedWatchers.forEach(function (record) {
         record.pauseSafety();
       });
