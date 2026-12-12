@@ -432,12 +432,15 @@ class Runner:
             env=dict(env) if env is not None else None,
             text=True,
             stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE if capture else self.log,
+            stdout=subprocess.PIPE,
             stderr=subprocess.PIPE if capture else subprocess.STDOUT,
             check=False,
         )
-        if capture and result.stderr:
-            self.log.write(result.stderr)
+        # Child diagnostics can carry index or remote URLs with credentials; the log never does.
+        logged = result.stderr if capture else result.stdout
+        if logged:
+            self.log.write(redact(logged))
+            self.log.flush()
         if check and result.returncode != 0:
             raise DogfoodError(f"`{redact(shlex.join(argv))}` exited with {result.returncode}")
         return result

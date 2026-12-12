@@ -623,13 +623,26 @@ def test_launchd_ui_install_waits_for_the_old_job_to_unload(
 def test_logs_are_private_and_hide_credentials_in_urls(tmp_path) -> None:
     config = make_config(tmp_path)
     log = dogfood.open_log(config, "update", {})
-    dogfood.Runner(log).say("$ uv sync --index-url https://user:hunter2@mirror.example.com/simple")
+    runner = dogfood.Runner(log)
+    runner.say("$ uv sync --index-url https://user:hunter2@mirror.example.com/simple")
+    # A child's diagnostics, streamed and captured, go through the same redaction.
+    child = (
+        "import sys; print('fetch https://user:hunter3@mirror.example.com/a'); "
+        "print('warn https://user:hunter4@mirror.example.com/b', file=sys.stderr)"
+    )
+    runner.run([sys.executable, "-I", "-c", child])
+    captured = runner.run([sys.executable, "-I", "-c", child], capture=True)
+    assert "hunter3" in captured.stdout
     log.flush()
 
     (path,) = config.logs.glob("update-*.log")
     assert path.stat().st_mode & 0o777 == 0o600
     text = path.read_text()
     assert "hunter2" not in text and "https://***@mirror.example.com" in text
+    assert "hunter3" not in text and "hunter4" not in text
+    lines = text.splitlines()
+    assert lines.count("warn https://***@mirror.example.com/b") == 2
+    assert lines.count("fetch https://***@mirror.example.com/a") == 1
 
 
 def test_a_rollback_that_fails_too_is_reported_as_such(system, tmp_path) -> None:

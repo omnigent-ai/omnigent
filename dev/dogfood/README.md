@@ -72,7 +72,9 @@ terminal on that host, and the agent's turn can end instead of holding up the
 drain. They inherit only an allowlist of variable names (paths, locale, proxies, CA
 bundles, package indexes, `OMNIGENT_DOGFOOD_*` and the Databricks profile name),
 passed with `--setenv=NAME`, never tokens. Add other names with
-`OMNIGENT_DOGFOOD_PASS_ENV`. Logs hide `user:password@` in URLs. Each update:
+`OMNIGENT_DOGFOOD_PASS_ENV`. Logs hide `user:password@` in URLs, in the script's own
+messages and in the output of the commands it runs, which is written once each
+command finishes. Each update:
 
 1. Fetches, and stops if the commit is already current.
 2. Builds `releases/<sha>`: `uv sync`, then `pnpm install` and `vite build` for the UI.
