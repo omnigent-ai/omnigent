@@ -7,6 +7,7 @@ import {
   pullRequestRead,
   pullRequestReadCopy,
 } from "@/lib/codeHostRecovery";
+import { activeRateLimit, rateLimitMessage } from "@/lib/githubRateLimit";
 import type {
   NormalizedPullRequestInfo,
   PullRequestInfo,
@@ -69,11 +70,15 @@ export function lostLoadedPullRequest(
   const { auth, repo } = next;
   if (auth.cli?.available === false && !auth.authenticated) return false;
   if (listingSaysSignedOut(next)) return false;
+  // A rate limit on a sign-in no check found broken keeps the PR until reads resume.
+  if (activeRateLimit(next)) return true;
   return !auth.authenticated || !repo?.name_with_owner;
 }
 
 /** Why a read lost the PR, for "Couldn’t update this pull request: …". */
 export function lostPullRequestReason(next: NormalizedPullRequestInfo): string {
+  const limit = activeRateLimit(next);
+  if (limit) return rateLimitMessage(limit);
   switch (githubRecovery(next)?.kind) {
     case "check-timed-out":
       return "GitHub didn’t answer the session’s host in time.";
@@ -96,8 +101,13 @@ export function refreshFailureReason(
   next: NormalizedPullRequestInfo,
 ): string | null {
   const read = next.provider === "github" ? pullRequestRead(next) : null;
-  // A sign-in gh checked and found broken is an answer, whatever the PR read said.
+  // A sign-in gh checked and found broken is an answer, whatever the PR read said or the limit.
   if (read && read.outcome !== "answered" && listingSaysSignedOut(next)) return null;
+  // A rate-limited read keeps the PR and says when reads resume.
+  const limit = activeRateLimit(next);
+  if (limit && read && read.outcome !== "answered") {
+    return previous?.account_changed ? null : rateLimitMessage(limit);
+  }
   // After an account switch the new account's answer shows, even one GitHub didn't give.
   if (read?.outcome === "no_answer") {
     return previous?.account_changed ? null : pullRequestReadCopy(read.reason);

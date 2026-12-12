@@ -30,20 +30,24 @@ def _graphql(root: str, reference: PullRequestRef, query: str, **variables: Any)
     token = github._pr_token(root, reference)
     if github._gh_timed_out.get():
         raise ValueError("GitHub authentication timed out. Refresh to retry.")
-    _, output, _ = github._pr_json_write(
-        root,
-        host=host,
-        token=token,
-        method="POST",
-        endpoint="graphql",
-        fields={"query": query, "variables": variables},
-    )
+    with github.watch_rate_limit() as watch:
+        _, output, _ = github._pr_json_write(
+            root,
+            host=host,
+            token=token,
+            method="POST",
+            endpoint="graphql",
+            fields={"query": query, "variables": variables},
+        )
     try:
         response = json.loads(output)
     except ValueError as exc:
+        github.raise_if_rate_limited(watch)
         raise ValueError("GitHub could not load review conversations. Refresh to retry.") from exc
     if not isinstance(response, dict):
         raise ValueError("GitHub returned an unexpected review response.")
+    if response.get("data") is None:
+        github.raise_if_rate_limited(watch)
     return response
 
 

@@ -746,8 +746,9 @@ def test_a_first_read_github_refuses_says_why_and_a_later_rate_limit_keeps_the_p
         )
         expect(refresh_failed).to_be_visible(timeout=60_000)
         page.screenshot(path=str(tmp_path / f"later-read-rate-limited-{color_scheme}.png"))
+        # With the read budget on, the page names the limit; GitHub's own states no reset time.
         expect(refresh_failed).to_contain_text(
-            "GitHub is rate limiting the session’s host. Retrying."
+            "GitHub is rate limiting the session’s host on github.com. Reads resume shortly."
         )
         expect(sidebar.get_by_text(_TITLE).first).to_be_visible()
 
