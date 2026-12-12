@@ -1398,10 +1398,8 @@ def create_scheduled_tasks_router(
     ) -> None:
         assert policy_store is not None
         try:
-            # Named on the session before any policy goes on, and released only once all
-            # are off, so a failure part way is retried by the task's next run. Released
-            # only while the label is still this task's: another automation may hold it,
-            # and then nothing retries a removal that failed here.
+            # The label goes on first and comes off last, and only while it is still this
+            # task's, so the task's next run retries a change that failed part way.
             if policies:
                 await asyncio.to_thread(
                     conversation_store.set_labels,
@@ -2933,12 +2931,14 @@ def create_scheduled_tasks_router(
         legacy_workspace = existing.workspace != stored.workspace
         if body.timezone is not None:
             _validate_timezone_or_400(body.timezone)
-        fields = body.model_dump(exclude_unset=True)
-        for name in ("session_mode", "mcp_services", "policies", "max_retries", "overlap_mode"):
+        # Policies stay out of the dump: their arguments are unchecked until validated,
+        # and copying them here would be work on the loop that grows with their size.
+        fields = body.model_dump(exclude_unset=True, exclude={"policies"})
+        for name in ("session_mode", "mcp_services", "max_retries", "overlap_mode"):
             if fields.get(name) is None:
                 fields.pop(name, None)
-        if "policies" in fields:
-            fields["policies"] = await _validated_policies(request, body.policies or [])
+        if body.policies is not None:
+            fields["policies"] = await _validated_policies(request, body.policies)
         _require_retry_support(request, fields.get("max_retries", 0))
         _require_overlap_mode_support(request, fields.get("overlap_mode", "allow"))
         derives_workflow_prompt = await _apply_workflow_update(request, existing, fields, owner)
