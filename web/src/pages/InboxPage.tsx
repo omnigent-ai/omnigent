@@ -35,7 +35,9 @@
  * today", …). Only the newest approval starts expanded; manual toggles are
  * keyed by item, so they stick as new items arrive. Tabs narrow the list
  * to "Unread" (comments + unread sessions) or "Awaiting response"
- * (approvals); the pick persists per device.
+ * (approvals); the pick persists per device. A menu beside the tabs holds
+ * bulk actions: mark the loaded Done sessions read (with Undo) or decline the
+ * loaded awaiting prompts after a confirmation.
  *
  * Deliberately NOT here: dismissing approvals and mentions — neither
  * exists as a server concept. Resolving (or the prompt timing out) is
@@ -46,15 +48,18 @@ import type { AutomationFailure } from "@/lib/scheduledTasksApi";
 import { describeRunFailure } from "@/lib/scheduleText";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { isFeatureEnabled } from "@/lib/capabilities";
-import { useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { useEffect, useId, useRef, useState, type ComponentProps, type ReactNode } from "react";
 import { useQueries, useQueryClient } from "@tanstack/react-query";
+import { toast } from "sonner";
 import {
   AlertTriangleIcon,
   ArrowRightIcon,
   ArrowUpIcon,
   CheckIcon,
+  ChevronDownIcon,
   CircleAlertIcon,
   CircleCheckIcon,
+  EllipsisVerticalIcon,
   HandIcon,
   InboxIcon,
   LightbulbIcon,
@@ -62,7 +67,6 @@ import {
   PlayIcon,
   SquarePenIcon,
   UnplugIcon,
-  ChevronDownIcon,
   type LucideIcon,
 } from "lucide-react";
 import {
@@ -71,12 +75,6 @@ import {
   usePendingApprovalItems,
 } from "@/components/approvals/pendingApprovals";
 import { SuggestionMedia } from "@/components/inbox/SuggestionMedia";
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu";
 import { useProactiveInbox } from "@/hooks/useProactiveInbox";
 import { useProactiveAgentSettings } from "@/hooks/useProactiveAgentSettings";
 import { FilePathAwareMessageResponse } from "@/components/blocks/ChatMarkdown";
@@ -85,6 +83,22 @@ import { approvalActionSummary } from "@/lib/approvalSubject";
 import { PageScroll } from "@/components/PageScroll";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import { HoverCard, HoverCardContent, HoverCardTrigger } from "@/components/ui/hover-card";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
@@ -96,6 +110,8 @@ import {
   clearUnreadOverride,
   isConversationUnseen,
   markConversationRead,
+  markConversationsRead,
+  restoreReadState,
   useUnseenTick,
 } from "@/hooks/useUnseenConversations";
 import {
@@ -115,6 +131,7 @@ import {
   writeInboxFilter,
   type InboxFilter,
 } from "@/lib/inboxFilterPreferences";
+import { useAskUserQuestionDraftIds } from "@/lib/askUserQuestionDrafts";
 import {
   isComposerAltNewlineKey,
   isComposerSendKey,
@@ -206,6 +223,11 @@ const EMPTY_STATES: Record<InboxFilter, { title: string; body: string }> = {
   },
 };
 
+// Long enough to read a bulk count and reach Undo.
+const MARK_READ_UNDO_DURATION_MS = 6000;
+// The decline confirmation names this many prompts, then counts the rest.
+const DECLINE_PREVIEW_ITEMS = 5;
+
 // Enough trailing items to step past a tool call or two after the final reply.
 const PREVIEW_SCAN_ITEMS = 12;
 const UNREAD_ONLY = ["unread"] as const;
@@ -296,6 +318,8 @@ export function InboxPage() {
   }, [proactiveInbox.enabled]);
   // True while "Mark all as read" is still listing or marking suggestions.
   const [markingAll, setMarkingAll] = useState(false);
+  // Prompts frozen when the decline confirmation opened; null while it's closed.
+  const [declineTargets, setDeclineTargets] = useState<InboxItem[] | null>(null);
   // Manual expand/collapse toggles keyed by entry key. Anything not in
   // the map falls back to the default: expanded only for the newest
   // approval. Keying by id (not index) keeps a user's explicit toggles
@@ -304,6 +328,7 @@ export function InboxPage() {
   // Keyed by session id at page level: a collapsed card unmounts its body,
   // and the draft must survive the toggle.
   const [replyDrafts, setReplyDrafts] = useState<Record<string, string>>({});
+  const questionDraftIds = useAskUserQuestionDraftIds();
   const [replyStatuses, setReplyStatuses] = useState<Record<string, ReplyStatus>>({});
   const [resumeStatuses, setResumeStatuses] = useState<Record<string, ResumeStatus>>({});
   // ⌘K's Reply asks this session's reply field for focus once its card is expanded.
@@ -578,7 +603,10 @@ export function InboxPage() {
     : visibleInterrupted[0] && `interrupted:${interruptedRunKey(visibleInterrupted[0])}`;
 
   const snapshotVersionKey = snapshotQueries.map((q) => q.dataUpdatedAt ?? 0).join(",");
-  const { verdictFor, failureFor, makeSubmit } = useApprovalVerdicts(items, snapshotVersionKey);
+  const { verdictFor, failureFor, makeSubmit, submitVerdict } = useApprovalVerdicts(
+    items,
+    snapshotVersionKey,
+  );
 
   // "Settled" gating for the empty state: while the session list is
   // still paging or ANY snapshot is in flight, an empty `items` only
@@ -599,6 +627,71 @@ export function InboxPage() {
     : failedSnapshots.length +
       commentInbox.failedCount +
       Number(Boolean(conversationsQuery.isError));
+
+  // Bulk actions leave a row with a reply sending or a typed draft alone, so no text is lost.
+  const doneTargets = visibleUnread.filter(
+    (item) =>
+      item.kind === "done" &&
+      replyStatuses[item.row.id]?.state !== "sending" &&
+      !replyDrafts[item.row.id]?.trim(),
+  );
+  // A native prompt mid-delivery already carries a decision; its card only offers a retry.
+  // A question with unsent answers stays for the user to finish.
+  const declinable = visibleApprovals.filter(
+    (item) =>
+      // Read-only, as the card treats it: no edit access, or the server already refused (403).
+      isEditorLevel(item.row.permission_level) &&
+      failureFor(item)?.reason !== "forbidden" &&
+      verdictFor(item) === undefined &&
+      (item.elicitation.nativeDelivery?.state ?? "ready") === "ready" &&
+      !questionDraftIds.has(item.elicitation.elicitationId),
+  );
+
+  // Clears exactly these sessions; Undo restores them, except one read again since.
+  const markDoneRead = (sessions: UnreadInboxItem[]) => {
+    const readState = markConversationsRead(
+      sessions.map(({ row }) => ({ id: row.id, updatedAt: row.updated_at })),
+    );
+    // Like the per-row Mark as read: a later reply re-surfaces the row collapsed.
+    const clearedKeys = new Set(sessions.map(({ row }) => `unread:${row.id}`));
+    setExpandedOverrides((prev) =>
+      Object.fromEntries(Object.entries(prev).filter(([key]) => !clearedKeys.has(key))),
+    );
+    const sessionIds = new Set(sessions.map(({ row }) => row.id));
+    setReplyStatuses((prev) =>
+      Object.fromEntries(Object.entries(prev).filter(([sessionId]) => !sessionIds.has(sessionId))),
+    );
+    if (readState.length === 0) return;
+    toast(`Marked ${readState.length} as read`, {
+      duration: MARK_READ_UNDO_DURATION_MS,
+      action: {
+        label: "Undo",
+        onClick: () => restoreReadState(readState),
+      },
+      testId: "inbox-mark-read-toast",
+    });
+  };
+
+  // Declines the confirmed prompts still open, using their current delivery attempt;
+  // one answered meanwhile is skipped.
+  const declineAll = (targets: InboxItem[]) => {
+    const targetIds = new Set(targets.map(({ elicitation }) => elicitation.elicitationId));
+    const submissions = declinable
+      .filter(({ elicitation }) => targetIds.has(elicitation.elicitationId))
+      .map((item) => {
+        const { elicitationId, nativeDelivery } = item.elicitation;
+        // Same attempt stamp the card adds to a native verdict.
+        const meta = nativeDelivery
+          ? { native_delivery_attempt: nativeDelivery.attempt }
+          : undefined;
+        return submitVerdict(item, elicitationId, "decline", undefined, meta);
+      })
+      .filter((submission) => submission !== undefined);
+    if (submissions.length === 0) return;
+    void Promise.all(submissions).then((results) => {
+      showToast(describeDeclineResult(results.filter(Boolean).length, results.length));
+    });
+  };
 
   const chooseFilter = (value: InboxFilter) => {
     setFilter(value);
@@ -927,7 +1020,7 @@ export function InboxPage() {
           key={entry.key}
           testId="inbox-item"
           tile={<KindTile icon={HandIcon} tone="yellow" />}
-          kindLabel={item.elicitation.askUserQuestion ? "Question" : "Approval needed"}
+          kindLabel={approvalKindLabel(item)}
           title={title}
           preview={
             approvalActionSummary(item.elicitation) ??
@@ -1248,34 +1341,44 @@ export function InboxPage() {
         )}
       </div>
 
-      <Tabs
-        value={filter}
-        onValueChange={(value) => {
-          if (isInboxFilter(value)) chooseFilter(value);
-        }}
-        componentId="inbox.filter"
-        className="mb-4"
-      >
-        <TabsList
-          variant="pill"
-          aria-label="Inbox filter"
-          className="gap-1 mobile-app:max-w-full mobile-app:flex-wrap mobile-app:justify-start"
+      <div className="mb-4 flex flex-wrap items-center gap-2">
+        <Tabs
+          value={filter}
+          onValueChange={(value) => {
+            if (isInboxFilter(value)) chooseFilter(value);
+          }}
+          componentId="inbox.filter"
         >
-          {INBOX_TABS.filter(({ value }) => value !== "advisor" || advisorTab).map(
-            ({ value, label }) => (
-              <TabsTrigger
-                key={value}
-                value={value}
-                // The list is not rendered as tab panels, so no panel id exists to point at.
-                aria-controls={undefined}
-                className="h-7 mobile-touch-target mobile-app:h-auto flex-none mobile-app:whitespace-normal px-3 text-foreground/70"
-              >
-                {label}
-              </TabsTrigger>
-            ),
-          )}
-        </TabsList>
-      </Tabs>
+          <TabsList
+            variant="pill"
+            aria-label="Inbox filter"
+            className="gap-1 mobile-app:max-w-full mobile-app:flex-wrap mobile-app:justify-start"
+          >
+            {INBOX_TABS.filter(({ value }) => value !== "advisor" || advisorTab).map(
+              ({ value, label }) => (
+                <TabsTrigger
+                  key={value}
+                  value={value}
+                  // The list is not rendered as tab panels, so no panel id exists to point at.
+                  aria-controls={undefined}
+                  className="h-7 mobile-touch-target mobile-app:h-auto flex-none mobile-app:whitespace-normal px-3 text-foreground/70"
+                >
+                  {label}
+                </TabsTrigger>
+              ),
+            )}
+          </TabsList>
+        </Tabs>
+        <InboxBulkActions
+          showRead={showUnread}
+          doneCount={doneTargets.length}
+          showDecline={showApprovals}
+          declineCount={declinable.length}
+          loadedOnly={hasNextPage}
+          onMarkDoneRead={() => markDoneRead(doneTargets)}
+          onDecline={() => setDeclineTargets(declinable)}
+        />
+      </div>
 
       {failedSessionCount > 0 && (
         <div
@@ -1436,7 +1539,166 @@ export function InboxPage() {
           }}
         />
       )}
+      <Dialog
+        open={declineTargets !== null}
+        onOpenChange={(open) => {
+          if (!open) setDeclineTargets(null);
+        }}
+      >
+        {declineTargets && (
+          <DialogContent className="sm:max-w-md">
+            <DialogHeader>
+              <DialogTitle>
+                Decline {declineTargets.length} {awaitingNoun(declineTargets.length)}?
+              </DialogTitle>
+              <DialogDescription>
+                Each agent is told you declined. This can’t be undone.
+                {hasNextPage && " Only loaded items are included."}
+              </DialogDescription>
+            </DialogHeader>
+            <ul className="flex flex-col gap-1 text-ui">
+              {declineTargets.slice(0, DECLINE_PREVIEW_ITEMS).map((item) => (
+                <li key={item.elicitation.elicitationId} className="truncate">
+                  <span className="font-medium">{conversationDisplayLabel(item.row)}</span>
+                  <span className="text-muted-foreground"> · {approvalKindLabel(item)}</span>
+                </li>
+              ))}
+              {declineTargets.length > DECLINE_PREVIEW_ITEMS && (
+                <li className="text-muted-foreground">
+                  and {declineTargets.length - DECLINE_PREVIEW_ITEMS} more
+                </li>
+              )}
+            </ul>
+            <DialogFooter className="border-t-0 bg-transparent">
+              <Button type="button" variant="ghost" onClick={() => setDeclineTargets(null)}>
+                Cancel
+              </Button>
+              <Button
+                type="button"
+                variant="destructive"
+                onClick={() => {
+                  setDeclineTargets(null);
+                  declineAll(declineTargets);
+                }}
+                componentId="inbox.bulk.decline_confirm"
+              >
+                Decline {declineTargets.length}
+              </Button>
+            </DialogFooter>
+          </DialogContent>
+        )}
+      </Dialog>
     </PageScroll>
+  );
+}
+
+function approvalKindLabel(item: InboxItem): string {
+  return item.elicitation.askUserQuestion ? "Question" : "Approval needed";
+}
+
+function awaitingNoun(count: number): string {
+  return count === 1 ? "awaiting response" : "awaiting responses";
+}
+
+/** `1 completed session` / `5 completed sessions`. */
+function countOf(count: number, one: string, many: string): string {
+  return `${count} ${count === 1 ? one : many}`;
+}
+
+/** The toast after a bulk decline; failed prompts roll back to their cards. */
+export function describeDeclineResult(declined: number, total: number): string {
+  if (declined === total) return `Declined ${total} ${awaitingNoun(total)}`;
+  if (declined === 0) {
+    return total === 1
+      ? "Couldn’t decline the awaiting response. It’s still listed."
+      : "Couldn’t decline the awaiting responses. They’re still listed.";
+  }
+  const failed = total - declined;
+  return `Declined ${declined} of ${total} awaiting responses. ${failed} couldn’t be declined and ${failed === 1 ? "is" : "are"} still listed.`;
+}
+
+/**
+ * The tab row's bulk actions in one overflow menu, each counting the loaded
+ * items it acts on. Mark-read clears Done sessions only; the header's Mark all
+ * as read covers the rest.
+ */
+function InboxBulkActions({
+  showRead,
+  doneCount,
+  showDecline,
+  declineCount,
+  loadedOnly,
+  onMarkDoneRead,
+  onDecline,
+}: {
+  /** The tab lists unread sessions. */
+  showRead: boolean;
+  doneCount: number;
+  /** The tab lists awaiting responses. */
+  showDecline: boolean;
+  /** Prompts bulk decline would answer; one session can have several. */
+  declineCount: number;
+  /** More items exist than are loaded, so the counts cover only part of the tab. */
+  loadedOnly: boolean;
+  onMarkDoneRead: () => void;
+  onDecline: () => void;
+}) {
+  const { trackClick } = useOmnigentAnalytics();
+  const showReadItem = showRead && doneCount > 0;
+  const showDeclineItem = showDecline && declineCount > 0;
+  if (!showReadItem && !showDeclineItem) return null;
+  const select = (componentId: string, action: () => void) => () => {
+    trackClick(componentId, "button");
+    action();
+  };
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild>
+        <Button
+          variant="ghost"
+          size="icon-sm"
+          aria-label="Inbox bulk actions"
+          title="Inbox bulk actions"
+          className="ml-auto shrink-0 mobile-touch-target"
+          componentId="inbox.bulk.menu"
+        >
+          <EllipsisVerticalIcon />
+        </Button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="end" className="max-w-72">
+        {loadedOnly && <DropdownMenuLabel>Loaded items only</DropdownMenuLabel>}
+        {showReadItem && (
+          <BulkMenuItem
+            label="Mark done as read"
+            detail={countOf(doneCount, "completed session", "completed sessions")}
+            onSelect={select("inbox.bulk.mark_done_read", onMarkDoneRead)}
+          />
+        )}
+        {showReadItem && showDeclineItem && <DropdownMenuSeparator />}
+        {showDeclineItem && (
+          <BulkMenuItem
+            variant="destructive"
+            label="Decline awaiting responses"
+            detail={countOf(declineCount, "request waiting on you", "requests waiting on you")}
+            onSelect={select("inbox.bulk.decline", onDecline)}
+          />
+        )}
+      </DropdownMenuContent>
+    </DropdownMenu>
+  );
+}
+
+/** A bulk menu item: what it does, then what it covers. */
+function BulkMenuItem({
+  label,
+  detail,
+  ...props
+}: { label: string; detail: string } & ComponentProps<typeof DropdownMenuItem>) {
+  return (
+    <DropdownMenuItem className="mobile-touch-target flex-col items-start gap-0" {...props}>
+      <span>{label}</span>
+      <span className="text-sm text-muted-foreground">{detail}</span>
+    </DropdownMenuItem>
   );
 }
 
