@@ -648,7 +648,7 @@ def activate(
     """Stop the host, point the links at *links*, start it and report whether it came online.
 
     The host runs through ``current``, so it stops before ``current`` moves: a live host
-    never sees another release's files. The downtime is the same as a restart's.
+    never sees another release's files. On success the downtime is a restart's.
     Only setup regenerates the host unit. Updates and rollbacks start it as installed,
     with the environment setup saw.
     """
@@ -668,6 +668,40 @@ def activate(
 
 # Expected failures of an update; any of them leaves the running release alone.
 SWITCH_ERRORS = (DogfoodError, OSError, subprocess.SubprocessError)
+
+
+def restore(
+    config: Config,
+    runner: Runner,
+    environ: Mapping[str, str],
+    links: tuple[Path, Path | None],
+    *,
+    old_pid: object,
+) -> bool:
+    """Put the links back and start the installed unit; it always ends in a start attempt.
+
+    A rollback never reruns `host enable`: whatever made it fail (an expired sign-in,
+    say) would fail the old release's enable too, and the unit file is still the old
+    one. A failed stop or flip is logged, and the start runs anyway, so the host isn't
+    left stopped.
+    """
+    if host_service_path(environ).exists():
+        try:
+            host_service(runner, "stop")
+        except SWITCH_ERRORS as exc:
+            runner.say(f"stopping the host failed: {exc!r}")
+    try:
+        switch_links(config, *links)
+    except OSError as exc:
+        runner.say(f"putting the links back failed: {exc!r}")
+    try:
+        host_service(runner, "start")
+        healthy = wait_for_health(config, runner, environ, old_pid)
+    except Exception as exc:  # noqa: BLE001 - report it as a failed rollback
+        runner.say(f"starting the host failed: {exc!r}")
+        return False
+    runner.say("host is online" if healthy else "host did not come online in time")
+    return healthy
 
 
 def try_switch(
@@ -720,8 +754,7 @@ def switch_to(
                 failed_pid = host_pid(host_status(config, runner, environ, old))
             except SWITCH_ERRORS:
                 failed_pid = None
-            back = (old, old_previous)
-            if try_switch(config, runner, environ, back, old_pid=failed_pid, **options):
+            if restore(config, runner, environ, (old, old_previous), old_pid=failed_pid):
                 return "rolled back"
         except BaseException as exc:
             # A second Ctrl-C: at least leave the links on the release that was running.

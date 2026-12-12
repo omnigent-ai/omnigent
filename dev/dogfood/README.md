@@ -100,13 +100,15 @@ command finishes. Each update:
    sessions, so a sub-agent's running turn isn't waited on and ends with the restart.
 4. Stops the host, points `current` at the new release and `previous` at the old
    one, then starts the host. The host runs through `current`, so it is stopped
-   before `current` moves and never sees another release's files. The downtime is
-   the same as a restart's.
+   before `current` moves and never sees another release's files. When the switch
+   works, the downtime is the same as a restart's.
 5. Waits for a new host process that the server reports online for
    `OMNIGENT_DOGFOOD_SERVER`; hosts for other servers don't count. If none
    appears, or any step after switching `current` fails (file and process errors
    included), it stops the host, puts `current` and `previous` back and starts the
-   old release. `status` shows `rolling back` while it does, and a stop signal then
+   old release with `systemctl --user start`, even after setup: it never reruns
+   `host enable`, and it ends in that start even if the stop or the link change
+   fails, so the host isn't left stopped. `status` shows `rolling back` while it does, and a stop signal then
    waits for it to finish. If that fails too, `status` shows `rollback failed`: the
    host may be down.
    Ctrl-C or stopping the update's unit (`systemctl --user stop`, or logging out

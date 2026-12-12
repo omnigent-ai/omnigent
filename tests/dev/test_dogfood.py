@@ -962,3 +962,39 @@ def test_setup_refuses_a_remote_url_with_credentials(system, tmp_path, monkeypat
     assert "credential helper" in message and "tok-remote-secret" not in message
     assert not system.ran("git", "clone")
     assert not (system.config.home / "repo").exists()
+
+
+def test_a_setup_rerun_whose_host_enable_fails_leaves_the_old_host_running(system, tmp_path):
+    install(system, tmp_path, "z")
+    install(system, tmp_path, "a")
+    # Not release-specific, e.g. an expired sign-in: the old release's enable fails too.
+    system.returncodes["enable"] = 1
+    system.events.clear()
+
+    assert install(system, tmp_path, "b") == 1
+
+    assert links(system.config) == ("a", "z")
+    assert system.host_pid is not None and system.host_release == "a" * 12
+    # The rollback starts the installed unit instead of running `host enable` again.
+    assert system.events[-1] == ("start", "a" * 12)
+
+
+def test_a_link_flip_that_fails_after_the_stop_still_starts_the_old_host(
+    system, tmp_path, monkeypatch
+) -> None:
+    install(system, tmp_path, "z")
+    install(system, tmp_path, "a")
+    real_replace = dogfood.os.replace
+
+    def no_space_for_current(source, target) -> None:
+        if Path(target) == system.config.current:
+            raise OSError(28, "No space left on device")
+        real_replace(source, target)
+
+    monkeypatch.setattr(dogfood.os, "replace", no_space_for_current)
+
+    assert update(system, tmp_path, "b") == 1
+
+    assert links(system.config) == ("a", "z")
+    assert system.host_pid is not None and system.host_release == "a" * 12
+    assert dogfood.read_state(system.config)["last_update"]["result"] == "rolled back"
