@@ -81,6 +81,16 @@ const ELICITATION_BODY = "Agent is asking for your input.";
 // fire a notification per step.
 const IDLE_SETTLE_MS = 10_000;
 
+// The server fails a launch input its agent hasn't confirmed after ten minutes without
+// changing the session's status, so a launch's hold lapses then.
+const LAUNCH_HOLD_MS = 10 * 60_000;
+
+/** Whether a managed launch is still handing over its queued first input. */
+function isHandingOverLaunch(row: Conversation): boolean {
+  const startup = row.labels?.["omnigent.startup"];
+  return startup === "pending" || startup === "ready";
+}
+
 /**
  * Attach a one-shot listener that requests notification permission on the
  * first user gesture, then removes itself. Only prompts when the grant is
@@ -165,14 +175,34 @@ export function useIdleNotifications(activeConversationId?: string): void {
   // Each session's own last observed mute, kept after a row leaves the list so a
   // preview still loading for a muted session stays silent. Project mutes are read live.
   const mutedSessions = useRef<Set<string>>(new Set());
-  // Turn-ends held while the session's background work runs, each with its time and
-  // whether it was already read when held; scheduled like a fresh turn-end once that work ends.
+  // Turn-ends held while the session's background work runs or its launch hands over its
+  // input, each with its time and whether it was already read when held; scheduled like
+  // a fresh turn-end once the hold ends.
   const heldTurnEnds = useRef<Map<string, { updatedAt: number; seenWhenHeld: boolean }>>(new Map());
+  // Launches listed idle during their hand-over, and those whose hand-over has since ended,
+  // so a startup label a failed input leaves behind can't hold later turn-ends. Reset once it clears.
+  const launchListedIdle = useRef<Set<string>>(new Set());
+  const launchHoldsSpent = useRef<Set<string>>(new Set());
+  const launchHoldLapses = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  // A launch going idle before its queued input starts isn't a finished turn.
+  const isHeldForLaunch = (row: Conversation) =>
+    isHandingOverLaunch(row) && !launchHoldsSpent.current.has(row.id);
+  const isTurnEndHeld = (row: Conversation) => isHeldForBackgroundWork(row) || isHeldForLaunch(row);
   const holdTurnEnd = (row: Conversation) => {
     heldTurnEnds.current.set(row.id, {
       updatedAt: row.updated_at,
       seenWhenHeld: hasSeenSince(row.id, row.updated_at),
     });
+    const id = row.id;
+    if (!isHeldForLaunch(row) || launchHoldLapses.current.has(id)) return;
+    launchHoldLapses.current.set(
+      id,
+      setTimeout(() => {
+        launchHoldLapses.current.delete(id);
+        launchHoldsSpent.current.add(id);
+        settleHeldTurnEnds();
+      }, LAUNCH_HOLD_MS),
+    );
   };
 
   useLazyPermissionRequest();
@@ -217,9 +247,11 @@ export function useIdleNotifications(activeConversationId?: string): void {
   // into a torn-down tree.
   useEffect(() => {
     const timers = idleNotifyTimers.current;
+    const lapses = launchHoldLapses.current;
     return () => {
-      for (const timer of timers.values()) clearTimeout(timer);
+      for (const timer of [...timers.values(), ...lapses.values()]) clearTimeout(timer);
       timers.clear();
+      lapses.clear();
     };
   }, []);
 
@@ -261,7 +293,7 @@ export function useIdleNotifications(activeConversationId?: string): void {
         // Background work started during the settle window or the preview fetch:
         // wait for it too.
         const heldNow = () => {
-          if (!isHeldForBackgroundWork(latestRow())) return false;
+          if (!isTurnEndHeld(latestRow())) return false;
           holdTurnEnd(latestRow());
           return true;
         };
@@ -283,7 +315,7 @@ export function useIdleNotifications(activeConversationId?: string): void {
 
   // Drop held turn-ends whose session resumed, left the list, was read, or is muted
   // or offline (an offline runner's background flag reads false); deliver the
-  // rest once their background work ends.
+  // rest once their hold ends.
   const settleHeldTurnEnds = () => {
     const conversations = latestConversations.current;
     if (conversations === null) return;
@@ -302,7 +334,7 @@ export function useIdleNotifications(activeConversationId?: string): void {
         id === viewedId
       ) {
         heldTurnEnds.current.delete(id);
-      } else if (!isHeldForBackgroundWork(row)) {
+      } else if (!isTurnEndHeld(row)) {
         heldTurnEnds.current.delete(id);
         scheduleTurnEnd(row);
       }
@@ -378,6 +410,24 @@ export function useIdleNotifications(activeConversationId?: string): void {
       if (isSessionMuted(conversation)) mutedSessions.current.add(conversation.id);
       else mutedSessions.current.delete(conversation.id);
     }
+    // A hand-over ends when the launch fails or runs after being listed idle, whether or
+    // not its turn-end was held, so a lingering label can't hold a later turn-end.
+    for (const conversation of conversations) {
+      const { id, status } = conversation;
+      if (!isHandingOverLaunch(conversation)) {
+        launchListedIdle.current.delete(id);
+        launchHoldsSpent.current.delete(id);
+        clearTimeout(launchHoldLapses.current.get(id));
+        launchHoldLapses.current.delete(id);
+      } else if (
+        status === "failed" ||
+        (status === "running" && launchListedIdle.current.has(id))
+      ) {
+        launchHoldsSpent.current.add(id);
+      } else if (status === "idle") {
+        launchListedIdle.current.add(id);
+      }
+    }
 
     // Badge first, before the empty-list bail below: an empty list must
     // still send 0 so a stale nonzero badge clears.
@@ -446,7 +496,7 @@ export function useIdleNotifications(activeConversationId?: string): void {
         // don't beep again for another finish (no new banner increments). This
         // is what collapses an async task's multiple turn-ends into one beep.
         if (notifiedSessions.current.has(id)) continue;
-        if (isHeldForBackgroundWork(conversation)) {
+        if (isTurnEndHeld(conversation)) {
           holdTurnEnd(conversation);
           continue;
         }
