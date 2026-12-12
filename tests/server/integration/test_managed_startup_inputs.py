@@ -24,6 +24,8 @@ from omnigent.entities.conversation import ErrorData, MessageData, NewConversati
 from omnigent.entities.scheduled_task import ScheduledRunLogContext
 from omnigent.harness_plugins import CLAUDE_NATIVE_CODING_AGENT, CODEX_NATIVE_CODING_AGENT
 from omnigent.host.frames import HostHelloFrame
+from omnigent.runner.transports.ws_tunnel.frames import HelloFrame
+from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
 from omnigent.runtime import pending_inputs
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
@@ -3337,3 +3339,60 @@ async def test_host_scan_recovers_startup_work_written_without_a_wake(
     # The next pass follows a wait of at most half a second; walking the 200 idle
     # sessions one by one took the worker about two more.
     assert latency < 10
+
+
+async def test_host_pass_and_drain_keep_their_sql_budget_without_housekeeping(
+    startup_env: _Env,
+    db_uri: str,
+) -> None:
+    # Housekeeping-off host and drain passes keep their SELECT budgets and read no expiry label.
+    from omnigent.stores.automatic_updates import record_expired_automatic
+    from omnigent.stores.conversation_store import MAX_PENDING_INPUTS
+    from tests._helpers.statements import recorded_statements
+
+    env = startup_env
+    env.app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": ""})
+    session_id = await _create(env, initial_input=None)
+    seeded = env.conv_store.get_conversation(session_id)
+    assert seeded is not None
+    startup = env.app.state.startup_inputs
+    conversation = env.conv_store.create_conversation(agent_id=seeded.agent_id)
+    runner_id = "budget-runner"
+    env.conv_store.set_runner_id(conversation.id, runner_id)
+    # A live tunnel lets the drain pass reach its delivery reads.
+    tunnels = TunnelRegistry()
+    tunnels.register(
+        runner_id, AsyncMock(), HelloFrame(runner_version="0.0.0", frame_protocol_version=1)
+    )
+    env.app.state.tunnel_registry = tunnels
+    env.conv_store.append(
+        conversation.id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id=PENDING_INPUT_RESPONSE_ID,
+                data=MessageData(role="user", content=[]),
+                status="failed",
+            )
+            for _ in range(MAX_PENDING_INPUTS)
+        ],
+    )
+    record_expired_automatic(env.conv_store, conversation.id, trigger=uuid4().hex, since=1)
+    host_id = uuid4().hex
+    host = _connect_host(env, host_id)
+    env.conv_store.set_host_id(conversation.id, host_id, "/tmp/workspace")
+    with recorded_statements(db_uri) as host_statements:
+        for saved_id in env.conv_store.list_host_conversation_ids(host_id):
+            assert not await startup._recover_session(
+                env.app, saved_id, host, housekeeping_enabled=False
+            )
+    env.conv_store.set_host_id(conversation.id, None)
+    with recorded_statements(db_uri) as drain_statements:
+        await startup._drain(env.app, (current_workspace_id(), conversation.id), asyncio.Event())
+    host_selects = sum(statement.startswith("SELECT ") for statement in host_statements)
+    drain_selects = sum(statement.startswith("SELECT ") for statement in drain_statements)
+    assert (host_selects, drain_selects) == (5, 7), (host_statements, drain_statements)
+    assert not any(
+        statement.startswith("SELECT conversation_labels.value")
+        for statement in [*host_statements, *drain_statements]
+    )

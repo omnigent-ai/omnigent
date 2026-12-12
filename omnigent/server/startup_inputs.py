@@ -1052,13 +1052,16 @@ class ManagedStartupInputs:
         if connection is None:
             return
 
+        def runner_is_live() -> bool:
+            return tunnels.get(runner_id) is connection and _feature_enabled(
+                app, Feature.SAVED_MESSAGE_DELIVERY
+            )
+
         async def serve() -> None:
             await asyncio.sleep(random.uniform(0, 1))
             after = None
             attempts = 0
-            while tunnels.get(runner_id) is connection and _feature_enabled(
-                app, Feature.SAVED_MESSAGE_DELIVERY
-            ):
+            while runner_is_live():
                 try:
                     page = await asyncio.to_thread(
                         self.conversations.list_runner_session_statuses,
@@ -1068,9 +1071,7 @@ class ManagedStartupInputs:
                     )
                     if not page:
                         return
-                    if tunnels.get(runner_id) is not connection or not _feature_enabled(
-                        app, Feature.SAVED_MESSAGE_DELIVERY
-                    ):
+                    if not runner_is_live():
                         return
                     ids = [session_id for session_id, _status in page]
                     conversations = await asyncio.to_thread(
@@ -1078,27 +1079,66 @@ class ManagedStartupInputs:
                         ids,
                         label_keys=(STARTUP_LABEL, EXPIRED_AUTOMATIC_LABEL),
                     )
+                    if len(conversations) < len(ids):
+                        _logger.warning(
+                            "Saved-input recovery hydrated %d of %d sessions on runner %s",
+                            len(conversations),
+                            len(ids),
+                            runner_id,
+                        )
                     pending = set(
                         await asyncio.to_thread(
                             self.conversations.sessions_with_pending_inputs,
                             ids,
                         )
                     )
+                    failed_sessions: list[Conversation] = []
                     for conv in conversations.values():
-                        if tunnels.get(runner_id) is not connection or not _feature_enabled(
-                            app, Feature.SAVED_MESSAGE_DELIVERY
-                        ):
+                        if not runner_is_live():
                             return
                         if not self.drains_here(app, conv):
                             continue
-                        if conv.id in pending:
-                            await restore_pending_inputs(self.conversations, conv.id)
-                            await self.deliver_pending(app, conv.id, conv)
-                        elif parse_automatic_expiry(
-                            conv.labels.get(EXPIRED_AUTOMATIC_LABEL)
-                        ).count:
-                            if await self._catch_up(app, conv.id):
-                                await self.deliver_pending(app, conv.id, conv)
+                        try:
+                            await self._deliver_recovered_session(app, conv, pending)
+                        except Exception:
+                            # One unreadable session must not end the page for the others.
+                            _logger.exception(
+                                "Unable to recover saved inputs for session %s on runner %s",
+                                conv.id,
+                                runner_id,
+                            )
+                            failed_sessions.append(conv)
+                    if failed_sessions:
+                        # A transient read fault gets one more try after the rest of the page.
+                        await asyncio.sleep(5)
+                        if not runner_is_live():
+                            return
+                        # A failed read may come after a catch-up note committed, so re-read these.
+                        failed_ids = [conv.id for conv in failed_sessions]
+                        pending = set(
+                            await asyncio.to_thread(
+                                self.conversations.sessions_with_pending_inputs, failed_ids
+                            )
+                        )
+                        fresh_conversations = await asyncio.to_thread(
+                            self.conversations.get_conversations,
+                            failed_ids,
+                            label_keys=(STARTUP_LABEL, EXPIRED_AUTOMATIC_LABEL),
+                        )
+                        for failed_id in failed_ids:
+                            if not runner_is_live():
+                                return
+                            conv = fresh_conversations.get(failed_id)
+                            if conv is None:
+                                continue
+                            try:
+                                await self._deliver_recovered_session(app, conv, pending)
+                            except Exception:
+                                _logger.exception(
+                                    "Unable to recover saved inputs for session %s on runner %s",
+                                    conv.id,
+                                    runner_id,
+                                )
                     attempts = 0
                     if len(page) < 32:
                         return
@@ -1125,6 +1165,17 @@ class ManagedStartupInputs:
                 self._runner_workers.pop(key, None)
 
         task.add_done_callback(remove_worker)
+
+    async def _deliver_recovered_session(
+        self, app: Any, conv: Conversation, pending: set[str]
+    ) -> None:
+        """Deliver one recovered session's saved inputs, or catch up its expiry labels."""
+        if conv.id in pending:
+            await restore_pending_inputs(self.conversations, conv.id)
+            await self.deliver_pending(app, conv.id, conv)
+        elif parse_automatic_expiry(conv.labels.get(EXPIRED_AUTOMATIC_LABEL)).count:
+            if await self._catch_up(app, conv.id):
+                await self.deliver_pending(app, conv.id, conv)
 
     def drains_here(self, app: Any, conv: Conversation) -> bool:
         """Whether this server can deliver *conv*'s saved inputs now: it holds the tunnel
