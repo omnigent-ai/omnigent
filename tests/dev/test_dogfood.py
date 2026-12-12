@@ -347,9 +347,13 @@ class FakeSystem:
         elif argv[0] == "systemctl" and "--property=MainPID" in argv:
             out = f"{self.service_pid or 0}\n"
         elif argv[0] == "systemctl" and "--property=FragmentPath" in argv:
-            fragment = self.fragment if self.fragment is not None else str(self.unit)
+            # systemd may load the unit from elsewhere, e.g. /etc/systemd/user, whether or
+            # not the per-user file exists.
+            fragment = self.fragment
+            if fragment is None:
+                fragment = str(self.unit) if self.unit.exists() else ""
             out = (
-                f"FragmentPath={fragment if self.unit.exists() else ''}\n"
+                f"FragmentPath={fragment}\n"
                 f"DropInPaths={' '.join(self.drop_ins)}\nNeedDaemonReload=no\n"
             )
         return dogfood.subprocess.CompletedProcess(argv, code, out, "")
@@ -572,21 +576,30 @@ def test_rollback_and_update_never_restart_a_host_unit_dogfood_did_not_write(
     assert not system.ran("systemctl", "--user", "restart", dogfood.HOST_SYSTEMD_UNIT)
 
 
+@pytest.mark.parametrize("where", ["per-user", "elsewhere"])
 def test_setup_refuses_a_host_unit_it_did_not_write_and_gives_the_manual_steps(
-    system, tmp_path
+    system, tmp_path, where
 ) -> None:
-    system.unit.parent.mkdir(parents=True)
     unit = SYSTEMD_WRAPPED
-    system.unit.write_bytes(unit)
+    if where == "per-user":
+        foreign = system.unit
+    else:
+        # A stopped foreign unit systemd loads from /etc/systemd/user, with no per-user
+        # file: writing one would shadow it.
+        foreign = tmp_path / "etc" / "systemd" / "user" / dogfood.HOST_SYSTEMD_UNIT
+        system.fragment = str(foreign)
+    foreign.parent.mkdir(parents=True)
+    foreign.write_bytes(unit)
 
     with pytest.raises(dogfood.DogfoodError) as refused:
         install(system, tmp_path, "b")
 
     message = str(refused.value)
     assert "never replaces a host service it didn't write" in message
-    assert "omnigent host disable" in message and "Keep a copy of" in message
+    assert "omnigent host disable" in message and f"Keep a copy of {foreign}" in message
     assert shlex.join(dogfood.service_command(unit)) in message
-    assert system.unit.read_bytes() == unit
+    assert foreign.read_bytes() == unit
+    assert system.unit.exists() == (where == "per-user")
     # Only read-only probes of what systemd has loaded ran.
     assert all(argv[:3] == ["systemctl", "--user", "show"] for argv in system.commands)
 

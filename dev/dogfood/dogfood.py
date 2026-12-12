@@ -341,10 +341,18 @@ def classify_host_service(
 
 def existing_host(config: Config, environ: Mapping[str, str]) -> ExistingHost | None:
     path = host_service_path(environ)
+    loaded = loaded_unit()
     if not path.exists():
-        return None
+        fragment = loaded.get("FragmentPath", "")
+        if not fragment or os.path.realpath(fragment) == os.path.realpath(path):
+            return None
+        # systemd loads a host unit from elsewhere, e.g. /etc/systemd/user: a per-user
+        # file from `host enable` would shadow it, so it counts as a foreign unit.
+        other = Path(fragment)
+        content = other.read_bytes() if other.is_file() else b""
+        return ExistingHost(path=other, command=service_command(content), ours=False)
     recorded = read_state(config).get("host_unit")
-    return classify_host_service(path, path.read_bytes(), recorded, loaded_unit())
+    return classify_host_service(path, path.read_bytes(), recorded, loaded)
 
 
 def record_host_unit(config: Config, environ: Mapping[str, str]) -> None:

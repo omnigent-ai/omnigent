@@ -153,8 +153,9 @@ already built and `current` points at it. Sign in with it, then run setup again:
 
 ### Switching from your own host
 
-Setup refuses while a host service it didn't write exists. It prints that unit and
-the command it runs. If a wrapper starts it, the dogfood host won't: it drops
+Setup refuses while a host service it didn't write exists, including one systemd
+loads from outside `~/.config/systemd/user`, such as `/etc/systemd/user`: the unit
+`host enable` writes would shadow it. It prints that unit and the command it runs. If a wrapper starts it, the dogfood host won't: it drops
 whatever the wrapper sets up before omnigent starts. To switch:
 
 1. Keep a copy of the unit setup printed, e.g.
