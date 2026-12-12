@@ -10083,6 +10083,7 @@ async def _dispatch_session_event_to_runner_impl(
     sender_context: bool = False,
     allowed_harnesses: Any = _UNSET_ALLOWED_HARNESSES,
     app_state: Any | None = None,
+    validated_declared_harness: str | None = None,
 ) -> _SessionEventDispatchResult:
     """
     Forward an item-event to the runner with harness-aware dispatch.
@@ -10177,12 +10178,13 @@ async def _dispatch_session_event_to_runner_impl(
         if allowed_harnesses is _UNSET_ALLOWED_HARNESSES
         else allowed_harnesses
     )
-    # Resolved once here and handed to _forward_event_to_runner's final check.
-    validated_declared_harness: str | None = None
+    # Resolved once per dispatch (or passed in by a caller that already admitted
+    # it) and handed to _forward_event_to_runner's final check.
     if effective_allowed_harnesses is not None:
         require_wrapper_label_allowed(effective_allowed_harnesses, conv.labels)
         if conv.harness_override != "auto":
-            validated_declared_harness = await asyncio.to_thread(_resolve_harness, conv)
+            if validated_declared_harness is None:
+                validated_declared_harness = await asyncio.to_thread(_resolve_harness, conv)
             require_harness_in_allowlist(effective_allowed_harnesses, validated_declared_harness)
 
     if runner_router is not None:

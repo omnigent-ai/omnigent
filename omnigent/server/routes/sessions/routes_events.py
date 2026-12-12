@@ -1113,6 +1113,10 @@ _RUNNER_EVENT_TYPES = frozenset(
 _TURN_STARTING_EVENT_TYPES = frozenset({"message", "session_message", _SLASH_COMMAND_TYPE})
 # Also given ``in_flight``: a claude-sdk ``/compact`` runs a harness turn.
 _IN_FLIGHT_EVENT_TYPES = _TURN_STARTING_EVENT_TYPES | {_COMPACT_TYPE}
+# Events that can launch, resume, initialize or drive a harness runtime, so a
+# deployment ``allowed_harnesses`` policy admits them before any of that work.
+# Stop, interrupt, approvals and runner status reports stay available.
+_ALLOWLIST_ADMISSION_EVENT_TYPES = _IN_FLIGHT_EVENT_TYPES | {_RETRY_SESSION_TYPE}
 
 
 def _legacy_side_chat_attachment(
@@ -1661,6 +1665,59 @@ def register_events_routes(
                     extra={"session_id": target_id},
                 )
 
+    async def _admit_event_under_allowlist(
+        request: Request | _RunnerEventContext | StartupInputContext,
+        conv: Conversation,
+    ) -> str | None:
+        """Refuse an event for a harness the deployment's ``allowed_harnesses`` excludes.
+
+        Runs right after authorization, before any branch can resume a side chat,
+        wake or initialize a runner, or forward to one. A Codex side chat is also
+        checked against the parent whose runtime a resume relaunches. Returns the
+        session's declared harness when it resolved one, so later checks reuse it;
+        ``None`` when no allowlist is active or the session routes ``auto``.
+        """
+        from omnigent.server.server_config import (
+            _normalize_harness_id,
+            require_harness_in_allowlist,
+            require_wrapper_label_allowed,
+            resolve_allowed_harnesses,
+        )
+        from omnigent.server.smart_routing import _AUTO_ROUTING_HARNESSES
+
+        allowed = resolve_allowed_harnesses(request)
+        if allowed is None:
+            return None
+
+        async def _check(target: Conversation) -> str | None:
+            require_wrapper_label_allowed(allowed, target.labels)
+            if target.harness_override == "auto":
+                if not any(_normalize_harness_id(h) in allowed for h in _AUTO_ROUTING_HARNESSES):
+                    raise OmnigentError(
+                        "No harness allowed on this server is available for auto harness "
+                        "selection",
+                        code=ErrorCode.INVALID_INPUT,
+                    )
+                return None
+            harness = await asyncio.to_thread(
+                _resolve_harness, target, agent_store=agent_store, agent_cache=agent_cache
+            )
+            require_harness_in_allowlist(allowed, harness)
+            return harness
+
+        declared = await _check(conv)
+        if (
+            _codex_side_chat_thread_id(conv) is not None
+            and is_side_chat_child(conv.labels)
+            and conv.parent_conversation_id is not None
+        ):
+            parent = await asyncio.to_thread(
+                conversation_store.get_conversation, conv.parent_conversation_id
+            )
+            if parent is not None:
+                await _check(parent)
+        return declared
+
     async def _post_event_impl(
         request: Request | _RunnerEventContext | StartupInputContext,
         session_id: str,
@@ -1794,6 +1851,11 @@ def register_events_routes(
         from omnigent.server.session_journal import require_current_workflow_run
 
         await require_current_workflow_run(conversation_store, session_id, body.workflow_run_id)
+        admitted_harness = (
+            await _admit_event_under_allowlist(request, conv)
+            if body.type in _ALLOWLIST_ADMISSION_EVENT_TYPES
+            else None
+        )
         # Resolved at most once per request, off the loop, for every check below.
         native_terminal = _NativeTerminalCheck()
         native_harness = (
@@ -1954,8 +2016,12 @@ def register_events_routes(
             )
         starts_turn = body.type in _TURN_STARTING_EVENT_TYPES or (
             body.type == _COMPACT_TYPE
-            and await asyncio.to_thread(
-                _resolve_harness, conv, agent_store=agent_store, agent_cache=agent_cache
+            and (
+                admitted_harness
+                if admitted_harness is not None
+                else await asyncio.to_thread(
+                    _resolve_harness, conv, agent_store=agent_store, agent_cache=agent_cache
+                )
             )
             == "claude-sdk"
         )
@@ -2197,20 +2263,6 @@ def register_events_routes(
             if body.type == _RETRY_SESSION_TYPE:
                 return {"queued": False, "recovered": True, "recovery": "native_side_chat_ready"}
         if body.type == _RETRY_SESSION_TYPE:
-            from omnigent.server.server_config import (
-                require_harness_in_allowlist,
-                require_wrapper_label_allowed,
-                resolve_allowed_harnesses,
-            )
-
-            allowed_retry = resolve_allowed_harnesses(request)
-            if allowed_retry is not None:
-                require_wrapper_label_allowed(allowed_retry, conv.labels)
-                if conv.harness_override != "auto":
-                    retry_harness = await asyncio.to_thread(
-                        _resolve_harness, conv, agent_store=agent_store, agent_cache=agent_cache
-                    )
-                    require_harness_in_allowlist(allowed_retry, retry_harness)
             startup = session_inputs(request.app)
             result = await _retry_session_single_flight(
                 request=cast("Request", request),
@@ -4713,27 +4765,20 @@ def register_events_routes(
                 )
             from omnigent.server.server_config import (
                 require_harness_in_allowlist,
-                require_wrapper_label_allowed,
                 resolve_allowed_harnesses,
             )
 
             allowed = resolve_allowed_harnesses(request)
-            if allowed is not None:
+            if allowed is not None and conv.harness_override == "auto":
                 import dataclasses
 
-                require_wrapper_label_allowed(allowed, conv.labels)
-                target_conv = (
-                    dataclasses.replace(conv, harness_override=None)
-                    if conv.harness_override == "auto"
-                    else conv
-                )
-                effective_harness = await asyncio.to_thread(
+                fallback_harness = await asyncio.to_thread(
                     _resolve_harness,
-                    target_conv,
+                    dataclasses.replace(conv, harness_override=None),
                     agent_store=agent_store,
                     agent_cache=agent_cache,
                 )
-                require_harness_in_allowlist(allowed, effective_harness)
+                require_harness_in_allowlist(allowed, fallback_harness)
             if runner_router is not None:
                 await asyncio.to_thread(runner_router.require_runtime_support, conv)
             item_id = await _dispatch_skill_slash_command_to_runner(
@@ -4776,6 +4821,8 @@ def register_events_routes(
         event_policy_kwargs: dict[str, Any] = (
             {"allowed_harnesses": event_allowed} if event_allowed is not None else {}
         )
+        if event_allowed is not None and admitted_harness is not None:
+            event_policy_kwargs["validated_declared_harness"] = admitted_harness
         dispatch = await _dispatch_session_event_to_runner(
             session_id,
             conv,
