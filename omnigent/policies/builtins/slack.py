@@ -17,7 +17,8 @@ sent through the write tool is treated as a read:
 A channel may be listed by ID (``C0123ABCD``) or by name (``eng-support``). The
 history methods take an ID, so a channel listed by name is readable once a lookup
 result (``conversations.info`` or ``conversations.list``) has shown which ID has
-that name. Those IDs are kept in the session's ``session_state``.
+that name. The session's ``session_state`` keeps each name with its ID, and an ID
+is readable only while its name is still listed.
 
 Like the Google policies, this enforces only at the Slack MCP tool-call boundary.
 It does not cover a shell calling the Slack API with a token, or another tool
@@ -49,8 +50,11 @@ from omnigent.policies.builtins._tool_calls import (
 )
 from omnigent.policies.schema import PolicyEvent, PolicyResponse
 
-# Session-state key for the IDs of channels listed by name, learned from lookups.
-READABLE_CHANNEL_IDS_STATE_KEY = "slack_readable_channel_ids"
+# Session-state key for ``"<name>=<ID>"`` entries: the ID a lookup showed for a
+# channel listed by name. The name stays with the ID so unlisting it revokes the ID.
+CHANNEL_NAME_IDS_STATE_KEY = "slack_channel_name_ids"
+# Entries kept per session; past it no further name is learned, so its reads are denied.
+MAX_CHANNEL_NAME_IDS = 500
 
 # Server prefixes stripped to obtain the canonical tool name, longest first.
 _DEFAULT_TOOL_PREFIXES: tuple[str, ...] = ("mcp__slack__", "slack__")
@@ -169,8 +173,13 @@ def _readable_channel_ids(event: PolicyEvent, config: _SlackConfig) -> set[str]:
     :param config: Resolved configuration.
     :returns: The readable channel IDs.
     """
-    learned = (event.get("session_state") or {}).get(READABLE_CHANNEL_IDS_STATE_KEY)
-    return set(config.channel_ids) | (set(learned) if isinstance(learned, list) else set())
+    readable = set(config.channel_ids)
+    learned = (event.get("session_state") or {}).get(CHANNEL_NAME_IDS_STATE_KEY)
+    for entry in learned if isinstance(learned, list) else []:
+        name, _, channel_id = entry.partition("=") if isinstance(entry, str) else ("", "", "")
+        if name in config.channel_names and _CHANNEL_ID.match(channel_id):
+            readable.add(channel_id)
+    return readable
 
 
 def _method_denial(
@@ -290,21 +299,19 @@ def _record_looked_up_channels(
     if method not in ("conversations.info", "conversations.list"):
         return None
     found = {
-        channel_id
+        f"{name.lower()}={channel_id}"
         for channel in _channels_in(parse_result_payload(event.get("data")))
         if isinstance(channel_id := channel.get("id"), str)
         and _CHANNEL_ID.match(channel_id)
         and isinstance(name := channel.get("name"), str)
         and name.lower() in config.channel_names
     }
-    updates = append_updates(
-        found,
-        (event.get("session_state") or {}).get(READABLE_CHANNEL_IDS_STATE_KEY),
-        READABLE_CHANNEL_IDS_STATE_KEY,
-    )
-    if not updates:
+    learned = (event.get("session_state") or {}).get(CHANNEL_NAME_IDS_STATE_KEY)
+    updates = append_updates(found, learned, CHANNEL_NAME_IDS_STATE_KEY)
+    room = MAX_CHANNEL_NAME_IDS - (len(learned) if isinstance(learned, list) else 0)
+    if not updates or room <= 0:
         return None
-    return {"result": "ALLOW", "state_updates": updates}
+    return {"result": "ALLOW", "state_updates": updates[:room]}
 
 
 def slack_policy(

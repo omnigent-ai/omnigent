@@ -76,9 +76,17 @@ vi.mock("@/hooks/useHostWorktrees", () => ({
 vi.mock("@/hooks/useAvailableAgents", () => ({ useAvailableAgents: vi.fn() }));
 // The Policies row's picker lists this registry; a test may add entries with defaults.
 const ASK_GUARD = { handler: "h.ask", kind: "callable", name: "Ask Guard", description: "asks" };
-const policyRegistry = vi.hoisted(() => ({ current: [] as unknown[] }));
+const policyRegistry = vi.hoisted(() => ({
+  current: [] as unknown[] | undefined,
+  failed: false,
+  refetch: vi.fn(),
+}));
 vi.mock("@/hooks/usePolicies", () => ({
-  usePolicyRegistry: () => ({ data: policyRegistry.current }),
+  usePolicyRegistry: () => ({
+    data: policyRegistry.current,
+    isError: policyRegistry.failed,
+    refetch: policyRegistry.refetch,
+  }),
 }));
 vi.mock("@/lib/mcpRegistry", () => ({
   registryRequest: vi.fn(),
@@ -347,6 +355,7 @@ const updateMutateAsync = vi.fn();
 
 beforeEach(() => {
   policyRegistry.current = [ASK_GUARD];
+  policyRegistry.failed = false;
   // A new draft starts at a random minute; 0 keeps the 9:00 default these tests assume.
   vi.spyOn(Math, "random").mockReturnValue(0);
   gitWorkspace.available = true;
@@ -5297,12 +5306,19 @@ describe("CreateScheduledTaskDialog trigger template", () => {
   it("leaves the Slack channel policy off a trigger that watches direct messages", async () => {
     policyRegistry.current = DEFAULT_POLICY_REGISTRY;
     renderTrigger("slack", { scheduled_task_policies: true });
+    // Removing another default first doesn't keep the channel policy on.
+    fireEvent.click(screen.getByRole("button", { name: "Remove policy no_gmail" }));
+    pick("task-trigger-event", "task-trigger-event-dm");
+    expect(screen.queryByTestId("task-policies-list")).toBeNull();
+    // Back on channels it applies again, and the removed default stays removed.
+    pick("task-trigger-event", "task-trigger-event-posted");
+    expect(screen.getByTestId("task-policies-list").textContent).toBe("slack_watched_channels");
     pick("task-trigger-event", "task-trigger-event-dm");
     type("task-trigger-scope", "alice");
     type("task-trigger-instructions", "Answer it.");
 
     await submittedPrompt();
-    expect(mutateAsync.mock.calls[0][0].policies).toEqual([NO_GMAIL]);
+    expect(mutateAsync.mock.calls[0][0]).not.toHaveProperty("policies");
   });
 
   it("watches Slack DMs from listed senders, or one group DM, with prefixed scopes", async () => {
@@ -9021,6 +9037,36 @@ describe("CreateScheduledTaskDialog policies", () => {
     await waitFor(() => expect(mutateAsync).toHaveBeenCalledTimes(1));
     expect(mutateAsync.mock.calls[0][0].policies).toEqual([NO_GMAIL]);
   });
+
+  it.each([false, true])(
+    "doesn't create an automation before its default policies are known (failed=%s)",
+    async (failed) => {
+      policyRegistry.current = undefined;
+      policyRegistry.failed = failed;
+      const view = render(<CreateScheduledTaskDialog open onOpenChange={vi.fn()} />, {
+        info: { scheduled_task_policies: true },
+      });
+      fireEvent.change(screen.getByLabelText("Automation title"), { target: { value: "Review" } });
+      fireEvent.change(screen.getByRole("textbox", { name: "Instructions" }), {
+        target: { value: "Review new issues" },
+      });
+      const submit = screen.getByTestId("create-scheduled-task-submit");
+      expect(submit).toBeDisabled();
+      expect(screen.queryByTestId("task-policies-load-error") !== null).toBe(failed);
+      if (failed) {
+        fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+        expect(policyRegistry.refetch).toHaveBeenCalledTimes(1);
+      }
+
+      // Once the registry answers, the automation is created with its defaults.
+      policyRegistry.current = DEFAULT_POLICY_REGISTRY;
+      policyRegistry.failed = false;
+      view.rerender(<CreateScheduledTaskDialog open onOpenChange={vi.fn()} />);
+      fireEvent.click(submit);
+      await waitFor(() => expect(mutateAsync).toHaveBeenCalledTimes(1));
+      expect(mutateAsync.mock.calls[0][0].policies).toEqual([NO_GMAIL, slackPolicy([])]);
+    },
+  );
 
   it.each([false, true])(
     "adds no default policy to an automation being edited, or without the capability=%s",

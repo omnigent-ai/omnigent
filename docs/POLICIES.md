@@ -562,7 +562,7 @@ Controls Google Calendar access. Defaults to read-only.
 
 Limits reading Slack messages to listed channels, through a Slack MCP server whose tools take a Web API method and its parameters (`slack_read_api_call`, `slack_write_api_call` and their batch forms). It decides by the method, whichever tool carries it. History, thread, member, pin and reaction reads are allowed only in the listed channels. Channel and people lookups are allowed. Posting, editing and reacting are allowed unless turned off. Every other method, such as `search.messages`, is denied because it is not limited to one channel, and so is any other tool whose name starts with `slack_`.
 
-A channel listed by name becomes readable once a `conversations.info` or `conversations.list` result has shown which ID has that name. Like the Google policies, it enforces only at the MCP tool-call boundary: it does not cover a shell that calls the Slack API with a token.
+A channel listed by name becomes readable once a `conversations.info` or `conversations.list` result has shown which ID has that name. The session keeps the name with the ID, so taking the name off the list makes the channel unreadable again. Like the Google policies, it enforces only at the MCP tool-call boundary: it does not cover a shell that calls the Slack API with a token.
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
@@ -574,7 +574,7 @@ A channel listed by name becomes readable once a `conversations.info` or `conver
 
 #### `contain_session`
 
-Keeps a session's effects inside the session and the sessions it starts, for a session whose prompt includes text its owner did not write. It denies changing scheduled tasks and reminders, adding policies, writing or deleting memory, messaging a session it did not create (`sys_session_message`), and starting a session on a host chosen by ID (`sys_session_create` with `placement: "host"`). It keeps messaging the sessions it created with `sys_session_create`. Reads, sub-agents, and sessions started beside it or in a sandbox are left alone.
+Keeps one prompt from outliving its run or reaching its owner's other sessions, for a session whose prompt includes text its owner did not write. It denies changing scheduled tasks and reminders, adding policies, writing or deleting memory, messaging a session it did not create (`sys_session_message`), and starting a session on a host chosen by ID (`sys_session_create` with `placement: "host"`). It keeps messaging the sessions it created with `sys_session_create`, up to 1,000 of them. Reads, sub-agents, and sessions started beside it or in a sandbox are left alone, and other session tools such as sharing keep their own access checks.
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|

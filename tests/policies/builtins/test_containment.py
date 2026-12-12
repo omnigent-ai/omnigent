@@ -15,7 +15,11 @@ from typing import Any
 
 import pytest
 
-from omnigent.policies.builtins.containment import CREATED_SESSIONS_STATE_KEY, contain_session
+from omnigent.policies.builtins.containment import (
+    CREATED_SESSIONS_STATE_KEY,
+    MAX_CREATED_SESSIONS,
+    contain_session,
+)
 from omnigent.policies.function import resolve_function_policy
 from omnigent.policies.registry import get_entry, load_registry, validate_factory_params
 from omnigent.policies.types import EvaluationContext
@@ -137,6 +141,10 @@ def test_only_a_successful_create_is_remembered() -> None:
     assert remembered("sys_session_create", failed) == []
     # Another tool's result cannot add a session.
     assert remembered("sys_session_get_history", {"conversation_id": _OTHER_SESSION}) == []
+    # A session that already remembers the most workers remembers no more.
+    full = {CREATED_SESSIONS_STATE_KEY: [f"{n:032x}" for n in range(MAX_CREATED_SESSIONS)]}
+    created = json.dumps({"conversation_id": _WORKER})
+    assert policy(tool_result_event("sys_session_create", created, full)) is None
 
 
 def test_the_registry_offers_the_policy_as_an_automation_default() -> None:

@@ -43,3 +43,50 @@ export function withWatchedSlackChannels(
       : policy,
   );
 }
+
+/** A new automation's policies: the defaults its owner kept, then the ones they added. */
+export interface PolicyDraft {
+  /** Names of defaults the owner removed; a default that stops applying is not in here. */
+  removedDefaults: string[];
+  added: ScheduledTaskPolicy[];
+}
+
+export const EMPTY_POLICY_DRAFT: PolicyDraft = { removedDefaults: [], added: [] };
+
+/** The list a draft shows and saves, given the defaults that apply right now. */
+export function draftPolicies(
+  defaults: ScheduledTaskPolicy[],
+  draft: PolicyDraft,
+): ScheduledTaskPolicy[] {
+  return [
+    ...defaults.filter((policy) => !draft.removedDefaults.includes(policy.name)),
+    ...draft.added,
+  ];
+}
+
+/**
+ * The draft after its row changed to `next`. Only a default the row showed and `next`
+ * dropped counts as removed, so one that applies later still appears.
+ */
+export function changedPolicyDraft(
+  defaults: ScheduledTaskPolicy[],
+  draft: PolicyDraft,
+  next: ScheduledTaskPolicy[],
+): PolicyDraft {
+  const shownDefaults = draftPolicies(defaults, { ...draft, added: [] });
+  const kept = new Set(next.map((policy) => policy.name));
+  const shown = new Set(shownDefaults.map((policy) => policy.name));
+  const droppedNow = [...shown].filter((name) => !kept.has(name));
+  return {
+    removedDefaults: [...new Set([...draft.removedDefaults, ...droppedNow])],
+    added: next.filter((policy) => !shown.has(policy.name)),
+  };
+}
+
+/** Whether two lists name the same Slack channels, whatever their order or repeats. */
+export function sameSlackChannels(first: string[] | null, second: string[] | null): boolean {
+  if (first === null || second === null) return first === second;
+  const canonical = (channels: string[]) =>
+    [...new Set(channels.map((channel) => channel.toLowerCase()))].sort().join("\n");
+  return canonical(first) === canonical(second);
+}

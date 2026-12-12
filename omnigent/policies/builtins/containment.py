@@ -1,8 +1,7 @@
 """Built-in session containment policy.
 
-:func:`contain_session` keeps a session's effects inside the session and the
-sessions it starts. It denies the system tools through which one prompt could
-outlive its run or reach the rest of its owner's account:
+:func:`contain_session` denies five groups of system tools through which one
+prompt could outlive its run or reach the rest of its owner's account:
 
 - creating, changing or deleting scheduled tasks, and setting reminders;
 - adding a policy to the session;
@@ -12,10 +11,12 @@ outlive its run or reach the rest of its owner's account:
 
 Each group can be allowed again by its own parameter. It suits a session whose
 prompt includes text its owner did not write, such as an automation that answers
-messages from a channel.
+messages from a channel. Other session tools, such as sharing or renaming a
+session, keep their own access checks and are not gated here.
 
 The sessions a session created are remembered in ``session_state`` from the
-results of ``sys_session_create``, so it can keep messaging its own workers.
+results of ``sys_session_create``, so it can keep messaging its own workers: up
+to :data:`MAX_CREATED_SESSIONS` of them, after which a new one cannot be messaged.
 
 YAML usage::
 
@@ -43,6 +44,8 @@ from omnigent.policies.schema import PolicyEvent, PolicyResponse
 
 # Session-state key for the IDs of sessions this session created.
 CREATED_SESSIONS_STATE_KEY = "contained_created_session_ids"
+# Created sessions remembered per session; a later one is not, so messaging it is denied.
+MAX_CREATED_SESSIONS = 1000
 
 _SCHEDULED_TASK_TOOLS = frozenset(
     {
@@ -149,14 +152,12 @@ def _record_created_session(event: PolicyEvent) -> PolicyResponse | None:
         for key in _CREATED_SESSION_ID_KEYS
         if isinstance(value := result.get(key), str) and value
     }
-    updates = append_updates(
-        created,
-        (event.get("session_state") or {}).get(CREATED_SESSIONS_STATE_KEY),
-        CREATED_SESSIONS_STATE_KEY,
-    )
-    if not updates:
+    recorded = (event.get("session_state") or {}).get(CREATED_SESSIONS_STATE_KEY)
+    updates = append_updates(created, recorded, CREATED_SESSIONS_STATE_KEY)
+    room = MAX_CREATED_SESSIONS - (len(recorded) if isinstance(recorded, list) else 0)
+    if not updates or room <= 0:
         return None
-    return {"result": "ALLOW", "state_updates": updates}
+    return {"result": "ALLOW", "state_updates": updates[:room]}
 
 
 def contain_session(
@@ -220,8 +221,8 @@ POLICY_REGISTRY: list[dict[str, Any]] = [  # type: ignore[explicit-any]
         "kind": "factory",
         "name": "Session Containment",
         "description": (
-            "Keeps a session's effects inside the session and the sessions it starts. "
-            "Denies changing scheduled tasks and reminders, adding policies, writing "
+            "Keeps one prompt from outliving its run or reaching its owner's other "
+            "sessions. Denies changing scheduled tasks and reminders, adding policies, writing "
             "memory, messaging sessions it did not create, and starting sessions on a "
             "host chosen by ID. Each can be allowed again."
         ),

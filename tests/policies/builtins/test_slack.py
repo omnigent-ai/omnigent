@@ -17,7 +17,8 @@ import pytest
 
 from omnigent.policies.builtins.slack import (
     AUTOMATION_DEFAULT_NAME,
-    READABLE_CHANNEL_IDS_STATE_KEY,
+    CHANNEL_NAME_IDS_STATE_KEY,
+    MAX_CHANNEL_NAME_IDS,
     slack_policy,
 )
 from omnigent.policies.function import resolve_function_policy
@@ -153,13 +154,16 @@ def test_posting_can_be_turned_off_and_no_listed_channel_reads_nothing() -> None
 
 
 def _engine(
-    store: SqlAlchemyConversationStore, conversation_id: str, state: dict[str, Any]
+    store: SqlAlchemyConversationStore,
+    conversation_id: str,
+    state: dict[str, Any],
+    read_channels: list[str],
 ) -> PolicyEngine:
     """A fresh engine over the Slack policy, as the server builds for each evaluation."""
     spec = FunctionPolicySpec(
         name="slack_guard",
         on=None,
-        function=FunctionRef(path=_HANDLER, arguments={"read_channels": ["#Eng-Support"]}),
+        function=FunctionRef(path=_HANDLER, arguments={"read_channels": read_channels}),
     )
     return PolicyEngine(
         policies=[resolve_function_policy(spec)],
@@ -187,7 +191,7 @@ async def test_a_channel_listed_by_name_is_readable_once_a_lookup_shows_its_id(
 ) -> None:
     store = SqlAlchemyConversationStore(db_uri)
     conversation = store.create_conversation()
-    engine = _engine(store, conversation.id, {})
+    engine = _engine(store, conversation.id, {}, ["#Eng-Support"])
     assert await _history(engine, _WATCHED) == PolicyAction.DENY
 
     # The listing names the watched channel and one that is not listed.
@@ -211,10 +215,17 @@ async def test_a_channel_listed_by_name_is_readable_once_a_lookup_shows_its_id(
 
     reloaded = store.get_conversation(conversation.id)
     assert reloaded is not None
-    assert reloaded.session_state.get(READABLE_CHANNEL_IDS_STATE_KEY) == [_WATCHED]
-    rebuilt = _engine(store, conversation.id, dict(reloaded.session_state))
+    state = dict(reloaded.session_state)
+    assert state.get(CHANNEL_NAME_IDS_STATE_KEY) == [f"eng-support={_WATCHED}"]
+    rebuilt = _engine(store, conversation.id, state, ["eng-support"])
     assert await _history(rebuilt, _WATCHED) == PolicyAction.ALLOW
     assert await _history(rebuilt, _OTHER) == PolicyAction.DENY
+
+    # The owner lists another channel instead, or none: the learned ID is revoked.
+    for replaced in (["finance-private"], []):
+        assert await _history(_engine(store, conversation.id, state, replaced), _WATCHED) == (
+            PolicyAction.DENY
+        )
 
 
 def test_only_a_lookup_result_teaches_a_channel_id() -> None:
@@ -225,7 +236,7 @@ def test_only_a_lookup_result_teaches_a_channel_id() -> None:
         response = policy(tool_result_event(tool, result, request_arguments={"endpoint": method}))
         return [update["value"] for update in (response or {}).get("state_updates", [])]
 
-    assert learned(_READ, "conversations.info") == [_WATCHED]
+    assert learned(_READ, "conversations.info") == [f"eng-support={_WATCHED}"]
     # A message that quotes a channel object is not a lookup.
     assert learned(_READ, "conversations.history") == []
     assert learned("mcp__other__search", "conversations.info") == []
@@ -233,6 +244,12 @@ def test_only_a_lookup_result_teaches_a_channel_id() -> None:
     # A channel whose name is not listed stays unreadable.
     other = json.dumps({"channel": {"id": _OTHER, "name": "finance-private"}})
     assert learned(_READ, "conversations.info", other) == []
+    # A session that already holds the most entries learns no more.
+    full = {
+        CHANNEL_NAME_IDS_STATE_KEY: [f"old-{n}=C0OLD{n:05d}" for n in range(MAX_CHANNEL_NAME_IDS)]
+    }
+    event = tool_result_event(_READ, channel, full, {"endpoint": "conversations.info"})
+    assert policy(event) is None
 
 
 def test_the_registry_offers_the_policy_and_its_automation_default() -> None:

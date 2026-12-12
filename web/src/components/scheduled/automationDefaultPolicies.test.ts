@@ -1,9 +1,14 @@
+// The pure rules behind a new automation's default policies; the dialog tests cover their wiring.
 import { describe, expect, it } from "vitest";
 
 import {
+  EMPTY_POLICY_DRAFT,
   SLACK_POLICY_HANDLER,
+  changedPolicyDraft,
   defaultAutomationPolicies,
   defaultSlackPolicyName,
+  draftPolicies,
+  sameSlackChannels,
   withWatchedSlackChannels,
 } from "./automationDefaultPolicies";
 import { emptyTriggerFields, slackTriggerChannels } from "./triggerTemplates";
@@ -69,6 +74,41 @@ describe("withWatchedSlackChannels", () => {
     expect(withWatchedSlackChannels(own, "slack_watched_channels", ["eng"])).toBe(own);
     expect(withWatchedSlackChannels(policies, null, ["eng"])).toBe(policies);
     expect(withWatchedSlackChannels([], "slack_watched_channels", ["eng"])).toEqual([]);
+  });
+});
+
+describe("a new automation's policy draft", () => {
+  const [containment, slack] = defaultAutomationPolicies(REGISTRY);
+  const own = { name: "ask", handler: "pkg.ask" };
+
+  it("keeps a removed default removed and an added policy added as the defaults change", () => {
+    let draft = changedPolicyDraft([containment, slack], EMPTY_POLICY_DRAFT, [slack, own]);
+    expect(draft).toEqual({ removedDefaults: ["session_containment"], added: [own] });
+    expect(draftPolicies([containment, slack], draft)).toEqual([slack, own]);
+
+    // The Slack default stops applying (a direct-message trigger), then applies again.
+    expect(draftPolicies([containment], draft)).toEqual([own]);
+    draft = changedPolicyDraft([containment], draft, []);
+    expect(draft).toEqual({ removedDefaults: ["session_containment"], added: [] });
+    expect(draftPolicies([containment, slack], draft)).toEqual([slack]);
+  });
+
+  it("starts with every default", () => {
+    expect(draftPolicies([containment, slack], EMPTY_POLICY_DRAFT)).toEqual([containment, slack]);
+  });
+});
+
+describe("sameSlackChannels", () => {
+  it.each([
+    [["a", "b"], ["b", "a"], true],
+    [["a", "b"], ["a", "b", "a"], true],
+    [["Eng"], ["eng"], true],
+    [["a"], ["a", "b"], false],
+    [[], [], true],
+    [null, null, true],
+    [[], null, false],
+  ])("%j and %j: %s", (first, second, same) => {
+    expect(sameSlackChannels(first, second)).toBe(same);
   });
 });
 
