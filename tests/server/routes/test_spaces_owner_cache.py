@@ -1290,3 +1290,90 @@ def test_a_subscribe_to_a_space_that_does_not_exist_closes_with_4404(
                 socket.send_json(_subscribe(missing))
                 socket.receive_json()
     assert closed.value.code == 4404
+
+
+async def test_turning_the_cache_off_drains_before_it_stops_serving_from_it(
+    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # While draining, the owner routes and refuses as before, but reads the store: a write made
+    # with the feature off is seen at once, without waiting for the drain to end.
+    monkeypatch.setattr("omnigent.server.spaces.SPACE_OWNER_DRAIN_SECONDS", 300.0)
+    app = _app(stores, tmp_path, features="spaces,space_owner_cache", ownership=_Ownership(True))
+    off = resolve_feature_flags({"OMNIGENT_FEATURES": "spaces"})
+    on = resolve_feature_flags({"OMNIGENT_FEATURES": "spaces,space_owner_cache"})
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        space = await _published(client)
+        base = f"/v1/spaces/{space['id']}/rpc"
+        created = await client.post(
+            base,
+            json=_rpc(space, "create", value={"title": "v1"}, operation_id="c1"),
+            headers=_as(ALICE),
+        )
+        record = created.json()["result"]
+        await client.post(base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE))
+
+        app.state.feature_flags = off
+        replaced = await client.post(
+            base,
+            json=_rpc(
+                space,
+                "replace",
+                id=record["id"],
+                if_version=record["version"],
+                value={"title": "v2"},
+                operation_id="r1",
+            ),
+            headers=_as(ALICE),
+        )
+        assert replaced.status_code == 200, replaced.text
+        fetched = await client.post(
+            base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE)
+        )
+        app.state.feature_flags = on
+
+    assert fetched.json()["result"]["value"] == {"title": "v2"}
+
+
+async def test_a_write_past_its_deadline_is_refused_with_a_retryable_error(
+    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.server import spaces as spaces_routes
+    from omnigent.stores.space_store.deadline import write_fence
+
+    # A fence whose deadline has already passed: the write must stop before creating a file.
+    expired = {"armed": False}
+
+    def fence(seconds, still_owned=None):  # type: ignore[no-untyped-def]
+        return write_fence(-1.0 if expired["armed"] else seconds, still_owned)
+
+    monkeypatch.setattr(spaces_routes, "write_fence", fence)
+    app = _app(stores, tmp_path, features="spaces")
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        space = await _published(client)
+        expired["armed"] = True
+        refused = await client.post(
+            f"/v1/spaces/{space['id']}/rpc",
+            json=_rpc(space, "create", value={"title": "late"}, operation_id="late"),
+            headers=_as(ALICE),
+        )
+
+    assert refused.status_code == 503, refused.text
+    assert "WRITE_DEADLINE" in refused.text
+    assert refused.json()["error"]["details"]["retryable"] is True
+
+
+def test_the_grace_period_must_exceed_the_write_deadline_by_the_margin() -> None:
+    from omnigent.server.spaces import create_spaces_router
+
+    with pytest.raises(ValueError, match="write deadline margin"):
+        create_spaces_router(
+            None,  # type: ignore[arg-type]
+            None,  # type: ignore[arg-type]
+            conversation_store=None,  # type: ignore[arg-type]
+            owner_grace_seconds=24.0,
+            write_deadline_seconds=20.0,
+        )
