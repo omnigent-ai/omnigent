@@ -68,6 +68,7 @@ from omnigent.harness_availability import (
     HARNESS_VERSION_TOO_LOW,
 )
 from omnigent.harnesses.claude_native import PEER_MESSAGE_WAKE_KIND, PEER_MESSAGE_WAKE_TEXT
+from omnigent.host.disk_status import disk_full_message
 from omnigent.host.frames import (
     HARNESS_NOT_CONFIGURED_ERROR_CODE as _HARNESS_NOT_CONFIGURED_ERROR_CODE,
 )
@@ -7566,6 +7567,16 @@ async def _run_managed_wake(
         _publish_sandbox_status(session_id, "failed", "internal error during managed host wake")
 
 
+def _with_host_disk_note(
+    message: str, host_registry: HostRegistry | None, host_id: str | None
+) -> str:
+    """*message*, plus the disk-full note when *host_id*'s latest disk report has one."""
+    host_conn = host_registry.get(host_id) if host_registry is not None and host_id else None
+    report = host_conn.fresh_disk_status() if host_conn is not None else None
+    disk_note = disk_full_message(report.volumes) if report is not None else None
+    return f"{message.rstrip('.')}. {disk_note}" if disk_note else message
+
+
 async def _ensure_runner_session_initialized(
     session_id: str,
     conv: Conversation,
@@ -7576,6 +7587,7 @@ async def _ensure_runner_session_initialized(
     suppress_recovery_turn: bool = False,
     require_success: bool = False,
     trigger: str = "session_ensure",
+    host_registry: HostRegistry | None = None,
 ) -> bool:
     """
     Drive — and wait for — the runner's session-init handshake.
@@ -7626,6 +7638,8 @@ async def _ensure_runner_session_initialized(
         finishes.
     :param require_success: Raise ``runner_unavailable`` when the handshake
         fails instead of using the message path's best-effort fallback.
+    :param host_registry: Live host connections; when the session's host last
+        reported an almost-full disk, the raised error says so.
     :returns: ``True`` when a current runner explicitly confirmed its native
         terminal is ready; ``False`` for legacy or non-native responses.
     """
@@ -7669,7 +7683,11 @@ async def _ensure_runner_session_initialized(
             return False
         if not runner_inference_verified(conv, resp):
             raise OmnigentError(
-                "The runner did not accept this session's saved inference configuration",
+                _with_host_disk_note(
+                    "The runner did not accept this session's saved inference configuration",
+                    host_registry,
+                    conv.host_id,
+                ),
                 code=ErrorCode.RUNNER_UNAVAILABLE,
             )
         # httpx only raises on transport errors; a 4xx/5xx means create_session
@@ -7687,7 +7705,11 @@ async def _ensure_runner_session_initialized(
         )
         if require_success or conv.inference_snapshot is not None:
             raise OmnigentError(
-                "The recovered runner did not finish session initialization.",
+                _with_host_disk_note(
+                    "The recovered runner did not finish session initialization.",
+                    host_registry,
+                    conv.host_id,
+                ),
                 code=ErrorCode.RUNNER_UNAVAILABLE,
             ) from exc
         return False

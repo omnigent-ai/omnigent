@@ -41,7 +41,7 @@ from omnigent.debug_logging import (
 from omnigent.entities import Conversation
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.harness_aliases import canonicalize_harness, harness_account_key
-from omnigent.host.disk_status import DISK_STATUS_INTERVAL_S, disk_level
+from omnigent.host.disk_status import disk_level
 from omnigent.host.frames import (
     CAP_CLONE_REPOSITORY,
     CAP_HARNESS_ACCOUNTS,
@@ -838,14 +838,10 @@ class HostListDiskStatusResponse(BaseModel):
 
 def _disk_status(host_registry: HostRegistry, host_id: str) -> dict[str, Any] | None:
     conn = host_registry.get(host_id)
-    if (
-        conn is None
-        or conn.disk_status is None
-        or conn.disk_checked_at is None
-        or time.time() - conn.disk_checked_at > 2 * DISK_STATUS_INTERVAL_S
-    ):
+    report = conn.fresh_disk_status() if conn is not None else None
+    if conn is None or report is None:
         return None
-    volumes = conn.disk_status.volumes
+    volumes = report.volumes
     levels = [disk_level(v.free_bytes, v.total_bytes) for v in volumes]
     return {
         "level": _DISK_LEVEL_NAMES[max(levels, default=0)],

@@ -955,3 +955,88 @@ async def test_init_rejection_level_by_status(status: int, level: str) -> None:
     assert rejected["level"] == level
     assert rejected["attributes"]["response_body"] == "nope"
     assert "finished" not in rejected["message"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("free_bytes", "reported_ago_s", "inference_snapshot", "message", "disk_full"),
+    [
+        (
+            20 * 1024**2,
+            0,
+            None,
+            "The recovered runner did not finish session initialization.",
+            True,
+        ),
+        (
+            20 * 1024**2,
+            0,
+            {"runtime_config": {}},
+            "The runner did not accept this session's saved inference configuration.",
+            True,
+        ),
+        (
+            20 * 1024**2,
+            3600,
+            None,
+            "The recovered runner did not finish session initialization.",
+            False,
+        ),
+        (
+            500 * 1024**3,
+            0,
+            None,
+            "The recovered runner did not finish session initialization.",
+            False,
+        ),
+    ],
+)
+async def test_failed_recovered_runner_init_names_an_almost_full_host_disk(
+    free_bytes: int,
+    reported_ago_s: float,
+    inference_snapshot: dict[str, Any] | None,
+    message: str,
+    disk_full: bool,
+) -> None:
+    """A reconnect that fails on a host whose fresh report shows a full disk says to free space."""
+    import time
+
+    from omnigent.host.frames import HostDiskStatusFrame, HostDiskVolume, HostHelloFrame
+    from omnigent.server.host_registry import HostRegistry
+    from omnigent.server.routes._sessions.orchestration import _ensure_runner_session_initialized
+
+    hosts = HostRegistry()
+    host = hosts.register(
+        "host_disk",
+        SimpleNamespace(send_text=lambda _data: None),
+        HostHelloFrame(version="0.1.0", frame_protocol_version=1, name="host_disk"),
+        owner="user_disk",
+    )
+    host.disk_status = HostDiskStatusFrame(
+        [HostDiskVolume(path="/home", free_bytes=free_bytes, total_bytes=1650 * 1024**3)]
+    )
+    host.disk_checked_at = time.time() - reported_ago_s
+    conversation = replace(
+        _conversation(), host_id="host_disk", inference_snapshot=inference_snapshot
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _request: httpx.Response(500)),
+        base_url="http://runner",
+    ) as runner:
+        with pytest.raises(OmnigentError) as raised:
+            await _ensure_runner_session_initialized(
+                conversation.id,
+                conversation,
+                runner,
+                Mock(),
+                require_success=True,
+                host_registry=hosts,
+            )
+    assert raised.value.code == ErrorCode.RUNNER_UNAVAILABLE
+    if disk_full:
+        message += (
+            " The host's disk is almost full (20 MB free on /home), which can stop Omnigent "
+            "from refreshing credentials and saving session state. Free up disk space on the "
+            "host, then try again."
+        )
+    assert raised.value.message == message
