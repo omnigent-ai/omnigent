@@ -28,6 +28,7 @@ import time
 import uuid
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextvars import ContextVar
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
 from pathlib import Path
@@ -605,6 +606,17 @@ _RATE_LIMIT_BACKOFF_CAP_S = 60.0
 _RATE_LIMIT_HINT_JITTER = 0.2
 # Longest server hint honored, so a bad header can't park a host for hours.
 _RATE_LIMIT_MAX_HINT_S = 120.0
+# A skills request is answered within this long of reaching the host, inside the
+# server's 15 s relay wait; waiting for the discovery lock and a rate-limited bundle
+# read both count against it.
+_SKILLS_ANSWER_BUDGET_S = 12.0
+_SKILL_BUNDLE_READ_TIMEOUT_S = 10.0
+# Each bundle read keeps at least this long, so a request that waited still reads once.
+_SKILL_BUNDLE_MIN_READ_S = 1.0
+# When the skills request being answered must be done; set as the host takes it up.
+_skills_answer_deadline: ContextVar[float | None] = ContextVar(
+    "skills_answer_deadline", default=None
+)
 # A refused connection means nothing is listening yet (a restarting server) and
 # costs neither side anything, so it is retried on a short cadence instead of
 # the backoff ladder. The window covers a restart; past it the ladder applies.
@@ -4741,6 +4753,7 @@ class HostProcess:
         """Discover directory or session skills in a worker thread."""
         from pathlib import Path
 
+        started = time.monotonic()
         try:
             if not frame.path or "\x00" in frame.path:
                 raise ValueError("path must be an absolute or tilde-prefixed directory")
@@ -4770,6 +4783,7 @@ class HostProcess:
                 error=str(exc),
             )
 
+        deadline_token = _skills_answer_deadline.set(started + _SKILLS_ANSWER_BUDGET_S)
         try:
             warnings: list[str] = []
             skills = self._skill_discovery.discover(frame, root, warnings=warnings)
@@ -4801,12 +4815,21 @@ class HostProcess:
                     errno=exc.errno if isinstance(exc, OSError) else None,
                 ),
             )
+            if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 429:
+                return HostSkillsResultFrame(
+                    request_id=frame.request_id,
+                    status="failed",
+                    error_code="rate_limited",
+                    error="the server is rate limiting this host; try again shortly",
+                )
             return HostSkillsResultFrame(
                 request_id=frame.request_id,
                 status="failed",
                 error_code="discovery_failed",
                 error="skill discovery failed; see the host log",
             )
+        finally:
+            _skills_answer_deadline.reset(deadline_token)
 
     def _handle_harness_startup(
         self, frame: HostHarnessStartupFrame
@@ -4931,20 +4954,43 @@ class HostProcess:
             ACCEPTED_TOOL_GROUPS_HEADER,
             NEGOTIATED_TOOL_GROUPS,
         )
+        from omnigent.util.http_retry import parse_retry_after, retry_wait_seconds
 
         path = quote(frame.session_id or "", safe="")
-        return httpx.get(
-            f"{self._server_url}/v1/sessions/{path}/agent/contents",
-            # This host parses every tool group, so it reads the bundle as written.
-            headers={
-                **self._build_connect_headers(),
-                ACCEPTED_TOOL_GROUPS_HEADER: ",".join(sorted(NEGOTIATED_TOOL_GROUPS)),
-            },
-            timeout=10.0,
-            # httpx's default context reads SSL_CERT_FILE eagerly and fails on a
-            # deleted bundle; verify like the host tunnel does instead.
-            verify=client_ssl_context(),
-        )
+
+        def read(timeout: float) -> httpx.Response:
+            return httpx.get(
+                f"{self._server_url}/v1/sessions/{path}/agent/contents",
+                # This host parses every tool group, so it reads the bundle as written.
+                headers={
+                    **self._build_connect_headers(),
+                    ACCEPTED_TOOL_GROUPS_HEADER: ",".join(sorted(NEGOTIATED_TOOL_GROUPS)),
+                },
+                timeout=timeout,
+                # httpx's default context reads SSL_CERT_FILE eagerly and fails on a
+                # deleted bundle; verify like the host tunnel does instead.
+                verify=client_ssl_context(),
+            )
+
+        # A rate limiter refuses before the server reads anything, so wait a short limit
+        # out, Retry-After first. Waits and reads all end by the request's deadline.
+        deadline = _skills_answer_deadline.get()
+        if deadline is None:
+            deadline = time.monotonic() + _SKILLS_ANSWER_BUDGET_S
+        backoff = _RATE_LIMIT_BACKOFF_BASE_S
+        while True:
+            left = deadline - time.monotonic()
+            timeout = min(_SKILL_BUNDLE_READ_TIMEOUT_S, max(left, _SKILL_BUNDLE_MIN_READ_S))
+            response = read(timeout)
+            if response.status_code != 429:
+                return response
+            # Wait only if a read still fits after the wait.
+            room = deadline - time.monotonic() - _SKILL_BUNDLE_MIN_READ_S
+            hint = parse_retry_after(response.headers.get("retry-after")) or 0.0
+            if room <= 0 or hint > room:
+                return response
+            time.sleep(min(retry_wait_seconds(response, backoff=backoff, max_hint=room), room))
+            backoff *= 2
 
     async def _prewarm_model_options(self) -> bool:
         """

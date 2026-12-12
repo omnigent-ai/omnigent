@@ -75,7 +75,9 @@ class HostSkillDiscovery:
             if isinstance(frame.skills_filter, list)
             else frame.skills_filter,
         )
-        with self._lock:
+        self._lock.acquire()
+        locked = True
+        try:
             cached = self._cache.get(key)
             if cached is not None and cached[0] > time.monotonic():
                 self._cache.move_to_end(key)
@@ -92,8 +94,14 @@ class HostSkillDiscovery:
                 )
                 skills = resolve_harness_skills(ctx, frame.harness)
             else:
+                # The read can wait out a rate limit, so other discoveries don't wait on
+                # it, and a failed read reports without waiting for them.
+                self._lock.release()
+                locked = False
                 response = self._fetch_bundle(frame)
                 response.raise_for_status()
+                self._lock.acquire()
+                locked = True
                 if (
                     response.headers.get("X-Agent-Id") != frame.agent_id
                     or response.headers.get("X-Agent-Version") != frame.agent_version
@@ -133,3 +141,6 @@ class HostSkillDiscovery:
             while len(self._cache) > _MAX_CACHED_CATALOGS:
                 self._cache.popitem(last=False)
             return list(result)
+        finally:
+            if locked:
+                self._lock.release()

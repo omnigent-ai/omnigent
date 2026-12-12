@@ -163,7 +163,7 @@ def create_skills_router(
         )
         if result.status != "ok":
             raise HTTPException(
-                status_code={"invalid_path": 400, "not_directory": 404}.get(
+                status_code={"invalid_path": 400, "not_directory": 404, "rate_limited": 503}.get(
                     result.error_code or "", 502
                 ),
                 detail=result.error or "host skill discovery failed",
