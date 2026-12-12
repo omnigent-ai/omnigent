@@ -481,9 +481,12 @@ class _Wiring:
 
 
 _wiring: _Wiring | None = None
-# One worker keeps events of a session in the order they happened. It exists while
-# triggers are configured; ``configure`` replaces or shuts it down.
+# One worker keeps events of a session in the order they happened. It is made for the
+# first event queued while triggers are on, so the off path makes none; ``configure``
+# shuts it down.
 _executor: ThreadPoolExecutor | None = None
+# Taken only to make the worker once; the worker itself never takes it.
+_executor_lock = threading.Lock()
 # One entry per queued event. ``deque.append`` and ``deque.pop`` are atomic, so the
 # loop and the worker share this count without a lock the loop could wait on.
 _pending: collections.deque[None] = collections.deque()
@@ -534,7 +537,6 @@ def configure(
     if scheduled_task_store is None or conversation_store is None:
         _wiring = None
         return
-    _executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="session-triggers")
 
     def _on_ticket_event(change: TicketActivityChange) -> None:
         notify_ticket_change(change)
@@ -679,9 +681,9 @@ def _submit(fn: Callable[..., None], *args: object) -> Future[None] | None:
     The cap is approximate: producers on other threads can pass the length check
     together, which overshoots it by at most one event each.
     """
-    executor = _executor
-    if executor is None:
+    if _wiring is None:
         return None
+    executor = _executor or _make_executor()
     waiting = len(_pending)
     if waiting >= _MAX_QUEUED_EVENTS:
         _logger.warning("Dropped an omnigent trigger event: %d are already waiting", waiting)
@@ -704,6 +706,14 @@ def _submit(fn: Callable[..., None], *args: object) -> Future[None] | None:
         # Shut down by a concurrent ``configure``: triggers are being turned off.
         _done()
         return None
+
+
+def _make_executor() -> ThreadPoolExecutor:
+    global _executor
+    with _executor_lock:
+        if _executor is None:
+            _executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="session-triggers")
+        return _executor
 
 
 def _done() -> None:
@@ -837,12 +847,23 @@ def _record(event: SessionEvent, conversation: Conversation | None) -> None:
     # Read once per event and reused across its tasks; a later event reads them again.
     projects: dict[str, str | None] = {}
     grants: dict[tuple[str, str], bool] = {}
+    conversations: dict[str, Conversation | None] = {conv.id: conv, root.id: root}
     for task, _config in matched:
         if not enabled():
             return
         try:
             _record_for_task(
-                wiring, task, event, conv, root, root_id, now, from_automation, projects, grants
+                wiring,
+                task,
+                event,
+                conv,
+                root,
+                root_id,
+                now,
+                from_automation,
+                projects,
+                grants,
+                conversations,
             )
         except Exception:
             # One task's failure (a store error, a bad row) must not cost later matches their run.
@@ -865,15 +886,19 @@ def _record_for_task(
     from_automation: bool = False,
     projects: dict[str, str | None] | None = None,
     grants: dict[tuple[str, str], bool] | None = None,
+    conversations: dict[str, Conversation | None] | None = None,
 ) -> None:
     continued_projects: dict[str, str | None] = {} if projects is None else projects
     held_grants: dict[tuple[str, str], bool] = {} if grants is None else grants
+    seen: dict[str, Conversation | None] = (
+        {conv.id: conv, root.id: root} if conversations is None else conversations
+    )
 
     def matches(task: ScheduledTask, config: SessionTriggerConfig) -> bool:
         if event.type not in config.events or not config.matches(event.type, conv, root):
             return False
         # Checked on every try, so a task rebound to another session is checked again.
-        scope = _continued_project(wiring, task, continued_projects)
+        scope = _continued_project(wiring, task, continued_projects, seen)
         if scope is not None and _session_project(conv, root) != scope:
             return False
         if not config.include_own_sessions and (
@@ -959,6 +984,10 @@ def _record_ticket(change: TicketActivityChange) -> None:
     )
 
     projects: dict[str, str | None] = {}
+    # The ticket's author and its root, reused when a task continues one of them.
+    conversations: dict[str, Conversation | None] = {
+        session.id: session for session in (actor, actor_root) if session is not None
+    }
     # Each owner's project access, read once for this event.
     readers: dict[str | None, bool] = {}
 
@@ -966,7 +995,7 @@ def _record_ticket(change: TicketActivityChange) -> None:
         if not config.matches_ticket(event_type, ticket):
             return False
         # Checked on every try, so a task rebound to another session is checked again.
-        scope = _continued_project(wiring, task, projects)
+        scope = _continued_project(wiring, task, projects, conversations)
         if scope is not None and ticket.project_id != scope:
             return False
         if (

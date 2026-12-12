@@ -2118,6 +2118,8 @@ def _accumulate_session_usage(
     resp_obj: dict[str, Any],
     session_id: str,
     conversation_store: ConversationStore,
+    *,
+    conversation: Conversation | None = None,
 ) -> float | None:
     """
     Increment the session's cumulative token counters from a terminal
@@ -2148,6 +2150,7 @@ def _accumulate_session_usage(
         e.g. ``"conv_abc123"``.
     :param conversation_store: Store for reading and writing
         the ``session_usage`` column.
+    :param conversation: The session as the relay hop already read it, for pricing.
     :returns: The session's cumulative priced cost in USD after this
         update (for the caller to broadcast on a ``session.usage``
         event), or ``None`` when the session is unpriced or carries no
@@ -2173,7 +2176,7 @@ def _accumulate_session_usage(
     # Load conversation metadata for pricing only (NOT for reading session_usage —
     # the atomic increment_session_usage call below handles that separately to
     # avoid the read-modify-write race).
-    conv = conversation_store.get_conversation(session_id)
+    conv = conversation or conversation_store.get_conversation(session_id)
 
     # Compute cost delta if pricing is available for the model. Resolve
     # the model to price with, most-specific first:
@@ -8730,7 +8733,7 @@ async def _report_runner_turn_completed(
     response: object,
     conversation_store: ConversationStore,
     conversation: Conversation | None = None,
-) -> None:
+) -> Conversation | None:
     """Report a finished turn of a harness the runner drives to session triggers.
 
     A native harness's ``response.completed`` only acknowledges that the prompt
@@ -8741,15 +8744,15 @@ async def _report_runner_turn_completed(
     :param response: The event's ``response`` object, whose ``id`` keys the occurrence.
     :param conversation_store: Store read for the session's harness.
     :param conversation: The session as this relay hop already read it, if it did.
+    :returns: The session as read here, for the rest of the hop to reuse.
     """
     if not session_triggers.enabled():
-        return
+        return conversation
+    conv = conversation
     try:
-        conv = conversation or await asyncio.to_thread(
-            conversation_store.get_conversation, session_id
-        )
+        conv = conv or await asyncio.to_thread(conversation_store.get_conversation, session_id)
         if conv is None or is_native_harness(await asyncio.to_thread(_native_pane_harness, conv)):
-            return
+            return conv
     except Exception:  # noqa: BLE001 — a read error must not kill the relay
         # An automation hearing of the turn is optional; the relay must keep streaming.
         _logger.warning(
@@ -8758,12 +8761,13 @@ async def _report_runner_turn_completed(
             exc_info=True,
             extra={"session_id": session_id},
         )
-        return
+        return conv
     raw_id = response.get("id") if isinstance(response, dict) else None
     response_id = raw_id if isinstance(raw_id, str) and raw_id else None
     session_triggers.notify(
         "turn.completed", session_id, occurrence=response_id, conversation=conv
     )
+    return conv
 
 
 def _native_pane_harness(
@@ -11887,7 +11891,7 @@ async def _relay_runner_stream_once(
                                 conversation_store,
                             )
                     if evt_type == "response.completed":
-                        await _report_runner_turn_completed(
+                        terminal_snapshot = await _report_runner_turn_completed(
                             session_id,
                             event.get("response"),
                             conversation_store,
@@ -11902,6 +11906,7 @@ async def _relay_runner_stream_once(
                             event.get("response", {}),
                             session_id,
                             conversation_store,
+                            conversation=terminal_snapshot,
                         )
                     if evt_type in _TERMINAL_RESPONSE_EVENT_TYPES:
                         _turn_status = evt_type.split(".", 1)[1]  # "completed" etc.
