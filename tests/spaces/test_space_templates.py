@@ -799,7 +799,7 @@ def test_shared_templates_page_without_skipping_when_one_becomes_unavailable(
     assert seen == [b, c]
 
 
-def test_a_rename_that_stops_between_its_writes_is_repaired_on_the_next_read(
+def test_a_rename_whose_settings_write_fails_leaves_the_name_where_it_was(
     spaces: Fixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from omnigent.spaces import service as service_module
@@ -820,8 +820,9 @@ def test_a_rename_that_stops_between_its_writes_is_repaired_on_the_next_read(
         owner.rename(app["id"], {"name": "Second name"})
     monkeypatch.setattr(service_module.SpaceService, "_save_settings", real)
 
-    assert owner.get(app["id"])["name"] == "Second name"
-    assert owner.template(app["template_id"])["name"] == "Second name"
+    # The settings are written first, so a refused rename changes no metadata.
+    assert owner.get(app["id"])["name"] == "First name"
+    assert owner.template(app["template_id"])["name"] == "First name"
 
 
 def test_a_rename_waits_out_another_change_holding_the_space(spaces: Fixture) -> None:

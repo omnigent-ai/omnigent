@@ -1455,9 +1455,13 @@ class SpaceService:
         space, permissions = self._resolve(app_id)
         self._require(permissions, "publish")
         name = _space_name(body.get("name"))
-        # Both names under the space's lock, so two renames can't interleave them; a settings
-        # write that fails after the metadata's is repaired on the next read (see _app).
+        # Both names under the space's lock, so two renames can't interleave them. A settings name
+        # written before a metadata rename that then fails is repaired on the next read (see _app).
         with self._lifecycle(space):
+            # The settings go first: their write checks the deadline and ownership before any
+            # metadata changes, so a refused rename leaves the name where it was.
+            if self._settings(space)["name"] != name:
+                self._save_settings(space, name=name)
             if name != space.name:
                 renamed = self.store.rename(space.id, name)
                 if self._cache is not None:
@@ -1465,8 +1469,6 @@ class SpaceService:
                 if renamed is None:
                     raise NotFound("Space not found")
                 space = renamed
-            if self._settings(space)["name"] != name:
-                self._save_settings(space, name=name)
         return self._app(space, permissions)
 
     def set_share_mode(self, app_id: str, body: dict) -> dict:
