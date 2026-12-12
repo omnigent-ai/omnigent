@@ -1266,16 +1266,37 @@ def _settle_and_read(
     try:
         return _settled_record(factory, tasks, task, payload, interrupt, record)
     except OmnigentError:
-        current = factory.beta.get_doc(target[0], BINDING_KIND, target[1])
-        wanted = (current.payload if current is not None else payload).get("desired_state")
-        desired = "paused" if wanted not in (None, "active") else "active"
-        with suppress(OmnigentError):
-            tasks.update(
-                task.id,
-                state=desired,
-                guard=lambda current: _require_repair_snapshot(current, paused),
-            )
+        _restore_desired_state(factory, tasks, paused, target, payload)
         raise
+
+
+def _restore_desired_state(
+    factory: FactoryRuntime,
+    tasks: ScheduledTaskStore,
+    paused: ScheduledTask,
+    target: tuple[str, str],
+    payload: dict[str, Any],
+) -> None:
+    """Apply the link's current desired state, rechecked under the task's row lock."""
+
+    def wanted() -> str:
+        current = factory.beta.get_doc(target[0], BINDING_KIND, target[1])
+        state = (current.payload if current is not None else payload).get("desired_state")
+        return "paused" if state not in (None, "active") else "active"
+
+    for _ in range(3):
+        desired = wanted()
+
+        def unchanged(current: ScheduledTask, desired: str = desired) -> None:
+            _require_repair_snapshot(current, paused)
+            if wanted() != desired:
+                raise OmnigentError("The Slack link changed; retry", code=ErrorCode.CONFLICT)
+
+        try:
+            tasks.update(paused.id, state=desired, guard=unchanged)
+            return
+        except OmnigentError:
+            continue
 
 
 def _settled_record(

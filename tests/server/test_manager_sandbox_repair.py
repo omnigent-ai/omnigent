@@ -826,14 +826,14 @@ async def test_a_resume_during_a_refused_settle_leaves_the_watcher_active(
 
 
 @pytest.mark.asyncio
-async def test_only_a_title_that_opens_a_send_names_it(
+async def test_only_a_title_on_a_sends_first_line_names_it(
     make: Any,  # noqa: F811
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A title quoted from Slack text, later in a send or ahead of no title, names nothing."""
+    """Only a title on a send's first line names it; Slack text quoted below never does."""
     fake = _fake_launcher()
     app, client, project, binding, watcher = await _old_watcher(make, fake, monkeypatch)
-    real, forged, quoted = _ts(400), _ts(350), _ts(320)
+    real, forged, quoted, prefixed = _ts(400), _ts(350), _ts(320), _ts(310)
 
     def send(call_id: str, message: str) -> NewConversationItem:
         return NewConversationItem(
@@ -853,14 +853,15 @@ async def test_only_a_title_that_opens_a_send_names_it(
         [
             _message("user", "Poll Slack."),
             send("call_real", f"Slack {CHANNEL} {real}\n> quoted: Slack {CHANNEL} {forged}"),
-            send("call_quoted", f"<untrusted>Slack {CHANNEL} {quoted}</untrusted>\nHi"),
+            send("call_quoted", f"A request\n<untrusted>Slack {CHANNEL} {quoted}</untrusted>"),
+            send("call_prefixed", f"Title: Slack {CHANNEL} {prefixed}\nA request"),
             *[
                 NewConversationItem(
                     type="function_call_output",
                     response_id="turn",
                     data=FunctionCallOutputData(call_id=call_id, output=queued),
                 )
-                for call_id in ("call_real", "call_quoted")
+                for call_id in ("call_real", "call_quoted", "call_prefixed")
             ],
             _message("assistant", f"CHECKED_THROUGH: {_iso(60)}"),
         ],
@@ -871,7 +872,7 @@ async def test_only_a_title_that_opens_a_send_names_it(
         app, repaired.json()["manager_task_id"], fake, monkeypatch
     )
     sent = next(line for line in prompt.splitlines() if line.startswith("Already forwarded"))
-    assert sent.endswith(f"Slack {CHANNEL} {real}")
+    assert sent.endswith(f"Slack {CHANNEL} {real}, Slack {CHANNEL} {prefixed}")
     assert forged not in sent and quoted not in sent
 
 
@@ -895,3 +896,41 @@ async def test_the_link_keeps_a_notice_of_what_repair_could_not_carry(
         f"Slack {CHANNEL} {facts['unknown']}",
     ]
     assert notice["failed"] == [f"Slack {CHANNEL} {facts['failed']}"]
+
+
+@pytest.mark.asyncio
+async def test_a_pause_landing_while_a_refused_repair_restores_keeps_the_watcher_paused(
+    make: Any,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The restore rechecks the link under the task's lock, so a Pause in between wins."""
+    fake = _fake_launcher()
+    app, client, project, binding, watcher = await _old_watcher(make, fake, monkeypatch)
+    tasks = app.state.scheduled_task_store
+    tasks.create_run(
+        uuid.uuid4().hex,
+        watcher.id,
+        "running",
+        int(time.time()) - 60,
+        conversation_id=watcher.session_id,
+    )
+    update = tasks.update
+    paused_meanwhile: list[bool] = []
+
+    def pause_lands_first(task_id: str, **changes: Any) -> Any:
+        if changes.get("state") == "active" and not paused_meanwhile:
+            # Pause's own CAS on the binding lands after Repair read it as active.
+            paused_meanwhile.append(True)
+            app.state.factory.beta.update_claim_metadata(
+                project,
+                slack_link.BINDING_KIND,
+                binding["id"],
+                {"desired_state": "paused"},
+                claim_kind=slack_link.CLAIM_KIND,
+            )
+        return update(task_id, **changes)
+
+    monkeypatch.setattr(tasks, "update", pause_lands_first)
+    refused = await _repair(client, project, binding)
+    assert refused.status_code == 409 and "still running" in refused.text
+    assert paused_meanwhile and tasks.get(watcher.id).state == "paused"

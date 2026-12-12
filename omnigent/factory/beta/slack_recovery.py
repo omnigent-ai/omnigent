@@ -79,8 +79,9 @@ def _strict_ts(value: Any) -> str | None:
 
 
 def _first_title_ts(text: str, channel_id: str, *, opening: bool = False) -> str | None:
-    title = rf"Slack {re.escape(channel_id)} ({_SLACK_TS.pattern})(?![\d.])"
-    found = re.match(rf"\s*{title}", text) if opening else re.search(rf"\b{title}", text)
+    if opening:
+        text = text.lstrip().partition("\n")[0]
+    found = re.search(rf"\bSlack {re.escape(channel_id)} ({_SLACK_TS.pattern})(?![\d.])", text)
     return found[1] if found else None
 
 
@@ -225,7 +226,7 @@ def _deliveries(window: list[Any], text: str, channel_id: str, now: datetime) ->
         except ValueError:
             arguments = None
         message = arguments.get("message") if isinstance(arguments, dict) else None
-        # Only a title that opens the message; quoted Slack text later can't name a send.
+        # Only a title on the message's first line; quoted Slack text below can't name a send.
         ts = (
             _first_title_ts(message, channel_id, opening=True)
             if isinstance(message, str)
