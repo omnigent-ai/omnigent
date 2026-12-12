@@ -1545,7 +1545,7 @@ export function SpaceFrame({
     [],
   );
 
-  // Off screen to the frame, its polls wait and its calls are refused, until it shows again.
+  // Off-screen frames pause SDK polls; parked frames also refuse calls.
   const offScreen = frameOffScreen(parked, ticketsActive);
   useEffect(() => {
     bridgeRef.current?.setHidden(offScreen);

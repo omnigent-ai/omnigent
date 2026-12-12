@@ -1953,7 +1953,7 @@ describe("SpaceFrame", () => {
         context: { hidden?: boolean };
       };
       expect(init.context.hidden).toBe(true);
-      // The bridge hears the same at connect, so it refuses the frame's calls while off screen.
+      // The bridge hears the same at connect, so the frame's polls wait while it is off screen.
       expect(visibility()).toEqual([true]);
 
       show(true);

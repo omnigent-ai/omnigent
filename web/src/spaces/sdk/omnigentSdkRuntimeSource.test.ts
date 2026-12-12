@@ -1546,6 +1546,54 @@ describe("omnigent SDK runtime", () => {
         expect(requestsWithMethod(hidden.hostPort, "data.v1.changes")).toHaveLength(1);
       });
 
+      it("reads only once both the host and the document show the page, and then delivers the overdue read", async () => {
+        const document = {
+          visibilityState: "visible",
+          listeners: [] as (() => void)[],
+          addEventListener(type: string, listener: () => void) {
+            if (type === "visibilitychange") this.listeners.push(listener);
+          },
+        };
+        const partial = await connected(loadRuntime({ document: document as unknown as Document }));
+        const partialSnapshots: { items: { id: string }[] }[] = [];
+        partial.client.data
+          .collection("cards")
+          .watch((snapshot) => partialSnapshots.push(snapshot));
+        await answerChangeCheck(partial.hostPort);
+        await answerListReads(partial.hostPort); // read at 0; the safety read is due at 300 s
+
+        document.visibilityState = "hidden";
+        document.listeners.forEach((listener) => listener());
+        partial.hostPort.postMessage({ v: 1, kind: "event", event: "ui.visibility", hidden: true });
+        // Six minutes hidden: the safety read is overdue, but nothing is read.
+        await vi.advanceTimersByTimeAsync(6 * 60_000);
+        const sentWhileHidden = partial.hostPort.peer?.posted.length ?? 0;
+
+        // The host shows the page, but the document stays hidden: still nothing is read.
+        partial.hostPort.postMessage({
+          v: 1,
+          kind: "event",
+          event: "ui.visibility",
+          hidden: false,
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(partial.hostPort.peer?.posted.slice(sentWhileHidden)).toEqual([]);
+
+        // The document shows too: the change check and the overdue read go out at once.
+        document.visibilityState = "visible";
+        document.listeners.forEach((listener) => listener());
+        await vi.advanceTimersByTimeAsync(0);
+        expect(requestsWithMethod(partial.hostPort, "data.v1.changes").length).toBeGreaterThan(0);
+        const readOfCards = requestsWithMethod(partial.hostPort, "data.v1.list").at(-1);
+        respond(partial.hostPort, {
+          id: readOfCards?.id,
+          ok: true,
+          result: { items: [{ id: "card-7", version: "1", value: {} }], nextCursor: null },
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(partialSnapshots.at(-1)?.items.map((item) => item.id)).toEqual(["card-7"]);
+      });
+
       it.each([
         [0, 27_000],
         [0.999, 32_994],
