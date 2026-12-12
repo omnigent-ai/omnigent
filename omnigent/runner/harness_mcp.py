@@ -9,7 +9,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import os
 import time
 from collections.abc import Mapping
 from contextlib import suppress
@@ -119,6 +118,12 @@ def _resolve_source(
         )
     except ValueError as exc:
         return [], {"session": str(exc)}
+    if effective_launch_env is None and configured:
+        # Interpolation must never fall back to the runner's own environment: a
+        # variable the session's launch does not carry is unknown to it, and the
+        # runner's value could hold a credential the launch strips. Without the
+        # launch environment the whole listing declines.
+        return [], {"session": "launch environment of the session is unknown"}
     try:
         allow_entries, deny_entries = (
             _claude_mcp_admission(cwd, claude_launch_env, claude_selection)
@@ -318,7 +323,7 @@ def _needs_interactive_auth(
     if server.summary["harness"] != "codex" or "oauth" not in server.config:
         return False
     token_var = server.config.get("bearer_token_env_var")
-    values = launch_env if launch_env is not None else os.environ
+    values = launch_env if launch_env is not None else {}
     return not (isinstance(token_var, str) and values.get(token_var))
 
 

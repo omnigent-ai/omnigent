@@ -95,9 +95,11 @@ def _flag_values(args: Sequence[str], flag: str) -> list[str]:
     return values
 
 
-def _parse_launch_json(value: str, workspace: Path | None) -> dict[str, object] | None:
+def _parse_launch_json(value: str, launch_cwd: Path | None) -> dict[str, object] | None:
     """One ``--settings``/``--mcp-config`` value: inline JSON, or a small file.
 
+    A relative path resolves against ``launch_cwd`` — the CLI process's own working
+    directory, never the runner's, so the check reads the file the launch reads.
     ``None`` when the value is neither a readable object-shaped JSON nor a readable
     file, so the caller can decline rather than guess what the launch would load.
     """
@@ -106,8 +108,10 @@ def _parse_launch_json(value: str, workspace: Path | None) -> dict[str, object] 
     payload = value
     if not value.lstrip().startswith("{"):
         path = Path(value)
-        if not path.is_absolute() and workspace is not None:
-            path = workspace / path
+        if not path.is_absolute():
+            if launch_cwd is None:
+                return None
+            path = launch_cwd / path
         try:
             payload = _read_caller_settings(path, nofollow=True)
         except (OSError, ValueError):
@@ -217,32 +221,42 @@ def _claude_cli_context(pid: int) -> ClaudeSessionLaunch | None:
 
     # The Claude CLI's own argv carries every effective flag, whatever wrapper
     # chain started it; the same parsing as a direct launch reads it.
-    selection = _parse_launch_arguments(argv)
+    selection = _parse_launch_arguments(argv, cwd)
     if selection is None:
         return None
     return ClaudeSessionLaunch(env, cwd, selection=selection)
 
 
-def _parse_launch_arguments(argv: Sequence[str]) -> ClaudeLaunchSelection | None:
-    """The MCP selection a Claude argv spells, or ``None`` when it cannot be modeled."""
+def _parse_launch_arguments(
+    argv: Sequence[str], launch_cwd: Path | None
+) -> ClaudeLaunchSelection | None:
+    """The MCP selection a Claude argv spells, or ``None`` when it cannot be modeled.
+
+    ``launch_cwd`` is the CLI process's working directory: relative ``--settings``,
+    ``--mcp-config`` and ``--plugin-dir`` paths resolve against it, exactly where the
+    CLI itself resolves them.
+    """
     for token in argv:
         head, _separator, _value = token.partition("=")
         if head in _UNMODELED_MCP_ARGS:
             return None
     settings: list[Mapping[str, object]] = []
     for value in _flag_values(argv, "--settings"):
-        parsed = _parse_launch_json(value, None)
+        parsed = _parse_launch_json(value, launch_cwd)
         if parsed is None:
             return None
         settings.append(parsed)
     mcp_tables: list[Mapping[str, object]] = []
     for value in _flag_values(argv, "--mcp-config"):
-        parsed = _parse_launch_json(value, None)
+        parsed = _parse_launch_json(value, launch_cwd)
         if parsed is None:
             return None
         mcp_tables.append(parsed)
     strict = any(token == "--strict-mcp-config" for token in argv)
-    if any(_plugin_dir_defines_servers(value) for value in _flag_values(argv, "--plugin-dir")):
+    if any(
+        _plugin_dir_defines_servers(value, launch_cwd)
+        for value in _flag_values(argv, "--plugin-dir")
+    ):
         return None
     from omnigent.harnesses.claude_native.bridge import _claude_setting_sources
 
@@ -255,14 +269,22 @@ def _parse_launch_arguments(argv: Sequence[str]) -> ClaudeLaunchSelection | None
     )
 
 
-def _plugin_dir_defines_servers(directory: str) -> bool:
+def _plugin_dir_defines_servers(directory: str, launch_cwd: Path | None) -> bool:
     """Whether a plugin directory's own files define any MCP server.
 
     Skill-bundle directories carry skills and no servers, so their ``--plugin-dir``
-    is harmless; one that declares servers changes the session's fleet.
+    is harmless; one that declares servers changes the session's fleet. A relative
+    directory resolves against the CLI process's working directory.
     """
+    base = Path(directory)
+    if not base.is_absolute():
+        if launch_cwd is None:
+            # Without the CLI's directory the plugin files cannot be located, and
+            # they could define servers: answering "yes" makes the launch decline.
+            return True
+        base = launch_cwd / base
     for relpath in (".mcp.json", ".claude-plugin/plugin.json"):
-        path = Path(directory) / relpath
+        path = base / relpath
         if not path.exists():
             continue
         try:
@@ -294,64 +316,57 @@ class ClaudeSessionLaunch:
 
 async def _session_claude_launch(
     terminal_registry: Any,
-    resolve_session_spec: Callable[[str], Coroutine[Any, Any, AgentSpec | None]],
     harness: str | None,
     session_id: str,
     workspace: Path | None,
 ) -> ClaudeSessionLaunch:
-    """The Claude session's effective launch environment and directory.
+    """Resolve the live Claude launch context; decline when it cannot be reproduced.
 
-    A native session's terminal decides both: the registry holds the terminal the
-    session actually runs, the same resolver the launch uses turns it into the
-    environment Claude reads, and its ``env -C``/``--chdir`` override decides the
-    directory project configuration is read from. A session whose terminal is gone,
-    whose ``env`` wrapper cannot be modeled, or whose terminal runs under a sandbox
-    declines rather than fall back to ambient values. An SDK session runs the CLI as
-    the runner's own child, so the runner environment is its launch environment —
-    unless its spec suppresses settings sources, or its workspace is unknown.
+    The check must see exactly what the session's own CLI sees — its environment, its
+    working directory, its argv — or it declines: a session whose launch context
+    cannot be reproduced falls back to its normal poll.
     """
-    if harness not in ("claude-native", "claude-sdk"):
+    if harness == "claude-sdk":
+        # The SDK launcher runs the CLI as its own child, inside the OS sandbox and
+        # egress boundary it applies and with the sanitized environment it builds.
+        # The check does not reproduce that containment, so it declines rather
+        # than read configuration the session's launcher never sees.
+        return ClaudeSessionLaunch(
+            None, None, declined="sdk session containment is not reproduced"
+        )
+    if harness != "claude-native":
         return ClaudeSessionLaunch(None, None)
-    if harness == "claude-native":
-        # The launch's effective Claude process decides both: a native terminal may
-        # run the CLI through any wrapper chain, so the live process's own
-        # environment, directory and argv — read from procfs, never reconstructed —
-        # are the ones its MCP selection actually uses.
-        if workspace is None:
-            return ClaudeSessionLaunch(None, None, declined="unknown explicit workspace")
-        if terminal_registry is None:
-            return ClaudeSessionLaunch(None, None, declined="no terminal registry")
-        instance = terminal_registry.get(session_id, "claude", "main")
-        if instance is None:
-            return ClaudeSessionLaunch(None, None, declined="no live claude terminal")
-        if getattr(instance, "sandbox_policy", None) is not None:
-            # The terminal launcher wraps the CLI's whole process tree, MCP children
-            # included, in its sandbox; the check has no such boundary, so it declines.
-            return ClaudeSessionLaunch(None, None, declined="sandboxed terminal")
-        pane_pid = None
-        try:
-            pane_pid = instance.pane_pid_sync()
-        except Exception:  # noqa: BLE001 — a dead pane only declines the check
-            pane_pid = None
-        cli_pid = _claude_cli_pid(pane_pid, session_id)
-        if cli_pid is None:
-            # No single Claude CLI process carries this session's id: the pane is
-            # gone, the tree is unreadable, or more than one candidate matched.
-            return ClaudeSessionLaunch(None, None, declined="no single claude cli process")
-        launch = _claude_cli_context(cli_pid)
-        if launch is None:
-            return ClaudeSessionLaunch(None, None, declined="launch selects its own MCP servers")
-        if launch.cwd is None or launch.env is None:
-            return ClaudeSessionLaunch(None, None, declined="unreadable claude cli process")
-        return launch
-    spec = await resolve_session_spec(session_id)
-    if spec is None or not spec.loads_user_settings:
-        # ``skills: none`` launches with ``setting_sources=[]``: only managed
-        # (enterprise) servers load, which the inventory reads separately.
-        return ClaudeSessionLaunch(None, None, declined="settings sources suppressed")
+    # The launch's effective Claude process decides both: a native terminal may
+    # run the CLI through any wrapper chain, so the live process's own
+    # environment, directory and argv — read from procfs, never reconstructed —
+    # are the ones its MCP selection actually uses.
     if workspace is None:
         return ClaudeSessionLaunch(None, None, declined="unknown explicit workspace")
-    return ClaudeSessionLaunch(dict(os.environ), workspace)
+    if terminal_registry is None:
+        return ClaudeSessionLaunch(None, None, declined="no terminal registry")
+    instance = terminal_registry.get(session_id, "claude", "main")
+    if instance is None:
+        return ClaudeSessionLaunch(None, None, declined="no live claude terminal")
+    if getattr(instance, "sandbox_policy", None) is not None:
+        # The terminal launcher wraps the CLI's whole process tree, MCP children
+        # included, in its sandbox; the check has no such boundary, so it declines.
+        return ClaudeSessionLaunch(None, None, declined="sandboxed terminal")
+    pane_pid = None
+    try:
+        pane_pid = instance.pane_pid_sync()
+    except Exception:  # noqa: BLE001 — a dead pane only declines the check
+        pane_pid = None
+    cli_pid = _claude_cli_pid(pane_pid, session_id)
+    if cli_pid is None:
+        # No single Claude CLI process carries this session's id: the pane is
+        # gone, the tree is unreadable, or more than one candidate matched.
+        return ClaudeSessionLaunch(None, None, declined="no single claude cli process")
+    launch = _claude_cli_context(cli_pid)
+    if launch is None:
+        return ClaudeSessionLaunch(None, None, declined="launch selects its own MCP servers")
+    if launch.cwd is None or launch.env is None:
+        return ClaudeSessionLaunch(None, None, declined="unreadable claude cli process")
+    return launch
 
 
 def _session_codex_home(harness: str | None, session_id: str) -> Path | None:
@@ -394,7 +409,6 @@ async def _harness_mcp_execute(
         [str], Coroutine[Any, Any, Path | UnknownSessionWorkspace | None]
     ],
     terminal_registry: Any,
-    resolve_session_spec: Callable[[str], Coroutine[Any, Any, AgentSpec | None]],
 ) -> JSONResponse:
     """List or call the session's harness-configured MCP servers, for a check only.
 
@@ -444,9 +458,7 @@ async def _harness_mcp_execute(
     cwd = workspace
     codex_home = _session_codex_home(harness, session_id)
     claude_launch = (
-        await _session_claude_launch(
-            terminal_registry, resolve_session_spec, harness, session_id, cwd
-        )
+        await _session_claude_launch(terminal_registry, harness, session_id, cwd)
         if harness in ("claude-native", "claude-sdk")
         else ClaudeSessionLaunch(None, None)
     )
@@ -618,7 +630,6 @@ def register_mcp_routes(
                 _session_harness_name,
                 _session_explicit_workspace,
                 terminal_registry,
-                _resolve_session_agent_spec_or_none,
             )
 
         raw_operation = body.get("_omnigent_operation")

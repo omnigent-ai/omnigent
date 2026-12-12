@@ -110,7 +110,7 @@ def effective_mcp_config(
     kind = raw.get("type", "auto")
     if kind not in {"auto", "stdio", "http", "streamable-http", "sse"}:
         raise ValueError("unsupported transport")
-    cwd = Path(env.get("HOME") or os.environ.get("HOME") or ".")
+    cwd = Path(env.get("HOME") or ".")
     if harness == "codex" and "cwd" in raw:
         if not isinstance(raw["cwd"], str):
             raise ValueError("invalid working directory")
