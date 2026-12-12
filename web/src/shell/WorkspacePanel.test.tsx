@@ -1530,6 +1530,23 @@ describe('WorkspacePanel "+" new-tab menu', () => {
     expect(chromePane.props?.focusAddress).toBe(false);
   });
 
+  it("drops the address bar's focus when the session changes with the Chrome browser shown", async () => {
+    writeSessionWorkspaceState("conv_other", { chromeBrowserOpen: true });
+    const { rerender } = renderWorkspace({
+      showChromeBrowser: true,
+      rightRailTab: "chrome-browser",
+    });
+    await openNewChromeBrowser();
+    expect(chromePane.props?.focusAddress).toBe(true);
+
+    rerender({ conversationId: "conv_other" });
+    expect(chromePane.props?.conversationId).toBe("conv_other");
+    rerender({ conversationId: "conv_ws" });
+
+    expect(chromePane.props?.conversationId).toBe("conv_ws");
+    expect(chromePane.props?.focusAddress).toBe(false);
+  });
+
   it("closes the Chrome browser's restored tab", async () => {
     writeSessionWorkspaceState("conv_ws", { chromeBrowserOpen: true });
     const { onRightRailTabChange } = renderWorkspace({

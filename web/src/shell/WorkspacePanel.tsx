@@ -1434,12 +1434,16 @@ function WorkspacePanelImpl({
   // The session whose Chrome browser takes the cursor in its address bar once, if its tab is new.
   const [chromeAddressFocus, setChromeAddressFocus] = useState<string | null>(null);
   const clearChromeAddressFocus = useCallback(() => setChromeAddressFocus(null), []);
-  // Leaving before its page showed drops the ask, so a later visit leaves focus where it is.
-  const chromeShownRef = useRef(chromeBrowserSelected);
+  // Leaving it, or the session, before its page showed drops the ask, so a later visit leaves
+  // focus where it is.
+  const chromeShownRef = useRef({ selected: chromeBrowserSelected, conversationId });
   useEffect(() => {
-    if (chromeShownRef.current && !chromeBrowserSelected) setChromeAddressFocus(null);
-    chromeShownRef.current = chromeBrowserSelected;
-  }, [chromeBrowserSelected]);
+    const shown = chromeShownRef.current;
+    if (shown.conversationId !== conversationId || (shown.selected && !chromeBrowserSelected)) {
+      setChromeAddressFocus(null);
+    }
+    chromeShownRef.current = { selected: chromeBrowserSelected, conversationId };
+  }, [chromeBrowserSelected, conversationId]);
   // A new Chrome tab, as Open new and ⌘T make one, shown in the rail until the host opens it.
   // Opening the Chrome browser while it isn't in the rail shows what the session already
   // has, or the host's own blank tab.

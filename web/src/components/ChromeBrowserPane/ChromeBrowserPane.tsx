@@ -243,7 +243,7 @@ function focusAfterMenu(focus: () => void): void {
     focus();
     return;
   }
-  // Menus are portaled to the body, so their closing shows as its children changing.
+  // Menus portal into the body or an app root inside it, so watch the whole tree, briefly.
   const observer = new MutationObserver(() => {
     if (menu.isConnected) return;
     stop();
@@ -254,7 +254,7 @@ function focusAfterMenu(focus: () => void): void {
     observer.disconnect();
     clearTimeout(timer);
   }
-  observer.observe(document.body, { childList: true });
+  observer.observe(document.body, { childList: true, subtree: true });
 }
 
 const TOOLBAR_BUTTON =

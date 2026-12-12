@@ -2093,16 +2093,17 @@ describe("ChromeBrowserPane on a new tab", () => {
   const startScreen = () => screen.queryByTestId("chrome-browser-start-screen");
   const addressBar = () => screen.getByRole("textbox", { name: "Address bar" });
 
-  async function goLiveOnBlank(readOnly = false) {
+  async function goLiveOnBlank(readOnly = false, state = BLANK) {
     await act(async () => {
       socket().receiveJson({ type: "ready", read_only: readOnly });
-      socket().receiveJson(BLANK);
+      socket().receiveJson(state);
     });
   }
 
   it("shows a start screen over Chrome's empty page until a page loads", async () => {
     render(<ChromeBrowserPane conversationId="conv_1" />);
-    await goLiveOnBlank();
+    // Chrome may not have titled the new tab yet.
+    await goLiveOnBlank(false, { ...BLANK, title: "" });
 
     expect(startScreen()).toHaveTextContent("Chrome browser");
     expect(startScreen()).toHaveTextContent("Enter a URL above to open a page.");
@@ -2116,31 +2117,11 @@ describe("ChromeBrowserPane on a new tab", () => {
     expect(startScreen()).toBeNull();
   });
 
-  it("shows no start screen over a page", async () => {
-    render(<ChromeBrowserPane conversationId="conv_1" />);
-    await goLive();
-
-    expect(startScreen()).toBeNull();
-  });
-
   it("shows a page written into a blank popup, which has a title of its own", async () => {
     render(<ChromeBrowserPane conversationId="conv_1" />);
-    await act(async () => {
-      socket().receiveJson({ type: "ready", read_only: false });
-      socket().receiveJson({ ...BLANK, title: "Your receipt" });
-    });
+    await goLiveOnBlank(false, { ...BLANK, title: "Your receipt" });
 
     expect(startScreen()).toBeNull();
-  });
-
-  it("shows the start screen on a new tab Chrome hasn't titled yet", async () => {
-    render(<ChromeBrowserPane conversationId="conv_1" />);
-    await act(async () => {
-      socket().receiveJson({ type: "ready", read_only: false });
-      socket().receiveJson({ ...BLANK, title: "" });
-    });
-
-    expect(startScreen()).not.toBeNull();
   });
 
   it("offers the agent where agents' browser tools drive this Chrome", async () => {
@@ -2346,11 +2327,14 @@ describe("ChromeBrowserPane with Chrome tabs in the workspace rail", () => {
   it("puts the cursor in the address bar once the menu that opened a new tab closes", async () => {
     renderWithRail();
     await connect();
-    // The rail's Open new menu holds focus until it closes, then lets it fall to the page.
+    // The rail's Open new menu holds focus until it closes, then lets it fall to the page. An
+    // embedding app may portal it into its own root rather than the body.
+    const appRoot = document.createElement("div");
     const menu = document.createElement("div");
     menu.setAttribute("role", "menu");
     menu.tabIndex = -1;
-    document.body.append(menu);
+    appRoot.append(menu);
+    document.body.append(appRoot);
     menu.focus();
 
     act(() => queueChromeBrowserNewTab("conv_1", undefined, "r1"));
@@ -2362,6 +2346,7 @@ describe("ChromeBrowserPane with Chrome tabs in the workspace rail", () => {
 
     expect(address).toHaveFocus();
     expect(address).toHaveValue("");
+    appRoot.remove();
   });
 
   it("opens a queued new tab once live, and passes on the host's answer", async () => {
