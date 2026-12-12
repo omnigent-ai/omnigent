@@ -964,3 +964,24 @@ def test_tasks_of_one_owner_read_a_sessions_grant_once_per_event(
     # The next event reads it again: the answer is kept only within one event.
     _notify("turn.completed", conv.id, occurrence="r2")
     assert reads == [(ALICE, conv.id)] * 2
+
+
+def test_configuring_triggers_while_off_makes_no_worker(db_uri: str) -> None:
+    stores = _Stores(db_uri)
+    enabled = False
+    session_triggers.configure(
+        stores.tasks, stores.conversations, stores.permissions, is_enabled=lambda: enabled
+    )
+    try:
+        conv = stores.session()
+        assert session_triggers.notify("turn.completed", conv.id, occurrence="r1") is None
+        assert session_triggers._executor is None
+        # Turned on live, the first event makes the worker.
+        enabled = True
+        future = session_triggers.notify("turn.completed", conv.id, occurrence="r2")
+        assert future is not None
+        future.result(timeout=10)
+        assert session_triggers._executor is not None
+    finally:
+        session_triggers.configure(None)
+    assert session_triggers._executor is None
