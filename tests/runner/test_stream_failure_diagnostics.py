@@ -613,7 +613,14 @@ async def test_session_killed_outside_omnigent_names_that_cause() -> None:
     app = _make_app(cause="unused")
     publish = app.state.session_resource_registry._terminal_exit_publisher
     try:
-        publish(_required_terminal_exit(session_was_idle=False, closed_outside_omnigent=True))
+        publish(
+            replace(
+                _required_terminal_exit(session_was_idle=False, closed_outside_omnigent=True),
+                exit_status=-15,
+                terminal_instance_id="b" * 32,
+                lifecycle_context={"terminal_launch_id": "c" * 32},
+            )
+        )
         statuses = _failed_statuses(_CONV_ID)
     finally:
         _session_event_queues_ref.pop(_CONV_ID, None)
@@ -623,12 +630,27 @@ async def test_session_killed_outside_omnigent_names_that_cause() -> None:
     assert error["code"] == "required_terminal_exited"
     assert error["title"] == TERMINAL_CLOSED_OUTSIDE_OMNIGENT.title
     assert error["message"].startswith(TERMINAL_CLOSED_OUTSIDE_OMNIGENT.title)
+    assert (
+        statuses[0]["failure_context"]
+        == error["failure_context"]
+        == {
+            "terminal_failure_context_version": 1,
+            "terminal_failure_provenance": "required_terminal_exit_event",
+            "terminal_failure_raw_exit_status": -15,
+            "terminal_failure_instance_id": "b" * 32,
+            "terminal_failure_launch_id": "c" * 32,
+        }
+    )
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("session_was_idle", [False, True])
+@pytest.mark.parametrize("context_available", [False, True])
 async def test_stream_drop_after_required_terminal_exit_reports_the_exit(
-    session_was_idle: bool, caplog: pytest.LogCaptureFixture
+    session_was_idle: bool,
+    context_available: bool,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A drop caused by the runner's own harness release names the terminal exit.
 
@@ -642,12 +664,25 @@ async def test_stream_drop_after_required_terminal_exit_reports_the_exit(
     """
     from omnigent.runner.app import _session_event_queues_ref
 
+    if not context_available:
+
+        def unavailable(value: object) -> dict[str, object]:
+            raise ValueError("diagnostic-only failure")
+
+        monkeypatch.setattr("omnigent.runner.app.terminal_failure_context", unavailable)
     # Earlier tests in this module publish to the same conversation's queue.
     _session_event_queues_ref.pop(_CONV_ID, None)
     publish: dict[str, Callable[[TerminalExitEvent], None]] = {}
     app = _make_app(
         cause="ReadError(ClosedResourceError())",
-        before_drop=lambda: publish["exit"](_required_terminal_exit(session_was_idle)),
+        before_drop=lambda: publish["exit"](
+            replace(
+                _required_terminal_exit(session_was_idle),
+                exit_status=129,
+                terminal_instance_id="b" * 32,
+                lifecycle_context={"terminal_launch_id": "c" * 32},
+            )
+        ),
     )
     publish["exit"] = app.state.session_resource_registry._terminal_exit_publisher
     try:
@@ -663,6 +698,20 @@ async def test_stream_drop_after_required_terminal_exit_reports_the_exit(
     assert "Harness stream connection error" not in message, message
     assert statuses, "the turn must still surface as failed"
     assert {s["error"]["code"] for s in statuses} == {"required_terminal_exited"}, statuses
+    context = {
+        "terminal_failure_context_version": 1,
+        "terminal_failure_provenance": "required_terminal_exit_event",
+        "terminal_failure_raw_exit_status": 129,
+        "terminal_failure_instance_id": "b" * 32,
+        "terminal_failure_launch_id": "c" * 32,
+    }
+    if context_available:
+        assert failed["error"]["failure_context"] == context
+        assert all(status["failure_context"] == context for status in statuses)
+    else:
+        assert "failure_context" not in failed["error"]
+        assert all("failure_context" not in status for status in statuses)
+    assert any(status.get("response_id") == "resp_drop" for status in statuses)
     assert [
         r for r in caplog.records if getattr(r, "event_name", None) == "harness_stream_failed"
     ] == []
