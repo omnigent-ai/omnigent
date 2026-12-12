@@ -1,5 +1,6 @@
 """The dogfood script keeps a host on the latest main without touching other checkouts."""
 
+import contextlib
 import importlib.util
 import json
 import os
@@ -1018,3 +1019,48 @@ def test_a_link_flip_that_fails_after_the_stop_still_starts_the_old_host(
 )
 def test_only_remotes_that_carry_a_secret_count_as_credentials(remote, refused) -> None:
     assert dogfood.remote_has_credentials(remote) is refused
+
+
+class FullDiskLog:
+    """A log that stops accepting writes once the disk fills up."""
+
+    def __init__(self, full: Callable[[], bool]) -> None:
+        self.full = full
+
+    def write(self, text: str) -> int:
+        if self.full():
+            raise OSError(28, "No space left on device")
+        return len(text)
+
+    def flush(self) -> None:
+        if self.full():
+            raise OSError(28, "No space left on device")
+
+
+def test_a_full_disk_during_the_switch_still_leaves_a_host_running(
+    system, tmp_path, monkeypatch
+) -> None:
+    install(system, tmp_path, "z")
+    install(system, tmp_path, "a")
+    system.events.clear()
+    # The disk fills up once the old host has stopped: the `current` rename, the log and
+    # state.json all live in the dogfood home.
+    disk_full = lambda: bool(system.events)  # noqa: E731
+    real_replace = dogfood.os.replace
+
+    def replace(source, target) -> None:
+        if disk_full():
+            raise OSError(28, "No space left on device")
+        real_replace(source, target)
+
+    monkeypatch.setattr(dogfood.os, "replace", replace)
+    system.latest = "b" * 40
+    environ = dogfood.detach_environment(system.config, environ_for(tmp_path))
+
+    with contextlib.suppress(OSError):
+        dogfood.do_update(
+            system.config, dogfood.Runner(FullDiskLog(disk_full)), environ, force=False
+        )
+
+    assert links(system.config) == ("a", "z")
+    assert system.host_pid is not None and system.host_release == "a" * 12

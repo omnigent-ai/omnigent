@@ -426,10 +426,15 @@ class Runner:
     def __init__(self, log: TextIO) -> None:
         self.log = log
 
+    def _write(self, text: str) -> None:
+        # A full disk must not stop a rollback halfway: the log is only a diagnostic.
+        with contextlib.suppress(OSError):
+            self.log.write(text)
+            self.log.flush()
+
     def say(self, message: str) -> None:
         stamp = datetime.datetime.now(datetime.UTC).strftime("%H:%M:%S")
-        self.log.write(f"[{stamp}] {redact(message)}\n")
-        self.log.flush()
+        self._write(f"[{stamp}] {redact(message)}\n")
 
     def run(
         self,
@@ -457,8 +462,7 @@ class Runner:
         # Child diagnostics can carry index or remote URLs with credentials; the log never does.
         logged = result.stderr if capture else result.stdout
         if logged:
-            self.log.write(redact(logged))
-            self.log.flush()
+            self._write(redact(logged))
         if check and result.returncode != 0:
             raise DogfoodError(f"`{redact(shlex.join(argv))}` exited with {result.returncode}")
         return result
@@ -698,6 +702,7 @@ def restore(
     links: tuple[Path, Path | None],
     *,
     old_pid: object,
+    start: Callable[[], None],
 ) -> bool:
     """Put the links back and start the installed unit; it always ends in a start attempt.
 
@@ -710,13 +715,13 @@ def restore(
         try:
             host_service(runner, "stop")
         except SWITCH_ERRORS as exc:
-            runner.say(f"stopping the host failed: {exc!r}")
+            runner.say(f"stopping the host failed; the failed release may still run: {exc!r}")
     try:
         switch_links(config, *links)
     except OSError as exc:
         runner.say(f"putting the links back failed: {exc!r}")
     try:
-        host_service(runner, "start")
+        start()
         healthy = wait_for_health(config, runner, environ, old_pid)
     except Exception as exc:  # noqa: BLE001 - report it as a failed rollback
         runner.say(f"starting the host failed: {exc!r}")
@@ -766,16 +771,24 @@ def switch_to(
     options = {"regenerate": regenerate}
 
     def roll_back(old: Path, recorded: str) -> str:
-        # Recorded first, and stop signals are held off, before the rollback's first step.
-        on_rollback(recorded)
-        runner.say(f"rolling back to {old.name}")
+        start_attempted = False
+
+        def start_host() -> None:
+            nonlocal start_attempted
+            start_attempted = True
+            host_service(runner, "start")
+
         try:
+            # Recorded first, and stop signals are held off, before the rollback's first step.
+            on_rollback(recorded)
+            runner.say(f"rolling back to {old.name}")
             try:
                 # Probe with the old release: the failed one's interpreter may be what broke.
                 failed_pid = host_pid(host_status(config, runner, environ, old))
             except SWITCH_ERRORS:
                 failed_pid = None
-            if restore(config, runner, environ, (old, old_previous), old_pid=failed_pid):
+            back = (old, old_previous)
+            if restore(config, runner, environ, back, old_pid=failed_pid, start=start_host):
                 return "rolled back"
         except BaseException as exc:
             # A second Ctrl-C: at least leave the links on the release that was running.
@@ -783,6 +796,11 @@ def switch_to(
                 switch_links(config, old, old_previous)
             exc.dogfood_outcome = "rollback interrupted; the host may be down"  # type: ignore[attr-defined]
             raise
+        finally:
+            # Whatever went wrong above, never leave the host stopped (start is idempotent).
+            if not start_attempted:
+                with contextlib.suppress(Exception):
+                    host_service(runner, "start")
         runner.say(f"rolling back to {old.name} failed too; the host may be down")
         return "rollback failed"
 
@@ -813,12 +831,14 @@ def record_interruption(config: Config, key: str) -> Iterator[Callable[[], None]
     """
 
     def rolling_back(result: str) -> None:
-        # If the rollback is killed too, status still says what was going on.
-        write_state(config, **{key: {"since": now_iso(), "result": result}})
         # systemd sends SIGTERM to the whole unit again; finish the rollback it started.
         # The unit's TimeoutStopSec bounds it.
         if signal.getsignal(signal.SIGTERM) is raise_on_sigterm:
             signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        # If the rollback is killed too, status still says what was going on. A full disk
+        # must not keep the rollback from running, so this is best-effort.
+        with contextlib.suppress(OSError):
+            write_state(config, **{key: {"since": now_iso(), "result": result}})
 
     try:
         yield rolling_back
