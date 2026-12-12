@@ -42,6 +42,8 @@ class _QueuedEvents:
     result: asyncio.Future[EventAckFrame]
     lock: asyncio.Lock
     applied: int = 0
+    # Batch id and encoded frame from the admission size check, sent on the first attempt only.
+    first_frame: tuple[str, str] | None = None
 
 
 class RunnerEventDispatcher:
@@ -145,8 +147,17 @@ class RunnerEventDispatcher:
         if future is not None and not future.done():
             future.set_result(ack)
 
-    async def submit(self, session_id: str, events: list[dict[str, Any]]) -> EventAckFrame:
-        """Backpressure the producer until its ordered batch is acknowledged."""
+    async def submit(
+        self,
+        session_id: str,
+        events: list[dict[str, Any]],
+        first_frame: tuple[str, str] | None = None,
+    ) -> EventAckFrame:
+        """Backpressure the producer until its ordered batch is acknowledged.
+
+        :param first_frame: ``(batch_id, encoded frame)`` already built for ``events``,
+            sent on the first attempt instead of encoding the batch again.
+        """
         if not self._workers:
             self._workers = [
                 asyncio.create_task(self._worker(), name=f"runner-event-worker-{i}")
@@ -164,7 +175,9 @@ class RunnerEventDispatcher:
             owns_lock = True
             await self._capacity.acquire()
             owns_capacity = True
-            self._queue.put_nowait(_QueuedEvents(session_id, events, result, lock))
+            self._queue.put_nowait(
+                _QueuedEvents(session_id, events, result, lock, first_frame=first_frame)
+            )
             owns_lock = False
             owns_capacity = False
             return await result
@@ -185,8 +198,9 @@ class RunnerEventDispatcher:
             try:
                 if result.cancelled():
                     continue
+                first_frame, batch.first_frame = batch.first_frame, None
                 delivery = asyncio.create_task(
-                    self._deliver(batch.session_id, batch.events[batch.applied :])
+                    self._deliver(batch.session_id, batch.events[batch.applied :], first_frame)
                 )
 
                 def stop_abandoned(
@@ -228,7 +242,12 @@ class RunnerEventDispatcher:
                     self._capacity.release()
                 self._queue.task_done()
 
-    async def _deliver(self, session_id: str, events: list[dict[str, Any]]) -> EventAckFrame:
+    async def _deliver(
+        self,
+        session_id: str,
+        events: list[dict[str, Any]],
+        first_frame: tuple[str, str] | None = None,
+    ) -> EventAckFrame:
         preview = all(event["type"] == "external_output_text_delta" for event in events)
         while True:
             if not await self._mode(initial_fallback=False, preview=preview):
@@ -236,11 +255,17 @@ class RunnerEventDispatcher:
             send = self._send
             if send is None:
                 continue
-            batch_id = uuid.uuid4().hex
+            # A retry gets a new id, so a late ACK for the abandoned attempt matches nothing.
+            if first_frame is None:
+                batch_id = uuid.uuid4().hex
+                frame_text = encode_frame(EventBatchFrame(batch_id, session_id, events))
+            else:
+                batch_id, frame_text = first_frame
+                first_frame = None
             future: asyncio.Future[EventAckFrame] = asyncio.get_running_loop().create_future()
             self._pending[batch_id] = future
             try:
-                await send(encode_frame(EventBatchFrame(batch_id, session_id, events)))
+                await send(frame_text)
                 ack = await asyncio.wait_for(future, timeout=30.0)
             except (ConnectionError, ConnectionClosed, OSError, TimeoutError):
                 # An ACK can disappear after the server committed the item.
@@ -302,22 +327,21 @@ class TunnelEventClient(httpx.AsyncClient):
         # acknowledgement; even a one-entry array needs a list response.
         session_id = unquote(match.group(1))
         if (
-            (
-                isinstance(value, list)
-                and any(event.get("type") == "external_conversation_item" for event in events)
-            )
-            or len(events) > _MAX_EVENTS
-            # The dispatcher assigns a 32-character UUID; both IDs count toward
-            # the server's wire limit, even when the event payload alone fits.
-            or len(encode_frame(EventBatchFrame("0" * 32, session_id, events)).encode("utf-8"))
-            > _MAX_BATCH_BYTES
-        ):
+            isinstance(value, list)
+            and any(event.get("type") == "external_conversation_item" for event in events)
+        ) or len(events) > _MAX_EVENTS:
+            return await super().post(*args, **kwargs)
+        # The frame is encoded once here, with the id it is sent under; the envelope id
+        # counts toward the server's wire limit, even when the event payload alone fits.
+        batch_id = uuid.uuid4().hex
+        frame_text = encode_frame(EventBatchFrame(batch_id, session_id, events))
+        if len(frame_text.encode("utf-8")) > _MAX_BATCH_BYTES:
             return await super().post(*args, **kwargs)
         if not await self._event_dispatcher.wait_for_first_ready():
             return await super().post(*args, **kwargs)
         request = self.build_request("POST", url)
         try:
-            submit = self._event_dispatcher.submit(session_id, events)
+            submit = self._event_dispatcher.submit(session_id, events, (batch_id, frame_text))
             if all(event["type"] == "external_output_text_delta" for event in events):
                 ack = await asyncio.wait_for(submit, timeout=2.0)
             else:

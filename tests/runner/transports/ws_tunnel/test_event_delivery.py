@@ -178,6 +178,28 @@ async def test_lost_ack_replays_after_tunnel_reconnect() -> None:
     assert not dispatcher.has_pending
 
 
+async def test_retry_after_retryable_ack_sends_a_new_batch_id() -> None:
+    dispatcher = RunnerEventDispatcher()
+    http_posts: list[object] = []
+    frame_ids: list[str] = []
+
+    async def send(text: str) -> None:
+        frame = decode_frame(text)
+        assert isinstance(frame, EventBatchFrame)
+        frame_ids.append(frame.id)
+        if len(frame_ids) == 1:
+            dispatcher.acknowledge(EventAckFrame(frame.id, 0, "busy", retryable=True))
+        else:
+            dispatcher.acknowledge(EventAckFrame(frame.id, len(frame.events)))
+
+    dispatcher.ready(send)
+    async with _client(dispatcher, http_posts) as client:
+        response = await asyncio.wait_for(client.post(_URL, json=_ITEM), timeout=5)
+    assert response.status_code == 202
+    assert len(frame_ids) == 2 and frame_ids[0] != frame_ids[1]
+    assert http_posts == []
+
+
 async def test_stalled_session_leaves_a_worker_for_other_sessions() -> None:
     dispatcher = RunnerEventDispatcher()
     started = asyncio.Event()
