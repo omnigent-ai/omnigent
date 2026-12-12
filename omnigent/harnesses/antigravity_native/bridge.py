@@ -1268,11 +1268,15 @@ _TMUX_READY_TIMEOUT_S = 30.0
 # Poll cadence for the readiness / paste-commit / submit-verify loops.
 _TMUX_POLL_INTERVAL_S = 0.2
 # How long to wait for the pasted draft to render in the input box before Enter.
-_PASTE_COMMIT_TIMEOUT_S = 5.0
+# Generous on purpose: agy can repaint slowly under high CPU load, and a paste
+# that is merely late must not be reported as lost. The wait ends the moment
+# the draft shows, so a healthy paste never pays for the headroom.
+_PASTE_COMMIT_TIMEOUT_S = 20.0
 # Settle pause after the draft renders, before the submit Enter.
 _PASTE_SETTLE_S = 0.2
-# How long one submit Enter is given to start a turn before it is re-sent.
-_SUBMIT_VERIFY_TIMEOUT_S = 5.0
+# How long one submit Enter is given to take effect before it is re-sent. Long
+# enough that a slow repaint is not mistaken for a swallowed Enter.
+_SUBMIT_VERIFY_TIMEOUT_S = 10.0
 # Re-send budget for a submit Enter that the TUI folded into the paste burst.
 _MAX_SUBMIT_ATTEMPTS = 3
 # Named tmux buffer used to stream the paste (avoids the ~16KB send-keys argv cap).
@@ -1283,6 +1287,29 @@ _AGY_IDLE_MARKER = "? for shortcuts"
 # a mid-turn steer; submission itself is verified by draft disappearance, NOT by
 # this marker (footer text can change across agy builds or be truncated).
 _AGY_ACTIVE_MARKER = "esc to cancel"
+# agy's other busy signals. The footer alone is not a reliable busy signal:
+# while agy runs a tool or holds queued messages it swaps ``esc to cancel`` for
+# a transient status (``Press up to edit queued messages``), and a narrow pane
+# can truncate it:
+#   * a running turn/tool shows a spinner status row (braille glyph + text, e.g.
+#     ``Running command...``, ``Generating...``, ``Working...``, ``Loading...``);
+#   * a message sent while busy shows a queued row ``▸ <text>`` followed by
+#     ``  ⎿  Sending to agent...`` and the footer ``Press up to edit queued messages``.
+_AGY_QUEUED_HINT_MARKER = "Press up to edit queued messages"
+_AGY_QUEUE_ROW_MARKER = "Sending to agent"
+_AGY_SPINNER_ROW_RE = re.compile(r"^\s*[\u2800-\u28ff]\s+\S", re.MULTILINE)
+# Busy markers are only trusted in agy's live status area: the footer and rows
+# below the composer, plus the few rows directly above the composer's top rule
+# (where the spinner and queued rows are drawn). Transcript text never counts.
+_AGY_STATUS_ROWS_ABOVE_COMPOSER = 5
+# Upper bound on clear rounds (one per draft line) so a huge draft cannot send an
+# unbounded key burst.
+_CLEAR_DRAFT_MAX_ROUNDS = 200
+# Pre-paste stuck-draft drain: if a previous failure left a multi-line draft in
+# the composer that survived the initial single-line ``C-a C-k``, drain it in
+# bounded batches before pasting the new message.
+_PRE_PASTE_CLEAR_BATCH_LINES = 24
+_PRE_PASTE_CLEAR_MAX_BATCHES = 6
 # agy collapses a paste carrying many line breaks into a single placeholder row
 # (``[Pasted text #1 +17 lines]``) instead of echoing the text into the composer.
 # The threshold is line-count based — ~13+ line breaks; total length does not
@@ -1301,6 +1328,12 @@ _AGY_SCROLL_INDICATOR_RE = re.compile(r"^[> ]*[↑↓]\s*\d+\s+more\s+lines", re
 # there every time, so the turn must be re-delivered or it is silently lost.
 # Matched case-insensitively against the pane.
 _AGY_VERIFYING_MARKER = "verifying your account eligibility"
+# agy's notice when the Google account's usage window is exhausted. A submit then
+# fails and the draft can stay in the composer; name the cause in delivery errors.
+_AGY_QUOTA_MARKERS = (
+    "individual quota reached",
+    "upgrade your subscription to increase your limits",
+)
 # How long after a submit to watch for a running turn before reading the pane for
 # the verification notice. Both signals render effectively immediately (measured
 # against agy 1.1.8), so this only bounds the fail-open path.
@@ -1579,6 +1612,51 @@ def _format_pane_debug_tail(pane: str) -> str:
     return _redact_pane_secrets(tail) or "<empty pane>"
 
 
+def _agy_is_task_panel_lines(lines: list[str]) -> bool:
+    """Whether *lines* represent agy's background task panel (``● [HH:MM:SS] ...``)."""
+    non_empty = [line.strip() for line in lines if line.strip()]
+    return bool(non_empty) and all(line.startswith("●") for line in non_empty)
+
+
+def _agy_composer_bounds(pane: str) -> tuple[int | None, int] | None:
+    """
+    Return ``(top_rule, bottom_rule)`` line indexes of agy's composer, or ``None``.
+
+    Normally the composer is the lowest rule pair whose content carries the
+    ``>`` prompt glyph or a collapsed paste placeholder. When a pasted
+    multi-line/wrapped draft overflows a short tmux pane (e.g. 24 rows) and
+    scrolls the top rule and ``>`` prompt off the top of the viewport, only the
+    bottom rule (plus an optional ``●`` background-task panel and footer)
+    remains visible; in that case ``top_rule`` is ``None`` and ``bottom_rule``
+    is the composer's bottom separator. ``None`` means the pane shows no
+    composer (modal, startup, or non-agy text).
+    """
+    lines = pane.splitlines()
+    rules = [index for index, line in enumerate(lines) if _agy_separator_line(line)]
+    for k in range(len(rules) - 2, -1, -1):
+        candidate = lines[rules[k] + 1 : rules[k + 1]]
+        first = next((ln.strip() for ln in candidate if ln.strip()), "")
+        if first.startswith(">") or any(_AGY_PASTE_PLACEHOLDER_RE.search(ln) for ln in candidate):
+            return rules[k], rules[k + 1]
+    if not rules:
+        return None
+    footer_lines = [ln.strip() for ln in lines[rules[-1] + 1 :] if ln.strip()]
+    if len(footer_lines) > 3 or any(ln.startswith(">") for ln in footer_lines):
+        return None
+    if len(rules) >= 2 and _agy_is_task_panel_lines(lines[rules[-2] + 1 : rules[-1]]):
+        bottom = rules[-2]
+    elif len(rules) == 1:
+        bottom = rules[0]
+    else:
+        return None
+    above_non_empty = [ln.strip() for ln in lines[:bottom] if ln.strip()]
+    if not above_non_empty:
+        return None
+    if len(above_non_empty) >= 4 or above_non_empty[0].startswith(">"):
+        return None, bottom
+    return None
+
+
 def _agy_input_region(pane: str) -> str:
     """
     Return agy's live bottom composer region, excluding transcript history.
@@ -1586,26 +1664,39 @@ def _agy_input_region(pane: str) -> str:
     agy renders the editable composer between horizontal separator lines. After
     a successful submit, the submitted prompt remains in transcript history
     above a fresh empty composer, so checking the full pane would falsely think
-    the draft is still present. Scans candidate separator sections from the bottom
-    up looking for the active prompt box (> ...), properly skipping any background
-    task or subagent status widgets below it.
+    the draft is still present. Scoping to the composer bounds (including when a
+    tall multi-line draft scrolls the top separator off a 24-row pane, or when a
+    background task panel sits below the composer) isolates the editable input
+    box, mirroring Kiro's input-region guard.
     """
     lines = pane.splitlines()
+    bounds = _agy_composer_bounds(pane)
+    if bounds is not None:
+        top, bottom = bounds
+        start = 0 if top is None else top + 1
+        return "\n".join(lines[start:bottom])
     separator_indexes = [index for index, line in enumerate(lines) if _agy_separator_line(line)]
     if len(separator_indexes) >= 2:
-        for index in range(len(separator_indexes) - 2, -1, -1):
-            start = separator_indexes[index] + 1
-            end = separator_indexes[index + 1]
-            candidate = lines[start:end]
-            if any(
-                line.strip().startswith(">") or _AGY_PASTE_PLACEHOLDER_RE.search(line)
-                for line in candidate
-            ):
-                return "\n".join(candidate)
         start = separator_indexes[-2] + 1
         end = separator_indexes[-1]
         return "\n".join(lines[start:end])
     return "\n".join(lines[-8:])
+
+
+def _agy_quota_note(pane: str) -> str:
+    """Return a delivery-error prefix when agy's quota notice sits right above the composer."""
+    lines = pane.splitlines()
+    bounds = _agy_composer_bounds(pane)
+    if bounds is not None:
+        if bounds[0] is None:
+            return ""
+        above = [line.strip() for line in lines[: bounds[0]] if line.strip()]
+    else:
+        above = [line.strip() for line in lines if line.strip()]
+    recent = " ".join(above[-6:]).lower()
+    if not any(marker in recent for marker in _AGY_QUOTA_MARKERS):
+        return ""
+    return 'agy reports the Gemini quota is exhausted ("Individual quota reached"); '
 
 
 def _agy_separator_line(line: str) -> bool:
@@ -1637,9 +1728,12 @@ def _needle_matches_candidates(needle: str, candidates: list[str]) -> bool:
             return True
     joined_space = _collapse_ws(" ".join(candidates))
     joined_bare = _collapse_ws("".join(candidates))
-    return bool(joined_space and collapsed in joined_space) or bool(
-        joined_bare and collapsed in joined_bare
-    )
+    if (joined_space and collapsed in joined_space) or (joined_bare and collapsed in joined_bare):
+        return True
+    # An unbroken token (URL, path, id) can wrap mid-word across rows alongside
+    # other wrapped words; match spaceless for sufficiently long needles.
+    compact_needle = "".join(collapsed.split())
+    return len(compact_needle) >= 8 and compact_needle in "".join(joined_space.split())
 
 
 def _draft_in_input_region(
@@ -1692,10 +1786,174 @@ def _agy_draft_candidate_lines(region: str) -> list[str]:
             continue
         if _AGY_IDLE_MARKER in line or _AGY_ACTIVE_MARKER in line:
             continue
+        if _AGY_QUEUED_HINT_MARKER in line or _AGY_SPINNER_ROW_RE.match(line):
+            continue
         if "Generating" in line:
             continue
         candidates.append(line)
     return candidates
+
+
+def _baseline_matches_content(baseline_region: str, needles: list[str]) -> bool:
+    """Return whether a stuck draft already in *baseline_region* matches *needles*."""
+    candidates = _agy_draft_candidate_lines(baseline_region)
+    if not candidates or not needles:
+        return False
+    return _needle_matches_candidates(needles[0], candidates) and _needle_matches_candidates(
+        needles[-1], candidates
+    )
+
+
+def _agy_pane_busy(pane: str) -> bool:
+    """
+    Whether agy is mid-turn: running a turn/tool or holding queued messages.
+
+    ``esc to cancel`` alone is not enough: while a tool runs or messages are queued
+    agy replaces it with a transient footer, and a narrow pane truncates it. Busy
+    is read ONLY from agy's live status area and only when a composer is present
+    (a pane without one is not an agy input screen, so nothing in it is a status):
+
+    * below the composer's bottom rule (task rows, footer): ``esc to cancel`` or
+      ``Press up to edit queued messages``;
+    * in the few rows directly above the composer's top rule (when visible): a
+      spinner row (``⣽  Running command...``) or a ``⎿  Sending to agent...``
+      queued row.
+
+    Transcript text that merely mentions these phrases is not a status.
+
+    :param pane: Captured pane text.
+    :returns: ``True`` when agy is (or just was) mid-turn.
+    """
+    bounds = _agy_composer_bounds(pane)
+    if bounds is None:
+        return False
+    top, bottom = bounds
+    lines = pane.splitlines()
+    below = "\n".join(lines[bottom + 1 :])
+    if _AGY_ACTIVE_MARKER in below or _AGY_QUEUED_HINT_MARKER in below:
+        return True
+    if top is None:
+        # Top rule scrolled off: rows above ``bottom`` are draft text, not
+        # live status rows above the composer.
+        return False
+    above = [line for line in lines[:top] if line.strip()][-_AGY_STATUS_ROWS_ABOVE_COMPOSER:]
+    for line in above:
+        stripped = line.strip()
+        if _AGY_SPINNER_ROW_RE.match(line):
+            return True
+        if stripped.startswith("⎿") and _AGY_QUEUE_ROW_MARKER in stripped:
+            return True
+    return False
+
+
+def _agy_footer_ready(pane: str) -> bool:
+    """
+    Whether agy's input box is mounted: idle footer, any live busy signal, or a
+    mounted composer that already holds draft text (agy hides ``? for shortcuts``
+    whenever the composer is non-empty).
+    """
+    if _AGY_IDLE_MARKER in pane or _agy_pane_busy(pane):
+        return True
+    return _agy_composer_bounds(pane) is not None and bool(
+        _agy_draft_candidate_lines(_agy_input_region(pane))
+    )
+
+
+def _agy_queued_rows(pane: str) -> list[str]:
+    """
+    Return the text of every queued-message row in *pane*.
+
+    A message sent while agy is busy is shown as ``▸ <text>`` with a
+    ``  ⎿  Sending to agent...`` line under it until agy takes it up. The row text
+    is the line directly above the ``Sending to agent`` line, minus its glyph.
+    """
+    lines = pane.splitlines()
+    rows: list[str] = []
+    for index, line in enumerate(lines):
+        if _AGY_QUEUE_ROW_MARKER not in line or index == 0:
+            continue
+        previous = lines[index - 1].strip()
+        if previous.startswith(("▸", "▶", ">")):
+            previous = previous[1:].strip()
+        if previous:
+            rows.append(previous)
+    return rows
+
+
+def _agy_queued_row_for(pane: str, needle: str, baseline_rows: list[str]) -> bool:
+    """
+    Whether agy shows a NEW queued row for the message being delivered.
+
+    A queued row means agy accepted the message as a steer: it is delivered, so the
+    caller must not press Enter again. Rows already present before the paste
+    (*baseline_rows*) are other messages and never count. The new row must carry the
+    stable *needle* (rows can be truncated, but they keep the line start) or be a
+    collapsed ``[Pasted text #N +M lines]`` row. An empty needle (a short message
+    like ``ok``) matches no row, because any foreign queued row would otherwise
+    pass for ours; those messages rely on the composer-clear signal alone.
+    """
+    remaining = list(baseline_rows)
+    for row in _agy_queued_rows(pane):
+        if row in remaining:
+            remaining.remove(row)
+            continue
+        if (needle and needle in row) or _AGY_PASTE_PLACEHOLDER_RE.search(row):
+            return True
+    return False
+
+
+def _clear_composer_best_effort(socket_path: str, tmux_target: str, *, lines: int) -> None:
+    """
+    Remove OUR draft from agy's composer after giving up on submitting it.
+
+    Only call this when the latest capture showed our draft in the composer; it is
+    not a blind reset. One ``send-keys`` call: kill-to-end then Backspace, one round
+    per draft line (Ctrl+K alone only clears the cursor's line; Backspace joins
+    the previous line). A collapsed ``[Pasted text #N +M lines]`` draft still holds
+    all its lines, so the count comes from the message, not the screen. Verified on
+    a live agy that these keys on an empty composer leave queued messages alone.
+    Never raises: the delivery error is the one worth surfacing.
+
+    :param lines: Line count of the message being delivered.
+    """
+    keys: list[str] = []
+    for _ in range(max(1, min(lines + 1, _CLEAR_DRAFT_MAX_ROUNDS))):
+        keys.extend(("C-a", "C-k", "BSpace"))
+    with contextlib.suppress(RuntimeError):
+        _run_tmux(socket_path, "send-keys", "-t", tmux_target, *keys)
+
+
+def _clear_stuck_composer_before_paste(
+    socket_path: str,
+    tmux_target: str,
+    pane: str,
+) -> str:
+    """
+    Drain any leftover multi-line draft that survived the initial ``C-a C-k``.
+
+    A single ``C-a C-k`` clears only the cursor's current logical line, so a
+    stuck multi-line draft from an earlier interrupted delivery would otherwise
+    remain in the composer and concatenate with the next paste. Runs only when
+    *pane* shows a mounted composer containing non-empty draft lines; stops as
+    soon as the composer is empty or stops changing between batches.
+    """
+    current_pane = pane
+    for _ in range(_PRE_PASTE_CLEAR_MAX_BATCHES):
+        if _agy_composer_bounds(current_pane) is None:
+            return current_pane
+        region = _agy_input_region(current_pane)
+        if not _agy_draft_candidate_lines(region):
+            return current_pane
+        _clear_composer_best_effort(socket_path, tmux_target, lines=_PRE_PASTE_CLEAR_BATCH_LINES)
+        time.sleep(_TMUX_POLL_INTERVAL_S)
+        next_pane = _capture_pane(socket_path, tmux_target)
+        if not next_pane:
+            return current_pane
+        next_region = _agy_input_region(next_pane)
+        current_pane = next_pane
+        if not _agy_draft_candidate_lines(next_region) or next_region == region:
+            return current_pane
+    return current_pane
 
 
 def _wait_for_agy_prompt_ready(socket_path: str, tmux_target: str, *, timeout_s: float) -> None:
@@ -1703,13 +1961,11 @@ def _wait_for_agy_prompt_ready(socket_path: str, tmux_target: str, *, timeout_s:
     Best-effort wait until agy's input box is mounted (its footer is rendered).
 
     Polls ``capture-pane`` for EITHER footer marker: :data:`_AGY_IDLE_MARKER`
-    (ready for a new turn) or :data:`_AGY_ACTIVE_MARKER` (a turn is running). Both
-    mean the input box is mounted and can take a paste — agy accepts a mid-turn
-    paste and queues it as the next turn — so a mid-turn steer must NOT wait for
-    the idle footer that will not appear until the active turn ends (that would
-    burn the whole budget). Falls through after *timeout_s* rather than raising:
-    the submit step is the real guard, and a changed footer string in a future
-    agy build must not hard-block delivery.
+    (ready for a new turn), any live busy signal, or a mounted composer holding
+    draft text (agy hides ``? for shortcuts`` while a draft sits in the box).
+    Falls through after *timeout_s* rather than raising: the submit step is the
+    real guard, and a changed footer string in a future agy build must not
+    hard-block delivery.
 
     :param socket_path: tmux server socket path.
     :param tmux_target: tmux pane target.
@@ -1719,7 +1975,7 @@ def _wait_for_agy_prompt_ready(socket_path: str, tmux_target: str, *, timeout_s:
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
         pane = _capture_pane(socket_path, tmux_target)
-        if _AGY_IDLE_MARKER in pane or _AGY_ACTIVE_MARKER in pane:
+        if _agy_footer_ready(pane):
             return
         time.sleep(_TMUX_POLL_INTERVAL_S)
 
@@ -1730,48 +1986,43 @@ def _submit_and_verify(
     *,
     needle: str = "",
     baseline_region: str = "",
-    draft_seen: bool = False,
     extra_needles: tuple[str, ...] = (),
+    baseline_rows: list[str] | None = None,
+    draft_lines: int = 1,
 ) -> None:
     """
-    Press Enter to submit the pasted draft, verifying by composer state.
+    Press Enter to submit the rendered draft, verifying by composer state.
 
     This mirrors the stronger Claude/Kiro native bridge contract. Footer text is
     only a readiness hint: it can change across agy builds, be truncated in narrow
     panes, or redraw independently from the editable draft. The reliable local
-    submit signal is that the draft which was visible before Enter is no longer
-    present in the live bottom composer region (for an empty needle this keys off
-    the composer returning to the pre-paste baseline). If the same draft remains
-    visible, Enter was likely folded into the paste burst and is re-sent within a
-    bounded retry budget. ``inject_user_message_via_tui`` fails earlier when a
-    text draft never renders into an idle composer.
+    submit signals are (a) the draft that was visible before Enter is no longer in
+    the live composer region (for an empty needle this keys off the composer
+    returning to the pre-paste baseline), or (b) agy shows a new queued row for the
+    message (``▸ <text>`` / ``Sending to agent...``), which is how it takes a
+    message sent while a turn or tool is running (only evidence AFTER our own Enter;
+    see :func:`_agy_queued_row_for`). If the same draft stays visible, Enter was
+    likely folded into the paste burst and is re-sent within a bounded retry
+    budget; Enter is never re-sent once the draft has left the composer or a queued
+    row shows, so a slow repaint cannot produce a duplicate message.
 
-    **Mid-turn steer.** When agy already shows :data:`_AGY_ACTIVE_MARKER`, a turn
-    is running: the draft-disappearance signal is unreliable (agy queues the steer
-    as the next ``USER_INPUT`` and the composer may not clear promptly) and a
-    second Enter could queue a spurious empty turn. So a single best-effort Enter
-    is sent and the function returns without re-sending or hard-failing — the
-    forwarder is the system-of-record for whether the queued steer registered.
+    Only called with a draft that :func:`_paste_and_submit` saw rendered, so Enter
+    can never fire before the paste has landed. When the retry budget runs out and a
+    fresh capture still shows our draft, it is removed from the composer before
+    raising, so a failed delivery does not leave unsent text behind.
 
     :param socket_path: tmux server socket path.
     :param tmux_target: tmux pane target.
+    :param needle: Stable substring of the message (see :func:`_submit_needle`).
+    :param baseline_region: Composer region captured before the paste.
+    :param extra_needles: Additional sampled head/tail needles for wrapped/scrolled drafts.
+    :param baseline_rows: Queued-message rows present before the paste.
+    :param draft_lines: Line count of the message (sizes the failure-path clear).
     :returns: None.
     :raises RuntimeError: When the agy TUI exits mid-submit, or the visible
         draft remains in the composer after :data:`_MAX_SUBMIT_ATTEMPTS` attempts.
     """
-    if not _session_alive(socket_path, tmux_target):
-        raise RuntimeError(
-            "the agy terminal exited before the message could be submitted; restart the session"
-        )
-    # Mid-turn steer: a turn is already running, so verifying via draft
-    # disappearance is unreliable and a re-sent Enter could queue an empty turn.
-    # Deliver one best-effort Enter and return (see the docstring).
-    if _AGY_ACTIVE_MARKER in _capture_pane(socket_path, tmux_target):
-        _run_tmux(socket_path, "send-keys", "-t", tmux_target, "Enter")
-        return
-    if not draft_seen:
-        _run_tmux(socket_path, "send-keys", "-t", tmux_target, "Enter")
-        return
+    rows = baseline_rows or []
     last_pane = _capture_pane(socket_path, tmux_target)
     for _ in range(_MAX_SUBMIT_ATTEMPTS):
         # Re-check liveness each attempt: if the TUI exited between the paste and
@@ -1793,17 +2044,26 @@ def _submit_and_verify(
                 )
             pane = _capture_pane(socket_path, tmux_target)
             last_pane = pane or last_pane
-            if pane and not _draft_in_input_region(
-                pane, needle, baseline_region, extra_needles=extra_needles
+            if pane and (
+                _agy_queued_row_for(pane, needle, rows)
+                or not _draft_in_input_region(
+                    pane, needle, baseline_region, extra_needles=extra_needles
+                )
             ):
                 return
             time.sleep(_TMUX_POLL_INTERVAL_S)
+    last_pane = _capture_pane(socket_path, tmux_target) or last_pane
     draft_visible = _draft_in_input_region(
         last_pane, needle, baseline_region, extra_needles=extra_needles
     )
+    # Clear only a draft we can see right now; never send editing keys blind.
+    if draft_visible:
+        _clear_composer_best_effort(socket_path, tmux_target, lines=draft_lines)
     raise RuntimeError(
-        "agy did not accept the submitted message; the draft is still visible "
-        "in the input box; "
+        f"{_agy_quota_note(last_pane)}"
+        "agy did not confirm the message; it may or may not have been delivered "
+        "(the draft stayed in the input box after every Enter"
+        f"{' and was cleared' if draft_visible else ''}); "
         f"draft_visible={draft_visible}; pane_tail:\n{_format_pane_debug_tail(last_pane)}"
     )
 
@@ -1830,7 +2090,7 @@ def _account_verification_rejected(socket_path: str, tmux_target: str) -> bool:
     pane = ""
     while True:
         pane = _capture_pane(socket_path, tmux_target) or pane
-        if _AGY_ACTIVE_MARKER in pane:
+        if _agy_pane_busy(pane):
             return False
         if time.monotonic() >= deadline:
             return _AGY_VERIFYING_MARKER in pane.lower() and _AGY_IDLE_MARKER in pane
@@ -1860,10 +2120,37 @@ def _paste_and_submit(
     :raises RuntimeError: When the TUI has exited, a tmux command fails, the
         pasted draft never renders, or the submit never starts a turn.
     """
-    # Clear any leftover draft before typing: Home (C-a) + kill-to-end (C-k).
+    # Clear any leftover draft before typing: Home (C-a) + kill-to-end (C-k),
+    # then drain any remaining stuck multi-line draft if the composer is still
+    # non-empty (C-a C-k clears only one logical line in agy).
     _run_tmux(socket_path, "send-keys", "-t", tmux_target, "C-a")
     _run_tmux(socket_path, "send-keys", "-t", tmux_target, "C-k")
-    baseline_region = _agy_input_region(_capture_pane(socket_path, tmux_target))
+    baseline_pane = _capture_pane(socket_path, tmux_target)
+    baseline_pane = _clear_stuck_composer_before_paste(socket_path, tmux_target, baseline_pane)
+    baseline_region = _agy_input_region(baseline_pane)
+    baseline_rows = _agy_queued_rows(baseline_pane)
+    needles = _submit_needles(content)
+    needle = needles[0] if needles else ""
+    extra_needles = tuple(needles[1:]) if len(needles) > 1 else ()
+    # A stuck draft that is this same message (an earlier attempt whose submit
+    # agy refused, e.g. at quota, and that the clear could not remove) is
+    # submitted as is: pasting again would leave the composer unchanged or
+    # doubled, and the render check could never see a new draft.
+    if (
+        needles
+        and _agy_composer_bounds(baseline_pane) is not None
+        and _baseline_matches_content(baseline_region, needles)
+    ):
+        _submit_and_verify(
+            socket_path,
+            tmux_target,
+            needle=needle,
+            baseline_region="",
+            extra_needles=extra_needles,
+            baseline_rows=baseline_rows,
+            draft_lines=content.count("\n") + 1,
+        )
+        return
     # ``delete=False`` + name captured BEFORE the write, so a write failure still
     # leaves a path the finally can unlink (no leaked temp file in the bridge dir).
     paste_path: str | None = None
@@ -1894,29 +2181,42 @@ def _paste_and_submit(
     # runs for EVERY message — including short ones with no stable needle — so a
     # paste that never lands in the composer is caught rather than submitted blind
     # (``_draft_in_input_region`` keys off composer change when the needle is "").
-    needles = _submit_needles(content)
-    needle = needles[0] if needles else ""
-    extra_needles = tuple(needles[1:]) if len(needles) > 1 else ()
-    # A mid-turn steer (agy already running a turn) is delivered best-effort: agy
-    # queues it as the next turn and may not surface the draft in the composer the
-    # same way an idle turn does, so a non-render is NOT a swallowed message here.
-    # The render hard-fail below is for the idle/sequential case, where a paste
-    # that never lands in the composer (e.g. eaten by an unhooked modal such as
-    # the first-run trust gate) must fail loudly instead of vanishing.
-    mid_turn = _AGY_ACTIVE_MARKER in _capture_pane(socket_path, tmux_target)
+    #
+    # Only the draft showing in the composer counts as "it landed" (then Enter
+    # submits it). A queued row seen before our Enter is NOT evidence: with a short
+    # message any other queued row would pass for ours and leave our draft unsent.
+    # Queued-row evidence is used only after our own Enter (``_submit_and_verify``).
+    # Busy-state detection is deliberately NOT used to excuse a non-render: Enter is
+    # never sent before the paste is seen (it would submit an empty composer and
+    # leave the late draft unsent).
     draft_seen = False
     last_commit_pane = ""
     commit_deadline = time.monotonic() + _PASTE_COMMIT_TIMEOUT_S
-    while time.monotonic() < commit_deadline:
+    while True:
         pane = _capture_pane(socket_path, tmux_target)
         last_commit_pane = pane or last_commit_pane
         if _draft_in_input_region(pane, needle, baseline_region, extra_needles=extra_needles):
             draft_seen = True
             break
+        if time.monotonic() >= commit_deadline:
+            break
         time.sleep(_TMUX_POLL_INTERVAL_S)
-    if not draft_seen and not mid_turn:
+    if not draft_seen:
+        # One last look: a paste that rendered after the final poll is submitted,
+        # not abandoned. Otherwise nothing of ours is visible in the composer, so
+        # there is nothing to clear and no editing keys are sent blind; a retry
+        # starts with its own clear.
+        pane = _capture_pane(socket_path, tmux_target)
+        last_commit_pane = pane or last_commit_pane
+        draft_seen = _draft_in_input_region(
+            pane, needle, baseline_region, extra_needles=extra_needles
+        )
+    if not draft_seen:
         raise RuntimeError(
-            "agy did not render the pasted message in its input box before submit; "
+            f"{_agy_quota_note(last_commit_pane)}"
+            "agy did not render the pasted message in its input box before submit "
+            f"(waited {_PASTE_COMMIT_TIMEOUT_S:.0f}s; busy={_agy_pane_busy(last_commit_pane)}); "
+            "agy did not confirm the message; it may or may not have been delivered; "
             f"pane_tail:\n{_format_pane_debug_tail(last_commit_pane)}"
         )
     time.sleep(_PASTE_SETTLE_S)
@@ -1925,8 +2225,9 @@ def _paste_and_submit(
         tmux_target,
         needle=needle,
         baseline_region=baseline_region,
-        draft_seen=draft_seen,
         extra_needles=extra_needles,
+        baseline_rows=baseline_rows,
+        draft_lines=content.count("\n") + 1,
     )
 
 
@@ -2054,11 +2355,11 @@ def send_interaction_keys_via_tui(
 
 
 def native_input_ready(session_id: str, instance: TerminalInstance) -> bool:
-    """Provider ``input_ready_probe``: agy's input footer is rendered (idle or mid-turn).
+    """Provider ``input_ready_probe``: agy's input box is mounted (idle, busy, or holding a draft).
 
     :param session_id: Omnigent conversation id (unused; the pane is enough).
     :param instance: The live terminal; the watcher already captured its pane.
     """
     del session_id
     pane = instance.last_pane_text() or ""
-    return _AGY_IDLE_MARKER in pane or _AGY_ACTIVE_MARKER in pane
+    return _agy_footer_ready(pane)

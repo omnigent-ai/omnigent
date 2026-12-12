@@ -1190,7 +1190,7 @@ def test_inject_user_message_via_tui_raises_when_turn_never_starts(
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
     monkeypatch.setattr("subprocess.run", _fake_run)
-    with pytest.raises(RuntimeError, match="draft is still visible"):
+    with pytest.raises(RuntimeError, match="did not confirm the message"):
         inject_user_message_via_tui(bridge_dir, content=content, timeout_s=0.5)
     assert enters
 
@@ -1624,7 +1624,7 @@ def test_inject_user_message_via_tui_short_message_raises_when_not_submitted(
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
     monkeypatch.setattr("subprocess.run", _fake_run)
-    with pytest.raises(RuntimeError, match="draft is still visible"):
+    with pytest.raises(RuntimeError, match="did not confirm the message"):
         inject_user_message_via_tui(bridge_dir, content="ok", timeout_s=0.5)
 
 
@@ -3427,3 +3427,444 @@ def test_draft_detected_when_single_long_paragraph_scrolled_with_more_lines() ->
     assert all(needle not in region for needle in needles)
     assert _mod._draft_in_input_region(pane, needles[0], baseline, tuple(needles[1:]))
     assert not _mod._draft_in_input_region(pane, needles[0], region, tuple(needles[1:]))
+
+
+# ---------------------------------------------------------------------------
+# Busy-state delivery, overflowing drafts, stuck clears, and quota reporting
+# ---------------------------------------------------------------------------
+
+_RULE = "─" * 150
+_SHORT_RULE = "─" * 60
+_BUSY_FOOTER = (
+    "Press up to edit queued messages        Gemini 3.8 Flash · high · 1 task(s) · /tasks"
+)
+_QUEUED_ROW = "▸ [Message from session peer-1]...\n  ⎿  Sending to agent..."
+_QUOTA_NOTICE = (
+    "⚠ Individual quota reached. Please upgrade your subscription\n"
+    "to increase your limits. Resets in 1h28m24s."
+)
+
+
+def _composer(draft: str = "", *, tasks: bool = False, footer: str = "? for shortcuts") -> str:
+    """Build a live agy pane tail: transcript, composer, optional task panel, footer."""
+    prompt = f"> {draft}" if draft else ">"
+    parts = [f"{_SHORT_RULE}\n> earlier prompt\n  earlier reply\n{_RULE}\n{prompt}\n{_RULE}"]
+    if tasks:
+        parts.append(f"  ● [00:21:21] 15m timer running\n{_RULE}")
+    parts.append(footer)
+    return "\n".join(parts)
+
+
+def _pane(above: str = "", draft: str = "", below: str = "") -> str:
+    """Build a pane with transcript+status rows *above* the composer and footer rows *below*."""
+    prompt = f"> {draft}" if draft else ">"
+    return f"{above}\n{_RULE}\n{prompt}\n{_RULE}\n{below}"
+
+
+class _FakeAgy:
+    """
+    A fake tmux/agy pair for delivery tests.
+
+    ``pane`` is what capture-pane returns. ``on_paste`` / ``on_enter`` mutate it,
+    and every Enter is recorded with whether the draft was visible at that moment.
+    """
+
+    def __init__(self, pane: str) -> None:
+        self.pane = pane
+        self.enters: list[bool] = []
+        self.clears = 0
+        self.clear_rounds = 0
+        self.captures = 0
+        self.pasted = False
+        self.on_paste: Callable[[_FakeAgy], None] = lambda agy: None
+        self.on_capture: Callable[[_FakeAgy], None] = lambda agy: None
+        self.on_enter: Callable[[_FakeAgy], None] = lambda agy: None
+
+    def run(self, cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        """Stand in for ``subprocess.run`` against tmux."""
+        del kwargs
+        if "has-session" in cmd:
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        if "capture-pane" in cmd:
+            self.captures += 1
+            self.on_capture(self)
+            return SimpleNamespace(returncode=0, stdout=self.pane, stderr="")
+        if "paste-buffer" in cmd:
+            self.pasted = True
+            self.on_paste(self)
+        elif "BSpace" in cmd:
+            self.clears += 1
+            self.clear_rounds = cmd.count("BSpace")
+        elif cmd[-1] == "Enter":
+            self.enters.append("> steer me" in self.pane)
+            self.on_enter(self)
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+
+def _deliver(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, agy: _FakeAgy, content: str = "steer me"
+) -> None:
+    """Run ``inject_user_message_via_tui`` against *agy*."""
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path("/tmp/ex/tmux.sock"), tmux_target="main")
+    monkeypatch.setattr("subprocess.run", agy.run)
+    inject_user_message_via_tui(bridge_dir, content=content, timeout_s=0.5)
+
+
+@pytest.mark.parametrize(
+    ("pane", "busy"),
+    [
+        (_pane("⣽  Running command...", below="esc to cancel   Gemini"), True),
+        (_pane(below="esc to cancel"), True),
+        (_pane("⣽  Running command...\n└ Tip: x", below="Press up to edit queued messages"), True),
+        (_pane("⣟  Generating...", below="Global config.json not found."), True),
+        (_pane("⣟  Thinking...", below="? for shortcuts"), True),
+        (_pane("▸ queued text\n  ⎿  Sending to agent...", below="? for shortcuts"), True),
+        (_composer(tasks=True), False),
+        (_composer(), False),
+        # Transcript text mentioning status phrases never counts as busy:
+        (_pane("agy printed: esc to cancel", below="? for shortcuts"), False),
+        (_pane("note: Sending to agent... is shown while queued", below="? for shortcuts"), False),
+        (_pane("Press up to edit queued messages (docs)", below="? for shortcuts"), False),
+        (
+            _pane("Running command... was slow\n" + "\n".join(f"line {i}" for i in range(30))),
+            False,
+        ),
+        # No composer at all (modal / startup / non-agy text): nothing counts.
+        ("⠋ Loading...", False),
+        ("> \nesc to cancel", False),
+        ("  ⎿  Sending to agent...", False),
+    ],
+)
+def test_agy_pane_busy_detects_non_footer_busy_signals(pane: str, busy: bool) -> None:
+    """Busy detection reads agy's live status area only, and only with a composer."""
+    assert _mod._agy_pane_busy(pane) is busy
+
+
+def test_footer_ready_requires_composer_for_busy_signals_and_accepts_stuck_draft() -> None:
+    """A spinner-only pane with no composer is not ready; a mounted draft composer is ready."""
+    assert not _mod._agy_footer_ready("⠋ Loading...")
+    assert not _mod._agy_footer_ready("agy printed: esc to cancel")
+    assert _mod._agy_footer_ready(_pane("⣽  Running command...", below="whatever"))
+    assert _mod._agy_footer_ready(_composer())
+    # agy hides "? for shortcuts" whenever the composer holds a draft.
+    assert _mod._agy_footer_ready(_pane(draft="stuck draft", below="Gemini 3.8 Flash · high"))
+    assert not _mod._agy_footer_ready(_pane(draft="", below="Gemini 3.8 Flash · high"))
+
+
+def test_account_verification_probe_ignores_transcript_status_phrases(
+    monkeypatch: pytest.MonkeyPatch, _fast_tmux_timeouts: None
+) -> None:
+    """Transcript text saying ``esc to cancel`` must not mask agy's verification notice."""
+    idle = _pane(
+        "agy printed: esc to cancel\nVerifying your account eligibility. Try again.",
+        below="? for shortcuts",
+    )
+    monkeypatch.setattr(_mod, "_capture_pane", lambda *_a, **_k: idle)
+    assert _mod._account_verification_rejected("/s", "main") is True
+    running = _pane("⣽  Working...\nVerifying your account eligibility.", below="esc to cancel")
+    monkeypatch.setattr(_mod, "_capture_pane", lambda *_a, **_k: running)
+    assert _mod._account_verification_rejected("/s", "main") is False
+
+
+def test_native_input_ready_accepts_queued_footer() -> None:
+    """A footer replaced by the queued-messages hint still counts as a mounted input box."""
+    instance = SimpleNamespace(
+        last_pane_text=lambda: _composer(footer=_BUSY_FOOTER) + "\n⣟ Working..."
+    )
+    assert _mod.native_input_ready("conv", instance) is True
+    assert _mod.native_input_ready("conv", SimpleNamespace(last_pane_text=lambda: "")) is False
+
+
+def test_busy_paste_without_esc_to_cancel_footer_submits_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _fast_tmux_timeouts: None
+) -> None:
+    """While busy with queue hints (no ``esc to cancel``), paste renders and submits once."""
+    busy = f"⣽  Running command...\n{_composer(tasks=True, footer=_BUSY_FOOTER)}"
+    agy = _FakeAgy(busy)
+    agy.on_paste = lambda a: setattr(
+        a, "pane", f"⣽  Running command...\n{_composer('steer me', tasks=True)}"
+    )
+    agy.on_enter = lambda a: setattr(
+        a, "pane", f"{_QUEUED_ROW}\n{_composer(tasks=True, footer=_BUSY_FOOTER)}"
+    )
+    _deliver(tmp_path, monkeypatch, agy)
+    assert agy.enters == [True]
+    assert agy.clears == 0
+
+
+def test_late_rendering_paste_is_submitted_exactly_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _fast_tmux_timeouts: None
+) -> None:
+    """A paste that renders late under load is submitted once, only after it appears."""
+    busy_footer = f"⣽  Running command...\n{_composer(tasks=True, footer=_BUSY_FOOTER)}"
+    agy = _FakeAgy(busy_footer)
+    monkeypatch.setattr(_mod, "_PASTE_COMMIT_TIMEOUT_S", 5.0)
+    state = {"captures_at_paste": 0}
+
+    def _on_paste(a: _FakeAgy) -> None:
+        state["captures_at_paste"] = a.captures
+
+    def _on_capture(a: _FakeAgy) -> None:
+        if a.pasted and not a.enters and a.captures - state["captures_at_paste"] >= 60:
+            a.pane = f"⣽  Running command...\n{_composer('steer me', tasks=True)}"
+
+    agy.on_paste = _on_paste
+    agy.on_capture = _on_capture
+    agy.on_enter = lambda a: setattr(
+        a, "pane", f"{_QUEUED_ROW}\n{_composer(tasks=True, footer=_BUSY_FOOTER)}"
+    )
+    _deliver(tmp_path, monkeypatch, agy)
+    assert agy.enters == [True], "exactly one Enter, and only once the draft was visible"
+    assert agy.clears == 0
+
+
+def test_queued_row_handling_for_short_foreign_pre_enter_and_post_enter_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _fast_tmux_timeouts: None
+) -> None:
+    """Queued rows confirm delivery only after our Enter and never via foreign or stale rows."""
+    # Foreign queued row around a short message ("ok") does not skip Enter.
+    agy_short = _FakeAgy(f"⣽  Running command...\n{_composer(tasks=True)}")
+    foreign = "▸ [Message from session peer]...\n  ⎿  Sending to agent..."
+    agy_short.on_paste = lambda a: setattr(
+        a, "pane", f"{foreign}\n⣽  Running command...\n{_composer('ok', tasks=True)}"
+    )
+    agy_short.on_enter = lambda a: setattr(
+        a,
+        "pane",
+        f"{foreign}\n▸ ok\n  ⎿  Sending to agent...\n{_composer(tasks=True, footer=_BUSY_FOOTER)}",
+    )
+    _deliver(tmp_path / "short", monkeypatch, agy_short, content="ok")
+    assert len(agy_short.enters) == 1
+
+    # Queued row seen before Enter (with empty composer) does not skip Enter or send blind keys.
+    agy_pre = _FakeAgy(f"⣽  Running command...\n{_composer(tasks=True)}")
+    row = "▸ steer me\n  ⎿  Sending to agent..."
+    agy_pre.on_paste = lambda a: setattr(
+        a, "pane", f"{row}\n⣽  Running command...\n{_composer(tasks=True, footer=_BUSY_FOOTER)}"
+    )
+    with pytest.raises(RuntimeError, match="may or may not have been delivered"):
+        _deliver(tmp_path / "pre", monkeypatch, agy_pre)
+    assert agy_pre.enters == []
+    assert agy_pre.clears == 0
+
+    # After our Enter, a new queued row confirms delivery even if composer has not repainted yet.
+    agy_post = _FakeAgy(_composer(tasks=True))
+    agy_post.on_paste = lambda a: setattr(a, "pane", _composer("steer me", tasks=True))
+    agy_post.on_enter = lambda a: setattr(
+        a,
+        "pane",
+        "▸ steer me\n  ⎿  Sending to agent...\n" + _composer("steer me", tasks=True),
+    )
+    _deliver(tmp_path / "post", monkeypatch, agy_post)
+    assert len(agy_post.enters) == 1
+
+    # An older pre-existing queued row is never mistaken for our message.
+    stuck = f"▸ steer me\n  ⎿  Sending to agent...\n⣽  Running command...\n{_composer(tasks=True)}"
+    agy_old = _FakeAgy(stuck)
+    with pytest.raises(RuntimeError, match="did not render the pasted message"):
+        _deliver(tmp_path / "old", monkeypatch, agy_old)
+    assert agy_old.enters == []
+
+
+def test_render_timeout_final_look_and_no_blind_enter_when_busy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _fast_tmux_timeouts: None
+) -> None:
+    """Late render on final look submits; busy non-render fails without blind Enter or clear."""
+    agy_late = _FakeAgy(_composer())
+    monkeypatch.setattr(_mod, "_PASTE_COMMIT_TIMEOUT_S", 0.0)
+    agy_late.on_capture = lambda a: (
+        setattr(a, "pane", _composer("steer me"))
+        if a.pasted and not a.enters and a.captures > 2
+        else None
+    )
+    agy_late.on_enter = lambda a: setattr(a, "pane", _composer())
+    _deliver(tmp_path / "late", monkeypatch, agy_late)
+    assert agy_late.enters == [True]
+
+    agy_busy = _FakeAgy(_pane("⣽  Running command...", below="esc to cancel"))
+    with pytest.raises(RuntimeError, match="did not render the pasted message"):
+        _deliver(tmp_path / "busy", monkeypatch, agy_busy)
+    assert agy_busy.enters == []
+    assert agy_busy.clears == 0
+
+
+def test_submit_failure_clears_visible_draft_sized_to_lines_and_skips_if_vanished(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _fast_tmux_timeouts: None
+) -> None:
+    """When every Enter is swallowed, clear visible drafts by line count; skip if already gone."""
+    agy = _FakeAgy(_composer())
+    agy.on_paste = lambda a: setattr(a, "pane", _composer("line1"))
+    with pytest.raises(RuntimeError, match="did not confirm the message"):
+        _deliver(tmp_path / "lines", monkeypatch, agy, content="line1\nline2\nline3\nline4\nline5")
+    assert len(agy.enters) == _mod._MAX_SUBMIT_ATTEMPTS
+    assert agy.clears == 1
+    assert agy.clear_rounds == 6
+
+    agy2 = _FakeAgy(_composer())
+    agy2.on_paste = lambda a: setattr(a, "pane", _composer("steer me"))
+    monkeypatch.setattr(_mod, "_SUBMIT_VERIFY_TIMEOUT_S", 0.0)
+    real_run = agy2.run
+
+    def _run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        if "capture-pane" in cmd and len(agy2.enters) >= _mod._MAX_SUBMIT_ATTEMPTS:
+            agy2.pane = _composer()
+        return real_run(cmd, **kwargs)
+
+    agy2.run = _run  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="did not confirm the message"):
+        _deliver(tmp_path / "vanished", monkeypatch, agy2)
+    assert agy2.clears == 0
+
+
+def test_composer_bounds_and_input_region_when_top_rule_scrolls_off() -> None:
+    """Overflowing drafts (>18 rows in a 24-row pane) stay bounded by the bottom rule."""
+    draft_lines = [f"  wrapped draft row {i} with text" for i in range(18)]
+    draft_lines[-1] = '  "11112222333344445555666677778888" if you have that tool.]'
+    overflow_idle = "\n".join([*draft_lines, _RULE, "  Gemini 3.8 Flash · high"])
+    assert _mod._agy_composer_bounds(overflow_idle) == (None, 18)
+    region = _mod._agy_input_region(overflow_idle)
+    assert "wrapped draft row 0" in region
+    assert "Gemini 3.8 Flash" not in region
+    assert _mod._agy_pane_busy(overflow_idle) is False
+
+    # Busy footer below bottom rule counts; spinner text quoted inside draft does not.
+    overflow_busy = "\n".join([*draft_lines, _RULE, "esc to cancel   Gemini 3.8 Flash · high"])
+    assert _mod._agy_pane_busy(overflow_busy) is True
+    spinner_in_draft = "\n".join(
+        [*draft_lines[:-1], "⣽ Running command... (quoted in draft)", _RULE, "  Gemini 3.8 Flash"]
+    )
+    assert _mod._agy_pane_busy(spinner_in_draft) is False
+
+    # With a background task panel below the composer and top rule scrolled off:
+    overflow_tasks = "\n".join(
+        [
+            *draft_lines,
+            _RULE,
+            "  ● [00:58:00] sleep 40 running",
+            _RULE,
+            "  Press up to edit queued messages",
+        ]
+    )
+    assert _mod._agy_composer_bounds(overflow_tasks) == (None, 18)
+    task_region = _mod._agy_input_region(overflow_tasks)
+    assert "wrapped draft row 0" in task_region
+    assert "sleep 40 running" not in task_region
+    assert _mod._agy_pane_busy(overflow_tasks) is True
+
+
+def test_overflowing_draft_with_scrolled_off_top_rule_submits_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _fast_tmux_timeouts: None
+) -> None:
+    """An overflowing draft whose top rule scrolled off a 24-row pane verifies and submits once."""
+    content = (
+        "[Message from session 11112222333344445555666677778888] Start of long message.\n"
+        + "\n".join(
+            f"Paragraph {i} with enough words to overflow a 24-row pane." for i in range(6)
+        )
+        + '\n[To answer this session, call sys_session_message with session_id "11112222".]'
+    )
+    overflow_pane = "\n".join(
+        [
+            *(f"  wrapped line {i} of the overflowing draft" for i in range(18)),
+            "  [To answer this session, call",
+            "  sys_session_message with session_id",
+            '  "11112222".]',
+            _RULE,
+            "                            Gemini 3.8 Flash · high",
+        ]
+    )
+    agy = _FakeAgy(_composer())
+    agy.on_paste = lambda a: setattr(a, "pane", overflow_pane)
+    agy.on_enter = lambda a: setattr(a, "pane", _composer())
+    _deliver(tmp_path, monkeypatch, agy, content=content)
+    assert len(agy.enters) == 1
+    assert agy.clears == 0
+
+
+def test_pre_paste_clears_stuck_multiline_draft_and_stops_when_unchanged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _fast_tmux_timeouts: None
+) -> None:
+    """Stuck multi-line drafts are drained in batches before pasting, stopping if unchanged."""
+    stuck_overflow = "\n".join(
+        [
+            *(f"  stuck line {i} from previous failed delivery" for i in range(18)),
+            _RULE,
+            "                            Gemini 3.8 Flash · high",
+        ]
+    )
+    agy = _FakeAgy(stuck_overflow)
+    real_run = agy.run
+
+    def _run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        res = real_run(cmd, **kwargs)
+        if "BSpace" in cmd:
+            agy.pane = _composer()
+        return res
+
+    agy.run = _run  # type: ignore[method-assign]
+    agy.on_paste = lambda a: setattr(a, "pane", _composer("fresh message"))
+    agy.on_enter = lambda a: setattr(a, "pane", _composer())
+    _deliver(tmp_path / "drain", monkeypatch, agy, content="fresh message")
+    assert agy.clears == 1, "stuck multi-line draft must be drained before paste"
+    assert len(agy.enters) == 1
+
+    # If clear keys do not change the composer, pre-paste drain stops after 1 batch.
+    agy_stuck = _FakeAgy(_composer("stubborn draft"))
+    agy_stuck.on_paste = lambda a: setattr(a, "pane", _composer("stubborn draft\n  new msg"))
+    agy_stuck.on_enter = lambda a: setattr(a, "pane", _composer())
+    _deliver(tmp_path / "stop", monkeypatch, agy_stuck, content="new msg")
+    assert agy_stuck.clears == 1
+    assert len(agy_stuck.enters) == 1
+
+
+def test_identical_stuck_draft_submits_without_repaste_while_different_drafts_repaste(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _fast_tmux_timeouts: None
+) -> None:
+    """Identical stuck drafts submit directly; different or placeholder drafts still paste."""
+    message = "steer me towards the release checklist now"
+    agy_same = _FakeAgy(_composer(message))
+    agy_same.on_enter = lambda a: setattr(a, "pane", _composer())
+    _deliver(tmp_path / "same", monkeypatch, agy_same, content=message)
+    assert agy_same.pasted is False
+    assert len(agy_same.enters) == 1
+
+    agy_diff = _FakeAgy(_composer("some other leftover draft text here"))
+    agy_diff.on_paste = lambda a: setattr(a, "pane", _composer(message))
+    agy_diff.on_enter = lambda a: setattr(a, "pane", _composer())
+    _deliver(tmp_path / "diff", monkeypatch, agy_diff, content=message)
+    assert agy_diff.pasted is True
+    assert len(agy_diff.enters) == 1
+
+    # A foreign collapsed-paste placeholder must never be mistaken for our identical draft.
+    agy_placeholder = _FakeAgy(_composer("[Pasted text #1 +17 lines]"))
+    agy_placeholder.on_paste = lambda a: setattr(a, "pane", _composer(message))
+    agy_placeholder.on_enter = lambda a: setattr(a, "pane", _composer())
+    _deliver(tmp_path / "placeholder", monkeypatch, agy_placeholder, content=message)
+    assert agy_placeholder.pasted is True
+    assert len(agy_placeholder.enters) == 1
+
+
+def test_quota_notice_names_the_cause_and_ignores_old_or_draft_notices(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _fast_tmux_timeouts: None
+) -> None:
+    """A recent quota notice above the composer is named in delivery errors; stale ones are not."""
+    message = "steer me towards the release checklist now"
+    stuck = _composer(message).replace(
+        f"{_RULE}\n> {message}", f"{_QUOTA_NOTICE}\n{_RULE}\n> {message}"
+    )
+    agy = _FakeAgy(_composer())
+    agy.on_paste = lambda a: setattr(a, "pane", stuck)
+    with pytest.raises(RuntimeError, match="Gemini quota is exhausted"):
+        _deliver(tmp_path, monkeypatch, agy, content=message)
+
+    # A quota notice far up the transcript (above later replies) is ignored.
+    old = _QUOTA_NOTICE + "\n" + "\n".join(f"  later reply line {i}" for i in range(10))
+    pane_old = _composer("x y z w").replace(_SHORT_RULE, f"{old}\n{_SHORT_RULE}")
+    assert _mod._agy_quota_note(pane_old) == ""
+
+    # Quota text quoted inside an overflowing draft (top rule scrolled off) is ignored.
+    overflow_quoted = "\n".join(
+        [*(f"  draft line {i}" for i in range(16)), _QUOTA_NOTICE, _RULE, "  Gemini 3.8 Flash"]
+    )
+    assert _mod._agy_quota_note(overflow_quoted) == ""
