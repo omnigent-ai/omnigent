@@ -591,6 +591,35 @@ async def test_inline_launch_stamps_terminal_view_label_at_creation(
     assert conv.labels.get("omnigent.ui") == "terminal"
 
 
+async def test_inline_launch_gives_genie_no_terminal_view_label(
+    client: httpx.AsyncClient,
+    app: FastAPI,
+    db_uri: str,
+) -> None:
+    """A host-launched genie session gets no ``omnigent.ui`` label.
+
+    Its runner hosts no REPL terminal (genie has no TUI yet), so the label would
+    show a Terminal view stuck on "Starting up…".
+    """
+    comm = await _connect_host(app)
+    agent = await create_test_agent(
+        client, executor={"type": "omnigent", "config": {"harness": "genie"}}
+    )
+
+    responder = asyncio.create_task(_serve_one_launch(comm, launch_status="launched"))
+    resp = await client.post(
+        "/v1/sessions",
+        json={"agent_id": agent["id"], "host_id": _HOST_ID, "workspace": _WORKSPACE},
+    )
+    await responder
+
+    assert resp.status_code == 201, resp.text
+    assert "omnigent.ui" not in resp.json()["labels"]
+    conv = SqlAlchemyConversationStore(db_uri).get_conversation(resp.json()["id"])
+    assert conv is not None
+    assert "omnigent.ui" not in conv.labels
+
+
 @pytest.mark.parametrize("harness", ["pi-native", "native-pi", "claude-native", "codex-native"])
 async def test_inline_launch_stamps_terminal_view_label_for_custom_native_harness(
     client: httpx.AsyncClient,

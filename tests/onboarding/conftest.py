@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from omnigent.onboarding import harness_install
@@ -17,3 +19,12 @@ def _clear_probe_caches() -> None:
     """
     harness_install._LOGIN_PROBE_CACHE.clear()
     harness_install._VERSION_PROBE_CACHE.clear()
+
+
+@pytest.fixture
+def databricks_config_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Point ``DATABRICKS_CONFIG_FILE`` at an existing, empty config file."""
+    path = tmp_path / ".databrickscfg"
+    path.touch()
+    monkeypatch.setenv("DATABRICKS_CONFIG_FILE", str(path))
+    return path
