@@ -351,7 +351,10 @@ the header menu), and each place is a separate entry point.
   upload, move, delete and review them. HTML and SVG offer download only.
   Markdown uses hardened Factory prose: remote images are blocked and raw HTML
   stays text. **Show source** exposes literal Markdown for text selection and
-  comments. Ticket → Attachments → **Upload file** accepts the server-supported
+  comments. Unsent new-comment and comment-edit drafts stay in this window, scoped
+  to the person, project and file, and survive reopen, refresh, mode changes and
+  temporary read refusals. A successful permanent deletion clears them.
+  Ticket → Attachments → **Upload file** accepts the server-supported
   image, PDF, text and code extensions. Large files stay download-only instead
   of allocating a browser preview.
   Older ticket servers without file routes keep usable tickets and show a
@@ -882,7 +885,8 @@ the header menu), and each place is a separate entry point.
   (`web/src/projectHome/FactoryTicketBoard.test.tsx`).
   Choose **Files** to create folders, upload and open a document, download it,
   move it by folder path, or confirm permanent deletion. Select text or PDF
-  text to comment; resolve, reopen or reply beside the preview. Removing a
+  text to comment; resolve, reopen or reply beside the preview. Toggle Comments,
+  reopen the file or refresh to check unsent new comments and edits. Removing a
   folder placeholder keeps its files and returns to its parent. Tickets and
   the new-session composer opened from Files return to that folder on close;
   choosing **Files** dismisses the composer. Ticket attachments use the same

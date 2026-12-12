@@ -7,6 +7,7 @@ import { onlineManager } from "@tanstack/react-query";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import userEvent from "@testing-library/user-event";
+import { readProjectFileDraft } from "./projectFileDrafts";
 import { factoryKeys } from "@/lib/factoryApi";
 import { FileViewer } from "@/shell/FileViewer";
 import { ProjectFilesView } from "./ProjectFilesView";
@@ -999,4 +1000,137 @@ describe("project document anchors", () => {
     fireEvent.submit(screen.getByLabelText("File comment").closest("form")!);
     expect(state.posted).toEqual([]);
   });
+});
+
+// Reopen/refresh and delayed completion must never erase a different local revision.
+describe("project comment draft lifetimes", () => {
+  it.each([500, 401, 403, 404])(
+    "retains new and edit drafts across metadata refusal and Retry: %s",
+    async (status) => {
+      const state = await serve();
+      state.comments = [{ ...comment }];
+      const client = mount();
+      fireEvent.click(await screen.findByRole("button", { name: "Edit comment" }));
+      fill("Edit file comment", "Keep edit");
+      fill("File comment", "Keep new comment");
+      cleanup();
+      mount(undefined, client);
+      expect(await screen.findByLabelText("Edit file comment")).toHaveValue("Keep edit");
+      expect(screen.getByLabelText("File comment")).toHaveValue("Keep new comment");
+      if (status === 500) {
+        expect(readProjectFileDraft("project", "file", "other@example.test")).toBeNull();
+        const emptyScope = async (projectId: string, fileId: string) => {
+          cleanup();
+          mount(view(2, fileId, projectId), client);
+          expect(await screen.findByLabelText("File comment")).toHaveValue("");
+        };
+        await emptyScope("other-project", "file");
+        await emptyScope("project", "other");
+        cleanup();
+        mount(undefined, client);
+      }
+      state.metadataStatus = status;
+      await client.invalidateQueries({ queryKey: key, exact: true });
+      await screen.findByRole("alert");
+      if (status !== 500) expect(screen.queryByLabelText("File comment")).toBeNull();
+      state.metadataStatus = 200;
+      click("Retry file");
+      expect(await screen.findByLabelText("Edit file comment")).toHaveValue("Keep edit");
+      expect(screen.getByLabelText("File comment")).toHaveValue("Keep new comment");
+      const finish = status === 500 ? holdRequest(state, "DELETE") : null;
+      await manage();
+      click("Delete file…");
+      fireEvent.click(await screen.findByRole("button", { name: "Delete permanently" }));
+      if (finish) {
+        cleanup();
+        mount(view(2, "other"), client);
+        await screen.findByLabelText("File comment");
+        fill("File comment", "New file draft");
+        await act(async () => finish());
+        await waitFor(() => expect(client.isMutating()).toBe(0));
+        expect(readProjectFileDraft("project", "other", OWNER)?.body).toBe("New file draft");
+      }
+      await waitFor(() => expect(readProjectFileDraft("project", "file", OWNER)).toBeNull());
+    },
+  );
+  it.each(["panel", "closed", "reopened", "new-body", "new-range", "refused"])(
+    "acknowledges only its submitted POST revision: %s",
+    async (lifetime) => {
+      const draftBody = lifetime === "new-body" ? "Newer" : "First";
+      const state = await serve();
+      if (lifetime === "panel") state.comments = [{ ...comment }];
+      state.writeStatus = lifetime === "refused" ? 403 : 200;
+      const finish = holdRequest(state, "POST", "/comments");
+      const client = mount();
+      if (lifetime === "panel") {
+        fireEvent.click(await screen.findByRole("button", { name: "Edit comment" }));
+        fill("Edit file comment", "Keep edit after posting");
+      }
+      await select(0, 7);
+      fill("File comment", "First");
+      click("Post comment");
+      if (lifetime.startsWith("new")) {
+        if (lifetime === "new-range") await select(3, 6);
+        else fill("File comment", "Newer");
+      }
+      if (lifetime === "panel") click("Hide comments");
+      else {
+        cleanup();
+        if (lifetime !== "closed") {
+          mount(undefined, client);
+          expect(await screen.findByLabelText("File comment")).toHaveValue(draftBody);
+        }
+      }
+      await act(async () => finish());
+      await waitFor(() => expect(client.isMutating()).toBe(0));
+      if (lifetime === "closed") mount(undefined, client);
+      if (lifetime === "panel") click("Show comments");
+      expect(await screen.findByLabelText("File comment")).toHaveValue(
+        lifetime.startsWith("new") || lifetime === "refused" ? draftBody : "",
+      );
+      if (lifetime === "panel") {
+        // A retained edit keeps the draft record alive after the new comment is posted.
+        cleanup();
+        mount(undefined, client);
+        expect(await screen.findByLabelText("Edit file comment")).toHaveValue(
+          "Keep edit after posting",
+        );
+        expect(screen.getByLabelText("File comment")).toHaveValue("");
+        expect(screen.queryByRole("button", { name: "Clear selection" })).toBeNull();
+      }
+    },
+  );
+  it.each(["hidden", "reopened", "newer", "ABA"])(
+    "acknowledges a successful edit after its card unmounts: %s",
+    async (lifetime) => {
+      const state = await serve();
+      state.comments = [{ ...comment }];
+      const finish = holdRequest(state, "PATCH", "/comments/comment");
+      const client = mount();
+      await screen.findByLabelText("File comment");
+      fill("File comment", "Keep new form");
+      fireEvent.click(await screen.findByRole("button", { name: "Edit comment" }));
+      fill("Edit file comment", "Submitted edit");
+      click("Save comment");
+      click("Hide comments");
+      if (lifetime !== "hidden") {
+        click("Show comments");
+        const input = screen.getByLabelText("Edit file comment");
+        if (lifetime === "newer" || lifetime === "ABA") {
+          fireEvent.change(input, { target: { value: "Newer edit" } });
+          if (lifetime === "ABA") fireEvent.change(input, { target: { value: "Submitted edit" } });
+        }
+      }
+      await act(async () => finish());
+      await waitFor(() => expect(client.isMutating()).toBe(0));
+      if (lifetime === "hidden") click("Show comments");
+      expect(screen.getByLabelText("File comment")).toHaveValue("Keep new form");
+      if (lifetime === "hidden" || lifetime === "reopened")
+        await waitFor(() => expect(screen.queryByLabelText("Edit file comment")).toBeNull());
+      else
+        expect(screen.getByLabelText("Edit file comment")).toHaveValue(
+          lifetime === "newer" ? "Newer edit" : "Submitted edit",
+        );
+    },
+  );
 });

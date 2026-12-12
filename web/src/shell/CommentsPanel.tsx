@@ -48,6 +48,10 @@ export interface CommentsPanelProps {
       load: () => void;
     };
     unanchoredIds: ReadonlySet<string>;
+    draftBody: string;
+    editDrafts: Record<string, string>;
+    onEditDraftChange: (id: string, text: string | null) => void;
+    onDraftChange: (body: string) => void;
     onStatus: (comment: Comment) => void;
     onReply: (comment: Comment) => void;
     onClearSelection: () => void;
@@ -133,7 +137,8 @@ export function CommentsPanel({
   const projectComment = projectOptions !== undefined;
   const Composer = projectComment ? "form" : "div";
   const currentTime = now ?? new Date();
-  const [body, setBody] = useState("");
+  const [sessionBody, setBody] = useState("");
+  const body = projectOptions?.draftBody ?? sessionBody;
   const [tab, setTab] = useState<Tab>("open");
   const addCommentTextareaRef = useRef<HTMLTextAreaElement>(null);
   // Safari confirms an IME candidate with an Enter that isn't flagged as
@@ -193,6 +198,8 @@ export function CommentsPanel({
 
   const submitComment = () => {
     const clear = () => {
+      // Project writes acknowledge their submitted draft revision in the viewer.
+      if (projectComment) return;
       setBody("");
       if (pendingBodyRef) pendingBodyRef.current = "";
     };
@@ -451,6 +458,7 @@ export function CommentsPanel({
                 onChange={(e) => {
                   bodyRevision.current += 1;
                   setBody(e.target.value);
+                  projectOptions?.onDraftChange(e.target.value);
                   if (pendingBodyRef) pendingBodyRef.current = e.target.value;
                 }}
                 onCompositionStart={() => {
@@ -536,6 +544,12 @@ export function CommentsPanel({
                     onStatus={
                       projectOptions && canEdit ? () => projectOptions.onStatus(c) : undefined
                     }
+                    editDraft={projectOptions?.editDrafts[c.id]}
+                    onEditDraftChange={
+                      projectOptions
+                        ? (text) => projectOptions.onEditDraftChange(c.id, text)
+                        : undefined
+                    }
                     onReply={projectOptions && canEdit ? () => replyTo(c) : undefined}
                     projectComment={!!projectOptions}
                     now={currentTime}
@@ -574,6 +588,12 @@ export function CommentsPanel({
                   onStatus={
                     projectOptions && canEdit ? () => projectOptions.onStatus(c) : undefined
                   }
+                  editDraft={projectOptions?.editDrafts[c.id]}
+                  onEditDraftChange={
+                    projectOptions
+                      ? (text) => projectOptions.onEditDraftChange(c.id, text)
+                      : undefined
+                  }
                   onReply={projectOptions && canEdit ? () => replyTo(c) : undefined}
                   projectComment={!!projectOptions}
                   now={currentTime}
@@ -592,6 +612,8 @@ export function CommentsPanel({
 // ---------------------------------------------------------------------------
 
 interface CommentCardProps {
+  editDraft?: string;
+  onEditDraftChange?: (text: string | null) => void;
   onReply?: () => void;
   projectComment?: boolean;
   unanchored?: boolean;
@@ -608,6 +630,8 @@ interface CommentCardProps {
 }
 
 function CommentCard({
+  editDraft,
+  onEditDraftChange,
   projectComment,
   onReply,
   unanchored,
@@ -621,9 +645,15 @@ function CommentCard({
   onCopyLink,
   now,
 }: CommentCardProps) {
-  const [editing, setEditing] = useState(false);
+  const [editing, setEditing] = useState(editDraft !== undefined);
   const [editSaving, setEditSaving] = useState(false);
-  const [editBody, setEditBody] = useState(c.body);
+  const [editBody, setEditBody] = useState(editDraft ?? c.body);
+  const previousEditDraft = useRef(editDraft);
+  useEffect(() => {
+    if (projectComment && previousEditDraft.current !== undefined && editDraft === undefined)
+      setEditing(false);
+    previousEditDraft.current = editDraft;
+  }, [projectComment, editDraft]);
   const editGeneration = useRef(0);
   useEffect(
     () => () => {
@@ -738,6 +768,7 @@ function CommentCard({
             value={editBody}
             onChange={(e) => {
               setEditBody(e.target.value);
+              onEditDraftChange?.(e.target.value);
             }}
             onKeyDown={(e) => {
               if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) saveEdit();
@@ -760,6 +791,7 @@ function CommentCard({
               variant="ghost"
               onClick={() => {
                 setEditing(false);
+                onEditDraftChange?.(null);
               }}
             >
               Cancel
