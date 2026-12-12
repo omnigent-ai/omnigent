@@ -602,6 +602,12 @@ def test_configured_harness_map_covers_all_spellings(
         "hermes",
         "hermes-native",
         "native-hermes",
+        # Muse — headless MSP harness (``muse`` / ``muse-code``) + native TUI
+        # (``muse-native`` / ``native-muse``); all gate on the muse CLI.
+        "muse",
+        "muse-code",
+        "muse-native",
+        "native-muse",
         # Generic ACP is config-gated; the empty fixture has no slug keys.
         "acp",
         # Builtin ACP CLI harnesses: every catalog row + alias, derived so a new

@@ -81,13 +81,15 @@ Canonical `executor.harness` ids:
 | Kimi Code | `kimi` | `kimi-native` |
 | Hermes | `hermes` | `hermes-native` |
 | Pi | `pi` | `pi-native` |
+| Meta Muse Code | `muse` | `muse-native` |
 | Grok Build | `grok` | — |
 | Jcode | `jcode` | — |
 | OpenAI | `openai-agents`, `open-responses` | — |
 | Custom ACP agent | `acp:<slug>` | — |
 
 Aliases such as `claude`, `opencode`, `devin`, `agy`, `github-copilot`,
-`kimi-code`, `qwen-code`, `grok-build` and `native-goose` resolve to these ids.
+`kimi-code`, `qwen-code`, `muse-code`, `native-muse`, `grok-build` and
+`native-goose` resolve to these ids.
 
 Set the Databricks profile under `executor.auth`. The older top-level
 `executor.profile` shorthand is legacy and should not be used in new specs.
@@ -404,6 +406,33 @@ executor:
   harness: hermes              # native: hermes-native (alias: native-hermes)
   model: <provider>/<model-id> # optional; omit for Hermes' configured default
 ```
+
+### Meta Muse Code
+
+`harness: muse` (alias `muse-code`) drives Meta Muse Code's headless
+`muse serve` MSP interface. `harness: muse-native` (alias `native-muse`) is the
+terminal-first path used by `omnigent muse`. Install the `muse` CLI with
+`curl -fsSL https://dev.meta.ai/install.sh | bash` and authenticate it with
+`muse login` or `muse auth set`; Omnigent stores no Muse credential. A headless
+session can instead receive `META_API_KEY` through `env_passthrough`.
+
+```yaml
+executor:
+  harness: muse                # native: muse-native
+  model: muse-wonder-1.0       # optional; omit for Muse's default
+  reasoning_effort: high       # optional: none|minimal|low|medium|high|xhigh|max|ultra
+  config:
+    provider: meta             # optional: meta, echo, or local
+    approval_mode: onRequest   # optional: allowAll|promptUnmatched|onRequest|denyUnmatched
+    turn_idle_timeout: 300     # seconds without Muse stream events before failing the turn
+    env_passthrough: [META_API_KEY]
+```
+
+Muse owns its filesystem and shell tools. Omnigent's builtin tools are exposed
+through a session-scoped MCP relay when available; set `OMNIGENT_MUSE_MCP=0` in
+the runner environment to disable that additive relay. Muse approval prompts
+are mirrored into Omnigent approval cards, mid-turn messages steer the active
+turn, and interrupting a turn sends Muse's turn interrupt.
 
 ### Grok Build and Jcode
 

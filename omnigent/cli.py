@@ -2269,6 +2269,7 @@ _CLICK_SUBCOMMANDS: frozenset[str] = frozenset(
         "kiro",
         "lakebox",
         "login",
+        "muse",
         "opencode",
         "pane-picker",
         "pane-split",
@@ -8894,6 +8895,12 @@ _NATIVE_TERMINAL_DISPATCH_SPECS: dict[str, _NativeTerminalDispatchSpec] = {
     "hermes": _NativeTerminalDispatchSpec(
         module="omnigent.harnesses.hermes_native.main",
         function="run_hermes_native",
+        args_param="extra_args",
+        model_strategy="explicit_passthrough",
+    ),
+    "muse": _NativeTerminalDispatchSpec(
+        module="omnigent.harnesses.muse_native.main",
+        function="run_muse_native",
         args_param="extra_args",
         model_strategy="explicit_passthrough",
     ),

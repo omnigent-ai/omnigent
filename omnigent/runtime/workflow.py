@@ -170,7 +170,15 @@ _logger = logging.getLogger(__name__)
 
 
 AgentHarnessType = Literal[
-    "claude-sdk", "codex", "pi", "openai-agents-sdk", "antigravity", "kimi", "qwen", "goose"
+    "claude-sdk",
+    "codex",
+    "pi",
+    "openai-agents-sdk",
+    "antigravity",
+    "kimi",
+    "qwen",
+    "goose",
+    "muse",
 ]
 
 
@@ -2671,6 +2679,20 @@ def _build_hermes_spawn_env(
     if os_env_payload is not None:
         env["HARNESS_HERMES_OS_ENV"] = os_env_payload
     _apply_harness_path_override(env, "hermes")
+    return env
+
+
+def _build_muse_spawn_env(
+    spec: AgentSpec,
+    *,
+    cwd: Path | None = None,
+    workdir: Path | None = None,
+) -> dict[str, str]:
+    """Build the env-var dict the ``muse`` headless MSP harness reads."""
+    from omnigent.inner.muse_harness import build_muse_spawn_env
+
+    env = build_muse_spawn_env(spec, cwd=cwd, workdir=workdir)
+    _apply_harness_path_override(env, "muse")
     return env
 
 
