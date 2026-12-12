@@ -325,6 +325,9 @@ def _schedule_retry(
     another retry is still waiting. The caller holds the task lock.
     """
     deferred = run.error_code == RATE_LIMITED_STARTUP_ERROR_CODE
+    if run.trigger_key is not None and is_event_trigger_key(run.trigger_key):
+        _schedule_event_retry(session, task, run, now, deferred=deferred)
+        return
     if (
         run.trigger_key is None
         or task.kind == _TIMER_KIND
@@ -357,6 +360,55 @@ def _schedule_retry(
             scheduled_at=retry_at,
             trigger_key=trigger_key,
             trigger_kind=_RETRY_KIND,
+            host_id=occurrence_host_id(_to_entity(task), trigger_key),
+        )
+    )
+
+
+def _schedule_event_retry(
+    session: Session, task: SqlScheduledTask, run: SqlScheduledTaskRun, now: int, *, deferred: bool
+) -> None:
+    """Record the next try of an event run: each event is its own occurrence.
+
+    No later occurrence delivers an event, so the task's placeholder rule and its
+    other events' runs and retries don't stand in for this one; only a retry of
+    this same event already recorded does. The caller holds the task lock.
+    """
+    assert run.trigger_key is not None  # guarded by the caller
+    if task.state not in _RETRYABLE_TASK_STATES or (
+        not deferred and not _has_retry_left(session, task, run)
+    ):
+        return
+    retry_at = now
+    if deferred:
+        retry_at = now + int(deferred_start_delay_s(retry_attempt(run.trigger_key) + 1))
+        due_at = _occurrence_due_at(session, run)
+        if due_at is None or retry_at >= due_at + DEFERRED_START_DEADLINE_S:
+            return
+        retry_at += 1
+    retry_at = max(retry_at, run.scheduled_at + 1)
+    trigger_key = retry_trigger_key(run.trigger_key)
+    exists = session.scalar(
+        select(SqlScheduledTaskRun.id)
+        .where(
+            SqlScheduledTaskRun.workspace_id == run.workspace_id,
+            SqlScheduledTaskRun.scheduled_task_id == task.id,
+            SqlScheduledTaskRun.trigger_key == trigger_key,
+        )
+        .limit(1)
+    )
+    if exists is not None:
+        return
+    session.add(
+        SqlScheduledTaskRun(
+            workspace_id=run.workspace_id,
+            id=uuid.uuid4().hex,
+            scheduled_task_id=task.id,
+            status=_PENDING,
+            scheduled_at=retry_at,
+            trigger_key=trigger_key,
+            trigger_kind=_RETRY_KIND,
+            # The retry keeps the host the event's run was recorded for.
             host_id=occurrence_host_id(_to_entity(task), trigger_key),
         )
     )
@@ -2768,8 +2820,15 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             if _past_retry_limit(session, task, row):
                 _skip_run(row, now, "retry_cancelled")
                 return None
-            if attempt > 0 and task.next_run_at is not None and task.next_run_at <= now:
+            if (
+                attempt > 0
+                and task.next_run_at is not None
+                and task.next_run_at <= now
+                and not is_event_trigger_key(row.trigger_key)
+            ):
                 # That occurrence takes its place, even if another replica records it later.
+                # An event task's rule is a placeholder that delivers no event, so its
+                # retries are not replaced.
                 _skip_run(row, now, "retry_superseded")
                 return None
             host_id = occurrence_host_id(snapshot, row.trigger_key)

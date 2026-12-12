@@ -27,7 +27,14 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, Protocol, get_args
 
 import cachetools
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 from omnigent.db.db_models import current_workspace_id
 from omnigent.db.workspace_cache import WorkspaceScopedCache
@@ -158,6 +165,15 @@ _MAX_SESSION_FILTER_IDS = 128
 _MAX_MUTED_SESSION_IDS = 256
 _MAX_LABEL_FILTERS = 16
 _MAX_LABEL_VALUE_CHARS = 128
+# Raw collection sizes checked before item validation; duplicates count against them.
+_RAW_COLLECTION_LIMITS = {
+    "events": 64,
+    "agent_ids": _MAX_FILTER_IDS,
+    "project_ids": _MAX_FILTER_IDS,
+    "session_ids": _MAX_SESSION_FILTER_IDS,
+    "muted_session_ids": _MAX_MUTED_SESSION_IDS,
+    "labels": _MAX_LABEL_FILTERS,
+}
 
 
 def _clean_id_list(
@@ -213,6 +229,21 @@ class SessionTriggerConfig(BaseModel):
     title_contains: str | None = Field(default=None, min_length=1, max_length=256)
     muted_session_ids: list[str] | None = Field(default=None)
     include_own_sessions: bool = False
+
+    @model_validator(mode="before")
+    @classmethod
+    def _bound_raw_collections(cls, data: Any) -> Any:
+        """Refuse an oversized collection before any of its items is validated.
+
+        The field validators' limits apply to the normalized value, so a list of
+        many duplicates would otherwise be validated item by item first.
+        """
+        if isinstance(data, Mapping):
+            for field_name, limit in _RAW_COLLECTION_LIMITS.items():
+                value = data.get(field_name)
+                if isinstance(value, list | tuple | dict | set | frozenset) and len(value) > limit:
+                    raise ValueError(f"{field_name} may contain at most {limit} entries")
+        return data
 
     @field_validator("events")
     @classmethod
