@@ -198,7 +198,7 @@ blaxel = ["blaxel>=0.4.1,<0.5"]
 # local embedded micro-VMs (KVM/HVF, no daemon) or a remote `boxlite serve`
 # pool. Same lazy-import posture as the modal/daytona extras. Pre-1.0 SDK: pin
 # minor.
-boxlite = ["boxlite>=0.9.5,<1"]
+boxlite = ["boxlite>=0.14.1,<0.15"]
 # Microsandbox launcher: local libkrun microVMs with an optional embedded SDK.
 # Require 0.6.9 for upstream bug fixes and pin the beta SDK's minor version.
 microsandbox = ["microsandbox>=0.6.9,<0.7"]
