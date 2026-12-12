@@ -1053,16 +1053,9 @@ def test_configured_harness_map_reports_version_too_low_for_outdated_clis(
         # An unanswered probe passes the readiness gate, so the CLI is not the cause.
         ("claude-native", "unresponsive", None),
         ("claude-native", "usable", None),
-        # Spellings the gate resolves to a CLI through an alias or family rather
-        # than the install-name table, so they must name the same missing CLI.
-        ("native-claude", "missing", HARNESS_BINARY_MISSING),
+        # An alias the gate resolves through its family rather than the install-name
+        # table; the every-spelling guard below covers the rest.
         ("codex", "missing", HARNESS_BINARY_MISSING),
-        ("native-codex", "missing", HARNESS_BINARY_MISSING),
-        ("native-pi", "missing", HARNESS_BINARY_MISSING),
-        ("opencode", "missing", HARNESS_BINARY_MISSING),
-        ("kimi-code", "missing", HARNESS_BINARY_MISSING),
-        ("devin", "missing", HARNESS_BINARY_MISSING),
-        ("devin-acp", "missing", HARNESS_BINARY_MISSING),
     ],
 )
 def test_harness_cli_unavailable_reason_names_only_the_states_that_fail_the_gate(
