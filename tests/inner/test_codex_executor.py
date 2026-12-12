@@ -2196,6 +2196,12 @@ class TestCodexExecutor(unittest.TestCase):
             class TimedEvents(asyncio.Queue):
                 async def get(queue_self):
                     await asyncio.sleep(0)
+                    if not events:
+                        # The final answer releases the turn; Codex then ends it.
+                        return {
+                            "method": "turn/completed",
+                            "params": {"turn": {"id": "turn-1", "status": "completed"}},
+                        }
                     self.assertEqual(session.active_turn_id, "turn-1")
                     clock.now, message = events.pop(0)
                     return message
@@ -2417,6 +2423,101 @@ class TestCodexExecutor(unittest.TestCase):
             # The cached usage must be cleared after consumption so the next
             # turn doesn't inherit stale numbers.
             self.assertIsNone(session._last_turn_usage)
+
+        _run(_t())
+
+    def test_app_server_run_turn_collects_usage_after_final_answer(self):
+        """Codex reports a turn's usage after its final-answer item.
+
+        Real order is final-answer ``item/completed``, then
+        ``thread/tokenUsage/updated``, then ``turn/completed``; the turn must
+        drain that tail instead of reporting ``usage=None``. A server request
+        arriving in the tail stays queued, unanswered, for the next turn.
+        """
+
+        async def _t():
+            session = _CodexAppServerSession(
+                codex_path="/bin/echo",
+                cwd="/tmp/workspace",
+                env={},
+                tool_executor=None,
+            )
+            session.start = AsyncMock()
+            session._proc = _FakeProcess()
+            session.thread_id = "thread-1"
+            session._request = AsyncMock(return_value={"result": {"turn": {"id": "turn-1"}}})
+            session._send_response = AsyncMock()
+            session._send_error = AsyncMock()
+            approval_request = {
+                "id": 42,
+                "method": "item/commandExecution/requestApproval",
+                "params": {"turnId": "turn-1", "command": "pwd"},
+            }
+            counters = {
+                "inputTokens": 500,
+                "cachedInputTokens": 300,
+                "outputTokens": 60,
+                "totalTokens": 560,
+            }
+
+            async def _inject_events() -> None:
+                await asyncio.sleep(0.01)
+                session._events.put_nowait(
+                    {
+                        "method": "item/completed",
+                        "params": {
+                            "turnId": "turn-1",
+                            "item": {
+                                "id": "msg-1",
+                                "type": "agentMessage",
+                                "phase": "final_answer",
+                                "text": "done",
+                            },
+                        },
+                    }
+                )
+                await asyncio.sleep(0.01)
+                session._events.put_nowait(approval_request)
+                session._events.put_nowait(
+                    self._usage_update_event("turn-1", last=counters, total=counters)
+                )
+                session._events.put_nowait(
+                    {"method": "turn/completed", "params": {"turn": {"id": "turn-1"}}}
+                )
+
+            inject_task = asyncio.create_task(_inject_events())
+            events = [
+                event
+                async for event in session.run_turn(
+                    messages=[{"role": "user", "content": "hi"}],
+                    tools=[],
+                    system_prompt="",
+                    model="gpt-5.4-mini",
+                    cwd=".",
+                    sandbox="workspace-write",
+                )
+            ]
+            await inject_task
+
+            self.assertEqual(len(events), 2)
+            self.assertIsInstance(events[1], TurnComplete)
+            self.assertEqual(events[1].response, "done")
+            self.assertEqual(
+                events[1].usage,
+                {
+                    "input_tokens": 200,
+                    "cache_read_input_tokens": 300,
+                    "output_tokens": 60,
+                    "total_tokens": 560,
+                    "context_tokens": 560,
+                    "model": "gpt-5.4-mini",
+                },
+            )
+            self.assertIsNone(session.active_turn_id)
+            session._send_response.assert_not_called()
+            session._send_error.assert_not_called()
+            self.assertEqual(session._events.qsize(), 1)
+            self.assertIs(session._events.get_nowait(), approval_request)
 
         _run(_t())
 
