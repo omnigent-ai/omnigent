@@ -829,7 +829,11 @@ def restore(
         try:
             host_service(runner, "stop")
         except SWITCH_ERRORS as exc:
-            runner.say(f"stopping the host failed; the failed release may still run: {exc!r}")
+            runner.say(f"stopping the host failed: {exc!r}")
+            if not host_stopped(runner):
+                # A live host runs from `current`'s files, so `current` mustn't move under it.
+                runner.say("the failed release still runs, so the links stay on it")
+                return False
     try:
         switch_links(config, *links)
     except OSError as exc:
@@ -1154,6 +1158,14 @@ def setup_preflight(config: Config, environ: Mapping[str, str]) -> None:
     host = existing_host(config, environ)
     if host is not None and not host.ours:
         raise DogfoodError(manual_replace_steps(host))
+
+
+def host_stopped(runner: Runner) -> bool:
+    """Whether systemd says the host service has no main process; ``False`` if unknown."""
+    try:
+        return service_main_pid(runner) is None
+    except SWITCH_ERRORS:
+        return False
 
 
 def service_main_pid(runner: Runner) -> int | None:

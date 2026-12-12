@@ -243,6 +243,8 @@ class FakeSystem:
         self.on_build: Callable[[], None] | None = None
         # Host lifecycle steps in order, with the release `current` named at each.
         self.events: list[tuple[str, str | None]] = []
+        # Releases whose host survives `systemctl stop`, which then fails.
+        self.stop_fails: set[str] = set()
         # Seconds a command takes on the clock; past its timeout it is killed instead.
         self.duration: Callable[[list[str]], float] | None = None
 
@@ -357,7 +359,10 @@ class FakeSystem:
             code, out = self.omnigent(argv[argv.index("omnigent") + 1 :], dict(env or {}))
         elif argv[0] == "systemctl" and "stop" in argv and dogfood.HOST_SYSTEMD_UNIT in argv:
             self.events.append(("stop", self.running_release()))
-            self.host_pid = self.service_pid = None
+            if self.host_release in self.stop_fails and self.host_pid is not None:
+                code = 1
+            else:
+                self.host_pid = self.service_pid = None
         elif (
             argv[0] == "systemctl"
             and ("restart" in argv or "start" in argv)
@@ -463,6 +468,20 @@ def test_update_moves_both_links_and_restarts_the_installed_unit(system, tmp_pat
     assert system.unit.read_bytes() == installed
     assert b"OMNIGENT_DISABLE_KEYRING=1" in installed
     assert dogfood.read_state(system.config)["last_update"]["result"] == "ok"
+
+
+def test_a_rollback_leaves_the_links_while_the_failed_release_still_runs(system, tmp_path):
+    install(system, tmp_path, "z")
+    install(system, tmp_path, "a")
+    system.broken.add("b" * 12)
+    system.stop_fails.add("b" * 12)
+
+    assert update(system, tmp_path, "b") == 1
+
+    # `current` must not move under a live host: it runs from its release's files.
+    assert (system.host_release, links(system.config)) == ("b" * 12, ("b", "a"))
+    assert system.host_pid is not None
+    assert dogfood.read_state(system.config)["last_update"]["result"] == "rollback failed"
 
 
 def test_an_unrelated_healthy_host_does_not_hide_a_failed_update(system, tmp_path) -> None:
