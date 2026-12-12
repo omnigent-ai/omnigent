@@ -466,6 +466,26 @@ def _process_log_file_from_env() -> Path | None:
     return Path(value).expanduser() if value else None
 
 
+# Log file the spawning parent published for this process, kept after
+# configure_process_logging removes the variable from os.environ.
+_parent_published_log_path: Path | None = None
+
+
+def shared_process_log_env() -> dict[str, str]:
+    """Return the env entry that lets a helper child append to this process's log.
+
+    ``configure_process_logging`` removes ``OMNIGENT_PROCESS_LOG_FILE`` from
+    ``os.environ`` so tools and agent commands this process starts do not write
+    into its log. A child that should log into the same file on purpose (the
+    runner's harness process) gets the entry back explicitly through this.
+
+    :returns: ``{"OMNIGENT_PROCESS_LOG_FILE": "/…/runner-ab12.log"}`` when the
+        parent published a log file for this process, else ``{}``.
+    """
+    path = _parent_published_log_path or _process_log_file_from_env()
+    return {PROCESS_LOG_FILE_ENV_VAR: str(path)} if path is not None else {}
+
+
 # Log file this process writes to, published by configure_process_logging so
 # error paths can point the user at it.
 _current_process_log_path: Path | None = None
@@ -1046,11 +1066,21 @@ def configure_process_logging(
     requested and an interactive terminal stream is available. When provided,
     ``debug_log_send`` receives prepared debug-log batches on a daemon thread;
     otherwise the environment-gated ZeroBus sender remains the default.
+    A log file published in ``OMNIGENT_PROCESS_LOG_FILE`` is removed from
+    ``os.environ`` once read; see :func:`shared_process_log_env`.
     """
-    global _current_process_log_path
+    global _current_process_log_path, _parent_published_log_path
 
     resolved_level = effective_log_level() if level is None else level
-    path = Path(log_path).expanduser() if log_path is not None else _process_log_file_from_env()
+    # The published file belongs to this process: commands it starts must not
+    # inherit the variable and append their own logs to it.
+    published = _process_log_file_from_env()
+    os.environ.pop(PROCESS_LOG_FILE_ENV_VAR, None)
+    if log_path is not None:
+        path: Path | None = Path(log_path).expanduser()
+    else:
+        path = published or _parent_published_log_path
+        _parent_published_log_path = path
     if path is None:
         path = create_process_log_path(destination)
         # A process that dies before its first record would leave this
