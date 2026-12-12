@@ -1194,7 +1194,7 @@ async def _run_fire_for_task(
         # A connected-host session pins its host, so every later run routes there.
         start_fire_stage("session_record", session_id=conv.id)
         await _keep_first_session(
-            deps, stored, conv.id, host_id=None if managed else effective.host_id
+            deps, stored, conv, host_id=None if managed else effective.host_id
         )
     except _SessionTaken as exc:
         await _discard_session(deps, conv)
@@ -1891,7 +1891,7 @@ class _SessionTaken(Exception):
 
 
 async def _keep_first_session(
-    deps: FireDeps, task: ScheduledTask, session_id: str, *, host_id: str | None
+    deps: FireDeps, task: ScheduledTask, conv: Conversation, *, host_id: str | None
 ) -> bool:
     """Record the session a continue task's first firing created as the one it continues.
 
@@ -1905,6 +1905,7 @@ async def _keep_first_session(
     :raises _SessionNotRecorded: The write failed, and re-reading the task did
         not show it landed.
     """
+    session_id = conv.id
     if task.session_mode != "continue":
         return False
     try:
@@ -1926,7 +1927,7 @@ async def _keep_first_session(
             _logger.exception("scheduled fire: could not re-read task %s", task.id)
             raise _SessionNotRecorded(certain=False) from None
         if stored is not None and stored.session_id == session_id:
-            return True
+            return await _mark_continued(deps, conv)
         raise _SessionNotRecorded(certain=True) from None
     if outcome == "taken":
         try:
@@ -1944,7 +1945,25 @@ async def _keep_first_session(
             task.id,
         )
         return False
-    return True
+    return await _mark_continued(deps, conv)
+
+
+async def _mark_continued(deps: FireDeps, conv: Conversation) -> bool:
+    """Mark a session an automation continues, exempting it from idle retention.
+
+    Best-effort like the rest of the adoption path: a failed marker write is
+    logged and the run continues — the session was recorded regardless.
+    """
+    try:
+        return await asyncio.to_thread(
+            deps.conversation_store.note_continuation_target, conv.id, conv
+        )
+    except OmnigentError:
+        _logger.warning("scheduled fire: session %s was archived as it was recorded", conv.id)
+        return True
+    except Exception:
+        _logger.exception("scheduled fire: could not mark session %s as continued", conv.id)
+        return True
 
 
 async def _discard_session(deps: FireDeps, conv: Conversation) -> bool:

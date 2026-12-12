@@ -3253,6 +3253,11 @@ def create_scheduled_tasks_router(
                     state="paused" if origin else "active",
                 )
 
+        # The session this timer or loop wakes is a continue target from the
+        # moment the task is saved: mark it now, before a wake scheduled past
+        # the idle window can let retention take the session it must wake.
+        await asyncio.to_thread(conversation_store.note_continuation_target, conv.id, conv)
+
         replaced: ScheduledTask | None = None
         task, cancellation = await save()
 

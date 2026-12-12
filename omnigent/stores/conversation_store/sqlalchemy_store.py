@@ -2337,7 +2337,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             # locks it against arm_loop's own lock; ordinary label mutations
             # keep their previous, lock-free path.
             takes_lock = closing or LOOP_TIMER_SUPERSEDED_LABEL_KEY in stable_updates
-            if not takes_lock and self.idle_archive_enabled:
+            if not takes_lock and self._idle_archive_active():
                 takes_lock = any(_is_pin_label_key(key) for key in stable_updates)
             if takes_lock:
                 self._lock_conversation(session, conversation_id)
@@ -2811,7 +2811,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 # conditional idle archive locks them, so a family pin
                 # serializes with it as a whole instead of committing
                 # invisibly inside it — while retention runs.
-                if self.idle_archive_enabled:
+                if self._idle_archive_active():
                     for member_id in sorted(ids):
                         self._lock_conversation(labels_session, member_id)
                 self._require_family_representative(labels_session, ids, session_id, family_id)
@@ -4907,7 +4907,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         def write(session: Session) -> None:
             # Same serialization as set_labels, for pin keys only while
             # retention runs.
-            if self.idle_archive_enabled and _is_pin_label_key(key):
+            if self._idle_archive_active() and _is_pin_label_key(key):
                 self._lock_conversation(session, conversation_id)
             session.execute(
                 delete(SqlConversationLabel).where(
@@ -5061,7 +5061,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             owner_key = (current_workspace_id(), conversation_id)
             updates: dict[str, str] = {}
             stamp = now_epoch()
-            if note_continuation and self.idle_archive_enabled:
+            if note_continuation and self._idle_archive_active():
                 # Stamped before the pending-chain early returns below, so an
                 # idempotent repeat still marks the continued session.
                 _upsert_labels(
@@ -6330,6 +6330,16 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         return run_write_transaction(self._session_immediate, "archive_if_runner", write)
 
+    def _idle_archive_active(self) -> bool:
+        """Whether idle-retention coordination should run right now.
+
+        The gate is evaluated at each use so coordination follows the live
+        feature flag; an archive transaction already running re-reads its
+        protections under row locks, so a flip cannot undermine it.
+        """
+        gate = self.idle_archive_gate
+        return gate is not None and gate()
+
     def _protection_label_state(
         self, session: Session, conversation_id: str, *, for_update: bool = False
     ) -> str:
@@ -6476,7 +6486,7 @@ class SqlAlchemyConversationStore(ConversationStore):
 
     def note_continuation_target(self, session_id: str, observed: Conversation | None) -> bool:
         """See :meth:`ConversationStore.note_continuation_target`."""
-        if not self.idle_archive_enabled:
+        if not self._idle_archive_active():
             return observed is not None
 
         def write(session: Session) -> bool:

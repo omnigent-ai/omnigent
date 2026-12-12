@@ -3730,7 +3730,7 @@ def test_pin_writes_keep_their_disabled_path_statements(
         conversation_store.set_family_pin(conv.id, "", user_id="owner@example.test")
     assert not any("UPDATE conversations" in statement for statement in statements), statements
 
-    conversation_store.idle_archive_enabled = True
+    conversation_store.idle_archive_gate = lambda: True
     with recorded_statements(engines=[conversation_store._conv_engine]) as statements:
         conversation_store.set_labels(conv.id, {pin_key: "1"})
         conversation_store.delete_label(conv.id, pin_key)
@@ -3772,7 +3772,7 @@ def test_archive_if_idle_serializes_with_family_pin_publication(
     )
     conversation_store.add_new_sibling(representative.id, member.id, user_id="owner@example.test")
     # The member locks serialize family pins only while retention runs.
-    conversation_store.idle_archive_enabled = True
+    conversation_store.idle_archive_gate = lambda: True
     far_future = 4_000_000_000
     archive_at_probe = threading.Event()
     resume_archive = threading.Event()

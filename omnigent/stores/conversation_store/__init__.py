@@ -661,11 +661,15 @@ class ConversationStore(ABC):
     updates, and deletion.
     """
 
-    # Whether this server runs the idle-automation archive, set once the
-    # retention loop is wired. Pin writes and continuation saves take their
-    # extra coordination locks only while it is on, so a deployment with
-    # retention disabled keeps its previous statements.
-    idle_archive_enabled: bool = False
+    # The live gate for idle-retention coordination, set once the retention
+    # loop is wired: it is evaluated at each use, so pin writes and
+    # continuation saves take their extra coordination only while retention
+    # actually runs — flipped live with the feature flag — and a deployment
+    # with retention off keeps its previous statements. ``None`` never
+    # coordinates. Coordination ordering is safe under a flip: the conditional
+    # archive re-reads protections under its row locks, so closing the gate
+    # cannot undermine an archive transaction already running.
+    idle_archive_gate: Callable[[], bool] | None = None
 
     def sessions_with_pending_inputs(self, session_ids: list[str]) -> list[str]:
         """Find saved inputs among at most 200 sessions in the current workspace."""

@@ -924,6 +924,13 @@ def ensure_manager(
             )
             if saved is None:
                 raise OmnigentError("The Slack watcher changed; retry", code=ErrorCode.CONFLICT)
+            # The watcher continues the prepared session: mark it as a
+            # continue target so idle retention keeps the manager's session.
+            # Best-effort like the rest of the repair: a factory without the
+            # store skips it, and the firing marks the session anyway.
+            conversations = factory.conversation_store
+            if conversations is not None:
+                conversations.note_continuation_target(prepared_session.session_id, None)
             attached = True
             if pending is not None:
                 cleanup_pending_manager(

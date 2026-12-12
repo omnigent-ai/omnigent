@@ -984,11 +984,13 @@ so a person's fork of a continued session is their own. The other order is
 refused instead: a task cannot be saved onto a session the archive already
 archived; unarchive it first.
 
-Residuals, accepted: during a mixed-version rollout an older replica's save
-does not stamp the marker, and a task saved before the upgrade is only
-marked at its next firing. The feature is off by default — enable it only
-after every replica has been upgraded, and fire each existing continue task
-once (or re-save it) to mark its target.
+Targets saved before retention ran are covered twice: a backfill pages the
+whole task table in bounded batches before this process's first sweep,
+marking every continue target it finds, and a continue task's first firing
+marks the session it adopts. Residuals, accepted: during a mixed-version
+rollout an older replica's save does not stamp the marker, and the backfill
+marks only what the task table still holds. The feature is off by default —
+enable it only after every replica has been upgraded.
 
 ## Turning automations off for some callers
 

@@ -6,20 +6,24 @@ import asyncio
 import logging
 import random
 from collections.abc import Callable
+from contextlib import suppress
 
 from omnigent.db.db_models import workspace_scope
 from omnigent.db.utils import now_epoch
 from omnigent.entities import Conversation
+from omnigent.errors import OmnigentError
 from omnigent.stores.conversation_store import (
     CONTINUED_BY_AUTOMATION_LABEL_KEY,
     CREATED_BY_SESSION_LABEL_KEY,
     SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
     ConversationStore,
 )
+from omnigent.stores.scheduled_task_store import ScheduledTaskStore
 
 _logger = logging.getLogger(__name__)
 
 _SESSION_PAGE_SIZE = 200
+_BACKFILL_PAGE_SIZE = 200
 # Mirrors the provenance walk's cap: a creator chain this deep (or cyclic) is
 # treated as unverifiable and its sessions are kept.
 _MAX_CREATOR_LOOKUPS = 32
@@ -83,6 +87,7 @@ class AutomationIdleArchiver:
         self,
         *,
         conversations: ConversationStore,
+        scheduled_tasks: ScheduledTaskStore,
         idle_seconds: int,
         sweep_interval_s: float,
         enabled: Callable[[], bool],
@@ -93,6 +98,7 @@ class AutomationIdleArchiver:
         Configure the archiver; :meth:`poll_due` drives it.
 
         :param conversations: Store whose idle sessions are swept.
+        :param scheduled_tasks: Store whose continue targets the backfill marks.
         :param idle_seconds: Idle age at which a session may be archived.
         :param sweep_interval_s: Average seconds between this replica's sweeps.
         :param enabled: Live gate checked before any I/O and between pages.
@@ -106,6 +112,7 @@ class AutomationIdleArchiver:
         if session_page_size <= 0:
             raise ValueError("page size must be positive")
         self._conversations = conversations
+        self._scheduled_tasks = scheduled_tasks
         self._idle_seconds = idle_seconds
         self._sweep_interval_s = sweep_interval_s
         self._enabled = enabled
@@ -114,6 +121,11 @@ class AutomationIdleArchiver:
         self._sweep_task: asyncio.Task[int] | None = None
         self._next_sweep_at: int | None = None
         self._conditional_archive_supported = True
+        # Backfill state is process-local: marking is idempotent, so a restart
+        # or a fresh replica repeats pages without harm.
+        self._backfill_done = False
+        self._backfill_cursor: tuple[int, str] | None = None
+        self._backfill_task: asyncio.Task[None] | None = None
 
     async def poll_due(self) -> None:
         """Start a sweep when the gate is open and one is due.
@@ -125,6 +137,23 @@ class AutomationIdleArchiver:
         the gate together; a still-running sweep holds the next one.
         """
         if not self._enabled():
+            return
+        # No session is archived until every continue target saved before this
+        # process ran carries the marker: the backfill marks them first, page
+        # by page, resuming from its cursor if the gate closed on it.
+        if not self._backfill_done:
+            if self._backfill_task is not None and not self._backfill_task.done():
+                return
+            failed = (
+                None
+                if self._backfill_task is None or self._backfill_task.cancelled()
+                else self._backfill_task.exception()
+            )
+            if failed is not None:
+                _logger.warning("Idle retention backfill failed", exc_info=failed)
+            self._backfill_task = asyncio.create_task(
+                self._backfill_once(), name="automation-idle-backfill"
+            )
             return
         now = self._clock()
         if self._next_sweep_at is None:
@@ -147,24 +176,70 @@ class AutomationIdleArchiver:
         )
         self._sweep_task = asyncio.create_task(self.sweep_once(), name="automation-idle-archive")
 
-    async def shutdown(self) -> None:
-        """Stop an in-flight sweep and wait for it to settle without raising.
+    async def _backfill_once(self) -> None:
+        """Mark every continue target that exists before the first sweep.
 
-        A sweep that already failed with an ordinary database error is logged
+        Raw primary-key batches over the task table, every filter applied
+        here: each page holds one bounded query, and the cursor survives a
+        closed gate so the next open poll resumes where this pass stopped.
+        A task store that cannot scan fails closed — the backfill never
+        finishes, so no sweep ever runs.
+        """
+        while True:
+            if not self._enabled():
+                return
+            try:
+                page = await asyncio.to_thread(
+                    self._scheduled_tasks.scan_tasks_page,
+                    after=self._backfill_cursor,
+                    limit=_BACKFILL_PAGE_SIZE,
+                )
+            except NotImplementedError:
+                _logger.warning(
+                    "The scheduled task store cannot be scanned; idle automation sessions are kept"
+                )
+                return
+            for workspace_id, _task_id, session_id, state in page:
+                if session_id is None or state == "deleted":
+                    continue
+                # An archived target stays archived; the task's next firing
+                # reports it as before.
+                with workspace_scope(workspace_id), suppress(OmnigentError):
+                    await asyncio.to_thread(
+                        self._conversations.note_continuation_target,
+                        session_id,
+                        None,  # The marker needs no hydrated row.
+                    )
+            if len(page) < _BACKFILL_PAGE_SIZE:
+                self._backfill_done = True
+                self._backfill_cursor = None
+                return
+            self._backfill_cursor = (page[-1][0], page[-1][1])
+
+    async def shutdown(self) -> None:
+        """Stop an in-flight sweep or backfill and wait for it to settle.
+
+        A task that already failed with an ordinary database error is logged
         here instead of re-raising: shutdown runs inside the lifespan's
         cleanup sequence, and a retention failure must not skip the rest of it.
         """
-        task = self._sweep_task
-        self._sweep_task = None
-        if task is None:
-            return
-        task.cancel()
-        try:
-            await task
-        except asyncio.CancelledError:
-            pass
-        except Exception:
-            _logger.warning("Idle automation retention sweep failed", exc_info=True)
+        for name, task in (
+            ("sweep", self._sweep_task),
+            ("backfill", self._backfill_task),
+        ):
+            if name == "sweep":
+                self._sweep_task = None
+            else:
+                self._backfill_task = None
+            if task is None:
+                continue
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                _logger.warning("Idle automation retention %s failed", name, exc_info=True)
 
     async def sweep_once(self, *, now: int | None = None) -> int:
         """Run one complete cross-workspace sweep and return the archive count.

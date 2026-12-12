@@ -102,10 +102,11 @@ def _archiver(
     enabled: Callable[[], bool] | None = None,
     session_page_size: int = 200,
 ) -> AutomationIdleArchiver:
-    # The app enables the store's coordination locks when it wires retention.
-    conversations.idle_archive_enabled = True
+    # The app wires a live gate when it wires retention; the tests wire one too.
+    conversations.idle_archive_gate = lambda: True
     return AutomationIdleArchiver(
         conversations=conversations,
+        scheduled_tasks=tasks,
         idle_seconds=idle_seconds,
         sweep_interval_s=30,
         enabled=enabled or (lambda: True),
@@ -178,7 +179,7 @@ async def test_archives_per_workspace_and_keeps_continued_targets(
 ) -> None:
     """A continued session is kept in its own workspace; other workspaces still sweep."""
     # Retention runs from the start, as a wired server does, so the saves mark.
-    conversations.idle_archive_enabled = True
+    conversations.idle_archive_gate = lambda: True
     continued = _automation_session(conversations, "task-1")
     _continued_task(conversations, continued)
     free = _automation_session(conversations, "task-2")
@@ -362,6 +363,104 @@ async def test_a_continuation_target_saved_after_the_scan_is_kept(
     assert not _is_archived(conversations, child)
 
 
+async def test_an_existing_target_at_enablement_is_kept_after_the_backfill(
+    conversations: SqlAlchemyConversationStore,
+    tasks: SqlAlchemyScheduledTaskStore,
+) -> None:
+    """A target saved before retention ran is marked by the enablement backfill.
+
+    The backfill pages the whole task table in bounded batches before the
+    first sweep, so a pre-enablement continue target — with no marker, since
+    its save ran with coordination off — is kept once retention starts.
+    """
+    from omnigent.db.db_models import SqlConversation
+
+    target = _automation_session(conversations, "task-1")
+    untargeted = _automation_session(conversations, "task-2")
+    # The save predates retention: no marker, and the task row points at it.
+    tasks.create(
+        scheduled_task_id=_uid("pre-enable"),
+        name="continue the run",
+        prompt="p",
+        rrule="FREQ=DAILY",
+        user_id=None,
+        agent_id=_uid("agent"),
+        timezone="UTC",
+        session_mode="continue",
+        session_id=target.id,
+    )
+    assert (
+        CONTINUED_BY_AUTOMATION_LABEL_KEY not in conversations.get_conversation(target.id).labels
+    )
+    # An idle session the backfill must not touch beyond the scan's pages.
+    with conversations._conv_session("test_setup") as setup:
+        setup.get(SqlConversation, (0, target.id)).updated_at = 1
+        setup.get(SqlConversation, (0, untargeted.id)).updated_at = 1
+
+    archiver = _archiver(conversations, tasks)
+    clock = {"now": _SWEEP_AT}
+    archiver._clock = lambda: clock["now"]  # type: ignore[method-assign]
+    await archiver.poll_due()  # Spawns the backfill.
+    assert archiver._backfill_task is not None
+    await asyncio.wait_for(archiver._backfill_task, 10)
+    assert archiver._backfill_done is True
+    assert CONTINUED_BY_AUTOMATION_LABEL_KEY in conversations.get_conversation(target.id).labels
+
+    await archiver.poll_due()  # Arms the interval.
+    clock["now"] += 31
+    await archiver.poll_due()
+    sweep = archiver._sweep_task
+    assert sweep is not None
+    await asyncio.wait_for(sweep, 10)
+
+    assert not _is_archived(conversations, target)
+    assert _is_archived(conversations, untargeted)
+
+
+async def test_a_first_adopted_session_is_kept(
+    conversations: SqlAlchemyConversationStore,
+    tasks: SqlAlchemyScheduledTaskStore,
+) -> None:
+    """The session a continue task's first firing adopts is marked at adoption.
+
+    A schedule whose interval outlives the idle window would otherwise let the
+    sweep take the adopted session before its second run.
+    """
+    from omnigent.server.scheduled.fire import FireDeps, _mark_continued
+
+    adopted = _automation_session(conversations, "task-1")
+    # Retention runs, as it does when the adopting firing happens.
+    conversations.idle_archive_gate = lambda: True
+    deps = FireDeps(
+        scheduled_task_store=tasks,
+        agent_store=None,
+        conversation_store=conversations,
+        permission_store=None,
+        policy_store=None,
+        host_store=None,
+        host_registry=None,
+        agent_cache=None,
+        runner_router=None,
+        tunnel_registry=None,
+        file_store=None,
+        artifact_store=None,
+        sandbox_config=None,
+        managed_launches=None,
+        startup_inputs=None,
+        app_state=None,
+        project_store=None,
+        single_user_owner=None,
+        host_reconnect_grace_s=180,
+    )
+
+    assert await _mark_continued(deps, adopted) is True
+
+    assert CONTINUED_BY_AUTOMATION_LABEL_KEY in conversations.get_conversation(adopted.id).labels
+    archived = await _archiver(conversations, tasks).sweep_once()
+    assert archived == 0
+    assert not _is_archived(conversations, adopted)
+
+
 async def test_a_firing_marks_its_continued_session(
     conversations: SqlAlchemyConversationStore,
     tasks: SqlAlchemyScheduledTaskStore,
@@ -392,7 +491,7 @@ async def test_a_firing_marks_its_continued_session(
     )
 
     # The enabled write differs only by the marker: one extra label statement.
-    conversations.idle_archive_enabled = True
+    conversations.idle_archive_gate = lambda: True
     with recorded_statements(engines=[conversations._conv_engine]) as enabled_statements:
         conversations.update_scheduled_run_label(
             continued.id, run_id, action="begin", note_continuation=True
@@ -400,7 +499,7 @@ async def test_a_firing_marks_its_continued_session(
     assert CONTINUED_BY_AUTOMATION_LABEL_KEY in conversations.get_conversation(continued.id).labels
     del enabled_statements
 
-    conversations.idle_archive_enabled = True
+    conversations.idle_archive_gate = lambda: True
     conversations.update_scheduled_run_label(
         continued.id, run_id, action="begin", note_continuation=True
     )
@@ -453,7 +552,7 @@ async def test_a_continuation_refresh_returns_only_existence(
     included; the refresh must not replace that read with a bare row.
     """
     automation = _automation_session(conversations, "task-1")
-    conversations.idle_archive_enabled = True
+    conversations.idle_archive_gate = lambda: True
     observed = conversations.get_conversation(automation.id)
 
     assert conversations.note_continuation_target(automation.id, observed) is True
@@ -470,7 +569,7 @@ async def test_continuation_refresh_is_a_passthrough_while_retention_is_off(
 
     automation = _automation_session(conversations, "task-1")
     observed = conversations.get_conversation(automation.id)
-    assert conversations.idle_archive_enabled is False
+    assert conversations.idle_archive_gate is None
 
     with recorded_statements(
         engines=[conversations._conv_engine, conversations._engine]
@@ -646,6 +745,7 @@ async def test_a_flag_off_sweep_reads_nothing(
     _automation_session(conversations, "task-1")
     archiver = AutomationIdleArchiver(
         conversations=conversations,
+        scheduled_tasks=tasks,
         idle_seconds=_WINDOW,
         sweep_interval_s=30,
         enabled=lambda: False,
@@ -674,6 +774,7 @@ async def test_a_closed_gate_at_startup_starts_retention_when_it_opens(
     clock = {"now": _SWEEP_AT}
     archiver = AutomationIdleArchiver(
         conversations=conversations,
+        scheduled_tasks=tasks,
         idle_seconds=_WINDOW,
         sweep_interval_s=30,
         enabled=lambda: gate["open"],
@@ -688,7 +789,10 @@ async def test_a_closed_gate_at_startup_starts_retention_when_it_opens(
     assert statements == []
 
     gate["open"] = True
-    await archiver.poll_due()  # Arms a random part of one interval; no sweep yet.
+    await archiver.poll_due()  # Spawns the enablement backfill; no sweep yet.
+    assert archiver._backfill_task is not None
+    await asyncio.wait_for(archiver._backfill_task, 10)
+    await archiver.poll_due()  # Arms a random part of one interval.
     clock["now"] += 31
     await archiver.poll_due()
     sweep = archiver._sweep_task
@@ -707,11 +811,16 @@ async def test_a_due_poll_holds_the_next_sweep_while_one_runs(
     release = asyncio.Event()
     archiver = AutomationIdleArchiver(
         conversations=conversations,
+        scheduled_tasks=tasks,
         idle_seconds=_WINDOW,
         sweep_interval_s=30,
         enabled=lambda: gate["open"],
         clock=lambda: _SWEEP_AT,
     )
+    # Complete the enablement backfill so the polls go straight to sweeps.
+    await archiver.poll_due()
+    assert archiver._backfill_task is not None
+    await asyncio.wait_for(archiver._backfill_task, 10)
 
     original = archiver.sweep_page
 
@@ -753,6 +862,7 @@ async def test_a_gate_that_closes_mid_sweep_stops_after_the_current_page(
 
     archiver = AutomationIdleArchiver(
         conversations=conversations,
+        scheduled_tasks=tasks,
         idle_seconds=_WINDOW,
         sweep_interval_s=30,
         enabled=lambda: next(checks, False),
