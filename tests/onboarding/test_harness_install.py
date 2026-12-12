@@ -2140,3 +2140,69 @@ def test_missing_harness_cli_lets_a_slow_kimi_through_sub_agent_dispatch(
     assert probe_timeouts == [hi._DEFAULT_CLI_PROBE_TIMEOUT_S]
     # The probe stays inconclusive for callers that need a verified CLI.
     assert hi.harness_cli_installed(hi.KIMI_KEY) is False
+
+
+def _stub_cli_version(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, stdout: str) -> None:
+    """Put a Claude CLI on PATH whose ``--version`` prints *stdout*.
+
+    The binary is a real file under *tmp_path* so its version-probe cache entry
+    is keyed to this test and cannot leak into another one.
+    """
+    binary = tmp_path / "claude"
+    binary.touch()
+    monkeypatch.setattr(hi.shutil, "which", lambda name: os.fspath(binary))
+
+    def _run(argv: list[str], **k: object) -> subprocess.CompletedProcess[str]:
+        if len(argv) >= 2 and argv[1] == "--version":
+            return subprocess.CompletedProcess(args=argv, returncode=0, stdout=stdout, stderr="")
+        raise AssertionError(f"unexpected subprocess: {argv!r}")
+
+    monkeypatch.setattr(hi, "run_isolated", _run)
+
+
+def test_harness_cli_unusable_reason_names_a_missing_cli(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A CLI that is not on PATH is named as missing, so the user installs it."""
+    monkeypatch.setattr(hi.shutil, "which", lambda name: None)
+
+    assert hi.harness_cli_unusable_reason("claude-native") == "claude was not found"
+
+
+def test_harness_cli_unusable_reason_names_outdated_version_and_range(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A CLI outside its supported range names its version and the range, so the user upgrades."""
+    _stub_cli_version(monkeypatch, tmp_path, "0.0.1 (Claude Code)")
+    spec = hi.required_cli_for_harness("claude-native")
+    assert spec is not None and spec.min_version is not None
+
+    assert hi.harness_cli_unusable_reason("claude-native") == (
+        f"claude 0.0.1 is outside the supported range >={spec.min_version}"
+    )
+
+
+def test_harness_cli_unusable_reason_names_an_unparseable_version(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A CLI whose ``--version`` names no version is reported as such, not as outdated."""
+    _stub_cli_version(monkeypatch, tmp_path, "not a version")
+
+    assert hi.harness_cli_unusable_reason("claude-native") == "claude --version printed no version"
+
+
+def test_harness_cli_unusable_reason_is_none_for_a_usable_cli(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A usable CLI gives no reason, so a refusal caused by something else, such as
+    missing credentials, is not blamed on the CLI."""
+    spec = hi.required_cli_for_harness("claude-native")
+    assert spec is not None and spec.min_version is not None
+    _stub_cli_version(monkeypatch, tmp_path, f"{spec.min_version} (Claude Code)")
+
+    assert hi.harness_cli_unusable_reason("claude-native") is None
+
+
+def test_harness_cli_unusable_reason_is_none_for_a_harness_without_a_cli() -> None:
+    """An SDK harness needs no CLI, so it has no CLI reason to report."""
+    assert hi.harness_cli_unusable_reason("claude-sdk") is None

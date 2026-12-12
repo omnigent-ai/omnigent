@@ -2516,6 +2516,43 @@ async def test_handle_launch_refuses_unconfigured_harness(
     assert host._runners == {}
 
 
+async def test_handle_launch_refusal_names_a_missing_harness_cli(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A refusal for a native harness whose CLI is absent must say the CLI is
+    missing, so the user knows to install it rather than look at credentials.
+    """
+    host = _make_host_process()
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    monkeypatch.setattr(
+        "omnigent.host.connect.harness_is_configured",
+        lambda harness: False,
+    )
+    monkeypatch.setattr(
+        "omnigent.onboarding.harness_install.harness_cli_binary",
+        lambda key: None,
+    )
+
+    result = await host._handle_launch(
+        HostLaunchRunnerFrame(
+            request_id="req_missing_cli",
+            binding_token="token_abc",
+            workspace=str(workspace),
+            harness="claude-native",
+        )
+    )
+
+    assert result.status == "failed"
+    assert result.error_code == HARNESS_NOT_CONFIGURED_ERROR_CODE
+    assert "is not configured on host 'test-laptop' (claude was not found) — " in (
+        result.error or ""
+    )
+    assert host._runners == {}
+
+
 async def test_handle_launch_does_not_ask_to_install_a_resolvable_pi_that_never_answers(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
