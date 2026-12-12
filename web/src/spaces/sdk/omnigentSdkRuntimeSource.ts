@@ -782,7 +782,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     changeFastUntil = Date.now() + CHANGE_FAST_WINDOW_MS;
     feedWatchers.forEach(function (record) {
       if (record.collection === name) {
-        record.poll();
+        record.ownWrite();
       }
     });
     hastenChangeCheck();
@@ -1112,6 +1112,16 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
             if (safetyAt !== null) {
               armAtOrEarlier(safetyAt);
             }
+          },
+          // This page's successful write shows the server is reachable: read now, past any retry backoff.
+          ownWrite: function () {
+            if (stopped || record.deferred) {
+              return;
+            }
+            failures = 0;
+            clearTimeout(timer);
+            timer = null;
+            poll();
           },
           hide: function () {
             clearTimeout(timer);

@@ -1561,12 +1561,14 @@ describe("omnigent SDK runtime", () => {
         await answerChangeCheck(partial.hostPort);
         await answerListReads(partial.hostPort); // read at 0; the safety read is due at 300 s
 
+        const sentBeforeHiding = partial.hostPort.peer?.posted.length ?? 0;
         document.visibilityState = "hidden";
         document.listeners.forEach((listener) => listener());
         partial.hostPort.postMessage({ v: 1, kind: "event", event: "ui.visibility", hidden: true });
         // Six minutes hidden: the safety read is overdue, but nothing is read.
         await vi.advanceTimersByTimeAsync(6 * 60_000);
         const sentWhileHidden = partial.hostPort.peer?.posted.length ?? 0;
+        expect(requestsOn(partial.hostPort, sentBeforeHiding).map(methodOf)).toEqual([]);
 
         // The host shows the page, but the document stays hidden: still nothing is read.
         partial.hostPort.postMessage({
@@ -1582,7 +1584,10 @@ describe("omnigent SDK runtime", () => {
         document.visibilityState = "visible";
         document.listeners.forEach((listener) => listener());
         await vi.advanceTimersByTimeAsync(0);
-        expect(requestsWithMethod(partial.hostPort, "data.v1.changes").length).toBeGreaterThan(0);
+        expect(requestsOn(partial.hostPort, sentWhileHidden).map(methodOf)).toEqual([
+          "data.v1.changes",
+          "data.v1.list",
+        ]);
         const readOfCards = requestsWithMethod(partial.hostPort, "data.v1.list").at(-1);
         respond(partial.hostPort, {
           id: readOfCards?.id,
@@ -1831,6 +1836,41 @@ describe("omnigent SDK runtime", () => {
         port.postMessage({ v: 1, kind: "event", event: "ui.visibility", hidden: false });
         await vi.advanceTimersByTimeAsync(0);
         expect(requestsWithMethod(port, "data.v1.changes")).toHaveLength(1);
+      });
+
+      it("reads an own write at once for a watch that is backing off a failed read", async () => {
+        const cardSnapshots: { items: { id: string }[] }[] = [];
+        client.data
+          .collection("cards")
+          .watch((snapshot) => cardSnapshots.push(snapshot), { intervalMs: 1_000 });
+        await answerChangeCheck(hostPort);
+        // The first read fails transiently, so the watch backs off for two seconds.
+        respond(hostPort, {
+          id: requestIdOf(hostPort, "data.v1.list"),
+          ok: false,
+          error: { code: "UNAVAILABLE", message: "down" },
+        });
+        await vi.advanceTimersByTimeAsync(500);
+        const readsBefore = requestsWithMethod(hostPort, "data.v1.list").length;
+
+        const write = client.data.collection("cards").create({ title: "Written during backoff" });
+        respond(hostPort, {
+          id: lastRequestId(hostPort),
+          ok: true,
+          result: { id: "card-5", version: "1" },
+        });
+        await write;
+        await vi.advanceTimersByTimeAsync(0);
+
+        // The read goes out at once, not at the backoff deadline 1.5 s later.
+        expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(readsBefore + 1);
+        respond(hostPort, {
+          id: requestIdOf(hostPort, "data.v1.list"),
+          ok: true,
+          result: { items: [{ id: "card-5", version: "1", value: {} }], nextCursor: null },
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(cardSnapshots.at(-1)?.items.map((item) => item.id)).toEqual(["card-5"]);
       });
 
       it("sends one change check the moment a write from this page lands, and re-reads only its collection", async () => {
