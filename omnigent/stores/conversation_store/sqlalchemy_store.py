@@ -8779,27 +8779,22 @@ class SqlAlchemyConversationStore(ConversationStore):
                     # SQLite LIKE ignores ASCII case even for case-sensitive POSIX paths.
                     func.substr(workspace_column, 1, len(prefix)) == prefix,
                 )
+        candidate_query = select(SqlConversationMetadata.id, workspace_column).where(
+            SqlConversationMetadata.workspace_id == current_workspace_id(),
+            SqlConversationMetadata.host_id == host_id,
+            workspace_match,
+            SqlConversationMetadata.id != exclude_conversation_id,
+        )
+        if not windows_workspace:
+            # SQL already matched the directory, so every row is a sharer.
+            candidate_query = candidate_query.limit(_WORKSPACE_SHARER_SCAN_LIMIT)
         with self._session("check_workspace_used_by_other_session") as meta_sess:
-            candidates = list(
-                meta_sess.execute(
-                    select(SqlConversationMetadata.id, workspace_column)
-                    .where(
-                        SqlConversationMetadata.workspace_id == current_workspace_id(),
-                        SqlConversationMetadata.host_id == host_id,
-                        workspace_match,
-                        SqlConversationMetadata.id != exclude_conversation_id,
-                    )
-                    .limit(_WORKSPACE_SHARER_SCAN_LIMIT)
-                )
-            )
+            candidates = list(meta_sess.execute(candidate_query))
         if not candidates:
             return False
-        if len(candidates) >= _WORKSPACE_SHARER_SCAN_LIMIT:
-            # The candidate bound was reached. "In use" is the safe
-            # answer: a wrong "free" deletes a directory out from under a
-            # running session, while a wrong "in use" only leaves it behind.
-            return True
         if windows_workspace:
+            # The host's other sessions are filtered here, before the bound, so
+            # unrelated directories never count as sharers.
             candidate_ids = []
             prefix = workspace.rstrip("/") + "/"
             for candidate_id, candidate_workspace in candidates:
@@ -8810,6 +8805,11 @@ class SqlAlchemyConversationStore(ConversationStore):
             candidate_ids = [candidate_id for candidate_id, _ in candidates]
         if not candidate_ids:
             return False
+        if len(candidate_ids) >= _WORKSPACE_SHARER_SCAN_LIMIT:
+            # The sharer bound was reached. "In use" is the safe answer: a
+            # wrong "free" deletes a directory out from under a running
+            # session, while a wrong "in use" only leaves it behind.
+            return True
         if include_archived:
             return True
         with self._conv_session("check_workspace_sharers_are_archived") as conv_sess:
