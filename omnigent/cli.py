@@ -3139,17 +3139,24 @@ def _update_daemon_resolved_server_url(target: str, server_url: str) -> None:
     )
 
 
-def _load_existing_host_id() -> str | None:
+def _load_existing_host_id(*, strict: bool = False) -> str | None:
     """
     Load the existing local host id without creating one.
 
+    :param strict: Refuse daemon replacement if the identity cannot be read.
     :returns: Host id from config, e.g. ``"host_abc123"``, or ``None``.
+    :raises click.ClickException: If strict and reading the identity fails.
     """
     from omnigent.host.identity import load_host_identity_if_present
 
     try:
         identity = load_host_identity_if_present()
     except (OSError, UnicodeDecodeError, yaml.YAMLError):
+        if strict:
+            raise click.ClickException(
+                "Could not read the host identity configuration; refusing to replace "
+                "the existing host. Check the configuration and retry."
+            ) from None
         return None
     return identity.host_id if identity is not None else None
 
@@ -3194,7 +3201,7 @@ def _daemon_host_identity_changed(record: _HostDaemonRecord) -> bool:
     """
     if record.host_id is None:
         return False
-    current_host_id = _load_existing_host_id()
+    current_host_id = _load_existing_host_id(strict=True)
     return normalize_uuid(record.host_id) != normalize_uuid(current_host_id)
 
 
