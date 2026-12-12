@@ -2012,6 +2012,15 @@ class ConversationStore(ABC):
         """Join the source's family, detaching its oldest archived workers if full."""
         raise NotImplementedError
 
+    def check_sibling_room(self, source_id: str) -> None:
+        """Refuse a new sibling early when the source's family has no room for one.
+
+        A fast path for creates: :meth:`add_new_sibling` decides admission under the
+        family lock, so a store may leave this a no-op. It raises only the error that
+        call would raise for a family that stays as it is now.
+        """
+        del source_id
+
     def set_session_nest(
         self, session_id: str, source_id: str | None, *, user_id: str | None
     ) -> None:

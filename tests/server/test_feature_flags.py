@@ -424,6 +424,24 @@ def test_automation_deferred_starts_follow_serving_capacity_unless_named(
     assert "automation_deferred_starts" not in flags.frontend_dict()
 
 
+@pytest.mark.parametrize(
+    ("override", "enabled"),
+    [
+        ("", False),
+        ("serving_capacity", True),
+        ("serving_capacity,-sibling_room_precheck", False),
+        ("sibling_room_precheck", True),
+    ],
+)
+def test_sibling_room_precheck_follows_serving_capacity_unless_named(
+    override: str, enabled: bool
+) -> None:
+    flags = resolve_feature_flags({FEATURES_ENV_VAR: override})
+
+    assert flags.enabled(Feature.SIBLING_ROOM_PRECHECK) is enabled
+    assert "sibling_room_precheck" not in flags.frontend_dict()
+
+
 def test_a_following_feature_on_automatic_takes_its_policys_new_value() -> None:
     # The followed feature turning on by default carries Automatic along, but not an explicit off.
     ramped = tuple(
