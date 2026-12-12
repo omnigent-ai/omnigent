@@ -1142,7 +1142,8 @@ def release_evicted_subagent_completion(item: _JsonObject) -> None:
     # may release it.
     if not entry.delivered or item.get("status") != entry.status:
         return
-    unregister_subagent_work(child_session_id, work_id=work_id, remember_drained_delivery=True)
+    # The parent never read this item, so record no drained tombstone; a later report delivers.
+    unregister_subagent_work(child_session_id, work_id=work_id, remember_drained_delivery=False)
 
 
 def _deliver_subagent_completion(entry: _SubagentWorkEntry) -> _SubagentDeliveryAck:

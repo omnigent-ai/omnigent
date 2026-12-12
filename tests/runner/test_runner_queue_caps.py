@@ -10,12 +10,15 @@ import asyncio
 import json
 import logging
 import uuid
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from fastapi import FastAPI
 
 from omnigent.runner import app as runner_app
 from omnigent.runner import bounded_queue, create_runner_app, subagent_work, tool_dispatch
+from omnigent.runner.subagent_recovery import build_subagent_recovery
 from tests.runner.conftest import (
     _FakeProcessManager,
     _runner_client,
@@ -299,6 +302,73 @@ async def test_evicted_subagent_completions_release_their_work_entries(
         subagent_work._session_inboxes_ref.pop(parent_session_id, None)
         for child_session_id in child_session_ids:
             subagent_work.unregister_subagent_work(child_session_id)
+
+
+async def test_evicted_unread_completion_does_not_block_later_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An evicted unread completion does not stop the child's later failure reaching the parent."""
+    monkeypatch.setattr(subagent_work, "INBOX_CAP", 2)
+    monkeypatch.setattr(tool_dispatch, "INBOX_CAP", 2)
+    parent_session_id = f"conv_{uuid.uuid4().hex}"
+    child_session_id = f"conv_child_{uuid.uuid4().hex}"
+    other_child_session_ids = [f"conv_child_{uuid.uuid4().hex}" for _ in range(2)]
+    inbox: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+    subagent_work._session_inboxes_ref[parent_session_id] = inbox
+
+    async def _session_snapshot(_session_id: str) -> Any:
+        return SimpleNamespace(
+            parent_session_id=parent_session_id,
+            sub_agent_name="researcher",
+            agent_name=None,
+            wrapper_label=None,
+        )
+
+    recovery = build_subagent_recovery(
+        FastAPI(),
+        _background_tasks=set(),
+        _schedule_subagent_wake=lambda _entry, *, is_rewake=False: None,
+        _session_inboxes=subagent_work._session_inboxes_ref,
+        _session_snapshot=_session_snapshot,
+        _session_sub_agent_names={},
+        _subagent_recovery_tasks={},
+        server_client=NullServerClient(),
+    )
+    try:
+        for index, session_id in enumerate([child_session_id, *other_child_session_ids]):
+            subagent_work.register_subagent_work(
+                parent_session_id=parent_session_id,
+                child_session_id=session_id,
+                agent="researcher",
+                title=f"task {index}",
+            )
+            subagent_work.mark_subagent_work_terminal(
+                session_id, status="completed", output=f"result {index}", confirmed_completion=True
+            )
+        # The third completion pushed the child's unread completion out of the full inbox.
+        assert subagent_work.get_subagent_work(child_session_id) is None
+        assert [inbox.get_nowait()["output"] for _ in range(2)] == ["result 1", "result 2"]
+
+        # With room free, the child's failure must reach the parent. Recovery rebuilds the
+        # evicted child's entry from its session snapshot before the terminal report.
+        rebuilt_entry = await recovery.ensure_subagent_work_entry(child_session_id)
+        assert rebuilt_entry is not None
+        ack = subagent_work.mark_subagent_work_terminal(
+            child_session_id, status="failed", output="late failure"
+        )
+        assert ack.delivered_now
+        queued = inbox.get_nowait()
+        assert (queued["conversation_id"], queued["status"], queued["output"]) == (
+            child_session_id,
+            "failed",
+            "late failure",
+        )
+        assert inbox.empty()
+    finally:
+        subagent_work._session_inboxes_ref.pop(parent_session_id, None)
+        for session_id in [child_session_id, *other_child_session_ids]:
+            subagent_work.unregister_subagent_work(session_id)
+            subagent_work._drained_delivered_subagent_children.discard(session_id)
 
 
 async def test_late_async_cancellation_after_delete_does_not_recount_drops(
