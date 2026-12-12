@@ -65,10 +65,8 @@ REQUESTS_PER_BATCH = 200
 BATCHES = 3
 WARMUP_REQUESTS = 200
 
-# Instructions per batch of REQUESTS_PER_BATCH session reads, in batches of the same
-# number of ``GET /health`` requests. Calibrated on separate server starts: reads that
-# rebuild their statements and load ORM rows on every call measured 5.7-6.7, reads
-# that run statements built once measured 3.3-3.6.
+# A read batch's instructions in /health batches: per-call statement builds and ORM
+# loads measured 5.7-6.7, statements built once 3.3-3.6.
 INSTRUCTION_RATIO_BUDGET = 4.5
 
 
@@ -147,7 +145,11 @@ def test_session_reads_return_each_session(tmp_path: Path) -> None:
                     break
         watched = {item["id"]: item for item in frame["items"]}
         assert set(watched) == set(server.session_ids), sorted(watched)
-        assert watched[server.session_ids[2]]["title"] == "session 2"
+        for index, session_id in enumerate(server.session_ids):
+            assert watched[session_id]["title"] == f"session {index}", watched[session_id]
+            assert _labels(index).items() <= watched[session_id]["labels"].items(), watched[
+                session_id
+            ]
 
 
 @requires_cpu_budgets

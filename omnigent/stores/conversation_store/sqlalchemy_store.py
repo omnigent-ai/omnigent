@@ -1489,7 +1489,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 _SELECT_METADATA_ROW,
                 {"workspace_id": current_workspace_id(), "conversation_id": conversation_id},
             ).one_or_none()
-        # A Core row carries every mapped column and reads by attribute like the ORM row.
+        # A Core row reads by attribute like the ORM row, but has no deferred columns.
         return cast(SqlConversationMetadata | None, row)
 
     def _lock_conversation(self, session: Session, conversation_id: str) -> None:
@@ -2196,7 +2196,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                     {"workspace_id": workspace_id, "conversation_ids": [row.id for row in rows]},
                 ).all()
         meta_by_id = {meta.id: meta for meta in meta_rows}
-        # Core rows carry every mapped column and read by attribute like ORM rows.
+        # Core rows read by attribute like ORM rows, but have no deferred columns.
         return {
             row.id: _to_conversation(
                 cast(SqlConversation, row),
