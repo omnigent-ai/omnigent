@@ -12,6 +12,8 @@ Behavior, guards and limits are described under "Event triggers" in ``README.md`
 
 from __future__ import annotations
 
+import collections
+import contextlib
 import contextvars
 import hashlib
 import json
@@ -478,7 +480,12 @@ class _Wiring:
 
 
 _wiring: _Wiring | None = None
+# One worker keeps events of a session in the order they happened. It exists while
+# triggers are configured; ``configure`` replaces or shuts it down.
 _executor: ThreadPoolExecutor | None = None
+# One entry per queued event. ``deque.append`` and ``deque.pop`` are atomic, so the
+# loop and the worker share this count without a lock the loop could wait on.
+_pending: collections.deque[None] = collections.deque()
 # (loaded_at, tasks) per workspace; the workspace scope keys it.
 _task_lists: WorkspaceScopedCache[str, tuple[float, list[ScheduledTask]]] = WorkspaceScopedCache()
 _TASK_LIST_KEY = "session_triggered_tasks"
@@ -505,16 +512,22 @@ def configure(
     server configures it only when that scheduler runs. Passing *is_enabled*
     lets deployments turn event triggers on and off live without restarting.
     """
-    global _wiring
+    global _wiring, _executor
     previous = _wiring
     if previous is not None and previous.unsubscribe_tickets is not None:
         previous.unsubscribe_tickets()
     _task_lists.clear()
     with _mirrored_lock:
         _mirrored_elicitations.clear()
+    if _executor is not None:
+        # Events queued for the old stores are dropped with them.
+        _executor.shutdown(wait=False, cancel_futures=True)
+        _executor = None
+    _pending.clear()
     if scheduled_task_store is None or conversation_store is None:
         _wiring = None
         return
+    _executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="session-triggers")
 
     def _on_ticket_event(change: TicketActivityChange) -> None:
         notify_ticket_change(change)
@@ -541,8 +554,8 @@ def enabled() -> bool:
 
 
 def invalidate_tasks() -> None:
-    """Forget the cached task lists after this replica created or changed a task."""
-    _task_lists.clear()
+    """Forget the current workspace's cached task list after this replica changed a task."""
+    _task_lists.pop(_TASK_LIST_KEY, None)
 
 
 def notify(
@@ -631,35 +644,43 @@ def _holds_grant(wiring: _Wiring, user_id: str, session_id: str) -> bool:
     return wiring.permission_store.get(user_id, session_id) is not None
 
 
-_queued = 0
-_queued_lock = threading.Lock()
-
-
 def _submit(fn: Callable[..., None], *args: object) -> Future[None] | None:
-    global _executor, _queued
-    with _queued_lock:
-        if _queued >= _MAX_QUEUED_EVENTS:
-            _logger.warning("Dropped an omnigent trigger event: %d are already waiting", _queued)
-            return None
-        _queued += 1
-        if _executor is None:
-            # One worker keeps events of a session in the order they happened.
-            _executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="session-triggers")
-        executor = _executor
+    """Queue *fn* on the trigger worker without taking a lock the worker also holds.
+
+    The cap is approximate: producers on other threads can pass the length check
+    together, which overshoots it by at most one event each.
+    """
+    executor = _executor
+    if executor is None:
+        return None
+    waiting = len(_pending)
+    if waiting >= _MAX_QUEUED_EVENTS:
+        _logger.warning("Dropped an omnigent trigger event: %d are already waiting", waiting)
+        return None
+    _pending.append(None)
     # The worker runs in the caller's workspace scope, as every store read filters on it.
     ctx = contextvars.copy_context()
 
     def run() -> None:
-        global _queued
         try:
             fn(*args)
         except Exception:
             _logger.exception("Could not record omnigent-triggered runs")
         finally:
-            with _queued_lock:
-                _queued -= 1
+            _done()
 
-    return executor.submit(ctx.run, run)
+    try:
+        return executor.submit(ctx.run, run)
+    except RuntimeError:
+        # Shut down by a concurrent ``configure``: triggers are being turned off.
+        _done()
+        return None
+
+
+def _done() -> None:
+    # ``configure`` may have cleared the count while this event was running.
+    with contextlib.suppress(IndexError):
+        _pending.pop()
 
 
 def _session_triggered_tasks(wiring: _Wiring) -> list[ScheduledTask]:
@@ -985,6 +1006,53 @@ def _clip(text: str, limit: int) -> str:
     return clean if len(clean) <= limit else clean[: limit - 1] + "…"
 
 
+class EventOutOfScope(Exception):
+    """The event a run names is no longer within its automation's projects."""
+
+
+def _cached_conversation(
+    store: ConversationStore, session_id: str, cache: dict[str, Conversation | None]
+) -> Conversation | None:
+    if session_id not in cache:
+        cache[session_id] = store.get_conversation(session_id)
+    return cache[session_id]
+
+
+def _check_event_scope(
+    wiring: _Wiring,
+    task: ScheduledTask,
+    event: Mapping[str, Any],
+    conv_cache: dict[str, Conversation | None],
+) -> None:
+    """Raise :class:`EventOutOfScope` unless the event's project is still the task's.
+
+    Matching checked this when the run was recorded, but the source session or the
+    session the task continues can move to another project before the run fires.
+    So the trigger's project filter and the continued session's project are checked
+    again against where both are now, before any detail is read.
+    """
+    config = parse_session_trigger(task.trigger_config)
+    if config is None:
+        raise EventOutOfScope("the automation no longer has an Omnigent trigger")
+    if "ticket_id" in event:
+        project = event.get("project_id")
+    else:
+        conv = _cached_conversation(wiring.conversation_store, event["session_id"], conv_cache)
+        if conv is None:
+            # Deleted: only the IDs the run was recorded with are delivered.
+            return
+        root = None
+        if conv.project_id is None and (root_id := _access_root_id(conv)) != conv.id:
+            root = _cached_conversation(wiring.conversation_store, root_id, conv_cache)
+        project = _session_project(conv, root)
+    allowed = config.effective_project_ids()
+    if allowed is not None and project not in allowed:
+        raise EventOutOfScope("the event's project is no longer one the trigger names")
+    scope = _continued_project(wiring, task, {})
+    if scope is not None and project != scope:
+        raise EventOutOfScope("the event is not in the project of the session the task continues")
+
+
 def _enrich_session_entry(
     entry: dict[str, Any],
     *,
@@ -997,9 +1065,7 @@ def _enrich_session_entry(
     session_id = entry.get("session_id")
     if not isinstance(session_id, str) or not session_id:
         return entry
-    if session_id not in conv_cache:
-        conv_cache[session_id] = conversation_store.get_conversation(session_id)
-    conv = conv_cache[session_id]
+    conv = _cached_conversation(conversation_store, session_id, conv_cache)
     if conv is None:
         return entry
     if permission_store is not None:
@@ -1009,9 +1075,7 @@ def _enrich_session_entry(
             return entry
     root = None
     if conv.project_id is None and (root_id := _access_root_id(conv)) != conv.id:
-        if root_id not in conv_cache:
-            conv_cache[root_id] = conversation_store.get_conversation(root_id)
-        root = conv_cache[root_id]
+        root = _cached_conversation(conversation_store, root_id, conv_cache)
     enriched = dict(entry)
     for key, value in (
         ("agent_id", conv.agent_id),
@@ -1168,6 +1232,7 @@ def render_event_prompt(
     *,
     owner_user_id: str | None,
     status_lookup: Callable[[str, str | None], str | None] | None = None,
+    task: ScheduledTask | None = None,
 ) -> str:
     """Append the event a run's trigger key names to the task's prompt, as a JSON line.
 
@@ -1179,13 +1244,27 @@ def render_event_prompt(
     :param trigger_key: The run's trigger key.
     :param owner_user_id: The task's owner, whose access bounds the details.
     :param status_lookup: A session's live status from its ID and its stored status.
+    :param task: The task as claimed. When given, the event must still be within
+        its projects; see :func:`_check_event_scope`.
     :returns: The prompt, followed by the event.
+    :raises EventOutOfScope: When *task* is given and the event is no longer in its
+        projects, or that could not be checked. The run is then not delivered.
     """
     event = event_from_trigger_key(trigger_key)
     if event is None:
         return prompt
     entry: dict[str, Any] = {"provider": SESSION_TRIGGER_PROVIDER, **event}
     wiring = _wiring
+    conv_cache: dict[str, Conversation | None] = {}
+    if task is not None and wiring is not None:
+        try:
+            _check_event_scope(wiring, task, event, conv_cache)
+        except EventOutOfScope:
+            raise
+        except Exception as exc:
+            # Fail closed: an unchecked event could carry another project's details.
+            _logger.warning("Could not check an omnigent trigger event's project", exc_info=True)
+            raise EventOutOfScope("its project could not be checked") from exc
     try:
         if "session_id" in entry and wiring is not None:
             entry = _enrich_session_entry(
@@ -1194,7 +1273,7 @@ def render_event_prompt(
                 permission_store=wiring.permission_store,
                 owner_user_id=owner_user_id,
                 status_lookup=status_lookup,
-                conv_cache={},
+                conv_cache=conv_cache,
             )
         elif "ticket_id" in entry:
             entry = _enrich_ticket_entry(entry, owner_user_id=owner_user_id, ticket_cache={})

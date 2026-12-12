@@ -1,8 +1,8 @@
 """Event-triggered tasks in :class:`SqlAlchemyScheduledTaskStore`.
 
-Covers the trigger columns (``trigger_config``, the ``trigger_provider`` the event
-lookup seeks on) and recording one pending run per provider event: occurrence-key
-dedupe, the per-minute cap, and claims.
+Covers the trigger stored as a header line of the prompt, paging the event-triggered
+tasks, and recording one pending run per provider event: occurrence-key dedupe, the
+per-minute cap, and claims.
 """
 
 from __future__ import annotations
