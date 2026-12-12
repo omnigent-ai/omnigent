@@ -1416,7 +1416,7 @@ export function SpaceFrame({
             },
           );
       onStartedRef.current?.();
-      // The context carries the same visibility; this keeps the bridge refusing calls off screen.
+      // The context carries the same visibility; this keeps the polls waiting while it is off screen.
       bridgeRef.current.setHidden(frameOffScreen(parkedRef.current, latest.ticketsActive));
       if (!preview) {
         bridgeRef.current.setAgentStarting(spaceSessionStarting(latest.app.id));
@@ -1578,7 +1578,7 @@ export function SpaceFrame({
     [],
   );
 
-  // Off screen to the frame, its polls wait and its calls are refused, until it shows again.
+  // Off-screen frames pause SDK polls; parked frames also refuse calls.
   const offScreen = frameOffScreen(parked, ticketsActive);
   useEffect(() => {
     bridgeRef.current?.setHidden(offScreen);
@@ -1590,6 +1590,7 @@ export function SpaceFrame({
   useEffect(() => {
     const wasParked = wasParkedRef.current;
     wasParkedRef.current = parked;
+    bridgeRef.current?.setParked(parked);
     if (parked) {
       leavingRef.current.abort();
       leavingRef.current = new AbortController();

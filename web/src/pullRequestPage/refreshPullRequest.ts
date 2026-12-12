@@ -1,5 +1,5 @@
 // Read one pull request again, and only it: its overview and checks, comments, commits, changes,
-// merge options, reviewers, pending review, merge readiness and stack, as the session reads them.
+// merge options, pending review, merge readiness and stack, as the session reads them.
 // A refresh is one attempt with one deadline. It's done only once what the user is looking at has
 // been read again: each reader they had open re-read at the revision the fresh overview names.
 
@@ -31,7 +31,6 @@ const SESSION_READS = [
   "pr-page-github-changed-files",
   "pr-page-github-pr-diff",
   "pr-page-github-merge-options",
-  "pr-page-github-reviewers",
 ] as const;
 type SessionRead = (typeof SESSION_READS)[number];
 

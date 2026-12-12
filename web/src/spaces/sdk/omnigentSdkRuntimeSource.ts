@@ -482,8 +482,8 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
       record.shown();
     });
     watches.forEach(function (handle) {
-      if (typeof handle.refresh === 'function') {
-        handle.refresh();
+      if (typeof handle.resume === 'function') {
+        handle.resume();
       }
     });
   }
@@ -801,7 +801,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
 
   function releaseWatches(changed, resync) {
     feedWatchers.forEach(function (record) {
-      if (record.deferred || record.pendingWhileHidden || resync || (changed && changed.indexOf(record.collection) !== -1)) {
+      if (record.deferred || resync || (changed && changed.indexOf(record.collection) !== -1)) {
         record.deferred = false;
         record.poll();
       }
@@ -981,12 +981,10 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     changeFastUntil = Date.now() + CHANGE_FAST_WINDOW_MS;
     feedWatchers.forEach(function (record) {
       if (record.collection === name) {
-        record.poll();
+        record.ownWrite();
       }
     });
-    if (changeFeed.state !== 'failing') {
-      scheduleChangeCheck(changeCheckDelay());
-    }
+    hastenChangeCheck();
   }
 
   // Passes a successful write's result on, after this frame's watches of its collection read it.
@@ -1406,6 +1404,16 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
               armAtOrEarlier(safetyAt);
             }
           },
+          // This page's successful write shows the server is reachable: read now, past any retry backoff.
+          ownWrite: function () {
+            if (stopped || record.deferred) {
+              return;
+            }
+            failures = 0;
+            clearTimeout(timer);
+            timer = null;
+            poll();
+          },
           hide: function () {
             clearTimeout(timer);
             timer = null;
@@ -1580,8 +1588,9 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     var failures = 0;
     var timer = null;
     var controller = null;
-    // Starts fast: the first answer says whether an action is open.
+    // Starts fast: the first answer says whether an action is open, and until one arrives it stays unconfirmed.
     var openAction = true;
+    var answered = false;
     var wakeUntil = actionIds.length === 0 && lastActionSubmittedAt !== null ? lastActionSubmittedAt + ACTION_WAKE_WINDOW_MS : 0;
     var snapshot = { status: 'loading', items: [], updatedAt: null, error: null };
     var refreshWaiters = [];
@@ -1623,6 +1632,8 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     // Each poll's number; only the latest may emit and schedule the next, so a listener that
     // calls refresh() leaves one poll running.
     var generation = 0;
+    // Whether a progress read is outstanding; a visibility resume leaves that read to deliver.
+    var readInFlight = false;
     function poll() {
       // Off screen, nothing is read; the page showing again refreshes every action watch.
       if (!active || pageHidden()) {
@@ -1630,13 +1641,18 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
       }
       generation += 1;
       var mine = generation;
+      readInFlight = true;
       controller = new AbortController();
       pollCall('agent.v1.progress', { actionIds: actionIds }, { signal: controller.signal }).then(
         function (result) {
+          if (mine === generation) {
+            readInFlight = false;
+          }
           if (!active || mine !== generation) {
             return;
           }
           failures = 0;
+          answered = true;
           openAction = !actionIsSettled(result.items, actionIds);
           snapshot = { status: 'live', items: result.items, updatedAt: new Date().toISOString(), error: null };
           // An open action moves the change checks to their fast cadence at once.
@@ -1650,13 +1666,16 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
           }
         },
         function (error) {
+          if (mine === generation) {
+            readInFlight = false;
+          }
           if (!active || mine !== generation || (error && (error.code === 'DISPOSED' || error.code === 'CANCELLED'))) {
             return;
           }
           failures += 1;
           var terminal = !error || TERMINAL_WATCH_CODES.indexOf(error.code) !== -1;
+          // A watch that stopped reading no longer counts as open; a failed read leaves its cadence as it was.
           if (terminal) {
-            // A watch that stopped reading no longer holds the change checks at their fast cadence.
             openAction = false;
           }
           snapshot = {
@@ -1685,6 +1704,14 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
         }
         poll();
       },
+      // The page shows again: reads now, unless one is already outstanding and will deliver.
+      resume: function () {
+        if (!active || readInFlight) {
+          return;
+        }
+        clearTimeout(timer);
+        poll();
+      },
       dispose: function () {
         if (!active) {
           return;
@@ -1702,8 +1729,9 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     };
     var actionWatch = {
       // Whether the action this watch follows is still open, which keeps change checks fast.
+      // Open for the change checks only once a progress answer has confirmed it; until then the checks stay idle.
       open: function () {
-        return active && openAction;
+        return active && openAction && answered;
       },
       hide: function () {
         clearTimeout(timer);

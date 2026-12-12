@@ -7,7 +7,7 @@ import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 
 import { paneCornersPreference } from "@/lib/paneCornersPreference";
 
-import { useFloatingPanesShown } from "./useFloatingPanes";
+import { useFloatingLayoutShown, useFloatingPanesShown } from "./useFloatingPanes";
 
 const touch = vi.hoisted(() => ({ client: false }));
 vi.mock("@/hooks/useTouchClient", () => ({ useTouchClient: () => touch.client }));
@@ -41,7 +41,11 @@ vi.spyOn(window, "matchMedia").mockImplementation(
     }) as unknown as MediaQueryList,
 );
 
-function shownWith(floatingPanes: boolean | undefined, sidebarV2 = floatingPanes === true) {
+function shownWith(
+  floatingPanes: boolean | undefined,
+  sidebarV2 = floatingPanes === true,
+  hook: () => boolean = useFloatingPanesShown,
+) {
   const policy = { floatingPanes, sidebarV2 };
   const wrapper = ({ children }: { children: ReactNode }) => {
     // `undefined` is an older server that doesn't list the flag.
@@ -58,7 +62,7 @@ function shownWith(floatingPanes: boolean | undefined, sidebarV2 = floatingPanes
       </CapabilitiesProvider>
     );
   };
-  const view = renderHook(() => useFloatingPanesShown(), { wrapper });
+  const view = renderHook(() => hook(), { wrapper });
   /** The server's policy changes while the hook stays mounted. */
   const setPolicy = (next: boolean) => {
     policy.floatingPanes = next;
@@ -130,5 +134,28 @@ describe("useFloatingPanesShown", () => {
     touch.client = true;
     act(() => paneCornersPreference.write("floating"));
     expect(shownWith(true).result.current).toBe(false);
+  });
+});
+
+describe("useFloatingLayoutShown", () => {
+  const layoutWith = (floatingPanes: boolean, sidebarV2: boolean) =>
+    shownWith(floatingPanes, sidebarV2, useFloatingLayoutShown).result.current;
+
+  it("keeps the floating design with either Pane corners, so only the styling changes", () => {
+    expect(layoutWith(false, true)).toBe(true);
+    act(() => paneCornersPreference.write("sharp"));
+    expect(layoutWith(true, true)).toBe(true);
+    act(() => paneCornersPreference.write("floating"));
+    expect(layoutWith(false, true)).toBe(true);
+  });
+
+  it("applies only where panes could float: the design available, no touch, 48rem or wider", () => {
+    expect(layoutWith(false, false)).toBe(false);
+    expect(layoutWith(true, false)).toBe(true);
+    resizeTo(700);
+    expect(layoutWith(false, true)).toBe(false);
+    resizeTo(1440);
+    touch.client = true;
+    expect(layoutWith(false, true)).toBe(false);
   });
 });

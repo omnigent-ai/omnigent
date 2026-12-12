@@ -7,6 +7,7 @@ import base64
 import binascii
 import contextlib
 import itertools
+import json
 import secrets
 import time
 import weakref
@@ -271,6 +272,7 @@ from omnigent.server.routes._sessions.helpers import (
     _require_filesystem_attachment_harness,
     _resolve_harness,
     _response_agent_name_from_store,
+    _RunnerForwardResult,
     _session_status_from_cache,
     _set_background_tasks,
     _set_background_work_running,
@@ -477,6 +479,50 @@ def _rejected_reply(item_id: str, reason: str) -> dict[str, Any]:
     ran: it is queued, with its item, and ``rejected`` with the reason, so a sender that
     needs the prompt to run (the composer's /loop first run) doesn't count it as sent."""
     return {"queued": True, "item_id": item_id, "rejected": True, "reason": reason}
+
+
+_PARENT_HAS_NO_RUNNER = "parent_has_no_runner"
+
+
+async def _parent_has_no_runner_to_notify(
+    child: Conversation,
+    runner_result: _RunnerForwardResult | None,
+    conversation_store: ConversationStore,
+) -> bool:
+    """
+    Whether a sub-agent's terminal status has no parent runner to wake.
+
+    The child's runner answers ``missing_parent_inbox`` when it holds no inbox
+    for the parent. If the parent currently has no runner binding, no runner
+    holds that inbox. The status is stored, and the child's runner keeps the
+    result to hand over if the parent's inbox is later created there. A parent
+    bound to a runner may still get its inbox (on another runner, or after
+    re-initialization), so that case stays an error.
+
+    :param child: The sub-agent conversation whose status was forwarded.
+    :param runner_result: The child's runner's answer, or ``None`` if unreached.
+    :param conversation_store: Store used to read the parent's binding.
+    :returns: ``True`` only for a ``missing_parent_inbox`` answer about a
+        parent with no runner binding.
+    """
+    if runner_result is None or runner_result.status_code != 503:
+        return False
+    try:
+        answer = json.loads(runner_result.body)
+    except ValueError:
+        return False
+    if (
+        not isinstance(answer, dict)
+        or answer.get("error") != "subagent_delivery_not_confirmed"
+        or answer.get("reason") != "missing_parent_inbox"
+        or child.parent_conversation_id is None
+    ):
+        return False
+    # Only the binding is needed, so skip the parent's labels.
+    parent = await asyncio.to_thread(
+        conversation_store.get_conversation, child.parent_conversation_id, label_keys=()
+    )
+    return parent is not None and parent.runner_id is None
 
 
 def _event_body_too_large() -> HTTPException:
@@ -1748,11 +1794,21 @@ def register_events_routes(
         from omnigent.server.session_journal import require_current_workflow_run
 
         await require_current_workflow_run(conversation_store, session_id, body.workflow_run_id)
+        # Read once per request, off the loop, and shared by the checks below.
+        message_agent = (
+            await asyncio.to_thread(agent_store.get, conv.agent_id)
+            if body.type == "message" and conv.agent_id is not None
+            else None
+        )
         # Resolved at most once per request, off the loop, for every check below.
-        native_terminal = _NativeTerminalCheck()
+        native_terminal = _NativeTerminalCheck(agent=message_agent)
         native_harness = (
             await asyncio.to_thread(
-                _native_pane_harness, conv, agent_store=agent_store, agent_cache=agent_cache
+                _native_pane_harness,
+                conv,
+                agent_store=agent_store,
+                agent_cache=agent_cache,
+                agent=message_agent,
             )
             if body.type == "message"
             else None
@@ -2292,6 +2348,7 @@ def register_events_routes(
                     actor=_actor,
                     file_store=file_store,
                     artifact_store=artifact_store,
+                    agent=message_agent,
                 )
             except Exception as _policy_exc:
                 # Policy evaluation crashed (e.g. factory misconfigured).
@@ -3551,6 +3608,25 @@ def register_events_routes(
                     )
                     if recovered is not None:
                         runner_result = recovered
+                if await _parent_has_no_runner_to_notify(conv, runner_result, conversation_store):
+                    # The status is stored above; the child's runner keeps the result.
+                    _logger.info(
+                        "Sub-agent %s finished; its parent %s has no runner to notify",
+                        session_id,
+                        conv.parent_conversation_id,
+                        extra=debug_event(
+                            "subagent_status_parent_not_notified",
+                            session_id=session_id,
+                            parent_session_id=conv.parent_conversation_id,
+                            status=status,
+                            reason=_PARENT_HAS_NO_RUNNER,
+                        ),
+                    )
+                    return {
+                        "queued": False,
+                        "parent_notified": False,
+                        "reason": _PARENT_HAS_NO_RUNNER,
+                    }
                 _require_external_status_forward(
                     session_id,
                     status,
@@ -4551,7 +4627,12 @@ def register_events_routes(
             conversation_store,
             conversation=conv,
         )
-        _agent = await asyncio.to_thread(agent_store.get, conv.agent_id) if conv.agent_id else None
+        if message_agent is not None and message_agent.id == conv.agent_id:
+            _agent = message_agent
+        else:
+            _agent = (
+                await asyncio.to_thread(agent_store.get, conv.agent_id) if conv.agent_id else None
+            )
         # Determine whether the agent has MCP servers so the runner's
         # proxy_stream handler knows to initialise ProxyMcpManager.
         # agent_cache.load() is O(1) on a warm in-memory cache; the

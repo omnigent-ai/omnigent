@@ -92,9 +92,9 @@ def test_session_row_uses_full_title_width_until_actions_are_revealed(
     expect(link).to_have_css("height", "28px")
     expect(link).to_contain_text(title)
 
-    # Hidden desktop actions must not reserve width. The title surface starts
-    # with equal 8px insets, matching the other sidebar rows.
-    assert _padding(link) == {"left": 8, "right": 8}
+    # The 32px left inset aligns titles past the family gutter. Hidden desktop
+    # actions reserve no width, so the right inset stays at 8px.
+    assert _padding(link) == {"left": 32, "right": 8}
 
     # The list scrolls behind a thin, always-reserved gutter: narrow enough not
     # to claim a strip of sidebar width, and stable so the thumb cannot reflow rows.
@@ -119,7 +119,7 @@ def test_session_row_uses_full_title_width_until_actions_are_revealed(
     expect(row.get_by_test_id("quick-pin-conversation")).to_be_visible()
     expect(row.get_by_test_id("conversation-actions")).to_be_visible()
     expect(page.get_by_test_id("session-tooltip-content")).to_be_visible()
-    assert _padding(link) == {"left": 8, "right": 80}
+    assert _padding(link) == {"left": 32, "right": 80}
 
 
 def test_collapsing_sessions_keeps_the_sidebar_row_width(

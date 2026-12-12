@@ -46,6 +46,7 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.slack_manager_edits import manager_mutation_guard
 from omnigent.factory.slack_trigger import manager_marker_policy
 from omnigent.inner._subprocess_lifecycle import await_cleanup_task, await_joined
+from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
 from omnigent.runtime import pending_elicitations
 from omnigent.server.agent_session_scope import (
     agent_scope_enabled,
@@ -750,6 +751,31 @@ def _align_stored_workflow(existing: ScheduledTask, fields: dict[str, Any]) -> b
 _AGENT_AUTOMATION_ACTION = "Agent automation changes"
 
 
+def _refuse_agent_approval_skip(
+    factory: Any,
+    conversation_store: ConversationStore,
+    agent_source_id: str | None,
+    permission_mode: str | None,
+) -> None:
+    """Refuse a skip mode an agent in a Factory project sets on an automation."""
+    if agent_source_id is None or permission_mode not in APPROVAL_SKIPPING_PERMISSION_MODES:
+        return
+    if factory is None or not factory.may_be_enabled():
+        return
+    # Only the project is needed, so no labels are read.
+    source = conversation_store.get_conversation(agent_source_id, label_keys=())
+    project_id = source.project_id if source is not None else None
+    if project_id is None:
+        return
+    project = factory.project(project_id)
+    if project is None or not factory.project_active(project):
+        return
+    raise OmnigentError(
+        "An agent can't set an automation to a mode that skips approval",
+        code=ErrorCode.INVALID_INPUT,
+    )
+
+
 def _inbox_cursor_task_id(task_id: str) -> str:
     """An Inbox cursor's task ID: bare hex if a UUID, else as the store allocated it.
 
@@ -1131,6 +1157,15 @@ def create_scheduled_tasks_router(
         )
         if problem is None:
             assert conv is not None
+            # The save is activity on the continued session, under its lock: an
+            # idle archive racing this save re-reads that activity under the
+            # same lock and keeps the session, while a session the archive
+            # already won is refused here. The hydrated conversation stays the
+            # caller's; the refresh writes only the activity stamp.
+            if not await asyncio.to_thread(
+                conversation_store.note_continuation_target, task.session_id, conv
+            ):
+                raise OmnigentError("Session not found", code=ErrorCode.NOT_FOUND)
             return conv
         reason, error_code = problem
         if error_code in ("continued_session_missing", "continued_session_forbidden"):
@@ -1698,7 +1733,7 @@ def create_scheduled_tasks_router(
     ) -> dict[str, Any]:
         """Create a task from *body*; a clone may copy *cloned_from*'s source copy and pause."""
         owner = _owner(request)
-        await asyncio.to_thread(
+        agent_source_id = await asyncio.to_thread(
             require_agent_origin,
             request,
             action=_AGENT_AUTOMATION_ACTION,
@@ -1734,6 +1769,13 @@ def create_scheduled_tasks_router(
         owner_id = None if owner == RESERVED_USER_LOCAL else owner
         timezone = await asyncio.to_thread(_resolve_create_timezone, body, store, owner_id)
         permission_mode = validate_scheduled_permission_mode(body.permission_mode)
+        await asyncio.to_thread(
+            _refuse_agent_approval_skip,
+            getattr(request.app.state, "factory", None),
+            conversation_store,
+            agent_source_id,
+            permission_mode,
+        )
         # A reminder runs where its session does, so one in a sandbox wakes that sandbox.
         joined_sandbox = await _reminder_session_sandbox(request, body, owner)
         execution_target = "managed_sandbox" if joined_sandbox else body.execution_target
@@ -2538,7 +2580,7 @@ def create_scheduled_tasks_router(
     ) -> dict[str, Any]:
         """Update mutable fields of a task and re-sync the scheduler."""
         owner = _owner(request)
-        await asyncio.to_thread(
+        agent_source_id = await asyncio.to_thread(
             require_agent_origin,
             request,
             action=_AGENT_AUTOMATION_ACTION,
@@ -2632,6 +2674,15 @@ def create_scheduled_tasks_router(
                 fields["reasoning_effort"] = reasoning_effort
         if "permission_mode" in fields:
             new_mode = validate_scheduled_permission_mode(fields["permission_mode"])
+            # Resending the stored mode, e.g. to pause the task, changes nothing.
+            if new_mode != existing.permission_mode:
+                await asyncio.to_thread(
+                    _refuse_agent_approval_skip,
+                    getattr(request.app.state, "factory", None),
+                    conversation_store,
+                    agent_source_id,
+                    new_mode,
+                )
             fields["permission_mode"] = new_mode
             # Gate the mode on the agent's harness. Clearing to null falls back to the
             # agent's own default, which must not skip approval unless the task continues
@@ -3201,6 +3252,11 @@ def create_scheduled_tasks_router(
                     # A candidate must not fire before the session names it.
                     state="paused" if origin else "active",
                 )
+
+        # The session this timer or loop wakes is a continue target from the
+        # moment the task is saved: mark it now, before a wake scheduled past
+        # the idle window can let retention take the session it must wake.
+        await asyncio.to_thread(conversation_store.note_continuation_target, conv.id, conv)
 
         replaced: ScheduledTask | None = None
         task, cancellation = await save()

@@ -1221,6 +1221,41 @@ def _client_supplied_hook_elicitation_id(
     return raw
 
 
+#: The Claude permission hook mints this id from 128 random bits for each prompt
+#: and re-sends it only for that prompt, so a verdict stored under it answers it.
+_PER_PROMPT_ELICITATION_ID_RE = re.compile(r"^elicit_claude_[0-9a-f]{32}$")
+#: How long such a verdict stays adoptable without a fingerprint; a held poll
+#: cut by a stopping server re-parks within seconds.
+_UNFINGERPRINTED_VERDICT_MAX_AGE_S = 30.0
+
+
+def _verdict_proven_for_re_park(
+    tombstone: _PreResolvedHarnessElicitation,
+    elicitation_id: str,
+    request_fingerprint: str | None,
+) -> bool:
+    """
+    Whether a stored web verdict provably answers the re-parking prompt.
+
+    Equal fingerprints prove it. A server that never saw the prompt, because
+    the server holding it stopped, stores the verdict without a fingerprint;
+    a per-prompt id re-parked soon after still proves it, since no other
+    question carries that id.
+
+    :param tombstone: Verdict-carrying tombstone being consumed.
+    :param elicitation_id: The re-parking hook's id, e.g.
+        ``"elicit_claude_0f3a..."``.
+    :param request_fingerprint: Digest of the re-park's request params.
+    :returns: ``True`` when the verdict may be handed to the re-park.
+    """
+    if tombstone.request_fingerprint is not None:
+        return request_fingerprint == tombstone.request_fingerprint
+    return (
+        _PER_PROMPT_ELICITATION_ID_RE.fullmatch(elicitation_id) is not None
+        and time.time() - tombstone.created_at <= _UNFINGERPRINTED_VERDICT_MAX_AGE_S
+    )
+
+
 def _consume_pre_resolved_harness_elicitation(
     session_id: str,
     elicitation_id: str,
@@ -1234,14 +1269,15 @@ def _consume_pre_resolved_harness_elicitation(
         ``"elicit_codex_abc123"``.
     :param request_fingerprint: Digest of the consuming re-park's request
         params, e.g. a sha256 hex string. A verdict-carrying tombstone
-        is adopted ONLY on a proven same-question match: both sides
-        must carry a fingerprint and they must be equal. Any other
-        combination (either side ``None``, or a mismatch) fails closed
-        — the tombstone is dropped and the prompt is re-published — so
-        a stale approval can never gate a DIFFERENT question that
-        reused this id. Terminal-side tombstones (``result is None``)
-        skip the check: adopting one only fail-asks, and their producer
-        has no params to fingerprint.
+        is adopted ONLY on a proven same-question match: equal
+        fingerprints, or no tombstone fingerprint for a per-prompt
+        Claude hook id within a short window (see
+        :func:`_verdict_proven_for_re_park`). Anything else fails
+        closed — the tombstone is dropped and the prompt is
+        re-published — so a stale approval can never gate a DIFFERENT
+        question that reused this id. Terminal-side tombstones
+        (``result is None``) skip the check: adopting one only
+        fail-asks, and their producer has no params to fingerprint.
     :returns: The consumed tombstone when one matched this session
         (its ``result`` carries the web verdict to honor, or ``None``
         for a terminal-side resolution), or ``None`` when nothing was
@@ -1254,18 +1290,16 @@ def _consume_pre_resolved_harness_elicitation(
     if tombstone.session_id != session_id:
         _harness_pre_resolved_elicitations[elicitation_id] = tombstone
         return None
-    if tombstone.result is not None and (
-        tombstone.request_fingerprint is None
-        or request_fingerprint is None
-        or tombstone.request_fingerprint != request_fingerprint
+    if tombstone.result is not None and not _verdict_proven_for_re_park(
+        tombstone, elicitation_id, request_fingerprint
     ):
         # A verdict is replayed only on a proven same-question match.
         # A differing fingerprint means the id was reused by a LATER,
-        # different question; a missing fingerprint on either side
-        # means the match cannot be proven (e.g. the gap path found no
-        # valid pending prompt to digest). Both fail closed: drop the
-        # tombstone and let the new prompt be published — the safe cost
-        # is one re-ask, never a stale approval gating a new question.
+        # different question; an unproven match (e.g. the gap path found
+        # no valid pending prompt to digest, for an id that can recur)
+        # fails closed too: drop the tombstone and let the new prompt be
+        # published — the safe cost is one re-ask, never a stale
+        # approval gating a new question.
         return None
     return tombstone
 
@@ -11049,7 +11083,7 @@ async def _persist_policy_deny_sentinel(
     import uuid
 
     sentinel = deny_sentinel(reason)
-    agent = agent_store.get(conv.agent_id) if conv.agent_id else None
+    agent = await asyncio.to_thread(agent_store.get, conv.agent_id) if conv.agent_id else None
     agent_name = agent.name if agent is not None else conv.agent_id or "policy"
     item = NewConversationItem(
         type="message",

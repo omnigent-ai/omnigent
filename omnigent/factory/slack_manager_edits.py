@@ -6,7 +6,7 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.factory.project_settings import factory_settings
+from omnigent.factory.project_settings import factory_enabled
 from omnigent.factory.slack_trigger import factory_target
 from omnigent.server.routes.scheduled_task_permissions import (
     owns_scheduled_task,
@@ -41,7 +41,7 @@ def manager_mutation_guard(
     project = factory.project(target[0], refresh_gate=False)
     if project is None or not owns_scheduled_task(task, scheduled_task_owner_id(project.user_id)):
         return None
-    opted_in = factory_settings(project.config).get("enabled") is True
+    opted_in = factory_enabled(project.config)
 
     def guard(current: ScheduledTask) -> None:
         if factory_target(current.prompt) != target or current.user_id != task.user_id:

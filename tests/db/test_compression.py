@@ -12,6 +12,8 @@ import random
 import string
 
 import pytest
+from sqlalchemy.dialects import mysql, sqlite
+from sqlalchemy.dialects.postgresql import psycopg, psycopg2
 
 from omnigent.db.compression import (
     _MIN_COMPRESS_BYTES,
@@ -175,3 +177,51 @@ def test_compressed_text_max_stored_bytes_is_inclusive(value: str) -> None:
     assert CompressedText(max_stored_bytes=stored).process_bind_param(value, None) == encode(value)
     with pytest.raises(ValueError, match="size limit"):
         CompressedText(max_stored_bytes=stored - 1).process_bind_param(value, None)
+
+
+@pytest.mark.parametrize(
+    "dialect",
+    [sqlite.dialect(), mysql.dialect(), psycopg.dialect()],
+    ids=["sqlite", "mysql", "psycopg"],
+)
+@pytest.mark.parametrize(
+    "column",
+    [
+        CompressedText(),
+        CompressedText().with_variant(CompressedText(max_stored_bytes=65_535), "mysql"),
+        CompressedText(max_stored_bytes=4_096, bounded_binary=True),
+    ],
+    ids=["plain", "with_variant", "bounded_binary"],
+)
+def test_compressed_text_result_processor_decodes_every_stored_shape(dialect, column) -> None:
+    """Rows are decoded by the processor SQLAlchemy calls per value, not by
+    process_result_value, so it must accept every shape a driver returns."""
+    convert = column.dialect_impl(dialect).result_processor(dialect, None)
+    text = _incompressible_text(2048)
+
+    assert convert(encode(text)) == text
+    assert convert(encode("short")) == "short"
+    assert convert(memoryview(encode(text))) == text
+    assert convert(b"legacy text") == "legacy text"
+    assert convert("legacy text") == "legacy text"
+    assert convert(None) is None
+    for stored in (encode(text), memoryview(encode(text)), b"legacy text", "legacy text", None):
+        assert convert(stored) == column.process_result_value(stored, None)
+
+
+def test_compressed_text_result_processor_keeps_the_decryptor_and_driver_conversion() -> None:
+    envelope = encode_encrypted(EncryptedTextPayload(b"sealed", {"key_id": "key-7"}))
+    column = CompressedText(encrypt=lambda _: None, decrypt=lambda payload: "opened")
+    assert (
+        column.dialect_impl(mysql.dialect()).result_processor(mysql.dialect(), None)(envelope)
+        == "opened"
+    )
+
+    # psycopg2 returns memoryview and SQLAlchemy converts it first; that step is kept.
+    convert = (
+        CompressedText()
+        .dialect_impl(psycopg2.dialect())
+        .result_processor(psycopg2.dialect(), None)
+    )
+    assert convert(memoryview(encode("short"))) == "short"
+    assert convert(None) is None

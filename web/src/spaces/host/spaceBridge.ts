@@ -179,10 +179,15 @@ export interface SpaceBridge {
   /** Tells the frame the app's look changed, when it did. */
   setTheme: (theme: SpaceTheme) => void;
   /**
-   * Whether the frame is kept off screen. While it is, the frame is told so its polls wait, and
-   * any call it still makes is refused: a space the viewer left reads and writes nothing.
+   * Whether the frame is off screen to the viewer. The frame is told so its polls wait; its calls
+   * still go through, as they do for a frame on a surface that is not showing it.
    */
   setHidden: (hidden: boolean) => void;
+  /**
+   * Whether the frame is parked, kept running off screen by the frame cache. While it is, any call
+   * the frame makes is refused: a parked space reads and writes nothing.
+   */
+  setParked: (parked: boolean) => void;
   /**
    * Whether the viewer's decision on letting the space see their sessions is open. While it is,
    * the deadlines of `sessions.v1.*` calls wait for it; the frame is told so it holds its own.
@@ -952,8 +957,10 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge 
     onClosed?.(reason);
   }
 
-  // Whether Omnigent keeps the frame off screen, where its calls are refused.
+  // Whether the frame is off screen to the viewer, so its polls wait.
   let frameHidden = false;
+  // Whether the frame is parked, where its calls are refused.
+  let frameParked = false;
 
   function recordViolation(): void {
     violations += 1;
@@ -1276,8 +1283,8 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge 
       recordViolation();
       return;
     }
-    if (frameHidden) {
-      // A frame kept off screen acts for no one: it reaches the server again once it shows.
+    if (frameParked) {
+      // A parked frame acts for no one: it reaches the server again once it shows.
       fail(message.id, { code: "UNAVAILABLE", message: "This space is not on screen." });
       return;
     }
@@ -1374,6 +1381,10 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge 
         event: "ui.visibility",
         hidden,
       });
+    },
+    setParked: (parked) => {
+      if (closed) return;
+      frameParked = parked;
     },
     deliverSnapshot: (collections) => {
       if (closed) return;

@@ -53,8 +53,8 @@ from omnigent.factory.identity_store import (
 )
 from omnigent.factory.project_settings import (
     SqlAlchemyFactorySettingsStore,
+    factory_enabled,
     factory_settings,
-    factory_turned_on,
 )
 from omnigent.factory.role_launch import role_requires_approval
 from omnigent.factory.seen import SqlAlchemyFactorySeenStore
@@ -604,8 +604,8 @@ class FactoryRuntime:
         """Whether Factory is enabled for the owner and project, with a Lead witness."""
         return (
             self._enabled_for(project.user_id)
-            and factory_settings(project.config).get("enabled") is True
-            and factory_turned_on(self.settings.snapshot(project))
+            and factory_enabled(project.config)
+            and self.settings.lead_exists(project.id)
         )
 
     def session_active(self, conversation: Conversation, owner_id: str | None) -> bool:
