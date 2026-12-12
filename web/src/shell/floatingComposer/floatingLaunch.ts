@@ -95,10 +95,33 @@ async function launchMessageForShell(
   }
 }
 
+/** A route held for an offer, and the page path it was held against. */
+interface HeldRoute {
+  route: { navigate: () => void; pathname: string } | null;
+}
+
+/** Routes held for an offer, by the path they open. The shell sends an offer before its route. */
+const heldLaunchRoutes = new Map<string, HeldRoute>();
+
+/**
+ * Open a path the shell routes to this window. A route for a launch whose offer is still open
+ * waits until acceptLaunchOffer has shown the message, so the page never commits without it.
+ */
+export function routeOpenedPath(path: string, navigate: (path: string) => void): void {
+  const held = heldLaunchRoutes.get(path);
+  if (held === undefined) navigate(path);
+  else held.route = { navigate: () => navigate(path), pathname: window.location.pathname };
+}
+
+/** Whether a held route still stands: the page is still on the path it was held against. */
+function holdsRoute(held: HeldRoute): boolean {
+  return held.route !== null && window.location.pathname === held.route.pathname;
+}
+
 /**
  * A main window takes the first message a panel launch offered it, rebuilds its attachments, and
  * confirms. Its send starts only after a confirm the shell accepts; any other outcome leaves the
- * message to the panel. Never rejects.
+ * message to the panel. The session's route opens however the offer ends. Never rejects.
  */
 export async function acceptLaunchOffer({
   offerId,
@@ -112,11 +135,15 @@ export async function acceptLaunchOffer({
       .then(() => bridge.declineLaunchOffer?.(offerId))
       .catch((err) => console.warn("[floatingComposer] couldn't decline a launch:", err));
   };
+  // The offer lands before the session's route, which waits here until the message is shown.
+  const path = `/c/${sessionId}`;
+  const held: HeldRoute = { route: null };
+  heldLaunchRoutes.set(path, held);
   try {
     const message = await bridge.takeLaunchOffer(offerId);
     if (message === null) return;
     // The page isn't on the session to send it, so the panel delivers instead.
-    if (!routedTo(sessionId)) {
+    if (!holdsRoute(held) && !routedTo(sessionId)) {
       decline();
       return;
     }
@@ -126,18 +153,24 @@ export async function acceptLaunchOffer({
       files: message.files.map(({ name, type, bytes }) => new File([bytes], name, { type })),
     };
     if (!(await bridge.confirmLaunchOffer(offerId))) return;
-    // A page that moved on during the confirm sends it when the session next opens.
-    if (routedTo(sessionId)) showHandedOffPrompt(sessionId, prompt);
+    // A held route opens the session right after this, so the page counts as on it. A page that
+    // moved on during the offer sends it when the session next opens.
+    if (holdsRoute(held) || routedTo(sessionId)) showHandedOffPrompt(sessionId, prompt);
     else setPendingInitialPrompt(sessionId, prompt);
   } catch (err) {
     console.warn("[floatingComposer] couldn't take a launch's message:", err);
     decline();
+  } finally {
+    if (heldLaunchRoutes.get(path) === held) heldLaunchRoutes.delete(path);
+    // Only a route the page hasn't left. Same task as the store update above, so no
+    // React commit sees the session without its route.
+    if (holdsRoute(held)) held.route?.navigate();
   }
 }
 
 /**
- * Whether this page's URL names the session. The shell routes the page before it offers, and the
- * URL moves at once while the router renders the route as a transition, before ChatPage mounts.
+ * Whether this page's URL names the session, for an offer whose route wasn't held: an older shell
+ * routes before it offers, and the URL moves at once, before ChatPage mounts.
  */
 function routedTo(sessionId: string): boolean {
   // The desktop shell hosts the standalone app, whose routes aren't rebased.

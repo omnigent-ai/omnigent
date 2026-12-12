@@ -60,6 +60,7 @@ import {
   detectNewElicitations,
 } from "@/lib/idleTransitions";
 import { hasSeenSince, isConversationUnseen, useUnseenTick } from "@/hooks/useUnseenConversations";
+import { routeOpenedPath } from "@/shell/floatingComposer/floatingLaunch";
 import { conversationDisplayLabel } from "@/shell/sidebarNav";
 import {
   isConversationMuted,
@@ -206,11 +207,10 @@ export function useIdleNotifications(activeConversationId?: string): void {
     // navigateRef is stable; the listener is mounted once for the app's life.
   }, []);
 
-  // Desktop shell only: native menu actions and same-server deep links send a
-  // basename-less in-app path here, so route it with the same navigate used for
-  // notification clicks. The router rebases it under the current mount.
+  // Desktop shell only: native menu actions and same-server deep links send a basename-less
+  // in-app path; route it like notification clicks (floating launches wait for their offer).
   useEffect(() => {
-    return onOpenPath((path) => navigateRef.current(path));
+    return onOpenPath((path) => routeOpenedPath(path, (to) => navigateRef.current(to)));
   }, []);
 
   // Clear any deferred turn-end timers on unmount so a pending cue can't fire

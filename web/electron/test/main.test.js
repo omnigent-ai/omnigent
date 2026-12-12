@@ -4748,8 +4748,12 @@ describe("floating panel wiring", () => {
       "/c/abc",
       launchMessage({ files: [{ name: "notes.txt", type: "text/plain", bytes }] }),
     );
-    // Routed first, so the page can navigate before it takes the message.
-    assert.deepEqual(main.sent[0], ["omnigent:open-path", "/c/abc"]);
+    // The offer goes first, so the page holds the route until it has shown the message.
+    assert.deepEqual(
+      main.sent.map(([channel]) => channel),
+      ["omnigent:floating-composer:launch-offer", "omnigent:open-path"],
+    );
+    assert.deepEqual(main.sent[1], ["omnigent:open-path", "/c/abc"]);
     const offer = offerTo(main);
     assert.deepEqual(offer, { offerId: offer.offerId, sessionId: "abc" });
     const taken = await h.ipc.get("omnigent:floating-composer:launch-take")(event, offer.offerId);
@@ -4770,8 +4774,16 @@ describe("floating panel wiring", () => {
     openPanel(h);
     const main = addMain(h);
     announceMain(h, main);
+    const log = t.mock.method(console, "log", () => {});
     assert.deepEqual(await openFromPanel(h, "/c/abc", launchMessage()), { ok: true });
     assert.deepEqual(main.sent, [["omnigent:open-path", "/c/abc"]]);
+    // A message no window takes is logged once, so a report shows the panel delivered it.
+    assert.equal(
+      log.mock.calls.filter(({ arguments: [line] }) =>
+        String(line).includes("launch message not confirmed"),
+      ).length,
+      1,
+    );
   });
 
   it("refuses to take a window that subscribes without announcing support", async (t) => {
