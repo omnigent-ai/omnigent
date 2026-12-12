@@ -572,6 +572,11 @@ class AcpExecutor(Executor):
         self._effort_wire_by_level: dict[str, str] = {}
         self._active_effort: str | None = None
         self._initial_effort: str | None = None
+        # Set while the live level is one a turn asked for, not the agent's own.
+        self._effort_overridden: bool = False
+        # Models switched through the ``model`` config option despite a
+        # ``session/new.models`` catalog; set only beside an effort selector.
+        self._config_model_ids: set[str] = set()
         # Latches off once an agent proves it can't warm-switch, so we don't
         # retry a failing request on every turn.
         self._model_switch_supported: bool = True
@@ -1075,6 +1080,9 @@ class AcpExecutor(Executor):
         """
         if not isinstance(models, dict):
             return
+        # Such a catalog can list each model once per effort level, which would
+        # fight the effort selector; the ``model`` option's list wins then.
+        config_list_wins = bool(self._config_model_ids)
         available = models.get("availableModels")
         if isinstance(available, list):
             advertised: list[tuple[str, str]] = []
@@ -1087,9 +1095,10 @@ class AcpExecutor(Executor):
                         advertised.append(
                             (model_id, name if isinstance(name, str) and name else model_id)
                         )
-            self._advertised_models = advertised
+            if not config_list_wins:
+                self._advertised_models = advertised
         current = models.get("currentModelId")
-        if isinstance(current, str) and current:
+        if isinstance(current, str) and current and not config_list_wins:
             self._active_model = current
 
     def _session_mcp_servers(self) -> list[_AcpJsonObject]:
@@ -1635,6 +1644,8 @@ class AcpExecutor(Executor):
         self._effort_wire_by_level = {}
         self._active_effort = None
         self._initial_effort = None
+        self._effort_overridden = False
+        self._config_model_ids = set()
         self._system_prompt_sent = False
         self._advertised_models = None
         self._tool_names.clear()
@@ -1779,8 +1790,12 @@ class AcpExecutor(Executor):
         if model_option is None:
             return None
         self._model_config_option_id = model_option["id"]
-        if not self._session_model_ids and isinstance(model_option.get("options"), list):
-            self._advertised_models = _select_option_values(model_option["options"])
+        if isinstance(model_option.get("options"), list):
+            values = _select_option_values(model_option["options"])
+            if self._effort_option_id is not None:
+                self._config_model_ids = {value for value, _name in values}
+            if self._config_model_ids or not self._session_model_ids:
+                self._advertised_models = values
         current = model_option.get("currentValue")
         if not isinstance(current, str) or not current:
             return None
@@ -1806,15 +1821,22 @@ class AcpExecutor(Executor):
     async def _apply_effort_override(self, session_id: str, effort: str | None) -> None:
         """Warm-switch the agent's reasoning effort via ``session/set_config_option``.
 
-        A level outside the agent's current ladder is skipped, leaving whatever
-        the agent clamped to; ``None`` restores the agent's starting level. A
-        rejection keeps the current level and never fails the turn.
+        A level outside the agent's current ladder is skipped. ``None`` restores
+        the starting level only after an earlier switch here, so a level the agent
+        chose itself (e.g. on a model switch) is kept. A rejection keeps the
+        current level and never fails the turn.
 
         :param session_id: The live ACP session to reconfigure.
         :param effort: Requested effort in Omnigent's vocabulary, e.g. ``"high"``.
         """
+        if not effort and not self._effort_overridden:
+            return
         target = _canonical_effort(effort) if effort else self._initial_effort
-        if not target or self._effort_option_id is None or target == self._active_effort:
+        if not target or self._effort_option_id is None:
+            return
+        if target == self._active_effort:
+            if effort is None:
+                self._effort_overridden = False
             return
         if self._effort_wire_by_level and target not in self._effort_wire_by_level:
             logger.warning(
@@ -1837,6 +1859,8 @@ class AcpExecutor(Executor):
                 response["error"].get("message", response["error"]),
             )
             return
+        # Notifications sent ahead of the reply are older than it; read them first.
+        await self._drain_stale_queue()
         result = response.get("result")
         if isinstance(result, dict):
             self._note_config_options(result.get("configOptions"))
@@ -1845,6 +1869,7 @@ class AcpExecutor(Executor):
             isinstance(result, dict) and isinstance(result.get("configOptions"), list)
         ):
             self._active_effort = target
+        self._effort_overridden = effort is not None
         logger.info("acp[%s] effort set to %s", self._config.name, self._active_effort)
 
     async def _apply_model_override(self, session_id: str, model: str | None) -> None:
@@ -1880,7 +1905,7 @@ class AcpExecutor(Executor):
         # models with ``session/set_model`` and never advertises a ``model``
         # config option, so the config-option path below would bail out and leave
         # it on its own default. Take the catalog route first when we have one.
-        if self._session_model_ids:
+        if self._session_model_ids and model not in self._config_model_ids:
             await self._set_model_via_catalog(session_id, model)
             return
         # Before the first config update, the RPC response determines support.
@@ -1925,6 +1950,8 @@ class AcpExecutor(Executor):
         # option at all (some accept the switch without echoing options) — never
         # overwrite an echoed value with the request, or a later turn would skip a
         # switch it should retry.
+        # Notifications sent ahead of the reply are older than it; read them first.
+        await self._drain_stale_queue()
         result = response.get("result")
         echoed_model = (
             self._note_config_options(result.get("configOptions"))
@@ -2112,6 +2139,8 @@ class AcpExecutor(Executor):
             logger.warning("acp[%s] model switch failed: %s", self._config.name, exc)
 
         requested_effort = config.extra.get("reasoning_effort") if config is not None else None
+        # A model switch can report a new level; read it before comparing.
+        await self._drain_stale_queue()
         try:
             await self._apply_effort_override(
                 session_id, requested_effort if isinstance(requested_effort, str) else None

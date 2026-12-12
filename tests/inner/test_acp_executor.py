@@ -3373,3 +3373,79 @@ async def test_turn_applies_the_requested_effort_and_a_reset_restores_the_start(
         {"reasoningEffort": "low"},
         {"reasoningEffort": "high"},
     ]
+
+
+def _per_level_catalog_executor() -> AcpExecutor:
+    """An agent that lists each model per effort level and also has a selector."""
+    ex = AcpExecutor(AcpAgentConfig(command="x", default_model=""))
+    ex._note_config_options(
+        [
+            {
+                "id": "model",
+                "currentValue": "neon",
+                "options": [{"value": "neon"}, {"value": "c"}],
+            },
+            _effort_option("high", "low", "high"),
+        ]
+    )
+    ex._note_session_models(_models_result("neon-high", "neon-high", "neon-low"))
+    ex._initial_model, ex._initial_effort = ex._active_model, ex._active_effort
+    return ex
+
+
+@pytest.mark.asyncio
+async def test_effort_selector_prefers_the_model_option_over_a_per_level_catalog() -> None:
+    ex = _per_level_catalog_executor()
+    assert [row["id"] for row in ex._model_options()] == ["neon", "c"]
+    assert ex._active_model == "neon"
+    ex._rpc = AsyncMock(return_value={"result": {}})  # type: ignore[assignment]
+
+    await ex._apply_model_override("s1", "c")
+    # An id only the catalog has (e.g. a configured one) still goes through it.
+    await ex._apply_model_override("s1", "neon-low")
+
+    assert [call.args[0] for call in ex._rpc.await_args_list] == [
+        "session/set_config_option",
+        "session/set_model",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_no_requested_effort_keeps_a_level_the_agent_chose_itself() -> None:
+    ex = AcpExecutor(AcpAgentConfig(command="x"))
+    ex._note_config_options([_effort_option("high", "low", "high")])
+    ex._initial_effort = "high"
+    ex._note_config_options([_effort_option("low", "low", "high")])
+    ex._rpc = AsyncMock()  # type: ignore[assignment]
+
+    await ex._apply_effort_override("s1", None)
+
+    ex._rpc.assert_not_awaited()
+    assert ex._active_effort == "low"
+
+
+@pytest.mark.asyncio
+async def test_switch_reply_wins_over_a_notification_sent_before_it() -> None:
+    """A queued notification about the previous change must not overwrite the reply."""
+    ex = AcpExecutor(AcpAgentConfig(command="x"))
+    ex._note_config_options([_effort_option("high", "low", "high")])
+
+    async def fake_rpc(method, params, timeout=30.0):
+        ex._queue.put_nowait(
+            {
+                "method": "session/update",
+                "params": {
+                    "update": {
+                        "sessionUpdate": "config_option_update",
+                        "configOptions": [_effort_option("high", "low", "high")],
+                    }
+                },
+            }
+        )
+        return {"result": {"configOptions": [_effort_option("low", "low", "high")]}}
+
+    ex._rpc = fake_rpc  # type: ignore[assignment]
+    await ex._apply_effort_override("s1", "low")
+    await ex._drain_stale_queue()
+
+    assert ex._active_effort == "low"
