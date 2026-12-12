@@ -13,7 +13,7 @@ from omnigent.spaces.access import PermissionStoreSpaceAccess
 from omnigent.spaces.service import SpaceService
 from omnigent.stores.space_store import Conflict, NotFound
 from omnigent.stores.space_store.local import LocalSpaceStore
-from tests.spaces.conftest import EDIT, READ, Fixture, person
+from tests.spaces.conftest import EDIT, READ, Fixture, StoredFile, person
 from tests.spaces.grant_store import SpaceGrantStore
 
 CARDS = {"cards": {"type": "object"}, "progress": {"type": "object"}}
@@ -39,10 +39,9 @@ def published(spaces: Fixture) -> dict:
     return owner.publish(app["id"], {"revision_id": created["id"], "if_version": None})
 
 
-def user_folder(spaces: Fixture, user: int, app: dict) -> list[Path]:
+def user_folder(spaces: Fixture, user: int, app: dict) -> list[StoredFile]:
     """Every file *user* keeps for *app*, in their own files."""
-    root = spaces.store._user_dir(person(user)) / "spaces" / app["id"]
-    return [path for path in root.rglob("*") if path.is_file()]
+    return spaces.user_folder(person(user), app)
 
 
 def test_each_editor_sees_and_builds_on_only_their_own_drafts(spaces: Fixture) -> None:
@@ -105,9 +104,7 @@ def test_a_viewer_reaches_no_ones_drafts_or_space_session(spaces: Fixture) -> No
     assert owner.get_space_session(app["id"])["session_id"] == "s_owner"
     # Neither is in the space's files, which is all a store backed by folder permissions
     # gives a Can view grant: they're in the owner's own files.
-    space_files = [
-        path for path in (spaces.root / "spaces" / app["id"]).rglob("*") if path.is_file()
-    ]
+    space_files = spaces.glob(f"spaces/{app['id']}", "*")
     assert not [path for path in space_files if pending["id"] in path.name]
     assert not [path for path in space_files if "s_owner" in path.read_text(errors="ignore")]
     mine = user_folder(spaces, 1, app)
@@ -122,8 +119,7 @@ def test_the_viewer_secret_stays_in_the_spaces_shared_bookkeeping(spaces: Fixtur
     other = spaces.service(1).content(app["id"])
 
     assert first["viewer"]["id"] == again["viewer"]["id"] != other["viewer"]["id"]
-    salt = spaces.root / "spaces" / app["id"] / "files" / "data" / "_sessions" / "meta"
-    assert list(salt.rglob("*.json"))
+    assert spaces.glob(f"spaces/{app['id']}/files/data/_sessions/meta", "*.json")
 
 
 def test_a_deleted_spaces_folder_goes_the_next_time_its_user_asks_for_it(

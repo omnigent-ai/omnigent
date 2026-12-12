@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-
 import pytest
 
 from omnigent.spaces.access import TEMPLATE_ONLY
@@ -436,20 +434,20 @@ def test_drafts_stay_in_the_uploaders_own_folder_until_published(spaces: Fixture
     owner = spaces.service(1)
     app = owner.create("Synthetic board")
     created = revision(owner, app)
-    root: Path = spaces.root / "spaces" / app["id"] / "files"
     mine = [
         path
-        for path in (spaces.root / "users").rglob(f"{created['id']}.json")
+        for path in spaces.glob("users", f"{created['id']}.json")
         if f"spaces/{app['id']}/drafts/" in str(path)
     ]
     assert len(mine) == 1
-    assert not list(root.rglob(f"{created['id']}.json"))
+    assert not spaces.glob(f"spaces/{app['id']}/files", f"{created['id']}.json")
 
     owner.publish(app["id"], {"revision_id": created["id"], "if_version": None})
 
-    assert (root / "code" / "revisions" / f"{created['id']}.json").exists()
+    published = spaces.file(f"spaces/{app['id']}/files/code/revisions/{created['id']}.json")
+    assert published.exists()
     draft = revision(owner, app, html="<main>v2</main>")
-    assert not list(root.rglob(f"{draft['id']}.json"))
+    assert not spaces.glob(f"spaces/{app['id']}/files", f"{draft['id']}.json")
 
 
 def test_the_name_lives_in_the_settings_from_create(spaces: Fixture) -> None:

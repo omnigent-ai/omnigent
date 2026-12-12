@@ -312,7 +312,7 @@ def test_a_cursor_ahead_of_the_sequence_end_is_answered_with_resync(
 def test_a_second_replica_over_the_same_store_sees_the_write(spaces: Fixture) -> None:
     writer = spaces.service(1)
     app = publish(writer, scopes={}, collections=CATALOG_PROGRESS)
-    second = SpaceService(LocalSpaceStore(str(spaces.root)), spaces.access, SpaceViewer(person(1)))
+    second = SpaceService(spaces.second_store(), spaces.access, SpaceViewer(person(1)))
     start = changes(second, app)["cursor"]
 
     call(writer, app, "create", "catalog", id="c1", value={"title": "A"}, operation_id="o1")
@@ -439,12 +439,10 @@ def test_a_damaged_change_entry_does_not_fail_a_committed_write(
 ) -> None:
     owner = spaces.service(1)
     app = publish(owner, scopes={}, collections=CATALOG_PROGRESS)
-    files = spaces.root / "spaces" / app["id"] / "files"
     entry = ChangeLog(spaces.store.space_files(app["id"]), "data")._path(
         ChangeLog.current_bucket(), 1
     )
-    (files / entry).parent.mkdir(parents=True)
-    (files / entry).write_bytes(b"not json")
+    spaces.write_bytes(f"spaces/{app['id']}/files/{entry}", b"not json")
 
     created = call(
         owner, app, "create", "catalog", id="c1", value={"title": "A"}, operation_id="o1"

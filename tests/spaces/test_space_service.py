@@ -24,7 +24,6 @@ from omnigent.stores.space_store import (
     InvalidInput,
     NotFound,
 )
-from omnigent.stores.space_store.local import LocalSpaceFiles
 from tests.spaces.conftest import DATA_EDIT, EDIT, READ, Fixture, HookedFiles, person
 
 CARDS = {
@@ -846,9 +845,11 @@ def test_publishing_waits_out_a_discard_that_is_checking(
 ) -> None:
     # Another tab publishes while the discard has checked and is deleting: the publish
     # can't land between the two, so it is told the space is busy, not silently lost.
+    import omnigent.stores.space_store.databricks_volume as volume_module
     import omnigent.stores.space_store.local as local_module
 
     monkeypatch.setattr(local_module, "_EXCLUSIVE_WAIT_S", 0.05)
+    monkeypatch.setattr(volume_module, "_LOCK_WAIT_S", 0.05)
     service = spaces.service()
     app, revision = _blank(service)
     other_tab = spaces.service()
@@ -3053,13 +3054,13 @@ def test_deleting_a_referenced_record_reads_only_the_records_that_name_it(
     )
     listed: list[str] = []
     for name in ("list_paths", "list_page"):
-        original = getattr(LocalSpaceFiles, name)
+        original = getattr(HookedFiles, name)
 
         def counting(self, path, *args, _original=original, **kwargs):  # type: ignore[no-untyped-def]
             listed.append(path)
             return _original(self, path, *args, **kwargs)
 
-        monkeypatch.setattr(LocalSpaceFiles, name, counting)
+        monkeypatch.setattr(HookedFiles, name, counting)
 
     rpc(service, app, "delete", id="quiet", if_version=quiet["version"], operation_id="d-q")
 
@@ -3069,13 +3070,13 @@ def test_deleting_a_referenced_record_reads_only_the_records_that_name_it(
     # More dependents than one change may touch are refused, not cut short, after reading
     # one more entry than that and listing no index directory, however many there are.
     read: list[str] = []
-    original_read = LocalSpaceFiles.read_json
+    original_read = HookedFiles.read_json
 
     def counting_read(self, path, *args, **kwargs):  # type: ignore[no-untyped-def]
         read.append(path)
         return original_read(self, path, *args, **kwargs)
 
-    monkeypatch.setattr(LocalSpaceFiles, "read_json", counting_read)
+    monkeypatch.setattr(HookedFiles, "read_json", counting_read)
     listed.clear()
     with pytest.raises(CapacityExceeded):
         rpc(service, app, "delete", id="busy", if_version=busy["version"], operation_id="d-b")
@@ -3293,7 +3294,7 @@ def test_a_change_left_half_done_is_finished_by_the_next_writer(
 
 def _stop_once_before_epoch_revision(monkeypatch: pytest.MonkeyPatch, epoch: str) -> list[str]:
     """Make the first write of *epoch*'s first revision fail after its directory exists."""
-    real_create = LocalSpaceFiles.create_json
+    real_create = HookedFiles.create_json
     stopped: list[str] = []
 
     def create_json(self, path: str, value: dict) -> None:
@@ -3302,7 +3303,7 @@ def _stop_once_before_epoch_revision(monkeypatch: pytest.MonkeyPatch, epoch: str
             raise RuntimeError("writer stopped")
         real_create(self, path, value)
 
-    monkeypatch.setattr(LocalSpaceFiles, "create_json", create_json)
+    monkeypatch.setattr(HookedFiles, "create_json", create_json)
     return stopped
 
 
@@ -4837,8 +4838,7 @@ def test_a_discarded_draft_is_gone_and_its_description_goes_with_it(spaces: Fixt
     with pytest.raises(NotFound):
         service.get(app["id"])
     # The viewer's private folder for it, description included, goes with it.
-    own = spaces.store._user_dir(person(1)) / "spaces" / app["id"]
-    assert not own.exists() or not [path for path in own.rglob("*") if path.is_file()]
+    assert not spaces.user_folder(person(1), app)
 
 
 def test_a_failed_draft_write_leaves_neither_space_nor_folder_behind(
@@ -4860,8 +4860,8 @@ def test_a_failed_draft_write_leaves_neither_space_nor_folder_behind(
     with pytest.raises(RuntimeError):
         service.create("Reading list", "Lost before it was written")
     assert service.list_owned() == {"items": [], "next_cursor": None}
-    user_dir = spaces.store._user_dir(person(1))
-    assert not [path for path in user_dir.rglob("*") if path.is_file()]
+    left_behind = [str(stored) for stored in spaces.user_tree(person(1))]
+    assert not left_behind, left_behind
 
 
 def test_only_the_request_that_creates_an_action_reports_it(
