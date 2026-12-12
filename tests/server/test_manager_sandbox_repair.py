@@ -511,3 +511,82 @@ async def test_an_unreadable_record_keeps_the_old_watcher_and_deletes_nothing(
     assert _binding_payload(app, project, binding["id"])["manager_task_id"] == watcher.id
     assert _binding_payload(app, project, binding["id"]).get("slack_recovery") is None
     assert fake.terminated == []
+
+
+# Guards a Resume landing inside Repair's held operation; a reviewer misses the deferred sync.
+@pytest.mark.asyncio
+async def test_a_resume_after_a_refused_repair_restored_is_applied_on_release(
+    make: Any,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A Resume written after the restore but inside the held operation still takes effect."""
+    fake = _fake_launcher()
+    app, client, project, binding, watcher = await _old_watcher(make, fake, monkeypatch)
+    tasks = app.state.scheduled_task_store
+    assert (await client.post(f"{_links(project)}/{binding['id']}/pause")).status_code == 200
+    tasks.create_run(
+        uuid.uuid4().hex,
+        watcher.id,
+        "running",
+        int(time.time()) - 60,
+        conversation_id=watcher.session_id,
+    )
+    update = tasks.update
+    resumed: list[bool] = []
+
+    def resume_after_restore(task_id: str, **changes: Any) -> Any:
+        result = update(task_id, **changes)
+        if changes.get("guard") is not None and not resumed:
+            # Resume's CAS lands; its own sync defers to the operation holder.
+            resumed.append(True)
+            app.state.factory.beta.update_claim_metadata(
+                project,
+                slack_link.BINDING_KIND,
+                binding["id"],
+                {"desired_state": "active"},
+                claim_kind=slack_link.CLAIM_KIND,
+            )
+        return result
+
+    monkeypatch.setattr(tasks, "update", resume_after_restore)
+    refused = await _repair(client, project, binding)
+    assert refused.status_code == 409 and "still running" in refused.text
+    assert resumed and tasks.get(watcher.id).state == "active"
+
+
+# Guards a Resume after the held create's last sync; a reviewer misses the deferred sync.
+@pytest.mark.asyncio
+async def test_a_resume_after_a_repairs_final_sync_is_applied_on_release(
+    make: Any,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A Resume landing after the held create's last sync activates the replacement."""
+    from omnigent.factory.beta import slack_manager
+
+    fake = _fake_launcher()
+    app, client, project, binding, _watcher = await _old_watcher(make, fake, monkeypatch)
+    assert (await client.post(f"{_links(project)}/{binding['id']}/pause")).status_code == 200
+    synchronize = slack_manager.synchronize_manager_state
+    resumed: list[bool] = []
+
+    def resume_after_held_sync(
+        factory: Any, project_id: str, binding_id: str, **kwargs: Any
+    ) -> Any:
+        result = synchronize(factory, project_id, binding_id, **kwargs)
+        held = _binding_payload(app, project, binding["id"]).get("manager_operation")
+        if held is not None and not kwargs.get("prepared") and not resumed:
+            resumed.append(True)
+            app.state.factory.beta.update_claim_metadata(
+                project,
+                slack_link.BINDING_KIND,
+                binding["id"],
+                {"desired_state": "active"},
+                claim_kind=slack_link.CLAIM_KIND,
+            )
+        return result
+
+    monkeypatch.setattr(slack_manager, "synchronize_manager_state", resume_after_held_sync)
+    repaired = await _repair(client, project, binding)
+    assert repaired.status_code == 200, repaired.text
+    replacement = app.state.scheduled_task_store.get(repaired.json()["manager_task_id"])
+    assert resumed and replacement.state == "active"

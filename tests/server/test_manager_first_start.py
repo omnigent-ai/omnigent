@@ -486,3 +486,46 @@ async def test_deleting_a_project_stops_its_sandbox_managers_sandbox_and_retries
     assert passes and all("pending" in error.message for error in passes)
     assert sandbox in fake.terminated and "sb-lead" not in fake.terminated
     assert tasks.get(watcher.id) is None
+
+
+# Guards the privacy rule that a manager's session stays owner-only with default-public on;
+# a reviewer misses it because the grant is made deep in the managed launch.
+@pytest.mark.asyncio
+async def test_owner_only_with_default_public_on_then_the_next_fire_uses_the_session(
+    make: Any,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Default-public on: one owner grant and no public grant; the next fire continues it."""
+    from omnigent.server.auth import LEVEL_OWNER, RESERVED_USER_PUBLIC
+    from omnigent.server.routes import sessions
+
+    app, _client, _project, _binding, task, fake = await _first_start(make)
+    app.state.default_public_sessions = lambda: "all"
+    startup = FakeStartupInputs()
+    launched: list[str] = []
+
+    async def launch(**kwargs: Any) -> None:
+        host = app.state.host_store.register_managed_host(
+            host_id=uuid.uuid4().hex,
+            name="owner-only",
+            user_id=task.user_id,
+            token="t",
+            token_expires_at=int(time.time()) + 3600,
+            provider=fake.provider,
+            sandbox_id=f"sb-{len(launched)}",
+        )
+        app.state.factory.conversation_store.set_host_id(
+            kwargs["session_id"], host.host_id, workspace="/home/u"
+        )
+        launched.append(kwargs["session_id"])
+
+    monkeypatch.setattr(sessions, "_run_managed_launch", launch)
+    await _fire_on_sandbox(app, task, fake=fake, startup=startup)
+    session_id = app.state.scheduled_task_store.get(task.id).session_id
+    permissions = app.state.permission_store
+    assert permissions.get(RESERVED_USER_PUBLIC, session_id) is None
+    assert permissions.get(task.user_id, session_id).level == LEVEL_OWNER
+
+    await _fire_on_sandbox(app, task, fake=fake, startup=startup)
+    assert app.state.scheduled_task_store.get(task.id).session_id == session_id
+    assert len(launched) == 1
