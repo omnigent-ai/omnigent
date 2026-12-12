@@ -10,10 +10,11 @@ with column types compiled for MySQL and PostgreSQL. Migration rules run over th
 ``upgrade()`` path of every migration not listed in the baseline, and of a listed
 migration that the branch edits, reporting only what the edit adds. Each migration
 is judged on its own: a drop is staged only when the dropped name contains
-``deprecated`` (renamed in an earlier migration, such as ``body_deprecated``) or the
-migration created the object; and recreating an index under a name the migration
-drops is an in-place change. Helper calls bind their parameters to the call's
-literals; a name the lint can't resolve is reported when it is dropped. Whether the
+``deprecated`` (renamed in an earlier migration, such as ``body_deprecated``) and the
+migration renames nothing into it, in Alembic operations or raw SQL; and recreating
+an index under a name the migration drops is an in-place change. Helper calls bind
+their parameters to the call's literals; a name the lint can't resolve, and a rename
+it can't read, leave the drop unstaged. Whether the
 observation period has passed and no code still uses the object is left to review.
 
 Existing cases are grandfathered in ``db_schema_baseline.json``:
@@ -853,6 +854,9 @@ class _Op:
         suppression comment goes.
     :param names: Module constants and the enclosing helpers' bound parameters, to
         resolve the call's other arguments.
+    :param conditional: Whether the call sits under an ``if``, loop, ``try`` or
+        ``match`` (directly or through the helpers that lead to it), so it may not
+        run on every engine.
     """
 
     name: str
@@ -861,6 +865,21 @@ class _Op:
     batch: bool
     line: int
     names: Mapping[str, str | None] = field(default_factory=dict)
+    conditional: bool = False
+
+
+# Statements whose body may not run, or may run more than once, on a given engine.
+_BRANCHING = (
+    ast.If,
+    ast.IfExp,
+    ast.For,
+    ast.AsyncFor,
+    ast.While,
+    ast.Try,
+    ast.TryStar,
+    ast.Match,
+    ast.BoolOp,
+)
 
 
 def _operations(migration: _Migration) -> list[_Op]:
@@ -899,6 +918,7 @@ def _operations(migration: _Migration) -> list[_Op]:
         if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
             module_functions[node.name] = (node, strings, module_functions)
     found: list[_Op] = []
+    depth = [0]  # How many branches, loops and `try` blocks enclose the current node.
 
     def run(
         function: ast.FunctionDef | ast.AsyncFunctionDef,
@@ -952,6 +972,8 @@ def _operations(migration: _Migration) -> list[_Op]:
             for target in ast.walk(node.target):
                 if isinstance(target, ast.Name):
                     names[target.id] = None  # A loop variable has no single value.
+        branching = isinstance(node, _BRANCHING)
+        depth[0] += branching
         for child in ast.iter_child_nodes(node):
             visit(
                 child,
@@ -961,6 +983,7 @@ def _operations(migration: _Migration) -> list[_Op]:
                 stack,
                 names,
             )
+        depth[0] -= branching
         if isinstance(node, ast.Assign | ast.AnnAssign | ast.AugAssign):
             # A local name that holds a literal (`tmp = f"{column}_int"`) resolves;
             # any other assignment shadows what the name meant before.
@@ -984,12 +1007,22 @@ def _operations(migration: _Migration) -> list[_Op]:
         receiver_name = receiver.id if isinstance(receiver, ast.Name) else ""
         if receiver_name in batches:
             found.append(
-                _Op(name, node, batches[receiver_name], True, statement.lineno, dict(names))
+                _Op(
+                    name,
+                    node,
+                    batches[receiver_name],
+                    True,
+                    statement.lineno,
+                    dict(names),
+                    depth[0] > 0,
+                )
             )
         else:
             position, keyword = _TABLE_ARGUMENT.get(name, (0, "table_name"))
             table = _string(_argument(node, position, keyword), names) or _UNRESOLVED
-            found.append(_Op(name, node, table, False, statement.lineno, dict(names)))
+            found.append(
+                _Op(name, node, table, False, statement.lineno, dict(names), depth[0] > 0)
+            )
         if isinstance(node.func, ast.Name) and name not in stack and name != "downgrade":
             definition = scope.get(name)
             if definition is not None:
@@ -1118,6 +1151,71 @@ def _sql_drops(sql: str) -> Iterator[tuple[str, str]]:
             yield table, _sql_name(column.group(1))
 
 
+_SQL_RENAME_TABLE = re.compile(
+    rf"\bRENAME\s+TABLE\s+({_SQL_IDENTIFIER}\s+TO\s+{_SQL_IDENTIFIER}"
+    rf"(?:\s*,\s*{_SQL_IDENTIFIER}\s+TO\s+{_SQL_IDENTIFIER})*)",
+    re.IGNORECASE,
+)
+_SQL_RENAME_PAIR = re.compile(rf"({_SQL_IDENTIFIER})\s+TO\s+({_SQL_IDENTIFIER})", re.IGNORECASE)
+_SQL_RENAME_TO = re.compile(rf"\bRENAME\s+(?:TO|AS)\s+({_SQL_IDENTIFIER})", re.IGNORECASE)
+_SQL_RENAME_COLUMN = re.compile(
+    rf"\bRENAME\s+(?:COLUMN\s+)?(?!(?:TO|AS|INDEX|KEY|CONSTRAINT)\b)({_SQL_IDENTIFIER})"
+    rf"\s+TO\s+({_SQL_IDENTIFIER})",
+    re.IGNORECASE,
+)
+_SQL_CHANGE_COLUMN = re.compile(
+    rf"\bCHANGE\s+(?:COLUMN\s+)?({_SQL_IDENTIFIER})\s+({_SQL_IDENTIFIER})", re.IGNORECASE
+)
+# A rename the patterns above read; `RENAME INDEX`/`KEY`/`CONSTRAINT` rename no table or
+# column, and `ALTER INDEX|SEQUENCE|VIEW|TYPE ... RENAME` statements are skipped.
+_SQL_RENAME_KEYWORD = re.compile(r"\bRENAME\b(?!\s+(?:INDEX|KEY|CONSTRAINT)\b)", re.IGNORECASE)
+_SQL_CHANGE_KEYWORD = re.compile(r"\bCHANGE\b", re.IGNORECASE)
+_SQL_OTHER_ALTER = re.compile(r"^\s*ALTER\s+(?:INDEX|SEQUENCE|VIEW|TYPE)\b", re.IGNORECASE)
+_SQL_PRIMARY_KEY_CHANGE = re.compile(
+    r"\b(?:ADD|DROP)\s+(?:CONSTRAINT\s+\S+\s+)?PRIMARY\s+KEY\b", re.IGNORECASE
+)
+_SQL_FOREIGN_KEY = re.compile(r"\b(?:FOREIGN\s+KEY|REFERENCES)\b", re.IGNORECASE)
+_SQL_CREATE_TABLE = re.compile(
+    rf"\bCREATE\s+(?:TEMPORARY\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?({_SQL_IDENTIFIER})",
+    re.IGNORECASE,
+)
+
+
+def _sql_renames(sql: str) -> tuple[list[tuple[str, str]], bool]:
+    """Rename targets in the SQL, as ``(table, "")`` or ``(table, column)``, and whether
+    some ``RENAME``/``CHANGE`` could not be read (so no drop here counts as staged)."""
+    targets: list[tuple[str, str]] = []
+    unreadable = False
+    for statement in _SQL_LITERALS.sub(" ", sql).split(";"):
+        if _SQL_OTHER_ALTER.match(statement):
+            continue
+        expected = len(_SQL_RENAME_KEYWORD.findall(statement))
+        read = 0
+        for match in _SQL_RENAME_TABLE.finditer(statement):
+            read += 1
+            for pair in _SQL_RENAME_PAIR.finditer(match.group(1)):
+                targets.append((_sql_name(pair.group(2)), ""))
+        for match in _SQL_ALTER_TABLE.finditer(statement):
+            table, clause = _sql_name(match.group(1)), match.group(2)
+            expected += len(_SQL_CHANGE_KEYWORD.findall(clause))
+            for rename in _SQL_RENAME_TO.finditer(clause):
+                read += 1
+                targets.append((_sql_name(rename.group(1)), ""))
+            for pattern in (_SQL_RENAME_COLUMN, _SQL_CHANGE_COLUMN):
+                for rename in pattern.finditer(clause):
+                    read += 1
+                    targets.append((table, _sql_name(rename.group(2))))
+        unreadable = unreadable or read < expected
+    return targets, unreadable
+
+
+def _sql_primary_key_tables(sql: str) -> Iterator[str]:
+    """Tables whose primary key an ``ALTER TABLE`` adds or drops."""
+    for match in _SQL_ALTER_TABLE.finditer(_SQL_LITERALS.sub(" ", sql)):
+        if _SQL_PRIMARY_KEY_CHANGE.search(match.group(2)):
+            yield _sql_name(match.group(1))
+
+
 _SQL_DROP_INDEX = re.compile(
     rf"\bDROP\s+(?:INDEX|KEY)\s+(?:CONCURRENTLY\s+)?(?:IF\s+EXISTS\s+)?({_SQL_IDENTIFIER})",
     re.IGNORECASE,
@@ -1144,9 +1242,12 @@ def migration_violations(sources: dict[str, str], checked: Iterable[str]) -> lis
     between alternative branches of one (`if dialect == "mysql": ... else: ...`):
 
     * A drop of a table or column is staged only when its name contains
-      ``deprecated`` (the rename happened in an earlier migration) or this migration
-      created it. Renaming something into the dropped name here, an unresolved name,
-      and a column swap inside one migration all count as unstaged drops.
+      ``deprecated`` and this migration renames nothing into that name (the rename
+      happened in an earlier migration). Renames count whether written as Alembic
+      operations or raw SQL; an unresolved name, or a rename this migration makes
+      that can't be read, leaves every drop here unstaged. A column swap inside one
+      migration, and creating then dropping an object in one migration, are unstaged
+      drops too.
     * Recreating an index under a name this migration also drops is an in-place
       change; an extension goes under a new name.
 
@@ -1171,10 +1272,41 @@ def _drop_message(kind: str, how: str = "") -> str:
 
 def _migration_findings(migration: _Migration) -> Iterator[Violation]:
     """The findings of one migration's ``upgrade()`` path, in source order."""
-    created_tables: set[str] = set()
-    created_columns: set[tuple[str, str]] = set()
+    operations = _operations(migration)
+    # Renames first, whatever their position: renaming into a name and dropping it in
+    # one migration skips the observation period in either order.
     renamed_tables: set[str] = set()
     renamed_columns: set[tuple[str, str]] = set()
+    rename_unreadable = False
+    # Tables this migration creates on every path, whose primary key it may still shape.
+    created_tables: set[str] = set()
+    for op in operations:
+        if op.name == "rename_table":
+            new = _string(_argument(op.call, 1, "new_table_name"), op.names) or _UNRESOLVED
+            renamed_tables.add(new)
+        elif op.name == "alter_column":
+            renamed = _renamed_column(op)
+            if renamed is not None:
+                renamed_columns.add((op.table, renamed[1]))
+        elif op.name == "create_table" and not op.conditional and _resolved(op.table):
+            created_tables.add(op.table)
+        elif op.name in _SQL_CALLS:
+            sql = _sql_text(_argument(op.call, 0, "statement"), op.names) or ""
+            targets, unreadable = _sql_renames(sql)
+            rename_unreadable = rename_unreadable or unreadable
+            for table, column in targets:
+                if column:
+                    renamed_columns.add((table, column))
+                else:
+                    renamed_tables.add(table)
+            if not op.conditional:
+                for match in _SQL_CREATE_TABLE.finditer(_SQL_LITERALS.sub(" ", sql)):
+                    created_tables.add(_sql_name(match.group(1)))
+    rename_unreadable = rename_unreadable or _UNRESOLVED in renamed_tables
+    rename_unreadable = rename_unreadable or any(
+        column == _UNRESOLVED for _, column in renamed_columns
+    )
+
     dropped_indexes: set[str] = set()
     created_indexes: list[tuple[str, str, _Op]] = []
     primary_key_tables: set[str] = set()
@@ -1183,34 +1315,36 @@ def _migration_findings(migration: _Migration) -> Iterator[Violation]:
         return Violation(rule, table, item, message, migration.name, op.line)
 
     def table_drop_staged(table: str) -> bool:
-        if not _resolved(table):
+        if not _resolved(table) or rename_unreadable:
             return False
-        return table in created_tables or (_deprecated(table) and table not in renamed_tables)
+        return _deprecated(table) and table not in renamed_tables
 
     def column_drop_staged(table: str, column: str) -> bool:
-        if not _resolved(table, column):
+        if not _resolved(table, column) or rename_unreadable:
             return False
-        if table in created_tables or (table, column) in created_columns:
-            return True
-        return _deprecated(column) and (table, column) not in renamed_columns
+        renamed_here = (table, column) in renamed_columns or (
+            _UNRESOLVED,
+            column,
+        ) in renamed_columns
+        return _deprecated(column) and not renamed_here
 
-    for op in _operations(migration):
+    def primary_key_change(op: _Op, table: str) -> Iterator[Violation]:
+        if table in created_tables or table in primary_key_tables:
+            return  # A new table's key, or the other half of one drop-and-create change.
+        primary_key_tables.add(table)
+        yield violation(
+            "db-primary-key-change",
+            op,
+            table,
+            "",
+            "changes an existing table's primary key. Lookups by the old key lose "
+            "their index; keep a secondary index that leads with the old key columns "
+            f"and explain the rollout in the PR ({GUIDE} > Primary keys).",
+        )
+
+    for op in operations:
         table = op.table
-        if op.name == "create_table" and _resolved(table):
-            created_tables.add(table)
-        elif op.name == "rename_table":
-            new = _string(_argument(op.call, 1, "new_table_name"), op.names)
-            if new:
-                renamed_tables.add(new)
-        elif op.name == "add_column":
-            column = _added_column(op)
-            if column is not None and _resolved(table, column):
-                created_columns.add((table, column))
-        elif op.name == "alter_column":
-            renamed = _renamed_column(op)
-            if renamed is not None and _resolved(table, renamed[1]):
-                renamed_columns.add((table, renamed[1]))
-        elif op.name == "drop_table" and not op.batch:
+        if op.name == "drop_table" and not op.batch:
             if not table_drop_staged(table):
                 yield violation("db-rename-before-drop", op, table, "", _drop_message("table"))
         elif op.name == "drop_column":
@@ -1227,18 +1361,8 @@ def _migration_findings(migration: _Migration) -> Iterator[Violation]:
             name = _string(_argument(op.call, 0, "index_name"), op.names)
             if name:
                 created_indexes.append((name, table, op))
-        elif _changes_primary_key(op) and table not in created_tables:
-            if table not in primary_key_tables:  # The drop and the create are one change.
-                primary_key_tables.add(table)
-                yield violation(
-                    "db-primary-key-change",
-                    op,
-                    table,
-                    "",
-                    "changes an existing table's primary key. Lookups by the old key lose "
-                    "their index; keep a secondary index that leads with the old key columns "
-                    f"and explain the rollout in the PR ({GUIDE} > Primary keys).",
-                )
+        elif _changes_primary_key(op):
+            yield from primary_key_change(op, table)
         elif op.name == "create_foreign_key":
             yield violation(
                 "db-no-foreign-keys",
@@ -1275,11 +1399,23 @@ def _migration_findings(migration: _Migration) -> Iterator[Violation]:
                         dropped_column,
                         _drop_message(kind, " in raw SQL"),
                     )
+            for key_table in _sql_primary_key_tables(sql):
+                yield from primary_key_change(op, key_table)
+            code = _SQL_NOISE.sub(" ", sql)
+            if _SQL_FOREIGN_KEY.search(code):
+                yield violation(
+                    "db-no-foreign-keys",
+                    op,
+                    "?",
+                    "",
+                    "declares a foreign key in raw SQL. Keep the relationship in bounded "
+                    f"application operations ({GUIDE} > Types and constraints).",
+                )
             dropped_indexes.update(_sql_indexes(sql, _SQL_DROP_INDEX))
             created_indexes.extend(
                 (name, _UNRESOLVED, op) for name in _sql_indexes(sql, _SQL_CREATE_INDEX)
             )
-            match = _STORED_ROUTINE.search(_SQL_NOISE.sub(" ", sql))
+            match = _STORED_ROUTINE.search(code)
             if match:
                 yield violation(
                     "db-no-stored-procedures",
