@@ -229,17 +229,25 @@ async def test_owner_only_with_default_public_on_then_the_next_fire_uses_the_ses
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("inputs", ["recorded", "server"])
 async def test_failed_first_starts_retry_fresh_then_the_third_ends_needs_repair(
     make: Any,  # noqa: F811
     monkeypatch: pytest.MonkeyPatch,
+    inputs: str,
 ) -> None:
-    """Each failed launch drops its sandbox; the third attempt's failure leaves none behind."""
+    """Each failed launch drops its sandbox; the third attempt's failure leaves none behind.
+
+    The server's own startup inputs write a failure item into each session; that is not a
+    sign the session started, so the next poll still starts fresh.
+    """
     from omnigent.server.routes import sessions
+    from omnigent.server.startup_inputs import session_inputs
     from tests.server.helpers import FakeSandboxLauncher
 
     app, project, task, binding_id = await _sandbox_first_start_watcher(make)
     fake = FakeSandboxLauncher()
-    startup = FakeStartupInputs()
+    startup = FakeStartupInputs() if inputs == "recorded" else session_inputs(app)
+    assert startup is not None
     attempts: list[str] = []
 
     async def launch(**kwargs: Any) -> None:
@@ -259,6 +267,12 @@ async def test_failed_first_starts_retry_fresh_then_the_third_ends_needs_repair(
     for _ in range(3):
         await _fire_on_sandbox(app, task, fake=fake, startup=startup)
     assert len(attempts) == 3
+    if inputs == "server":
+        # The last attempt's session is kept for Repair, with the notice its launch wrote.
+        written = app.state.factory.conversation_store.list_items(attempts[-1]).data
+        assert [item.type for item in written] == ["error"]
+    runs = app.state.scheduled_task_store.list_runs(task.id)[0]
+    assert "manager_session_missing" not in [run.error_code for run in runs]
     current = app.state.scheduled_task_store.get(task.id)
     assert current.state == "paused"
     failures = [

@@ -170,8 +170,14 @@ async def initializing_first_start_retry(app_state: Any, task: ScheduledTask) ->
 
 
 def _session_started(factory: Any, task: ScheduledTask) -> bool:
-    """Any transcript item: a start that never bound delivered nothing, not even its prompt."""
-    return bool(factory.conversation_store.list_items(task.session_id, limit=1).data)
+    """An item besides launch failure notices, one per failed launch; a full page counts."""
+    from omnigent.entities import ErrorData
+
+    page = factory.conversation_store.list_items(task.session_id, limit=5)
+    return page.has_more or any(
+        not isinstance(item.data, ErrorData) or item.data.code != "startup_input_failed"
+        for item in page.data
+    )
 
 
 async def record_first_start_failure(app_state: Any, task: ScheduledTask, reason: str) -> None:
