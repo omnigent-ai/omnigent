@@ -102,6 +102,11 @@ host:
 
 ## Manual steps
 
+The commands below run the release's omnigent directly. Where
+`OMNIGENT_REQUIRE_WRAPPER` is set and you opted in with
+`OMNIGENT_DOGFOOD_ALLOW_UNWRAPPED=1`, the wrapper guard refuses them: prefix each
+one-off command with `OMNIGENT_WRAPPER_BYPASS=1`, and don't export it.
+
 ### Signing in
 
 If setup stops because the host can't sign in to your server, the release is
@@ -129,7 +134,10 @@ terminal), setup refuses too. Stop it once its sessions are idle, e.g.
 
 ### Removing it
 
-1. `~/.omnigent/dogfood/current/.venv/bin/python -m omnigent host disable`
+1. `host disable` stops the host at once, so first wait until no session is
+   running (`~/.omnigent/dogfood/current/.venv/bin/python -m omnigent host status
+   --sessions --server <url>`, or the web UI). Then run
+   `~/.omnigent/dogfood/current/.venv/bin/python -m omnigent host disable`.
 2. Remove the UI service. On Linux:
    `systemctl --user disable --now omnigent-dogfood-ui.service`, then
    `rm ~/.config/systemd/user/omnigent-dogfood-ui.service` and
@@ -138,9 +146,12 @@ terminal), setup refuses too. Stop it once its sessions are idle, e.g.
    `rm ~/Library/LaunchAgents/ai.omnigent.dogfood-ui.plist`.
 3. If you added `recover_interrupted_sessions` to your omnigent `config.yaml`,
    remove it unless you want it for your own host.
-4. Put your own host back, e.g. copy your saved unit back and run
-   `systemctl --user daemon-reload && systemctl --user enable --now omnigent-host`,
-   or run your usual `omnigent host enable`.
+4. Put your own host back, or run your usual `omnigent host enable`. On Linux,
+   copy your saved unit back and run
+   `systemctl --user daemon-reload && systemctl --user enable --now omnigent-host`.
+   On macOS, copy your saved plist back to
+   `~/Library/LaunchAgents/ai.omnigent.host.plist` and run
+   `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/ai.omnigent.host.plist`.
 5. Delete the builds: `rm -rf ~/.omnigent/dogfood`. Check the path first if you
    set `OMNIGENT_DOGFOOD_HOME`.
 
