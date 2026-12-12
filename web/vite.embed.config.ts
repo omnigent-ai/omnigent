@@ -216,9 +216,9 @@ function resolveExternalCjsRequire(externals: readonly string[]): Plugin {
   };
 }
 
-// The host's process shim can make rspack miscompile Monaco's guarded Node detection,
-// and xterm's `"title" in process` reads the shim as Node (so isMac is false).
-// Resolve the browser-only embed's process reference in those modules before rebundling.
+// Each module below detects Node by reading `process`. A host's process shim makes
+// that detection fire, so rewrite `process` to `undefined` there and the browser branch runs.
+// Every other `process` read in these modules is typeof-guarded, so the rewrite is safe.
 const BROWSER_PLATFORM_MODULE_SUFFIXES = [
   "/monaco-editor/esm/vs/base/common/platform.js",
   // xterm's core and its WebGL addon each inline their own copy of the Node check.
@@ -226,9 +226,9 @@ const BROWSER_PLATFORM_MODULE_SUFFIXES = [
   "/@xterm/addon-webgl/lib/addon-webgl.mjs",
 ];
 
-export function forceMonacoBrowserPlatform(): Plugin {
+export function forceBrowserPlatform(): Plugin {
   return {
-    name: "force-monaco-browser-platform",
+    name: "force-browser-platform",
     enforce: "pre",
     transform(code, id) {
       if (!BROWSER_PLATFORM_MODULE_SUFFIXES.some((suffix) => id.endsWith(suffix))) return;
@@ -331,7 +331,7 @@ export default defineConfig({
     tailwindcss(),
     scopeOmnigentCss(),
     resolveExternalCjsRequire(SHARED_EXTERNALS),
-    forceMonacoBrowserPlatform(),
+    forceBrowserPlatform(),
     inlineWorkerUrlForHost(),
   ],
   // Workers have no DOM, so they take a package's worker entry over its browser one.
