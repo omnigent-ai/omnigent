@@ -126,7 +126,15 @@ from .executor import (
     is_interruption_marker,
     without_tool_history,
 )
-from .native_attachments import framework_notices, unresolved_attachment_marker
+from .native_attachments import (
+    TEXT_INLINE_BUDGET_BYTES,
+    WORKSPACE_ATTACHMENT_DIR,
+    framework_notices,
+    materialize_workspace_attachment,
+    unresolved_attachment_marker,
+    uses_filesystem_delivery,
+    workspace_attachment_reference_line,
+)
 from .sandbox import (
     HarnessSandboxValidationError,
     SandboxPolicy,
@@ -136,6 +144,7 @@ from .sandbox import (
     get_backend,
     harness_sandbox_preparation,
     resolve_sandbox,
+    sandbox_hides_workspace_entry,
     validate_harness_sandbox,
     with_additional_read_roots,
     with_additional_write_files,
@@ -162,6 +171,12 @@ _REPLAYED_HISTORY_WINDOW_SHARE = 0.5
 _REPLAYED_HISTORY_BYTES_PER_TOKEN = 3
 # An image's token cost does not follow its encoded size; this also floors a PDF's estimate.
 _REPLAYED_ATTACHMENT_TOKEN_ESTIMATE = 2_000
+# One text upload may fill at most this share of the context window before it
+# is delivered to the workspace instead of the prompt.
+_TEXT_UPLOAD_WINDOW_SHARE = 0.25
+# The Omnigent file tools a workspace upload is read with.
+_SYS_OS_READ_TOOL = "sys_os_read"
+_SYS_OS_SHELL_TOOL = "sys_os_shell"
 
 # Claude Code forwards the ANTHROPIC_CUSTOM_HEADERS value verbatim as
 # request headers. The Databricks Unity Gateway only serves Claude requests
@@ -882,6 +897,185 @@ def _to_anthropic_content_blocks(
                     }
                 )
     return result
+
+
+def _is_text_upload(block: object) -> bool:
+    """
+    Whether *block* is an upload :func:`_to_anthropic_content_blocks` inlines as text.
+
+    Checks the prefix only, so scanning a long history copies no payloads.
+    Files the upload route delivers through the filesystem are excluded:
+    their bytes are not text even when they reach this harness.
+
+    :param block: A message content block.
+    :returns: True for an ``input_file`` data URI of any type but PDF.
+    """
+    if not isinstance(block, dict) or block.get("type") != "input_file":
+        return False
+    media_type = _upload_media_type(block.get("file_data"))
+    if media_type is None or media_type == "application/pdf":
+        return False
+    filename = block.get("filename")
+    return not uses_filesystem_delivery(filename if isinstance(filename, str) else None, block)
+
+
+def _upload_media_type(file_data: object) -> str | None:
+    """
+    Read a data URI's media type as :func:`_parse_data_uri` does, without copying the payload.
+
+    :param file_data: An ``input_file`` block's ``file_data``, e.g. ``"data:text/csv;base64,..."``.
+    :returns: The media type, e.g. ``"text/csv"``, or ``None`` when it is not a data URI.
+    """
+    if not isinstance(file_data, str) or not file_data.startswith("data:"):
+        return None
+    header_end = file_data.find(",", 0, 512)
+    if header_end < 0:
+        return None
+    return file_data[5:header_end].replace(";base64", "")
+
+
+def _base64_decoded_size(payload: str) -> int:
+    """Return the byte length *payload* decodes to, e.g. ``3`` for ``"YWJj"``."""
+    return len(payload) * 3 // 4 - payload[-2:].count("=")
+
+
+def _text_upload_budget_bytes(context_window: int) -> int:
+    """
+    Raw size of the text uploads one message may inline.
+
+    :param context_window: The turn model's context window in tokens, e.g. ``200000``.
+    :returns: The smaller of :data:`TEXT_INLINE_BUDGET_BYTES` and the bytes
+        filling :data:`_TEXT_UPLOAD_WINDOW_SHARE` of the window.
+    """
+    window_share = int(
+        context_window * _TEXT_UPLOAD_WINDOW_SHARE * _REPLAYED_HISTORY_BYTES_PER_TOKEN
+    )
+    return min(TEXT_INLINE_BUDGET_BYTES, window_share)
+
+
+@dataclass(frozen=True)
+class _UploadReaders:
+    """
+    The agent's file tools a workspace upload is read with.
+
+    :param workspace: Absolute session working directory the ``sys_os_*``
+        tools are rooted at.
+    :param has_shell: Whether ``sys_os_shell`` can read byte ranges of a
+        file whose lines are too long to page with ``sys_os_read``.
+    """
+
+    workspace: pathlib.Path
+    has_shell: bool
+
+
+def _deliver_text_upload(
+    block: _JsonObject, payload: str, budget_bytes: int, readers: _UploadReaders
+) -> object:
+    """
+    Swap a text upload for a reference to a copy in the workspace.
+
+    :param block: The upload's content block.
+    :param payload: Its base64 payload.
+    :param budget_bytes: Largest size one line may have without ``sys_os_shell``,
+        since ``sys_os_read`` returns whole lines.
+    :param readers: Where the agent reads the copy, and with which tools.
+    :returns: An ``input_text`` block holding the reference line, or *block*
+        unchanged when the copy could not be written or read.
+    """
+    try:
+        raw = base64.b64decode(payload)
+    except ValueError:
+        return block
+    # Write what the model would have read inline, so the text reader opens it.
+    text = raw.decode("utf-8", errors="replace")
+    if "\x00" in text:
+        # The file reader treats NUL bytes as binary and would show no text.
+        return block
+    lines = text.splitlines(keepends=True)
+    long_lines = any(len(line.encode("utf-8")) > budget_bytes for line in lines)
+    if long_lines and not readers.has_shell:
+        return block
+    contents = text.encode("utf-8")
+    filename = block.get("filename")
+    path = materialize_workspace_attachment(
+        filename if isinstance(filename, str) else None, contents, readers.workspace
+    )
+    if path is None:
+        logger.warning("ClaudeSDKExecutor: keeping a large text upload inline")
+        return block
+    media_type = (_upload_media_type(block.get("file_data")) or "").partition(";")[0]
+    reference = workspace_attachment_reference_line(
+        path,
+        filename=filename if isinstance(filename, str) and filename else path.name,
+        media_type=media_type or "text/plain",
+        size_bytes=len(contents),
+        line_count=len(lines),
+        long_lines=long_lines,
+    )
+    return {"type": "input_text", "text": reference}
+
+
+def _deliver_message_text_uploads(
+    content: list[object], budget_bytes: int, readers: _UploadReaders
+) -> list[object]:
+    """
+    Keep one message's text uploads within *budget_bytes*, delivering the rest.
+
+    Uploads are kept inline in order while their total fits, so a replay
+    makes the same choice as the first turn.
+
+    :param content: The message's content blocks.
+    :param budget_bytes: Total raw size of the uploads the message may inline.
+    :param readers: Where the agent reads delivered uploads.
+    :returns: The content with delivered uploads replaced by reference lines.
+    """
+    delivered: list[object] = []
+    inlined_bytes = 0
+    for block in content:
+        if not _is_text_upload(block):
+            delivered.append(block)
+            continue
+        upload = cast(_JsonObject, block)
+        payload = str(upload["file_data"]).partition(",")[2]
+        size = _base64_decoded_size(payload)
+        if inlined_bytes + size <= budget_bytes:
+            inlined_bytes += size
+            delivered.append(upload)
+            continue
+        replacement = _deliver_text_upload(upload, payload, budget_bytes, readers)
+        if replacement is upload:
+            inlined_bytes += size
+        delivered.append(replacement)
+    return delivered
+
+
+def _deliver_text_uploads(
+    messages: list[Message], budget_bytes: int, readers: _UploadReaders
+) -> list[Message]:
+    """
+    Deliver user messages' text uploads over *budget_bytes* to the workspace.
+
+    Applies to the latest message and to replayed history alike, so a reload
+    sends the same reference line as the first turn instead of the bytes.
+
+    :param messages: Conversation history as inner :class:`Message` dicts.
+    :param budget_bytes: Total raw size of the uploads one message may inline.
+    :param readers: Where the agent reads delivered uploads.
+    :returns: The messages, with changed ones copied.
+    """
+    delivered: list[Message] = []
+    for message in messages:
+        content = message.get("content")
+        if (
+            message.get("role") != "user"
+            or not isinstance(content, list)
+            or not any(map(_is_text_upload, content))
+        ):
+            delivered.append(message)
+            continue
+        swapped = _deliver_message_text_uploads(content, budget_bytes, readers)
+        delivered.append({**message, "content": swapped})
+    return delivered
 
 
 async def _multimodal_message_iter(
@@ -4426,6 +4620,10 @@ class ClaudeSDKExecutor(Executor):
             return
         await self._evict_terminated_client(session_key)
         resume_session = session_key in self._clients
+        # A live client already holds earlier turns, so only new input is delivered.
+        messages = await self._deliver_large_text_uploads(
+            messages, tools, cfg, latest_only=resume_session
+        )
         prompt = (
             self._build_prompt(
                 messages,
@@ -4460,6 +4658,7 @@ class ClaudeSDKExecutor(Executor):
             if rebuild:
                 await self._close_live_client(session_key, expected_client=state.client)
                 resume_session = False
+                messages = await self._deliver_large_text_uploads(messages, tools, cfg)
                 prompt = await self._fresh_session_prompt(messages, cfg)
 
         from omnigent.harnesses.claude_native.bridge import (
@@ -5500,16 +5699,102 @@ class ClaudeSDKExecutor(Executor):
         """
         budget = None
         if _has_replayable_history(messages):
-            base_model = self._model_override if cfg.model else await self._spec_or_default_model()
-            # Off-loop: the window lookup may fetch the model catalog.
-            window = await run_sync_on_thread(
-                _resolve_replay_context_window,
-                self._context_window,
-                base_model,
-                cfg.model,
-            )
+            window = await self._turn_context_window(cfg)
             budget = int(window * _REPLAYED_HISTORY_WINDOW_SHARE)
         return self._build_prompt(messages, resume_session=False, history_token_budget=budget)
+
+    async def _turn_context_window(self, cfg: ExecutorConfig) -> int:
+        """
+        Resolve the context window of the model this turn runs on.
+
+        :param cfg: The turn's executor config, carrying any model override.
+        :returns: The window in tokens.
+        """
+        base_model = self._model_override if cfg.model else await self._spec_or_default_model()
+        # Off-loop: the window lookup may fetch the model catalog.
+        return await run_sync_on_thread(
+            _resolve_replay_context_window,
+            self._context_window,
+            base_model,
+            cfg.model,
+        )
+
+    async def _deliver_large_text_uploads(
+        self,
+        messages: list[Message],
+        tools: list[ToolSpec],
+        cfg: ExecutorConfig,
+        *,
+        latest_only: bool = False,
+    ) -> list[Message]:
+        """
+        Move text uploads too large to inline into the session workspace.
+
+        The agent reads them with ``sys_os_read``, rooted at this executor's
+        working directory. Uploads stay inline when the agent lacks that tool,
+        when there is no absolute working directory it is sure to reach, in a
+        copy-on-write workspace, whose overlay hides later host writes, and
+        when the sandbox masks the hidden uploads folder.
+
+        :param messages: Conversation history as inner :class:`Message` dicts.
+        :param tools: The turn's Omnigent tool schemas, e.g. ``[{"name": "sys_os_read"}]``.
+        :param cfg: The turn's executor config, carrying any model override.
+        :param latest_only: Deliver only the trailing user messages, which are
+            all a resumed client is sent.
+        :returns: The messages with oversized text uploads replaced by
+            reference lines.
+        """
+        tool_names = {tool.get("name") for tool in tools}
+        workspace = pathlib.Path(self._cwd) if self._cwd else None
+        sandbox = self._os_env_spec.sandbox if self._os_env_spec is not None else None
+        if (
+            _SYS_OS_READ_TOOL not in tool_names
+            or workspace is None
+            or not workspace.is_absolute()
+            or (sandbox is not None and any(p.copy_on_write for p in sandbox.write_path_specs))
+            or sandbox_hides_workspace_entry(self._os_env_spec, WORKSPACE_ATTACHMENT_DIR.parts[0])
+        ):
+            return messages
+        start = 0
+        if latest_only:
+            # The trailing user run a resumed client is sent; tool items don't end it.
+            start = next(
+                (
+                    len(messages) - index
+                    for index, msg in enumerate(reversed(messages))
+                    if msg.get("role") not in ("user", "tool_call", "tool_result")
+                ),
+                0,
+            )
+        pending = messages[start:]
+        if not any(
+            _is_text_upload(block)
+            for message in pending
+            if message.get("role") == "user" and isinstance(message.get("content"), list)
+            for block in message["content"]
+        ) or not self._omnigent_tools_reachable(tools):
+            return messages
+        budget = _text_upload_budget_bytes(await self._turn_context_window(cfg))
+        readers = _UploadReaders(workspace, has_shell=_SYS_OS_SHELL_TOOL in tool_names)
+        delivered = await run_sync_on_thread(_deliver_text_uploads, pending, budget, readers)
+        return [*messages[:start], *delivered]
+
+    def _omnigent_tools_reachable(self, tools: list[ToolSpec]) -> bool:
+        """
+        Whether a new client's CLI can call the turn's Omnigent tools.
+
+        :param tools: The turn's Omnigent tool schemas.
+        :returns: False when there are none, or when an enterprise MCP config
+            blocks them and no managed relay entry stands in.
+        """
+        from omnigent.harnesses.claude_native.bridge import managed_mcp_relay_configured
+        from omnigent.onboarding.ambient import claude_code_managed_mcp_present
+
+        if not tools:
+            return False
+        if claude_code_managed_mcp_present():
+            return managed_mcp_relay_configured() and self._tool_executor is not None
+        return True
 
     @staticmethod
     def _build_prompt(

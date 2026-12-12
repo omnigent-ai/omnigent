@@ -6,7 +6,9 @@ import base64
 import hashlib
 import importlib
 import logging
+import os
 import re
+import stat
 from pathlib import Path
 from typing import Any
 
@@ -26,12 +28,14 @@ from omnigent.inner.native_attachments import (
     has_unresolved_file_id,
     inline_filesystem_attachment_name,
     materialize_attachment,
+    materialize_workspace_attachment,
     parse_data_uri,
     requires_filesystem,
     resize_notice,
     resolve_file_id_block,
     unresolved_attachment_marker,
     uses_filesystem_delivery,
+    workspace_attachment_reference_line,
 )
 
 # A 1x1 transparent PNG, base64-encoded — small but a real decodable image.
@@ -469,6 +473,147 @@ def test_attachment_cache_defaults_to_omnigent_folder(
     assert (
         attachment_cache_dir(tmp_path / "bridge").parent == tmp_path / ".omnigent" / "attachments"
     )
+
+
+def test_workspace_attachment_lands_in_uploads_folder_and_leaves_git_clean(tmp_path: Path) -> None:
+    """A workspace upload lands under the uploads folder, reused, and git-ignored."""
+    import subprocess
+
+    subprocess.run(["git", "init", "--quiet", str(tmp_path)], check=True)
+
+    path = materialize_workspace_attachment("../../export.csv", b"a,b\n1,2\n", tmp_path)
+
+    assert path is not None
+    assert path == tmp_path / ".omnigent" / "uploads" / "export.csv"
+    assert path.read_bytes() == b"a,b\n1,2\n"
+    assert path.stat().st_mode & 0o111 == 0
+    assert materialize_workspace_attachment("export.csv", b"a,b\n1,2\n", tmp_path) == path
+    status = subprocess.check_output(["git", "-C", str(tmp_path), "status", "--porcelain"])
+    assert status == b""
+
+
+@pytest.mark.parametrize(("filename", "stored"), [(".env.sample", "env.sample"), ("...", None)])
+def test_workspace_attachment_drops_leading_dots_so_sandboxes_show_it(
+    tmp_path: Path, filename: str, stored: str | None
+) -> None:
+    """A dot-named upload is stored visibly, never as a hidden file or ``.gitignore``."""
+    path = materialize_workspace_attachment(filename, b"KEY=value\n", tmp_path)
+
+    assert path is not None
+    assert not path.name.startswith(".")
+    if stored is not None:
+        assert path.name == stored
+    assert (path.parent / ".gitignore").read_bytes() == b"*\n"
+
+
+@pytest.mark.parametrize("occupant", ["other-rules", "symlink"])
+def test_workspace_attachment_is_refused_when_its_gitignore_cannot_be_placed(
+    tmp_path: Path, occupant: str
+) -> None:
+    """An uploads folder whose .gitignore isn't ours gets no upload, so git stays clean."""
+    uploads = tmp_path / ".omnigent" / "uploads"
+    uploads.mkdir(parents=True)
+    if occupant == "symlink":
+        (uploads / ".gitignore").symlink_to(tmp_path / "elsewhere")
+    else:
+        (uploads / ".gitignore").write_text("*.log\n")
+
+    assert materialize_workspace_attachment("export.csv", b"a,b\n1,2\n", tmp_path) is None
+    assert not (uploads / "export.csv").exists()
+    assert not (tmp_path / "elsewhere").exists()
+
+
+@pytest.mark.parametrize(
+    ("filename", "expected"),
+    [("tab\there.zip", "tab_here.zip"), ("y" * 300 + ".zip", "y" * 196 + ".zip")],
+)
+def test_materialize_cache_names_drop_control_characters_and_stay_short(
+    tmp_path: Path, filename: str, expected: str
+) -> None:
+    """Names that would break a marker line or exceed the name limit are reduced."""
+    path = materialize_attachment(_zip_block(filename), tmp_path)
+
+    assert path == attachment_cache_dir(tmp_path) / expected
+
+
+def test_unnamed_workspace_attachment_keeps_one_name_per_content(tmp_path: Path) -> None:
+    """Replaying an unnamed upload reuses its file instead of writing a new one."""
+    first = materialize_workspace_attachment(None, b"same", tmp_path)
+
+    assert first is not None
+    assert materialize_workspace_attachment(None, b"same", tmp_path) == first
+    assert materialize_workspace_attachment(None, b"other", tmp_path) != first
+
+
+def test_workspace_attachment_refuses_symlinked_omnigent_dir(tmp_path: Path) -> None:
+    """A repository cannot redirect the upload through a planted symlink."""
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (workspace / ".omnigent").symlink_to(elsewhere, target_is_directory=True)
+
+    assert materialize_workspace_attachment("export.csv", b"data", workspace) is None
+    assert list(elsewhere.iterdir()) == []
+
+
+@pytest.mark.skipif(os.name == "nt" or not hasattr(os, "link"), reason="POSIX hardlinks")
+@pytest.mark.parametrize("mode", [0o755, 0o644])
+@pytest.mark.parametrize(
+    ("linked_name", "raw"), [("export.csv", b"a,b\n"), (".gitignore", b"*\n")]
+)
+def test_workspace_attachment_leaves_a_hardlinked_file_untouched(
+    tmp_path: Path, linked_name: str, raw: bytes, mode: int
+) -> None:
+    """A hardlinked name is reused only when that needs no permission change."""
+    tool = tmp_path / "tool"
+    tool.write_bytes(raw)
+    tool.chmod(mode)
+    uploads = tmp_path / "repo" / ".omnigent" / "uploads"
+    uploads.mkdir(parents=True)
+    os.link(tool, uploads / linked_name)
+
+    path = materialize_workspace_attachment("export.csv", raw, tmp_path / "repo")
+
+    assert tool.read_bytes() == raw
+    assert stat.S_IMODE(tool.stat().st_mode) == mode
+    if mode == 0o644:
+        assert path == uploads / "export.csv"
+    elif linked_name == ".gitignore":
+        assert path is None
+    else:
+        assert path is not None and path.name != linked_name
+        assert path.read_bytes() == raw
+
+
+@pytest.mark.parametrize("missing", ["O_NOFOLLOW", "O_DIRECTORY", "dir_fd"])
+def test_attachments_are_not_written_without_no_follow_primitives(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, missing: str
+) -> None:
+    """Where symlinks can't be refused safely, as on Windows, nothing is written."""
+    if missing == "dir_fd":
+        monkeypatch.setattr(os, "supports_dir_fd", set())
+    else:
+        monkeypatch.delattr(os, missing, raising=False)
+
+    assert materialize_attachment(_zip_block(), tmp_path / "bridge") is None
+    assert materialize_workspace_attachment("export.csv", b"a,b\n", tmp_path) is None
+    assert not (tmp_path / ".omnigent").exists()
+
+
+def test_workspace_attachment_reference_line_opens_with_the_attached_marker() -> None:
+    """The reference keeps the marker shape transcript consumers strip."""
+    line = workspace_attachment_reference_line(
+        Path("/repo/.omnigent/uploads/a.csv"),
+        filename="a[1].csv",
+        media_type="text/csv",
+        size_bytes=1_048_576,
+        line_count=20_000,
+    )
+
+    assert re.match(ATTACHMENT_MARKER_STRIP_PATTERN, line)
+    assert "a_1_.csv (text/csv, 1,048,576 bytes, 20,000 lines)" in line
+    assert "sys_os_read" in line
 
 
 @pytest.mark.parametrize(

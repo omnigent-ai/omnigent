@@ -69,6 +69,9 @@ HOST_SANDBOX_BACKEND_ENV = "OMNIGENT_HOST_SANDBOX_BACKEND"
 # work ``activate_sandbox`` does. ``none`` is a no-op backend so it
 # doesn't need a wrap.
 _SPAWN_WRAP_BACKENDS = frozenset({"linux_bwrap", "darwin_seatbelt"})
+# Top-level workspace dot-entries the masking backends expose when a spec
+# leaves ``cwd_allow_hidden`` unset, so a ``.venv`` project works as is.
+DEFAULT_CWD_ALLOW_HIDDEN = (".venv",)
 _IMPORT_SUFFIXES = tuple(all_suffixes())
 
 _EDITABLE_PTH_IMPORT = re.compile(r"import (__editable__[A-Za-z0-9_]+_finder); \1\.install\(\)\Z")
@@ -1009,6 +1012,34 @@ def reject_unsupported_harness_sandbox(spec: OSEnvSpec | None, harness: str) -> 
         raise UnsupportedHarnessSandboxError(
             f"{harness} cannot enforce os_env.sandbox; choose a sandbox-capable harness"
         )
+
+
+def sandbox_hides_workspace_entry(spec: OSEnvSpec | None, name: str) -> bool:
+    """
+    Whether the effective sandbox masks a top-level workspace entry from file tools.
+
+    The masking backends hide every dot-entry whose basename the spec's
+    ``cwd_allow_hidden`` (default :data:`DEFAULT_CWD_ALLOW_HIDDEN`) omits.
+    Any explicit ``mask_paths`` count as hiding it, conservatively.
+
+    :param spec: The OS environment, or ``None`` when the runner falls back to
+        the platform-default sandbox.
+    :param name: The entry's basename, e.g. ``".omnigent"``.
+    :returns: True when sandboxed file tools cannot see the entry.
+    """
+    sandbox = (spec.sandbox if spec is not None else None) or _default_sandbox_for_platform()
+    if sandbox.type not in _SPAWN_WRAP_BACKENDS:
+        return False
+    if sandbox.mask_paths:
+        return True
+    if not name.startswith("."):
+        return False
+    allowed = (
+        sandbox.cwd_allow_hidden
+        if sandbox.cwd_allow_hidden is not None
+        else DEFAULT_CWD_ALLOW_HIDDEN
+    )
+    return "*" not in allowed and name not in allowed
 
 
 def resolve_sandbox(spec: OSEnvSpec, cwd: Path) -> SandboxPolicy:

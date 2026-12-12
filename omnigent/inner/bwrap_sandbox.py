@@ -86,6 +86,7 @@ from ._seccomp import (
 )
 from .datamodel import HostWritePathSpec, OSEnvSandboxSpec, OSEnvSpec
 from .sandbox import (
+    DEFAULT_CWD_ALLOW_HIDDEN,
     HOST_SANDBOX_BACKEND_ENV,
     SandboxBackend,
     SandboxPolicy,
@@ -102,10 +103,8 @@ _LOGGER = logging.getLogger(__name__)
 _PR_SET_NO_NEW_PRIVS = 38
 
 # Top-level cwd dotfiles allowed through by default when the spec
-# doesn't override ``cwd_allow_hidden``. ``.venv`` is whitelisted so the
-# common Python project layout (per the project's CLAUDE.md guidance to
-# use ``.venv`` with ``uv``) keeps working out of the box.
-_DEFAULT_CWD_ALLOW_HIDDEN = (".venv",)
+# doesn't override ``cwd_allow_hidden``.
+_DEFAULT_CWD_ALLOW_HIDDEN = DEFAULT_CWD_ALLOW_HIDDEN
 
 # Read-only directory binds that make the standard Linux toolchain
 # usable inside the sandbox (libc, dynamic linker, system Python and
