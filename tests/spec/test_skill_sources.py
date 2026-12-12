@@ -2028,6 +2028,41 @@ def test_framework_skills_gate_each_on_its_own_tool_group(
     assert names == expected
 
 
+@pytest.mark.parametrize("scheduled_tasks_on", [False, True])
+@pytest.mark.parametrize("session_triggers_enabled", [False, True])
+def test_orchestrator_framework_skill_requires_flag_and_scheduled_tasks_group(
+    scheduled_tasks_on: bool, session_triggers_enabled: bool
+) -> None:
+    """``orchestrator`` needs both the session_triggers feature and scheduled_tasks tools."""
+    spec = AgentSpec(
+        spec_version=1,
+        tool_groups=ToolGroupsConfig(
+            memory=False, spaces=False, scheduled_tasks=scheduled_tasks_on
+        ),
+    )
+
+    skills = framework_skills(
+        spec,
+        workflows_enabled=False,
+        session_triggers_enabled=session_triggers_enabled,
+    )
+    names = {s.name for s in skills}
+    want = scheduled_tasks_on and session_triggers_enabled
+    assert ("orchestrator" in names) is want
+    if want:
+        [skill] = [s for s in skills if s.name == "orchestrator"]
+        assert skill.user_invocable is True
+        for tool_name in (
+            "sys_scheduled_task_create",
+            "sys_trigger_subscription_update",
+            "sys_user_inbox_post",
+            "sys_journal_write_note",
+            "memory_write",
+            "sys_session_message",
+        ):
+            assert tool_name in skill.content
+
+
 def test_claude_commands_follow_symlinks_and_load_each_file_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

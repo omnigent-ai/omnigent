@@ -26,7 +26,7 @@ import weakref
 from collections.abc import AsyncIterator, Callable
 from dataclasses import replace
 from datetime import UTC, datetime
-from typing import Any, Literal, cast
+from typing import Annotated, Any, Literal, cast
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -129,7 +129,12 @@ from omnigent.server.scheduled.schedule import (
 from omnigent.server.scheduled.session_triggers import (
     EVENT_TRIGGER_RULE,
     SESSION_TRIGGER_PROVIDER,
+    UNMUTABLE_EVENTS,
+    OmnigentEventType,
     SessionTriggerConfig,
+    apply_trigger_subscription_update,
+    parse_session_trigger,
+    widened_conditions,
 )
 from omnigent.server.scheduled.telemetry import log_task_created
 from omnigent.server.scheduled.workflow_automations import (
@@ -440,6 +445,50 @@ class UpdateScheduledTaskRequest(BaseModel):
             raise ValueError("agent_id cannot be null")
         if self.prompt is not None and reserves_event_trigger_header(self.prompt):
             raise ValueError(_RESERVED_PROMPT_MSG)
+        return self
+
+
+# Tries to merge a subscription update before a run of concurrent edits is a conflict.
+_SUBSCRIPTION_UPDATE_ATTEMPTS = 3
+
+
+_SubscriptionId = Annotated[str, Field(min_length=1, max_length=64)]
+
+
+class UpdateTriggerSubscriptionRequest(BaseModel):
+    """Body for ``PATCH /v1/scheduled-tasks/{id}/trigger-subscription``.
+
+    Updates only the filter and mute conditions of an ``omnigent`` event
+    trigger. Prompt, permission mode, execution target, schedule, state, and
+    ``include_own_sessions`` cannot be changed through this endpoint.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    # Inputs are bounded here, before the merge iterates them: the trigger's own limits
+    # apply only to the merged result, which duplicates in the input could keep small.
+    events: list[OmnigentEventType] | None = Field(default=None, max_length=64)
+    agent_ids: list[_SubscriptionId] | None = Field(default=None, max_length=64)
+    project_ids: list[_SubscriptionId] | None = Field(default=None, max_length=64)
+    session_ids: list[_SubscriptionId] | None = Field(default=None, max_length=128)
+    created_by_session_id: str | None = None
+    labels: dict[str, str] | None = Field(default=None, max_length=16)
+    title_contains: str | None = None
+    muted_session_ids: list[_SubscriptionId] | None = Field(default=None, max_length=256)
+    mute_session_ids: list[_SubscriptionId] | None = Field(default=None, max_length=256)
+    unmute_session_ids: list[_SubscriptionId] | None = Field(default=None, max_length=256)
+
+    @model_validator(mode="after")
+    def _validate_subscription_patch(self) -> UpdateTriggerSubscriptionRequest:
+        if not self.model_fields_set:
+            raise ValueError("Provide at least one subscription or mute field to update")
+        if "muted_session_ids" in self.model_fields_set and (
+            "mute_session_ids" in self.model_fields_set
+            or "unmute_session_ids" in self.model_fields_set
+        ):
+            raise ValueError(
+                "Pass either muted_session_ids or mute_session_ids/unmute_session_ids, not both"
+            )
         return self
 
 
@@ -3148,6 +3197,133 @@ def create_scheduled_tasks_router(
             )
         finally:
             registration.release()
+
+    @router.patch("/scheduled-tasks/{scheduled_task_id}/trigger-subscription")
+    async def update_trigger_subscription(
+        request: Request,
+        scheduled_task_id: str,
+        body: UpdateTriggerSubscriptionRequest,
+    ) -> dict[str, Any]:
+        """Update only the filter/mute conditions of an ``omnigent`` event trigger.
+
+        When called from an agent session, the server requires a verified calling
+        session and allows edits only to an ``omnigent`` trigger that continues
+        that exact session. Safety events (:data:`UNMUTABLE_EVENTS`) can never be
+        suppressed by per-session muting.
+        """
+        owner = _owner(request)
+        owner_id = None if owner == RESERVED_USER_LOCAL else owner
+        caller_session_id: str | None = None
+        if request_from_agent(request):
+            caller_session_id = await asyncio.to_thread(
+                require_agent_origin,
+                request,
+                action="Trigger subscription updates",
+                owner=owner,
+                auth_provider=auth_provider,
+                conversation_store=conversation_store,
+                permission_store=permission_store,
+                required=True,
+            )
+        stored = await asyncio.to_thread(_require_owned, scheduled_task_id, owner_id)
+        _refuse_timer(stored)
+        if not _session_triggers_enabled(request):
+            raise OmnigentError(
+                "Event-triggered automations are not enabled on this server "
+                "(features automations_v2 and session_triggers).",
+                code=ErrorCode.INVALID_INPUT,
+            )
+
+        def _check_target(task: ScheduledTask) -> SessionTriggerConfig:
+            if caller_session_id is not None and (
+                task.session_mode != "continue" or task.session_id != caller_session_id
+            ):
+                raise OmnigentError(
+                    "A session may only update the trigger subscription of an omnigent "
+                    "automation that continues it.",
+                    code=ErrorCode.FORBIDDEN,
+                )
+            parsed = parse_session_trigger(task.trigger_config)
+            if parsed is None:
+                raise OmnigentError(
+                    "This automation does not use an omnigent event trigger.",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+            return parsed
+
+        _check_target(stored)
+        # A project-scoped agent may not widen what an event trigger lets it hear of.
+        await require_automation_scope(
+            request, stored.session_id, stored.project_id, rrule=stored.rrule
+        )
+        patch_fields = body.model_dump(exclude_unset=True)
+        updated: ScheduledTask | None = None
+        # Merged into the trigger as read; a concurrent edit makes the write a conflict,
+        # so the merge is redone on the trigger as it is then.
+        for attempt in range(_SUBSCRIPTION_UPDATE_ATTEMPTS):
+            current = (
+                stored
+                if attempt == 0
+                else await asyncio.to_thread(_require_owned, scheduled_task_id, owner_id)
+            )
+            current_config = _check_target(current)
+            try:
+                next_config = apply_trigger_subscription_update(current_config, patch_fields)
+            except (ValidationError, ValueError) as exc:
+                raise OmnigentError(
+                    f"invalid trigger subscription update: {exc}", code=ErrorCode.INVALID_INPUT
+                ) from exc
+            next_trigger = _validate_trigger_or_400(
+                request,
+                next_config.model_dump(exclude_none=True),
+                session_mode=current.session_mode,
+                execution_target=current.execution_target,
+            )
+            # The merged trigger, with any cleared filter, must stay in a scoped agent's projects.
+            await require_scoped_trigger_projects(request, next_trigger)
+            # This route needs no approval, so it only mutes and narrows; a wider trigger
+            # starts unattended runs the person never approved.
+            widened = widened_conditions(current_config, next_config)
+            if widened:
+                raise OmnigentError(
+                    "This update would widen the trigger ("
+                    + ", ".join(widened)
+                    + "). Widening needs the person's approval: change trigger_config "
+                    "with sys_scheduled_task_update instead.",
+                    code=ErrorCode.FORBIDDEN,
+                )
+
+            def guard(locked: ScheduledTask) -> None:
+                _check_target(locked)
+
+            try:
+                async with _task_lock(scheduled_task_id):
+                    try:
+                        # Joined, so a cancelled request still holds the lock until the
+                        # write settles, and the cache is forgotten even then.
+                        updated = await await_joined(
+                            asyncio.to_thread(
+                                store.update,
+                                scheduled_task_id,
+                                expected_schedule=current,
+                                guard=guard,
+                                trigger_config=next_trigger,
+                            )
+                        )
+                    finally:
+                        session_triggers.invalidate_tasks()
+            except OmnigentError as exc:
+                if exc.code != ErrorCode.CONFLICT or attempt + 1 == _SUBSCRIPTION_UPDATE_ATTEMPTS:
+                    raise
+                continue
+            break
+        if updated is None:
+            raise OmnigentError("Scheduled task not found", code=ErrorCode.NOT_FOUND)
+        return {
+            "id": updated.id,
+            "trigger_config": updated.trigger_config,
+            "unmutable_events": sorted(UNMUTABLE_EVENTS),
+        }
 
     @router.delete("/scheduled-tasks/{scheduled_task_id}")
     async def delete_scheduled_task(
