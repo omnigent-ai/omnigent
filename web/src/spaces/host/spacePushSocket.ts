@@ -1,21 +1,26 @@
 // The space update stream: one WebSocket per space per tab, shared by the frames that show the
-// space (`WS /v1/spaces/{app_id}/updates`, owner-keyed). The owner replica pushes which
-// collections changed and at which versions; it never sends values. The host holds the socket,
-// since a sandboxed frame cannot open one, and hands each frame what it needs through its bridge.
+// space (`WS /v1/spaces/{app_id}/updates`, owner-keyed). The host holds the socket, since a
+// sandboxed frame cannot open one, and hands each frame what it needs through its bridge.
+//
+// Protocol: a subscribe names the collections the frames watch, with their list limits. The
+// server answers with a snapshot of each collection's first `limit` records (ids and versions),
+// then pushes changes as they happen. The snapshot is the reconciliation: each frame compares it
+// with what its watches hold, and re-reads only the watches that differ. A new watch after the
+// socket opened sends a fresh subscribe on the same socket.
 //
 // Lifecycle: a socket opens when the first frame subscribes and closes when the last one leaves.
-// It reconnects with jittered backoff and resubscribes from the last cursor. A missing heartbeat
-// for HEARTBEAT_DEAD_MS counts as dead. While every subscriber is hidden, the socket closes after
-// PARK_AFTER_HIDDEN_MS and reopens from its cursor when one shows again. Close codes 4404 (feature
-// off or space unknown) and 4403 (permission denied), and a `revoked` frame, end push for the
-// page: those spaces are read by polling, and a refused space is not retried until reload.
+// It reconnects with jittered backoff, and a 4409 close (the space moved) reconnects at once. A
+// missing heartbeat for HEARTBEAT_DEAD_MS counts as dead. While every subscriber is hidden, the
+// socket closes after PARK_AFTER_HIDDEN_MS and reopens when one shows again. Close codes 4404
+// (feature off or space unknown) and 4403 (permission denied), and a `revoked` frame, end push
+// for the page: those spaces are read by polling, and a refused space is not retried until reload.
 
 import { resolveWebSocketUrl } from "@/lib/host";
 import { nextReconnectDelay } from "@/lib/reconnectBackoff";
 
 import { spaceRoutingKey } from "../api/spaceApi";
 
-/** One collection entry a push frame names: a record's ID, version, and whether it was deleted. */
+/** One record a push frame names: its ID, its version, and whether it was deleted. */
 export interface SpacePushEntry {
   id: string;
   version: string;
@@ -25,9 +30,18 @@ export interface SpacePushEntry {
 /** The changed collections of a push frame, each with the entries that changed in it. */
 export type SpacePushChanges = Record<string, SpacePushEntry[]>;
 
+/** A record's ID and version, as the snapshot names it. */
+export interface SpacePushRecord {
+  id: string;
+  version: string;
+}
+
+/** Each subscribed collection's first records, in list order. */
+export type SpacePushSnapshot = Record<string, SpacePushRecord[]>;
+
 export type SpacePushFrame =
-  | { kind: "snapshot"; cursor: string; resync: boolean; changed: SpacePushChanges }
-  | { kind: "changed"; scope: "shared" | "viewer"; cursor: string; changed: SpacePushChanges }
+  | { kind: "snapshot"; collections: SpacePushSnapshot }
+  | { kind: "changed"; scope: "shared" | "viewer"; changed: SpacePushChanges }
   | { kind: "revoked" }
   | { kind: "heartbeat" };
 
@@ -42,13 +56,15 @@ export interface SpacePushSocket {
 }
 
 export interface SpacePushSubscriber {
-  /** A frame the server pushed, or a reconnect's resync (`resync` true, nothing changed). */
+  /** A frame the server pushed, or a resync (`kind` "resync") after a revoked frame. */
   onFrame: (frame: SpacePushFrame | { kind: "resync" }) => void;
-  /** Whether push is live for the space: true once its first snapshot arrives, false once it ends. */
+  /** Whether push is live for the space: true once a snapshot arrives, false once push ends. */
   onLive: (live: boolean) => void;
 }
 
 export interface SpacePushSubscription {
+  /** Records that a frame watches `collection` with this list limit, so the stream covers it. */
+  watchCollection: (collection: string, limit: number) => void;
   setHidden: (hidden: boolean) => void;
   release: () => void;
 }
@@ -91,6 +107,27 @@ function parseChanges(value: unknown): SpacePushChanges | null {
   return changes;
 }
 
+function parseSnapshot(value: unknown): SpacePushSnapshot | null {
+  if (!isRecord(value)) return null;
+  const snapshot: SpacePushSnapshot = {};
+  for (const [collection, records] of Object.entries(value)) {
+    if (!Array.isArray(records)) return null;
+    const parsed: SpacePushRecord[] = [];
+    for (const record of records) {
+      if (
+        !isRecord(record) ||
+        typeof record.id !== "string" ||
+        typeof record.version !== "string"
+      ) {
+        return null;
+      }
+      parsed.push({ id: record.id, version: record.version });
+    }
+    snapshot[collection] = parsed;
+  }
+  return snapshot;
+}
+
 /** Parses one text frame the server sent, or null for anything the contract does not name. */
 export function parseSpacePushFrame(data: unknown): SpacePushFrame | null {
   if (typeof data !== "string") return null;
@@ -107,17 +144,15 @@ export function parseSpacePushFrame(data: unknown): SpacePushFrame | null {
     case "revoked":
       return { kind: "revoked" };
     case "snapshot": {
-      const changed = parseChanges(value.changed);
-      if (changed === null || typeof value.cursor !== "string") return null;
-      return { kind: "snapshot", cursor: value.cursor, resync: value.resync === true, changed };
+      const collections = parseSnapshot(value.collections);
+      return collections === null ? null : { kind: "snapshot", collections };
     }
     case "changed": {
       const changed = parseChanges(value.changed);
-      if (changed === null || typeof value.cursor !== "string") return null;
+      if (changed === null) return null;
       return {
         kind: "changed",
         scope: value.scope === "viewer" ? "viewer" : "shared",
-        cursor: value.cursor,
         changed,
       };
     }
@@ -145,11 +180,12 @@ interface Channel {
   readonly routingKey: string;
   revisionId: string;
   readonly subscribers: Set<Subscriber>;
+  /** The collections the frames watch, with their list limits, in the order they joined. */
+  readonly collections: Map<string, number>;
   socket: SpacePushSocket | null;
-  cursor: string | null;
+  /** Whether the open socket has sent its subscribe, so a new watch can send an updated one. */
+  subscribed: boolean;
   live: boolean;
-  /** Whether the socket has been live at least once: a later snapshot is a reconnect, which resyncs. */
-  everLive: boolean;
   failures: number;
   parked: boolean;
   /** Set for a refused space: no socket is opened again until the page reloads. */
@@ -198,10 +234,10 @@ export class SpacePushHub {
         routingKey,
         revisionId: options.revisionId,
         subscribers: new Set(),
+        collections: new Map(),
         socket: null,
-        cursor: null,
+        subscribed: false,
         live: false,
-        everLive: false,
         failures: 0,
         parked: false,
         refused: false,
@@ -212,39 +248,58 @@ export class SpacePushHub {
       };
       this.channels.set(appId, channel);
     }
+    const current = channel;
     const subscriber: Subscriber = { listener, hidden: options.hidden };
-    channel.subscribers.add(subscriber);
-    channel.revisionId = options.revisionId;
-    if (channel.parkTimer !== null && !options.hidden) this.unpark(channel);
-    this.evaluate(channel);
+    current.subscribers.add(subscriber);
+    current.revisionId = options.revisionId;
+    if (current.parkTimer !== null && !options.hidden) this.unpark(current);
+    this.evaluate(current);
     // A frame joining a live space starts live too, since no snapshot will come for it.
-    if (channel.live) listener.onLive(true);
+    if (current.live) listener.onLive(true);
     if (
-      !channel.refused &&
-      !channel.parked &&
-      channel.socket === null &&
-      channel.retryTimer === null
+      !current.refused &&
+      !current.parked &&
+      current.socket === null &&
+      current.retryTimer === null
     ) {
-      this.connect(channel);
+      this.connect(current);
     }
     return {
-      setHidden: (hidden) => {
-        if (subscriber.hidden === hidden || !channel || !channel.subscribers.has(subscriber))
-          return;
-        subscriber.hidden = hidden;
-        this.evaluate(channel);
-        if (!hidden && channel.parked) this.unpark(channel);
-      },
-      release: () => {
-        if (!channel.subscribers.delete(subscriber)) return;
-        if (channel.subscribers.size === 0) {
-          this.dispose(channel);
-          if (this.channels.get(appId) === channel) this.channels.delete(appId);
+      watchCollection: (collection, limit) => {
+        if (!current.subscribers.has(subscriber) || current.collections.get(collection) === limit) {
           return;
         }
-        this.evaluate(channel);
+        current.collections.set(collection, limit);
+        // An open socket takes the new set as a fresh subscribe; an unopened one sends it on open.
+        if (current.socket !== null && current.subscribed) {
+          current.socket.send(this.subscribeMessage(current));
+        }
+      },
+      setHidden: (hidden) => {
+        if (subscriber.hidden === hidden || !current.subscribers.has(subscriber)) return;
+        subscriber.hidden = hidden;
+        this.evaluate(current);
+        if (!hidden && current.parked) this.unpark(current);
+      },
+      release: () => {
+        if (!current.subscribers.delete(subscriber)) return;
+        if (current.subscribers.size === 0) {
+          this.dispose(current);
+          if (this.channels.get(appId) === current) this.channels.delete(appId);
+          return;
+        }
+        this.evaluate(current);
       },
     };
+  }
+
+  private subscribeMessage(channel: Channel): string {
+    const collections = Array.from(channel.collections, ([name, limit]) => ({ name, limit }));
+    return JSON.stringify({
+      type: "subscribe",
+      revision_id: channel.revisionId,
+      collections,
+    });
   }
 
   private connect(channel: Channel): void {
@@ -260,13 +315,8 @@ export class SpacePushHub {
     channel.socket = socket;
     socket.onopen = () => {
       if (channel.socket !== socket) return;
-      socket.send(
-        JSON.stringify({
-          type: "subscribe",
-          revision_id: channel.revisionId,
-          since: channel.cursor,
-        }),
-      );
+      socket.send(this.subscribeMessage(channel));
+      channel.subscribed = true;
       this.armHeartbeat(channel, socket);
     };
     socket.onmessage = (event) => {
@@ -288,22 +338,13 @@ export class SpacePushHub {
     if (frame === null) return;
     if (frame.kind === "heartbeat") return;
     if (frame.kind === "snapshot") {
-      channel.cursor = frame.cursor;
       channel.failures = 0;
       channel.movedRetry = false;
-      const reconnect = channel.everLive;
       this.setLive(channel, true);
-      this.deliver(channel, {
-        kind: "snapshot",
-        cursor: frame.cursor,
-        // A reconnect reads everything at once, the reconciliation a dropped stream needs.
-        resync: frame.resync || reconnect,
-        changed: frame.changed,
-      });
+      this.deliver(channel, frame);
       return;
     }
     if (frame.kind === "changed") {
-      channel.cursor = frame.cursor;
       this.deliver(channel, frame);
       return;
     }
@@ -322,7 +363,6 @@ export class SpacePushHub {
   private setLive(channel: Channel, live: boolean): void {
     if (channel.live === live) return;
     channel.live = live;
-    if (live) channel.everLive = true;
     for (const subscriber of Array.from(channel.subscribers)) {
       subscriber.listener.onLive(live);
     }
@@ -348,6 +388,7 @@ export class SpacePushHub {
   /** The socket ended without the hub asking: retry, unless the code refuses push for good. */
   private lose(channel: Channel, code: number): void {
     channel.socket = null;
+    channel.subscribed = false;
     if (channel.heartbeatTimer !== null) {
       clearTimeout(channel.heartbeatTimer);
       channel.heartbeatTimer = null;
@@ -417,6 +458,7 @@ export class SpacePushHub {
   private closeSocket(channel: Channel): void {
     const socket = channel.socket;
     channel.socket = null;
+    channel.subscribed = false;
     if (channel.heartbeatTimer !== null) {
       clearTimeout(channel.heartbeatTimer);
       channel.heartbeatTimer = null;

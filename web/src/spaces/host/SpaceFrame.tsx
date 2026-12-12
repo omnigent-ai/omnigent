@@ -1306,6 +1306,8 @@ export function SpaceFrame({
         port: channel.port1,
         context: cachedReads.length > 0 ? { ...context, cachedReads } : context,
         watchCache,
+        // The push subscription covers each collection the frame watches, so it can reconcile it.
+        onWatchRead: (collection, limit) => pushRef.current?.watchCollection(collection, limit),
         callRpc: (method: SpaceMethod, params: Record<string, unknown>, signal: AbortSignal) =>
           preview
             ? previewRpc(method, params)
@@ -1403,7 +1405,7 @@ export function SpaceFrame({
                 const bridge = bridgeRef.current;
                 if (!bridge) return;
                 if (frame.kind === "snapshot") {
-                  bridge.deliverChanges(Object.keys(frame.changed), frame.resync, frame.changed);
+                  bridge.deliverSnapshot(frame.collections);
                 } else if (frame.kind === "changed") {
                   bridge.deliverChanges(Object.keys(frame.changed), false, frame.changed);
                 } else if (frame.kind === "resync") {

@@ -897,6 +897,7 @@ describe("omnigent SDK runtime", () => {
 
     beforeEach(async () => {
       snapshots.length = 0;
+      answeredLists.clear();
       vi.useFakeTimers();
       const runtime = loadRuntime();
       ({ client, hostPort } = await connected(runtime));
@@ -915,42 +916,88 @@ describe("omnigent SDK runtime", () => {
       expect(requestsWithMethod(hostPort, "data.v1.changes")).toHaveLength(0);
     });
 
-    it("sends no change checks for a five-watch page under live push, and about one read per watch every 15 to 30 minutes", async () => {
-      await pushEvent({ event: "space.push", live: true });
-      const collections = ["cards", "notes", "tasks", "people", "events"];
-      for (const collection of collections) {
-        client.data.collection(collection).watch(() => undefined);
+    const answerEveryList = (items: unknown[]) => {
+      for (const request of requestsWithMethod(hostPort, "data.v1.list")) {
+        if (answeredLists.has(request.id)) continue;
+        answeredLists.add(request.id);
+        respond(hostPort, { id: request.id, ok: true, result: { items, nextCursor: null } });
       }
-      const listsPerCollection = () =>
-        collections.map(
-          (collection) =>
-            requestsWithMethod(hostPort, "data.v1.list").filter(
-              (request) => (request.params as { collection: string }).collection === collection,
-            ).length,
-        );
-      const answeredReads = new Set<unknown>();
-      const answerNewReads = () => {
-        for (const request of requestsWithMethod(hostPort, "data.v1.list")) {
-          if (answeredReads.has(request.id)) continue;
-          answeredReads.add(request.id);
-          respond(hostPort, { id: request.id, ok: true, result: { items: [], nextCursor: null } });
-        }
-      };
-      answerNewReads();
-      await vi.advanceTimersByTimeAsync(0);
-      expect(listsPerCollection()).toEqual([1, 1, 1, 1, 1]);
+    };
+    const answeredLists = new Set<unknown>();
+    const snapshotOf = (collections: Record<string, { id: string; version: string }[]>) =>
+      pushEvent({ event: "space.snapshot", collections });
 
-      // Thirty-one minutes is past the longest push safety interval, so each watch reads at least once more.
+    it("sends no change checks and no reads for a five-watch page whose snapshot matches, under live push", async () => {
+      await pushEvent({ event: "space.push", live: true });
+      const names = ["cards", "notes", "tasks", "people", "events"];
+      for (const name of names) {
+        client.data.collection(name).watch(() => undefined);
+      }
+      answerEveryList([{ id: "a", value: {}, version: "1" }]);
+      await vi.advanceTimersByTimeAsync(0);
+      await snapshotOf(
+        Object.fromEntries(names.map((name) => [name, [{ id: "a", version: "1" }]])),
+      );
+      const readsBefore = requestsWithMethod(hostPort, "data.v1.list").length;
+
+      // Thirty-one minutes is past the fallback's five-minute safety read, so a read here would show.
       for (let minute = 0; minute < 31; minute += 1) {
         // oxlint-disable-next-line no-await-in-loop -- each minute passes on the fake clock in turn
         await vi.advanceTimersByTimeAsync(60_000);
-        answerNewReads();
       }
       expect(requestsWithMethod(hostPort, "data.v1.changes")).toHaveLength(0);
-      for (const count of listsPerCollection()) {
-        expect(count).toBeGreaterThanOrEqual(2);
-        expect(count).toBeLessThanOrEqual(3);
-      }
+      expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(readsBefore);
+    });
+
+    it("re-reads only the watch whose snapshot differs, and keeps showing its records while it waits", async () => {
+      await pushEvent({ event: "space.push", live: true });
+      const cardsSeen: OmnigentWatchSnapshot[] = [];
+      client.data.collection("cards").watch((snapshot) => cardsSeen.push(snapshot));
+      client.data.collection("notes").watch(() => undefined);
+      answerEveryList([{ id: "a", value: {}, version: "1" }]);
+      await vi.advanceTimersByTimeAsync(0);
+      const cardsReads = listsOf("cards").length;
+      const notesReads = listsOf("notes").length;
+
+      await snapshotOf({
+        cards: [{ id: "a", version: "2" }],
+        notes: [{ id: "a", version: "1" }],
+      });
+
+      expect(listsOf("cards")).toHaveLength(cardsReads + 1);
+      expect(listsOf("notes")).toHaveLength(notesReads);
+      expect(cardsSeen.at(-1)?.items.map((item) => item.version)).toEqual(["1"]);
+    });
+
+    it("recovers a change whose notice was lost during a disconnect through the reconnect snapshot", async () => {
+      await pushEvent({ event: "space.push", live: true });
+      const seen: OmnigentWatchSnapshot[] = [];
+      client.data.collection("cards").watch((snapshot) => seen.push(snapshot));
+      answerEveryList([{ id: "a", value: { title: "old" }, version: "1" }]);
+      await vi.advanceTimersByTimeAsync(0);
+      // The socket drops; the server changes a record meanwhile and the change notice never arrives.
+      await pushEvent({ event: "space.push", live: false });
+      await pushEvent({ event: "space.push", live: true });
+      const readsBefore = listsOf("cards").length;
+
+      await snapshotOf({ cards: [{ id: "a", version: "2" }] });
+      expect(listsOf("cards")).toHaveLength(readsBefore + 1);
+      answerLatestList([{ id: "a", value: { title: "new" }, version: "2" }]);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(seen.at(-1)?.items).toEqual([expect.objectContaining({ id: "a", version: "2" })]);
+    });
+
+    it("restores the five-minute safety read once push goes down", async () => {
+      await pushEvent({ event: "space.push", live: true });
+      client.data.collection("cards").watch(() => undefined);
+      answerEveryList([{ id: "a", value: {}, version: "1" }]);
+      await vi.advanceTimersByTimeAsync(0);
+      const reads = listsOf("cards").length;
+
+      await pushEvent({ event: "space.push", live: false });
+      // Five minutes plus the jitter the safety interval allows.
+      await vi.advanceTimersByTimeAsync(331_000);
+      expect(listsOf("cards").length).toBeGreaterThan(reads);
     });
 
     it("returns to periodic checks when push goes down", async () => {

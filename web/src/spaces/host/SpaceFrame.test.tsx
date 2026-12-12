@@ -3347,10 +3347,18 @@ describe("space push", () => {
       expect.objectContaining({ event: "space.push", live: true }),
     );
 
-    const entries = { cards: [{ id: "a", version: "2", deleted: false }] };
     act(() =>
-      listener.onFrame({ kind: "changed", scope: "shared", cursor: "c2", changed: entries }),
+      listener.onFrame({ kind: "snapshot", collections: { cards: [{ id: "a", version: "2" }] } }),
     );
+    expect(port.postMessage).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        event: "space.snapshot",
+        collections: { cards: [{ id: "a", version: "2" }] },
+      }),
+    );
+
+    const entries = { cards: [{ id: "a", version: "3", deleted: false }] };
+    act(() => listener.onFrame({ kind: "changed", scope: "shared", changed: entries }));
     expect(port.postMessage).toHaveBeenLastCalledWith(
       expect.objectContaining({
         event: "space.changes",

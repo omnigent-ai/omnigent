@@ -40,6 +40,10 @@ class FakeSocket implements SpacePushSocket {
   drop(code: number): void {
     this.onclose?.({ code });
   }
+  /** The subscribes this socket sent, most recent last. */
+  subscribes(): Record<string, unknown>[] {
+    return this.sent.filter((message) => message.type === "subscribe");
+  }
 }
 
 interface Opened {
@@ -65,17 +69,20 @@ describe("parseSpacePushFrame", () => {
     expect(parseSpacePushFrame(JSON.stringify({ type: "revoked" }))).toEqual({ kind: "revoked" });
     expect(
       parseSpacePushFrame(
+        JSON.stringify({ type: "snapshot", collections: { cards: [{ id: "a", version: "1" }] } }),
+      ),
+    ).toEqual({ kind: "snapshot", collections: { cards: [{ id: "a", version: "1" }] } });
+    expect(
+      parseSpacePushFrame(
         JSON.stringify({
           type: "changed",
           scope: "viewer",
-          cursor: "c2",
           changed: { cards: [{ id: "a", version: "2", deleted: false }] },
         }),
       ),
     ).toEqual({
       kind: "changed",
       scope: "viewer",
-      cursor: "c2",
       changed: { cards: [{ id: "a", version: "2", deleted: false }] },
     });
   });
@@ -84,12 +91,11 @@ describe("parseSpacePushFrame", () => {
     expect(parseSpacePushFrame("not json")).toBeNull();
     expect(parseSpacePushFrame(JSON.stringify({ type: "mystery" }))).toBeNull();
     expect(
-      parseSpacePushFrame(JSON.stringify({ type: "snapshot", cursor: 3, changed: {} })),
+      parseSpacePushFrame(JSON.stringify({ type: "snapshot", collections: { cards: [{}] } })),
     ).toBeNull();
+    expect(parseSpacePushFrame(JSON.stringify({ type: "snapshot" }))).toBeNull();
     expect(
-      parseSpacePushFrame(
-        JSON.stringify({ type: "changed", cursor: "c", changed: { cards: [{}] } }),
-      ),
+      parseSpacePushFrame(JSON.stringify({ type: "changed", changed: { cards: [{}] } })),
     ).toBeNull();
     expect(parseSpacePushFrame(42)).toBeNull();
   });
@@ -150,17 +156,41 @@ describe("SpacePushHub", () => {
     expect(lastSocket().closes).toEqual([1000]);
   });
 
-  it("subscribes with its revision and no cursor, then reports live at the first snapshot", () => {
+  it("subscribes with its revision and the collections watched so far, then reports live at the first snapshot", () => {
     const log = listenerLog();
-    hub.subscribe("app-1", { revisionId: "rev-7", hidden: false }, log.listener);
-    const socket = lastSocket();
-    socket.open();
-    expect(socket.sent).toEqual([{ type: "subscribe", revision_id: "rev-7", since: null }]);
+    const subscription = hub.subscribe(
+      "app-1",
+      { revisionId: "rev-7", hidden: false },
+      log.listener,
+    );
+    subscription?.watchCollection("cards", 50);
+    lastSocket().open();
+    expect(lastSocket().sent).toEqual([
+      { type: "subscribe", revision_id: "rev-7", collections: [{ name: "cards", limit: 50 }] },
+    ]);
 
-    socket.receive({ type: "snapshot", cursor: "c1", resync: true, changed: { cards: [] } });
+    lastSocket().receive({ type: "snapshot", collections: { cards: [{ id: "a", version: "1" }] } });
     expect(log.live).toEqual([true]);
     expect(log.frames).toEqual([
-      { kind: "snapshot", cursor: "c1", resync: true, changed: { cards: [] } },
+      { kind: "snapshot", collections: { cards: [{ id: "a", version: "1" }] } },
+    ]);
+  });
+
+  it("sends a fresh subscribe on the open socket when a new collection is watched", () => {
+    const subscription = hub.subscribe(
+      "app-1",
+      { revisionId: "r1", hidden: false },
+      listenerLog().listener,
+    );
+    lastSocket().open();
+    lastSocket().receive({ type: "snapshot", collections: {} });
+    expect(lastSocket().subscribes()).toHaveLength(1);
+
+    subscription?.watchCollection("notes", 20);
+    subscription?.watchCollection("notes", 20);
+    expect(lastSocket().subscribes()).toEqual([
+      { type: "subscribe", revision_id: "r1", collections: [] },
+      { type: "subscribe", revision_id: "r1", collections: [{ name: "notes", limit: 20 }] },
     ]);
   });
 
@@ -168,7 +198,7 @@ describe("SpacePushHub", () => {
     const first = listenerLog();
     hub.subscribe("app-1", { revisionId: "r1", hidden: false }, first.listener);
     lastSocket().open();
-    lastSocket().receive({ type: "snapshot", cursor: "c1", resync: false, changed: {} });
+    lastSocket().receive({ type: "snapshot", collections: {} });
 
     const second = listenerLog();
     hub.subscribe("app-1", { revisionId: "r1", hidden: false }, second.listener);
@@ -176,41 +206,44 @@ describe("SpacePushHub", () => {
     expect(opened).toHaveLength(1);
   });
 
-  it("resubscribes from the last cursor after a drop, and resyncs the reconnect", async () => {
+  it("recovers a change whose notice was lost during a disconnect through the reconnect snapshot", async () => {
     const log = listenerLog();
-    hub.subscribe("app-1", { revisionId: "r1", hidden: false }, log.listener);
+    const subscription = hub.subscribe("app-1", { revisionId: "r1", hidden: false }, log.listener);
+    subscription?.watchCollection("cards", 50);
     const first = lastSocket();
     first.open();
-    first.receive({ type: "snapshot", cursor: "c1", resync: false, changed: {} });
+    first.receive({ type: "snapshot", collections: { cards: [{ id: "a", version: "1" }] } });
     first.receive({
       type: "changed",
       scope: "shared",
-      cursor: "c2",
       changed: { cards: [{ id: "a", version: "2", deleted: false }] },
     });
 
+    // The socket drops; the server changes record "a" again, and that notice never reaches the frame.
     first.drop(1006);
     expect(log.live).toEqual([true, false]);
     await vi.advanceTimersByTimeAsync(1_000);
     expect(opened).toHaveLength(2);
     const second = lastSocket();
     second.open();
-    expect(second.sent).toEqual([{ type: "subscribe", revision_id: "r1", since: "c2" }]);
+    expect(second.sent).toEqual([
+      { type: "subscribe", revision_id: "r1", collections: [{ name: "cards", limit: 50 }] },
+    ]);
 
-    second.receive({ type: "snapshot", cursor: "c3", resync: false, changed: {} });
+    // The reconnect's snapshot names the version the lost notice would have carried.
+    second.receive({ type: "snapshot", collections: { cards: [{ id: "a", version: "3" }] } });
     expect(log.frames.at(-1)).toEqual({
       kind: "snapshot",
-      cursor: "c3",
-      resync: true,
-      changed: {},
+      collections: { cards: [{ id: "a", version: "3" }] },
     });
+    expect(log.live.at(-1)).toBe(true);
   });
 
   it("counts a silent socket as dead after the heartbeat window, and reconnects", async () => {
     hub.subscribe("app-1", { revisionId: "r1", hidden: false }, listenerLog().listener);
     const first = lastSocket();
     first.open();
-    first.receive({ type: "snapshot", cursor: "c1", resync: false, changed: {} });
+    first.receive({ type: "snapshot", collections: {} });
 
     await vi.advanceTimersByTimeAsync(HEARTBEAT_DEAD_MS - 1);
     expect(first.closes).toHaveLength(0);
@@ -224,7 +257,7 @@ describe("SpacePushHub", () => {
     hub.subscribe("app-1", { revisionId: "r1", hidden: false }, listenerLog().listener);
     const socket = lastSocket();
     socket.open();
-    socket.receive({ type: "snapshot", cursor: "c1", resync: false, changed: {} });
+    socket.receive({ type: "snapshot", collections: {} });
     for (let beat = 0; beat < 10; beat += 1) {
       // oxlint-disable-next-line no-await-in-loop -- each heartbeat waits on the fake clock in turn
       await vi.advanceTimersByTimeAsync(30_000);
@@ -238,7 +271,7 @@ describe("SpacePushHub", () => {
     const log = listenerLog();
     hub.subscribe("app-1", { revisionId: "r1", hidden: false }, log.listener);
     lastSocket().open();
-    lastSocket().receive({ type: "snapshot", cursor: "c1", resync: false, changed: {} });
+    lastSocket().receive({ type: "snapshot", collections: {} });
     lastSocket().drop(code);
 
     expect(log.live.at(-1)).toBe(false);
@@ -249,32 +282,11 @@ describe("SpacePushHub", () => {
     expect(opened).toHaveLength(1);
   });
 
-  it("reconnects at once with the same key and cursor when the space moved, then backs off if that fails", async () => {
-    hub.subscribe("app-1", { revisionId: "r1", hidden: false }, listenerLog().listener);
-    const first = lastSocket();
-    first.open();
-    first.receive({ type: "snapshot", cursor: "c5", resync: false, changed: {} });
-
-    first.drop(4409);
-    await vi.advanceTimersByTimeAsync(500);
-    expect(opened).toHaveLength(2);
-    expect(opened[1]?.url).toBe(`ws://test/app-1?key=${KEY}`);
-    const moved = lastSocket();
-    moved.open();
-    expect(moved.sent).toEqual([{ type: "subscribe", revision_id: "r1", since: "c5" }]);
-
-    // The prompt reconnect failed before a snapshot: this drop follows the ordinary backoff.
-    moved.drop(4409);
-    await vi.advanceTimersByTimeAsync(500);
-    expect(opened).toHaveLength(3);
-    expect(moved.closes).toEqual([]);
-  });
-
   it("ends push on a revoked frame, passing a resync to the frames and reconnecting nothing", async () => {
     const log = listenerLog();
     hub.subscribe("app-1", { revisionId: "r1", hidden: false }, log.listener);
     lastSocket().open();
-    lastSocket().receive({ type: "snapshot", cursor: "c1", resync: false, changed: {} });
+    lastSocket().receive({ type: "snapshot", collections: {} });
     lastSocket().receive({ type: "revoked" });
 
     expect(log.frames.at(-1)).toEqual({ kind: "resync" });
@@ -284,11 +296,15 @@ describe("SpacePushHub", () => {
     expect(opened).toHaveLength(1);
   });
 
-  it("parks the socket once every frame has been hidden for five minutes, and resumes from its cursor", async () => {
-    const log = listenerLog();
-    const subscription = hub.subscribe("app-1", { revisionId: "r1", hidden: false }, log.listener);
+  it("parks the socket once every frame has been hidden for five minutes, and resubscribes its collections on resume", async () => {
+    const subscription = hub.subscribe(
+      "app-1",
+      { revisionId: "r1", hidden: false },
+      listenerLog().listener,
+    );
+    subscription?.watchCollection("cards", 50);
     lastSocket().open();
-    lastSocket().receive({ type: "snapshot", cursor: "c4", resync: false, changed: {} });
+    lastSocket().receive({ type: "snapshot", collections: {} });
 
     subscription?.setHidden(true);
     // The server keeps heartbeating while the frame is hidden, so only the park timer can close it.
@@ -304,7 +320,9 @@ describe("SpacePushHub", () => {
     subscription?.setHidden(false);
     expect(opened).toHaveLength(2);
     lastSocket().open();
-    expect(lastSocket().sent).toEqual([{ type: "subscribe", revision_id: "r1", since: "c4" }]);
+    expect(lastSocket().sent).toEqual([
+      { type: "subscribe", revision_id: "r1", collections: [{ name: "cards", limit: 50 }] },
+    ]);
   });
 
   it("keeps the socket while one of its frames is visible", async () => {
@@ -318,5 +336,33 @@ describe("SpacePushHub", () => {
     await vi.advanceTimersByTimeAsync(PARK_AFTER_HIDDEN_MS * 2);
     expect(lastSocket().closes).toHaveLength(0);
     visible?.release();
+  });
+
+  it("reconnects at once with the same key and collections when the space moved, then backs off if that fails", async () => {
+    const subscription = hub.subscribe(
+      "app-1",
+      { revisionId: "r1", hidden: false },
+      listenerLog().listener,
+    );
+    subscription?.watchCollection("cards", 50);
+    const first = lastSocket();
+    first.open();
+    first.receive({ type: "snapshot", collections: {} });
+
+    first.drop(4409);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(opened).toHaveLength(2);
+    expect(opened[1]?.url).toBe(`ws://test/app-1?key=${KEY}`);
+    const moved = lastSocket();
+    moved.open();
+    expect(moved.sent).toEqual([
+      { type: "subscribe", revision_id: "r1", collections: [{ name: "cards", limit: 50 }] },
+    ]);
+
+    // The prompt reconnect failed before a snapshot: this drop follows the ordinary backoff.
+    moved.drop(4409);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(opened).toHaveLength(3);
+    expect(moved.closes).toEqual([]);
   });
 });

@@ -140,6 +140,8 @@ export interface StartSpaceBridgeOptions {
    * data or a fresh read fails. `context` names everything a later frame must match.
    */
   watchCache?: { cache: SpaceWatchCache; context: SpaceWatchCacheContext };
+  /** Called with a watch's collection and list limit when the frame first reads it. */
+  onWatchRead?: (collection: string, limit: number) => void;
   onRevisionChanged?: () => void;
   /** Receives the wire code of a data call the server refused or failed (not a revision change). */
   onRpcFailed?: (code: string) => void;
@@ -159,8 +161,10 @@ export interface SpaceBridge {
   setPendingInput: (items: SpacePendingInputItem[], answeredSessionIds?: string[]) => void;
   /** Tells the frame that the answer UI `token` names closed. */
   pendingInputClosed: (token: string, answered: boolean) => void;
-  /** Tells the frame whether push delivers its space's changes, so it can stop checking on its own. */
+  /** Tells the frame whether push delivers its space's changes. */
   setPushLive: (live: boolean) => void;
+  /** Hands the frame the push snapshot: each subscribed collection's first records, by ID and version. */
+  deliverSnapshot: (collections: Record<string, { id: string; version: string }[]>) => void;
   /**
    * Hands the frame changes the push stream delivered. `entries` names each changed collection's
    * records and versions when the frame can compare them with what it holds.
@@ -881,6 +885,7 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge 
     tickets,
     pendingInput,
     watchCache,
+    onWatchRead,
     onRevisionChanged,
     onRpcFailed,
     onClosed,
@@ -1159,6 +1164,9 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge 
         return;
       }
       const rpcParams = toRpcParams(message.method, message.params);
+      if (isKeptWatchRead(message, rpcParams) && typeof rpcParams.limit === "number") {
+        onWatchRead?.(String(rpcParams.collection), rpcParams.limit);
+      }
       if (controller.signal.aborted) {
         throw new BridgeError("CANCELLED", "The call was cancelled.");
       }
@@ -1365,6 +1373,15 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge 
         kind: "event",
         event: "ui.visibility",
         hidden,
+      });
+    },
+    deliverSnapshot: (collections) => {
+      if (closed) return;
+      port.postMessage({
+        v: SPACE_PROTOCOL_VERSION,
+        kind: "event",
+        event: "space.snapshot",
+        collections,
       });
     },
     setPushLive: (live) => {
