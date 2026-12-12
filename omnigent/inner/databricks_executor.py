@@ -1812,8 +1812,8 @@ class DatabricksExecutor(Executor):
         cfg = config or ExecutorConfig()
         model = cfg.model
         if not model:
-            # Imported lazily: the catalog loads the spec parser and provider config,
-            # which credential helpers that import this module don't need.
+            # Imported lazily: the catalog pulls in the spec parser and provider config,
+            # which most importers of this module never use.
             from omnigent.models import model_catalog
 
             resolution = await run_sync_on_thread(
