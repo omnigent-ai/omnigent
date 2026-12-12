@@ -34,14 +34,15 @@ def make_config(tmp_path: Path, **environ: str) -> "dogfood.Config":
 
 def test_environment_overrides_saved_settings_and_defaults_apply(tmp_path: Path) -> None:
     home = tmp_path / "home"
-    dogfood.write_env_file(
-        home / "config.env",
-        {
-            "OMNIGENT_DOGFOOD_SERVER": "https://saved.example.com",
-            "OMNIGENT_DOGFOOD_UI_PORT": "7001",
-        },
-    )
+    saved = {
+        "OMNIGENT_DOGFOOD_SERVER": "https://saved.example.com",
+        "OMNIGENT_DOGFOOD_UI_PORT": "7001",
+        "OMNIGENT_DOGFOOD_UV_SYNC_ARGS": "--extra all --index-url https://mirror.example.com/simple",
+        "Q": "it's",
+    }
+    dogfood.write_env_file(home / "config.env", saved)
     assert (home / "config.env").stat().st_mode & 0o777 == 0o600
+    assert dogfood.read_env_file(home / "config.env") == saved
 
     config = dogfood.load_config(
         {"OMNIGENT_DOGFOOD_HOME": str(home), "OMNIGENT_DOGFOOD_SERVER": "https://env.example.com"}
@@ -51,21 +52,17 @@ def test_environment_overrides_saved_settings_and_defaults_apply(tmp_path: Path)
     assert config.ui_port == 7001
     assert config.ref == "main"
     assert config.keep == 2
-    assert config.uv_sync_args == ("--frozen", "--extra", "all")
+    assert config.uv_sync_args == (
+        "--extra",
+        "all",
+        "--index-url",
+        "https://mirror.example.com/simple",
+    )
+    assert make_config(tmp_path / "fresh").uv_sync_args == ("--frozen", "--extra", "all")
     assert config.current == home / "current"
     assert make_config(tmp_path, OMNIGENT_DOGFOOD_KEEP="1").keep == 2
     with pytest.raises(dogfood.DogfoodError, match="numeric"):
         make_config(tmp_path, OMNIGENT_DOGFOOD_UI_PORT="soon")
-
-
-def test_env_file_round_trips_values_with_spaces_and_quotes(tmp_path: Path) -> None:
-    path = tmp_path / "config.env"
-    values = {
-        "OMNIGENT_DOGFOOD_UV_SYNC_ARGS": "--extra all --index-url https://mirror.example.com/simple",
-        "Q": "it's",
-    }
-    dogfood.write_env_file(path, values)
-    assert dogfood.read_env_file(path) == values
 
 
 def test_omnigent_commands_never_inherit_a_wrapper_or_the_calling_session(tmp_path: Path) -> None:
@@ -144,6 +141,9 @@ def test_ui_unit_serves_the_current_release_against_the_server(tmp_path: Path) -
         "7002",
         "--strictPort",
     ]
+    plist = plistlib.loads(dogfood.ui_launchd_plist(config, {"PATH": "/bin"}))
+    assert plist["ProgramArguments"] == argv
+    assert plist["EnvironmentVariables"]["OMNIGENT_URL"] == "https://omnigent.example.com"
 
 
 def test_detached_update_passes_only_allowlisted_names_and_never_writes_tokens(
@@ -231,10 +231,16 @@ class FakeSystem:
         self.returncodes: dict[str, int] = {}
         self.launchd_loaded = 0
         self.commands: list[list[str]] = []
+        # A controlled clock: sleeping advances it, and each command records when it ran.
+        self.now = 0.0
+        self.started_at: list[float] = []
         self.envs: list[Mapping[str, str] | None] = []
         self.restart_fails: set[str] = set()
         self.running_sessions: list[dict[str, object]] = []
         self.on_enable: Callable[[], None] | None = None
+
+    def sleep(self, seconds: float) -> None:
+        self.now += seconds
 
     def code(self, key: str) -> int:
         return self.returncodes.get(key, 0)
@@ -297,6 +303,7 @@ class FakeSystem:
         argv = [str(part) for part in argv]
         self.commands.append(argv)
         self.envs.append(env)
+        self.started_at.append(self.now)
         launched = str(Path(argv[0]).resolve())
         if "status" in argv and any(name in launched for name in self.missing_python):
             raise FileNotFoundError(argv[0])
@@ -340,7 +347,8 @@ def system(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeSystem:
     )
     fake = FakeSystem(tmp_path, config)
     monkeypatch.setattr(dogfood.subprocess, "run", fake)
-    monkeypatch.setattr(dogfood.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr(dogfood.time, "sleep", fake.sleep)
+    monkeypatch.setattr(dogfood.time, "monotonic", lambda: fake.now)
     monkeypatch.setattr(dogfood.platform, "system", lambda: "Linux")
     monkeypatch.setattr(dogfood.shutil, "which", lambda name: f"/usr/bin/{name}")
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
@@ -593,29 +601,22 @@ def test_only_the_unit_dogfood_recorded_is_its_own(system, tmp_path) -> None:
     assert not dogfood.existing_host(config, environ).ours
 
 
-@pytest.mark.parametrize("still_loaded", [0, 10_000])
-def test_launchd_ui_install_waits_for_the_old_job_to_unload(
-    system, tmp_path, monkeypatch, still_loaded
-) -> None:
+def test_launchd_ui_install_waits_for_the_old_job_to_unload(system, tmp_path, monkeypatch) -> None:
     monkeypatch.setattr(dogfood.platform, "system", lambda: "Darwin")
     monkeypatch.setattr(dogfood.Path, "home", lambda: tmp_path)
-    monkeypatch.setattr(dogfood, "LAUNCHD_UNLOAD_TIMEOUT_S", 0.05)
-    system.launchd_loaded = still_loaded
     plist = tmp_path / "Library" / "LaunchAgents" / f"{dogfood.UI_LAUNCHD_LABEL}.plist"
+    system.launchd_loaded = 3
 
-    if still_loaded:
-        with pytest.raises(dogfood.DogfoodError, match="did not unload"):
-            dogfood.install_ui(system.config, runner(), {})
-        assert not plist.exists()
-        assert not system.ran("launchctl", "bootstrap")
-    else:
+    dogfood.install_ui(system.config, runner(), {})
+    assert plist.exists() and system.ran("launchctl", "bootstrap")
+
+    plist.unlink()
+    system.commands.clear()
+    system.launchd_loaded = 10_000
+    with pytest.raises(dogfood.DogfoodError, match="did not unload"):
         dogfood.install_ui(system.config, runner(), {})
-        payload = plistlib.loads(plist.read_bytes())
-        assert payload["ProgramArguments"][:2] == [
-            str(system.config.current / "web/node_modules/.bin/vite"),
-            "preview",
-        ]
-        assert system.ran("launchctl", "bootstrap")
+    assert not plist.exists()
+    assert not system.ran("launchctl", "bootstrap")
 
 
 def test_logs_are_private_and_hide_credentials_in_urls(tmp_path) -> None:
@@ -668,29 +669,33 @@ def test_interrupting_a_setup_rerun_puts_both_links_back(system, tmp_path) -> No
     assert links(system.config) == ("a", "z")
 
 
-def test_an_unexpected_error_after_the_switch_rolls_back(system, tmp_path, monkeypatch) -> None:
+def test_an_unexpected_error_after_the_switch_rolls_back(system, tmp_path) -> None:
     install(system, tmp_path, "z")
     install(system, tmp_path, "a")
 
-    def broken_record(config, environ):
-        raise TypeError("state.json is not an object")
+    def fail_for_the_new_release() -> None:
+        if system.running_release() == "b" * 12:
+            raise RuntimeError("unexpected failure starting a process")
 
-    monkeypatch.setattr(dogfood, "record_host_unit", broken_record)
+    system.on_enable = fail_for_the_new_release
     assert install(system, tmp_path, "b") == 1
 
     assert links(system.config) == ("a", "z")
+    assert system.host_release == "a" * 12
 
 
 def test_setup_rerun_drains_for_a_bounded_time_then_replaces_the_host(system, tmp_path) -> None:
     install(system, tmp_path, "a")
+    object.__setattr__(system.config, "drain_timeout", 30.0)
     system.running_sessions.append({"id": "s1", "status": "running"})
-    system.commands.clear()
+    start = system.now
 
     assert install(system, tmp_path, "b") == 0
 
-    enable = next(index for index, argv in enumerate(system.commands) if "enable" in argv)
+    enable = max(index for index, argv in enumerate(system.commands) if "enable" in argv)
     assert "--force" in system.commands[enable]
-    assert any("status" in argv for argv in system.commands[:enable])
+    # It waited out the whole drain timeout for the running turn, and no longer.
+    assert 30.0 <= system.started_at[enable] - start < 40.0
     assert links(system.config) == ("b", "a")
 
 
