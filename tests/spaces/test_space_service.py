@@ -4918,16 +4918,22 @@ def test_data_list_rides_the_batch_reads_and_the_other_reads_do_not(
     # The page's reads ride multi-path batches, not one read at a time.
     assert batched and max(batched) > 1
 
-    # A record read, and a change poll, read one path at a time as before.
+    # A record read, and an incremental change poll from a real cursor, read
+    # one path at a time as before.
     batched.clear()
     assert rpc(service, app, "get", id="c00")["value"] == {"title": "Card 0"}
-    answer = rpc(service, app, "changes", since=None)
-    assert answer["resync"] is True and answer["changed"] == []
+    start = rpc(service, app, "changes", since=None)["cursor"]
+    rpc(service, app, "create", id="late", value={"title": "Late"}, operation_id="o-late")
+    answer = rpc(service, app, "changes", since=start)
+    assert answer["changed"] == ["cards"] and not answer["resync"]
     assert batched == []
 
     # A store that does not declare batching reads its list page as it always has.
     monkeypatch.setattr(HookedFiles, "batches_reads", False)
     batched.clear()
     listed = rpc(service, app, "list", limit=100)["items"]
-    assert [item["id"] for item in listed] == [f"c{index:02d}" for index in range(10)]
+    assert [item["id"] for item in listed] == [
+        *[f"c{index:02d}" for index in range(10)],
+        "late",
+    ]
     assert batched == []

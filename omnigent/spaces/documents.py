@@ -587,9 +587,10 @@ class ImmutableDocumentStore:
         With ``bulk``, and only where the store declares native batching
         (:attr:`~omnigent.stores.space_store.SpaceFiles.batches_reads`), the same
         page is read through the files' batch hooks in windows capped by the
-        page's remaining budgets; a store without it reads exactly as it always
-        has, so ``bulk`` never costs one. See :class:`_BulkListReader` for what
-        the windows read ahead and what they never may.
+        page's remaining item and scan budgets — a byte stop may leave one
+        window read ahead; a store without it reads exactly as it always has, so
+        ``bulk`` never costs one. See :class:`_BulkListReader` for what the
+        windows read ahead and what they never may.
         """
         _validate_identifier(collection, "collection")
         if type(limit) is not int or not 1 <= limit <= self._limits.max_list_limit:
@@ -607,8 +608,9 @@ class ImmutableDocumentStore:
         while len(items) < limit:
             if scanned >= self._limits.max_scan_per_list:
                 break
-            # A window never reads past the page's own budgets, so its look-ahead
-            # grows with what the page can still use, not with the window's bound.
+            # A window never reads past the page's remaining item and scan
+            # budgets, so its look-ahead grows with what the page can still use;
+            # a byte stop may leave this one window read ahead.
             window = min(
                 _LIST_BULK_WINDOW,
                 limit - len(items),

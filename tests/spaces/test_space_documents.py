@@ -1375,8 +1375,8 @@ def test_a_record_landing_while_a_bulk_page_reads_is_answered_when_the_page_reac
     assert [item.value for item in page.items] == [{"n": index} for index in range(1, 12)]
     assert page.next_cursor is None
 
-    # A smaller page stops before the late record, and the bulk pages that follow
-    # its cursor answer it: a list is not a snapshot, only its pages must be sound.
+    # A page that stops before the late record leaves it to the pages that
+    # follow its cursor: a list is not a snapshot, only its pages must be sound.
     assert _pages(docs, "cards", 5, bulk=True) == _pages(docs, "cards", 5)
 
 
