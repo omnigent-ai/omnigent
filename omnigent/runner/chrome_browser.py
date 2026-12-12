@@ -26,6 +26,9 @@ request id to the tab it opened, ``failed_requests`` lists the ones no tab opene
 for. A request asked again on the connection opens no second tab. ``ready``
 carries ``tab_requests: true`` once a runner does this.
 
+``state`` carries ``opened_by_page``: whether a page opened the shown tab, as with a
+pop-up, rather than the user or the host. An older runner omits it.
+
 A read-only viewer gets frames and state. Of what it sends, only ``frame_ack``
 and ``resize`` are used, and its ``resize`` only caps its own frames, never the
 page's size.
@@ -800,6 +803,8 @@ class ChromeBrowserSession:
         self._frames = _ViewerFrames()
         self._send_lock = asyncio.Lock()
         self._tabs: dict[str, dict[str, Any]] = {}
+        # Tabs a page opened, such as pop-ups; a blank one may still have content written in.
+        self._opened_by_page: set[str] = set()
         # Tabs Chrome refused to attach to, with the URL they showed then.
         self._refused: dict[str, str] = {}
         # Tabs this viewer asked Chrome to close; gone from the viewer's list at once.
@@ -893,6 +898,8 @@ class ChromeBrowserSession:
         target_id = str(target.get("targetId", ""))
         if not target_id:
             return
+        if target.get("openerId"):
+            self._opened_by_page.add(target_id)
         refused_url = self._refused.get(target_id)
         if refused_url is not None and str(target.get("url", "")) != refused_url:
             # Chrome may allow the tab once it shows another page.
@@ -1198,6 +1205,7 @@ class ChromeBrowserSession:
                 "can_go_forward": index < len(entries) - 1,
                 "loading": self._loading,
                 "tab_id": self._target_id,
+                "opened_by_page": self._target_id in self._opened_by_page,
                 "tabs": [self._tabs[target_id] for target_id in self._shown_tab_ids()],
                 **self._request_answers_message(),
             }

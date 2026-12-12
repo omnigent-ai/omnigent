@@ -1058,6 +1058,39 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             rows = session.execute(stmt).scalars().all()
             return [_to_entity(r) for r in rows]
 
+    def scan_tasks_page(
+        self,
+        *,
+        after: tuple[int, str] | None = None,
+        limit: int = 100,
+    ) -> builtins.list[tuple[int, str, str | None, str]]:
+        """See base class. Raw primary-key batches; the caller filters."""
+        if not 1 <= limit <= 500:
+            raise ValueError("limit must be between 1 and 500")
+        stmt = (
+            select(
+                SqlScheduledTask.workspace_id,
+                SqlScheduledTask.id,
+                SqlScheduledTask.session_id,
+                SqlScheduledTask.state,
+            )
+            .order_by(asc(SqlScheduledTask.workspace_id), asc(SqlScheduledTask.id))
+            .limit(limit)
+        )
+        if after is not None:
+            stmt = stmt.where(
+                keyset_after(
+                    self._engine.dialect.name,
+                    (SqlScheduledTask.workspace_id, SqlScheduledTask.id),
+                    after,
+                )
+            )
+        with self._session("scan_tasks") as session:
+            return [
+                (row.workspace_id, row.id, row.session_id, decode_scheduled_task_state(row.state))
+                for row in session.execute(stmt).all()
+            ]
+
     def list_for_agent(
         self, agent_id: str, *, after: str | None = None, limit: int = 100
     ) -> tuple[builtins.list[ScheduledTask], str | None]:
@@ -1556,11 +1589,14 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         return removed
 
     def _purge_deleted_task_page(
-        self, task_id: str, *, after: tuple[int, str] | None = None
+        self, task_id: str, *, after: tuple[int, str] | None = None, skip_locked: bool = False
     ) -> tuple[int, str] | None:
         def write(session: Session) -> tuple[int, str] | None:
+            # The background sweep skips a task another replica holds; an explicit delete waits.
             task = session.get(
-                SqlScheduledTask, (current_workspace_id(), task_id), with_for_update=True
+                SqlScheduledTask,
+                (current_workspace_id(), task_id),
+                with_for_update={"skip_locked": True} if skip_locked else True,
             )
             if task is None or task.state != encode_scheduled_task_state("deleted"):
                 return None
@@ -1646,7 +1682,9 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                         if after is not None and after[:2] == (workspace_id, task_id)
                         else None
                     )
-                    next_run_cursor = self._purge_deleted_task_page(task_id, after=run_cursor)
+                    next_run_cursor = self._purge_deleted_task_page(
+                        task_id, after=run_cursor, skip_locked=True
+                    )
                 if next_run_cursor is not None:
                     return (workspace_id, task_id, next_run_cursor)
             except Exception:

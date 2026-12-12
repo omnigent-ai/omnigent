@@ -71,6 +71,7 @@ from omnigent.db.enum_codecs import (
     encode_policy_scope,
     encode_session_live_status,
 )
+from omnigent.db.keyset import keyset_after
 from omnigent.db.query_context import query_name_scope
 from omnigent.db.utils import (
     SchemaPolicy,
@@ -117,6 +118,7 @@ from omnigent.stores.conversation_store import (
     _INSTANCE_SCOPED_LABEL_KEYS,
     _SANDBOX_REPO_LABEL_KEY,
     ARCHIVED_AT_LABEL_KEY,
+    CONTINUED_BY_AUTOMATION_LABEL_KEY,
     CREATED_BY_SESSION_LABEL_KEY,
     FACTORY_STOPPED_BY_LABEL_KEY,
     FAMILY_PIN_LABEL_PREFIX,
@@ -665,6 +667,29 @@ def _upsert_labels(
 
 
 _INTERRUPTION_ERROR_LABEL_KEY = "omnigent.last_task_error_code"
+
+# The bounded label keys the idle-retention scan and creator-chain reads need;
+# fetching every label would examine an unbounded number of rows per session.
+_RETENTION_LABEL_KEYS = (
+    SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
+    CREATED_BY_SESSION_LABEL_KEY,
+    CONTINUED_BY_AUTOMATION_LABEL_KEY,
+)
+
+# Label rows one pin read walks; a session with more labels than this is kept
+# rather than decided from a partial read.
+_PIN_LABEL_READ_CAP = 64
+
+
+class _IdleArchiveRefused(Exception):
+    """Raised inside an idle-archive write to roll it back: a pin won the race."""
+
+
+def _is_pin_label_key(key: str) -> bool:
+    """Whether a label key holds a pin, whose writes serialize with the idle archive."""
+    return key == PINNED_LABEL_KEY or key.startswith(
+        (f"{PINNED_LABEL_KEY}.", FAMILY_PIN_LABEL_PREFIX)
+    )
 
 
 def _label_stamp_is_read(key: str) -> bool:
@@ -2306,7 +2331,15 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         def write(session: Session) -> None:
             closing = stable_updates.get("omnigent.closed") == "true"
-            if closing or LOOP_TIMER_SUPERSEDED_LABEL_KEY in stable_updates:
+            # Pin writes lock the conversation row so they serialize with the
+            # conditional idle archive, which holds this lock across its pin
+            # reads — but only while retention runs. Loop supersession always
+            # locks it against arm_loop's own lock; ordinary label mutations
+            # keep their previous, lock-free path.
+            takes_lock = closing or LOOP_TIMER_SUPERSEDED_LABEL_KEY in stable_updates
+            if not takes_lock and self._idle_archive_active():
+                takes_lock = any(_is_pin_label_key(key) for key in stable_updates)
+            if takes_lock:
                 self._lock_conversation(session, conversation_id)
             if closing:
                 recovery = _read_session_recovery(session, conversation_id)
@@ -2774,6 +2807,13 @@ class SqlAlchemyConversationStore(ConversationStore):
             self._lock_session_family(session, family_id)
             ids = self._family_member_ids(session, family_id)
             with self._profile_label_session(session) as labels_session:
+                # Lock every member row, in the same sorted order the
+                # conditional idle archive locks them, so a family pin
+                # serializes with it as a whole instead of committing
+                # invisibly inside it — while retention runs.
+                if self._idle_archive_active():
+                    for member_id in sorted(ids):
+                        self._lock_conversation(labels_session, member_id)
                 self._require_family_representative(labels_session, ids, session_id, family_id)
                 if value:
                     for member_id in ids:
@@ -4865,6 +4905,10 @@ class SqlAlchemyConversationStore(ConversationStore):
         _prepare_label_updates({key: ""})
 
         def write(session: Session) -> None:
+            # Same serialization as set_labels, for pin keys only while
+            # retention runs.
+            if self._idle_archive_active() and _is_pin_label_key(key):
+                self._lock_conversation(session, conversation_id)
             session.execute(
                 delete(SqlConversationLabel).where(
                     SqlConversationLabel.workspace_id == current_workspace_id(),
@@ -4997,12 +5041,17 @@ class SqlAlchemyConversationStore(ConversationStore):
         run_id: str,
         *,
         action: Literal["begin", "commit", "rollback"],
+        note_continuation: bool = False,
     ) -> None:
         """Splice tentative run attribution under the conversation's row lock.
 
         Each pending label holds two run IDs: its predecessor and successor.
         A change touches only this node, its immediate neighbors and the current
         run label, so overlapping attempts never require an unbounded scan.
+
+        ``note_continuation`` stamps the continued-by-automation marker in the
+        same locked write, but only while idle retention runs: a deployment
+        with it disabled keeps this write's previous statements.
         """
         if action not in ("begin", "commit", "rollback"):
             raise ValueError(f"unknown scheduled run label action: {action}")
@@ -5012,6 +5061,15 @@ class SqlAlchemyConversationStore(ConversationStore):
             owner_key = (current_workspace_id(), conversation_id)
             updates: dict[str, str] = {}
             stamp = now_epoch()
+            if note_continuation and self._idle_archive_active():
+                # Stamped before the pending-chain early returns below, so an
+                # idempotent repeat still marks the continued session.
+                _upsert_labels(
+                    session,
+                    conversation_id,
+                    {CONTINUED_BY_AUTOMATION_LABEL_KEY: "1"},
+                    stamp,
+                )
 
             def pending(pending_id: str | None) -> SqlConversationLabel | None:
                 if not pending_id:
@@ -5605,6 +5663,107 @@ class SqlAlchemyConversationStore(ConversationStore):
             ).first()
         if granted is None:
             raise StaleCursorError(cursor_id)
+
+    def scan_sessions_page(
+        self,
+        *,
+        after: tuple[int, str] | None = None,
+        limit: int = 100,
+    ) -> list[tuple[int, Conversation]]:
+        """Page every session across every workspace in primary-key batches.
+
+        A privileged retention scan: fixed-size batches walk the covering
+        ``(workspace_id, id)`` primary-key index with no other SQL predicate,
+        so on every dialect one query seeks straight to the cursor and
+        examines only the rows it returns. The caller filters the batches —
+        archive state, idle age and parent absence are application-side rules
+        here, because any of them as a SQL filter would be residual and could
+        force one bounded page to scan past an unbounded run of excluded rows
+        (SQLite also refuses to serve a sort-free cross-workspace walk from
+        the archived-updated index). Only the retention provenance keys are
+        hydrated — an all-label fetch would examine an unbounded number of
+        label rows per session — and the label maps are keyed by
+        ``(workspace_id, conversation_id)``, since ids are unique per
+        workspace only and the scan spans workspaces.
+
+        :param after: Keyset cursor ``(workspace_id, id)`` from the prior
+            page's last row.
+        :param limit: Most sessions to return, 1 to 500.
+        :returns: ``(workspace_id, conversation)`` rows in cursor order.
+        """
+        if not 1 <= limit <= 500:
+            raise ValueError("limit must be between 1 and 500")
+        with self._conv_session("scan_sessions") as session:
+            stmt = (
+                select(SqlConversation)
+                .order_by(asc(SqlConversation.workspace_id), asc(SqlConversation.id))
+                .limit(limit)
+            )
+            if after is not None:
+                stmt = stmt.where(
+                    keyset_after(
+                        self._conv_engine.dialect.name,
+                        (SqlConversation.workspace_id, SqlConversation.id),
+                        after,
+                    )
+                )
+            rows = list(session.execute(stmt).scalars().all())
+            if not rows:
+                return []
+            row_ids = [row.id for row in rows]
+            ids_by_workspace: dict[int, list[str]] = {}
+            for row in rows:
+                ids_by_workspace.setdefault(row.workspace_id, []).append(row.id)
+            # The scan spans workspaces, so the bulk label helper's ambient
+            # workspace filter cannot serve it; match each page workspace's
+            # ids, and read only the bounded provenance keys the sweep reads.
+            label_stmt = select(
+                SqlConversationLabel.workspace_id,
+                SqlConversationLabel.conversation_id,
+                SqlConversationLabel.key,
+                SqlConversationLabel.value,
+            ).where(
+                or_(
+                    *(
+                        and_(
+                            SqlConversationLabel.workspace_id == workspace,
+                            SqlConversationLabel.conversation_id.in_(ids),
+                            SqlConversationLabel.key.in_(_RETENTION_LABEL_KEYS),
+                        )
+                        for workspace, ids in ids_by_workspace.items()
+                    )
+                )
+            )
+            labels_by_conv: dict[tuple[int, str], dict[str, str]] = {}
+            for workspace, conv_id, key, value in session.execute(label_stmt).all():
+                if not key.startswith(RECOVERY_LABEL_PREFIX):
+                    labels_by_conv.setdefault((workspace, conv_id), {})[key] = value
+            ap_entities = [
+                (row, labels_by_conv.get((row.workspace_id, row.id), {})) for row in rows
+            ]
+        with self._session("scan_sessions") as meta_sess:
+            meta_rows = (
+                meta_sess.execute(
+                    select(SqlConversationMetadata).where(
+                        # The scan spans workspaces, so the metadata rows are
+                        # matched by the ids and workspaces the AP page returned.
+                        SqlConversationMetadata.id.in_(row_ids),
+                        SqlConversationMetadata.workspace_id.in_(
+                            {row.workspace_id for row in rows}
+                        ),
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            meta_by_id = {(m.workspace_id, m.id): m for m in meta_rows}
+            return [
+                (
+                    row.workspace_id,
+                    _to_conversation(row, meta_by_id.get((row.workspace_id, row.id)), labels),
+                )
+                for row, labels in ap_entities
+            ]
 
     def list_spawn_tree(self, root_conversation_id: str, *, limit: int) -> PagedList[Conversation]:
         """Read one spawn tree, breaking timestamp ties by this store's tiebreaker.
@@ -6275,6 +6434,191 @@ class SqlAlchemyConversationStore(ConversationStore):
                 return _to_conversation(row, metadata, labels)
 
         return run_write_transaction(self._session_immediate, "archive_if_runner", write)
+
+    def _idle_archive_active(self) -> bool:
+        """Whether idle-retention coordination should run right now.
+
+        The gate is evaluated at each use so coordination follows the live
+        feature flag; an archive transaction already running re-reads its
+        protections under row locks, so a flip cannot undermine it.
+        """
+        gate = self.idle_archive_gate
+        return gate is not None and gate()
+
+    def _protection_label_state(
+        self, session: Session, conversation_id: str, *, for_update: bool = False
+    ) -> str:
+        """Read a session's protection labels: what keeps it out of idle retention.
+
+        Returns ``"pinned"``, ``"continued"`` (an automation has continued this
+        session), ``"open"``, or ``"undecidable"``. One bounded walk of the
+        session's label rows — the comparisons happen in application code,
+        because a key range in SQL follows the database's collation and can
+        miss keys on non-byte collations. Every user's pin counts: the sweep
+        cannot know whose view protects a session. A session with more labels
+        than the cap is ``"undecidable"`` — a protection could sit past the
+        read — and callers must keep it.
+
+        :param for_update: Read the rows locked, so the caller's transaction
+            also holds every existing protection row it inspected.
+        """
+        statement = (
+            select(SqlConversationLabel.key)
+            .where(
+                SqlConversationLabel.workspace_id == current_workspace_id(),
+                SqlConversationLabel.conversation_id == conversation_id,
+            )
+            .limit(_PIN_LABEL_READ_CAP + 1)
+        )
+        if for_update:
+            statement = statement.with_for_update()
+        keys = session.execute(statement).scalars().all()
+        if len(keys) > _PIN_LABEL_READ_CAP:
+            return "undecidable"
+        if CONTINUED_BY_AUTOMATION_LABEL_KEY in keys:
+            return "continued"
+        pinned = any(
+            key == PINNED_LABEL_KEY
+            or key.startswith((f"{PINNED_LABEL_KEY}.", FAMILY_PIN_LABEL_PREFIX))
+            for key in keys
+        )
+        return "pinned" if pinned else "open"
+
+    def archive_conversation_if_idle(
+        self,
+        conversation_id: str,
+        *,
+        idle_before: int,
+        chain_ids: Sequence[str] = (),
+    ) -> Conversation | None:
+        """Archive only while the session and its creator chain stayed archivable.
+
+        The busy state, activity, archive state and pins of the session and
+        every *chain_ids* creator are checked under their row locks, so a
+        resume, restore, pin or new activity anywhere in the chain that landed
+        after the caller's snapshot refuses the write instead of racing it. An
+        already archived creator passes: it is out of the list, not protected
+        — but a creator restored after the snapshot is decided again under the
+        locks, where the restore itself counts as activity. Rows lock in id
+        order so concurrent child archives cannot deadlock.
+        """
+        now = now_epoch()
+        # Every id this write decides on, locked in a stable order.
+        decide_ids = sorted({conversation_id, *chain_ids})
+
+        def write(metadata_session: Session) -> Conversation | None:
+            metadata_by_id = {
+                session_id: metadata_session.get(
+                    SqlConversationMetadata,
+                    (current_workspace_id(), session_id),
+                    with_for_update=True,
+                )
+                for session_id in decide_ids
+            }
+            # Same-DB deployments use one transaction. Separate AP storage
+            # commits its archive while the metadata lock still holds.
+            archive_session = (
+                nullcontext(metadata_session)
+                if self._engine is self._conv_engine
+                else self._conv_session_immediate("archive_if_idle")
+            )
+            with archive_session as session:
+                rows = {
+                    session_id: session.get(
+                        SqlConversation, (current_workspace_id(), session_id), with_for_update=True
+                    )
+                    for session_id in decide_ids
+                }
+                # The session and its unarchived creators; an archived
+                # creator is out of the list, not protected — but one
+                # restored after the caller's snapshot is decided again
+                # here, under the locks.
+                probe_ids: list[str] = []
+                for session_id in decide_ids:
+                    row = rows[session_id]
+                    if row is None:
+                        return None
+                    if session_id != conversation_id and row.archived:
+                        continue
+                    metadata = metadata_by_id.get(session_id)
+                    if metadata is not None:
+                        live_status = (
+                            decode_session_live_status(metadata.live_status)
+                            if metadata.live_status is not None
+                            else None
+                        )
+                        if (
+                            live_status in ("running", "waiting")
+                            or (metadata.pending_elicitation_count or 0) > 0
+                            or metadata.background_work_running is True
+                        ):
+                            return None
+                    if (
+                        row.updated_at > idle_before
+                        or self._protection_label_state(session, session_id) != "open"
+                    ):
+                        return None
+                    probe_ids.append(session_id)
+                row = rows[conversation_id]
+                if row is None or row.archived:
+                    return None
+                row.archived, row.updated_at = True, now
+                _upsert_labels(session, conversation_id, {ARCHIVED_AT_LABEL_KEY: str(now)}, now)
+                # A locked re-read catches pins committed before this probe;
+                # later pins do not undo the archive.
+                for session_id in probe_ids:
+                    if (
+                        self._protection_label_state(session, session_id, for_update=True)
+                        != "open"
+                    ):
+                        raise _IdleArchiveRefused(conversation_id)
+                recovery = _read_session_recovery(session, conversation_id)
+                if recovery is not None:
+                    _write_session_recovery(
+                        session, conversation_id, replace(recovery, phase="stopped")
+                    )
+                self._clear_stuck_tool_call_labels(conversation_id, session=session)
+                return _to_conversation(
+                    row,
+                    metadata_by_id.get(conversation_id),
+                    {ARCHIVED_AT_LABEL_KEY: str(now)},
+                )
+
+        try:
+            return run_write_transaction(self._session_immediate, "archive_if_idle", write)
+        except _IdleArchiveRefused:
+            return None
+
+    def note_continuation_target(self, session_id: str, observed: Conversation | None) -> bool:
+        """See :meth:`ConversationStore.note_continuation_target`."""
+        if not self._idle_archive_active():
+            return observed is not None
+
+        def write(session: Session) -> bool:
+            row = session.get(
+                SqlConversation, (current_workspace_id(), session_id), with_for_update=True
+            )
+            if row is None:
+                return False
+            if row.archived:
+                raise OmnigentError(
+                    "cannot continue this session: the session is archived",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+            # The marker is the save's whole mark on the session: the idle
+            # archive re-reads it under this same lock, so the session an
+            # automation was just pointed at is never archived afterwards.
+            _upsert_labels(
+                session,
+                session_id,
+                {CONTINUED_BY_AUTOMATION_LABEL_KEY: "1"},
+                now_epoch(),
+            )
+            return True
+
+        return run_write_transaction(
+            self._conv_session_immediate, "note_continuation_target", write
+        )
 
     def restore_session_settings_if_matches(
         self,

@@ -19,6 +19,10 @@ class ScheduledTaskSchedulerConfig(BaseModel):
     batch_size: int = Field(default=100, gt=0)
     max_startups: int = Field(default=100, gt=0)
     recovery_seconds: float = Field(default=30, gt=0)
+    # Unset or 0 keeps today's behaviour: automation-created sessions stay in the
+    # list forever. A positive value is the idle age at which the retention sweep
+    # may archive one.
+    automation_idle_archive_seconds: int = Field(default=0, ge=0)
 
     @model_validator(mode="after")
     def check_renewal_interval(self) -> Self:

@@ -73,6 +73,18 @@ describe("parseServerMessage", () => {
     });
   });
 
+  it("reads whether a page opened the shown tab, leaving it out when the host doesn't say", () => {
+    const state = (extra: Record<string, unknown>) => {
+      const message = parseServerMessage(JSON.stringify({ type: "state", tabs: [], ...extra }));
+      return message?.type === "state" ? message.state : null;
+    };
+
+    expect(state({ opened_by_page: true })?.openedByPage).toBe(true);
+    expect(state({ opened_by_page: false })?.openedByPage).toBe(false);
+    expect(state({})).not.toHaveProperty("openedByPage");
+    expect(state({ opened_by_page: "yes" })).not.toHaveProperty("openedByPage");
+  });
+
   it("reads state with defaults for missing fields", () => {
     expect(
       parseServerMessage(
