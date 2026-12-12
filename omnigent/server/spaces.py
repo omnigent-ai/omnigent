@@ -1381,6 +1381,10 @@ def create_spaces_router(
             if decision.routing_key is not None:
                 # Another process owns the space now; this socket must reconnect there.
                 raise _Close(CLOSE_MOVED)
+            if decision.drop is not None:
+                # Run the epoch transition here too, or a fresh process never leaves warm-up.
+                await asyncio.to_thread(decision.drop, app_id)
+                continue
             if decision.catch_up is not None:
                 if await asyncio.to_thread(decision.catch_up, app_id):
                     return decision.cache
@@ -1496,7 +1500,13 @@ def create_spaces_router(
                     shared=True,
                 )
 
-            answer, cursor = await raced(load())
+            try:
+                answer, cursor = await raced(load())
+            except (NotFound, SpaceError, Conflict):
+                # The space or its published revision is gone; the client resubscribes.
+                raise _Close(4404) from None
+            except StoreError:
+                raise _Close(1011) from None
             state["cursor"] = cursor
             await raced(
                 send(
@@ -1527,7 +1537,10 @@ def create_spaces_router(
         async def reader() -> None:
             while True:
                 raw = await websocket.receive_text()
-                if len(raw.encode()) > SPACE_UPDATES_MAX_MESSAGE_BYTES:
+                # Characters bound bytes from below, so the encode runs only on a short message.
+                if len(raw) > SPACE_UPDATES_MAX_MESSAGE_BYTES or (
+                    len(raw.encode()) > SPACE_UPDATES_MAX_MESSAGE_BYTES
+                ):
                     raise _Close(1009)
                 try:
                     message = json.loads(raw)
@@ -1579,6 +1592,9 @@ def create_spaces_router(
                 await asyncio.sleep(SPACE_UPDATES_COALESCE_SECONDS)
                 if gap(cursor):
                     await resync()
+                    continue
+                if state["snapshot_due"]:
+                    # A replacement subscribe arrived meanwhile; its snapshot covers this batch.
                     continue
                 head = cursor.space.head
                 batch = [
