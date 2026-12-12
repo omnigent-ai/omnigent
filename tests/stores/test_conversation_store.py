@@ -3407,40 +3407,181 @@ def test_archive_if_idle_refuses_protected_sessions(
     )
 
 
-def test_archive_if_idle_rolls_back_when_a_pin_lands_mid_write(
+def test_archive_if_idle_rolls_back_when_an_unlocking_pin_lands_mid_write(
     conversation_store: SqlAlchemyConversationStore,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A pin that commits between the archive's two pin reads rolls the write back.
+    """A pin that commits inside the archive transaction rolls the write back.
 
-    The locked second read is what an older, non-row-locking pin writer in a
-    mixed fleet hits: its commit lands inside the archive transaction, the
-    re-read sees it, and the whole write — archive flag and timestamp label —
-    rolls back.
+    Real two transactions: the archive runs with a hook on its row update, and
+    a label-row insert — what an older, non-row-locking pin writer in a mixed
+    fleet does — commits on a second connection while the first still holds
+    its locks. The locked second pin read must see it and roll the archive,
+    its flag and its timestamp label, back.
     """
+    engine = conversation_store._conv_engine
+    if engine.dialect.name == "sqlite":
+        pytest.skip("needs a commit inside another open transaction")
+    from sqlalchemy import event, insert
+
+    from omnigent.db.db_models import current_workspace_id
+
     session = conversation_store.create_conversation(title="raced")
+    pin_key = pinned_label_key("owner@example.test")
     far_future = 4_000_000_000
-    reads: dict[str, list[bool]] = {}
+    racing_write = threading.Event()
 
-    original = conversation_store._pin_label_state
+    def _plant_pin(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+        if not statement.lstrip().upper().startswith("UPDATE CONVERSATIONS"):
+            return
+        if racing_write.is_set():
+            return
+        racing_write.set()
+        with conversation_store._conv_session_immediate("pin_race") as racing:
+            racing.execute(
+                insert(SqlConversationLabel).values(
+                    workspace_id=current_workspace_id(),
+                    conversation_id=session.id,
+                    key=pin_key,
+                    value="1",
+                )
+            )
 
-    def racing_read(store_session, conversation_id, *, for_update: bool = False) -> str:
-        seen = reads.setdefault(conversation_id, [])
-        seen.append(for_update)
-        if for_update and len(seen) > 1:
-            return "pinned"  # The pin committed after the first read.
-        return original(store_session, conversation_id, for_update=for_update)
+    event.listen(engine, "before_cursor_execute", _plant_pin)
+    try:
+        assert (
+            conversation_store.archive_conversation_if_idle(session.id, idle_before=far_future)
+            is None
+        )
+    finally:
+        event.remove(engine, "before_cursor_execute", _plant_pin)
 
-    monkeypatch.setattr(conversation_store, "_pin_label_state", racing_read)
-
-    assert (
-        conversation_store.archive_conversation_if_idle(session.id, idle_before=far_future) is None
-    )
-
-    # The rollback undid the archive flag; no timestamp label lingers.
+    assert racing_write.is_set()
+    # The rollback undid the archive flag and timestamp; the racing pin itself
+    # survived and now protects the session.
     fetched = conversation_store.get_conversation(session.id)
     assert fetched.archived is False
     assert "omnigent.archived_at" not in fetched.labels
+    assert pin_key in fetched.labels
+
+
+def test_ordinary_label_writes_keep_their_disabled_path_statements(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """Ordinary label mutations gain no conversation-row write from retention.
+
+    Only pin writes take the conversation-row lock that serializes them with
+    the conditional idle archive; every other label mutation keeps its
+    previous statements, so a deployment with retention disabled sees no new
+    hot-path write.
+    """
+    from omnigent.stores.conversation_store import pinned_label_key
+    from tests._helpers.statements import recorded_statements
+
+    conv = conversation_store.create_conversation()
+
+    with recorded_statements(engines=[conversation_store._conv_engine]) as statements:
+        conversation_store.set_labels(conv.id, {"omnigent.note": "one"})
+        conversation_store.delete_label(conv.id, "omnigent.note")
+    assert not any("UPDATE conversations" in statement for statement in statements), statements
+
+    pin_key = pinned_label_key("owner@example.test")
+    with recorded_statements(engines=[conversation_store._conv_engine]) as statements:
+        conversation_store.set_labels(conv.id, {pin_key: "1"})
+        conversation_store.delete_label(conv.id, pin_key)
+    # The pin write and unpin each take the conversation-row lock — a row
+    # UPDATE on SQLite, a locking read where the dialect supports one.
+    assert any(
+        "UPDATE conversations" in statement or "FOR UPDATE" in statement.upper()
+        for statement in statements
+    ), statements
+
+
+def test_archive_if_idle_serializes_with_family_pin_publication(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """A family pin cannot commit inside the archive transaction.
+
+    Real two transactions: the archive pauses holding the member's row lock,
+    and the family-pin publication — which locks every member row first —
+    runs on another connection. It must wait for the archive rather than
+    committing invisibly inside it; when it wins the race instead, the
+    archive's pin read refuses the write.
+    """
+    engine = conversation_store._conv_engine
+    if engine.dialect.name == "sqlite":
+        pytest.skip("needs row locks across two open transactions")
+    import concurrent.futures
+
+    from sqlalchemy import event
+
+    representative = conversation_store.create_conversation(title="representative")
+    member = conversation_store.create_conversation(
+        labels={SCHEDULED_TASK_ORIGIN_LABEL_KEY: "task-1"}, title="automation member"
+    )
+    conversation_store.add_new_sibling(
+        representative.id, member.id, user_id="owner@example.test"
+    )
+    far_future = 4_000_000_000
+    archive_at_probe = threading.Event()
+    resume_archive = threading.Event()
+
+    def _pause_before_pin_read(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+        # Pause once, on the archive's first pin read; the hook is armed from
+        # the moment the event is set, and every later read passes through.
+        if "FROM conversation_labels" not in statement or archive_at_probe.is_set():
+            return
+        archive_at_probe.set()
+        resume_archive.wait(10)
+
+    event.listen(engine, "before_cursor_execute", _pause_before_pin_read)
+    try:
+        # First ordering: the archive holds the member's row lock, so the
+        # family pin waits for it and lands after.
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            archive = pool.submit(
+                conversation_store.archive_conversation_if_idle,
+                member.id,
+                idle_before=far_future,
+            )
+            assert archive_at_probe.wait(10)
+            family_pin = pool.submit(
+                conversation_store.set_family_pin,
+                representative.id,
+                "1",
+                user_id="owner@example.test",
+            )
+            # The publication cannot commit while the archive holds the lock.
+            assert (
+                conversation_store.get_labels(
+                    member.id, (family_pinned_label_key("owner@example.test"),)
+                )
+                == {}
+            )
+            resume_archive.set()
+            assert archive.result(20) is not None
+            family_pin.result(20)
+
+        fetched = conversation_store.get_conversation(member.id)
+        assert fetched.archived is True
+        assert family_pinned_label_key("owner@example.test") in fetched.labels
+
+        # Second ordering: the pin commits first, and the archive refuses.
+        other = conversation_store.create_conversation(
+            labels={SCHEDULED_TASK_ORIGIN_LABEL_KEY: "task-2"}, title="second member"
+        )
+        conversation_store.add_new_sibling(
+            representative.id, other.id, user_id="owner@example.test"
+        )
+        conversation_store.set_family_pin(representative.id, "1", user_id="owner@example.test")
+        assert (
+            conversation_store.archive_conversation_if_idle(
+                other.id, idle_before=far_future
+            )
+            is None
+        )
+        assert conversation_store.get_conversation(other.id).archived is False
+    finally:
+        event.remove(engine, "before_cursor_execute", _pause_before_pin_read)
 
 
 def test_archive_if_idle_refuses_a_child_whose_creator_is_protected(

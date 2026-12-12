@@ -963,9 +963,13 @@ keys per session. Pins are checked inside the conditional archive write: one
 bounded read of the session's label rows, compared in application code (a key
 range in SQL follows the database's collation and can miss keys), keeping any
 session whose labels exceed the read cap. Pin writes serialize with that write
-through the conversation row lock, and a pin that commits inside it — from a
-writer that does not lock, like an older server in a mixed fleet — is caught
-by a locked second read that rolls the archive back. The continuation-target
+through the conversation row lock — per-user pins in `set_labels` and
+`delete_label`, family pins in `set_family_pin`, which locks every member row
+— and a pin that commits inside it anyway, from a writer that does not lock
+like an older server in a mixed fleet, is caught by a locked second read that
+rolls the archive back. Only pin writes take that lock: ordinary label
+mutations keep their previous statements, so a deployment with retention
+disabled sees no new hot-path write. The continuation-target
 read checks the flag before each of its pages and aborts without a usable
 target set, so a closed flag stops a sweep within one bounded batch. Deployments should choose a window of at least
 hours: the sweep walks every conversation row each pass, so a very short

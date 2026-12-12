@@ -6,7 +6,6 @@ import asyncio
 import logging
 import random
 from collections.abc import Callable
-from contextlib import suppress
 
 from omnigent.db.db_models import workspace_scope
 from omnigent.db.utils import now_epoch
@@ -137,14 +136,23 @@ class AutomationIdleArchiver:
         self._sweep_task = asyncio.create_task(self.sweep_once(), name="automation-idle-archive")
 
     async def shutdown(self) -> None:
-        """Stop an in-flight sweep and wait for cancellation to settle."""
+        """Stop an in-flight sweep and wait for it to settle without raising.
+
+        A sweep that already failed with an ordinary database error is logged
+        here instead of re-raising: shutdown runs inside the lifespan's
+        cleanup sequence, and a retention failure must not skip the rest of it.
+        """
         task = self._sweep_task
         self._sweep_task = None
         if task is None:
             return
         task.cancel()
-        with suppress(asyncio.CancelledError):
+        try:
             await task
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            _logger.warning("Idle automation retention sweep failed", exc_info=True)
 
     async def sweep_once(self, *, now: int | None = None) -> int:
         """Run one complete cross-workspace sweep and return the archive count.

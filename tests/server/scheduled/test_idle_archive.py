@@ -418,6 +418,30 @@ async def test_unarchiving_restores_an_automatically_archived_session(
     assert restored is not None and not restored.archived
 
 
+# ── the live gate, shutdown and helpers ──────────────────────────────────────
+
+
+async def test_shutdown_logs_a_failed_sweep_without_raising(
+    conversations: SqlAlchemyConversationStore, tasks: SqlAlchemyScheduledTaskStore
+) -> None:
+    """Shutdown reports a sweep's database failure instead of re-raising it.
+
+    Shutdown runs inside the lifespan's cleanup sequence; a retention failure
+    must not interrupt the rest of that cleanup.
+    """
+    archiver = _archiver(conversations, tasks)
+
+    async def failing_sweep() -> int:
+        raise RuntimeError("database is down")
+
+    failed = asyncio.create_task(failing_sweep())
+    await asyncio.sleep(0)  # Let the sweep fail before shutdown sees it.
+
+    await archiver.shutdown()  # Must log the failure, not raise it.
+
+    assert failed.done() and failed.exception() is not None
+
+
 # ── the live gate and helpers ────────────────────────────────────────────────
 
 

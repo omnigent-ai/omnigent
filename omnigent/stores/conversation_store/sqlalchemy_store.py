@@ -678,6 +678,13 @@ class _IdleArchiveRefused(Exception):
     """Raised inside an idle-archive write to roll it back: a pin won the race."""
 
 
+def _is_pin_label_key(key: str) -> bool:
+    """Whether a label key holds a pin, whose writes serialize with the idle archive."""
+    return key == PINNED_LABEL_KEY or key.startswith(
+        (f"{PINNED_LABEL_KEY}.", FAMILY_PIN_LABEL_PREFIX)
+    )
+
+
 def _label_stamp_is_read(key: str) -> bool:
     """Whether readers treat this label's ``updated_at`` as an event time.
 
@@ -2314,11 +2321,12 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         def write(session: Session) -> None:
             closing = stable_updates.get("omnigent.closed") == "true"
-            # Always lock the conversation row: label writes serialize with
-            # the conditional idle archive, which holds this lock across its
-            # pin reads, so a racing pin commits fully before or after the
-            # archive rather than invisibly inside it.
-            self._lock_conversation(session, conversation_id)
+            # Pin writes lock the conversation row so they serialize with the
+            # conditional idle archive, which holds this lock across its pin
+            # reads; ordinary label mutations keep their previous,
+            # lock-free path.
+            if closing or any(_is_pin_label_key(key) for key in stable_updates):
+                self._lock_conversation(session, conversation_id)
             if closing:
                 recovery = _read_session_recovery(session, conversation_id)
                 if recovery is not None:
@@ -2771,6 +2779,12 @@ class SqlAlchemyConversationStore(ConversationStore):
             self._lock_session_family(session, family_id)
             ids = self._family_member_ids(session, family_id)
             with self._profile_label_session(session) as labels_session:
+                # Lock every member row, in the same sorted order the
+                # conditional idle archive locks them, so a family pin
+                # serializes with it as a whole instead of committing
+                # invisibly inside it.
+                for member_id in sorted(ids):
+                    self._lock_conversation(labels_session, member_id)
                 self._require_family_representative(labels_session, ids, session_id, family_id)
                 if value:
                     for member_id in ids:
@@ -4723,9 +4737,9 @@ class SqlAlchemyConversationStore(ConversationStore):
         _prepare_label_updates({key: ""})
 
         def write(session: Session) -> None:
-            # Same serialization as set_labels: an unpin racing the
-            # conditional idle archive commits before or after it as a whole.
-            self._lock_conversation(session, conversation_id)
+            # Same serialization as set_labels, for pin keys only.
+            if _is_pin_label_key(key):
+                self._lock_conversation(session, conversation_id)
             session.execute(
                 delete(SqlConversationLabel).where(
                     SqlConversationLabel.workspace_id == current_workspace_id(),

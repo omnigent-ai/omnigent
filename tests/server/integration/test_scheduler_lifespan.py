@@ -904,6 +904,17 @@ async def test_lifespan_wires_idle_automation_retention_to_the_scheduler_poll(
         assert archiver is not None
         assert app.state.feature_flags.enabled("automation_idle_archive")
         await archiver.poll_due()  # Arms the interval; the sweep follows the next due poll.
+        # A sweep that already failed with a database error must not stop the
+        # lifespan's remaining cleanup when the archiver shuts down.
+        scheduler = app.state.scheduled_task_scheduler
+
+        async def failed_sweep() -> int:
+            raise RuntimeError("database is down")
+
+        archiver._sweep_task = asyncio.create_task(failed_sweep())
+        await asyncio.sleep(0)
+    # The lifespan exited cleanly and the downstream scheduler still stopped.
+    assert scheduler.is_started is False
     assert not any(task.get_name() == "automation-idle-archive" for task in asyncio.all_tasks())
 
 
