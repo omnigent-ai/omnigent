@@ -1061,6 +1061,41 @@ describe("omnigent SDK runtime", () => {
       expect(listsOf("cards").length).toBeGreaterThan(readsWhileLive);
     });
 
+    it("keeps a failed read's retry backoff when push goes down before it runs", async () => {
+      await pushEvent({ event: "space.push", live: true });
+      client.data.collection("cards").watch(() => undefined);
+      answerEveryList([{ id: "a", value: {}, version: "1" }]);
+      await vi.advanceTimersByTimeAsync(0);
+      await snapshotOf({ cards: [{ id: "a", version: "1" }] });
+      // The last successful read is now older than the five-minute safety interval.
+      await vi.advanceTimersByTimeAsync(6 * 60_000);
+
+      // A pushed change makes the watch read, and that read fails: its retry waits out the backoff.
+      await pushEvent({
+        event: "space.changes",
+        changed: ["cards"],
+        resync: false,
+        entries: { cards: [{ id: "a", version: "2", deleted: false }] },
+      });
+      const failing = listsOf("cards").at(-1);
+      respond(hostPort, {
+        id: failing?.id,
+        ok: false,
+        error: { code: "UNAVAILABLE", message: "down" },
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      const readsAfterFailure = listsOf("cards").length;
+
+      await pushEvent({ event: "space.push", live: false });
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(listsOf("cards")).toHaveLength(readsAfterFailure);
+
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(listsOf("cards")).toHaveLength(readsAfterFailure + 1);
+      answerEveryList([{ id: "a", value: { title: "back" }, version: "2" }]);
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
     it("returns to periodic checks when push goes down", async () => {
       await pushEvent({ event: "space.push", live: true });
       client.data.collection("cards").watch(() => undefined);

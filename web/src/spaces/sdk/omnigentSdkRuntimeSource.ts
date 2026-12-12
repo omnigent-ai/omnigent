@@ -1201,7 +1201,8 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
           },
           // Push went down: periodic reads resume, on the watch's interval or its five-minute safety read.
           resumeSafety: function () {
-            if (!active || stopped || lastReadAt === null) {
+            // A failing watch keeps its retry backoff, as rearm does.
+            if (!active || stopped || lastReadAt === null || failures > 0) {
               return;
             }
             if (changeFeed.state === 'unsupported') {
