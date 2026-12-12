@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import dataclasses
 import hashlib
 import json
 import math
@@ -18,7 +17,7 @@ import secrets
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, cast
 
 import httpx
 from fastapi import (
@@ -2352,11 +2351,18 @@ def _subagent_costs_from_report(data: dict[str, Any]) -> dict[str, float]:
     return costs
 
 
+class _UsageWrite(NamedTuple):
+    """A native usage write: the row it read fresh and the ``session_usage`` it wrote."""
+
+    row: Conversation
+    usage: dict[str, Any]
+
+
 def _persist_native_cumulative_usage(
     session_id: str,
     data: dict[str, Any],
     conversation_store: ConversationStore,
-) -> Conversation | None:
+) -> _UsageWrite | None:
     """
     Persist cumulative cost / token usage reported by a native harness.
 
@@ -2416,8 +2422,8 @@ def _persist_native_cumulative_usage(
     :param session_id: Session/conversation identifier, e.g. ``"conv_abc"``.
     :param data: The ``external_session_usage`` event ``data`` dict.
     :param conversation_store: Store for reading and writing ``session_usage``.
-    :returns: The session's freshly read row carrying the ``session_usage``
-        this update wrote, or ``None`` when no cumulative field was present or
+    :returns: The session's freshly read row and the ``session_usage`` this
+        update wrote to it, or ``None`` when no cumulative field was present or
         the session wasn't found.
     :raises OmnigentError: When a cumulative field is the wrong type.
     """
@@ -2610,7 +2616,7 @@ def _persist_native_cumulative_usage(
     _set_usage_and_record_daily_cost(
         session_id, conv, current, max(0.0, new_cost - old_cost), conversation_store
     )
-    return dataclasses.replace(conv, session_usage=current) if conv is not None else None
+    return _UsageWrite(conv, current) if conv is not None else None
 
 
 async def _persist_external_session_usage(
@@ -2826,7 +2832,7 @@ def _load_publish_rollup(
     session_id: str,
     conversation_store: ConversationStore,
     conv: Conversation | None,
-    written: Conversation | None,
+    written: _UsageWrite | None,
 ) -> tuple[dict[str, Any], Sequence[Conversation | SpawnTreeUsage]]:
     """
     Load the subtree usage a usage flush publishes, and the tree it was summed from.
@@ -2843,22 +2849,22 @@ def _load_publish_rollup(
     :param conversation_store: Store to read from.
     :param conv: The caller's row for the session, or ``None``; its root is the
         full read's hint, verified against the tree it produces.
-    :param written: The row this flush read fresh and wrote its usage to. Its
-        parent, root and archived flag say whether the session is a childless
-        root. ``None`` when the flush wrote nothing, another report may have
-        written later, or ``solo_session_usage_rollup`` is off.
+    :param written: This flush's usage write. Its freshly read row's parent,
+        root and archived flag say whether the session is a childless root.
+        ``None`` when the flush wrote nothing, another report may have written
+        later, or ``solo_session_usage_rollup`` is off.
     :returns: ``(usage, tree)``, as :func:`load_session_usage_and_tree_usage`
         returns them.
     """
     if (
         written is not None
-        and written.parent_conversation_id is None
-        and written.root_conversation_id == session_id
-        and not written.archived
+        and written.row.parent_conversation_id is None
+        and written.row.root_conversation_id == session_id
+        and not written.row.archived
         and not conversation_store.list_child_conversation_ids_page(session_id, limit=1)
     ):
         own = SpawnTreeUsage(
-            id=session_id, parent_conversation_id=None, session_usage=written.session_usage
+            id=session_id, parent_conversation_id=None, session_usage=written.usage
         )
         return _sum_subtree_usage([own], session_id), [own]
     return load_session_usage_and_tree_usage(
