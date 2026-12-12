@@ -3584,8 +3584,8 @@ def _make_managed_sandbox_start(deps: FireDeps) -> ManagedLaunchStart:
                 await _terminate_run_sandbox(deps, host_id, conv.id)
                 reason = "The Slack link was removed while its manager was starting"
                 await _fail_running_run(deps, conv.id, reason, "manager_unlinked")
-                if deps.startup_inputs is not None:
-                    await deps.startup_inputs.record_launch_failure(conv.id, reason)
+                # A failed launch also fails the saved prompt and a claimed run past its bind.
+                raise RuntimeError(reason)
             else:
                 # Bound and running: the marked first start is usable, so it ends here.
                 await clear_manager_initializing(deps.app_state, task)

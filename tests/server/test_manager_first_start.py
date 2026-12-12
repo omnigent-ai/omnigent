@@ -605,6 +605,7 @@ async def test_unlink_before_a_first_start_registers_leaves_no_sandbox_or_prompt
     current = tasks.get(watcher.id)
     assert current is None or current.state == "deleted"
     assert launches.provisioned and set(launches.provisioned) <= set(fake.terminated)
+    assert "running" not in [run.status for run in tasks.list_runs(watcher.id)[0]]
     # A prompt saved for the session is failed with the launch, so none is left to deliver.
     saved = {item["session_id"] for item in startup.enqueued}
     assert saved <= {session_id for session_id, _reason in startup.launch_failures}

@@ -697,6 +697,10 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                         "Could not remove a Slack manager replacement; retry Unlink",
                         code=ErrorCode.CONFLICT,
                     )
+                if previous is not None:
+                    teardown_link_sandbox(
+                        request.app.state.factory, previous, payload, (caller.project.id, key)
+                    )
                 retired = "manager_removed"
                 if task_id:
                     # Keep the claim and polling hold until retirement succeeds, so failures retry.
@@ -723,10 +727,16 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                             code=ErrorCode.CONFLICT,
                         )
                 if previous is not None:
-                    # After the watcher is gone, so a first start binding later stops itself.
-                    teardown_link_sandbox(
-                        request.app.state.factory, previous, payload, (caller.project.id, key)
-                    )
+                    # Again once the watcher is gone: a first start that registered in between
+                    # saw it still present. The first call above keeps a failure retryable.
+                    try:
+                        teardown_link_sandbox(
+                            request.app.state.factory, previous, payload, (caller.project.id, key)
+                        )
+                    except OmnigentError:
+                        _logger.warning(
+                            "Could not stop Slack link %s's sandbox", key, exc_info=True
+                        )
                 # Slow retirement can outlive the hold; never release a newer association.
                 require_current_binding()
                 if not unlink(
