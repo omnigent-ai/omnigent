@@ -293,8 +293,10 @@ class RunnerRouter:
     ) -> RoutedRunner:
         conv = conversation
         if conv is not None and conv.id != conversation_id:
-            raise ValueError(
-                f"conversation id mismatch: expected {conversation_id!r}, got {conv.id!r}"
+            # The caller passed another session's row, which is a server bug, not bad input.
+            raise OmnigentError(
+                f"conversation id mismatch: expected {conversation_id!r}, got {conv.id!r}",
+                code=ErrorCode.INTERNAL_ERROR,
             )
         if conv is None:
             conv = _read_conversation(self._conversation_store, conversation_id, label_keys)

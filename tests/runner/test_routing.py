@@ -314,11 +314,14 @@ async def test_runner_router_resources_rejects_mismatched_preloaded_conversation
         conversation_store=_FailOnReadConversationStore(),  # type: ignore[arg-type]
     )
     try:
-        with pytest.raises(ValueError, match="conversation id mismatch"):
+        with pytest.raises(OmnigentError, match="conversation id mismatch") as excinfo:
             router.client_for_session_resources(
                 "conv_test",
                 conversation=_conversation("conv_other"),
             )
+
+        _assert_omnigent_error(excinfo, code=ErrorCode.INTERNAL_ERROR)
+        assert excinfo.value.http_status == 500
     finally:
         await router.aclose()
 
