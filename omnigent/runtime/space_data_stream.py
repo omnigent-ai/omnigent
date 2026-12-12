@@ -1,20 +1,24 @@
-"""Fan-out of space data changes to the sockets watching each space.
+"""Pull-based delivery of space data changes to the sockets watching each space.
 
-Each committed change gets the space's next sequence number on the owner, at the commit point.
-The hub keeps a ring of recent changes per space, so a socket that joins a snapshot taken
-earlier can catch up on what it missed.
+Each space on the owner has a log of its committed changes. A commit gets the space's next
+sequence number in the committing thread, then appends to the log on the event loop and wakes the
+space's waiters. Committing does no per-socket work and never copies the set of subscribers.
 
-Loop ownership: subscribing, unsubscribing, the ring, and all fan-out run on the event loop, so
-subscriber state needs no lock. Threads reach the loop through ``call_soon_threadsafe``. Only
-sequence assignment, which happens in the committing thread, takes a lock, and the loop never does.
+Each socket pulls. Its sender holds a cursor ``(log, seq)`` and reads the entries after it,
+filtered to its subscribed collections and to its user's viewer-scope entries. A socket that
+falls behind what the log still retains, or whose log was evicted, asks for a fresh snapshot.
 
-Fan-out is chunked, yielding the loop between chunks. A socket whose queue overflows is told to
-take a fresh snapshot; if it overflows again before that, it is closed.
+A log carries an incarnation: a random id chosen when the log is created. Eviction drops a log, and
+the next log for the space is a new incarnation, so a cursor from before never reads as a gap.
+
+Threads take ``_lock`` only to assign sequence numbers and to create, evict or close logs. The
+event loop never takes it: it appends entries and wakes waiters, and it reads only what it holds.
 """
 
 from __future__ import annotations
 
 import asyncio
+import secrets
 import threading
 from collections import OrderedDict, deque
 from dataclasses import dataclass, field
@@ -23,11 +27,11 @@ from typing import Any, Final
 __all__ = [
     "CLOSE_MOVED",
     "CLOSE_TOO_MANY",
-    "FANOUT_CHUNK",
-    "MAX_QUEUED_EVENTS",
-    "MAX_RING_SPACES",
+    "MAX_LOGGED_SPACES",
     "MAX_SUBSCRIPTIONS_PER_VIEWER",
     "RING_SIZE",
+    "Cursor",
+    "SpaceLog",
     "SpaceUpdateHub",
     "Subscriber",
 ]
@@ -37,78 +41,170 @@ __all__ = [
 CLOSE_MOVED: Final = 4409
 CLOSE_TOO_MANY: Final = 4429
 MAX_SUBSCRIPTIONS_PER_VIEWER: Final = 64
-MAX_QUEUED_EVENTS: Final = 1024
-# Recent changes kept per space for catch-up. A joiner older than these gets its own snapshot.
+# Entries a log retains. A cursor that falls further behind than this is resynced.
 RING_SIZE: Final = 1024
-# Spaces that keep a ring at once. Each ring holds up to RING_SIZE changes.
-MAX_RING_SPACES: Final = 256
-# Sockets served per loop turn when fanning a change out.
-FANOUT_CHUNK: Final = 64
+# Spaces (and viewer logs) that keep a log at once.
+MAX_LOGGED_SPACES: Final = 256
+
+
+@dataclass(eq=False)
+class SpaceLog:
+    """One space's log, or one viewer's slice of it (see the module docstring)."""
+
+    incarnation: str
+    # The last sequence number handed out (thread side, under the hub lock).
+    counter: int = 0
+    # The last sequence number appended (loop side).
+    head: int = 0
+    # Entries at or below this sequence are no longer retained.
+    dropped_through: int = 0
+    entries: deque[dict[str, Any]] = field(default_factory=deque)
+    arrived: asyncio.Event = field(default_factory=asyncio.Event)
+    # Set when the log is dropped; its waiters resync or close.
+    evicted: bool = False
+    closed: int | None = None
+
+
+@dataclass(frozen=True)
+class Cursor:
+    """A socket's place in a space: the space log, its viewer's log, and the sequence read."""
+
+    space: SpaceLog
+    viewer: SpaceLog
+    seq: int
 
 
 @dataclass(eq=False)
 class Subscriber:
-    """One socket's place in the hub. Its queue holds ``(kind, payload)`` pairs."""
+    """One socket's registration. Loop only, except ``notice``, which any task may wait on.
+
+    ``notice`` is set when the socket must look at ``closed`` or ``revoked``, and when a subscribe
+    arrives while the socket is waiting; the sender clears it when it looks.
+    """
 
     space_id: str
     user_id: str
-    queue: asyncio.Queue[tuple[str, Any]] = field(
-        default_factory=lambda: asyncio.Queue(maxsize=MAX_QUEUED_EVENTS)
-    )
-    # Set when the queue overflowed and a ``resync`` was queued; changes are dropped until then.
-    overflowed: bool = False
+    revoked: bool = False
+    closed: int | None = None
+    notice: asyncio.Event = field(default_factory=asyncio.Event)
 
 
 class SpaceUpdateHub:
-    """Subscribers, the per-space change ring, and fan-out (see the module docstring)."""
+    """Logs by space and viewer, subscriber registrations, and the loop-side append."""
 
     def __init__(
         self,
         *,
         max_per_viewer: int = MAX_SUBSCRIPTIONS_PER_VIEWER,
         ring_size: int = RING_SIZE,
+        max_spaces: int = MAX_LOGGED_SPACES,
     ) -> None:
         self._max_per_viewer = max_per_viewer
         self._ring_size = ring_size
+        self._max_spaces = max_spaces
         self._loop: asyncio.AbstractEventLoop | None = None
-        # Taken only by committing threads, never by the loop.
-        self._sequence_lock = threading.Lock()
-        self._sequences: dict[str, int] = {}
+        # Taken by threads only (commit, cursor, eviction, close); never by the event loop.
+        self._lock = threading.Lock()
+        self._logs: OrderedDict[str, SpaceLog] = OrderedDict()
+        self._viewer_logs: OrderedDict[tuple[str, str], SpaceLog] = OrderedDict()
+        # Loop only. Traversed on ownership loss and revocation, never on a commit.
         self._by_space: dict[str, set[Subscriber]] = {}
         self._by_user: dict[tuple[str, str], set[Subscriber]] = {}
         self._per_user: dict[str, int] = {}
-        # Rings for the most recently published spaces; a space past the cap has none, and its
-        # joiners take their own snapshot.
-        self._rings: OrderedDict[str, deque[dict[str, Any]]] = OrderedDict()
-        self._highs: dict[str, int] = {}
+        self._space_sockets: dict[str, int] = {}
 
-    # -- threads --------------------------------------------------------------------------
+    # -- threads ----------------------------------------------------------------------------
 
-    def current_seq(self, space_id: str) -> int:
-        """The space's latest sequence number. Safe from any thread."""
-        with self._sequence_lock:
-            return self._sequences.get(space_id, 0)
+    def cursor(self, space_id: str, user_id: str) -> Cursor:
+        """The cursor a snapshot for *user_id* on *space_id* reflects, creating logs as needed.
+
+        Read before the snapshot's records, so every change at or below the cursor is in them.
+        """
+        with self._lock:
+            log = self._log_locked(space_id)
+            viewer = self._viewer_log_locked(space_id, user_id)
+            return Cursor(space=log, viewer=viewer, seq=log.counter)
 
     def publish(self, space_id: str, scope: str, change: dict[str, Any], user_id: str) -> None:
-        """Assign the next sequence number to a committed change and deliver it. Any thread."""
-        with self._sequence_lock:
-            seq = self._sequences.get(space_id, 0) + 1
-            self._sequences[space_id] = seq
-        event = {
-            "seq": seq,
-            "scope": scope,
-            "user": user_id if scope == "viewer" else None,
-            **change,
-        }
-        self._to_loop(self._start_fanout, space_id, event)
+        """Assign the next sequence number to a committed change and append it. Any thread.
+
+        The append is scheduled while the lock is held, so the loop appends in sequence order.
+        """
+        with self._lock:
+            log = self._log_locked(space_id)
+            log.counter += 1
+            event = {
+                "seq": log.counter,
+                "scope": scope,
+                "user": user_id if scope == "viewer" else None,
+                "incarnation": log.incarnation,
+                **change,
+            }
+            self._to_loop(self._apply, space_id, log, event)
 
     def close_space(self, space_id: str, code: int = CLOSE_MOVED) -> None:
-        """End every socket on *space_id* with *code*. Any thread."""
-        self._to_loop(self._close_space, space_id, code)
+        """Drop the space's log and close its sockets with *code*. Any thread."""
+        with self._lock:
+            log = self._logs.pop(space_id, None)
+            if log is not None:
+                log.closed = code
+                log.evicted = True
+            # Sockets can be registered before their log exists (during authentication), so
+            # they are notified whether or not there is one.
+            self._to_loop(self._close_subscribers, space_id, code, log)
+            self._drop_viewer_logs_locked(space_id)
+
+    def evict_if_idle(self, space_id: str) -> None:
+        """Drop the space's log when no socket is on it. Runs in a worker thread."""
+        with self._lock:
+            if self._space_sockets.get(space_id, 0):
+                return
+            log = self._logs.pop(space_id, None)
+            if log is not None:
+                log.evicted = True
+                self._to_loop(self._wake, log)
+            self._drop_viewer_logs_locked(space_id)
 
     def revoke_user(self, space_id: str, user_id: str) -> None:
         """Tell a user's sockets on *space_id* that their access ended. Any thread."""
         self._to_loop(self._revoke, space_id, user_id)
+
+    # -- lock-protected helpers (hold ``_lock``) -------------------------------------------
+
+    def _log_locked(self, space_id: str) -> SpaceLog:
+        log = self._logs.get(space_id)
+        if log is None:
+            log = self._logs[space_id] = SpaceLog(
+                incarnation=secrets.token_hex(8),
+                arrived=asyncio.Event(),
+            )
+            while len(self._logs) > self._max_spaces:
+                evicted_space, evicted = self._logs.popitem(last=False)
+                evicted.evicted = True
+                self._to_loop(self._wake, evicted)
+                self._drop_viewer_logs_locked(evicted_space)
+        else:
+            self._logs.move_to_end(space_id)
+        return log
+
+    def _viewer_log_locked(self, space_id: str, user_id: str) -> SpaceLog:
+        key = (space_id, user_id)
+        log = self._viewer_logs.get(key)
+        if log is None:
+            log = self._viewer_logs[key] = SpaceLog(
+                incarnation=secrets.token_hex(8), arrived=asyncio.Event()
+            )
+            while len(self._viewer_logs) > self._max_spaces:
+                _key, evicted = self._viewer_logs.popitem(last=False)
+                evicted.evicted = True
+                self._to_loop(self._wake, evicted)
+        return log
+
+    def _drop_viewer_logs_locked(self, space_id: str) -> None:
+        for key in [key for key in self._viewer_logs if key[0] == space_id]:
+            evicted = self._viewer_logs.pop(key)
+            evicted.evicted = True
+            self._to_loop(self._wake, evicted)
 
     def _to_loop(self, function: Any, *arguments: Any) -> None:
         loop = self._loop
@@ -117,30 +213,30 @@ class SpaceUpdateHub:
         try:
             loop.call_soon_threadsafe(function, *arguments)
         except RuntimeError:
-            # The loop closed; its sockets are gone and unsubscribed themselves.
+            # The loop closed; its sockets are gone.
             return
 
     # -- the loop -------------------------------------------------------------------------
 
     def subscribe(self, space_id: str, user_id: str) -> Subscriber | None:
-        """Register a socket for *space_id*; ``None`` when the user is at their cap. Loop only."""
+        """Register a socket; ``None`` when the user is at their cap. Loop only."""
         self._loop = asyncio.get_running_loop()
         if self._per_user.get(user_id, 0) >= self._max_per_viewer:
             return None
         subscriber = Subscriber(space_id, user_id)
         self._by_space.setdefault(space_id, set()).add(subscriber)
         self._by_user.setdefault((space_id, user_id), set()).add(subscriber)
+        self._space_sockets[space_id] = self._space_sockets.get(space_id, 0) + 1
         self._per_user[user_id] = self._per_user.get(user_id, 0) + 1
         return subscriber
 
-    def unsubscribe(self, subscriber: Subscriber) -> None:
-        """Remove a socket. Loop only."""
+    def unsubscribe(self, subscriber: Subscriber) -> bool:
+        """Remove a socket. Returns whether its space now has no sockets. Loop only."""
         spaces = self._by_space.get(subscriber.space_id)
-        if spaces is None or subscriber not in spaces:
-            return
-        spaces.discard(subscriber)
-        if not spaces:
-            del self._by_space[subscriber.space_id]
+        if spaces is not None:
+            spaces.discard(subscriber)
+            if not spaces:
+                del self._by_space[subscriber.space_id]
         key = (subscriber.space_id, subscriber.user_id)
         users = self._by_user.get(key)
         if users is not None:
@@ -152,71 +248,42 @@ class SpaceUpdateHub:
             self._per_user[subscriber.user_id] = remaining
         else:
             self._per_user.pop(subscriber.user_id, None)
+        left = self._space_sockets.get(subscriber.space_id, 0) - 1
+        if left > 0:
+            self._space_sockets[subscriber.space_id] = left
+            return False
+        self._space_sockets.pop(subscriber.space_id, None)
+        return True
 
-    def replay_since(self, space_id: str, user_id: str, seq: int) -> list[dict[str, Any]] | None:
-        """The changes a user may see with a sequence above *seq*, or ``None`` when the ring no
-        longer reaches back to *seq*. Loop only."""
-        if self._highs.get(space_id, 0) <= seq:
-            return []
-        ring = self._rings.get(space_id)
-        if not ring or min(event["seq"] for event in ring) > seq + 1:
-            return None
-        return [
-            event
-            for event in ring
-            if event["seq"] > seq and (event["scope"] == "shared" or event["user"] == user_id)
-        ]
-
-    def _start_fanout(self, space_id: str, event: dict[str, Any]) -> None:
-        ring = self._rings.get(space_id)
-        if ring is None:
-            ring = self._rings[space_id] = deque(maxlen=self._ring_size)
-            if len(self._rings) > MAX_RING_SPACES:
-                evicted, _ring = self._rings.popitem(last=False)
-                self._highs.pop(evicted, None)
-        else:
-            self._rings.move_to_end(space_id)
-        ring.append(event)
-        self._highs[space_id] = max(self._highs.get(space_id, 0), event["seq"])
+    def _apply(self, space_id: str, log: SpaceLog, event: dict[str, Any]) -> None:
+        """Append a committed change to its log and wake the space's waiters. Loop only."""
+        seq = event["seq"]
         if event["scope"] == "shared":
-            targets = list(self._by_space.get(space_id, ()))
+            target: SpaceLog | None = log
         else:
-            targets = list(self._by_user.get((space_id, event["user"]), ()))
-        self._schedule(self._fan_out(targets, ("change", event)))
+            target = self._viewer_logs.get((space_id, event["user"]))
+        if target is not None and not target.evicted:
+            target.entries.append(event)
+            if len(target.entries) > self._ring_size:
+                dropped = target.entries.popleft()
+                target.dropped_through = max(target.dropped_through, dropped["seq"])
+        log.head = seq
+        self._wake(log)
 
-    async def _fan_out(self, targets: list[Subscriber], event: tuple[str, Any]) -> None:
-        for start in range(0, len(targets), FANOUT_CHUNK):
-            for subscriber in targets[start : start + FANOUT_CHUNK]:
-                _offer(subscriber, event)
-            await asyncio.sleep(0)
+    def _wake(self, log: SpaceLog) -> None:
+        """Wake everyone waiting on *log*: a fresh event replaces the one that was set."""
+        arrived = log.arrived
+        log.arrived = asyncio.Event()
+        arrived.set()
 
-    def _close_space(self, space_id: str, code: int) -> None:
-        self._schedule(self._fan_out(list(self._by_space.get(space_id, ())), ("close", code)))
+    def _close_subscribers(self, space_id: str, code: int, log: SpaceLog | None) -> None:
+        for subscriber in tuple(self._by_space.get(space_id, ())):
+            subscriber.closed = code
+            subscriber.notice.set()
+        if log is not None:
+            self._wake(log)
 
     def _revoke(self, space_id: str, user_id: str) -> None:
-        targets = list(self._by_user.get((space_id, user_id), ()))
-        self._schedule(self._fan_out(targets, ("revoked", None)))
-
-    def _schedule(self, coroutine: Any) -> None:
-        assert self._loop is not None
-        self._loop.create_task(coroutine)
-
-
-def _offer(subscriber: Subscriber, event: tuple[str, Any]) -> None:
-    """Queue an event for a socket. A full queue asks the socket for a fresh snapshot."""
-    kind = event[0]
-    if subscriber.overflowed and kind == "change":
-        return
-    try:
-        subscriber.queue.put_nowait(event)
-    except asyncio.QueueFull:
-        if kind != "change":
-            # A close or revocation must get through: drop what is queued to make room.
-            while not subscriber.queue.empty():
-                subscriber.queue.get_nowait()
-            subscriber.queue.put_nowait(event)
-            return
-        subscriber.overflowed = True
-        while not subscriber.queue.empty():
-            subscriber.queue.get_nowait()
-        subscriber.queue.put_nowait(("overflow", None))
+        for subscriber in tuple(self._by_user.get((space_id, user_id), ())):
+            subscriber.revoked = True
+            subscriber.notice.set()
