@@ -6,7 +6,7 @@ import { describe, expect, it } from "vitest";
 import storybookConfig from "../../.storybook/main";
 import { shikiManualChunk } from "../../vite.shiki";
 
-// The shiki chunk loads with the app, so an app module it captured would load with it too.
+// An app module the shiki chunk captured would load with Shiki instead of with its own code.
 const appModules = Object.keys(import.meta.glob("/src/**/*.{ts,tsx}"));
 
 describe("shikiManualChunk", () => {
@@ -22,9 +22,12 @@ describe("shikiManualChunk", () => {
     );
   });
 
-  it("leaves language grammars to their own lazy chunks", () => {
+  it("leaves language grammars and themes to their own lazy chunks", () => {
     expect(
       shikiManualChunk("/repo/web/node_modules/@shikijs/langs/dist/python.mjs"),
+    ).toBeUndefined();
+    expect(
+      shikiManualChunk("/repo/web/node_modules/@shikijs/themes/dist/github-dark.mjs"),
     ).toBeUndefined();
   });
 
