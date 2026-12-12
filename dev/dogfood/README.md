@@ -98,8 +98,10 @@ command finishes. Each update:
    included), it puts `current` and `previous` back and restarts the old release.
    If that restart fails too, `status` shows `rollback failed`: the host may be down.
    Ctrl-C or stopping the update's unit (`systemctl --user stop`, or logging out
-   without linger) mid-switch rolls back too, links and host, and `status` shows
-   `interrupted; rolled back`.
+   without linger) mid-switch rolls back too, links and host. `status` shows
+   `interrupted; rolling back` while it runs and `interrupted; rolled back` after.
+   A stop during the drain ends the update at once with nothing changed. The unit
+   gives a rollback `OMNIGENT_DOGFOOD_HEALTH_TIMEOUT` + 120 s before systemd kills it.
 6. Deletes releases beyond `OMNIGENT_DOGFOOD_KEEP`, never `current` or `previous`.
    It deletes only the `releases/<sha12>` directories it built, nothing else there.
 

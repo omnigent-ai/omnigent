@@ -147,6 +147,10 @@ def test_detached_update_passes_only_allowlisted_names_and_never_writes_tokens(
     assert env["MULTILINE"] == "first\nsecond" and "--setenv=MULTILINE" in argv
     assert not any("tok-secret" in part for part in argv)
     assert argv[-2:] == ["update", "--foreground"]
+    # A stop's SIGTERM ends the drain at once, but the rollback it starts needs the host's
+    # own stop (systemd's default 90 s) and the health wait before systemd may SIGKILL it.
+    (stop_timeout,) = [a for a in argv if a.startswith("--property=TimeoutStopSec=")]
+    assert int(stop_timeout.split("=")[-1]) >= config.health_timeout + 90
     unit_names = {next(a for a in args if a.startswith("--unit=")) for args in (argv, second_argv)}
     assert len(unit_names) == 2
     for path in tmp_path.rglob("*"):
@@ -420,9 +424,14 @@ def test_an_interrupt_after_the_restart_puts_the_old_release_back(system, tmp_pa
     install(system, tmp_path, "z")
     install(system, tmp_path, "a")
 
+    seen_during_rollback: list[str] = []
+
+    def record_state() -> None:
+        seen_during_rollback.append(dogfood.read_state(system.config)["last_update"]["result"])
+
     def interrupt_once_the_new_host_runs() -> None:
         if system.host_release == "b" * 12:
-            system.on_status = None
+            system.on_status = record_state
             raise KeyboardInterrupt
 
     system.on_status = interrupt_once_the_new_host_runs
@@ -434,6 +443,8 @@ def test_an_interrupt_after_the_restart_puts_the_old_release_back(system, tmp_pa
     assert system.host_release == "a" * 12
     result = dogfood.read_state(system.config)["last_update"]["result"]
     assert result == "interrupted; rolled back"
+    # If the rollback itself is killed, status still says what was going on.
+    assert seen_during_rollback and set(seen_during_rollback) == {"interrupted; rolling back"}
 
 
 def test_failed_build_leaves_the_running_release_alone(system, tmp_path) -> None:
@@ -680,6 +691,9 @@ def test_a_stop_signal_mid_switch_puts_both_links_back(system, tmp_path, monkeyp
 
     assert stopped.value.code == 128 + signal.SIGTERM
     assert links(system.config) == ("a", "z")
+    # systemd repeats SIGTERM to the whole unit; the rollback it started still finishes.
+    assert system.host_release == "a" * 12
+    assert dogfood.read_state(system.config)["setup"]["result"] == "interrupted; rolled back"
     assert signal.getsignal(signal.SIGTERM) is handler
 
 
@@ -772,3 +786,21 @@ def test_a_server_other_than_the_saved_one_is_refused(system, tmp_path, monkeypa
     assert system.commands == []
     saved = dogfood.read_env_file(system.config.home / "config.env")
     assert saved["OMNIGENT_DOGFOOD_SERVER"] == system.config.server
+
+
+def test_a_stop_signal_during_the_drain_ends_the_update_at_once(system, tmp_path, monkeypatch):
+    install(system, tmp_path, "a")
+    use_environ(monkeypatch, system, tmp_path)
+    system.latest = "b" * 40
+    system.running_sessions.append({"id": "s1", "status": "running"})
+    pid = system.host_pid
+    system.commands.clear()
+    system.on_status = lambda: os.kill(os.getpid(), signal.SIGTERM)
+
+    with pytest.raises(SystemExit):
+        dogfood.main(["update", "--foreground"])
+
+    assert links(system.config) == ("a", None)
+    assert system.host_pid == pid and not system.ran("restart")
+    result = dogfood.read_state(system.config)["last_update"]["result"]
+    assert result == "interrupted; links unchanged"

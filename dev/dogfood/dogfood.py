@@ -26,7 +26,7 @@ import signal
 import subprocess
 import sys
 import time
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TextIO
@@ -78,6 +78,9 @@ DETACH_ENV_NAMES = frozenset(
     }
 )
 DETACH_ENV_PREFIXES = ("XDG_", "LC_", "OMNIGENT_DOGFOOD_")
+# Time a rollback needs for the host's own stop (systemd's default 90 s) and start, on top
+# of the health wait, before systemd may SIGKILL the updater.
+ROLLBACK_RESTART_ALLOWANCE_S = 120
 
 
 class DogfoodError(RuntimeError):
@@ -661,9 +664,11 @@ def switch_to(
     environ: Mapping[str, str],
     *,
     regenerate: bool = False,
+    on_interrupt: Callable[[], None] = lambda: None,
 ) -> tuple[bool, str | None]:
     """Make *release* current; on any failure put both links back and restart the old one.
 
+    :param on_interrupt: Called before the rollback an interrupt starts.
     :returns: ``(healthy, outcome)``, where *outcome* is ``None`` on success, else
         ``"failed"`` (nothing to go back to), ``"rolled back"`` or ``"rollback failed"``.
     """
@@ -695,7 +700,10 @@ def switch_to(
     except BaseException as exc:
         # Ctrl-C or a stop signal: put back the old release's links and its running host.
         runner.say("interrupted")
-        outcome = roll_back(old_current) if old_current and can_roll_back else "no rollback"
+        outcome = "no rollback"
+        if old_current and can_roll_back:
+            on_interrupt()
+            outcome = roll_back(old_current)
         exc.dogfood_outcome = outcome  # type: ignore[attr-defined]
         raise
     if old_current is None or not can_roll_back:
@@ -704,10 +712,22 @@ def switch_to(
 
 
 @contextlib.contextmanager
-def record_interruption(config: Config, key: str) -> Iterator[None]:
-    """Leave a final result in ``state.json`` when Ctrl-C or a stop signal ends a run."""
+def record_interruption(config: Config, key: str) -> Iterator[Callable[[], None]]:
+    """Leave a final result in ``state.json`` when Ctrl-C or a stop signal ends a run.
+
+    Yields the callback to run before an interrupt's rollback starts.
+    """
+
+    def rolling_back() -> None:
+        # If the rollback is killed too, status still says what was going on.
+        write_state(config, **{key: {"since": now_iso(), "result": "interrupted; rolling back"}})
+        # systemd sends SIGTERM to the whole unit again; finish the rollback it started.
+        # The unit's TimeoutStopSec bounds it.
+        if signal.getsignal(signal.SIGTERM) is raise_on_sigterm:
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+
     try:
-        yield
+        yield rolling_back
     except (KeyboardInterrupt, SystemExit) as exc:
         outcome = getattr(exc, "dogfood_outcome", "links unchanged")
         write_state(config, **{key: {"finished": now_iso(), "result": f"interrupted; {outcome}"}})
@@ -715,7 +735,7 @@ def record_interruption(config: Config, key: str) -> Iterator[None]:
 
 
 def do_update(config: Config, runner: Runner, environ: Mapping[str, str], *, force: bool) -> int:
-    with update_lock(config), record_interruption(config, "last_update"):
+    with update_lock(config), record_interruption(config, "last_update") as rolling_back:
         write_state(config, last_update={"started": now_iso(), "result": "running"})
         try:
             sha = fetch(config, runner)
@@ -729,7 +749,9 @@ def do_update(config: Config, runner: Runner, environ: Mapping[str, str], *, for
             require_own_host(config, environ)
             release = build_release(config, sha, runner, environ)
             timed_out = drain(config, runner, environ)
-            healthy, outcome = switch_to(config, release, runner, environ)
+            healthy, outcome = switch_to(
+                config, release, runner, environ, on_interrupt=rolling_back
+            )
         except SWITCH_ERRORS as exc:
             runner.say(f"update failed: {exc}")
             write_state(config, last_update={"finished": now_iso(), "result": f"failed: {exc}"})
@@ -759,12 +781,12 @@ def require_own_host(config: Config, environ: Mapping[str, str]) -> None:
 
 
 def do_rollback(config: Config, runner: Runner, environ: Mapping[str, str]) -> int:
-    with update_lock(config), record_interruption(config, "last_rollback"):
+    with update_lock(config), record_interruption(config, "last_rollback") as rolling_back:
         require_own_host(config, environ)
         target = resolve_link(config.previous)
         if target is None or not target.exists():
             raise DogfoodError("There is no previous release to roll back to.")
-        healthy, outcome = switch_to(config, target, runner, environ)
+        healthy, outcome = switch_to(config, target, runner, environ, on_interrupt=rolling_back)
         current = resolve_link(config.current)
         write_state(
             config,
@@ -905,14 +927,16 @@ def do_setup(config: Config, runner: Runner, environ: Mapping[str, str]) -> int:
     setup_preflight(config, environ)
     write_env_file(config.home / "config.env", saved_settings(config, environ))
     install_self(config)
-    with update_lock(config), record_interruption(config, "setup"):
+    with update_lock(config), record_interruption(config, "setup") as rolling_back:
         sha = fetch(config, runner)
         release = build_release(config, sha, runner, environ)
         refuse_foreign_daemon(config, runner, environ, release)
         host = existing_host(config, environ)
         if host is not None and host.ours:
             drain(config, runner, environ, release)
-        healthy, _ = switch_to(config, release, runner, environ, regenerate=True)
+        healthy, _ = switch_to(
+            config, release, runner, environ, regenerate=True, on_interrupt=rolling_back
+        )
         current = resolve_link(config.current)
         write_state(
             config,
@@ -945,12 +969,14 @@ def detach_environment(config: Config, environ: Mapping[str, str]) -> dict[str, 
 
 
 def detach_command(
-    script: Path, unit: str, names: Sequence[str], args: Sequence[str]
+    script: Path, unit: str, names: Sequence[str], args: Sequence[str], stop_timeout: int
 ) -> list[str]:
     """Build the transient unit that runs an update outside the host's cgroup.
 
     ``--setenv=NAME`` copies each value from systemd-run's own environment, so values
     never appear on a command line or in a file.
+
+    :param stop_timeout: Seconds a stop waits for the rollback its SIGTERM starts.
     """
     return [
         "systemd-run",
@@ -958,12 +984,18 @@ def detach_command(
         f"--unit={unit}",
         "--collect",
         "--quiet",
+        f"--property=TimeoutStopSec={stop_timeout}",
         *(f"--setenv={name}" for name in sorted(names)),
         sys.executable,
         str(script),
         *args,
         "--foreground",
     ]
+
+
+def rollback_stop_timeout(config: Config) -> int:
+    """A stop's SIGTERM ends a drain at once; only the rollback it starts needs time."""
+    return int(config.health_timeout) + ROLLBACK_RESTART_ALLOWANCE_S
 
 
 def detach(config: Config, environ: Mapping[str, str], args: Sequence[str]) -> int:
@@ -975,7 +1007,7 @@ def detach(config: Config, environ: Mapping[str, str], args: Sequence[str]) -> i
     env = {**detach_environment(config, environ), "OMNIGENT_DOGFOOD_LOG": str(log_path)}
     unit = f"{UPDATE_UNIT_PREFIX}-{run_id}"
     started = subprocess.run(
-        detach_command(script, unit, list(env), args),
+        detach_command(script, unit, list(env), args, rollback_stop_timeout(config)),
         env=env,
         capture_output=True,
         text=True,
@@ -1077,17 +1109,17 @@ class _Tee:
         return self.streams[0].fileno()
 
 
+def raise_on_sigterm(signum: int, _frame: object) -> None:
+    raise SystemExit(128 + signum)
+
+
 @contextlib.contextmanager
 def exit_on_sigterm() -> Iterator[None]:
     """Turn SIGTERM (``systemctl --user stop``, a logout) into SystemExit.
 
     A switch then undoes itself instead of dying with the links flipped.
     """
-
-    def stop(signum: int, _frame: object) -> None:
-        raise SystemExit(128 + signum)
-
-    previous = signal.signal(signal.SIGTERM, stop)
+    previous = signal.signal(signal.SIGTERM, raise_on_sigterm)
     try:
         yield
     finally:
