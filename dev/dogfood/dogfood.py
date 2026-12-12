@@ -293,6 +293,21 @@ def host_enable_environment(config: Config, environ: Mapping[str, str]) -> dict[
     return env
 
 
+def status_environment(config: Config, environ: Mapping[str, str]) -> dict[str, str]:
+    """Look for the installed host where it registered, not where this caller would."""
+    env = host_enable_environment(config, environ)
+    try:
+        installed = unit_environment(host_service_path(environ).read_bytes())
+    except OSError:
+        return env  # no unit yet: the caller's context, which `host enable` will use
+    for name in DISCOVERY_ENV_NAMES:
+        if name in installed:
+            env[name] = installed[name]
+        else:
+            env.pop(name, None)
+    return env
+
+
 # --- existing host service ------------------------------------------------------------
 
 
@@ -310,6 +325,30 @@ class ExistingHost:
 def host_service_path(environ: Mapping[str, str]) -> Path:
     config_home = Path(environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
     return config_home / "systemd" / "user" / HOST_SYSTEMD_UNIT
+
+
+# Where a host keeps its daemon registry and config; its unit records both.
+DISCOVERY_ENV_NAMES = ("OMNIGENT_DATA_DIR", "OMNIGENT_CONFIG_HOME")
+UNIT_ESCAPE = re.compile(r"\\(.)|%%")
+
+
+def unit_environment(content: bytes) -> dict[str, str]:
+    """The ``Environment=`` values a host unit sets, unquoted as `host enable` quoted them."""
+
+    def unescape(match: re.Match[str]) -> str:
+        escaped = match.group(1)
+        if escaped is None:
+            return "%"
+        return "\n" if escaped == "n" else escaped
+
+    values: dict[str, str] = {}
+    for line in content.decode(errors="replace").splitlines():
+        if line.startswith('Environment="') and line.endswith('"'):
+            text = UNIT_ESCAPE.sub(unescape, line.removeprefix('Environment="')[:-1])
+            name, sep, value = text.partition("=")
+            if sep:
+                values[name] = value
+    return values
 
 
 def service_command(content: bytes) -> tuple[str, ...]:
@@ -657,7 +696,7 @@ def host_status(
     args = ("host", "status", "--json", "--sessions", "--server", config.server)
     result = runner.run(
         omnigent_command(config, *args, release=release),
-        env=host_enable_environment(config, environ),
+        env=status_environment(config, environ),
         check=False,
         capture=True,
         timeout=timeout,

@@ -245,6 +245,8 @@ class FakeSystem:
         self.events: list[tuple[str, str | None]] = []
         # Releases whose host survives `systemctl stop`, which then fails.
         self.stop_fails: set[str] = set()
+        # The daemon registry the host registered in; `host status` elsewhere can't see it.
+        self.host_data_dir: str | None = None
         # Seconds a command takes on the clock; past its timeout it is killed instead.
         self.duration: Callable[[list[str]], float] | None = None
 
@@ -263,9 +265,9 @@ class FakeSystem:
         current = dogfood.resolve_link(self.config.current)
         return current.name if current else None
 
-    def daemons(self, argv: list[str]) -> list[dict[str, object]]:
+    def daemons(self, argv: list[str], env: dict[str, str]) -> list[dict[str, object]]:
         found = []
-        if self.host_pid is not None:
+        if self.host_pid is not None and env.get("OMNIGENT_DATA_DIR") == self.host_data_dir:
             # The release the host process runs, not whatever `current` names now.
             healthy = self.host_release not in self.broken
             found.append(
@@ -290,7 +292,7 @@ class FakeSystem:
             failure = self.status_failure(self.status_calls) if self.status_failure else None
             if failure == "exit":
                 return 1, ""
-            daemons = self.daemons(args)
+            daemons = self.daemons(args, env)
             if failure == "error":
                 # What the CLI reports when it can't list the host's sessions, e.g. auth.
                 for daemon in daemons:
@@ -316,6 +318,7 @@ class FakeSystem:
             )
             self.host_pid = self.service_pid = self.new_pid()
             self.host_release = self.running_release()
+            self.host_data_dir = env.get("OMNIGENT_DATA_DIR")
             self.events.append(("enable", self.host_release))
             return 0, ""
         if args[:2] == ["host", "disable"]:
@@ -450,7 +453,10 @@ def test_update_moves_both_links_and_restarts_the_installed_unit(system, tmp_pat
         OMNIGENT_DISABLE_KEYRING="1",
         OMNIGENT_RUNNER_ENV_PASSTHROUGH="ANTHROPIC_CUSTOM_HEADERS",
         ANTHROPIC_CUSTOM_HEADERS=headers,
+        # Set for setup only: the host registers there, and the update must look there.
+        OMNIGENT_DATA_DIR=str(tmp_path / "data 100%"),
     )
+    system.running_sessions.append({"id": "s1", "status": "running"})
     installed = system.unit.read_bytes()
     # A multiline value forwarded to the host reaches its unit, escaped by the CLI's own code.
     escaped = 'Environment="ANTHROPIC_CUSTOM_HEADERS=x-coding-agent-mode: true\\nx-coding-agent:'
@@ -467,7 +473,9 @@ def test_update_moves_both_links_and_restarts_the_installed_unit(system, tmp_pat
     # A detached update sees only an allowlisted environment, so it must not rewrite the unit.
     assert system.unit.read_bytes() == installed
     assert b"OMNIGENT_DISABLE_KEYRING=1" in installed
-    assert dogfood.read_state(system.config)["last_update"]["result"] == "ok"
+    last_update = dogfood.read_state(system.config)["last_update"]
+    # The drain saw the running turn, and the health check saw the new host.
+    assert (last_update["result"], last_update["drain_timed_out"]) == ("ok", True)
 
 
 def test_a_rollback_leaves_the_links_while_the_failed_release_still_runs(system, tmp_path):
