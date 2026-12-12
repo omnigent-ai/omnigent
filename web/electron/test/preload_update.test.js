@@ -130,6 +130,18 @@ describe("floating panel launch notes", () => {
       [{ sessionId: "conv_1", stableId: "a".repeat(32) }],
     );
   });
+
+  it("sends the shell a launch's settlement with its posted content and pending id", () => {
+    const h = loadPreload();
+    const posted = { content: [{ type: "input_text", text: "x" }], pendingId: "pending_1" };
+    h.desktop.floatingComposer.settleLaunchNote("conv_1", "a".repeat(32), posted);
+    assert.deepEqual(
+      h.sends
+        .filter((send) => send.channel === "omnigent:floating-composer:launch-note-settle")
+        .map((send) => ({ ...send.args })),
+      [{ sessionId: "conv_1", stableId: "a".repeat(32), posted }],
+    );
+  });
 });
 
 describe("macOS fullscreen titlebar bridge", () => {

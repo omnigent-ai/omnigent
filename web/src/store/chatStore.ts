@@ -719,7 +719,7 @@ export interface PendingUserMessage {
   origin?: string;
   /** Client submission identity, available before the POST response. */
   stableId?: string;
-  /** The floating panel posts this message itself; this window only shows it until the copy lands. */
+  /** A floating launch's note: the panel posts this message, and this window holds the bubble until it reports the post. */
   sentByPanel?: boolean;
   content: MessageContentBlock[];
   /** Unsent draft awaiting session/model readiness, including unuploaded files. */
@@ -2635,6 +2635,76 @@ export function returnPendingInitialPrompt(
 }
 
 /**
+ * The state a bubble takes just before its POST: its content becomes the server's blocks, and a held
+ * first message hands over to the runner, so the send latch takes over the hold. A send and a
+ * floating launch's note settle a bubble through this same step.
+ */
+function beginBubblePost(
+  sessionId: string,
+  tempId: string,
+  post: { content: PendingUserMessage["content"] | null; heldFirst: boolean },
+): void {
+  const content = post.content;
+  if (content !== null) {
+    setterFor(sessionId)((s) => ({
+      pendingUserMessages: s.pendingUserMessages.map((p) =>
+        p.tempId === tempId ? { ...p, content } : p,
+      ),
+    }));
+  }
+  if (post.heldFirst) {
+    // From this point Interrupt belongs to the runner, not the local draft.
+    setterFor(sessionId)((s) => ({
+      pendingUserMessages: s.pendingUserMessages.map((p) =>
+        p.tempId === tempId ? { ...p, initialDraft: undefined } : p,
+      ),
+      status: "streaming",
+      sendLatchedAt: Date.now(),
+      sendLatchSeenRunning: null,
+    }));
+  }
+}
+
+/**
+ * The state a bubble takes once its POST is accepted: the server can now account for the message,
+ * and its consumed event ends the bubble. A command whose receipt beat the reply is already in the
+ * transcript, so its bubble goes at once.
+ */
+function acceptBubblePost(sessionId: string, tempId: string, pendingId: string | undefined): void {
+  setterFor(sessionId)((s) => ({
+    pendingUserMessages:
+      pendingId && s.settledCommandIds.includes(pendingId)
+        ? s.pendingUserMessages.filter((p) => p.tempId !== tempId)
+        : s.pendingUserMessages.map((p) =>
+            p.tempId === tempId ? { ...p, posted: true, ...(pendingId ? { pendingId } : {}) } : p,
+          ),
+    settledShellInputs: s.settledShellInputs.map((entry) =>
+      entry.tempId === tempId && pendingId ? { ...entry, pendingId } : entry,
+    ),
+  }));
+}
+
+/**
+ * The floating panel posted a launch note's message: its bubble becomes the window's own posted
+ * send, so the consumed event that ends a send ends it too.
+ */
+export function settleLaunchNote(
+  sessionId: string,
+  stableId: string,
+  posted: { content: PendingUserMessage["content"]; pendingId?: string },
+): void {
+  const bubble = setterForState(sessionId)?.pendingUserMessages.find(
+    (p) => p.sentByPanel && p.stableId === stableId,
+  );
+  if (bubble === undefined) return;
+  beginBubblePost(sessionId, bubble.tempId, {
+    content: posted.content,
+    heldFirst: bubble.initialDraft !== undefined,
+  });
+  acceptBubblePost(sessionId, bubble.tempId, posted.pendingId);
+}
+
+/**
  * Show a floating-panel launch's message on its session while the panel posts it. The bubble holds
  * Working until the message's committed copy lands, or the panel withdraws it. Nothing here sends it.
  */
@@ -3614,26 +3684,11 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       // upload can outlive a switch away, and leaving the bubble on
       // `pending:<filename>` ids means the consumed fallback commits those
       // placeholders as if they were real attachments.
-      if (fileBlocks.length > 0) {
-        setterFor(sessionId)((s) => ({
-          pendingUserMessages: s.pendingUserMessages.map((p) =>
-            p.tempId === tempId ? { ...p, content: serverContent } : p,
-          ),
-        }));
-      }
-
-      if (initialDraft) {
-        // From this point Interrupt belongs to the runner, not the local draft.
-        setterFor(sessionId)((s) => ({
-          pendingUserMessages: s.pendingUserMessages.map((p) =>
-            p.tempId === tempId ? { ...p, initialDraft: undefined } : p,
-          ),
-          status: "streaming",
-          sendLatchedAt: Date.now(),
-          sendLatchSeenRunning: null,
-        }));
-        initialDispatched = true;
-      }
+      beginBubblePost(sessionId, tempId, {
+        content: fileBlocks.length > 0 ? serverContent : null,
+        heldFirst: Boolean(initialDraft),
+      });
+      if (initialDraft) initialDispatched = true;
       // The fence: no await since the cancel check above, so Cancel can't race the POST.
       endProgress();
       // Only a message that is going to the server publishes its uploads for reuse.
@@ -3694,26 +3749,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         // what releases this conversation's entry for eviction, since the
         // server can now replay it. The bubble keeps rendering until its
         // consumed event pops it.
-        setterFor(sessionId)((s) => ({
-          // A command whose receipt beat this reply is already in the transcript.
-          pendingUserMessages:
-            postResult.pendingId && s.settledCommandIds.includes(postResult.pendingId)
-              ? s.pendingUserMessages.filter((p) => p.tempId !== tempId)
-              : s.pendingUserMessages.map((p) =>
-                  p.tempId === tempId
-                    ? {
-                        ...p,
-                        posted: true,
-                        ...(postResult.pendingId ? { pendingId: postResult.pendingId } : {}),
-                      }
-                    : p,
-                ),
-          settledShellInputs: s.settledShellInputs.map((entry) =>
-            entry.tempId === tempId && postResult.pendingId
-              ? { ...entry, pendingId: postResult.pendingId }
-              : entry,
-          ),
-        }));
+        acceptBubblePost(sessionId, tempId, postResult.pendingId);
       }
       // Note: native-terminal messages return a `pending_id`, but the
       // optimistic bubble deliberately keeps its client temp id as its
@@ -4256,9 +4292,16 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     const state = get();
     const sessionId = state.conversationId;
     if (!sessionId) return;
-    const initialDraft = state.pendingUserMessages.find(
-      (p) => p.initialDraft && !p.sentByPanel,
-    )?.initialDraft;
+    // A held launch note is the panel's to post: Stop clears it, and nothing is restored.
+    if (state.pendingUserMessages.some((p) => p.initialDraft && p.sentByPanel)) {
+      setActive({
+        pendingUserMessages: state.pendingUserMessages.filter(
+          (p) => !(p.initialDraft && p.sentByPanel),
+        ),
+      });
+      return;
+    }
+    const initialDraft = state.pendingUserMessages.find((p) => p.initialDraft)?.initialDraft;
     if (initialDraft) {
       const draft = getSessionDraft(sessionId) ?? initialDraft;
       setSessionDraft(sessionId, draft);
@@ -5823,32 +5866,6 @@ function scheduleEntryFlush(id: string): void {
   });
 }
 conversationRegistry.subscribe(scheduleEntryFlush);
-// A launch note leaves once the committed copy of its message lands in the session: under the
-// note's stable id on a web session, or by its text on a harness that keeps its own item ids.
-conversationRegistry.subscribe((id) => {
-  const entry = conversationRegistry.peek(id);
-  const state = entry?.getState();
-  if (entry === undefined || state === undefined) return;
-  if (!state.pendingUserMessages.some((p) => p.sentByPanel)) return;
-  const pendingUserMessages = state.pendingUserMessages.filter(
-    (p) => !(p.sentByPanel && hasCommittedCopy(state.blocks, p)),
-  );
-  if (pendingUserMessages.length !== state.pendingUserMessages.length) {
-    entry.setState({ pendingUserMessages });
-  }
-});
-/**
- * Whether `blocks` holds the committed copy of a pending message: its stable id, or its text. An
- * image-only note's text is empty, which matches the image-only copy in its new session.
- */
-function hasCommittedCopy(blocks: AnyBlock[], message: PendingUserMessage): boolean {
-  const text = messageContentText(message.content).trim();
-  return blocks.some(
-    (block) =>
-      block.type === "user_message" &&
-      (block.ctx.itemId === message.stableId || messageContentText(block.content).trim() === text),
-  );
-}
 // A moved total (live event, usage read or reconnect) means some agent's cost moved.
 useChatStore.subscribe((state, previous) => {
   if (

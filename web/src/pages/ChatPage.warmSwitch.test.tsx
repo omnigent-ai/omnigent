@@ -1049,7 +1049,15 @@ describe("ChatPage warm switch", () => {
     expect(screen.getByTestId("working-indicator")).toBeInTheDocument();
     expect(send).not.toHaveBeenCalled();
 
-    // The server's copy of the message lands under the note's stable id: one bubble remains.
+    // The panel's post went through, then the server's copy of the message lands: one bubble remains.
+    act(() =>
+      receiveLaunchNote({
+        kind: "settle",
+        sessionId: "conv_c",
+        stableId: launchNote.stableId,
+        posted: { content: [{ type: "input_text", text: "Fix the build" }] },
+      }),
+    );
     act(() =>
       conversationRegistry
         .peek("conv_c")!

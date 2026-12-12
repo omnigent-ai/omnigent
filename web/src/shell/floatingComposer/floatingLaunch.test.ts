@@ -7,6 +7,7 @@ const bridge = vi.hoisted(() => ({
   filePicker: vi.fn(),
   announceSupport: vi.fn(),
   withdrawLaunchNote: vi.fn(),
+  settleLaunchNote: vi.fn(),
 }));
 const bridgeOf = vi.hoisted(() => vi.fn());
 vi.mock("@/lib/nativeBridge", () => ({ floatingComposerBridge: bridgeOf }));
@@ -257,6 +258,34 @@ describe("launchFromPanel", () => {
       );
       expect(outcome).toEqual(delivered);
       expect(bridge.withdrawLaunchNote).not.toHaveBeenCalled();
+      expect(bridge.settleLaunchNote).toHaveBeenCalledWith("conv_1", shownNote().stableId, {
+        content: [
+          { type: "input_file", file_id: "file_1", filename: "notes.txt" },
+          { type: "input_text", text: "Fix the build" },
+        ],
+        pendingId: undefined,
+      });
+    });
+
+    it("hands the note the attachment's bytes, as they were read", async () => {
+      const file = new File([new Uint8Array([104, 105])], "a.txt", { type: "text/plain" });
+
+      await launchFromPanel(request({ files: [file] }));
+
+      const [, , note] = vi.mocked(bridge.openInMainWindow).mock.calls[0]!;
+      expect(note.files).toEqual([expect.objectContaining({ name: "a.txt", type: "text/plain" })]);
+      expect(Array.from(note.files[0].bytes)).toEqual([104, 105]);
+    });
+
+    it("gives no note for an attachment it can't read, and still posts once", async () => {
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      const broken = new File(["x"], "broken.txt");
+      vi.spyOn(broken, "arrayBuffer").mockRejectedValue(new Error("unreadable"));
+
+      expect(await launchFromPanel(request({ files: [broken] }))).toEqual(delivered);
+      expect(bridge.openInMainWindow).toHaveBeenCalledWith("/c/conv_1", null, null);
+      expect(postEvent).toHaveBeenCalledTimes(1);
+      warn.mockRestore();
     });
 
     it("withdraws its note when the server refuses the post", async () => {
@@ -278,10 +307,12 @@ describe("launchFromPanel", () => {
 
     it("sends no note over the shared size cap, and still posts once", async () => {
       const big = new File(["x"], "big.bin", { type: "application/octet-stream" });
+      const arrayBuffer = vi.spyOn(big, "arrayBuffer");
       Object.defineProperty(big, "size", { value: LAUNCH_MESSAGE_MAX_BYTES + 1 });
 
       await launchFromPanel(request({ files: [big] }));
 
+      expect(arrayBuffer).not.toHaveBeenCalled();
       expect(bridge.openInMainWindow).toHaveBeenCalledWith("/c/conv_1", null, null);
       expect(postEvent).toHaveBeenCalledTimes(1);
     });

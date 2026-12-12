@@ -2,15 +2,22 @@
 // shows its first message, then post that message itself. A main window only shows the note.
 import {
   floatingComposerBridge,
+  type FloatingComposerBridge,
   type FloatingLaunchNote,
   type FloatingLaunchNoteEvent,
+  type FloatingLaunchPosted,
 } from "@/lib/nativeBridge";
 import { randomUUID } from "@/lib/randomUUID";
 import { ApiError, fetchSessionItemsPage, postEvent } from "@/lib/sessionsApi";
 import { sendVerdictFromServer } from "@/lib/userInputDelivery";
 import { conversationIdFromPath } from "@/lib/warmSessionSwitch";
 import type { FloatingLaunchRequest } from "@/shell/composerPresentation";
-import { showLaunchNote, uploadFileBlocks, withdrawLaunchNote } from "@/store/chatStore";
+import {
+  settleLaunchNote,
+  showLaunchNote,
+  uploadFileBlocks,
+  withdrawLaunchNote,
+} from "@/store/chatStore";
 
 /** The panel's next state: an error to show, and whether to start a fresh composer. */
 export interface LaunchOutcome {
@@ -42,13 +49,22 @@ export async function launchFromPanel(request: FloatingLaunchRequest): Promise<L
   const opened = await Promise.resolve()
     .then(() => bridge?.openInMainWindow(`/c/${request.sessionId}`, null, note))
     .catch(() => null);
-  const delivery: Delivery = request.inputAccepted
-    ? "delivered"
-    : await deliverFirstMessage(request, stableId).catch(() => "unknown" as const);
-  // A message that didn't go through must not leave its note, and Working, behind.
-  if (delivery !== "delivered") withdrawNote(request.sessionId, stableId);
-  if (delivery === "failed") return { error: SEND_FAILED_ERROR, freshComposer: false };
-  if (delivery === "unknown") return { error: SEND_UNKNOWN_ERROR, freshComposer: false };
+  const posting = request.inputAccepted
+    ? { delivery: "delivered" as const, posted: null }
+    : await deliverFirstMessage(request, stableId).catch(() => ({
+        delivery: "unknown" as const,
+        posted: null,
+      }));
+  // A message that didn't go through must not leave its note, and Working, behind. One that did
+  // settles its note into the window's own posted send.
+  if (posting.delivery !== "delivered") {
+    reportLaunchNote((shell) => shell.withdrawLaunchNote?.(request.sessionId, stableId));
+  } else if (note !== null && posting.posted !== null) {
+    const posted = posting.posted;
+    reportLaunchNote((shell) => shell.settleLaunchNote?.(request.sessionId, stableId, posted));
+  }
+  if (posting.delivery === "failed") return { error: SEND_FAILED_ERROR, freshComposer: false };
+  if (posting.delivery === "unknown") return { error: SEND_UNKNOWN_ERROR, freshComposer: false };
   return { error: opened?.ok ? null : OPEN_FAILED_ERROR, freshComposer: true };
 }
 
@@ -83,12 +99,15 @@ async function launchNoteFor(
   }
 }
 
-/** Takes a launch's note back from its window. An older shell has no such call, so it's a no-op. */
-function withdrawNote(sessionId: string, stableId: string): void {
+/**
+ * Reports the launch's note to its window. An older shell has no such call, so it's a no-op there.
+ */
+function reportLaunchNote(report: (shell: FloatingComposerBridge) => void): void {
   try {
-    floatingComposerBridge()?.withdrawLaunchNote?.(sessionId, stableId);
+    const shell = floatingComposerBridge();
+    if (shell !== undefined) report(shell);
   } catch (err) {
-    console.warn("[floatingComposer] couldn't withdraw a launch's note:", err);
+    console.warn("[floatingComposer] couldn't report a launch's note:", err);
   }
 }
 
@@ -106,18 +125,20 @@ const heldLaunchNotes = new Map<string, FloatingLaunchNote>();
 
 /**
  * Takes a launch note event from the shell. A note shows at once when this page is on its session,
- * or waits for the route the shell opens next. A withdrawal removes it from either place.
+ * or waits for the route the shell opens next. A settlement or a withdrawal ends it, and drops a
+ * note that was still waiting for its route.
  */
 export function receiveLaunchNote(event: FloatingLaunchNoteEvent): void {
-  if (event.kind === "withdraw") {
-    const path = `/c/${event.sessionId}`;
-    if (heldLaunchNotes.get(path)?.stableId === event.stableId) heldLaunchNotes.delete(path);
-    withdrawLaunchNote(event.sessionId, event.stableId);
+  if (event.kind === "show") {
+    const { note } = event;
+    if (routedTo(note.sessionId)) showNote(note);
+    else heldLaunchNotes.set(`/c/${note.sessionId}`, note);
     return;
   }
-  const { note } = event;
-  if (routedTo(note.sessionId)) showNote(note);
-  else heldLaunchNotes.set(`/c/${note.sessionId}`, note);
+  const path = `/c/${event.sessionId}`;
+  if (heldLaunchNotes.get(path)?.stableId === event.stableId) heldLaunchNotes.delete(path);
+  if (event.kind === "settle") settleLaunchNote(event.sessionId, event.stableId, event.posted);
+  else withdrawLaunchNote(event.sessionId, event.stableId);
 }
 
 /**
@@ -139,16 +160,21 @@ function showNote(note: FloatingLaunchNote): void {
   });
 }
 
+/**
+ * Posts the launch's message. Returns what the window's bubble needs once it's accepted: the
+ * server's content and pending id, which a reply without them leaves out.
+ */
 async function deliverFirstMessage(
   { sessionId, text, skill, files }: FloatingLaunchRequest,
   stableId: string,
-): Promise<Delivery> {
+): Promise<{ delivery: Delivery; posted: FloatingLaunchPosted | null }> {
   let fileBlocks;
   try {
     fileBlocks = skill ? [] : await uploadFileBlocks(sessionId, files ?? []);
   } catch {
-    return "failed"; // Nothing was posted.
+    return { delivery: "failed", posted: null }; // Nothing was posted.
   }
+  const content = [...fileBlocks, ...(text.trim() ? [{ type: "input_text" as const, text }] : [])];
   try {
     // No `holdWhenHostOffline`: the panel can't resend later, so an offline host's failure
     // is recorded in the session, where its window shows it.
@@ -159,23 +185,17 @@ async function deliverFirstMessage(
             type: "slash_command",
             data: { kind: "skill", name: skill.name, arguments: skill.args, stable_id: stableId },
           }
-        : {
-            type: "message",
-            data: {
-              role: "user",
-              content: [
-                ...fileBlocks,
-                ...(text.trim() ? [{ type: "input_text" as const, text }] : []),
-              ],
-              stable_id: stableId,
-            },
-          },
+        : { type: "message", data: { role: "user", content, stable_id: stableId } },
     );
-    return response.denied ? "failed" : "delivered";
+    return response.denied
+      ? { delivery: "failed", posted: null }
+      : { delivery: "delivered", posted: { content, pendingId: response.pendingId } };
   } catch (error) {
     // As the chat composer judges a send: a coded answer refused it; anything else may have run.
-    if (error instanceof ApiError && error.code !== null) return "failed";
-    return deliveryFromServer(sessionId, stableId);
+    if (error instanceof ApiError && error.code !== null)
+      return { delivery: "failed", posted: null };
+    const delivery = await deliveryFromServer(sessionId, stableId);
+    return { delivery, posted: delivery === "delivered" ? { content } : null };
   }
 }
 

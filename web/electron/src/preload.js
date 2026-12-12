@@ -396,11 +396,11 @@ contextBridge.exposeInMainWorld("omnigentDesktop", {
      * window while the panel posts the message. Resolves `{ ok: true }`, or
      * `{ ok: false, error: "not-composer" | "bad-path" | "window-loading" }`.
      */
-    openInMainWindow: (path, message, note) =>
+    openInMainWindow: (path, _message, note) =>
       ipcRenderer.invoke(
         "omnigent:floating-composer:open-in-main-window",
         path,
-        message ?? null,
+        null,
         note ?? null,
       ),
     /**
@@ -408,6 +408,13 @@ contextBridge.exposeInMainWorld("omnigentDesktop", {
      * opens, and to their withdrawals. Returns an unsubscribe function.
      */
     onLaunchNote: launchNoteSubscriber(),
+    /** From the panel: the launch's message was posted, so its note becomes the window's posted send. */
+    settleLaunchNote: (sessionId, stableId, posted) =>
+      ipcRenderer.send("omnigent:floating-composer:launch-note-settle", {
+        sessionId,
+        stableId,
+        posted,
+      }),
     /** From the panel: the launch gave up on its message, so its note leaves the window. */
     withdrawLaunchNote: (sessionId, stableId) =>
       ipcRenderer.send("omnigent:floating-composer:launch-note-withdraw", { sessionId, stableId }),
