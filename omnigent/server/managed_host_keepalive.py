@@ -294,7 +294,9 @@ def _keep_alive_for_runner(runner_id: str) -> None:
             return
         host_ids = {
             conv.host_id
-            for conv in conversation_store.list_conversations_by_runner_id(runner_id)
+            for conv in conversation_store.list_all_conversations_by_runner_id(
+                runner_id, label_keys=()
+            )
             if conv.host_id
         }
         for host_id in host_ids:

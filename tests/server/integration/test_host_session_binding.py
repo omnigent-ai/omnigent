@@ -5507,7 +5507,7 @@ async def test_runner_exited_lookup_failure_logs_event_and_keeps_tunnel(
     def _raise(_runner_id: str) -> list[Conversation]:
         raise RuntimeError("db unavailable")
 
-    monkeypatch.setattr(conv_store, "list_conversations_by_runner_id", _raise)
+    monkeypatch.setattr(conv_store, "list_all_conversations_by_runner_id", _raise)
     caplog.set_level("WARNING", logger="omnigent.server.routes.host_tunnel")
     _comm = await _report_runner_exited(app, "runner_crashed")
 

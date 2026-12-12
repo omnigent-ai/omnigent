@@ -41,7 +41,9 @@ def _wire(
 ) -> None:
     """Point the module at stub stores returning one session on *host_id*."""
     conversations = SimpleNamespace(
-        list_conversations_by_runner_id=lambda _rid: [SimpleNamespace(host_id=host_id)]
+        list_all_conversations_by_runner_id=lambda _rid, **_kwargs: [
+            SimpleNamespace(host_id=host_id)
+        ]
     )
     hosts = SimpleNamespace(get_host=lambda _hid: host)
     deployment = SimpleNamespace(
@@ -76,13 +78,13 @@ def test_provider_without_keep_alive_is_skipped(monkeypatch: pytest.MonkeyPatch)
 
 
 def test_store_failure_never_propagates(monkeypatch: pytest.MonkeyPatch) -> None:
-    def _boom(_rid: str) -> list[object]:
+    def _boom(_rid: str, **_kwargs: object) -> list[object]:
         raise RuntimeError("db down")
 
     monkeypatch.setattr(
         managed_host_keepalive,
         "_conversation_store",
-        SimpleNamespace(list_conversations_by_runner_id=_boom),
+        SimpleNamespace(list_all_conversations_by_runner_id=_boom),
     )
     monkeypatch.setattr(
         managed_host_keepalive, "_host_store", SimpleNamespace(get_host=lambda _h: None)
@@ -179,7 +181,9 @@ def test_a_host_on_an_unoffered_provider_is_skipped(
     """
     launcher = _Launcher()
     conversations = SimpleNamespace(
-        list_conversations_by_runner_id=lambda _rid: [SimpleNamespace(host_id="host1")]
+        list_all_conversations_by_runner_id=lambda _rid, **_kwargs: [
+            SimpleNamespace(host_id="host1")
+        ]
     )
     hosts = SimpleNamespace(
         get_host=lambda _hid: SimpleNamespace(
@@ -490,3 +494,39 @@ async def test_keepalive_loop_refreshes_on_reports_and_keeps_its_schedule(
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
     assert managed_host_keepalive._reports == {}, "the loop releases its report"
+
+
+def test_a_host_session_after_a_full_page_of_hostless_sessions_is_extended(
+    monkeypatch: pytest.MonkeyPatch, db_uri: str
+) -> None:
+    """Hostless sub-agents sorting first must not hide their parent's host past one page."""
+    from omnigent.stores import conversation_store as conversation_store_module
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+
+    store = SqlAlchemyConversationStore(db_uri)
+    monkeypatch.setattr(conversation_store_module, "RUNNER_CONVERSATIONS_PAGE_LIMIT", 2)
+    for digit in "123":
+        store.create_conversation(conversation_id=digit * 32, runner_id="r1")
+    host_id = "a" * 32
+    store.create_conversation(
+        conversation_id="f" * 32, runner_id="r1", host_id=host_id, workspace="/work"
+    )
+    launcher = _Launcher()
+    _wire(
+        monkeypatch,
+        launcher=launcher,
+        host=SimpleNamespace(user_id="alice", sandbox_id="sbx1", sandbox_provider="modal"),
+    )
+    hosts = SimpleNamespace(
+        get_host=lambda requested: (
+            SimpleNamespace(user_id="alice", sandbox_id="sbx1", sandbox_provider="modal")
+            if requested == host_id
+            else None
+        )
+    )
+    monkeypatch.setattr(managed_host_keepalive, "_conversation_store", store)
+    monkeypatch.setattr(managed_host_keepalive, "_host_store", hosts)
+
+    managed_host_keepalive._keep_alive_for_runner("r1")
+
+    assert launcher.calls == ["sbx1"]

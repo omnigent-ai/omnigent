@@ -58,6 +58,10 @@ MAX_PENDING_INPUTS = 100
 # Most sub-agents of one spawn tree read in a single bounded read; a bigger
 # tree is read in pages or not at all, depending on the reader.
 SPAWN_TREE_READ_CAP = 2000
+# Newest direct children the session-list status roll-up reads per parent.
+CHILD_IDS_PER_PARENT_LIMIT = 100
+# Runner-bound sessions one by-runner read returns unless a caller asks for fewer.
+RUNNER_CONVERSATIONS_PAGE_LIMIT = 500
 
 if TYPE_CHECKING:
     from omnigent.db.account_authority import AccountAuthority
@@ -1089,6 +1093,8 @@ class ConversationStore(ABC):
     def list_child_conversation_ids_by_parent(
         self,
         parent_conversation_ids: list[str],
+        *,
+        limit_per_parent: int | None = None,
     ) -> dict[str, list[str]]:
         """
         Return direct sub-agent child ids grouped by parent conversation.
@@ -1102,6 +1108,8 @@ class ConversationStore(ABC):
         :param parent_conversation_ids: Parent conversation ids to
             inspect, e.g. ``["conv_parent1", "conv_parent2"]``.
             Duplicates are tolerated.
+        :param limit_per_parent: Maximum child ids per parent, newest first,
+            e.g. ``100``. ``None`` returns every direct child.
         :returns: Mapping from every unique input parent id to the
             matching direct child ids. Parents with no direct sub-agent
             children, or ids that do not exist, map to an empty list.
@@ -2740,7 +2748,7 @@ class ConversationStore(ABC):
         self,
         runner_id: str,
         *,
-        limit: int | None = None,
+        limit: int = RUNNER_CONVERSATIONS_PAGE_LIMIT,
         after: str | None = None,
         label_keys: tuple[str, ...] | None = None,
     ) -> list[Conversation]:
@@ -2758,13 +2766,67 @@ class ConversationStore(ABC):
         :param runner_id: Runner identifier, e.g.
             ``"runner_token_a1b2c3d4..."``.
         :param limit: The maximum number of conversations to return, taking the first
-            ones by id, in id order, e.g. ``51``. ``None`` returns all of them.
+            ones by id, in id order, e.g. ``51``. Callers that need every
+            bound session use :meth:`list_all_conversations_by_runner_id`.
         :param after: Exclusive session-id cursor for bounded recovery scans.
         :param label_keys: Exact label keys to hydrate; ``None`` loads all labels.
         :returns: List of :class:`Conversation` entities with
-            ``runner_id`` matching the given value.
+            ``runner_id`` matching the given value, in id order.
         """
         ...
+
+    def _list_conversations_by_runner_id_page(
+        self,
+        runner_id: str,
+        *,
+        limit: int,
+        after: str | None,
+        label_keys: tuple[str, ...] | None,
+    ) -> tuple[list[Conversation], str | None]:
+        """
+        Read one by-runner page and the cursor that continues it.
+
+        The cursor is ``None`` once the runner has no later bindings. Stores
+        that can drop bindings from a page (for example, ones whose
+        conversation is gone) override this to report the cursor of the
+        bindings they read, so a short page does not end a walk early.
+        """
+        page = self.list_conversations_by_runner_id(
+            runner_id, limit=limit, after=after, label_keys=label_keys
+        )
+        return page, (page[-1].id if len(page) == limit else None)
+
+    def list_all_conversations_by_runner_id(
+        self,
+        runner_id: str,
+        *,
+        label_keys: tuple[str, ...] | None = None,
+    ) -> list[Conversation]:
+        """
+        Return every conversation bound to *runner_id*, read in bounded pages.
+
+        Pages follow the session-id cursor of
+        :meth:`list_conversations_by_runner_id`, so each read examines at most
+        :data:`RUNNER_CONVERSATIONS_PAGE_LIMIT` bindings, and the walk reads each
+        binding once. Pages are separate reads: a session bound or unbound
+        mid-walk may be missed or seen.
+
+        :param runner_id: Runner identifier, e.g. ``"runner_token_a1b2c3d4..."``.
+        :param label_keys: Exact label keys to hydrate; ``None`` loads all labels.
+        :returns: The bound :class:`Conversation` entities in id order.
+        """
+        bound: list[Conversation] = []
+        after: str | None = None
+        while True:
+            page, after = self._list_conversations_by_runner_id_page(
+                runner_id,
+                limit=RUNNER_CONVERSATIONS_PAGE_LIMIT,
+                after=after,
+                label_keys=label_keys,
+            )
+            bound.extend(page)
+            if after is None:
+                return bound
 
     @abstractmethod
     def set_host_id(
