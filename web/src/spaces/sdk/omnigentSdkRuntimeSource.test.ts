@@ -1778,6 +1778,86 @@ describe("omnigent SDK runtime", () => {
       expect(second.at(-1)?.pending).toEqual(first.at(-1)?.pending);
       expect(second.at(-1)?.items).toEqual(first.at(-1)?.items);
     });
+    it("shows a pending create to a watch started after it, and to a watch whose initial listener creates it", async () => {
+      await pushEvent({ event: "space.push", live: true });
+      const first: OmnigentWatchSnapshot[] = [];
+      client.data.collection("cards").watch((snapshot) => first.push(snapshot));
+      answerEveryList([]);
+      await vi.advanceTimersByTimeAsync(0);
+
+      void client.data
+        .collection("cards")
+        .create({ title: "New" })
+        .catch(() => undefined);
+      const later: OmnigentWatchSnapshot[] = [];
+      client.data.collection("cards").watch((snapshot) => later.push(snapshot));
+      expect(later.at(-1)?.pending?.map((entry) => entry.value)).toEqual([{ title: "New" }]);
+
+      // A watch whose first listener call creates a record sees that create in its own pending list.
+      const own: OmnigentWatchSnapshot[] = [];
+      let created = false;
+      client.data.collection("notes").watch((snapshot) => {
+        own.push(snapshot);
+        if (!created) {
+          created = true;
+          void client.data
+            .collection("notes")
+            .create({ title: "Made" })
+            .catch(() => undefined);
+        }
+      });
+      expect(own.at(-1)?.pending?.map((entry) => entry.value)).toEqual([{ title: "Made" }]);
+    });
+
+    it("rejects an edit waiting for a pending create as soon as the caller aborts, and leaves the create running", async () => {
+      await pushEvent({ event: "space.push", live: true });
+      client.data.collection("cards").watch((snapshot) => snapshots.push(snapshot));
+      answerEveryList([]);
+      await vi.advanceTimersByTimeAsync(0);
+
+      const created = client.data.collection("cards").create({ title: "New" });
+      void created.catch(() => undefined);
+      const pendingId = snapshots.at(-1)?.pending?.[0]?.id ?? "";
+      const controller = new AbortController();
+      const edited = client.data
+        .collection("cards")
+        .replace(
+          pendingId,
+          { title: "Edited" },
+          { ifVersion: "ignored", signal: controller.signal },
+        );
+      const outcome = edited.then(
+        () => "ok",
+        (error: { code?: string }) => error.code,
+      );
+      controller.abort();
+      expect(await outcome).toBe("CANCELLED");
+      expect(requestsWithMethod(hostPort, "data.v1.replace")).toHaveLength(0);
+      expect(requestsWithMethod(hostPort, "data.v1.create")).toHaveLength(1);
+    });
+
+    it("rejects an edit waiting for a pending create when its own deadline passes, without waiting for the create", async () => {
+      await pushEvent({ event: "space.push", live: true });
+      client.data.collection("cards").watch((snapshot) => snapshots.push(snapshot));
+      answerEveryList([]);
+      await vi.advanceTimersByTimeAsync(0);
+
+      void client.data
+        .collection("cards")
+        .create({ title: "New" })
+        .catch(() => undefined);
+      const pendingId = snapshots.at(-1)?.pending?.[0]?.id ?? "";
+      const edited = client.data
+        .collection("cards")
+        .replace(pendingId, { title: "Edited" }, { ifVersion: "ignored", timeoutMs: 100 });
+      const outcome = edited.then(
+        () => "ok",
+        (error: { code?: string }) => error.code,
+      );
+      await vi.advanceTimersByTimeAsync(150);
+      expect(await outcome).toBe("DEADLINE_EXCEEDED");
+      expect(requestsWithMethod(hostPort, "data.v1.replace")).toHaveLength(0);
+    });
   });
 
   describe("watch", () => {
@@ -1992,7 +2072,11 @@ describe("omnigent SDK runtime", () => {
         void write().catch(() => undefined);
         await vi.advanceTimersByTimeAsync(0);
         startCards();
-        expect(snapshots).toEqual([emptyLoading]);
+        // A create still unanswered is shown to a watch started after it.
+        const pending = _label.includes("create")
+          ? [expect.objectContaining({ value: { title: "t" } })]
+          : [];
+        expect(snapshots).toEqual([{ ...emptyLoading, pending }]);
       });
 
       it("ignores a seed that expired before the watch started", async () => {

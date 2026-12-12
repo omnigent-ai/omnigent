@@ -871,6 +871,10 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
   // A write from this page shows at once in each watch of its collection until the server answers.
   // Every watch registers the operation before any listener runs, so reentrant writes cannot split them.
   function beginOptimistic(name, write) {
+    if (write.kind === 'create') {
+      if (!outstandingCreates.has(name)) outstandingCreates.set(name, new Set());
+      outstandingCreates.get(name).add(write);
+    }
     var records = watchesOf(name);
     records.forEach(function (record) {
       record.beginWrite(write);
@@ -881,6 +885,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
   }
 
   function settleOptimistic(name, write, settled, answeredAt) {
+    if (outstandingCreates.has(name)) outstandingCreates.get(name).delete(write);
     var records = watchesOf(name);
     var rereads = records.map(function (record) {
       return record.endWrite(write, settled, false, answeredAt);
@@ -896,6 +901,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
   }
 
   function rollbackOptimistic(name, write, skipRead) {
+    if (outstandingCreates.has(name)) outstandingCreates.get(name).delete(write);
     var records = watchesOf(name);
     records.forEach(function (record) {
       record.endWrite(write, null, true);
@@ -918,6 +924,8 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
 
   // Creates the server has not answered yet, by collection and logical ID. An edit to one waits for its answer.
   var pendingCreates = new Map();
+  // Creates shown and not yet settled, by collection: a watch created meanwhile starts with them.
+  var outstandingCreates = new Map();
   // Orders write answers against reads: a read sent after an answer reflects it.
   var operationSeq = 0;
   function chainKey(name, id) {
@@ -955,6 +963,41 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
   }
 
   // Dependent writes queued behind this one take the record's settled identity, however deep they sit.
+  // Waits for a pending create, under the edit's own cancellation and deadline. The create itself is left running.
+  // Resolves with the create's answer and the options for the edit's request, with the time left.
+  function awaitCreate(creating, options, operationId) {
+    return new Promise(function (resolve, reject) {
+      var signal = options && options.signal;
+      var deadline = options && options.timeoutMs !== undefined ? clamp(options.timeoutMs, LIMITS.defaultDeadlineMs, LIMITS.minDeadlineMs, LIMITS.maxDeadlineMs) : null;
+      var startedAt = Date.now();
+      var timer = null;
+      function finish(settle, value) {
+        if (timer !== null) clearTimeout(timer);
+        if (signal) signal.removeEventListener('abort', onAbort);
+        settle(value);
+      }
+      function onAbort() {
+        finish(reject, new OmnigentError('CANCELLED', 'The call was cancelled', false, operationId));
+      }
+      if (signal && signal.aborted) {
+        onAbort();
+        return;
+      }
+      if (signal) signal.addEventListener('abort', onAbort);
+      if (deadline !== null) {
+        timer = setTimeout(function () {
+          finish(reject, new OmnigentError('DEADLINE_EXCEEDED', 'The call did not finish within ' + deadline + ' ms.', true, operationId));
+        }, deadline);
+      }
+      creating.done.promise.then(function (created) {
+        var left = deadline === null ? options : Object.assign({}, options, { timeoutMs: Math.max(LIMITS.minDeadlineMs, deadline - (Date.now() - startedAt)) });
+        finish(resolve, { created: created, options: left });
+      }, function (error) {
+        finish(reject, error);
+      });
+    });
+  }
+
   // Sends a write that shows at once in its collection's watches. The answer settles the view; a failure rolls it back.
   // A write refused before it was sent shows nothing and reconciles nothing.
   function sendOptimistic(name, write, start) {
@@ -1127,14 +1170,14 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
           var creating = pendingCreates.get(chainKey(name, targetId));
           if (creating !== undefined) {
             // The record's create is unanswered: send once it is, with the server's ID and version.
-            return creating.done.promise.then(function (created) {
+            return awaitCreate(creating, options, operationId).then(function (waited) {
               return call('data.v1.replace', {
                 collection: name,
-                id: created.id,
+                id: waited.created.id,
                 value: value,
-                ifVersion: created.version,
+                ifVersion: waited.created.version,
                 operationId: operationId,
-              }, options, operationId).then(afterOwnWrite(name));
+              }, waited.options, operationId).then(afterOwnWrite(name));
             });
           }
           var params = {
@@ -1155,13 +1198,13 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
           var targetId = requireString(id, 'id');
           var creating = pendingCreates.get(chainKey(name, targetId));
           if (creating !== undefined) {
-            return creating.done.promise.then(function (created) {
+            return awaitCreate(creating, options, operationId).then(function (waited) {
               return call('data.v1.delete', {
                 collection: name,
-                id: created.id,
-                ifVersion: created.version,
+                id: waited.created.id,
+                ifVersion: waited.created.version,
                 operationId: operationId,
-              }, options, operationId).then(afterOwnWrite(name));
+              }, waited.options, operationId).then(afterOwnWrite(name));
             });
           }
           var params = {
@@ -1221,7 +1264,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
         var inFlightSent = 0;
         // Settled answers that the last completed read may not reflect, in order.
         var unreconciled = [];
-        var pendingWrites = [];
+        var pendingWrites = Array.from(outstandingCreates.get(name) || []);
         if (remembered !== null) {
           snapshot = { status: 'live', items: remembered.items, nextCursor: remembered.nextCursor, updatedAt: remembered.readAt, error: null, cached: true };
         }
@@ -1558,6 +1601,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
           },
         };
         watches.add(handle);
+        feedWatchers.add(record);
         emit();
         startWatchRead(record);
         return Object.freeze(handle);

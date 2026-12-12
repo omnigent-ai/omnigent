@@ -407,7 +407,8 @@ export type SpaceWireErrorCode = SpaceErrorCode | (string & Record<never, never>
   in it has a `version` and metadata. A `replace` or `delete` of a settled record shows at once in `items` and
   rolls back if the server refuses it. A `replace` or `delete` of a record whose create has not been answered does
   not show at once: it waits for the create, then sends with the server's `id` and version, and fails with the
-  create's error if the create fails. Any `ifVersion` you pass is ignored in that case. Pages that want creates to
+  create's error if the create fails. While it waits, the edit honors its own `signal` and `timeoutMs`; the create
+  itself keeps running. Any `ifVersion` you pass is ignored in that case. Pages that want creates to
   show at once render `pending`; the others see a create once the server answers. These entries live only in the
   page, never in the cache.
 - **Writes.** `replace` replaces the whole value, it does not merge. `ifVersion` is the record's `version`; a
