@@ -4571,6 +4571,14 @@ class ClaudeSDKExecutor(Executor):
         if hermetic:
             # Claude Code builds older than that setting honor only this knob.
             env[_CLAUDE_CODE_ENABLE_CLAUDEAI_MCP_ENV] = "false"
+        if resolved.setting_sources == [] and not self._gateway and not brokered:
+            env = {**_claude_user_settings_env(self._cwd), **env}
+        # Claude Code hands its env to the MCP servers it starts, and the Databricks
+        # SDK merges an ambient profile into every client they build ("" reads as unset).
+        if "DATABRICKS_CONFIG_PROFILE" in os.environ and (
+            "DATABRICKS_CONFIG_PROFILE" not in declared_passthrough(self._os_env_spec)
+        ):
+            env.setdefault("DATABRICKS_CONFIG_PROFILE", "")
         from omnigent.mcp_disabled_servers import apply_claude_settings
 
         settings_payload = apply_claude_settings(
@@ -4643,8 +4651,6 @@ class ClaudeSDKExecutor(Executor):
         )
         if plugin_dir is not None and (plugin_dir / "skills").is_dir():
             bundle_plugins.append({"type": "local", "path": str(plugin_dir)})
-        if resolved.setting_sources == [] and not self._gateway and not brokered:
-            env = {**_claude_user_settings_env(self._cwd), **env}
         max_output_tokens = cfg.extra.get("max_tokens")
         if max_output_tokens is not None:
             max_output_tokens = int(max_output_tokens)

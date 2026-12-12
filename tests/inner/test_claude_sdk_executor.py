@@ -2890,6 +2890,56 @@ async def test_turn_without_output_cap_keeps_cli_defaults() -> None:
     assert options.thinking is None
 
 
+def _profile_passthrough_executor():
+    from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
+
+    executor = _default_executor()
+    executor._os_env_spec = OSEnvSpec(
+        sandbox=OSEnvSandboxSpec(type="linux_bwrap", env_passthrough=["DATABRICKS_CONFIG_PROFILE"])
+    )
+    return executor
+
+
+@pytest.mark.parametrize(
+    ("make_executor", "ambient_profile", "settings_profile", "expected"),
+    [
+        (_default_executor, "runner-profile", None, ""),
+        (_databricks_gateway_executor, "runner-profile", None, ""),
+        (_default_executor, None, None, None),
+        (_profile_passthrough_executor, "runner-profile", None, None),
+        (
+            lambda: _default_executor(skills_filter="none"),
+            "runner-profile",
+            "settings-profile",
+            "settings-profile",
+        ),
+    ],
+    ids=["ambient", "databricks-gateway", "no-ambient", "declared-passthrough", "user-settings"],
+)
+async def test_turn_withholds_ambient_databricks_profile_from_cli_children(
+    make_executor,
+    ambient_profile: str | None,
+    settings_profile: str | None,
+    expected: str | None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Claude Code's MCP servers and tools don't inherit the runner's profile unless declared."""
+    if ambient_profile is None:
+        monkeypatch.delenv("DATABRICKS_CONFIG_PROFILE", raising=False)
+    else:
+        monkeypatch.setenv("DATABRICKS_CONFIG_PROFILE", ambient_profile)
+    if settings_profile is not None:
+        (tmp_path / "settings.json").write_text(
+            json.dumps({"env": {"DATABRICKS_CONFIG_PROFILE": settings_profile}})
+        )
+        monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
+
+    options = await _turn_options(make_executor())
+
+    assert options.env.get("DATABRICKS_CONFIG_PROFILE") == expected
+
+
 # ---------------------------------------------------------------------------
 # Tests: Bundle plugin gating (skill-less bundles emit no --plugin-dir)
 # ---------------------------------------------------------------------------
@@ -8913,6 +8963,10 @@ async def test_disabled_mcp_settings_launch_hook(
             }
         )
     )
+    if hermetic:
+        user_settings = tmp_path / "claude" / "claude-config" / "settings.json"
+        user_settings.parent.mkdir(parents=True)
+        user_settings.write_text(json.dumps({"env": {"USER_SETTINGS_MARKER": "user-settings"}}))
     if saved:
         set_disabled(ServerKey("claude", "fixture"), True)
     if strict:
@@ -8944,6 +8998,8 @@ async def test_disabled_mcp_settings_launch_hook(
     expected_env = {**os.environ, **options.env}
     assert actual_env.keys() == expected_env.keys()
     assert all(actual_env[key] == value for key, value in expected_env.items())
+    if hermetic:
+        assert actual_env["USER_SETTINGS_MARKER"] == "user-settings"
     assert actual == {
         "executor": "claude-sdk",
         "active_harnesses": active,
