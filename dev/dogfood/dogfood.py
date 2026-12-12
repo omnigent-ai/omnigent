@@ -1124,9 +1124,12 @@ def do_setup(config: Config, runner: Runner, environ: Mapping[str, str]) -> int:
     with update_lock(config), record_interruption(config, "setup") as rolling_back:
         sha = fetch(config, runner)
         release = build_release(config, sha, runner, environ)
-        refuse_foreign_daemon(config, runner, environ, release)
+        # The build takes minutes; a unit installed meanwhile is checked again here.
         host = existing_host(config, environ)
-        if host is not None and host.ours:
+        if host is not None and not host.ours:
+            raise DogfoodError(manual_replace_steps(host))
+        refuse_foreign_daemon(config, runner, environ, release)
+        if host is not None:
             drain(config, runner, environ, release)
         healthy, _ = switch_to(
             config, release, runner, environ, regenerate=True, on_rollback=rolling_back

@@ -234,6 +234,8 @@ class FakeSystem:
         self.drop_ins: list[str] = []
         self.fragment: str | None = None
         self.on_enable: Callable[[], None] | None = None
+        # Runs during the release build, e.g. to install a foreign unit meanwhile.
+        self.on_build: Callable[[], None] | None = None
         # Host lifecycle steps in order, with the release `current` named at each.
         self.events: list[tuple[str, str | None]] = []
 
@@ -325,6 +327,8 @@ class FakeSystem:
                 dogfood.shutil.rmtree(argv[-1], ignore_errors=True)
         elif argv[0] == "uv":
             code = self.code("uv")
+            if self.on_build is not None:
+                self.on_build()
         elif "-I" in argv and "-c" in argv:
             code = self.code("smoke")
         elif "-m" in argv and "omnigent" in argv:
@@ -576,20 +580,23 @@ def test_rollback_and_update_never_restart_a_host_unit_dogfood_did_not_write(
     assert not system.ran("systemctl", "--user", "restart", dogfood.HOST_SYSTEMD_UNIT)
 
 
-@pytest.mark.parametrize("where", ["per-user", "elsewhere"])
+@pytest.mark.parametrize("where", ["per-user", "elsewhere", "during the build"])
 def test_setup_refuses_a_host_unit_it_did_not_write_and_gives_the_manual_steps(
     system, tmp_path, where
 ) -> None:
     unit = SYSTEMD_WRAPPED
-    if where == "per-user":
-        foreign = system.unit
-    else:
+    foreign = system.unit
+    if where == "elsewhere":
         # A stopped foreign unit systemd loads from /etc/systemd/user, with no per-user
         # file: writing one would shadow it.
         foreign = tmp_path / "etc" / "systemd" / "user" / dogfood.HOST_SYSTEMD_UNIT
         system.fragment = str(foreign)
     foreign.parent.mkdir(parents=True)
-    foreign.write_bytes(unit)
+    if where == "during the build":
+        # The user runs their own `omnigent host enable` while setup builds.
+        system.on_build = lambda: foreign.write_bytes(unit)
+    else:
+        foreign.write_bytes(unit)
 
     with pytest.raises(dogfood.DogfoodError) as refused:
         install(system, tmp_path, "b")
@@ -599,9 +606,11 @@ def test_setup_refuses_a_host_unit_it_did_not_write_and_gives_the_manual_steps(
     assert "omnigent host disable" in message and f"Keep a copy of {foreign}" in message
     assert shlex.join(dogfood.service_command(unit)) in message
     assert foreign.read_bytes() == unit
-    assert system.unit.exists() == (where == "per-user")
-    # Only read-only probes of what systemd has loaded ran.
-    assert all(argv[:3] == ["systemctl", "--user", "show"] for argv in system.commands)
+    assert system.unit.exists() == (where != "elsewhere")
+    assert system.events == [] and not system.ran("host", "enable")
+    if where != "during the build":
+        # Only read-only probes of what systemd has loaded ran.
+        assert all(argv[:3] == ["systemctl", "--user", "show"] for argv in system.commands)
 
 
 @pytest.mark.parametrize("dogfood_unit", [False, True])
