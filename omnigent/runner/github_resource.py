@@ -752,6 +752,32 @@ def _classify_check(check: dict[str, Any]) -> str:
     return "passing" if conclusion in ("SUCCESS", "NEUTRAL") else "failing"
 
 
+def _check_started_at(check: dict[str, Any]) -> str:
+    """Return a sortable start time; a queued run (no start yet) sorts as newest."""
+    started = check.get("startedAt")
+    if not isinstance(started, str) or not started or started.startswith("0001-"):
+        return "9999"
+    return started
+
+
+def _latest_checks(rollup: list[Any]) -> list[dict[str, Any]]:
+    """Keep only the newest run of each check, as GitHub's PR checks list does.
+
+    The rollup holds every workflow run on the head commit, so a workflow re-triggered
+    on the same commit (e.g. by a label change) would otherwise list each job twice.
+    """
+    latest: dict[tuple[Any, ...], dict[str, Any]] = {}
+    for index, check in enumerate(rollup):
+        if not isinstance(check, dict):
+            continue
+        identity = (check.get("context"), check.get("workflowName"), check.get("name"))
+        key = identity if any(identity) else ("unnamed", index)
+        current = latest.get(key)
+        if current is None or _check_started_at(check) >= _check_started_at(current):
+            latest[key] = check
+    return list(latest.values())
+
+
 def _summarize_checks(rollup: Any) -> dict[str, Any]:
     """Summarize a ``statusCheckRollup`` into bucket counts + per-check details.
 
@@ -761,9 +787,7 @@ def _summarize_checks(rollup: Any) -> dict[str, Any]:
     counts = {"passing": 0, "failing": 0, "pending": 0, "cancelled": 0, "skipped": 0}
     runs: list[dict[str, Any]] = []
     if isinstance(rollup, list):
-        for check in rollup:
-            if not isinstance(check, dict):
-                continue
+        for check in _latest_checks(rollup):
             bucket = _classify_check(check)
             counts[bucket] += 1
             if len(runs) < _MAX_CHECK_RUNS:
