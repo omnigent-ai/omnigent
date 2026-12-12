@@ -826,14 +826,6 @@ def try_switch(
         return False
 
 
-def restore_links(config: Config, current: Path | None, previous: Path | None) -> None:
-    if current is None:
-        config.current.unlink(missing_ok=True)
-        config.previous.unlink(missing_ok=True)
-    else:
-        switch_links(config, current, previous)
-
-
 def switch_to(
     config: Config,
     release: Path,
@@ -853,29 +845,49 @@ def switch_to(
     release = release.resolve()
     new_previous = old_current if old_current not in (None, release) else old_previous
     options = {"regenerate": regenerate}
+
+    def roll_back(old: Path) -> str:
+        runner.say(f"rolling back to {old.name}")
+        try:
+            # Probe with the old release: the failed one's interpreter may be what broke.
+            failed_pid = host_pid(host_status(config, runner, environ, old))
+        except SWITCH_ERRORS:
+            failed_pid = None
+        if try_switch(config, runner, environ, (old, old_previous), old_pid=failed_pid, **options):
+            return "rolled back"
+        runner.say(f"rolling back to {old.name} failed too; the host may be down")
+        return "rollback failed"
+
+    can_roll_back = old_current is not None and old_current != release
     try:
         if try_switch(
             config, runner, environ, (release, new_previous), old_pid=old_pid, **options
         ):
             return True, None
-        if old_current is None or old_current == release:
-            return False, "failed"
-        runner.say(f"rolling back to {old_current.name}")
-        failed_pid = host_pid(host_status(config, runner, environ))
-        back = (old_current, old_previous)
-        if try_switch(config, runner, environ, back, old_pid=failed_pid, **options):
-            return False, "rolled back"
-    except BaseException:
-        # Ctrl-C or a stop signal: leave the links on the release that was running.
-        restore_links(config, old_current, old_previous)
-        runner.say("interrupted; current and previous are back where they were")
+    except BaseException as exc:
+        # Ctrl-C or a stop signal: put back the old release's links and its running host.
+        runner.say("interrupted")
+        outcome = roll_back(old_current) if old_current and can_roll_back else "no rollback"
+        exc.dogfood_outcome = outcome  # type: ignore[attr-defined]
         raise
-    runner.say(f"rolling back to {old_current.name} failed too; the host may be down")
-    return False, "rollback failed"
+    if old_current is None or not can_roll_back:
+        return False, "failed"
+    return False, roll_back(old_current)
+
+
+@contextlib.contextmanager
+def record_interruption(config: Config, key: str) -> Iterator[None]:
+    """Leave a final result in ``state.json`` when Ctrl-C or a stop signal ends a run."""
+    try:
+        yield
+    except (KeyboardInterrupt, SystemExit) as exc:
+        outcome = getattr(exc, "dogfood_outcome", "links unchanged")
+        write_state(config, **{key: {"finished": now_iso(), "result": f"interrupted; {outcome}"}})
+        raise
 
 
 def do_update(config: Config, runner: Runner, environ: Mapping[str, str], *, force: bool) -> int:
-    with update_lock(config):
+    with update_lock(config), record_interruption(config, "last_update"):
         write_state(config, last_update={"started": now_iso(), "result": "running"})
         try:
             sha = fetch(config, runner)
@@ -919,7 +931,7 @@ def require_own_host(config: Config, environ: Mapping[str, str]) -> None:
 
 
 def do_rollback(config: Config, runner: Runner, environ: Mapping[str, str]) -> int:
-    with update_lock(config):
+    with update_lock(config), record_interruption(config, "last_rollback"):
         require_own_host(config, environ)
         target = resolve_link(config.previous)
         if target is None or not target.exists():
@@ -1046,7 +1058,7 @@ def do_setup(config: Config, runner: Runner, environ: Mapping[str, str]) -> int:
     setup_preflight(config, environ)
     write_env_file(config.home / "config.env", saved_settings(config, environ))
     install_self(config)
-    with update_lock(config):
+    with update_lock(config), record_interruption(config, "setup"):
         sha = fetch(config, runner)
         release = build_release(config, sha, runner, environ)
         refuse_foreign_daemon(config, runner, environ, release)

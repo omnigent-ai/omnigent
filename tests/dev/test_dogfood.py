@@ -239,6 +239,11 @@ class FakeSystem:
         self.host_pid: int | None = None
         # The host service's main process; differs from host_pid for a manually started host.
         self.service_pid: int | None = None
+        # The release the host process was started from, which can differ from `current`.
+        self.host_release: str | None = None
+        self.on_status: Callable[[], None] | None = None
+        # Releases whose interpreter is gone after the build, so `host status` can't launch.
+        self.missing_python: set[str] = set()
         self.broken: set[str] = set()
         self.returncodes: dict[str, int] = {}
         self.launchd_loaded = 0
@@ -275,6 +280,8 @@ class FakeSystem:
 
     def omnigent(self, args: list[str], env: dict[str, str]) -> tuple[int, str]:
         if args[:2] == ["host", "status"]:
+            if self.on_status is not None:
+                self.on_status()
             return 0, json.dumps({"daemons": self.daemons(args)})
         if args[:2] == ["host", "enable"]:
             if self.on_enable is not None:
@@ -295,6 +302,7 @@ class FakeSystem:
                 )
             )
             self.host_pid = self.service_pid = (self.host_pid or 100) + 1
+            self.host_release = self.running_release()
             return 0, ""
         if args[:2] == ["host", "disable"]:
             self.unit.unlink(missing_ok=True)
@@ -306,6 +314,9 @@ class FakeSystem:
         argv = [str(part) for part in argv]
         self.commands.append(argv)
         self.envs.append(env)
+        launched = str(Path(argv[0]).resolve())
+        if "status" in argv and any(name in launched for name in self.missing_python):
+            raise FileNotFoundError(argv[0])
         code, out = 0, ""
         if argv[0] == "git":
             if "clone" in argv:
@@ -324,6 +335,7 @@ class FakeSystem:
             code = 1 if self.running_release() in self.restart_fails else 0
             if not code:
                 self.host_pid = self.service_pid = (self.host_pid or 100) + 1
+                self.host_release = self.running_release()
         elif argv[0] == "systemctl" and "--property=MainPID" in argv:
             out = f"{self.service_pid or 0}\n"
         elif argv[0] == "launchctl" and argv[1] == "print":
@@ -419,15 +431,21 @@ def test_an_unrelated_healthy_host_does_not_hide_a_failed_update(system, tmp_pat
 
 @pytest.mark.parametrize(
     ("failure", "result"),
-    [("restart", "rolled back"), ("unit-dir", "rollback failed")],
+    [
+        ("restart", "rolled back"),
+        ("restart, then no interpreter", "rolled back"),
+        ("unit-dir", "rollback failed"),
+    ],
 )
 def test_any_failure_after_the_switch_rolls_both_links_back(
     system, tmp_path, failure, result
 ) -> None:
     install(system, tmp_path, "z")
     install(system, tmp_path, "a")
-    if failure == "restart":
+    if failure.startswith("restart"):
         system.restart_fails.add("b" * 12)
+        if failure.endswith("no interpreter"):
+            system.missing_python.add("b" * 12)
     else:
         # The UI unit path can't be written: an OSError, and the rollback hits it too.
         object.__setattr__(system.config, "ui", True)
@@ -437,6 +455,28 @@ def test_any_failure_after_the_switch_rolls_both_links_back(
 
     assert links(system.config) == ("a", "z")
     assert dogfood.read_state(system.config)["last_update"]["result"] == result
+    if result == "rolled back":
+        assert system.host_release == "a" * 12
+
+
+def test_an_interrupt_after_the_restart_puts_the_old_release_back(system, tmp_path) -> None:
+    install(system, tmp_path, "z")
+    install(system, tmp_path, "a")
+
+    def interrupt_once_the_new_host_runs() -> None:
+        if system.host_release == "b" * 12:
+            system.on_status = None
+            raise KeyboardInterrupt
+
+    system.on_status = interrupt_once_the_new_host_runs
+
+    with pytest.raises(KeyboardInterrupt):
+        update(system, tmp_path, "b")
+
+    assert links(system.config) == ("a", "z")
+    assert system.host_release == "a" * 12
+    result = dogfood.read_state(system.config)["last_update"]["result"]
+    assert result == "interrupted; rolled back"
 
 
 def test_failed_build_leaves_the_running_release_alone(system, tmp_path) -> None:
