@@ -8,6 +8,7 @@ import contextlib
 import io
 import json
 import logging
+from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
@@ -2208,6 +2209,72 @@ def _picker(viewer: _FakeViewer) -> list[str]:
     return [tab["id"] for tab in viewer.of_type("state")[-1]["tabs"]]
 
 
+@contextlib.asynccontextmanager
+async def _explained_report_wait(chrome: _FakeChrome) -> AsyncIterator[None]:
+    """On a timeout, say whether the bridge's tab watch ran and how long the loop froze."""
+    loop = asyncio.get_running_loop()
+    # Held from the start: a watch that ends during the wait leaves all_tasks().
+    watches = [task for task in asyncio.all_tasks() if "_watch_owned" in repr(task.get_coro())]
+    longest_gap, last_sample = 0.0, loop.time()
+
+    async def sample_loop() -> None:
+        nonlocal longest_gap, last_sample
+        while True:
+            await asyncio.sleep(0.01)
+            now = loop.time()
+            longest_gap, last_sample = max(longest_gap, now - last_sample), now
+
+    sampler = asyncio.create_task(sample_loop())
+    try:
+        yield
+    except AssertionError as timed_out:
+        # A freeze still running when the wait gives up hasn't reached the sampler yet.
+        stall = max(longest_gap, loop.time() - last_sample)
+        states = [
+            "running"
+            if not task.done()
+            else "cancelled"
+            if task.cancelled()
+            else repr(task.exception())
+            for task in watches
+        ]
+        raise AssertionError(
+            f"{timed_out}: {len(chrome.sent('Page.getNavigationHistory'))} history reads, "
+            f"tab watches {states or 'none'}, longest event-loop stall {stall:.2f}s"
+        ) from timed_out
+    finally:
+        sampler.cancel()
+        await asyncio.gather(sampler, return_exceptions=True)
+
+
+@pytest.mark.parametrize("cause", ["watch_died", "loop_froze_at_the_end"])
+async def test_a_stuck_report_wait_names_its_cause(cause: str) -> None:
+    import time
+
+    async def _watch_owned() -> None:
+        await asyncio.Event().wait()
+
+    watch = asyncio.create_task(_watch_owned())
+    await asyncio.sleep(0)
+    try:
+        with pytest.raises(AssertionError) as failed:
+            async with _explained_report_wait(_FakeChrome()):
+                if cause == "watch_died":
+                    watch.cancel()
+                    await asyncio.gather(watch, return_exceptions=True)
+                else:
+                    time.sleep(0.3)  # the loop is frozen when the wait gives up
+                raise AssertionError("condition not met within 5s")
+    finally:
+        watch.cancel()
+        await asyncio.gather(watch, return_exceptions=True)
+    if cause == "watch_died":
+        assert "tab watches ['cancelled']" in str(failed.value)
+    else:
+        stall = float(str(failed.value).rsplit("stall ", 1)[1].rstrip("s"))
+        assert stall >= 0.3
+
+
 async def test_sessions_on_one_chrome_each_get_their_own_tab_and_picker(tmp_path: Path) -> None:
     state_file = tmp_path / "state.json"
     first_chrome = _FakeChrome(targets=[_PAGE])
@@ -2519,10 +2586,11 @@ async def test_a_tab_recorded_elsewhere_shows_up_while_frames_stream(
     try:
         if first_report == "timed_out":
             # A second report is only tried once the first has timed out.
-            await poll_until_async(
-                lambda: len(chrome.sent("Page.getNavigationHistory")) >= asked_before + 2,
-                timeout_s=5,
-            )
+            async with _explained_report_wait(chrome):
+                await poll_until_async(
+                    lambda: len(chrome.sent("Page.getNavigationHistory")) >= asked_before + 2,
+                    timeout_s=5,
+                )
             assert _picker(viewer) == ["page-1"]
             chrome.unanswered = set()
         await poll_until_async(lambda: _picker(viewer) == ["page-1", "page-2"], timeout_s=5)

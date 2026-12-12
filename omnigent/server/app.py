@@ -4255,7 +4255,6 @@ def create_app(
             },
         )
 
-    @app.exception_handler(Exception)
     async def _handle_unhandled_exception(
         request: Request,
         exc: Exception,
@@ -4350,6 +4349,23 @@ def create_app(
                 },
             },
         )
+
+    @app.exception_handler(Exception)
+    async def _answer_unhandled_exception(request: Request, exc: Exception) -> JSONResponse:
+        """
+        Answer an unhandled exception and close its connection.
+
+        The framework re-raises the exception after this response and the server
+        then closes the socket, so say so: a keep-alive client or proxy must not
+        send its next request on a connection that is about to close.
+
+        :param request: The incoming request.
+        :param exc: The unhandled exception.
+        :returns: The catch-all's response, marked ``Connection: close``.
+        """
+        response = await _handle_unhandled_exception(request, exc)
+        response.headers["Connection"] = "close"
+        return response
 
     def _host_is_online(host_id: str) -> bool:
         """
@@ -5093,7 +5109,9 @@ def create_app(
         if user_id is None:
             return {"user_id": None, "is_admin": False}
         listed = admin_list.is_admin(user_id)
-        flagged = permission_store is not None and permission_store.is_admin(user_id)
+        flagged = permission_store is not None and await asyncio.to_thread(
+            permission_store.is_admin, user_id
+        )
         if listed and not flagged and permission_store is not None:
             # Same promotion OIDC runs at login (see routes/auth.py). Best-effort:
             # a failed write must not break identity resolution.
