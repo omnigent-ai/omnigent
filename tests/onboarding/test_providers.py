@@ -317,6 +317,12 @@ def test_get_models_preserves_context_and_cache_pricing_metadata() -> None:
         ("system.ai.kimi-k3", "databricks", "databricks-kimi-k3"),
         ("SYSTEM.AI.KIMI-K3", "databricks", "databricks-kimi-k3"),
         ("system.ai.kimi-k2.7-code", "moonshot", "kimi-k2.7-code"),
+        ("my_catalog.my_schema.kimi-k3", "databricks", "databricks-kimi-k3"),
+        ("My_Catalog.Default.KIMI-K3", "databricks", "databricks-kimi-k3"),
+        ("my_catalog.my_schema.kimi-k2.7-code", "moonshot", "kimi-k2.7-code"),
+        ("my_catalog.my_schema.claude-opus-4-8", "anthropic", "claude-opus-4-8"),
+        ("system.ai.kimi-k3:0", "databricks", "databricks-kimi-k3"),
+        ("system.ai.claude-opus-4-8:0[1m]", "anthropic", "claude-opus-4-8"),
         ("kimi-k3-databricks", "moonshot", "kimi-k3"),
         ("claude-opus-4-8[1m]", "anthropic", "claude-opus-4-8"),
         ("CLAUDE-OPUS-4-8[1M]", "anthropic", "claude-opus-4-8"),
@@ -339,22 +345,26 @@ def test_find_catalog_models_resolves_provider_and_vendor_namespaces(
     assert [(match.provider, match.name) for match in matches] == [(provider, name)]
 
 
-def test_kimi_native_forwarder_ids_price_and_size_from_the_catalog() -> None:
+@pytest.mark.parametrize(
+    "namespace",
+    ["system.ai", "my_catalog.my_schema"],
+)
+def test_kimi_native_forwarder_ids_price_and_size_from_the_catalog(namespace: str) -> None:
     """The ids the kimi-native forwarder reports resolve through the catalog.
 
-    ``system.ai.kimi-k3`` (Databricks Unity Catalog system model) prices at
-    its ``databricks-kimi-k3`` serving row; a kimi CLI alias such as
+    A Unity Catalog name such as ``system.ai.kimi-k3`` prices at its
+    ``databricks-kimi-k3`` serving row; a kimi CLI alias such as
     ``kimi-k3-databricks`` resolves to the Moonshot family row.
     """
     from omnigent.llms.context_window import fetch_model_pricing, find_model_context_window
 
-    databricks = fetch_model_pricing("system.ai.kimi-k3")
+    databricks = fetch_model_pricing(f"{namespace}.kimi-k3")
     assert databricks is not None
     assert databricks.input_per_token == pytest.approx(2.99999e-6)
     assert databricks.output_per_token == pytest.approx(15.00002e-6)
     assert databricks.cache_read_per_token == pytest.approx(0.30002e-6)
     assert databricks.cache_write_per_token == pytest.approx(2.99999e-6)
-    assert find_model_context_window("system.ai.kimi-k3") == 1_000_000
+    assert find_model_context_window(f"{namespace}.kimi-k3") == 1_000_000
 
     moonshot = fetch_model_pricing("kimi-k3-databricks")
     assert moonshot is not None
@@ -364,7 +374,7 @@ def test_kimi_native_forwarder_ids_price_and_size_from_the_catalog() -> None:
     assert moonshot.cache_write_per_token is None
     assert find_model_context_window("kimi-k3-databricks") == 262_144
 
-    assert fetch_model_pricing("system.ai.no-such-model") is None
+    assert fetch_model_pricing(f"{namespace}.no-such-model") is None
 
 
 @pytest.mark.parametrize(
@@ -1126,6 +1136,22 @@ def test_unknown_provider_gets_default_api_key_mode() -> None:
 )
 def test_fireworks_catalog_lookup_scope(model: str, target: tuple[str, str]) -> None:
     assert _providers_mod._catalog_lookup_targets(model)[0] == target
+
+
+@pytest.mark.parametrize(
+    ("model", "unity_catalog"),
+    [
+        ("my_catalog.my_schema.gpt-6-1-sol", True),
+        ("my-catalog.my-schema.gpt-6-1-sol", True),
+        ("global.openai.gpt-6.1-sol", False),
+        ("us.amazon.nova-pro-v1:0", False),
+        ("qwen3.5.1-coder", False),
+    ],
+)
+def test_unity_catalog_lookup_scope(model: str, unity_catalog: bool) -> None:
+    """Only ``<catalog>.<schema>.<model>`` names look up a Databricks serving row."""
+    providers = {provider for provider, _ in _providers_mod._catalog_lookup_targets(model)}
+    assert ("databricks" in providers) is unity_catalog
 
 
 def test_find_catalog_models_prices_fireworks_gateway_id() -> None:
