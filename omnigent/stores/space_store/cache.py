@@ -78,6 +78,18 @@ def _size_of(value: object) -> int:
     return _OVERHEAD_BYTES
 
 
+# A space keeps at most this many scoped drops; beyond it the whole space is dropped instead.
+_MAX_SCOPED_DROPS: Final = 1024
+
+
+def _covering_paths(directory: str, kind: str, name: str) -> list[str]:
+    """The paths whose scoped drops reach an entry: its directory, each ancestor, and its file."""
+    paths = [*_ancestors(directory), directory]
+    if kind == _FILE:
+        paths.append(f"{directory}/{name}" if directory else name)
+    return paths
+
+
 def _private(value: Any) -> Any:
     """A copy the cache owns, so callers cannot change what it holds."""
     return copy.deepcopy(value)
@@ -104,11 +116,16 @@ class SpaceCache:
         self.commit = commit if commit is not None else GroupCommit()
         self._lock = threading.RLock()
         # Insertion order is LRU order, globally and per space.
-        self._entries: OrderedDict[EntryKey, tuple[int, object, int]] = OrderedDict()
+        self._entries: OrderedDict[EntryKey, tuple[int, object, int, int]] = OrderedDict()
         self._space_entries: dict[str, OrderedDict[EntryKey, int]] = {}
         # One counter feeds every epoch, so a retired space never reuses an epoch a fill holds.
         self._epochs: dict[str, int] = {}
         self._epoch_counter = 0
+        # Scoped drops (a delete of a path) per space: (scope, path) -> the clock when it ran.
+        # An entry is stale when a drop covering it ran after the entry was filled. A drop costs
+        # one dictionary write, whatever the number of cached entries.
+        self._drops: dict[str, dict[tuple[str, str], int]] = {}
+        self._clock = 0
         # The cache epoch (see :meth:`set_epoch`); 0 until the owner turns the cache on.
         self._epoch_value = 0
         self._filling: dict[str, int] = {}
@@ -149,9 +166,22 @@ class SpaceCache:
         self._epochs[space_id] = self._epoch_counter
 
     def _retire_if_idle(self, space_id: str) -> None:
-        """Forget a space's epoch once nothing can hold it: no fill in flight, nothing cached."""
+        """Forget a space's epoch and drops once nothing can hold them: no fill in flight, nothing
+        cached. A fill that started before a drop is refused by its epoch, not by its drop."""
         if space_id not in self._filling and space_id not in self._space_entries:
             self._epochs.pop(space_id, None)
+            self._drops.pop(space_id, None)
+
+    def _covered(self, key: EntryKey, filled_at: int) -> bool:
+        """Whether a scoped drop covering *key* ran after it was filled."""
+        drops = self._drops.get(key[0])
+        if not drops:
+            return False
+        for path in _covering_paths(key[2], key[3], key[4]):
+            when = drops.get((key[1], path))
+            if when is not None and when > filled_at:
+                return True
+        return False
 
     @property
     def epoch_value(self) -> int:
@@ -175,7 +205,7 @@ class SpaceCache:
             item = self._entries.get(key)
             if item is None:
                 return _MISS
-            if item[2] != self._epoch_value:
+            if item[2] != self._epoch_value or self._covered(key, item[3]):
                 self._evict(key)
                 return _MISS
             self._entries.move_to_end(key)
@@ -203,13 +233,13 @@ class SpaceCache:
             while self._bytes + size > self._max_bytes and self._entries:
                 self._evict(next(iter(self._entries)))
             space_order = self._space_entries.setdefault(space, OrderedDict())
-            self._entries[key] = (size, value, self._epoch_value)
+            self._entries[key] = (size, value, self._epoch_value, self._clock)
             space_order[key] = size
             self._bytes += size
             self._space_bytes[space] = self._space_bytes.get(space, 0) + size
 
     def _evict(self, key: EntryKey) -> None:
-        size, _value, _epoch = self._entries.pop(key)
+        size, _value, _epoch, _filled_at = self._entries.pop(key)
         self._bytes -= size
         space = key[0]
         order = self._space_entries.get(space)
@@ -243,21 +273,20 @@ class SpaceCache:
                 self._evict(key)
 
     def drop_subtree(self, space_id: str, scope: str, path: str) -> None:
-        """Drop everything at or under *path*, and its parent's listing."""
-        prefix = f"{path}/" if path else ""
+        """Drop everything at or under *path*, and its parent's listing.
+
+        The drop is one recorded generation, so its cost does not grow with the cached entries:
+        covered entries are found and evicted lazily when a lookup reaches them.
+        """
         with self._lock:
             self._bump(space_id)
-            for key in list(self._space_entries.get(space_id, ())):
-                if key[1] != scope:
-                    continue
-                # A file entry is named by its directory and its name, so both forms are matched:
-                # the directory under the path, and the file's own path.
-                if key[2] == path or key[2].startswith(prefix):
-                    self._evict(key)
-                elif key[3] == _FILE:
-                    file_path = f"{key[2]}/{key[4]}" if key[2] else key[4]
-                    if file_path == path or file_path.startswith(prefix):
-                        self._evict(key)
+            drops = self._drops.setdefault(space_id, {})
+            if len(drops) >= _MAX_SCOPED_DROPS and (scope, path) not in drops:
+                # Bounded bookkeeping: past the limit the whole space goes, which is the same drop.
+                self.drop_space(space_id)
+                return
+            self._clock += 1
+            drops[(scope, path)] = self._clock
             parent = path.rpartition("/")[0]
             listing = (space_id, scope, parent, _LISTING, "")
             if path and listing in self._entries:
@@ -267,6 +296,7 @@ class SpaceCache:
         """Forget everything cached for a space, in every scope."""
         with self._lock:
             self._bump(space_id)
+            self._drops.pop(space_id, None)
             for key in list(self._space_entries.get(space_id, ())):
                 self._evict(key)
             self._retire_if_idle(space_id)

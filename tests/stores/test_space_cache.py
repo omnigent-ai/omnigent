@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from omnigent.stores.space_store import Conflict, NotFound, SpaceFiles
-from omnigent.stores.space_store.cache import SpaceCache
+from omnigent.stores.space_store.cache import _MISS, SpaceCache
 from omnigent.stores.space_store.group_commit import GroupCommit
 from omnigent.stores.space_store.local import LocalSpaceFiles
 
@@ -493,3 +493,42 @@ def test_a_committed_create_replaces_a_cached_absence_even_when_its_fill_is_reje
     monkeypatch.undo()
 
     assert files.read_json("data/cards/late.json") == {"title": "Late"}
+
+
+def test_a_subtree_drop_costs_one_recorded_generation_however_many_entries_are_cached(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cache = SpaceCache()
+    for index in range(5000):
+        cache.put(
+            (SPACE, "shared", f"cards/{index}", "f", "record.json"),
+            {"n": index},
+            cache.epoch(SPACE),
+        )
+    evicted: list[tuple[str, ...]] = []
+    original_evict = cache._evict
+
+    def counting_evict(key):  # type: ignore[no-untyped-def]
+        evicted.append(key)
+        original_evict(key)
+
+    monkeypatch.setattr(cache, "_evict", counting_evict)
+
+    cache.drop_subtree(SPACE, "shared", "cards/7")
+
+    # The drop touched no entry: it recorded one generation.
+    assert evicted == []
+    # A covered entry is a miss; the lookup evicts it lazily.
+    assert cache.get((SPACE, "shared", "cards/7", "f", "record.json")) is _MISS
+    assert evicted == [(SPACE, "shared", "cards/7", "f", "record.json")]
+    # Entries outside the path are still served.
+    assert cache.get((SPACE, "shared", "cards/8", "f", "record.json")) == {"n": 8}
+
+
+def test_an_entry_filled_after_a_subtree_drop_is_served() -> None:
+    cache = SpaceCache()
+    cache.put((SPACE, "shared", "cards", "f", "a.json"), {"v": 1}, cache.epoch(SPACE))
+    cache.drop_subtree(SPACE, "shared", "cards")
+    assert cache.get((SPACE, "shared", "cards", "f", "a.json")) is _MISS
+    cache.put((SPACE, "shared", "cards", "f", "a.json"), {"v": 2}, cache.epoch(SPACE))
+    assert cache.get((SPACE, "shared", "cards", "f", "a.json")) == {"v": 2}
