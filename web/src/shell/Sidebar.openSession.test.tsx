@@ -1,18 +1,21 @@
 // The open session always has a sidebar row: opening one from search reveals it
 // even when it is archived or older than the loaded list pages.
+import { Suspense } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@/hooks/useScopeCache", () => import("@/test/mockScopeCache"));
 import { SidebarDataProvider } from "@/hooks/useSidebarData";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { MemoryRouter, Route, Routes, useParams } from "react-router-dom";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import * as identity from "@/lib/identity";
 import { writeSessionFilter } from "@/lib/sessionFilterPreferences";
 import { sidebarConfig, type SidebarConfig } from "@/lib/sidebarConfig";
+import { EXPANDED_PROJECT_SECTIONS_STORAGE_KEY } from "@/shell/sidebarNav";
 import { conversation, conversationPage } from "@/test/sidebarMockHelpers";
 import { rememberOpenSessionRow } from "@/hooks/useOpenSessionRow";
+import { PINNED_LABEL_KEY } from "@/lib/sessionListCache";
 
 const mocks = vi.hoisted(() => ({
   archive: { mutate: vi.fn() },
@@ -38,6 +41,12 @@ import { Sidebar } from "./Sidebar";
 // While true, the list hook reports its first page as still loading.
 let listLoading = false;
 
+/** Suspends once the route leaves `openId`, leaving the navigation pending. */
+function HoldNavigation({ openId }: { openId: string }) {
+  if (useParams().conversationId !== openId) throw new Promise(() => {});
+  return null;
+}
+
 const LOADED = [
   conversation("conv_recent", { title: "Recent work", updated_at: 300 }),
   conversation("conv_middle", { title: "Middle work", updated_at: 200 }),
@@ -47,6 +56,7 @@ const LOADED = [
  * Render the sidebar on `/c/<openId>` with the given loaded list. `pickedRow`
  * is the search row the command palette kept when the session was opened from
  * it. `sharedWithMore`, when given, is the shared scope's first page with more to load.
+ * `holdNavigation` keeps a navigation away from the open session pending.
  */
 function renderOpenSession(
   openId: string,
@@ -56,7 +66,13 @@ function renderOpenSession(
     config = sidebarConfig,
     sharedWithMore,
     childId,
-  }: { config?: SidebarConfig; sharedWithMore?: Conversation[]; childId?: string } = {},
+    holdNavigation = false,
+  }: {
+    config?: SidebarConfig;
+    sharedWithMore?: Conversation[];
+    childId?: string;
+    holdNavigation?: boolean;
+  } = {},
 ) {
   vi.mocked(useConversations).mockImplementation((...args) =>
     listLoading
@@ -81,9 +97,19 @@ function renderOpenSession(
       <SidebarDataProvider config={config}>
         <TooltipProvider>
           <MemoryRouter initialEntries={[`/c/${childId ?? openId}`]}>
-            <Routes>
-              <Route path="/c/:conversationId" element={<Sidebar open onClose={vi.fn()} />} />
-            </Routes>
+            <Suspense fallback={null}>
+              <Routes>
+                <Route
+                  path="/c/:conversationId"
+                  element={
+                    <>
+                      <Sidebar open onClose={vi.fn()} />
+                      {holdNavigation && <HoldNavigation openId={childId ?? openId} />}
+                    </>
+                  }
+                />
+              </Routes>
+            </Suspense>
           </MemoryRouter>
         </TooltipProvider>
       </SidebarDataProvider>
@@ -156,22 +182,67 @@ describe("Sidebar open session reveal", () => {
     expect(mocks.archive.mutate).toHaveBeenCalledWith({ id: "conv_archived", archived: false });
   });
 
-  it("lists an archived filed session under Sessions, not its project folder", async () => {
+  it.each([
+    { filter: "mine", expanded: false, pinned: false },
+    { filter: "mine", expanded: true, pinned: false },
+    { filter: "all", expanded: false, pinned: false },
+    // Archiving drops only the archiver's pin, so a session another user archived keeps the owner's.
+    { filter: "mine", expanded: false, pinned: true },
+  ] as const)(
+    "lists an archived filed session under its project folder ($filter, expanded: $expanded, pinned: $pinned)",
+    async ({ filter, expanded, pinned }) => {
+      mocks.projects = [{ id: "proj_1", name: "Customer X" }];
+      writeSessionFilter(filter);
+      if (expanded)
+        localStorage.setItem(EXPANDED_PROJECT_SECTIONS_STORAGE_KEY, JSON.stringify(["Customer X"]));
+      const live = conversation("conv_filed", {
+        title: "Live filed work",
+        owner: "me",
+        project_id: "proj_1",
+      });
+      const archived = conversation("conv_archived", {
+        title: "Archived filed work",
+        archived: true,
+        owner: "me",
+        project_id: "proj_1",
+        labels: pinned ? { [PINNED_LABEL_KEY]: "1" } : {},
+      });
+      renderOpenSession("conv_archived", [...LOADED, live], archived);
+
+      const row = await findOpenRow(/Archived filed work/);
+      const header = screen.getByRole("button", { name: /^Customer X/ });
+      expect(header).toHaveAttribute("aria-expanded", String(expanded));
+      const folder = header.closest("section")!;
+      expect(folder).toContainElement(row);
+      expect(sessionsSection()).not.toContainElement(row);
+      // A collapsed folder holds only the open session; an expanded one lists its live rows too.
+      expect(within(folder).queryByRole("link", { name: /Live filed work/ }) !== null).toBe(
+        expanded,
+      );
+
+      fireEvent.click(
+        within(row.closest("li")!).getByRole("button", { name: "Unarchive conversation" }),
+      );
+      expect(mocks.archive.mutate).toHaveBeenCalledWith({ id: "conv_archived", archived: false });
+    },
+  );
+
+  it("keeps an archived filed session in its folder until a clicked row's navigation lands", async () => {
     mocks.projects = [{ id: "proj_1", name: "Customer X" }];
+    localStorage.setItem(EXPANDED_PROJECT_SECTIONS_STORAGE_KEY, JSON.stringify(["Customer X"]));
     const archived = conversation("conv_archived", {
       title: "Archived filed work",
       archived: true,
       owner: "me",
       project_id: "proj_1",
     });
-    renderOpenSession("conv_archived", LOADED, archived);
+    renderOpenSession("conv_archived", LOADED, archived, { holdNavigation: true });
+    await findOpenRow(/Archived filed work/);
 
-    const row = await findOpenRow(/Archived filed work/);
-    expect(sessionsSection()).toContainElement(row);
-    expect(screen.getByRole("button", { name: /^Customer X/ })).toHaveAttribute(
-      "aria-expanded",
-      "false",
-    );
+    // The clicked row is marked active before the route changes.
+    fireEvent.click(screen.getByRole("link", { name: /Recent work/ }));
+    const folder = screen.getByRole("button", { name: /^Customer X/ }).closest("section")!;
+    expect(folder).toContainElement(screen.getByRole("link", { name: /Archived filed work/ }));
   });
 
   it("does not list other archived sessions on the default view", async () => {

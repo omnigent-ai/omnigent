@@ -439,11 +439,12 @@ the header menu), and each place is a separate entry point.
 - `unarchive`: offered on archived rows, in bulk selection, and in the header
   menu of an archived session. Unarchiving a row in Settings › Archived opens
   the restored session, unless you have moved on before it finishes. An archived session opened from ⌘K search or a
-  link also gets its row on the live sidebar views while it is open, outside
-  Pinned and project folders, so you can unarchive it from that row. A shared
-  session opened from search lists on All and Shared, without Unarchive unless
-  you own it. A shared session opened by direct link gets no row unless you
-  have owner-level access, because the session response carries no owner.
+  link also gets its row on the live sidebar views while it is open, under its
+  project folder if it has one but never under Pinned, so you can unarchive it
+  from that row. A shared session opened from search lists on All and Shared,
+  without Unarchive unless you own it. A shared session opened by direct link
+  gets no row unless you have owner-level access, because the session response
+  carries no owner.
 - `delete`: confirmed, then removed from the list and the server.
 - `export`: Export in the header menu saves the transcript as a local file.
 - `unread`: Mark as unread flags a session to revisit and survives a reload,
