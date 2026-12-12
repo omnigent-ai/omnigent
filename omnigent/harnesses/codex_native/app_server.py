@@ -11,10 +11,12 @@ import logging
 import os
 import re
 import shlex
+import signal
 import socket
 import sqlite3
 import sys
 import tempfile
+import threading
 import uuid
 from collections.abc import (
     AsyncIterator,
@@ -30,12 +32,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, NoReturn, TypeAlias, cast
 
+import psutil  # type: ignore[import-untyped]
 import tomlkit
 import websockets
 from cachetools import TTLCache
 from websockets.asyncio.client import ClientConnection
 from websockets.exceptions import ConnectionClosed
 
+from omnigent._platform import IS_POSIX
 from omnigent.models import model_catalog
 from omnigent.telemetry.surface import CLIENT_SURFACE_ENV_VAR
 from omnigent.util.json_types import JsonObject as _JsonObject
@@ -150,6 +154,9 @@ _EFFORT_REPAIR_WRITE_TIMEOUT_SECONDS = 2.0
 _EFFORT_CONNECT_TIMEOUT_SECONDS = 2.0
 _EFFORT_SETTINGS_UPDATE_TIMEOUT_SECONDS = 2.0
 _EFFORT_CLOSE_TIMEOUT_SECONDS = 2.0
+# Longest a session close waits for codex to reap the MCP servers it stops first.
+_MCP_PRESTOP_TIMEOUT_SECONDS = 1.0
+_MCP_PRESTOP_POLL_SECONDS = 0.02
 _MODEL_PROVIDER_READ_TIMEOUT_SECONDS = 2.0
 # Model discovery is a best-effort side process whose callers fall back to a
 # cached or bundled catalog, so it keeps a short readiness budget.
@@ -2639,6 +2646,8 @@ class CodexNativeAppServer:
     # First TLS certificate failure the launcher printed; mirrored into the
     # bridge so the forwarder can fail a stuck turn with the cause.
     certificate_failure: CertificateFailure | None = field(default=None, init=False)
+    # Set when the session is closing for good: close() then stops codex's MCP servers first.
+    stop_mcp_servers_on_close: bool = field(default=False, init=False)
     _stderr_diagnostics: CodexStderrDiagnostics | None = field(default=None, init=False)
 
     def _mcp_launch_context(self) -> tuple[Sequence[str], Path]:
@@ -3327,7 +3336,13 @@ class CodexNativeAppServer:
         :returns: None.
         """
         if self.proc is not None and self.proc.returncode is None:
-            _terminate_process_tree(self.proc)
+            try:
+                if self.stop_mcp_servers_on_close:
+                    listen = self.listen_url or f"unix://{self.socket_path}"
+                    await _stop_codex_mcp_servers(self.proc.pid, listen)
+            finally:
+                # Even a cancelled or failed pre-stop must not leave codex running.
+                _terminate_process_tree(self.proc)
             try:
                 await asyncio.wait_for(self.proc.wait(), timeout=5.0)
             except TimeoutError:
@@ -6078,6 +6093,158 @@ def _process_group_id(process: asyncio.subprocess.Process) -> int:
         with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
             return os.getpgid(process.pid)
     return process.pid
+
+
+def _codex_child_group_leaders(
+    root_pid: int, listen_url: str
+) -> tuple[set[int], list[psutil.Process]] | None:
+    """
+    Find the children codex runs as process-group leaders: its stdio MCP servers.
+
+    The codex processes are the launched process and any descendant still carrying
+    *listen_url* (a wrapper such as the npm shim re-launches the native binary).
+
+    :param root_pid: The launched app-server process id.
+    :param listen_url: The app-server's ``--listen`` argument.
+    :returns: Codex pids and the group leaders they parent, or ``None`` without
+        process groups.
+    """
+    if not IS_POSIX:
+        return None
+    root = psutil.Process(root_pid)
+    descendants = root.children(recursive=True)
+    codex_pids = {root.pid}
+    for process in descendants:
+        with contextlib.suppress(psutil.Error):
+            if listen_url in process.cmdline():
+                codex_pids.add(process.pid)
+    protected = {os.getpgid(root_pid), os.getpgrp(), os.getpgid(os.getppid())}
+    leaders = []
+    for process in descendants:
+        with contextlib.suppress(psutil.Error, OSError):
+            pgid = os.getpgid(process.pid)
+            if (
+                process.pid not in codex_pids
+                and pgid == process.pid
+                and pgid not in protected
+                and process.ppid() in codex_pids
+            ):
+                leaders.append(process)
+    return codex_pids, leaders
+
+
+def _signal_codex_child_group(leader: psutil.Process, codex_pids: set[int]) -> bool:
+    """
+    SIGTERM *leader*'s group if it is still the same process and still codex's child.
+
+    :returns: Whether the signal was sent.
+    """
+    try:
+        if (
+            not leader.is_running()
+            or leader.ppid() not in codex_pids
+            or os.getpgid(leader.pid) != leader.pid
+        ):
+            return False
+        os.killpg(leader.pid, signal.SIGTERM)
+    except (psutil.Error, OSError):
+        return False
+    return True
+
+
+async def _call_in_daemon_thread[Result](call: Callable[[], Result], *, timeout: float) -> Result:
+    """
+    Run *call* on a daemon thread and await it for at most *timeout* seconds.
+
+    Unlike the default executor, an overrunning daemon thread cannot hold up the
+    runner's shutdown; its late result is dropped.
+
+    :raises TimeoutError: If *call* has not finished in time.
+    """
+    loop = asyncio.get_running_loop()
+    future: asyncio.Future[Result] = loop.create_future()
+
+    def _deliver(result: Result | None, error: BaseException | None) -> None:
+        if future.done():
+            return
+        if error is not None:
+            future.set_exception(error)
+        else:
+            future.set_result(cast("Result", result))
+
+    def _run() -> None:
+        result: Result | None = None
+        error: BaseException | None = None
+        try:
+            result = call()
+        except BaseException as exc:  # noqa: BLE001 - re-raised on the awaiting side.
+            error = exc
+        with contextlib.suppress(RuntimeError):  # the loop already closed
+            loop.call_soon_threadsafe(_deliver, result, error)
+
+    threading.Thread(target=_run, name="codex-mcp-prestop", daemon=True).start()
+    return await asyncio.wait_for(future, timeout)
+
+
+async def _stop_codex_mcp_servers(root_pid: int, listen_url: str) -> None:
+    """
+    Stop codex's stdio MCP servers and wait, bounded, until codex has reaped them.
+
+    Codex's own shutdown signals these groups, then waits out a 2 s grace while the
+    exited child is unreaped. A server that exits first is reaped on codex's normal
+    path, so the SIGTERM that follows ends codex promptly. Logs one line per close
+    with the path taken, so a slow close can be attributed.
+
+    :param root_pid: The launched app-server process id.
+    :param listen_url: The app-server's ``--listen`` argument.
+    """
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    deadline = started + _MCP_PRESTOP_TIMEOUT_SECONDS
+    try:
+        found = await _call_in_daemon_thread(
+            lambda: _codex_child_group_leaders(root_pid, listen_url),
+            timeout=_MCP_PRESTOP_TIMEOUT_SECONDS,
+        )
+    except TimeoutError:
+        _logger.info(
+            "Codex MCP pre-stop timed out finding process groups after %.2fs",
+            loop.time() - started,
+        )
+        return
+    except Exception:  # discovery is best effort; close() still signals codex
+        _logger.debug("Codex MCP pre-stop could not list process groups", exc_info=True)
+        found = None
+    if found is None:
+        _logger.info("Codex MCP pre-stop skipped: process groups unavailable")
+        return
+    discovered = loop.time()
+    if discovered >= deadline:
+        _logger.info(
+            "Codex MCP pre-stop skipped: discovery used the whole budget (%.2fs)",
+            discovered - started,
+        )
+        return
+    codex_pids, leaders = found
+    stopped = [leader for leader in leaders if _signal_codex_child_group(leader, codex_pids)]
+    while running := [leader for leader in stopped if leader.is_running()]:
+        if loop.time() >= deadline:
+            _logger.info(
+                "Codex MCP pre-stop timed out after %.2fs (discovery %.2fs): codex reaped "
+                "%d of %d group(s); closing codex without it",
+                loop.time() - started,
+                discovered - started,
+                len(stopped) - len(running),
+                len(stopped),
+            )
+            return
+        await asyncio.sleep(_MCP_PRESTOP_POLL_SECONDS)
+    _logger.info(
+        "Codex MCP pre-stop reaped %d group(s) in %.2fs (discovery %.2fs) before SIGTERM",
+        len(stopped),
+        loop.time() - started,
+        discovered - started,
+    )
 
 
 def _kill_process_tree(process: asyncio.subprocess.Process) -> None:

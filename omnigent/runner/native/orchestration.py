@@ -310,7 +310,31 @@ async def _cancel_auto_forwarder_task(session_id: str) -> None:
         )
 
 
-async def teardown_codex_native_app_server(session_id: str) -> None:
+def _codex_turn_in_flight(bridge_dir: Path | None) -> bool:
+    """Whether the session, or a child thread on its app-server, may still be working.
+
+    The bridge records the parent's running turn or shell command; the live forwarder
+    knows its side chats' and sub-agents' turns. Anything unknown counts as running.
+    """
+    from omnigent.harnesses.codex_native.bridge import read_bridge_state
+    from omnigent.harnesses.codex_native.side_chat import child_work_may_be_in_flight
+
+    if bridge_dir is None:
+        return True
+    try:
+        state = read_bridge_state(bridge_dir)
+    except Exception:  # noqa: BLE001 - an unreadable state keeps codex's own shutdown.
+        return True
+    if state is None:
+        return True
+    return any(
+        (state.active_turn_id, state.pending_shell_command_id, state.active_shell_turn_id)
+    ) or child_work_may_be_in_flight(bridge_dir)
+
+
+async def teardown_codex_native_app_server(
+    session_id: str, *, stop_mcp_servers_first: bool = False
+) -> None:
     """
     Tear down a host-spawned codex-native session's app-server subprocess.
 
@@ -326,6 +350,10 @@ async def teardown_codex_native_app_server(session_id: str) -> None:
     the remembered launch directory is retired.
 
     :param session_id: Session/conversation id, e.g. ``"conv_abc123"``.
+    :param stop_mcp_servers_first: The session is closing for good (delete or
+        runner shutdown), so stop codex's stdio MCP servers before codex itself;
+        its own shutdown would otherwise wait out a 2 s grace on them. Skipped
+        while Codex still runs a turn, so its tool calls end as interrupted.
     :returns: None.
     """
     app_server = _AUTO_CODEX_APP_SERVERS.get(session_id)
@@ -333,6 +361,17 @@ async def teardown_codex_native_app_server(session_id: str) -> None:
     if app_server is None:
         _AUTO_CODEX_BRIDGE_DIRS.pop(session_id, None)
         return
+    # Read synchronously, as the interrupt path does: an await here would let a
+    # cancelled delete skip the forwarder cancel below and leave codex running.
+    if stop_mcp_servers_first:
+        if _codex_turn_in_flight(bridge_dir):
+            # Worded apart from the pre-stop's own lines: none of those may log here.
+            _logger.info(
+                "Codex session close keeps codex's own shutdown: work may be in flight",
+                extra={"session_id": session_id},
+            )
+        else:
+            app_server.stop_mcp_servers_on_close = True
     await _cancel_auto_forwarder_task(session_id)
     registered_server = _AUTO_CODEX_APP_SERVERS.get(session_id)
     if registered_server is app_server:
@@ -369,7 +408,7 @@ async def teardown_all_codex_native_app_servers() -> None:
     """
     for session_id in list(_AUTO_CODEX_APP_SERVERS):
         with contextlib.suppress(Exception):
-            await teardown_codex_native_app_server(session_id)
+            await teardown_codex_native_app_server(session_id, stop_mcp_servers_first=True)
 
 
 async def teardown_opencode_native_server(session_id: str) -> None:

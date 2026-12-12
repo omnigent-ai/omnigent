@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 from dataclasses import dataclass
@@ -475,6 +476,173 @@ async def test_teardown_codex_native_app_server_cancels_forwarder_and_closes_ser
         runner_app_mod._AUTO_CODEX_APP_SERVERS.pop(session_id, None)
         orchestration._AUTO_CODEX_BRIDGE_DIRS.pop(session_id, None)
         await _drain_forwarder_runs([run, replacement_run])
+
+
+def _register_parent_forwarder(bridge_dir: Path, child_work: str | None) -> Any:
+    """Register the live parent forwarder the teardown gate reads, with optional child work."""
+    from omnigent.harnesses.codex_native import side_chat
+    from omnigent.harnesses.codex_native.forwarder import _CodexForwarderState
+
+    state = _CodexForwarderState()
+    if child_work == "child_turn":
+        stream = state.child_stream(httpx.AsyncClient(), "thread_child", "conv_child")
+        stream.active_turn_id = "turn_child"
+    elif child_work == "child_pending":
+        state.pending_child_threads["thread_child"] = "thread_codex"
+    elif child_work == "child_waiting":
+        state.child_turn_status_by_thread["thread_child"] = "waiting"
+    elif child_work == "child_queued":
+        # A mapped child whose turn/started still waits in its delivery lane: the
+        # stream exists, but the forwarder hasn't applied the new turn yet.
+        state.subagents_by_thread["thread_child"] = "conv_child"
+        state.child_stream(httpx.AsyncClient(), "thread_child", "conv_child")
+    elif child_work == "child_idle":
+        state.subagents_by_thread["thread_child"] = "conv_child"
+    client = object()
+    side_chat.register_side_chat_forwarder(
+        bridge_dir,
+        codex_client=client,  # type: ignore[arg-type]
+        ap_client=object(),  # type: ignore[arg-type]
+        forwarder_state=state,
+    )
+    return client
+
+
+@pytest.mark.parametrize(
+    ("closing_for_good", "bridge_turn", "stops_mcp_servers_first"),
+    [
+        (True, None, True),
+        # A running turn or shell command keeps codex's own shutdown, so it ends interrupted.
+        (True, "turn_live", False),
+        (True, "pending_shell", False),
+        (True, "active_shell", False),
+        (True, "no-state", False),
+        # An idle parent with a side chat or sub-agent on its app-server, working or not:
+        # child turns can lag the forwarder, so any known child keeps codex's shutdown.
+        (True, "child_turn", False),
+        (True, "child_pending", False),
+        (True, "child_waiting", False),
+        (True, "child_queued", False),
+        (True, "child_idle", False),
+        # Without its live forwarder, child work is unknown.
+        (True, "no-forwarder", False),
+        (False, None, False),
+    ],
+)
+@pytest.mark.asyncio
+async def test_teardown_stops_mcp_servers_first_only_without_a_running_turn(
+    tmp_path: Path, closing_for_good: bool, bridge_turn: str | None, stops_mcp_servers_first: bool
+) -> None:
+    from omnigent.runner.native import orchestration
+
+    session_id = "5eed5eed000000000000000000000001"
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    if bridge_turn != "no-state":
+        codex_native_bridge.write_bridge_state(
+            bridge_dir,
+            codex_native_bridge.CodexNativeBridgeState(
+                session_id=session_id,
+                socket_path="ws://127.0.0.1:1",
+                thread_id="thread_codex",
+                codex_home=str(tmp_path / "codex-home"),
+                active_turn_id=bridge_turn if bridge_turn == "turn_live" else None,
+                pending_shell_command_id="cmd_1" if bridge_turn == "pending_shell" else None,
+                active_shell_turn_id="shell_1" if bridge_turn == "active_shell" else None,
+            ),
+        )
+    seen: list[bool] = []
+
+    class _FakeAppServer:
+        stop_mcp_servers_on_close = False
+
+        async def close(self) -> None:
+            seen.append(self.stop_mcp_servers_on_close)
+
+    from omnigent.harnesses.codex_native import side_chat
+
+    if bridge_turn != "no-forwarder":
+        child_work = bridge_turn if bridge_turn and bridge_turn.startswith("child_") else None
+        _register_parent_forwarder(bridge_dir, child_work)
+    try:
+        runner_app_mod._AUTO_CODEX_APP_SERVERS[session_id] = _FakeAppServer()
+        orchestration._AUTO_CODEX_BRIDGE_DIRS[session_id] = bridge_dir
+        await runner_app_mod.teardown_codex_native_app_server(
+            session_id, stop_mcp_servers_first=closing_for_good
+        )
+        assert seen == [stops_mcp_servers_first]
+    finally:
+        side_chat._side_chat_forwarders.pop(bridge_dir, None)
+        runner_app_mod._AUTO_CODEX_APP_SERVERS.pop(session_id, None)
+        orchestration._AUTO_CODEX_BRIDGE_DIRS.pop(session_id, None)
+
+
+@pytest.mark.asyncio
+async def test_cancelled_closing_teardown_still_cancels_the_forwarder(tmp_path: Path) -> None:
+    """A delete cancelled mid-teardown still stops the forwarder, which closes codex."""
+    from omnigent.runner.native import orchestration
+
+    session_id = "5eed5eed000000000000000000000002"
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    codex_native_bridge.write_bridge_state(
+        bridge_dir,
+        codex_native_bridge.CodexNativeBridgeState(
+            session_id=session_id,
+            socket_path="ws://127.0.0.1:1",
+            thread_id="thread_codex",
+            codex_home=str(tmp_path / "codex-home"),
+        ),
+    )
+    run = _ForwarderRun()
+    closed: list[bool] = []
+
+    class _FakeAppServer:
+        stop_mcp_servers_on_close = False
+
+        async def close(self) -> None:
+            closed.append(self.stop_mcp_servers_on_close)
+
+    app_server = _FakeAppServer()
+
+    async def _forwarder() -> None:
+        run.task = asyncio.current_task()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            run.cancelled = True
+            # Like the real forwarder's finally: closing the backend stops codex.
+            await app_server.close()
+            raise
+
+    from omnigent.harnesses.codex_native import side_chat
+
+    _register_parent_forwarder(bridge_dir, None)
+    try:
+        runner_app_mod._register_auto_forwarder_task(session_id, asyncio.create_task(_forwarder()))
+        runner_app_mod._AUTO_CODEX_APP_SERVERS[session_id] = app_server
+        orchestration._AUTO_CODEX_BRIDGE_DIRS[session_id] = bridge_dir
+        await asyncio.sleep(0)
+        teardown = asyncio.create_task(
+            runner_app_mod.teardown_codex_native_app_server(
+                session_id, stop_mcp_servers_first=True
+            )
+        )
+        # Cancel at the teardown's first suspension, as a dropped delete request would.
+        await asyncio.sleep(0)
+        teardown.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await teardown
+        assert run.task is not None
+        await asyncio.wait({run.task}, timeout=5)
+        assert run.cancelled, "the owned forwarder must be cancelled"
+        assert closed == [True], "the forwarder must close codex, pre-stop opted in"
+    finally:
+        side_chat._side_chat_forwarders.pop(bridge_dir, None)
+        runner_app_mod._AUTO_FORWARDER_TASKS.pop(session_id, None)
+        runner_app_mod._AUTO_CODEX_APP_SERVERS.pop(session_id, None)
+        orchestration._AUTO_CODEX_BRIDGE_DIRS.pop(session_id, None)
+        await _drain_forwarder_runs([run])
 
 
 @pytest.mark.asyncio
