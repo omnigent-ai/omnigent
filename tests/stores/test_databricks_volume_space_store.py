@@ -163,6 +163,41 @@ def test_listings_come_back_name_sorted() -> None:
 # ── Races, placed with the fake's call gates ──────────────
 
 
+@pytest.mark.parametrize("exists", [True, False])
+def test_a_listing_keeps_its_two_reads_apart_when_the_pointer_read_finishes_first(
+    exists: bool,
+) -> None:
+    # A listing in a scope with pointers reads the directory and its pointer
+    # slot together; on the real Files API either can finish first, so the
+    # two answers must not swap.
+    store, files_api, _ = make_volume_space_store(maintain=False)
+    space = store.create(ALICE, "Board")
+    files = store.space_files(space.id)
+    files.mkdirs("data/old")
+    files.delete_tree("data/old")
+    files.mkdirs("data/cards" if exists else "data")
+    if exists:
+        files.create_json("data/cards/one.json", {"n": 1})
+    seen = {"calls": 0}
+
+    def slow_second_directory_read(path: str) -> None:
+        # The first read is the optimistic one in the probe wave; the second
+        # is the resolved listing, read beside the pointer slot.
+        if path.endswith("files/data/cards"):
+            seen["calls"] += 1
+            if seen["calls"] == 2:
+                time.sleep(0.3)
+
+    files_api._gated = slow_second_directory_read  # type: ignore[method-assign]
+
+    if exists:
+        assert files.list_paths("data/cards") == ["one.json"]
+    else:
+        with pytest.raises(NotFound):
+            files.list_paths("data/cards")
+    assert seen["calls"] >= 2, "the listing never reached its resolved read"
+
+
 def test_a_rename_racing_a_delete_cannot_resurrect_the_space(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

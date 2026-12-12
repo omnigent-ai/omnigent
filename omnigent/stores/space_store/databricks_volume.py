@@ -1618,19 +1618,18 @@ class _VolumeSpaceFiles(SpaceFiles):
         more wave.
         """
         slot = "/".join((self._pointer_root, *parts))  # type: ignore[arg-type]
-        holders: list[Any] = []
 
-        def read_entries() -> None:
-            holders.append(self._read_entries_at(directory)())
+        def read_entries() -> Any:
+            return self._read_entries_at(directory)()
 
-        def read_pointers() -> None:
+        def read_pointers() -> Any:
             try:
-                holders.append(self._store._list_directory(slot))
+                return self._store._list_directory(slot)
             except NotFound:
-                holders.append([])
+                return []
 
-        self._store._together([read_entries, read_pointers])
-        entries, pointers = holders[0], holders[1]
+        # Results come back in call order, whichever read finishes first.
+        entries, pointers = self._store._together([read_entries, read_pointers])
         if entries is None:
             raise NotFound("Space directory not found") from None
         children = [name for name, is_dir, _ in pointers if is_dir]
