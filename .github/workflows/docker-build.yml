@@ -29,6 +29,7 @@ on:
       - 'deploy/docker/Dockerfile.ubi'
       - 'deploy/docker/Dockerfile.prebuilt'
       - 'deploy/docker/Dockerfile.dockerignore'
+      - 'deploy/docker/Dockerfile.ubi.dockerignore'
       - 'deploy/docker/entrypoint.py'
       - 'deploy/cloudflare/**'
       - 'deploy/hf-spaces/Dockerfile'
@@ -108,7 +109,7 @@ jobs:
                 changed=true
                 ;;
               deploy/hf-spaces/Dockerfile) hf=true ;;
-              deploy/docker/Dockerfile.ubi) ubi=true ;;
+              deploy/docker/Dockerfile.ubi|deploy/docker/Dockerfile.ubi.dockerignore) ubi=true ;;
               deploy/docker/Dockerfile.prebuilt) prebuilt=true ;;
             esac
           done < <(git diff --name-only "$BASE_SHA" HEAD)
