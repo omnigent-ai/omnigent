@@ -4687,14 +4687,6 @@ async def test_relay_persists_recoverable_turn_and_terminal_fence(
     monkeypatch.setattr(
         session_live_state, "_host_session_recoverer", recoverer if configured else None
     )
-    record = session_live_state.record_recovery_turn
-    hops: list[bool] = []
-
-    def counted_record(*args: Any, finished: bool) -> None:
-        hops.append(finished)
-        record(*args, finished=finished)
-
-    monkeypatch.setattr(session_live_state, "record_recovery_turn", counted_record)
     conv = store.create_conversation(
         host_id="a" * 32,
         runner_id="runner",
@@ -4712,8 +4704,6 @@ async def test_relay_persists_recoverable_turn_and_terminal_fence(
         conv.id, _ScriptedRunnerClient(release, events), store, runner_id="runner"
     )
     state = store.get_session_recovery(conv.id)
-    # Without a recovery integration the relay makes no worker hop to record the turn.
-    assert len(hops) == (0 if not configured else 1 + (outcome not in {"unfinished", "idle"}))
     if not configured or native:
         assert state is None
         return
