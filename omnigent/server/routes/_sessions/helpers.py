@@ -4144,7 +4144,6 @@ def _parse_external_conversation_item(
     )
 
 
-@restart_on_stale_cursor
 def _find_claude_native_subagent_child(
     conversation_store: ConversationStore,
     parent_id: str,
@@ -4168,29 +4167,12 @@ def _find_claude_native_subagent_child(
     :returns: The matching child :class:`Conversation`, or ``None``
         when no row has been minted for this sub-agent yet.
     """
-    # Page through all children so the lookup isn't capped by result
-    # ordering. A parent with > 100 sub-agents would otherwise miss the
-    # existing row for an older ``subagent_id`` and fall through to
-    # ``create_conversation``, which then trips the
-    # ``(parent, title)`` unique constraint instead of returning the
-    # existing child id.
-    after: str | None = None
-    while True:
-        page = conversation_store.list_conversations(
-            kind="sub_agent",
-            parent_conversation_id=parent_id,
-            limit=100,
-            after=after,
-        )
-        for child in page.data:
-            if child.labels.get(_CLAUDE_NATIVE_SUBAGENT_ID_LABEL_KEY) == subagent_id:
-                return child
-        if not page.has_more or page.last_id is None:
-            return None
-        after = page.last_id
+    matches = conversation_store.find_sub_agent_children_by_label(
+        parent_id, {_CLAUDE_NATIVE_SUBAGENT_ID_LABEL_KEY: [subagent_id]}, limit=1
+    )
+    return matches[0] if matches else None
 
 
-@restart_on_stale_cursor
 def _find_acp_subagent_child(
     conversation_store: ConversationStore,
     parent_id: str,
@@ -4199,29 +4181,18 @@ def _find_acp_subagent_child(
     """
     Look up an existing ACP sub-agent child by its harness-side id.
 
-    Mirrors :func:`_find_claude_native_subagent_child` (including its
-    pagination, so a parent with many sub-agents still finds an older row)
-    but keys on :data:`_ACP_SUBAGENT_ID_LABEL_KEY`.
+    Mirrors :func:`_find_claude_native_subagent_child` but keys on
+    :data:`_ACP_SUBAGENT_ID_LABEL_KEY`.
 
     :param conversation_store: Store to query.
     :param parent_id: Parent conversation id, e.g. ``"conv_parent987"``.
     :param subagent_id: The agent's own sub-agent id, e.g. ``"a0ac9364"``.
     :returns: The matching child :class:`Conversation`, or ``None``.
     """
-    after: str | None = None
-    while True:
-        page = conversation_store.list_conversations(
-            kind="sub_agent",
-            parent_conversation_id=parent_id,
-            limit=100,
-            after=after,
-        )
-        for child in page.data:
-            if child.labels.get(_ACP_SUBAGENT_ID_LABEL_KEY) == subagent_id:
-                return child
-        if not page.has_more or page.last_id is None:
-            return None
-        after = page.last_id
+    matches = conversation_store.find_sub_agent_children_by_label(
+        parent_id, {_ACP_SUBAGENT_ID_LABEL_KEY: [subagent_id]}, limit=1
+    )
+    return matches[0] if matches else None
 
 
 async def _persist_external_acp_subagent_start(
@@ -4730,7 +4701,6 @@ async def _create_and_publish_antigravity_child(
     return child.id
 
 
-@restart_on_stale_cursor
 def _find_codex_native_subagent_child(
     conversation_store: ConversationStore,
     parent_id: str,
@@ -4752,20 +4722,10 @@ def _find_codex_native_subagent_child(
     :returns: Matching child :class:`Conversation`, or ``None`` when no
         row exists for this thread id.
     """
-    after: str | None = None
-    while True:
-        page = conversation_store.list_conversations(
-            kind="sub_agent",
-            parent_conversation_id=parent_id,
-            limit=100,
-            after=after,
-        )
-        for child in page.data:
-            if child.labels.get(_CODEX_NATIVE_SUBAGENT_THREAD_ID_LABEL_KEY) == thread_id:
-                return child
-        if not page.has_more or page.last_id is None:
-            return None
-        after = page.last_id
+    matches = conversation_store.find_sub_agent_children_by_label(
+        parent_id, {_CODEX_NATIVE_SUBAGENT_THREAD_ID_LABEL_KEY: [thread_id]}, limit=1
+    )
+    return matches[0] if matches else None
 
 
 def _codex_subagent_display_tool(labels: dict[str, str]) -> str:
@@ -5055,20 +5015,10 @@ def _find_devin_native_subagent_child(
     :param agent_id: Devin sub-agent id, e.g. ``"690d786b"``.
     :returns: Matching child :class:`Conversation`, or ``None``.
     """
-    after: str | None = None
-    while True:
-        page = conversation_store.list_conversations(
-            kind="sub_agent",
-            parent_conversation_id=parent_id,
-            limit=100,
-            after=after,
-        )
-        for child in page.data:
-            if child.labels.get(_DEVIN_NATIVE_SUBAGENT_AGENT_ID_LABEL_KEY) == agent_id:
-                return child
-        if not page.has_more or page.last_id is None:
-            return None
-        after = page.last_id
+    matches = conversation_store.find_sub_agent_children_by_label(
+        parent_id, {_DEVIN_NATIVE_SUBAGENT_AGENT_ID_LABEL_KEY: [agent_id]}, limit=1
+    )
+    return matches[0] if matches else None
 
 
 def _devin_subagent_labels_from_body(agent_id: str, body: SessionEventInput) -> dict[str, str]:

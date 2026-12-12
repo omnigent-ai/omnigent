@@ -325,28 +325,24 @@ async def _record_claude_subagent_return(
     task_ids, call_ids = _claude_completion_ids(item)
     if not task_ids and not call_ids:
         return
-    after: str | None = None
-    while True:
-        page = await asyncio.to_thread(
-            store.list_conversations,
-            kind="sub_agent",
-            parent_conversation_id=parent_id,
-            limit=100,
-            after=after,
-        )
-        for child in page.data:
-            status = task_ids.get(
-                child.labels.get("omnigent.claude_native.subagent_id", "")
-            ) or call_ids.get(child.labels.get("omnigent.claude_native.tool_use_id", ""))
-            if status:
-                await record_subagent_activity(
-                    child.id,
-                    "returned",
-                    store,
-                    parent_id=parent_id,
-                    turn_id=child.labels.get("omnigent.claude_native.tool_use_id") or child.id,
-                    status=status,
-                )
-        if not page.has_more or page.last_id is None:
-            return
-        after = page.last_id
+    children = await asyncio.to_thread(
+        store.find_sub_agent_children_by_label,
+        parent_id,
+        {
+            "omnigent.claude_native.subagent_id": list(task_ids),
+            "omnigent.claude_native.tool_use_id": list(call_ids),
+        },
+    )
+    for child in children:
+        status = task_ids.get(
+            child.labels.get("omnigent.claude_native.subagent_id", "")
+        ) or call_ids.get(child.labels.get("omnigent.claude_native.tool_use_id", ""))
+        if status:
+            await record_subagent_activity(
+                child.id,
+                "returned",
+                store,
+                parent_id=parent_id,
+                turn_id=child.labels.get("omnigent.claude_native.tool_use_id") or child.id,
+                status=status,
+            )

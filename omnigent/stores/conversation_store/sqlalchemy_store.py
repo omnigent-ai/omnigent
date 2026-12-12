@@ -6,7 +6,7 @@ import asyncio
 import json
 import logging
 import uuid
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import asdict, fields, replace
 from itertools import batched
@@ -2236,6 +2236,73 @@ class SqlAlchemyConversationStore(ConversationStore):
                     ).limit(limit)
                 ).all()
             ]
+
+    def find_sub_agent_children_by_label(
+        self,
+        parent_conversation_id: str,
+        label_values: Mapping[str, Collection[str]],
+        *,
+        limit: int | None = None,
+    ) -> list[Conversation]:
+        child_ids = self._sub_agent_child_ids_by_label(
+            parent_conversation_id, label_values, limit=limit
+        )
+        children = self.get_conversations(child_ids)
+        return [children[child_id] for child_id in child_ids if child_id in children]
+
+    def _sub_agent_child_ids_by_label(
+        self,
+        parent_conversation_id: str,
+        label_values: Mapping[str, Collection[str]],
+        *,
+        limit: int | None = None,
+    ) -> list[str]:
+        """
+        Ids of one parent's unarchived children with a matching label, newest first.
+
+        One query: seek the parent's children on ``idx_conversations_parent`` and
+        probe each child's labels on the ``conversation_labels`` primary key.
+
+        :param parent_conversation_id: Parent conversation id, e.g. ``"conv_parent987"``.
+        :param label_values: Accepted values per label key; keys with no values
+            are ignored.
+        :param limit: Maximum ids to return; ``None`` returns every match.
+        :returns: Matching child ids in ``list_conversations`` order.
+        """
+        wanted = {key: list(values) for key, values in label_values.items() if values}
+        if not wanted or (limit is not None and limit <= 0):
+            return []
+        label_match = (
+            select(SqlConversationLabel.conversation_id)
+            .where(
+                SqlConversationLabel.workspace_id == SqlConversation.workspace_id,
+                SqlConversationLabel.conversation_id == SqlConversation.id,
+                or_(
+                    *(
+                        and_(
+                            SqlConversationLabel.key == key,
+                            SqlConversationLabel.value.in_(values),
+                        )
+                        for key, values in wanted.items()
+                    )
+                ),
+            )
+            .exists()
+        )
+        stmt = (
+            select(SqlConversation.id)
+            .where(
+                SqlConversation.workspace_id == current_workspace_id(),
+                SqlConversation.parent_conversation_id == parent_conversation_id,
+                SqlConversation.archived.is_(False),
+                label_match,
+            )
+            .order_by(desc(SqlConversation.created_at), desc(self._tiebreaker_col))
+        )
+        if limit is not None:
+            stmt = stmt.limit(limit)
+        with self._conv_session("find_sub_agent_children_by_label") as session:
+            return list(session.scalars(stmt))
 
     def list_project_conversation_ids_page(
         self,
