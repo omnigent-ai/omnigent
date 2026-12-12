@@ -429,7 +429,7 @@ function renderOptIn(factory: boolean) {
 }
 
 /**
- * Opens the Team on the Lead through the rail's Team panel, opening the panel unless it's
+ * Opens Agent teams on the Lead through the rail's Team panel, opening the panel unless it's
  * already open; most tests read its settings, so this unfolds them too.
  */
 async function openTeam({ unfold = true }: { unfold?: boolean } = {}) {
@@ -437,7 +437,8 @@ async function openTeam({ unfold = true }: { unfold?: boolean } = {}) {
     fireEvent.click(await screen.findByRole("tab", { name: "Team" }));
   const panel = await screen.findByRole("tabpanel", { name: "Team" });
   fireEvent.click(within(panel).getByRole("button", { name: "Edit team" }));
-  const dialog = await screen.findByTestId("factory-team-dialog");
+  const editor = await screen.findByTestId("factory-team-editor");
+  const dialog = editor.closest<HTMLElement>('[role="dialog"]') ?? editor;
   await within(dialog).findByRole("navigation", { name: "Team" });
   if (unfold) unfoldSettings(dialog);
   return dialog;
@@ -1371,7 +1372,7 @@ describe("the Factory Team", () => {
     const panel = await screen.findByRole("tabpanel", { name: "Team" });
     await within(panel).findByText("Couldn’t load this project’s team.");
     expect(within(panel).queryByRole("list", { name: "Team members" })).toBeNull();
-    // Edit team opens the dialog before the roster loads, so the dialog's own load fails too.
+    // On an older server, Edit team opens the dialog before the roster loads, so it fails too.
     fireEvent.click(within(panel).getByRole("button", { name: "Edit team" }));
     const dialog = await screen.findByTestId("factory-team-dialog");
     await within(dialog).findByText("Couldn’t load this project’s team.");
@@ -1380,10 +1381,29 @@ describe("the Factory Team", () => {
     fireEvent.click(within(dialog).getByRole("button", { name: "Try again" }));
     await within(dialog).findByRole("navigation", { name: "Team" });
     expect(within(dialog).queryByRole("alert")).toBeNull();
-    // The roster the dialog loaded also fills the panel behind it.
+    // The dialog's shared roster also recovers the compact panel behind it.
     fireEvent.keyDown(dialog, { key: "Escape" });
     await within(panel).findByRole("list", { name: "Team members" });
     expect(within(panel).queryByRole("alert")).toBeNull();
+  });
+
+  it("keeps legacy-dialog access denials retryable instead of refusing Rules", async () => {
+    serve({
+      owned: true,
+      override: (method, path) =>
+        method === "GET" && path === `${PROJECT}/identities`
+          ? [403, { error: { message: "Access refused" } }]
+          : undefined,
+    });
+    renderHome();
+    fireEvent.click(await screen.findByRole("tab", { name: "Team" }));
+    const panel = await screen.findByRole("tabpanel", { name: "Team" });
+    await within(panel).findByText("Couldn’t load this project’s team.");
+    fireEvent.click(within(panel).getByRole("button", { name: "Edit team" }));
+    const dialog = await screen.findByTestId("factory-team-dialog");
+    expect(await within(dialog).findByText("Couldn’t load this project’s team.")).toBeVisible();
+    expect(within(dialog).getByRole("button", { name: "Try again" })).toBeVisible();
+    expect(within(dialog).queryByText(/Rules are unavailable/)).toBeNull();
   });
 
   it("keeps a newly created role available when refreshing the team fails", async () => {
@@ -2021,8 +2041,8 @@ describe("the Factory Team", () => {
       const dialog = await openTeam();
       if (legacyDeletion) {
         pick(dialog, "Routing");
-        expect(within(dialog).getByRole("combobox", { name: "Reviews changes" })).toHaveValue(
-          DESIGNER_ID,
+        expect(within(dialog).getByRole("combobox", { name: "Reviews changes" })).toHaveTextContent(
+          "Designer",
         );
       }
       pick(dialog, action === "restore" ? "Designer(retired)" : "Designer");
@@ -2053,9 +2073,7 @@ describe("the Factory Team", () => {
           const reviewers = within(dialog).getByRole("group", { name: "Reviews changes" });
           expect(within(reviewers).getAllByRole("listitem")).toHaveLength(1);
           expect(within(reviewers).getByText("Lead (first)")).toBeInTheDocument();
-          fireEvent.change(within(reviewers).getByRole("combobox"), {
-            target: { value: REVIEWER_ID },
-          });
+          await pickOption(reviewers, "Add reviewer", "Reviewer");
           await waitFor(() => expect(within(reviewers).getAllByRole("listitem")).toHaveLength(2));
           expect(JSON.parse(writes(recorded).at(-1)!.body!)).toEqual({
             identity_ids: ["orchestrator", REVIEWER_ID],
@@ -2065,9 +2083,9 @@ describe("the Factory Team", () => {
           expect(cached).toMatchObject({ reviewer_identity_id: null });
           expect(cached).not.toHaveProperty("reviewer_identity_ids");
           const reviewer = within(dialog).getByRole("combobox", { name: "Reviews changes" });
-          expect(reviewer).toHaveValue("");
-          fireEvent.change(reviewer, { target: { value: REVIEWER_ID } });
-          await waitFor(() => expect(reviewer).toHaveValue(REVIEWER_ID));
+          expect(reviewer).toHaveTextContent("Project owner");
+          await pickOption(dialog, "Reviews changes", "Reviewer");
+          await waitFor(() => expect(reviewer).toHaveTextContent("Reviewer"));
           expect(JSON.parse(writes(recorded).at(-1)!.body!)).toEqual({ identity_id: REVIEWER_ID });
         }
       } else if (action === "retire") {
@@ -2202,8 +2220,8 @@ describe("Factory routing and opt-in", () => {
       pick(dialog, "Routing");
       if (ordered) expect(within(dialog).getByText("Reviewer (first)")).toBeInTheDocument();
       else
-        expect(within(dialog).getByRole("combobox", { name: "Reviews changes" })).toHaveValue(
-          REVIEWER_ID,
+        expect(within(dialog).getByRole("combobox", { name: "Reviews changes" })).toHaveTextContent(
+          "Reviewer",
         );
     },
   );
@@ -2368,14 +2386,18 @@ describe("Factory routing and opt-in", () => {
     );
   });
 
+  // The standard picker must preserve role and default payloads even when refresh is refused.
   it.each([false, true])(
     "lets a Manager choose the router and a scalar Reviewer (refresh fails: %s)",
     async (failRefresh) => {
       let written = false;
+      let refuseSave = false;
       const recorded = serve({
         owned: false,
         level: MANAGER,
         override: (method, path) => {
+          if (method === "PUT" && refuseSave)
+            return [403, { error: { message: "Routing change refused" } }];
           if (method === "PUT") written = true;
           return failRefresh && written && method === "GET" && path === `${PROJECT}/identities`
             ? [503, { error: { message: "Team unavailable" } }]
@@ -2387,17 +2409,15 @@ describe("Factory routing and opt-in", () => {
       pick(dialog, "Routing");
       const reviewer = within(dialog).getByRole("combobox", { name: "Reviews changes" });
       expect(reviewer).not.toBeDisabled();
-      fireEvent.change(reviewer, { target: { value: DESIGNER_ID } });
+      await pickOption(dialog, "Reviews changes", "Designer");
       await waitFor(() => expect(writes(recorded)).toHaveLength(1));
       expect(writes(recorded)[0]).toEqual({
         method: "PUT",
         path: `${PROJECT}/factory/reviewer`,
         body: JSON.stringify({ identity_id: DESIGNER_ID }),
       });
-      await waitFor(() => expect(reviewer).toHaveValue(DESIGNER_ID));
-      fireEvent.change(within(dialog).getByRole("combobox", { name: "Receives routed events" }), {
-        target: { value: DESIGNER_ID },
-      });
+      await waitFor(() => expect(reviewer).toHaveTextContent("Designer"));
+      await pickOption(dialog, "Receives routed events", "Designer");
       await waitFor(() => expect(writes(recorded)).toHaveLength(2));
       expect(writes(recorded)[1]).toEqual({
         method: "PUT",
@@ -2409,26 +2429,41 @@ describe("Factory routing and opt-in", () => {
           within(dialog).getByRole("combobox", { name: "Receives routed events" }),
         ).not.toBeDisabled(),
       );
-      expect(within(dialog).getByRole("combobox", { name: "Receives routed events" })).toHaveValue(
-        DESIGNER_ID,
-      );
+      expect(
+        within(dialog).getByRole("combobox", { name: "Receives routed events" }),
+      ).toHaveTextContent("Designer");
       expect(
         recorded.filter(
           (call) => call.method === "GET" && call.path.startsWith(`${PROJECT}/identities`),
         ).length,
       ).toBeGreaterThan(1);
-      fireEvent.change(within(dialog).getByRole("combobox", { name: "Receives routed events" }), {
-        target: { value: "" },
-      });
+      await pickOption(dialog, "Receives routed events", "Use project default routing");
       await waitFor(() => expect(writes(recorded)).toHaveLength(3));
+      expect(writes(recorded)[2]).toEqual({
+        method: "PUT",
+        path: `${PROJECT}/factory/router`,
+        body: JSON.stringify({ identity_id: null }),
+      });
       await waitFor(() =>
         expect(
           within(dialog).getByRole("combobox", { name: "Receives routed events" }),
-        ).toHaveValue("orchestrator"),
+        ).toHaveTextContent("Lead"),
       );
+      refuseSave = true;
+      await pickOption(dialog, "Receives routed events", "Designer");
+      expect(await within(dialog).findByText(/Routing change refused/)).toBeInTheDocument();
+      expect(writes(recorded)[3]).toEqual({
+        method: "PUT",
+        path: `${PROJECT}/factory/router`,
+        body: JSON.stringify({ identity_id: DESIGNER_ID }),
+      });
+      expect(
+        within(dialog).getByRole("combobox", { name: "Receives routed events" }),
+      ).toHaveTextContent("Lead");
     },
   );
 
+  // The legacy reviewer picker must retain the confirmed value across a failed refresh.
   it.each([false, true])(
     "lets the owner choose a Reviewer (refresh fails: %s)",
     async (failRefresh) => {
@@ -2457,12 +2492,10 @@ describe("Factory routing and opt-in", () => {
       renderHome();
       const dialog = await openTeam();
       pick(dialog, "Routing");
-      expect(within(dialog).getByRole("combobox", { name: "Reviews changes" })).toHaveValue(
-        REVIEWER_ID,
+      expect(within(dialog).getByRole("combobox", { name: "Reviews changes" })).toHaveTextContent(
+        "Reviewer",
       );
-      fireEvent.change(within(dialog).getByRole("combobox", { name: "Reviews changes" }), {
-        target: { value: DESIGNER_ID },
-      });
+      await pickOption(dialog, "Reviews changes", "Designer");
       await waitFor(() => expect(writes(recorded)).toHaveLength(1));
       expect(writes(recorded)[0]).toEqual({
         method: "PUT",
@@ -2474,8 +2507,8 @@ describe("Factory routing and opt-in", () => {
           within(dialog).getByRole("combobox", { name: "Reviews changes" }),
         ).not.toBeDisabled(),
       );
-      expect(within(dialog).getByRole("combobox", { name: "Reviews changes" })).toHaveValue(
-        DESIGNER_ID,
+      expect(within(dialog).getByRole("combobox", { name: "Reviews changes" })).toHaveTextContent(
+        "Designer",
       );
       expect(
         recorded.filter(
@@ -2510,9 +2543,7 @@ describe("Factory routing and opt-in", () => {
           .getAllByRole("listitem")
           .map((item) => item.textContent),
       ).toEqual(["Reviewer (first)Remove", "DesignerRemove"]);
-      fireEvent.change(within(reviewers).getByRole("combobox", { name: "Add reviewer" }), {
-        target: { value: "orchestrator" },
-      });
+      await pickOption(reviewers, "Add reviewer", "Lead");
       await waitFor(() => expect(within(reviewers).getAllByRole("listitem")).toHaveLength(3));
       expect(JSON.parse(writes(recorded)[0].body!)).toEqual({
         identity_ids: [REVIEWER_ID, DESIGNER_ID, "orchestrator"],
@@ -2548,9 +2579,11 @@ describe("Factory routing and opt-in", () => {
         "Only project owners and Managers can edit reviewers.",
       );
       for (const button of within(reviewers).getAllByRole("button")) expect(button).toBeDisabled();
-      fireEvent.change(within(reviewers).getByRole("combobox"), {
-        target: { value: "orchestrator" },
+      fireEvent.pointerDown(within(reviewers).getByRole("combobox"), {
+        button: 0,
+        pointerType: "mouse",
       });
+      expect(screen.queryByRole("listbox")).toBeNull();
       expect(writes(recorded)).toEqual([]);
     },
   );
@@ -2579,7 +2612,7 @@ describe("Factory routing and opt-in", () => {
     const reviewers = within(dialog).getByRole("group", { name: "Reviews changes" });
     const picker = within(reviewers).getByRole("combobox", { name: "Add reviewer" });
     expect(picker).not.toBeDisabled();
-    fireEvent.change(picker, { target: { value: "orchestrator" } });
+    await pickOption(reviewers, "Add reviewer", "Lead");
     await waitFor(() => expect(within(reviewers).getAllByRole("listitem")).toHaveLength(3));
     expect(JSON.parse(writes(recorded)[0].body!)).toEqual({
       identity_ids: [REVIEWER_ID, DESIGNER_ID, "orchestrator"],
@@ -2619,19 +2652,22 @@ describe("Factory routing and opt-in", () => {
     const dialog = await openTeam();
     pick(dialog, "Routing");
     const reviewers = within(dialog).getByRole("group", { name: "Reviews changes" });
-    expect(within(reviewers).queryByRole("option", { name: "Agent role" })).not.toBeInTheDocument();
-    expect(
-      within(reviewers).queryByRole("option", { name: "Retired role" }),
-    ).not.toBeInTheDocument();
-    fireEvent.change(within(reviewers).getByRole("combobox"), { target: { value: DESIGNER_ID } });
+    expect(await optionsOf(reviewers, "Add reviewer")).toEqual([
+      "Choose a role…",
+      "Lead",
+      "Designer",
+    ]);
+    await pickOption(reviewers, "Add reviewer", "Designer");
     await waitFor(() => expect(within(reviewers).getByRole("combobox")).toBeDisabled());
     expect(within(reviewers).getByRole("status")).toHaveTextContent("Saving reviewers…");
     expect(within(reviewers).getAllByRole("listitem")).toHaveLength(1);
     // Programmatic changes must not overlap a pending whole-list write.
     await act(async () => {
-      fireEvent.change(within(reviewers).getByRole("combobox"), {
-        target: { value: "orchestrator" },
+      fireEvent.pointerDown(within(reviewers).getByRole("combobox"), {
+        button: 0,
+        pointerType: "mouse",
       });
+      expect(screen.queryByRole("listbox")).toBeNull();
     });
     expect(writes(recorded)).toHaveLength(1);
     await act(async () =>
@@ -2694,8 +2730,8 @@ describe("Factory routing and opt-in", () => {
     const dialog = await openTeam();
     pick(dialog, "Routing");
     const reviewers = within(dialog).getByRole("group", { name: "Reviews changes" });
-    expect(within(reviewers).getByRole("option", { name: "Agent role" })).toBeInTheDocument();
-    fireEvent.change(within(reviewers).getByRole("combobox"), { target: { value: REVIEWER_ID } });
+    expect(await optionsOf(reviewers, "Add reviewer")).toContain("Agent role");
+    await pickOption(reviewers, "Add reviewer", "Agent role");
     await waitFor(() =>
       expect(within(reviewers).getByText("Agent role (first)")).toBeInTheDocument(),
     );
@@ -2959,9 +2995,7 @@ describe("the Team's layout", () => {
 
     fireEvent.click(within(nav).getByRole("button", { name: "Routing" }));
     const routing = within(dialog).getByRole("region", { name: "Routing" });
-    fireEvent.change(within(routing).getByRole("combobox", { name: "Receives routed events" }), {
-      target: { value: CREATED_ID },
-    });
+    await pickOption(routing, "Receives routed events", "Build engineer");
     await waitFor(() =>
       expect(writes(recorded).at(-1)).toEqual({
         method: "PUT",
@@ -2970,9 +3004,9 @@ describe("the Team's layout", () => {
       }),
     );
     await waitFor(() =>
-      expect(within(routing).getByRole("combobox", { name: "Receives routed events" })).toHaveValue(
-        CREATED_ID,
-      ),
+      expect(
+        within(routing).getByRole("combobox", { name: "Receives routed events" }),
+      ).toHaveTextContent("Build engineer"),
     );
   });
 
@@ -3106,6 +3140,7 @@ describe("the Team's layout", () => {
     expect(writes(recorded)).toEqual([]);
   });
 
+  // Reopening Routing must keep each standard picker locked until its HTTP write settles.
   it.each(
     [
       { kind: "router", label: "Receives routed events", ordered: false },
@@ -3134,16 +3169,15 @@ describe("the Team's layout", () => {
       renderHome();
       const dialog = await openTeam();
       pick(dialog, "Routing");
-      fireEvent.change(within(dialog).getByRole("combobox", { name: label }), {
-        target: { value: DESIGNER_ID },
-      });
+      await pickOption(dialog, label, "Designer");
       await waitFor(() => expect(writes(recorded)).toHaveLength(1));
 
       pick(dialog, "Lead");
       pick(dialog, "Routing");
       const select = within(dialog).getByRole("combobox", { name: label });
       expect(select).toBeDisabled();
-      fireEvent.change(select, { target: { value: REVIEWER_ID } });
+      fireEvent.pointerDown(select, { button: 0, pointerType: "mouse" });
+      expect(screen.queryByRole("listbox")).toBeNull();
       expect(writes(recorded)).toHaveLength(1);
       // The write settles while another entry is open.
       pick(dialog, "Lead");
@@ -3194,6 +3228,49 @@ describe("the Team's layout", () => {
       "Build what's planned.",
     );
     expect(writes(recorded)).toEqual([]);
+  });
+
+  it("keeps Routing open when a delayed member creation finishes", async () => {
+    let finishCreate: () => void = () => undefined;
+    const pendingCreate = new Promise<void>((resolve) => {
+      finishCreate = resolve;
+    });
+    const recorded = serve({
+      owned: true,
+      override: async (method, path) => {
+        if (method === "POST" && path === `${PROJECT}/identities`) await pendingCreate;
+        return undefined;
+      },
+    });
+    renderHome();
+    const dialog = await openTeam();
+    pick(dialog, "New team member");
+    fireEvent.change(within(dialog).getByRole("textbox", { name: "Name" }), {
+      target: { value: "Builder" },
+    });
+    fireEvent.change(within(dialog).getByRole("textbox", { name: "Instructions" }), {
+      target: { value: "Build what's planned." },
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Add member" }));
+    await waitFor(() => expect(writes(recorded)).toHaveLength(1));
+
+    pick(dialog, "Routing");
+    await act(async () => {
+      finishCreate();
+      await pendingCreate;
+    });
+    await waitFor(() =>
+      expect(within(dialog).queryByRole("button", { name: "Add member", hidden: true })).toBeNull(),
+    );
+
+    expect(within(dialog).getByRole("heading", { name: "Routing" })).toBeVisible();
+    expect(
+      within(within(dialog).getByRole("navigation")).getByRole("button", { name: "Builder" }),
+    ).toBeVisible();
+    pick(dialog, "New team member");
+    expect(within(dialog).getByRole("textbox", { name: "Name" })).toHaveValue("");
+    expect(within(dialog).getByRole("textbox", { name: "Instructions" })).toHaveValue("");
+    expect(within(dialog).getByRole("button", { name: "Add member" })).toBeDisabled();
   });
 
   it("says why Save is off while the settings that block it are folded away", async () => {

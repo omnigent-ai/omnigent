@@ -1073,7 +1073,7 @@ async def _launch_and_record(
     # knob, so its MCP relay config and its settings can only be scoped through the
     # hidden --gemini_dir. Without this the CLI launch read the user's real
     # ~/.gemini: agy saw no Omnigent relay (hence no sys_* tools, #1194), and the
-    # survey/trust seeds below rewrote the user's own settings.json. HOME stays real
+    # survey seed below rewrote the user's own settings.json. HOME stays real
     # so keyring-backed auth (macOS Keychain) keeps working (#1477).
     await asyncio.to_thread(write_mcp_config, bridge_dir)
     env_overrides = {
@@ -1081,7 +1081,6 @@ async def _launch_and_record(
         **await asyncio.to_thread(
             seed_isolated_agy_home,
             bridge_dir,
-            trusted_workspace=Path.cwd().resolve(),
         ),
     }
     await _write_cli_startup_instructions(client, session_id, bridge_dir)
@@ -1766,8 +1765,7 @@ def _resolve_session_id_for_resume(
         return session_id
     if not resume_picker:
         return None
-    from omnigent_client import OmnigentClient
-
+    from omnigent.cli_auth import open_sdk_client
     from omnigent.repl._resume_picker import pick_conversation_by_wrapper_label_from_sdk
 
     async def _drive() -> str | None:
@@ -1776,10 +1774,7 @@ def _resolve_session_id_for_resume(
 
         :returns: Selected Omnigent session id, or ``None``.
         """
-        async with OmnigentClient(
-            base_url=base_url,
-            headers=headers if headers else None,
-        ) as client:
+        async with open_sdk_client(base_url, headers=headers if headers else None) as client:
             return await pick_conversation_by_wrapper_label_from_sdk(
                 client,
                 wrapper_value=_WRAPPER_LABEL_VALUE,

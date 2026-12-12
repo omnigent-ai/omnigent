@@ -5,10 +5,11 @@ picture in the workspace. Only the session's owner can see it, and they can
 click, type, scroll and navigate in it. It works in a plain browser tab and in
 the desktop app.
 
-It is separate from the desktop app's embedded Browser tab, and the agent's
-`browser_*` tools do not drive it. An agent can still use the same Chrome
-through any tool that speaks the DevTools protocol, and its work then shows
-up in the pane.
+It is separate from the desktop app's embedded Browser tab. When the host owns
+its Chrome (below), the agent's `browser_*` tools drive it instead of the
+embedded Browser tab, so you watch the agent work in the Chrome browser tab;
+see [Agents in the host's Chrome](#agents-in-the-hosts-chrome). An agent can
+also use any Chrome through a tool that speaks the DevTools protocol.
 
 ## Turn it on
 
@@ -27,7 +28,21 @@ workspace.
 
 ### Let the host run Chrome
 
-Set this in the host's `config.yaml` (`~/.omnigent/config.yaml`), which also
+The host's owner can turn this on in **Settings** > **General** > **Chrome
+browser** > **Run a Chrome browser on this host**, after picking the host under
+**Machine**. The host starts or stops its Chrome right away, without a restart,
+and saves the choice in its `config.yaml`. Sessions started afterwards get the
+Chrome browser; a session whose runner was already running gets it the next
+time it starts. Turning it off reaches every session at once: the host creates
+`<data dir>/chrome-browser/turned-off`, so runners that still have Chrome's
+address say no Chrome browser is set up instead of reconnecting. If the host
+can't create that file, it leaves Chrome on and Settings says why. Hosts that share a data
+folder share the profile, its port and that file. One host runs Chrome on the
+profile at a time, but once it turns Chrome off or stops, another host on the
+folder can turn it on; runners of either host that were given Chrome's address
+then use that Chrome.
+
+Or set this in the host's `config.yaml` (`~/.omnigent/config.yaml`), which also
 covers background hosts and hosts the desktop app starts:
 
 ```yaml
@@ -46,7 +61,11 @@ default. The host then:
   sessions keep the same address when Chrome restarts;
 - restarts Chrome with a growing delay if it exits, stops a Chrome an earlier
   host left running on the profile, and stops Chrome when the host stops,
-  including on `SIGTERM` or `SIGHUP`.
+  including on `SIGTERM` or `SIGHUP`;
+- renders pages at 2x (`--force-device-scale-factor=2`), so the tab is sharp on
+  high-DPI screens. Each viewer's frames are scaled down to its own screen, which
+  saves bandwidth but not rendering: Chrome still draws four times the pixels,
+  and pages may load higher-density images, even when every viewer is at 1x.
 
 Only one host on a machine owns the profile. A second host using the same data
 folder, such as a local host next to a remote one, reports that the profile is
@@ -63,8 +82,8 @@ Chromium binary.
 
 Each session works in its own tabs of that one Chrome:
 
-- A session opens its own blank tab the first time its tab is shown, and its
-  tab picker lists only its own tabs.
+- A session opens its own blank tab the first time its tab is shown, and the
+  workspace rail lists, opens and closes only its own tabs.
 - Pop-ups and links opened in a new tab belong to the session whose tab opened
   them.
 - A tab no session owns, such as one an agent opened directly, goes to the next
@@ -72,13 +91,94 @@ Each session works in its own tabs of that one Chrome:
   it.
 - When the server stops a runner, the tabs of each session it was the current
   runner for are closed, including a session `/clear` continued on it and any
-  pop-ups those tabs opened while nobody watched. A session's current runner is
+  pop-ups those tabs opened while nobody watched. They close even when the host
+  can't record it in its state file. A session's current runner is
   the one launched for it last, else the one that last showed its tabs. Relaunching a session keeps its tabs. A runner that exits by itself, or a
   session deleted without stopping its runner, leaves its tabs open until
   Chrome restarts. When Chrome restarts, every session gets a fresh tab.
 
-Agents reach Chrome over its DevTools port directly, so keeping to their
-session's tabs is a convention for them, not something the host enforces.
+Agents that reach Chrome over its DevTools port directly, rather than through
+their `browser_*` tools, keep to their session's tabs by convention; the host
+doesn't enforce it.
+
+### Agents in the host's Chrome
+
+While the server has `chrome_browser` and `chrome_browser_agent_tools` on
+(`OMNIGENT_FEATURES=chrome_browser,chrome_browser_agent_tools`; the second is
+off by default, and stays off until host Chrome gets a network-level egress
+proxy, [#17133](https://github.com/omnigent-ai/omnigent/issues/17133)) and the
+session's host owns its Chrome and hasn't turned it off in Settings, the
+agent's `browser_*` tools use that Chrome, whichever app the session is open in. A Chrome you bring yourself is not driven this way, nor is an
+agent whose `os_env.sandbox` turns its network off or enforces any network
+policy (egress rules, TCP routes, an SSH broker), since the browser would get
+around it, nor an agent whose spec the runner couldn't load, nor a `pi-native`
+session (Pi registers its tools once, when it starts, so they couldn't follow
+the feature turning on or off). In those cases,
+and without host-owned Chrome, the tools drive the desktop app's embedded
+Browser tab as before. The runner reads the flags when it connects to the
+server, and the server's live answer rides on each message it sends the runner
+and on session start, so turning them on or off is heard from the next one.
+While they're on, the runner also reads them again at most every 30 seconds,
+on an agent action or, while a tab is watched, on a timer, so turning one off
+is heard within that even with no message; while they're off, or no tab is
+watched and no agent acts, it doesn't ask. Each agent action also reads the
+session's browser-tools label and opens its own DevTools connection; each watched tab keeps
+one more open, and the policy's DNS answers are cached for 30 seconds per
+origin, each lookup bounded at 5 seconds (a slower one counts as not public).
+
+- The agent acts in the tab the session's Chrome browser tab shows, else the
+  tab it used last, else the session's first tab, else a new tab of its own.
+  A session's browser actions run one at a time.
+- The tools work as in the desktop app, which supplies their page scripts:
+  `browser_navigate`, `browser_snapshot` (the same tree and refs),
+  `browser_click`, `browser_type`, `browser_press_key`, `browser_hover`,
+  `browser_scroll`, `browser_select_option`, `browser_check`,
+  `browser_screenshot`, `browser_go_back`, `browser_go_forward` and
+  `browser_reload`. Clicks, keys and typing are real input, with the desktop's
+  checks: a covered or moving element, a native picker or `<select>`, a file
+  picker, or a page that navigated mid-action is refused with its reason.
+  `browser_drag` and `browser_tabs` aren't offered here yet. The desktop app's
+  **Advanced browser tools for agents** switch, when off, still limits the
+  agent to the first five.
+- The agent may open only what the desktop app lets agents open: http(s)
+  pages on public addresses, plus this host's own `localhost` (but not the
+  host Chrome's DevTools port). The agent drives only the Chrome the host
+  started: if the host couldn't start it, or something else holds its port,
+  the agent's browser tools refuse rather than use that browser.
+- Once the agent has used a tab, every HTTP(S) request the tab makes, its
+  cross-site frames and dedicated workers included, waits for that policy
+  before it is sent, between actions too, as in the desktop app's agent views,
+  for as long as the runner watches the tab. When it stops watching while the
+  tab stays open (the feature turned off, the runner stopped, or, past 64
+  watched tabs, the least recently used idle one let go), it sends the tab to
+  `about:blank` first, so the page doesn't keep running without the guard. It
+  can't when the runner is killed (a forced stop, out of memory), when the
+  watch's own DevTools connection drops, or when the watch fails: then the
+  page stays loaded with its requests no longer held, until it navigates or the
+  tab closes. The agent is still refused that page, since its next action
+  there never saw it load.
+
+  While the tab is watched, a redirect or a link to a private, link-local or
+  metadata address is refused. This holds for your own browsing in that tab as
+  well: a private or intranet page you open there is refused too. Use a tab the
+  agent hasn't used for those. Not held, until the egress proxy: a service or
+  shared worker's own requests (it runs outside the tab), and a pop-up's
+  requests before the agent's first action in it.
+- The runner also watches where those tabs' pages actually connected. A page
+  that reached a non-public address (a name that resolved to one for Chrome,
+  say), including through a redirect on the way, or opened a WebSocket to one,
+  isn't shown to the agent. Chrome's
+  DevTools protocol can't stop a WebSocket before it connects, so during an
+  action such a page is cancelled once seen (sent to `about:blank`, which ends
+  its connections), and between actions it's only hidden. The desktop app,
+  unlike host Chrome, also blocks agent WebSockets before they connect. Nor is
+  a page the runner didn't see load shown, such as one open before the agent's
+  first action; the agent can reload it, or navigate away.
+- While the agent sends input to the tab you're watching, your clicks, typing
+  and navigation in that tab are ignored, and the tab says so. While it only
+  waits for a page to load, you can still go back or reload.
+- The agent uses the Chrome's sign-ins, so any agent on the host can act as
+  the accounts signed in there.
 
 ### Bring your own Chrome
 
@@ -92,8 +192,11 @@ export OMNIGENT_CHROME_BROWSER_CDP_URL=http://127.0.0.1:9222
 omnigent host --server https://omnigent.example.com
 ```
 
-Add `--headless=new` to run Chrome without a window. The address may be the
-`http://` debugging address or Chrome's `ws://` browser endpoint.
+Add `--headless=new` to run Chrome without a window. Headless Chrome streams
+one pixel per CSS pixel, which looks soft on high-DPI screens; add
+`--force-device-scale-factor=2`, as host-owned Chrome does, for sharp frames.
+Viewers on standard screens still get frames at their own density. The address
+may be the `http://` debugging address or Chrome's `ws://` browser endpoint.
 
 ## Make it the default browser
 
@@ -106,7 +209,8 @@ choice, kept on this device, for where Omnigent opens a page for you:
   tabs, as the switch did.
 - **Chrome browser** opens them in the session's Chrome browser tab, opening
   the tab if it isn't open. In the desktop app, the workspace's new browser tab
-  (⌘T) opens the Chrome browser tab too.
+  (⌘T) opens the Chrome browser, showing the session's Chrome tabs, when it isn't
+  in the rail, and a new Chrome tab once it is.
 
 The switch's setting carries over: on becomes **In-app browser** and off
 becomes **System browser**. In a plain browser, which has no in-app browser,
@@ -475,10 +579,18 @@ warning. Page addresses are never logged above debug level.
   **Retry** to dial at once.
 - A managed profile's policy can stop the tab showing some pages, such as a
   force-installed extension's New Tab page. Those tabs are left out of the
-  picker until they show another page; if no other tab is open, the pane opens
+  rail until they show another page; if no other tab is open, the pane opens
   a blank one.
-- The pane follows one tab at a time; pick another from the toolbar when Chrome
-  has several. When the same Chrome is open in several windows, the last one
-  resized sets the page size for all of them.
+- Each Chrome tab is a tab in the workspace rail; the pane shows the one picked
+  there. The rail refreshes the list while the Chrome browser is on screen, so
+  tabs opened meanwhile appear the next time it is. When it is shown again, the
+  host shows the tab it showed last, and the rail follows. A chat link opens in
+  a new Chrome tab.
+- Tabs aren't restored. After the session is stopped or Chrome restarts, the
+  session starts again with a single blank tab, as before Chrome tabs were
+  rail tabs; the rail's remembered list is only what it shows until the host
+  reports. Reopening the pages left open could come back as a change of its own.
+- When the same Chrome is open in several windows, the last one resized sets
+  the page size for all of them.
 - The picture is a stream of JPEG frames relayed through the server, so expect
   more delay than a local browser, growing with the distance to the host.

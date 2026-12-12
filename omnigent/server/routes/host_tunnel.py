@@ -43,6 +43,7 @@ from omnigent.host.frames import (
     IMPORT_SESSION_MAX_CONNECTION_REASSEMBLED_CHARS,
     SERVER_CAPABILITIES,
     SERVER_CAPABILITIES_HEADER,
+    HostChromeBrowserConfigResultFrame,
     HostChromeCopySignInsResultFrame,
     HostChromeProfileResetResultFrame,
     HostChromeProfileSetupCancelResultFrame,
@@ -428,6 +429,7 @@ def create_host_tunnel_router(
             raw = await receive_tunnel_hello(ws, peer_kind="host", peer_id=host_id)
             if raw is None:
                 return
+            hello_received_at = time.monotonic()
             frame = decode_host_frame(raw)
             if not isinstance(frame, HostHelloFrame):
                 error = "expected host.hello frame"
@@ -547,16 +549,26 @@ def create_host_tunnel_router(
                 protocol_keepalive_source="unavailable_from_asgi",
             )
             conn.diagnostics.frame_received()
+            # Splits the time since accept: waiting on the host, then registering it here.
+            hello_wait_ms = round((hello_received_at - connected_at) * 1000)
+            registration_ms = round((time.monotonic() - hello_received_at) * 1000)
             _logger.info(
-                "Host %s connected (version=%s, name=%s, runners=%s)",
+                "Host %s connected (version=%s, name=%s, runners=%s, process_age_ms=%s, "
+                "hello_wait_ms=%s, registration_ms=%s)",
                 host_id,
                 frame.version,
                 frame.name,
                 frame.runners,
+                frame.process_age_ms,
+                hello_wait_ms,
+                registration_ms,
                 extra=debug_event(
                     "host_tunnel",
                     phase="connected",
                     version=frame.version,
+                    process_age_ms=frame.process_age_ms,
+                    hello_wait_ms=hello_wait_ms,
+                    registration_ms=registration_ms,
                     **connection_attrs(),
                 ),
             )
@@ -652,15 +664,18 @@ def create_host_tunnel_router(
                             cleanup_tasks.append(account_probe_task)
                         for task in cleanup_tasks:
                             task.cancel()
-                        with anyio.move_on_after(
-                            _DISCONNECT_CLEANUP_TIMEOUT_S, shield=True
-                        ) as cleanup_scope:
-                            try:
+                        try:
+                            with anyio.move_on_after(
+                                _DISCONNECT_CLEANUP_TIMEOUT_S, shield=True
+                            ) as cleanup_scope:
                                 await asyncio.gather(
                                     *cleanup_tasks,
                                     return_exceptions=True,
                                 )
-                            finally:
+                        finally:
+                            with anyio.move_on_after(
+                                _DISCONNECT_CLEANUP_TIMEOUT_S, shield=True
+                            ) as offline_scope:
                                 # A replaced connection must not mark its successor offline.
                                 if host_registry.deregister(host_id, conn=conn):
                                     offline_cancelled = threading.Event()
@@ -677,7 +692,7 @@ def create_host_tunnel_router(
                                         )
                                     finally:
                                         offline_cancelled.set()
-                        if cleanup_scope.cancel_called:
+                        if cleanup_scope.cancel_called or offline_scope.cancel_called:
                             # The row ages out via its liveness TTL if persistence stalls.
                             _logger.warning("Timed out cleaning up host %s", host_id)
                     finally:
@@ -1255,7 +1270,8 @@ async def _receive_loop(
             | HostChromeProfileSetupStatusResultFrame
             | HostChromeProfileResetResultFrame
             | HostChromeProfileSetupConfigResultFrame
-            | HostChromeCopySignInsResultFrame,
+            | HostChromeCopySignInsResultFrame
+            | HostChromeBrowserConfigResultFrame,
         ):
             if isinstance(frame, HostChromeProfileSetupResultFrame):
                 pending = conn.pending_chrome_profile_setup_starts
@@ -1267,6 +1283,8 @@ async def _receive_loop(
                 pending = conn.pending_chrome_profile_setup_configs
             elif isinstance(frame, HostChromeCopySignInsResultFrame):
                 pending = conn.pending_chrome_copy_sign_ins
+            elif isinstance(frame, HostChromeBrowserConfigResultFrame):
+                pending = conn.pending_chrome_browser_configs
             else:
                 pending = conn.pending_chrome_profile_resets
             chrome_future = pending.pop(frame.request_id, None)

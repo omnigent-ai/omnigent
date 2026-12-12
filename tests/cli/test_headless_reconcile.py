@@ -168,3 +168,101 @@ async def test_headless_raises_when_turn_fails_after_streaming_text() -> None:
     assert excinfo.value.code == "RuntimeError"
     # The runner ran the turn, so the stale-host `omnigent stop` hint would mislead.
     assert suppresses_recovery_hint(excinfo.value)
+
+
+@pytest.mark.parametrize(
+    ("host_response", "uses_own_runner"),
+    [
+        (httpx.Response(200, json={"host_id": "host_own", "status": "online"}), True),
+        (httpx.Response(200, json={"host_id": "host_own", "status": "offline"}), False),
+        (httpx.Response(404, json={"detail": "host not found"}), False),
+        (httpx.Response(403, json={"detail": "not your host"}), False),
+    ],
+    ids=["host-online", "host-offline", "no-host", "not-your-host"],
+)
+async def test_headless_resume_posts_to_its_hosts_runner_when_that_host_is_online(
+    host_response: httpx.Response, uses_own_runner: bool
+) -> None:
+    """A resume keeps the session's own runner while its host is online, connected or not.
+
+    The server holds the turn while that runner reconnects (or relaunches it), as it does
+    for the web. Otherwise the resume looks for an online runner as before.
+    """
+    import click
+
+    session_id = "conv_resume_host"
+    snapshot = {
+        "id": session_id,
+        "agent_id": "ag_resume",
+        "status": "idle",
+        "created_at": 1,
+        "harness": "openai-agents",
+        "runner_id": "runner_own",
+        "host_id": "host_own",
+    }
+    requests: list[str] = []
+    streams = 0
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        nonlocal streams
+        path = request.url.path
+        requests.append(f"{request.method} {path}")
+        if path == "/v1/hosts/host_own":
+            return host_response
+        if path == "/v1/runners":
+            return httpx.Response(200, json={"data": []})
+        if path == f"/v1/sessions/{session_id}" and request.method in {"GET", "PATCH"}:
+            return httpx.Response(200, json=snapshot)
+        if path.endswith("/agent"):
+            return httpx.Response(200, json={"tools": []})
+        if path.endswith("/events") and request.method == "POST":
+            return httpx.Response(200, json={"queued": True})
+        if path.endswith("/items"):
+            return httpx.Response(200, json={"data": []})
+        if path.endswith("/stream"):
+            streams += 1
+            if streams > 1:
+                idle = {"type": "session.status", "conversation_id": session_id, "status": "idle"}
+                wire = f"event: session.status\ndata: {json.dumps(idle)}\n\n"
+                return httpx.Response(
+                    200, text=wire, headers={"Content-Type": "text/event-stream"}
+                )
+            events = [
+                {"type": "session.heartbeat", "conversation_id": session_id},
+                {"type": "response.output_text.delta", "delta": "resumed reply"},
+                {
+                    "type": "response.completed",
+                    "response": {
+                        "id": "resp_resume",
+                        "status": "completed",
+                        "model": "test-model",
+                        "created_at": 1,
+                        "output": [],
+                    },
+                },
+            ]
+            wire = "".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events)
+            return httpx.Response(200, text=wire, headers={"Content-Type": "text/event-stream"})
+        raise AssertionError(f"Unexpected request: {request.method} {request.url}")
+
+    async with OmnigentClient(
+        base_url="http://127.0.0.1", transport=httpx.MockTransport(handle)
+    ) as client:
+        query = _query_sessions_once(
+            client=client,
+            agent_name="resume-agent",
+            tool_handler=None,
+            prompt="hi",
+            session_bundle=None,
+            session_bundle_filename="agent.tar.gz",
+            runner_id=None,
+            resume_conversation_id=session_id,
+        )
+        if uses_own_runner:
+            assert await query == "resumed reply"
+        else:
+            with pytest.raises(click.ClickException, match="no online runner"):
+                await query
+
+    assert ("GET /v1/runners" in requests) is not uses_own_runner
+    assert f"PATCH /v1/sessions/{session_id}" not in requests

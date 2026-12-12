@@ -25,7 +25,8 @@ from tests.e2e_ui.sessions.test_workspace_sidebar_v2 import _PINNED_PAGES_KEY, _
 
 _FILE_PATH = "shareable_note.md"
 _WORKSPACE_FILES_NOT_SHARED = (
-    "Workspace files aren't shared. Turn on Workspace files in this session's Share dialog first."
+    "Viewers can't see this session's files. "
+    "Turn on Viewers can see files in this session's Share dialog first."
 )
 _FILE_BODY = "Unique shareable body that proves a fresh session fetched the file."
 _FILE_CONTENT = f"""\
@@ -192,7 +193,7 @@ def _grant_and_open_as_reader(
             and response.request.method == "PUT"
         )
     ) as grant_response:
-        dialog.get_by_role("button", name="Grant", exact=True).click()
+        dialog.get_by_role("button", name="Invite", exact=True).click()
     assert grant_response.value.status == 200
     expect(dialog.get_by_placeholder("alice@example.com")).to_have_value("")
     assert httpx.get(session_url, timeout=10.0).json()["share_workspace_files"] is True

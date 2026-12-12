@@ -1,7 +1,8 @@
 import AntigravityColor from "@lobehub/icons/es/Antigravity/components/Color";
 import DevinColor from "@lobehub/icons/es/Devin/components/Color";
 import KiroColor from "@lobehub/icons/es/Kiro/components/Color";
-import type { ComponentType } from "react";
+import { FolderGit2Icon, GitBranchIcon, LaptopIcon, type LucideIcon } from "lucide-react";
+import { Fragment, type ComponentType, type ReactNode } from "react";
 
 import { ComposerAgentIcon } from "@/components/ComposerAgentIcon";
 import type { Conversation } from "@/hooks/useConversations";
@@ -26,6 +27,7 @@ import {
 } from "./NewChatDialog";
 import { useDesktopHostId } from "@/lib/desktopHostId";
 import { getConversationAgentType } from "./sidebarNav";
+import { ProjectRowIcon } from "./ProjectPicker";
 
 /** Where a session runs: local machine, a sandbox provider, or the host's name (id while unresolved). */
 export function sessionLocationLabel(
@@ -143,6 +145,49 @@ export function SessionHarnessIcon({
       ) : (
         <ComposerAgentIcon agent={harnessAgent} className="size-4" />
       )}
+    </span>
+  );
+}
+
+/** A session row's second line: the shown project, environment, repo and branch, dot-separated. */
+export function SessionMetaLine({
+  project,
+  environment,
+  repo,
+  branch,
+}: {
+  project: { name: string; icon: string | null } | null;
+  environment: ReactNode;
+  repo: string | null;
+  branch: string | null;
+}) {
+  const metaIcon = (Icon: LucideIcon) => <Icon aria-hidden className="size-3.5 shrink-0" />;
+  const parts: { key: string; icon: ReactNode; value: ReactNode }[] = [];
+  if (project !== null)
+    parts.push({
+      key: "project",
+      icon: <ProjectRowIcon icon={project.icon} />,
+      value: project.name,
+    });
+  if (environment != null)
+    parts.push({ key: "environment", icon: metaIcon(LaptopIcon), value: environment });
+  if (repo !== null) parts.push({ key: "repo", icon: metaIcon(FolderGit2Icon), value: repo });
+  if (branch !== null) parts.push({ key: "branch", icon: metaIcon(GitBranchIcon), value: branch });
+  if (parts.length === 0) return null;
+  return (
+    <span
+      data-testid="session-row-meta"
+      className="flex w-full min-w-0 items-center gap-1.5 text-sm text-muted-foreground"
+    >
+      {parts.map(({ key, icon, value }, i) => (
+        <Fragment key={key}>
+          {i > 0 && <span aria-hidden>·</span>}
+          <span className="flex min-w-0 items-center gap-1">
+            {icon}
+            <span className={key === "environment" ? "sr-only" : "truncate"}>{value}</span>
+          </span>
+        </Fragment>
+      ))}
     </span>
   );
 }

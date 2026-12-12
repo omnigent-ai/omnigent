@@ -13,11 +13,14 @@ from httpx import ASGITransport, AsyncClient
 
 from omnigent.errors import OmnigentError
 from omnigent.host.frames import (
+    CAP_CHROME_BROWSER_CONFIG,
     CAP_CHROME_COPY_SIGN_INS,
     CAP_CHROME_MANUAL_SIGN_IN,
     CAP_CHROME_PROFILE_SETUP,
     CAP_CHROME_PROFILE_SETUP_CONFIG,
     CAP_CHROME_PROFILE_SETUP_FLOW,
+    HostChromeBrowserConfigFrame,
+    HostChromeBrowserConfigResultFrame,
     HostChromeCopySignInsFrame,
     HostChromeCopySignInsResultFrame,
     HostChromeProfileResetFrame,
@@ -36,6 +39,7 @@ from omnigent.host.frames import (
 )
 from omnigent.runner.chrome_browser_profile import ChromeBrowserProfileSetup
 from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ
+from omnigent.server.feature_flags import Feature, FeatureFlags
 from omnigent.server.host_registry import HostRegistry
 from omnigent.server.routes import _host_launch
 from omnigent.server.routes.chrome_browser_setup import create_chrome_browser_setup_router
@@ -43,6 +47,7 @@ from omnigent.server.routes.host_tunnel import create_host_tunnel_router
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.host_store import HostStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from tests._helpers.statements import recorded_statements
 from tests.budgets import budget
 from tests.server.integration.test_hosts_api import _HOST_ID, _connect_host, _StubAuthProvider
 
@@ -75,6 +80,7 @@ def _app(
     permissions = SqlAlchemyPermissionStore(db_uri)
     hosts = HostStore(db_uri)
     app = FastAPI()
+    app.state.feature_flags = FeatureFlags(frozenset({Feature.CHROME_BROWSER}))
     app.include_router(
         create_host_tunnel_router(registry, hosts, auth_provider=_HostOwnerAuth(host_owner)),
         prefix="/v1",
@@ -484,6 +490,131 @@ async def test_a_deployment_setting_is_read_only_and_old_hosts_are_not_supported
     async with AsyncClient(transport=ASGITransport(app=old_app), base_url="http://test") as client:
         response = await client.get(_PROFILE_SETUP_PATH, headers=_OWNER)
     assert (response.status_code, response.json()["status"]) == (409, "not_supported")
+
+
+_HOST_CHROME_PATH = f"/v1/hosts/{_HOST_ID}/chrome_browser/host_chrome"
+
+
+async def test_the_hosts_owner_turns_its_chrome_on_and_off(db_uri: str) -> None:
+    app, registry, session_id = _app(db_uri)
+    host = await _connect_host(
+        app, registry, capabilities=[*_CONFIG_HOST, CAP_CHROME_BROWSER_CONFIG]
+    )
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        for headers in (_VIEWER, _ADMIN):
+            assert (await client.get(_HOST_CHROME_PATH, headers=headers)).status_code == 403
+            refused = await client.put(_HOST_CHROME_PATH, json={"enabled": True}, headers=headers)
+            assert refused.status_code == 403
+        conn = registry.get(_HOST_ID)
+        assert conn is not None and not conn.pending_chrome_browser_configs
+
+        read = asyncio.create_task(client.get(_HOST_CHROME_PATH, headers=_OWNER))
+        asked = await _next_frame(host, HostChromeBrowserConfigFrame)
+        assert (asked.save, asked.enabled) == (False, False)
+        await _reply(
+            host,
+            HostChromeBrowserConfigResultFrame(
+                request_id=asked.request_id, status="ok", requested_by_flag=True
+            ),
+        )
+        assert (await read).json() == {
+            "status": "ok",
+            "enabled": False,
+            "saved": False,
+            "requested_by_flag": True,
+            "external": False,
+        }
+
+        turn_on = asyncio.create_task(
+            client.put(_HOST_CHROME_PATH, json={"enabled": True}, headers=_OWNER)
+        )
+        sent = await _next_frame(host, HostChromeBrowserConfigFrame)
+        assert (sent.save, sent.enabled) == (True, True)
+        await _reply(
+            host,
+            HostChromeBrowserConfigResultFrame(
+                request_id=sent.request_id, status="ok", enabled=True, saved=True
+            ),
+        )
+        on = await turn_on
+        assert (on.status_code, on.json()["enabled"], on.json()["saved"]) == (200, True, True)
+
+        turn_off = asyncio.create_task(
+            client.put(_HOST_CHROME_PATH, json={"enabled": False}, headers=_OWNER)
+        )
+        sent = await _next_frame(host, HostChromeBrowserConfigFrame)
+        await _reply(
+            host,
+            HostChromeBrowserConfigResultFrame(
+                request_id=sent.request_id,
+                status="busy",
+                enabled=True,
+                saved=True,
+                error="Browser setup is running.",
+            ),
+        )
+        busy = await turn_off
+        assert (busy.status_code, busy.json()["status"], busy.json()["error"]) == (
+            409,
+            "busy",
+            "Browser setup is running.",
+        )
+
+        turn_off = asyncio.create_task(
+            client.put(_HOST_CHROME_PATH, json={"enabled": False}, headers=_OWNER)
+        )
+        sent = await _next_frame(host, HostChromeBrowserConfigFrame)
+        assert (sent.save, sent.enabled) == (True, False)
+        await _reply(
+            host,
+            HostChromeBrowserConfigResultFrame(request_id=sent.request_id, status="ok"),
+        )
+        off = await turn_off
+        assert (off.status_code, off.json()["enabled"], off.json()["saved"]) == (200, False, False)
+
+        # The host's own refusals and failures keep their meaning over HTTP.
+        for status, http_status in (("unavailable", 409), ("failed", 502)):
+            change = asyncio.create_task(
+                client.put(_HOST_CHROME_PATH, json={"enabled": True}, headers=_OWNER)
+            )
+            sent = await _next_frame(host, HostChromeBrowserConfigFrame)
+            await _reply(
+                host,
+                HostChromeBrowserConfigResultFrame(
+                    request_id=sent.request_id, status=status, error="Chrome didn't change."
+                ),
+            )
+            answer = await change
+            assert (answer.status_code, answer.json()["status"]) == (http_status, status)
+            assert answer.json()["error"] == "Chrome didn't change."
+
+        # Turned off live on this same app: every Chrome browser route answers before
+        # any database work or frame to the host.
+        app.state.feature_flags = FeatureFlags()
+        setup_path = f"/v1/sessions/{session_id}/resources/chrome_browser/setup"
+        with recorded_statements(db_uri) as statements:
+            gated_responses = [
+                await client.get(_HOST_CHROME_PATH, headers=_OWNER),
+                await client.put(_HOST_CHROME_PATH, json={"enabled": True}, headers=_OWNER),
+                await client.get(_PROFILE_SETUP_PATH, headers=_OWNER),
+                await client.get(setup_path, headers=_OWNER),
+                await client.post(f"{setup_path}/cancel", headers=_OWNER),
+            ]
+        assert statements == []
+        for gated in gated_responses:
+            assert gated.status_code == 404
+        assert not conn.pending_chrome_browser_configs
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(_next_frame(host, HostChromeBrowserConfigFrame), timeout=0.5)
+
+    old_app, old_registry, _ = _app(db_uri)
+    old_host = await _connect_host(old_app, old_registry, capabilities=_CONFIG_HOST)
+    async with AsyncClient(transport=ASGITransport(app=old_app), base_url="http://test") as client:
+        response = await client.put(_HOST_CHROME_PATH, json={"enabled": True}, headers=_OWNER)
+    assert (response.status_code, response.json()["status"]) == (409, "not_supported")
+    old_conn = old_registry.get(_HOST_ID)
+    assert old_host is not None and old_conn is not None
+    assert not old_conn.pending_chrome_browser_configs
 
 
 _COPY_HOST = [*_CONFIG_HOST, CAP_CHROME_COPY_SIGN_INS]

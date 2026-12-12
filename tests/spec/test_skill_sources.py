@@ -677,6 +677,14 @@ def test_codex_provider_surfaces_home_codex_skills(tmp_path: Path) -> None:
     assert "using-superpowers" in [s.name for s in out]
 
 
+def test_codex_provider_surfaces_nested_home_codex_skills(tmp_path: Path) -> None:
+    """A skill grouped under a host directory is listed in the Codex skill menu."""
+    home = tmp_path / "home"
+    _write_skill(home / ".codex" / "skills" / "shared", "example-skill")
+    out = resolve_harness_skills(_ctx(tmp_path / "ws", home), "codex-native")
+    assert "example-skill" in [s.name for s in out]
+
+
 def test_codex_provider_respects_none_filter(tmp_path: Path) -> None:
     home = tmp_path / "home"
     _write_skill(home / ".codex" / "skills", "using-superpowers")
@@ -715,17 +723,41 @@ def test_cursor_provider_respects_none_filter(tmp_path: Path) -> None:
     assert resolve_harness_skills(ctx, "cursor") == []
 
 
-def test_pi_provider_is_bundle_only_noop(tmp_path: Path) -> None:
-    """
-    Pi loads skills from the bundle (already carried by ``spec.skills``,
-    the base layer) and auto-discovers host skills internally — but
-    omnigent can't enumerate Pi's host-skill layout to name/resolve them,
-    so the provider surfaces nothing extra (under-report rather than list
-    a command that won't resolve).
-    """
+def test_pi_provider_discovers_host_skills_and_honors_filters(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pi delegates host skill discovery to ``discover_pi_host_skills`` and honors filters."""
+    from omnigent.spec import pi_skill_sources
+    from omnigent.spec.types import SkillSpec
+
     home = tmp_path / "home"
-    out = resolve_harness_skills(_ctx(tmp_path / "ws", home), "pi-native")
-    assert out == []
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    discovered = [
+        SkillSpec(
+            name="skill:review",
+            description="Review code",
+            content="Review body",
+            user_invocable=True,
+        ),
+        SkillSpec(
+            name="skill:internal",
+            description="Hidden skill",
+            content="Hidden body",
+            user_invocable=False,
+        ),
+    ]
+    monkeypatch.setattr(
+        pi_skill_sources,
+        "discover_pi_host_skills",
+        lambda ctx: discovered if ctx.skills_filter == "all" else [],
+    )
+    out = resolve_harness_skills(_ctx(workspace, home), "pi-native")
+    assert [s.name for s in out] == ["skill:review"]
+    assert resolve_harness_skills(_ctx(workspace, home, skills_filter="none"), "pi-native") == []
+    assert (
+        resolve_harness_skills(_ctx(workspace, home, skills_filter=["review"]), "pi-native") == []
+    )
 
 
 def test_pi_session_does_not_inherit_generic_claude_host_walk(
@@ -736,10 +768,15 @@ def test_pi_session_does_not_inherit_generic_claude_host_walk(
     belong to Claude). Proves Pi has an explicit provider rather than
     falling through to the generic host walk.
     """
+    from omnigent.spec import pi_skill_sources
+
     home = tmp_path / "home"
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
     _write_skill(home / ".claude" / "skills", "claude-only-skill")
     monkeypatch.setattr("pathlib.Path.home", lambda: home)
-    out = resolve_harness_skills(_ctx(tmp_path / "ws", home), "pi-native")
+    monkeypatch.setattr(pi_skill_sources, "resolve_cli_binary", lambda _: None)
+    out = resolve_harness_skills(_ctx(workspace, home), "pi-native")
     assert "claude-only-skill" not in [s.name for s in out]
 
 

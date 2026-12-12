@@ -1199,6 +1199,20 @@ _LAUNCH_CONFIG_RETRY_MAX_DELAY_S = 10.0
 _LAUNCH_CONFIG_RETRYABLE_STATUS = frozenset({429, 500, 502, 503, 504})
 
 
+def _is_upstream_cancelled_launch_response(response: httpx.Response) -> bool:
+    """Recognize the server's retryable backing-call cancellation envelope."""
+    if response.status_code != 499:
+        return False
+    try:
+        payload = response.json()
+    except ValueError:
+        return False
+    if not isinstance(payload, dict):
+        return False
+    error = payload.get("error")
+    return isinstance(error, dict) and error.get("code") == ErrorCode.UPSTREAM_CANCELLED
+
+
 def _launch_config_fetch_is_transient(exc: httpx.HTTPError) -> bool:
     """Whether a launch-config fetch HTTP error is a transient, retryable condition.
 
@@ -1294,12 +1308,16 @@ async def _fetch_native_launch_snapshot(
         else:
             if resp.status_code == 200:
                 break
-            if last_attempt or resp.status_code not in _LAUNCH_CONFIG_RETRYABLE_STATUS:
+            retryable_status = (
+                resp.status_code in _LAUNCH_CONFIG_RETRYABLE_STATUS
+                or _is_upstream_cancelled_launch_response(resp)
+            )
+            if last_attempt or not retryable_status:
                 message = (
                     f"Could not fetch {runtime_label} launch config for {session_id!r}: "
                     f"GET /v1/sessions returned {resp.status_code}."
                 )
-                if resp.status_code >= 500 or resp.status_code in _LAUNCH_CONFIG_RETRYABLE_STATUS:
+                if resp.status_code >= 500 or retryable_status:
                     raise OmnigentError(
                         message,
                         category=ErrorCategory.SERVER,
@@ -2720,12 +2738,9 @@ def _build_pi_native_args(
     extension_path: Path,
     session_dir: Path,
     external_session_id: str | None,
-    approve: bool = False,
     instructions_path: Path | None = None,
     context_files: bool = True,
     system_prompt_mode: str = "append",
-    workspace: Path,
-    agent_dir: Path,
 ) -> list[str]:
     """
     Build Pi CLI args for a runner-owned native TUI session.
@@ -2734,53 +2749,23 @@ def _build_pi_native_args(
     :param extension_path: Generated Omnigent Pi extension path.
     :param session_dir: Per-Omnigent-session Pi session directory.
     :param external_session_id: Captured Pi session id, if any.
-    :param approve: When ``True``, pass ``--approve`` to pre-accept Pi's
-        project-folder trust dialog (supported from Pi 0.79+).
     :param instructions_path: Session-local file containing authored instructions.
     :param context_files: Allow Pi to discover workspace and global context files.
     :param system_prompt_mode: Append to Pi’s base prompt, or replace it.
-    :param workspace: Pi's launch directory for project prompt discovery.
-    :param agent_dir: Effective Pi config directory for global prompt discovery.
     :returns: Complete Pi arg vector excluding the executable.
     """
     user_args = list(terminal_launch_args or [])
     args = ["--extension", str(extension_path)]
-    if (
-        instructions_path is not None
-        and system_prompt_mode == "append"
-        and "--append-system-prompt" not in user_args
-    ):
-        project_trusted = approve
-        for arg in user_args:
-            if arg in ("--approve", "-a"):
-                project_trusted = True
-            elif arg in ("--no-approve", "-na"):
-                project_trusted = False
-        candidates = []
-        if project_trusted:
-            candidates.append(workspace / ".pi" / "APPEND_SYSTEM.md")
-        candidates.append(agent_dir / "APPEND_SYSTEM.md")
-        # Our append flag disables Pi's discovery, so pass its selected file explicitly.
-        for path in candidates:
-            try:
-                if not path.is_file():
-                    continue
-                resolved = path.resolve()
-            except OSError:
-                continue
-            args.extend(["--append-system-prompt", str(resolved)])
-            break
-    args.extend(
-        pi_prompt_args(str(instructions_path) if instructions_path else None, system_prompt_mode)
-    )
+    # A user append suppresses Pi discovery, so retain CLI ordering in that case.
+    # Otherwise the extension appends our instructions after Pi resolves trust.
+    if system_prompt_mode == "replace" or "--append-system-prompt" in user_args:
+        args.extend(
+            pi_prompt_args(
+                str(instructions_path) if instructions_path else None, system_prompt_mode
+            )
+        )
     if not context_files:
         args.append("--no-context-files")
-    if approve:
-        # Pre-accept the project-folder trust dialog. Pi 0.79+ shows a
-        # blocking TUI prompt on first launch in a directory with .pi/
-        # resources. In a web-UI-driven session there is nobody at the
-        # terminal to answer it — mirroring ensure_claude_workspace_trusted.
-        args.append("--approve")
     if not _pi_args_have_session_control(user_args):
         args.extend(["--session-dir", str(session_dir)])
         if external_session_id:
@@ -2981,7 +2966,6 @@ async def _auto_create_pi_terminal(
     )
     from omnigent.harnesses.pi_native.bridge import extension_path as pi_extension_path
     from omnigent.harnesses.pi_native.credentials import (
-        PI_CODING_AGENT_DIR_ENV_VAR,
         global_pi_agent_dir,
     )
     from omnigent.harnesses.pi_native.main import resolve_pi_executable
@@ -3061,10 +3045,7 @@ async def _auto_create_pi_terminal(
         usage_baseline=launch_config.native_usage_baseline,
     )
     pi_command = resolve_pi_executable()
-    # One ``pi --version`` probe feeds both the floor gate and the --approve
-    # feature check below. An unknown version fails open, as before.
     from omnigent.harnesses.pi_native.main import (
-        PI_APPROVE_MIN_VERSION,
         check_pi_cli_version_floor,
         pi_version,
     )
@@ -3100,6 +3081,13 @@ async def _auto_create_pi_terminal(
     pi_env = {
         PI_NATIVE_CONFIG_ENV_VAR: str(config),
         "OMNIGENT_PI_NATIVE_BRIDGE_DIR": str(bridge_dir),
+        "OMNIGENT_PI_NATIVE_APPEND_INSTRUCTIONS": (
+            str(instructions_path)
+            if instructions_path is not None
+            and system_prompt_mode == "append"
+            and "--append-system-prompt" not in (launch_config.terminal_launch_args or [])
+            else ""
+        ),
     }
     # Route the runner-owned Pi process through the provider configured by
     # ``omnigent setup`` (Databricks gateway / API key), so a separate
@@ -3168,9 +3156,6 @@ async def _auto_create_pi_terminal(
             own_login_model = pi_own_login_model_arg(spec_model)
             if own_login_model is not None:
                 provider_args.extend(["--model", own_login_model])
-    agent_dir = Path(pi_env.get(PI_CODING_AGENT_DIR_ENV_VAR) or global_pi_agent_dir()).expanduser()
-    if not agent_dir.is_absolute():
-        agent_dir = launch_config.workspace / agent_dir
     pi_args = _build_pi_native_args(
         terminal_launch_args=launch_config.terminal_launch_args,
         extension_path=pi_extension,
@@ -3179,9 +3164,6 @@ async def _auto_create_pi_terminal(
         system_prompt_mode=system_prompt_mode,
         session_dir=session_dir,
         external_session_id=resume_session_id,
-        approve=pi_cli_version is not None and pi_cli_version >= PI_APPROVE_MIN_VERSION,
-        workspace=launch_config.workspace,
-        agent_dir=agent_dir,
     )
     pi_args.extend(provider_args)
     from omnigent.harnesses.pi_native.auth_command import AUTH_DIR_ENV, refresh_model_auth
@@ -7472,7 +7454,6 @@ async def _auto_create_antigravity_terminal(
         **await asyncio.to_thread(
             seed_isolated_agy_home,
             bridge_dir,
-            trusted_workspace=workspace,
         ),
     }
     startup_instructions = await _native_startup_instructions(
@@ -8597,6 +8578,12 @@ async def _claude_prompt_in_history(
     """
     Report whether *prompt* is a user turn anywhere in the session's history.
 
+    Pages oldest-first and stops at the first match. A consumed launch prompt is
+    normally the session's first user turn, so it is usually found on the first
+    page. Requests only ``type=message`` items, so runs of tool-call items are not
+    paged through. Servers that predate the ``type`` parameter ignore it and return
+    every item; the user-turn check still decides the match either way.
+
     :param server_client: Runner→server client.
     :param session_id: Session id, e.g. ``"conv_abc123"``.
     :param prompt: Exact user-turn text to find, e.g. ``"hello"``.
@@ -8605,7 +8592,7 @@ async def _claude_prompt_in_history(
     from omnigent.runner.turn_routing import _user_message_texts
 
     path = f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}/items"
-    params: dict[str, str | int] = {"limit": 1000, "order": "asc"}
+    params: dict[str, str | int] = {"limit": 1000, "order": "asc", "type": "message"}
     while True:
         try:
             response = await server_client.get(path, params=params, timeout=30.0)
@@ -9763,6 +9750,7 @@ async def _auto_create_claude_terminal(
     from omnigent.harnesses.claude_native.bridge import (
         BRIDGE_ID_LABEL_KEY,
         apply_claude_launch_mcp_policy,
+        apply_claude_launch_shell_settings,
         augment_claude_args,
         claude_terminal_relay_env,
         ensure_claude_workspace_trusted,
@@ -10626,6 +10614,7 @@ async def _auto_create_claude_terminal(
     # Seed trust and onboarding in the config selected by the terminal's launch environment.
     try:
         from omnigent.mcp_inheritance import resolve_mcp_inheritance
+        from omnigent.server.feature_flags import Feature, resolve_feature_flags
 
         launch_cwd = _claude_terminal_launch_cwd(env_spec, agent_os_env)
         launch_env, launch_env_resolved = _resolve_claude_terminal_launch_env(
@@ -10634,6 +10623,20 @@ async def _auto_create_claude_terminal(
         wrapped_command = env_wrapper_command(
             env_spec.command or "", list(env_spec.args), _claude_terminal_pre_wrapper_env(env_spec)
         )
+        shell_launch_env = (
+            launch_env
+            if resolve_feature_flags().enabled(Feature.CLAUDE_EMPTY_STDIN_SHELL)
+            and launch_env_resolved
+            and (agent_os_env is None or agent_os_env.type == "caller_process")
+            else None
+        )
+        if shell_launch_env is not None:
+            apply_claude_launch_shell_settings(
+                bridge_dir,
+                env=shell_launch_env,
+                cwd=launch_cwd,
+                claude_args=wrapped_command[1] if wrapped_command is not None else env_spec.args,
+            )
         apply_claude_launch_mcp_policy(
             bridge_dir,
             cwd=launch_cwd,
@@ -10700,6 +10703,7 @@ async def _auto_create_claude_terminal(
             args_start=settings_start,
             active_harnesses=runner_mcp_disabled_servers_active_harnesses(),
             selected_command=launch_command,
+            shell_launch_env=shell_launch_env,
         )
 
     timings.mark("prepare_terminal")
@@ -11101,17 +11105,6 @@ async def _delete_native_bridge_dirs(
         for label_key, bridge_dir, record, session_keys in labelled
         for directory in {bridge_dir(labels.get(label_key) or session_id), bridge_dir(session_id)}
     }
-    targets = {
-        directory
-        for directory, (record, session_keys, own_dirs) in ownership.items()
-        if bridge_serves_session(
-            directory,
-            session_id,
-            record=record,
-            session_keys=session_keys,
-            own_dirs=own_dirs,
-        )
-    }
     other_targets = {
         cursor_bridge_dir(session_id),
         goose_bridge_dir(session_id),
@@ -11121,25 +11114,20 @@ async def _delete_native_bridge_dirs(
         pi_bridge_dir(session_id),
         qwen_bridge_dir(session_id),
     }
-    targets.update(other_targets)
     ownership.update(
         (target, ("state.json", ("active_session_id", "conversation_id", "session_id"), (target,)))
         for target in other_targets
     )
-    # Attachment-cache deletion is independent of bridge ownership.
-    cache_targets = {attachment_cache_dir(target) for target in ownership}
 
     def remove_target(target: Path) -> None:
         try:
-            if not target.exists():
-                return
-            if target in cache_targets:
-                shutil.rmtree(target, ignore_errors=False)
+            cache_dir = attachment_cache_dir(target)
+            if not target.exists() and not cache_dir.exists():
                 return
             record, session_keys, own_dirs = ownership[target]
             with bridge_dir_preparation_lock(target):
-                # Recheck ownership while excluding bridge preparation and Claude handoff.
-                if not bridge_serves_session(
+                # Recheck ownership against shared-key preparation and Claude handoff.
+                if target.exists() and not bridge_serves_session(
                     target,
                     session_id,
                     record=record,
@@ -11147,7 +11135,11 @@ async def _delete_native_bridge_dirs(
                     own_dirs=own_dirs,
                 ):
                     return
-                shutil.rmtree(target, ignore_errors=False)
+                if target.exists():
+                    shutil.rmtree(target, ignore_errors=False)
+                # Shared-key preparation and Claude handoff cannot publish a new
+                # owner under this lock, so an absent bridge's cache is safe to remove.
+                shutil.rmtree(cache_dir, ignore_errors=False)
         except FileNotFoundError:
             pass
         except OSError as exc:
@@ -11158,7 +11150,7 @@ async def _delete_native_bridge_dirs(
                 exc,
             )
 
-    for target in targets | cache_targets:
+    for target in ownership:
         await asyncio.to_thread(remove_target, target)
 
 

@@ -1,15 +1,21 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { observeServerResponse } from "./serverRestart";
 import {
+  RATE_LIMITED_AFTER_REFUSALS,
   RATE_LIMIT_BASE_MS,
   RATE_LIMIT_MAX_MS,
   RATE_LIMIT_WAIT_JITTER,
   RETRY_AFTER_MAX_MS,
   closeReasonRetryAfterMs,
+  isPageRateLimited,
   noteAnswered,
   noteRateLimited,
+  rateLimitRemainingMs,
   rateLimitWaitMs,
+  registerRateLimitRecovery,
   resetRateLimitWindowForTests,
+  runRateLimitRecoveries,
+  subscribePageRateLimit,
 } from "./throttleWindow";
 
 describe("the page's rate-limit window", () => {
@@ -31,6 +37,18 @@ describe("the page's rate-limit window", () => {
 
   it("holds nothing back until a request is rate limited", () => {
     expect(rateLimitWaitMs()).toBe(0);
+  });
+
+  it("draws the first backoff from half to one and a half times its base", () => {
+    const random = vi.mocked(Math.random);
+    random.mockReturnValue(0);
+    noteRateLimited(null);
+    expect(rateLimitRemainingMs()).toBe(RATE_LIMIT_BASE_MS / 2);
+
+    resetRateLimitWindowForTests();
+    random.mockReturnValue(0.999);
+    noteRateLimited(null);
+    expect(rateLimitRemainingMs()).toBeCloseTo(1.5 * RATE_LIMIT_BASE_MS, -1);
   });
 
   it("waits out a Retry-After, capped, and then opens", () => {
@@ -126,6 +144,100 @@ describe("the page's rate-limit window", () => {
       controller.signal,
     );
     expect(rateLimitWaitMs()).toBe(0);
+  });
+});
+
+describe("whether the page is rate limited", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    resetRateLimitWindowForTests();
+  });
+
+  afterEach(() => {
+    resetRateLimitWindowForTests();
+    vi.useRealTimers();
+  });
+
+  it("turns on after 429s in a row and off at the next success, telling listeners once each", () => {
+    const heard: boolean[] = [];
+    subscribePageRateLimit((limited) => heard.push(limited));
+    for (let refusal = 1; refusal < RATE_LIMITED_AFTER_REFUSALS; refusal += 1)
+      noteRateLimited(null);
+    expect(isPageRateLimited()).toBe(false);
+    noteRateLimited(5_000);
+    noteRateLimited(5_000);
+    expect(isPageRateLimited()).toBe(true);
+    expect(rateLimitRemainingMs()).toBe(5_000);
+
+    vi.advanceTimersByTime(5_000);
+    noteAnswered();
+    noteAnswered();
+    expect(isPageRateLimited()).toBe(false);
+    expect(heard).toEqual([true, false]);
+  });
+
+  it("clears on any success but keeps the backoff until a quiet window has passed", () => {
+    vi.spyOn(Math, "random").mockReturnValue(0.5);
+    for (let refusal = 0; refusal < RATE_LIMITED_AFTER_REFUSALS; refusal += 1)
+      noteRateLimited(null);
+    // A request sent before the limit hit, or to a route that isn't limited.
+    noteAnswered();
+    expect(isPageRateLimited()).toBe(false);
+    // Turned away again at the window's end: the backoff kept growing.
+    vi.advanceTimersByTime(rateLimitRemainingMs());
+    noteRateLimited(null);
+    expect(rateLimitRemainingMs()).toBe(2_000);
+
+    // A success after a further quiet window's length starts it over.
+    vi.advanceTimersByTime(2 * 2_000);
+    noteAnswered();
+    noteRateLimited(null);
+    expect(rateLimitRemainingMs()).toBe(1_000);
+  });
+
+  it("ignores scattered 429s between successes", () => {
+    for (let round = 0; round < 5; round += 1) {
+      noteRateLimited(null);
+      noteRateLimited(null);
+      noteAnswered();
+    }
+    expect(isPageRateLimited()).toBe(false);
+  });
+
+  it("stops telling a listener that unsubscribed", () => {
+    const heard: boolean[] = [];
+    const unsubscribe = subscribePageRateLimit((limited) => heard.push(limited));
+    unsubscribe();
+    for (let refusal = 0; refusal < RATE_LIMITED_AFTER_REFUSALS; refusal += 1)
+      noteRateLimited(null);
+    expect(heard).toEqual([]);
+  });
+});
+
+describe("reads recovered after a rate limit", () => {
+  afterEach(() => resetRateLimitWindowForTests());
+
+  it("are retried one at a time until one is refused again, and not once unregistered", async () => {
+    const tried: string[] = [];
+    const recovered = registerRateLimitRecovery(() => {
+      tried.push("recovered");
+      return Promise.resolve(false);
+    });
+    registerRateLimitRecovery(() => {
+      tried.push("refused");
+      return Promise.resolve(true);
+    });
+    registerRateLimitRecovery(() => {
+      tried.push("after the refusal");
+      return Promise.resolve(false);
+    });
+    expect(await runRateLimitRecoveries()).toBe(true);
+    expect(tried).toEqual(["recovered", "refused"]);
+
+    recovered();
+    tried.length = 0;
+    expect(await runRateLimitRecoveries()).toBe(true);
+    expect(tried).toEqual(["refused"]);
   });
 });
 

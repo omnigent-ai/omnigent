@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import os
 import shutil
 import signal
@@ -26,6 +27,7 @@ from click.testing import CliRunner
 
 from omnigent.cli import cli as cli_group
 from omnigent.cli_diagnostics import suppresses_recovery_hint
+from omnigent.host import chrome_browser_host as chrome_browser_host_module
 from omnigent.host.chrome_browser_host import (
     ChromeBrowserHost,
     ChromeBrowserInUseError,
@@ -50,11 +52,13 @@ from omnigent.runner.chrome_browser import (
 from omnigent.runner.chrome_browser_state import (
     CHROME_BROWSER_STATE_FILE_ENV,
     ChromeBrowserSetup,
+    ChromeBrowserState,
     read_state,
     state_file_path,
     update_state,
 )
 from tests._helpers.polling import poll_until_async
+from tests.budgets import budget
 from tests.runner.test_chrome_browser import _FakeViewer
 
 _FAKE_CHROME = Path(__file__).with_name("fake_chrome.py")
@@ -66,10 +70,11 @@ def _fake_chrome_command(_binary: str, **kwargs: Any) -> Sequence[str]:
     return [sys.executable, str(_FAKE_CHROME), *chrome_command("chrome", **kwargs)[1:]]
 
 
-def _new_host(data_dir: Path) -> ChromeBrowserHost:
+def _new_host(data_dir: Path, *, binary: str | None = "chrome") -> ChromeBrowserHost:
+    """A host Chrome that runs the fake; ``binary=None`` finds one, as a real host does."""
     return ChromeBrowserHost(
         data_dir,
-        binary="chrome",
+        binary=binary,
         command_builder=_fake_chrome_command,
         backoff_s=(0.05,),
         startup_timeout_s=15,
@@ -419,6 +424,39 @@ async def test_closing_a_session_closes_only_its_tabs(host: ChromeBrowserHost) -
     assert kept == 200, "session-b's tab should still be open"
 
 
+async def test_stopping_closes_a_sessions_tabs_though_the_state_file_cant_be_written(
+    host: ChromeBrowserHost, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await host.start()
+    assert await host.wait_until_launched(timeout=15)
+    viewers = {name: _FakeViewer() for name in ("session-a", "session-b")}
+    bridges = []
+    for name, viewer in viewers.items():
+        bridges.append(await _bridge(viewer, host, name))
+        await poll_until_async(lambda viewer=viewer: viewer.of_type("state"))
+    tabs = read_state(host.state_file).tabs
+
+    def locked(*_args: object, **_kwargs: object) -> None:
+        raise TimeoutError("another writer holds the state file")
+
+    # Every write the host tries, as with another writer holding the file's lock.
+    monkeypatch.setattr(chrome_browser_host_module, "update_state", locked)
+    await host.close_runner_tabs("runner-a", {"session-a": "runner-a", "session-b": "runner-b"})
+
+    async with httpx.AsyncClient(trust_env=False) as client:
+        stopped = (
+            await client.get(f"{host.cdp_url}/json/close/{tabs['session-a'][0]}")
+        ).status_code
+    assert stopped == 404, "the stopped session's tab should already be closed"
+    for viewer in viewers.values():
+        viewer.disconnect()
+    for bridge in bridges:
+        await asyncio.wait_for(bridge, timeout=5)
+    async with httpx.AsyncClient(trust_env=False) as client:
+        kept = (await client.get(f"{host.cdp_url}/json/close/{tabs['session-b'][0]}")).status_code
+    assert kept == 200, "the other session's tab should still be open"
+
+
 async def test_a_closing_tab_stays_unclaimable_until_chrome_closes_it(
     host: ChromeBrowserHost, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -506,7 +544,10 @@ def test_host_owned_chrome_is_off_unless_turned_on(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("requested", [True, False], ids=["flag", "setting"])
-def test_turning_it_on_points_runners_at_the_host_chrome(tmp_path: Path, requested: bool) -> None:
+def test_turning_it_on_prepares_the_host_chrome_and_leaves_the_env_alone(
+    tmp_path: Path, requested: bool
+) -> None:
+    """The host gives runners Chrome's address at each launch, not through its own env."""
     config = tmp_path / "config.yaml"
     config.write_text("host:\n  chrome_browser: host\n" if not requested else "")
     environ: dict[str, str] = {}
@@ -516,7 +557,7 @@ def test_turning_it_on_points_runners_at_the_host_chrome(tmp_path: Path, request
     )
 
     assert chrome_host is not None
-    assert environ == chrome_host.runner_env()
+    assert environ == {}
     assert read_state(state_file_path(tmp_path)).port == chrome_host.port
 
 
@@ -545,6 +586,12 @@ def test_the_saved_port_is_reused(tmp_path: Path) -> None:
 def test_covered_windows_keep_painting_so_every_session_streams(tmp_path: Path) -> None:
     command = chrome_command("chrome", port=9, profile_dir=tmp_path, profile_directory=None)
     assert "--disable-backgrounding-occluded-windows" in command
+
+
+def test_chrome_renders_at_the_densest_viewer_scale(tmp_path: Path) -> None:
+    command = chrome_command("chrome", port=9, profile_dir=tmp_path, profile_directory=None)
+    # Headless Chrome screencasts at its launch scale; viewers only scale frames down.
+    assert "--force-device-scale-factor=2" in command
 
 
 def _signed_in_profile(data_dir: Path) -> ChromeBrowserHost:
@@ -738,3 +785,76 @@ def test_an_invalid_saved_profile_setup_reads_as_none(tmp_path: Path) -> None:
 
     assert saved_profile_setup(config) is None
     assert saved_profile_setup(tmp_path / "missing.yaml") is None
+
+
+async def test_a_launch_failure_the_state_file_cant_record_still_reaches_the_switch(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The supervisor reports the first launch's failure, keeps supervising, and recovers."""
+    import socket
+
+    chrome_host = _new_host(tmp_path)
+    chrome_host.prepare()
+    # A directory where state.json goes: every write of it fails, for real.
+    chrome_host.state_file.unlink()
+    chrome_host.state_file.mkdir()
+    squatter = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    # Another program takes the port the host saved for its Chrome.
+    squatter.bind(("127.0.0.1", chrome_host.port))
+    squatter.listen()
+    try:
+        with caplog.at_level(logging.WARNING, logger="omnigent.host.chrome_browser_host"):
+            await chrome_host.start()
+            error = await chrome_host.first_launch_error(timeout=budget(10))
+            assert error is not None and "in use by another program" in error
+            await poll_until_async(
+                lambda: "Could not record why Chrome didn't start" in caplog.text,
+                timeout_s=budget(10),
+            )
+        # Still supervising: once the port and the state file are free, Chrome starts.
+        squatter.close()
+        chrome_host.state_file.rmdir()
+        assert await chrome_host.wait_until_launched(timeout=budget(15))
+        assert chrome_host.pid is not None and await _answers(chrome_host.cdp_url)
+    finally:
+        squatter.close()
+        await chrome_host.stop()
+
+
+async def test_chrome_keeps_running_when_its_start_cant_be_recorded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.host import chrome_browser_host
+
+    real_update_state = chrome_browser_host.update_state
+
+    def success_record_fails(path: Path, change: Any) -> ChromeBrowserState:
+        if getattr(change, "__name__", "") == "launched":
+            raise OSError("No space left on device")
+        return real_update_state(path, change)
+
+    monkeypatch.setattr(chrome_browser_host, "update_state", success_record_fails)
+    chrome_host = _new_host(tmp_path)
+    try:
+        await chrome_host.start()
+        assert await chrome_host.first_launch_error(timeout=budget(15)) is None
+        assert chrome_host.pid is not None and await _answers(chrome_host.cdp_url)
+        assert chrome_host._supervisor is not None and not chrome_host._supervisor.done()
+    finally:
+        await chrome_host.stop()
+
+
+async def test_a_supervisor_that_stops_before_chrome_starts_is_a_failed_first_launch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def broken_supervisor(_self: ChromeBrowserHost) -> None:
+        raise RuntimeError("supervisor broke")
+
+    monkeypatch.setattr(ChromeBrowserHost, "_supervise", broken_supervisor)
+    chrome_host = _new_host(tmp_path)
+    try:
+        await chrome_host.start()
+        error = await asyncio.wait_for(chrome_host.first_launch_error(timeout=30), budget(5))
+        assert error is not None and "supervisor broke" in error
+    finally:
+        await chrome_host.stop()

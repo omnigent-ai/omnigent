@@ -29,6 +29,7 @@ export function ConversationBreadcrumb({
   conversationTitle,
   projectName,
   projectIcon,
+  showProjectName = false,
   projectTag,
   titleSlot,
   titleLinkTo,
@@ -50,6 +51,8 @@ export function ConversationBreadcrumb({
    * `projectTag` is omitted); the interactive tag carries its own icon.
    */
   projectIcon?: string | null;
+  /** Include the current Factory name for its Lead, including read-only headers. */
+  showProjectName?: boolean;
   /**
    * Leading folder segment. When set (the desktop title shortcut), it replaces
    * the static folder icon with an interactive "Move to…" trigger and self-gates
@@ -110,19 +113,32 @@ export function ConversationBreadcrumb({
       {!compact &&
         (projectTag ??
           (projectName && (
-            <div className="hidden md:flex min-w-0 items-center gap-1.5 text-ui shrink-0">
+            <div
+              className={cn(
+                "hidden md:flex min-w-0 items-center gap-1.5 text-ui",
+                !showProjectName && "shrink-0",
+              )}
+            >
               <Tooltip>
                 <TooltipTrigger asChild>
                   <span
                     className={cn(
-                      "breadcrumb-folder flex shrink-0 items-center text-muted-foreground hover:opacity-100",
+                      "breadcrumb-folder flex min-w-0 items-center gap-1.5 text-muted-foreground hover:opacity-100",
                       // A full-color emoji reads as washed-out when faded, so only
                       // dim the monochrome folder fallback.
-                      projectIcon ? "opacity-100" : "opacity-40",
+                      projectIcon || showProjectName ? "opacity-100" : "opacity-40",
                     )}
                     aria-label={`Project: ${projectName}`}
                   >
-                    <ProjectRowIcon icon={projectIcon} className="size-4 text-[16px]" />
+                    {showProjectName ? (
+                      <ProjectRowIcon icon={projectIcon} className="size-4 text-[16px]" />
+                    ) : (
+                      // The same box as the clickable folder tag, so the title keeps its place.
+                      <span className="flex size-6 shrink-0 items-center justify-center">
+                        <ProjectRowIcon icon={projectIcon} className="size-4 text-[16px]" />
+                      </span>
+                    )}
+                    {showProjectName && <span className="max-w-48 truncate">{projectName}</span>}
                   </span>
                 </TooltipTrigger>
                 <TooltipContent side="bottom" align="start">

@@ -11,7 +11,7 @@ from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import asdict, fields, replace
 from itertools import batched
 from pathlib import PureWindowsPath
-from typing import Any, Literal, Protocol, cast
+from typing import Any, ClassVar, Literal, Protocol, cast
 
 from sqlalchemy import (
     Cast,
@@ -71,6 +71,7 @@ from omnigent.db.enum_codecs import (
     encode_policy_scope,
     encode_session_live_status,
 )
+from omnigent.db.keyset import keyset_after
 from omnigent.db.query_context import query_name_scope
 from omnigent.db.utils import (
     SchemaPolicy,
@@ -111,6 +112,7 @@ from omnigent.session_recovery import (
     SessionRecovery,
     reject_recovery_labels,
 )
+from omnigent.stores.automatic_updates import EXPIRED_AUTOMATIC_LABEL
 from omnigent.stores.conversation_store import (
     _FORK_ONLY_DROPPED_LABEL_KEYS,
     _INSTANCE_SCOPED_LABEL_KEYS,
@@ -118,6 +120,7 @@ from omnigent.stores.conversation_store import (
     ARCHIVED_AT_LABEL_KEY,
     ARCHIVED_BY_LABEL_KEY,
     ARCHIVED_BY_RETENTION_VALUE,
+    CONTINUED_BY_AUTOMATION_LABEL_KEY,
     CREATED_BY_SESSION_LABEL_KEY,
     FACTORY_STOPPED_BY_LABEL_KEY,
     FAMILY_PIN_LABEL_PREFIX,
@@ -136,6 +139,7 @@ from omnigent.stores.conversation_store import (
     PROJECT_IDENTITY_PENDING_LABEL_KEY,
     PROJECT_LABEL_KEY,
     ROLE_APPROVAL_REQUIRED_LABEL_KEY,
+    RUN_INTERRUPTED_AT_LABEL_KEY,
     SCHEDULED_TASK_ACTIVITY_LABEL_KEY,
     SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
@@ -151,6 +155,7 @@ from omnigent.stores.conversation_store import (
     ConversationStore,
     ConversationUpdateResult,
     CreatedSession,
+    DailyCostDelta,
     DailyCostState,
     DeletedConversation,
     DeliveryClaim,
@@ -319,6 +324,8 @@ _SCHEDULED_RUN_ACTIVITY_LABEL_KEYS = (
     SCHEDULED_TASK_RUN_LABEL_KEY,
     SCHEDULED_TASK_ACTIVITY_LABEL_KEY,
 )
+# Labels an agent-output append reads under the row lock it already takes.
+_AGENT_OUTPUT_LABEL_KEYS = (*_SCHEDULED_RUN_ACTIVITY_LABEL_KEYS, RUN_INTERRUPTED_AT_LABEL_KEY)
 
 
 def _is_agent_output(item: NewConversationItem) -> bool:
@@ -664,6 +671,29 @@ def _upsert_labels(
 
 _INTERRUPTION_ERROR_LABEL_KEY = "omnigent.last_task_error_code"
 
+# The bounded label keys the idle-retention scan and creator-chain reads need;
+# fetching every label would examine an unbounded number of rows per session.
+_RETENTION_LABEL_KEYS = (
+    SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
+    CREATED_BY_SESSION_LABEL_KEY,
+    CONTINUED_BY_AUTOMATION_LABEL_KEY,
+)
+
+# Label rows one pin read walks; a session with more labels than this is kept
+# rather than decided from a partial read.
+_PIN_LABEL_READ_CAP = 64
+
+
+class _IdleArchiveRefused(Exception):
+    """Raised inside an idle-archive write to roll it back: a pin won the race."""
+
+
+def _is_pin_label_key(key: str) -> bool:
+    """Whether a label key holds a pin, whose writes serialize with the idle archive."""
+    return key == PINNED_LABEL_KEY or key.startswith(
+        (f"{PINNED_LABEL_KEY}.", FAMILY_PIN_LABEL_PREFIX)
+    )
+
 
 def _label_stamp_is_read(key: str) -> bool:
     """Whether readers treat this label's ``updated_at`` as an event time.
@@ -946,7 +976,10 @@ def _fetch_labels_bulk(
     rows = session.execute(statement).all()
     out: dict[str, dict[str, str]] = {}
     for conv_id, key, value in rows:
-        if not key.startswith(RECOVERY_LABEL_PREFIX):
+        # Recovery pages opt into the expiry count; ordinary reads keep it private.
+        if not key.startswith(RECOVERY_LABEL_PREFIX) or (
+            key == EXPIRED_AUTOMATIC_LABEL and keys is not None and key in keys
+        ):
             out.setdefault(conv_id, {})[key] = value
     return out
 
@@ -1927,7 +1960,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 ).scalars()
             )
         matches = sorted(
-            (c for c in (self.get_conversation(cid) for cid in ids) if c is not None),
+            self.get_conversations(ids).values(),
             key=lambda c: (c.created_at, c.id),
         )
         return matches[0] if matches else None
@@ -2301,7 +2334,15 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         def write(session: Session) -> None:
             closing = stable_updates.get("omnigent.closed") == "true"
-            if closing or LOOP_TIMER_SUPERSEDED_LABEL_KEY in stable_updates:
+            # Pin writes lock the conversation row so they serialize with the
+            # conditional idle archive, which holds this lock across its pin
+            # reads — but only while retention runs. Loop supersession always
+            # locks it against arm_loop's own lock; ordinary label mutations
+            # keep their previous, lock-free path.
+            takes_lock = closing or LOOP_TIMER_SUPERSEDED_LABEL_KEY in stable_updates
+            if not takes_lock and self._idle_archive_active():
+                takes_lock = any(_is_pin_label_key(key) for key in stable_updates)
+            if takes_lock:
                 self._lock_conversation(session, conversation_id)
             if closing:
                 recovery = _read_session_recovery(session, conversation_id)
@@ -2347,6 +2388,8 @@ class SqlAlchemyConversationStore(ConversationStore):
         self,
         conversation_id: str,
         usage: dict[str, Any],
+        *,
+        daily_cost: DailyCostDelta | None = None,
     ) -> None:
         """
         Persist the cumulative LLM token usage for a conversation.
@@ -2360,12 +2403,20 @@ class SqlAlchemyConversationStore(ConversationStore):
             ``{"input_tokens": 1500, "output_tokens": 350,
             "total_tokens": 1850}``. May carry a nested ``"by_model"``
             sub-dict (per-model token/cost buckets), hence ``Any``.
+        :param daily_cost: When set, also adds this increment to the
+            user's daily rollup (as :meth:`add_daily_cost` does) in the
+            same transaction, so a priced usage report costs one commit.
         """
         import json
 
         encoded_usage = json.dumps(usage)
 
+        now = now_epoch()
+
         def write(session: Session) -> None:
+            if daily_cost is not None:
+                # Account rows lock first, as in add_daily_cost and other owned-resource writes.
+                require_active_account(session, daily_cost.user_id)
             session.execute(
                 update(SqlConversationMetadata)
                 .where(
@@ -2374,6 +2425,10 @@ class SqlAlchemyConversationStore(ConversationStore):
                 )
                 .values(session_usage=encoded_usage)
             )
+            if daily_cost is not None and daily_cost.delta_usd > 0:
+                self._add_daily_cost_rows(
+                    session, daily_cost.user_id, daily_cost.day_utc, daily_cost.delta_usd, now
+                )
 
         run_write_transaction(self._session_immediate, "set_session_usage", write)
 
@@ -2467,6 +2522,10 @@ class SqlAlchemyConversationStore(ConversationStore):
         :returns: The id rows are stored under.
         """
         return conversation_id
+
+    def _public_conversation_id(self, stored: str) -> str:
+        """Return the public id of a stored session; stores that map ids override this."""
+        return stored
 
     def get_session_family(self, session_id: str) -> list[Conversation]:
         source = self.get_conversation(session_id)
@@ -2751,6 +2810,13 @@ class SqlAlchemyConversationStore(ConversationStore):
             self._lock_session_family(session, family_id)
             ids = self._family_member_ids(session, family_id)
             with self._profile_label_session(session) as labels_session:
+                # Lock every member row, in the same sorted order the
+                # conditional idle archive locks them, so a family pin
+                # serializes with it as a whole instead of committing
+                # invisibly inside it — while retention runs.
+                if self._idle_archive_active():
+                    for member_id in sorted(ids):
+                        self._lock_conversation(labels_session, member_id)
                 self._require_family_representative(labels_session, ids, session_id, family_id)
                 if value:
                     for member_id in ids:
@@ -2925,16 +2991,16 @@ class SqlAlchemyConversationStore(ConversationStore):
         from omnigent.stores.conversation_store import apply_session_usage_delta
 
         def write(session: Session) -> dict[str, Any]:
-            q = select(SqlConversationMetadata).where(
+            # Select only the usage column: the lock is held on the row either
+            # way, and this avoids loading the full metadata row (incl. blobs).
+            q = select(SqlConversationMetadata.session_usage).where(
                 SqlConversationMetadata.workspace_id == current_workspace_id(),
                 SqlConversationMetadata.id == conversation_id,
             )
             if self._meta_supports_for_update:
                 q = q.with_for_update()
-            meta = session.scalars(q).first()
-            current: dict[str, Any] = (
-                dict(json.loads(meta.session_usage)) if meta and meta.session_usage else {}
-            )
+            raw_usage = session.scalars(q).first()
+            current: dict[str, Any] = dict(json.loads(raw_usage)) if raw_usage else {}
             apply_session_usage_delta(current, delta)
             session.execute(
                 update(SqlConversationMetadata)
@@ -2956,10 +3022,11 @@ class SqlAlchemyConversationStore(ConversationStore):
         """
         Atomically add *delta_usd* to a user's spend for one UTC day.
 
-        Dialect-aware: SQLite and PostgreSQL both support
-        ``INSERT ... ON CONFLICT ... DO UPDATE``, used here for a true
-        atomic increment (``cost_usd = cost_usd + :delta``) so
-        concurrent turns never lose updates. Other dialects fall back
+        Dialect-aware: SQLite, PostgreSQL and MySQL support an atomic
+        upsert (``ON CONFLICT ... DO UPDATE`` / ``ON DUPLICATE KEY
+        UPDATE``), used here for a true atomic increment
+        (``cost_usd = cost_usd + :delta``) so concurrent turns never
+        lose updates. Other dialects fall back
         to a SELECT-then-INSERT/UPDATE inside the same transaction.
         ``delta_usd <= 0`` is a no-op (never creates a row).
 
@@ -2975,35 +3042,46 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         def write(session: Session) -> None:
             require_active_account(session, user_id)
-            dialect = session.bind.dialect.name if session.bind is not None else ""
-            if dialect == "sqlite" or is_postgresql_family(dialect):
-                self._upsert_daily_cost_dialect(session, dialect, user_id, day_utc, delta_usd, now)
-                return
-            # Generic dialect fallback — SELECT-then-INSERT/UPDATE in one
-            # transaction (race-safe under SERIALIZABLE / SQLite's
-            # single-writer semantics).
-            existing = session.get(
-                SqlUserDailyCost,
-                (current_workspace_id(), user_id, day_utc),
-            )
-            if existing is None:
-                session.add(
-                    SqlUserDailyCost(
-                        user_id=user_id,
-                        day_utc=day_utc,
-                        cost_usd=delta_usd,
-                        updated_at=now,
-                    )
-                )
-            else:
-                existing.cost_usd = existing.cost_usd + delta_usd
-                existing.updated_at = now
+            self._add_daily_cost_rows(session, user_id, day_utc, delta_usd, now)
 
         run_write_transaction(
             self._session_immediate,
             "add_daily_cost",
             write,
         )
+
+    def _add_daily_cost_rows(
+        self,
+        session: Session,
+        user_id: str,
+        day_utc: str,
+        delta_usd: float,
+        now: int,
+    ) -> None:
+        """Add *delta_usd* to the user's day row in the caller's transaction (account checked)."""
+        dialect = session.bind.dialect.name if session.bind is not None else ""
+        if dialect in ("sqlite", "mysql", "mariadb") or is_postgresql_family(dialect):
+            self._upsert_daily_cost_dialect(session, dialect, user_id, day_utc, delta_usd, now)
+            return
+        # Generic dialect fallback — SELECT-then-INSERT/UPDATE in one
+        # transaction (race-safe under SERIALIZABLE / SQLite's
+        # single-writer semantics).
+        existing = session.get(
+            SqlUserDailyCost,
+            (current_workspace_id(), user_id, day_utc),
+        )
+        if existing is None:
+            session.add(
+                SqlUserDailyCost(
+                    user_id=user_id,
+                    day_utc=day_utc,
+                    cost_usd=delta_usd,
+                    updated_at=now,
+                )
+            )
+        else:
+            existing.cost_usd = existing.cost_usd + delta_usd
+            existing.updated_at = now
 
     def _upsert_daily_cost_dialect(
         self,
@@ -3015,8 +3093,8 @@ class SqlAlchemyConversationStore(ConversationStore):
         now: int,
     ) -> None:
         """
-        Atomic ``INSERT ... ON CONFLICT DO UPDATE`` increment for
-        SQLite / PostgreSQL.
+        Atomic upsert increment for SQLite / PostgreSQL (``ON CONFLICT DO
+        UPDATE``) and MySQL / MariaDB (``ON DUPLICATE KEY UPDATE``).
 
         Extracted from :meth:`add_daily_cost` so each method stays
         small; the outer method selects the dialect branch and this
@@ -3025,8 +3103,9 @@ class SqlAlchemyConversationStore(ConversationStore):
         existing ``cost_usd`` is incremented by the new row's value.
 
         :param session: Active SQLAlchemy session.
-        :param dialect: ``"sqlite"`` or ``"postgresql"`` (the caller
-            gates all other dialects onto the generic fallback).
+        :param dialect: ``"sqlite"``, ``"postgresql"``, ``"mysql"`` or
+            ``"mariadb"`` (the caller gates all other dialects onto the
+            generic fallback).
         :param user_id: The user the cost is attributed to, e.g.
             ``"alice@example.com"``.
         :param day_utc: UTC day as ``"YYYY-MM-DD"``, e.g.
@@ -3038,6 +3117,22 @@ class SqlAlchemyConversationStore(ConversationStore):
         # dialect-specific ``Insert`` classes; their runtime shape is
         # identical for this UPSERT.
         stmt: Any
+        if dialect in ("mysql", "mariadb"):
+            from sqlalchemy.dialects.mysql import insert as mysql_insert
+
+            stmt = mysql_insert(SqlUserDailyCost).values(
+                user_id=user_id,
+                day_utc=day_utc,
+                cost_usd=delta_usd,
+                updated_at=now,
+            )
+            session.execute(
+                stmt.on_duplicate_key_update(
+                    cost_usd=SqlUserDailyCost.cost_usd + stmt.inserted.cost_usd,
+                    updated_at=stmt.inserted.updated_at,
+                )
+            )
+            return
         if dialect == "sqlite":
             from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
@@ -3164,10 +3259,28 @@ class SqlAlchemyConversationStore(ConversationStore):
         def write(session: Session) -> None:
             require_active_account(session, user_id)
             dialect = session.bind.dialect.name if session.bind is not None else ""
-            if dialect == "sqlite" or is_postgresql_family(dialect):
+            if dialect in ("sqlite", "mysql", "mariadb") or is_postgresql_family(dialect):
                 # Typed as Any to sidestep the mypy variance between the
-                # two dialect-specific ``Insert`` classes.
+                # dialect-specific ``Insert`` classes.
                 stmt: Any
+                if dialect in ("mysql", "mariadb"):
+                    from sqlalchemy.dialects.mysql import insert as mysql_insert
+
+                    mysql_stmt = mysql_insert(SqlUserDailyCost).values(
+                        user_id=user_id,
+                        day_utc=day_utc,
+                        cost_usd=0.0,
+                        ask_approved_usd=ask_approved_usd,
+                        updated_at=now,
+                    )
+                    # Touch only the approval (+ stamp), never the accumulated cost.
+                    session.execute(
+                        mysql_stmt.on_duplicate_key_update(
+                            ask_approved_usd=mysql_stmt.inserted.ask_approved_usd,
+                            updated_at=mysql_stmt.inserted.updated_at,
+                        )
+                    )
+                    return
                 if dialect == "sqlite":
                     from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
@@ -3580,7 +3693,104 @@ class SqlAlchemyConversationStore(ConversationStore):
         with self._session("list_host_conversations") as session:
             return list(session.scalars(query.order_by(SqlConversationMetadata.id).limit(limit)))
 
+    # The host listing list_host_startup_work_page filters; an override or a replacement
+    # of the method no longer matches it.
+    _startup_work_listing = list_host_conversation_ids
+
+    def list_host_startup_work_page(
+        self,
+        host_id: str,
+        *,
+        after: str | None = None,
+        limit: int = 500,
+    ) -> tuple[list[str], str | None]:
+        """
+        Read a window of the host's sessions, then which of them have startup work.
+
+        The window is up to *limit* sessions from the host index in id order, read with
+        their runner ids, where a move's claim shows. The window's ids then bound one
+        read of their saved inputs still waiting (``in_progress`` or ``incomplete``) and
+        one of their startup and catch-up labels.
+
+        A store whose host listing isn't the one defined here (a subclass that
+        translates ids, say, or a wrapper set on the class or the instance) gets the
+        unfiltered default through that listing, unless it overrides this method too;
+        such an override may call this one.
+        """
+        if (
+            getattr(self.list_host_conversation_ids, "__func__", None)
+            is not SqlAlchemyConversationStore._startup_work_listing
+            and getattr(self.list_host_startup_work_page, "__func__", None)
+            is SqlAlchemyConversationStore._startup_work_page
+        ):
+            return super().list_host_startup_work_page(host_id, after=after, limit=limit)
+        if not 1 <= limit <= 1000:
+            raise ValueError("limit must be between 1 and 1000")
+        from omnigent.server.managed_hosts import is_move_claim
+        from omnigent.stores.automatic_updates import (
+            EXPIRED_AUTOMATIC_LABEL,
+            parse_automatic_expiry,
+        )
+
+        query = select(SqlConversationMetadata.id, SqlConversationMetadata.runner_id).where(
+            SqlConversationMetadata.workspace_id == current_workspace_id(),
+            SqlConversationMetadata.host_id == host_id,
+        )
+        if after is not None:
+            query = query.where(SqlConversationMetadata.id > after)
+        with self._session("list_host_startup_work") as session:
+            window = session.execute(query.order_by(SqlConversationMetadata.id).limit(limit)).all()
+        next_after = window[-1].id if len(window) == limit else None
+        if not window:
+            return [], next_after
+        ids = [row.id for row in window]
+        with self._conv_session("list_host_startup_work_flags") as session:
+            waiting = set(
+                session.scalars(
+                    select(SqlConversationItem.conversation_id)
+                    .where(
+                        SqlConversationItem.workspace_id == current_workspace_id(),
+                        SqlConversationItem.conversation_id.in_(ids),
+                        SqlConversationItem.response_id == PENDING_INPUT_RESPONSE_ID,
+                        SqlConversationItem.status.in_(
+                            [encode_item_status("in_progress"), encode_item_status("incomplete")]
+                        ),
+                    )
+                    .distinct()
+                )
+            )
+            labels = session.execute(
+                select(
+                    SqlConversationLabel.conversation_id,
+                    SqlConversationLabel.key,
+                    SqlConversationLabel.value,
+                ).where(
+                    SqlConversationLabel.workspace_id == current_workspace_id(),
+                    SqlConversationLabel.conversation_id.in_(ids),
+                    SqlConversationLabel.key.in_([STARTUP_LABEL, EXPIRED_AUTOMATIC_LABEL]),
+                )
+            ).all()
+        startup = {row.conversation_id: row.value for row in labels if row.key == STARTUP_LABEL}
+        unreported = {
+            row.conversation_id
+            for row in labels
+            if row.key == EXPIRED_AUTOMATIC_LABEL and parse_automatic_expiry(row.value).count
+        }
+        # Recovery's own order: a move's claim first, then a failed startup ends it.
+        return [
+            row.id
+            for row in window
+            if is_move_claim(row.runner_id)
+            or (
+                startup.get(row.id) != "failed"
+                and (row.id in startup or row.id in waiting or row.id in unreported)
+            )
+        ], next_after
+
+    _startup_work_page = list_host_startup_work_page
+
     def sessions_with_pending_inputs(self, session_ids: list[str]) -> list[str]:
+        """Find pending work for at most 200 session IDs with one indexed, unordered read."""
         if not session_ids:
             return []
         if len(session_ids) > 200:
@@ -3686,7 +3896,16 @@ class SqlAlchemyConversationStore(ConversationStore):
         *,
         expected: str,
         status: str | None,
+        expired_since: int | None = None,
+        created_at: int | None = None,
     ) -> bool:
+        from omnigent.stores.automatic_updates import (
+            EXPIRED_AUTOMATIC_LABEL,
+            advance_expired_automatic,
+        )
+
+        if expired_since is not None and status is not None:
+            raise ValueError("Only a discard can count an expired input")
         match = (
             SqlConversationItem.workspace_id == current_workspace_id(),
             SqlConversationItem.conversation_id == conversation_id,
@@ -3694,6 +3913,9 @@ class SqlAlchemyConversationStore(ConversationStore):
             SqlConversationItem.response_id == PENDING_INPUT_RESPONSE_ID,
             SqlConversationItem.status == encode_item_status(expected),
         )
+        if created_at is not None:
+            # The full primary key lets a created_at-partitioned table touch one partition.
+            match = (*match, SqlConversationItem.created_at == created_at)
         statement = (
             delete(SqlConversationItem).where(*match)
             if status is None
@@ -3707,11 +3929,54 @@ class SqlAlchemyConversationStore(ConversationStore):
             # transition must not slip between its read and its deletes.
             self._lock_conversation(session, conversation_id)
             result = cast("CursorResult[Any]", session.execute(statement))
-            return result.rowcount > 0
+            dropped = result.rowcount > 0
+            if dropped and expired_since is not None:
+                # The count shares this transaction, so a failed ledger write rolls
+                # back the discard instead of deleting an input that is never counted.
+                label = session.get(
+                    SqlConversationLabel,
+                    (current_workspace_id(), conversation_id, EXPIRED_AUTOMATIC_LABEL),
+                )
+                value = advance_expired_automatic(
+                    label.value if label is not None else None,
+                    trigger=item_id,
+                    since=expired_since,
+                )
+                self._write_automatic_expiry(session, conversation_id, label, value)
+            return dropped
 
         return run_write_transaction(
             self._conv_session_immediate, "transition_pending_input", write
         )
+
+    def _write_automatic_expiry(
+        self,
+        session: Session,
+        conversation_id: str,
+        label: SqlConversationLabel | None,
+        value: str | None,
+    ) -> None:
+        """Set, create or clear the expiry ledger; *label* is the row read under the lock."""
+        from omnigent.stores.automatic_updates import EXPIRED_AUTOMATIC_LABEL
+
+        if value is not None and len(value) > LABEL_VALUE_MAX_LEN:
+            raise ValueError("Automatic update count exceeds label storage limit")
+        if value is None:
+            if label is not None:
+                session.delete(label)
+        elif label is None:
+            session.add(
+                SqlConversationLabel(
+                    workspace_id=current_workspace_id(),
+                    conversation_id=conversation_id,
+                    key=EXPIRED_AUTOMATIC_LABEL,
+                    value=value,
+                    updated_at=now_epoch(),
+                )
+            )
+        else:
+            label.value = value
+            label.updated_at = now_epoch()
 
     def replace_automatic_expiry(
         self, conversation_id: str, *, expected: str | None, value: str | None
@@ -3726,24 +3991,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
             if (label.value if label is not None else None) != expected:
                 return False
-            if value is not None and len(value) > LABEL_VALUE_MAX_LEN:
-                raise ValueError("Automatic update count exceeds label storage limit")
-            if value is None:
-                if label is not None:
-                    session.delete(label)
-            elif label is None:
-                session.add(
-                    SqlConversationLabel(
-                        workspace_id=current_workspace_id(),
-                        conversation_id=conversation_id,
-                        key=EXPIRED_AUTOMATIC_LABEL,
-                        value=value,
-                        updated_at=now_epoch(),
-                    )
-                )
-            else:
-                label.value = value
-                label.updated_at = now_epoch()
+            self._write_automatic_expiry(session, conversation_id, label, value)
             return True
 
         return run_write_transaction(
@@ -4138,13 +4386,11 @@ class SqlAlchemyConversationStore(ConversationStore):
                 values["search_text"] = search
             prepared_rows.append((item, values, search))
 
-        # Only agent output can latch scheduled-run activity, so other appends
-        # skip loading those labels. Output racing a run's start predates its
-        # prompt, so the snapshot read need not see that run's label.
+        # Only agent output latches scheduled-run activity or ends a run interruption,
+        # so other appends skip these labels; output racing a run's start predates
+        # its prompt, so the snapshot read need not see that run's label.
         activity_label_keys = (
-            _SCHEDULED_RUN_ACTIVITY_LABEL_KEYS
-            if any(_is_agent_output(item) for item in items)
-            else ()
+            _AGENT_OUTPUT_LABEL_KEYS if any(_is_agent_output(item) for item in items) else ()
         )
 
         def write(session: Session) -> list[ConversationItem]:
@@ -4409,6 +4655,9 @@ class SqlAlchemyConversationStore(ConversationStore):
             self._record_scheduled_run_activity(
                 session, conversation_id, fresh_items, scheduled_run_labels, now
             )
+            self._clear_run_interruption(
+                session, conversation_id, fresh_items, scheduled_run_labels, now
+            )
 
             # Persist the advanced counter so the next append reads it instead
             # of scanning; this also lazily backfills a pre-counter conversation.
@@ -4448,6 +4697,36 @@ class SqlAlchemyConversationStore(ConversationStore):
                 stamp,
                 known_changed=True,
             )
+
+    @staticmethod
+    def _clear_run_interruption(
+        session: Session,
+        conversation_id: str,
+        fresh_items: list[tuple[int, NewConversationItem]],
+        labels: Mapping[str, str],
+        stamp: int,
+    ) -> None:
+        """New agent output means an interrupted run continued, so its marker ends.
+
+        ``labels`` holds the conversation's agent-output labels, read under its lock.
+        """
+        interrupted_at = labels.get(RUN_INTERRUPTED_AT_LABEL_KEY)
+        if not interrupted_at:
+            return
+        if not any(_is_agent_output(item) for _, item in fresh_items):
+            return
+        # Clear only the marker read above; the read doesn't lock the label row,
+        # so a newer interruption committed since then must survive.
+        session.execute(
+            update(SqlConversationLabel)
+            .where(
+                SqlConversationLabel.workspace_id == current_workspace_id(),
+                SqlConversationLabel.conversation_id == conversation_id,
+                SqlConversationLabel.key == RUN_INTERRUPTED_AT_LABEL_KEY,
+                SqlConversationLabel.value == interrupted_at,
+            )
+            .values(value="", updated_at=stamp)
+        )
 
     def _fold_latest_activity_error(
         self,
@@ -4629,6 +4908,10 @@ class SqlAlchemyConversationStore(ConversationStore):
         _prepare_label_updates({key: ""})
 
         def write(session: Session) -> None:
+            # Same serialization as set_labels, for pin keys only while
+            # retention runs.
+            if self._idle_archive_active() and _is_pin_label_key(key):
+                self._lock_conversation(session, conversation_id)
             session.execute(
                 delete(SqlConversationLabel).where(
                     SqlConversationLabel.workspace_id == current_workspace_id(),
@@ -4761,12 +5044,17 @@ class SqlAlchemyConversationStore(ConversationStore):
         run_id: str,
         *,
         action: Literal["begin", "commit", "rollback"],
+        note_continuation: bool = False,
     ) -> None:
         """Splice tentative run attribution under the conversation's row lock.
 
         Each pending label holds two run IDs: its predecessor and successor.
         A change touches only this node, its immediate neighbors and the current
         run label, so overlapping attempts never require an unbounded scan.
+
+        ``note_continuation`` stamps the continued-by-automation marker in the
+        same locked write, but only while idle retention runs: a deployment
+        with it disabled keeps this write's previous statements.
         """
         if action not in ("begin", "commit", "rollback"):
             raise ValueError(f"unknown scheduled run label action: {action}")
@@ -4776,6 +5064,15 @@ class SqlAlchemyConversationStore(ConversationStore):
             owner_key = (current_workspace_id(), conversation_id)
             updates: dict[str, str] = {}
             stamp = now_epoch()
+            if note_continuation and self._idle_archive_active():
+                # Stamped before the pending-chain early returns below, so an
+                # idempotent repeat still marks the continued session.
+                _upsert_labels(
+                    session,
+                    conversation_id,
+                    {CONTINUED_BY_AUTOMATION_LABEL_KEY: "1"},
+                    stamp,
+                )
 
             def pending(pending_id: str | None) -> SqlConversationLabel | None:
                 if not pending_id:
@@ -5370,6 +5667,107 @@ class SqlAlchemyConversationStore(ConversationStore):
         if granted is None:
             raise StaleCursorError(cursor_id)
 
+    def scan_sessions_page(
+        self,
+        *,
+        after: tuple[int, str] | None = None,
+        limit: int = 100,
+    ) -> list[tuple[int, Conversation]]:
+        """Page every session across every workspace in primary-key batches.
+
+        A privileged retention scan: fixed-size batches walk the covering
+        ``(workspace_id, id)`` primary-key index with no other SQL predicate,
+        so on every dialect one query seeks straight to the cursor and
+        examines only the rows it returns. The caller filters the batches —
+        archive state, idle age and parent absence are application-side rules
+        here, because any of them as a SQL filter would be residual and could
+        force one bounded page to scan past an unbounded run of excluded rows
+        (SQLite also refuses to serve a sort-free cross-workspace walk from
+        the archived-updated index). Only the retention provenance keys are
+        hydrated — an all-label fetch would examine an unbounded number of
+        label rows per session — and the label maps are keyed by
+        ``(workspace_id, conversation_id)``, since ids are unique per
+        workspace only and the scan spans workspaces.
+
+        :param after: Keyset cursor ``(workspace_id, id)`` from the prior
+            page's last row.
+        :param limit: Most sessions to return, 1 to 500.
+        :returns: ``(workspace_id, conversation)`` rows in cursor order.
+        """
+        if not 1 <= limit <= 500:
+            raise ValueError("limit must be between 1 and 500")
+        with self._conv_session("scan_sessions") as session:
+            stmt = (
+                select(SqlConversation)
+                .order_by(asc(SqlConversation.workspace_id), asc(SqlConversation.id))
+                .limit(limit)
+            )
+            if after is not None:
+                stmt = stmt.where(
+                    keyset_after(
+                        self._conv_engine.dialect.name,
+                        (SqlConversation.workspace_id, SqlConversation.id),
+                        after,
+                    )
+                )
+            rows = list(session.execute(stmt).scalars().all())
+            if not rows:
+                return []
+            row_ids = [row.id for row in rows]
+            ids_by_workspace: dict[int, list[str]] = {}
+            for row in rows:
+                ids_by_workspace.setdefault(row.workspace_id, []).append(row.id)
+            # The scan spans workspaces, so the bulk label helper's ambient
+            # workspace filter cannot serve it; match each page workspace's
+            # ids, and read only the bounded provenance keys the sweep reads.
+            label_stmt = select(
+                SqlConversationLabel.workspace_id,
+                SqlConversationLabel.conversation_id,
+                SqlConversationLabel.key,
+                SqlConversationLabel.value,
+            ).where(
+                or_(
+                    *(
+                        and_(
+                            SqlConversationLabel.workspace_id == workspace,
+                            SqlConversationLabel.conversation_id.in_(ids),
+                            SqlConversationLabel.key.in_(_RETENTION_LABEL_KEYS),
+                        )
+                        for workspace, ids in ids_by_workspace.items()
+                    )
+                )
+            )
+            labels_by_conv: dict[tuple[int, str], dict[str, str]] = {}
+            for workspace, conv_id, key, value in session.execute(label_stmt).all():
+                if not key.startswith(RECOVERY_LABEL_PREFIX):
+                    labels_by_conv.setdefault((workspace, conv_id), {})[key] = value
+            ap_entities = [
+                (row, labels_by_conv.get((row.workspace_id, row.id), {})) for row in rows
+            ]
+        with self._session("scan_sessions") as meta_sess:
+            meta_rows = (
+                meta_sess.execute(
+                    select(SqlConversationMetadata).where(
+                        # The scan spans workspaces, so the metadata rows are
+                        # matched by the ids and workspaces the AP page returned.
+                        SqlConversationMetadata.id.in_(row_ids),
+                        SqlConversationMetadata.workspace_id.in_(
+                            {row.workspace_id for row in rows}
+                        ),
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            meta_by_id = {(m.workspace_id, m.id): m for m in meta_rows}
+            return [
+                (
+                    row.workspace_id,
+                    _to_conversation(row, meta_by_id.get((row.workspace_id, row.id)), labels),
+                )
+                for row, labels in ap_entities
+            ]
+
     def list_spawn_tree(self, root_conversation_id: str, *, limit: int) -> PagedList[Conversation]:
         """Read one spawn tree, breaking timestamp ties by this store's tiebreaker.
 
@@ -5409,16 +5807,122 @@ class SqlAlchemyConversationStore(ConversationStore):
             has_more=page.has_more,
         )
 
+    # The policy-tree walk below reads the tables directly. A subclass whose own
+    # reads translate ids or filter rows would get members its listing doesn't
+    # return, so the walk serves only a class that sets this in its own body.
+    _POLICY_TREE_WALK: ClassVar[bool] = True
+
+    def list_spawn_tree_for_policy_page(
+        self,
+        root_conversation_id: str,
+        *,
+        full_row_ids: frozenset[str],
+        limit: int,
+        after: str | None = None,
+    ) -> PagedList[Conversation | SpawnTreeUsage] | None:
+        """Page the root index by id; usage by id; full rows only for *full_row_ids*.
+
+        The tree listing's members: every conversation under the root in this
+        workspace, archived ones and every kind included. The full-row members
+        come from one :meth:`get_conversations`; the rest are three columns,
+        read with the walk when conversations and metadata share a database.
+
+        A subclass gets ``None``, so the engine keeps the full listing, until it
+        sets ``_POLICY_TREE_WALK = True`` in its own class body.
+        """
+        if not type(self).__dict__.get("_POLICY_TREE_WALK", False):
+            return None
+        stored_root_id = self._conversation_storage_id(root_conversation_id)
+        # Single database: the walk carries each member's usage, in one query.
+        joined = self._conv_engine is self._engine
+        with self._conv_session("list_spawn_tree_for_policy_page") as session:
+            columns = [SqlConversation.id, SqlConversation.parent_conversation_id]
+            stmt = (
+                select(*columns, SqlConversationMetadata.session_usage).outerjoin(
+                    SqlConversationMetadata,
+                    (SqlConversationMetadata.workspace_id == SqlConversation.workspace_id)
+                    & (SqlConversationMetadata.id == SqlConversation.id),
+                )
+                if joined
+                else select(*columns)
+            ).where(
+                SqlConversation.workspace_id == current_workspace_id(),
+                SqlConversation.root_conversation_id == stored_root_id,
+            )
+            if after is not None:
+                stmt = stmt.where(SqlConversation.id > self._conversation_storage_id(after))
+            members = session.execute(stmt.order_by(SqlConversation.id).limit(limit + 1)).all()
+        has_more = len(members) > limit
+        members = members[:limit]
+        tree = [
+            (
+                self._public_conversation_id(str(row.id)),
+                self._public_conversation_id(str(row.parent_conversation_id))
+                if row.parent_conversation_id is not None
+                else None,
+                row.id,
+            )
+            for row in members
+        ]
+        usage_by_id: dict[str, str | None] = (
+            {str(row.id): row.session_usage for row in members} if joined else {}
+        )
+        light = [stored for public, _parent, stored in tree if public not in full_row_ids]
+        if light and not joined:
+            with self._session("list_spawn_tree_for_policy_page") as session:
+                usage_by_id = {
+                    str(row.id): row.session_usage
+                    for row in session.execute(
+                        select(
+                            SqlConversationMetadata.id, SqlConversationMetadata.session_usage
+                        ).where(
+                            SqlConversationMetadata.workspace_id == current_workspace_id(),
+                            SqlConversationMetadata.id.in_(light),
+                        )
+                    ).all()
+                }
+        # One bulk read after the walk, so these rows are no older than the
+        # listing they replace. A row recreated under another root since the
+        # walk is no longer this tree's member: leave it out, so the engine
+        # re-resolves the session's tree rather than summing it from this one.
+        full_ids = [public for public, _parent, _stored in tree if public in full_row_ids]
+        full_rows = {
+            conv.id: conv
+            for conv in self.get_conversations(full_ids).values()
+            if conv.root_conversation_id == root_conversation_id
+        }
+        rows: list[Conversation | SpawnTreeUsage] = []
+        for public, parent, stored in tree:
+            if public in full_row_ids:
+                if (full := full_rows.get(public)) is not None:
+                    rows.append(full)
+                continue
+            usage = usage_by_id.get(str(stored))
+            rows.append(
+                SpawnTreeUsage(
+                    id=public,
+                    parent_conversation_id=parent,
+                    session_usage=json.loads(usage) if usage else {},
+                )
+            )
+        return PagedList(
+            data=rows,
+            first_id=tree[0][0] if tree else None,
+            last_id=tree[-1][0] if tree else None,
+            has_more=has_more,
+        )
+
     def list_spawn_tree_usage(
         self, root_conversation_id: str, *, limit: int
     ) -> PagedList[SpawnTreeUsage]:
         """Walk the root index for ids and parents, then read usage by those ids."""
+        stored_root_id = self._conversation_storage_id(root_conversation_id)
         with self._conv_session("list_spawn_tree_usage") as session:
             members = session.execute(
                 select(SqlConversation.id, SqlConversation.parent_conversation_id)
                 .where(
                     SqlConversation.workspace_id == current_workspace_id(),
-                    SqlConversation.root_conversation_id == root_conversation_id,
+                    SqlConversation.root_conversation_id == stored_root_id,
                 )
                 .order_by(SqlConversation.id)
                 .limit(limit + 1)
@@ -5441,9 +5945,11 @@ class SqlAlchemyConversationStore(ConversationStore):
                 }
         rows = [
             SpawnTreeUsage(
-                id=str(row.id),
+                id=self._public_conversation_id(str(row.id)),
                 parent_conversation_id=(
-                    str(row.parent_conversation_id) if row.parent_conversation_id else None
+                    self._public_conversation_id(str(row.parent_conversation_id))
+                    if row.parent_conversation_id is not None
+                    else None
                 ),
                 session_usage=json.loads(usage) if (usage := usage_by_id.get(str(row.id))) else {},
             )
@@ -5935,6 +6441,191 @@ class SqlAlchemyConversationStore(ConversationStore):
                 return _to_conversation(row, metadata, labels)
 
         return run_write_transaction(self._session_immediate, "archive_if_runner", write)
+
+    def _idle_archive_active(self) -> bool:
+        """Whether idle-retention coordination should run right now.
+
+        The gate is evaluated at each use so coordination follows the live
+        feature flag; an archive transaction already running re-reads its
+        protections under row locks, so a flip cannot undermine it.
+        """
+        gate = self.idle_archive_gate
+        return gate is not None and gate()
+
+    def _protection_label_state(
+        self, session: Session, conversation_id: str, *, for_update: bool = False
+    ) -> str:
+        """Read a session's protection labels: what keeps it out of idle retention.
+
+        Returns ``"pinned"``, ``"continued"`` (an automation has continued this
+        session), ``"open"``, or ``"undecidable"``. One bounded walk of the
+        session's label rows — the comparisons happen in application code,
+        because a key range in SQL follows the database's collation and can
+        miss keys on non-byte collations. Every user's pin counts: the sweep
+        cannot know whose view protects a session. A session with more labels
+        than the cap is ``"undecidable"`` — a protection could sit past the
+        read — and callers must keep it.
+
+        :param for_update: Read the rows locked, so the caller's transaction
+            also holds every existing protection row it inspected.
+        """
+        statement = (
+            select(SqlConversationLabel.key)
+            .where(
+                SqlConversationLabel.workspace_id == current_workspace_id(),
+                SqlConversationLabel.conversation_id == conversation_id,
+            )
+            .limit(_PIN_LABEL_READ_CAP + 1)
+        )
+        if for_update:
+            statement = statement.with_for_update()
+        keys = session.execute(statement).scalars().all()
+        if len(keys) > _PIN_LABEL_READ_CAP:
+            return "undecidable"
+        if CONTINUED_BY_AUTOMATION_LABEL_KEY in keys:
+            return "continued"
+        pinned = any(
+            key == PINNED_LABEL_KEY
+            or key.startswith((f"{PINNED_LABEL_KEY}.", FAMILY_PIN_LABEL_PREFIX))
+            for key in keys
+        )
+        return "pinned" if pinned else "open"
+
+    def archive_conversation_if_idle(
+        self,
+        conversation_id: str,
+        *,
+        idle_before: int,
+        chain_ids: Sequence[str] = (),
+    ) -> Conversation | None:
+        """Archive only while the session and its creator chain stayed archivable.
+
+        The busy state, activity, archive state and pins of the session and
+        every *chain_ids* creator are checked under their row locks, so a
+        resume, restore, pin or new activity anywhere in the chain that landed
+        after the caller's snapshot refuses the write instead of racing it. An
+        already archived creator passes: it is out of the list, not protected
+        — but a creator restored after the snapshot is decided again under the
+        locks, where the restore itself counts as activity. Rows lock in id
+        order so concurrent child archives cannot deadlock.
+        """
+        now = now_epoch()
+        # Every id this write decides on, locked in a stable order.
+        decide_ids = sorted({conversation_id, *chain_ids})
+
+        def write(metadata_session: Session) -> Conversation | None:
+            metadata_by_id = {
+                session_id: metadata_session.get(
+                    SqlConversationMetadata,
+                    (current_workspace_id(), session_id),
+                    with_for_update=True,
+                )
+                for session_id in decide_ids
+            }
+            # Same-DB deployments use one transaction. Separate AP storage
+            # commits its archive while the metadata lock still holds.
+            archive_session = (
+                nullcontext(metadata_session)
+                if self._engine is self._conv_engine
+                else self._conv_session_immediate("archive_if_idle")
+            )
+            with archive_session as session:
+                rows = {
+                    session_id: session.get(
+                        SqlConversation, (current_workspace_id(), session_id), with_for_update=True
+                    )
+                    for session_id in decide_ids
+                }
+                # The session and its unarchived creators; an archived
+                # creator is out of the list, not protected — but one
+                # restored after the caller's snapshot is decided again
+                # here, under the locks.
+                probe_ids: list[str] = []
+                for session_id in decide_ids:
+                    row = rows[session_id]
+                    if row is None:
+                        return None
+                    if session_id != conversation_id and row.archived:
+                        continue
+                    metadata = metadata_by_id.get(session_id)
+                    if metadata is not None:
+                        live_status = (
+                            decode_session_live_status(metadata.live_status)
+                            if metadata.live_status is not None
+                            else None
+                        )
+                        if (
+                            live_status in ("running", "waiting")
+                            or (metadata.pending_elicitation_count or 0) > 0
+                            or metadata.background_work_running is True
+                        ):
+                            return None
+                    if (
+                        row.updated_at > idle_before
+                        or self._protection_label_state(session, session_id) != "open"
+                    ):
+                        return None
+                    probe_ids.append(session_id)
+                row = rows[conversation_id]
+                if row is None or row.archived:
+                    return None
+                row.archived, row.updated_at = True, now
+                _upsert_labels(session, conversation_id, {ARCHIVED_AT_LABEL_KEY: str(now)}, now)
+                # A locked re-read catches pins committed before this probe;
+                # later pins do not undo the archive.
+                for session_id in probe_ids:
+                    if (
+                        self._protection_label_state(session, session_id, for_update=True)
+                        != "open"
+                    ):
+                        raise _IdleArchiveRefused(conversation_id)
+                recovery = _read_session_recovery(session, conversation_id)
+                if recovery is not None:
+                    _write_session_recovery(
+                        session, conversation_id, replace(recovery, phase="stopped")
+                    )
+                self._clear_stuck_tool_call_labels(conversation_id, session=session)
+                return _to_conversation(
+                    row,
+                    metadata_by_id.get(conversation_id),
+                    {ARCHIVED_AT_LABEL_KEY: str(now)},
+                )
+
+        try:
+            return run_write_transaction(self._session_immediate, "archive_if_idle", write)
+        except _IdleArchiveRefused:
+            return None
+
+    def note_continuation_target(self, session_id: str, observed: Conversation | None) -> bool:
+        """See :meth:`ConversationStore.note_continuation_target`."""
+        if not self._idle_archive_active():
+            return observed is not None
+
+        def write(session: Session) -> bool:
+            row = session.get(
+                SqlConversation, (current_workspace_id(), session_id), with_for_update=True
+            )
+            if row is None:
+                return False
+            if row.archived:
+                raise OmnigentError(
+                    "cannot continue this session: the session is archived",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+            # The marker is the save's whole mark on the session: the idle
+            # archive re-reads it under this same lock, so the session an
+            # automation was just pointed at is never archived afterwards.
+            _upsert_labels(
+                session,
+                session_id,
+                {CONTINUED_BY_AUTOMATION_LABEL_KEY: "1"},
+                now_epoch(),
+            )
+            return True
+
+        return run_write_transaction(
+            self._conv_session_immediate, "note_continuation_target", write
+        )
 
     def restore_session_settings_if_matches(
         self,

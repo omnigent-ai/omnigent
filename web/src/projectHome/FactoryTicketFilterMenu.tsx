@@ -31,7 +31,7 @@ export function TicketFilterMenu({
   viewerId,
   needs,
   onNeedsChange,
-  ownerId,
+  ownerIds,
   onOwnerChange,
   ownerAvailable,
   ownerCandidatesAvailable,
@@ -40,8 +40,8 @@ export function TicketFilterMenu({
   viewerId: string;
   needs: TicketNeeds | undefined;
   onNeedsChange: (needs: TicketNeeds | undefined) => void;
-  ownerId: string | undefined;
-  onOwnerChange: (ownerId: string | undefined) => void;
+  ownerIds: readonly string[];
+  onOwnerChange: (ownerIds: string[]) => void;
   /** Whether the server filters by owner; without it there's no Owner category. */
   ownerAvailable: boolean;
   ownerCandidatesAvailable: boolean;
@@ -62,7 +62,8 @@ export function TicketFilterMenu({
       ...(ownerCandidatesAvailable
         ? (people.data?.pages.flatMap((page) => page.data.map((person) => person.user_id)) ?? [])
         : []),
-      ...(ownerId ? [ownerId] : []),
+      ...ownerIds,
+      "",
     ]),
   ];
   const owner: FilterMenuCategory = {
@@ -71,10 +72,16 @@ export function TicketFilterMenu({
     icon: <UserRoundIcon aria-hidden />,
     options: owners.map((id) => ({
       id,
-      label: id === viewerId ? "Yours" : personName(id),
-      ariaLabel: id === viewerId ? undefined : `${personName(id)} ${id}`,
-      icon: <FactoryAvatar name={personName(id)} colorKey={id} />,
-      checked: ownerId === id,
+      label: id === "" ? "No owner" : id === viewerId ? "Yours" : personName(id),
+      ariaLabel: id === viewerId || id === "" ? undefined : `${personName(id)} ${id}`,
+      icon:
+        id === "" ? (
+          <UserRoundIcon aria-hidden />
+        ) : (
+          <FactoryAvatar name={personName(id)} colorKey={id} />
+        ),
+      checked: ownerIds.includes(id),
+      disabled: ownerIds.length >= 100 && !ownerIds.includes(id),
     })),
     note: !ownerCandidatesAvailable
       ? "Other owners are unavailable for this account or server."
@@ -125,7 +132,10 @@ export function TicketFilterMenu({
     ],
   };
   const toggle: FilterMenuToggle = (category, option) => {
-    if (category === owner.id) onOwnerChange(ownerId === option ? undefined : option);
+    if (category === owner.id)
+      onOwnerChange(
+        ownerIds.includes(option) ? ownerIds.filter((id) => id !== option) : [...ownerIds, option],
+      );
     // The server takes one ask filter, so picking the other replaces it.
     else onNeedsChange(needs === option ? undefined : (option as TicketNeeds));
   };
@@ -150,9 +160,9 @@ export function TicketFilterMenu({
       inline={phone}
       onClear={() => {
         onNeedsChange(undefined);
-        onOwnerChange(undefined);
+        onOwnerChange([]);
       }}
-      trigger={<TicketFilterButton applied={(needs ? 1 : 0) + (ownerId ? 1 : 0)} />}
+      trigger={<TicketFilterButton applied={(needs ? 1 : 0) + ownerIds.length} />}
     />
   );
 }

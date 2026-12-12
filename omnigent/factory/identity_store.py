@@ -54,6 +54,7 @@ from omnigent.factory.session_ids import UUID_SESSION_IDS, SessionIdCodec, publi
 from omnigent.factory.ticket_store import DELETE_BATCH, Page, parse_id
 from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
 from omnigent.stores.project_store import FACTORY_CONFIG_KEY
+from omnigent.stores.project_store.factory_seal import open_factory_settings
 from omnigent.stores.project_store.sqlalchemy_store import (
     decode_config,
     encode_config,
@@ -298,7 +299,7 @@ def protected_identities(settings: Mapping[str, Any]) -> dict[str, str]:
 
 def _settings(project: SqlProject) -> dict[str, Any]:
     settings = decode_config(project.config).get(FACTORY_CONFIG_KEY)
-    return settings if isinstance(settings, dict) else {}
+    return open_factory_settings(settings) if isinstance(settings, dict) else {}
 
 
 def identity_key(identity_id: str | None) -> str | None:
@@ -450,9 +451,9 @@ def identity_ids(session: Session, project_id: str) -> list[str]:
 def _forget_identity(session: Session, project: SqlProject, identity_id: str) -> None:
     """Drop the Factory settings that name a deleted identity."""
     config = decode_config(project.config)
-    settings = config.get(FACTORY_CONFIG_KEY)
-    if not isinstance(settings, dict):
+    if not isinstance(config.get(FACTORY_CONFIG_KEY), dict):
         return
+    settings = open_factory_settings(config[FACTORY_CONFIG_KEY])
     normalized = normalize_extra_reviewers(session, project.id, settings)
     retired = retired_identities(settings)
     named = retired.pop(identity_id, None) is not None
@@ -742,10 +743,21 @@ class SqlAlchemyProjectIdentityStore:
                 is not None
             )
 
-    def get_identity(self, project_id: str, identity_id: str) -> ProjectIdentity | None:
+    def get_identity(
+        self,
+        project_id: str,
+        identity_id: str,
+        *,
+        session: Session | None = None,
+        lock: bool = False,
+    ) -> ProjectIdentity | None:
+        """Read one identity, optionally on and locked by the caller's transaction."""
         key = self._key(project_id, identity_id)
         if key is None:
             return None
+        if session is not None:
+            row = get_envelope_row(session, SqlProjectIdentity, key, with_for_update=lock)
+            return _identity(row, self._session_ids) if row is not None else None
         with self._session("select_project_identity") as session:
             row = get_envelope_row(session, SqlProjectIdentity, key)
             return _identity(row, self._session_ids) if row is not None else None

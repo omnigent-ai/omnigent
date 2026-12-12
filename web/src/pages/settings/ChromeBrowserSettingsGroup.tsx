@@ -1,14 +1,15 @@
 /**
- * Settings → General → Chrome browser: a host's own profile setup setting, which tells the
- * Chrome browser tab where a guided sign-in starts, which pages need a signed-in profile, and
- * which sites "Copy from my Chrome" starts with.
+ * Settings → General → Chrome browser: whether a host runs its own Chrome for the Chrome browser
+ * tab, and the host's own profile setup setting, which tells the tab where a guided sign-in
+ * starts, which pages need a signed-in profile, and which sites "Copy from my Chrome" starts with.
  */
 
-import { type ReactNode, useEffect, useId, useMemo, useState } from "react";
+import { type ReactNode, useEffect, useId, useMemo, useRef, useState } from "react";
 import { SettingsGroup } from "@/components/SettingsGroup";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
+import { Switch } from "@/components/ui/switch";
 import {
   Select,
   SelectContent,
@@ -18,13 +19,19 @@ import {
 } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import { useHosts } from "@/hooks/useHosts";
-import { CHROME_BROWSER_PROFILE_SETUP_ENTRY } from "@/pages/settings/search/catalog/general";
+import { nextReconnectDelay } from "@/lib/reconnectBackoff";
+import { useSearchParams } from "@/lib/routing";
+import {
+  CHROME_BROWSER_HOST_CHROME_ENTRY,
+  CHROME_BROWSER_PROFILE_SETUP_ENTRY,
+} from "@/pages/settings/search/catalog/general";
 import { SettingsEntryLabel, SettingsItem } from "@/pages/settings/search/SettingsItem";
 import { settingsControlProps } from "@/pages/settings/search/settingsControl";
 import {
   settingsOverlayProps,
   settingsRuntimeChoiceProps,
 } from "@/pages/settings/search/settingsOwnership";
+import { getHostChrome, type HostChromeResult, saveHostChrome } from "./chromeBrowserHostChromeApi";
 import {
   type ChromeBrowserProfileSetupValue,
   getHostProfileSetup,
@@ -209,12 +216,22 @@ function PatternField({
 }
 
 export function ChromeBrowserSettingsGroup() {
-  const { data: hosts, isPending: hostsLoading } = useHosts({ refetchOnFocus: true });
+  // The Chrome browser tab's link names its session's host, which may be a sandbox host the
+  // picker otherwise hides.
+  const [searchParams] = useSearchParams();
+  const requestedHostId = searchParams.get("host");
+  const { data: hosts, isPending: hostsLoading } = useHosts({
+    refetchOnFocus: true,
+    sourceHostId: requestedHostId,
+  });
   const onlineHosts = useMemo(
     () => (hosts ?? []).filter((host) => host.status === "online"),
     [hosts],
   );
-  const [pickedHostId, setPickedHostId] = useState<string | null>(null);
+  const [pickedHostId, setPickedHostId] = useState<string | null>(requestedHostId);
+  useEffect(() => {
+    if (requestedHostId !== null) setPickedHostId(requestedHostId);
+  }, [requestedHostId]);
   // The first online host is picked once; after that the pick never changes by itself, so a
   // host dropping offline while its form has edits doesn't swap the form to another machine.
   const hostId = pickedHostId ?? onlineHosts[0]?.host_id ?? null;
@@ -224,50 +241,72 @@ export function ChromeBrowserSettingsGroup() {
   const pickedHost = (hosts ?? []).find((h) => h.host_id === hostId) ?? null;
   const offline = hostId !== null && !onlineHosts.some((h) => h.host_id === hostId);
 
+  const noHosts = onlineHosts.length === 0 && hostId === null;
+  const machinePicker = (
+    <div className="flex items-center gap-2">
+      <span className="text-muted-foreground text-ui">Machine</span>
+      <Select value={hostId ?? undefined} onValueChange={setPickedHostId}>
+        <SelectTrigger
+          {...settingsControlProps(CHROME_BROWSER_HOST_CHROME_ENTRY, "machine")}
+          size="sm"
+          className="h-8 w-56"
+        >
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent {...settingsOverlayProps(CHROME_BROWSER_HOST_CHROME_ENTRY, "machine")}>
+          {offline && pickedHost !== null && (
+            <SelectItem
+              value={pickedHost.host_id}
+              disabled
+              {...settingsRuntimeChoiceProps(CHROME_BROWSER_HOST_CHROME_ENTRY, "machine")}
+            >
+              {pickedHost.name} (offline)
+            </SelectItem>
+          )}
+          {onlineHosts.map((h) => (
+            <SelectItem
+              key={h.host_id}
+              value={h.host_id}
+              {...settingsRuntimeChoiceProps(CHROME_BROWSER_HOST_CHROME_ENTRY, "machine")}
+            >
+              {h.name}
+            </SelectItem>
+          ))}
+        </SelectContent>
+      </Select>
+    </div>
+  );
+
   return (
     <SettingsGroup title="Chrome browser" testId="settings-group-chrome-browser">
-      <SettingsItem entry={CHROME_BROWSER_PROFILE_SETUP_ENTRY}>
+      <SettingsItem entry={CHROME_BROWSER_HOST_CHROME_ENTRY}>
+        {hostId === null ? (
+          <>
+            <SettingsEntryLabel entry={CHROME_BROWSER_HOST_CHROME_ENTRY} />
+            <p className="mt-3 text-muted-foreground text-sm">
+              {hostsLoading ? "Loading hosts…" : "Connect a host to run a Chrome browser on it."}
+            </p>
+          </>
+        ) : (
+          <HostChromeSetting
+            key={hostId}
+            hostId={hostId}
+            offline={offline}
+            machinePicker={machinePicker}
+          />
+        )}
+      </SettingsItem>
+      <SettingsItem
+        entry={CHROME_BROWSER_PROFILE_SETUP_ENTRY}
+        className="mt-4 border-t border-border pt-4"
+      >
         <SettingsEntryLabel entry={CHROME_BROWSER_PROFILE_SETUP_ENTRY} />
-        {onlineHosts.length === 0 && hostId === null ? (
+        {noHosts ? (
           <p className="mt-3 text-muted-foreground text-sm">
             {hostsLoading ? "Loading hosts…" : "Connect a host to change its profile setup."}
           </p>
         ) : (
           <div className="mt-4 flex flex-col gap-4">
-            <div className="flex items-center gap-2">
-              <span className="text-muted-foreground text-ui">Machine</span>
-              <Select value={hostId ?? undefined} onValueChange={setPickedHostId}>
-                <SelectTrigger
-                  {...settingsControlProps(CHROME_BROWSER_PROFILE_SETUP_ENTRY, "machine")}
-                  size="sm"
-                  className="h-8 w-56"
-                >
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent
-                  {...settingsOverlayProps(CHROME_BROWSER_PROFILE_SETUP_ENTRY, "machine")}
-                >
-                  {offline && pickedHost !== null && (
-                    <SelectItem
-                      value={pickedHost.host_id}
-                      disabled
-                      {...settingsRuntimeChoiceProps(CHROME_BROWSER_PROFILE_SETUP_ENTRY, "machine")}
-                    >
-                      {pickedHost.name} (offline)
-                    </SelectItem>
-                  )}
-                  {onlineHosts.map((h) => (
-                    <SelectItem
-                      key={h.host_id}
-                      value={h.host_id}
-                      {...settingsRuntimeChoiceProps(CHROME_BROWSER_PROFILE_SETUP_ENTRY, "machine")}
-                    >
-                      {h.name}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
             {offline && (
               <p role="status" className="rounded-md bg-muted px-3 py-2 text-sm">
                 This host went offline. Your changes are kept; save once it&apos;s back, or pick
@@ -281,6 +320,178 @@ export function ChromeBrowserSettingsGroup() {
         )}
       </SettingsItem>
     </SettingsGroup>
+  );
+}
+
+/** What the switch's answer tells the owner, once the host has turned Chrome on or off. */
+function switchedNotice(enabled: boolean): string {
+  return enabled
+    ? "On. Sessions started from now on get this host's Chrome browser; one already running gets it the next time it starts."
+    : "Off. The host stopped its Chrome, and its sessions' Chrome browser tabs now say none is set up.";
+}
+
+/**
+ * Reads that fail like this fail again however often they are retried: a host or server too
+ * old, another user's host, or a 404 such as the feature turned off or an unknown host.
+ */
+const FINAL_READ_STATUSES = new Set([
+  "not_supported",
+  "server_not_supported",
+  "forbidden",
+  "not_found",
+]);
+/** How often a failed read is retried before waiting for the host to reconnect. */
+const READ_RETRIES = 6;
+
+/** Why the switch can't show: an old host or server, or the read's own error. */
+function loadErrorText(result: HostChromeResult): string {
+  if (result.status === "not_supported") {
+    return "This host's Omnigent is too old to turn its Chrome browser on here. Update Omnigent on the host, or start it with omnigent host --chrome-browser.";
+  }
+  if (result.status === "server_not_supported") {
+    return "This server is too old to turn a host's Chrome browser on here. Update the server, or start the host with omnigent host --chrome-browser.";
+  }
+  return result.error ?? "Couldn't read whether this host runs a Chrome browser.";
+}
+
+/** The switch for one host's own Chrome, under the machine picker. */
+function HostChromeSetting({
+  hostId,
+  offline,
+  machinePicker,
+}: {
+  hostId: string;
+  offline: boolean;
+  machinePicker: ReactNode;
+}) {
+  // The host's last answer; kept through a refused change, which reports the state it left.
+  const [state, setState] = useState<HostChromeResult | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  // Whether a failed read may succeed if tried again; Try again shows while it might.
+  const [retryable, setRetryable] = useState(false);
+  // Bumped by Try again, to read afresh.
+  const [readRequest, setReadRequest] = useState(0);
+  // Bumped when a change starts and ends, so no read sent before or during it overwrites it.
+  const changes = useRef(0);
+
+  // Read when the host is picked or comes back online, and retry a read that failed with
+  // backoff, so a passing failure doesn't leave the switch missing.
+  useEffect(() => {
+    if (offline) return;
+    let current = true;
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    const read = (failures: number) => {
+      const changesBefore = changes.current;
+      void getHostChrome(hostId).then((result) => {
+        if (!current || changes.current !== changesBefore) return;
+        if (result.answered) {
+          setState(result);
+          setLoadError(null);
+          setRetryable(false);
+          return;
+        }
+        const mightSucceed = !FINAL_READ_STATUSES.has(result.status);
+        setLoadError(loadErrorText(result));
+        setRetryable(mightSucceed);
+        if (mightSucceed && failures < READ_RETRIES) {
+          retry = setTimeout(() => read(failures + 1), nextReconnectDelay(failures + 1));
+        }
+      });
+    };
+    read(0);
+    return () => {
+      current = false;
+      clearTimeout(retry);
+    };
+  }, [hostId, offline, readRequest]);
+
+  const toggle = async (enabled: boolean) => {
+    changes.current += 1;
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    const result = await saveHostChrome(hostId, enabled);
+    // Again now: a retry may have started while the change was in flight.
+    changes.current += 1;
+    setBusy(false);
+    if (result.answered) {
+      setState(result);
+      setLoadError(null);
+      setRetryable(false);
+    }
+    if (result.status === "ok") setNotice(switchedNotice(result.enabled));
+    else setError(result.error ?? "Couldn't change this host's Chrome browser.");
+  };
+
+  return (
+    <>
+      <div className="flex items-start justify-between gap-6">
+        <SettingsEntryLabel entry={CHROME_BROWSER_HOST_CHROME_ENTRY} />
+        {state !== null && (
+          <Switch
+            {...settingsControlProps(CHROME_BROWSER_HOST_CHROME_ENTRY)}
+            checked={state.enabled}
+            disabled={busy || offline || state.external}
+            onCheckedChange={(enabled) => void toggle(enabled)}
+            className="mt-0.5 shrink-0"
+            componentId="settings.general.chrome_browser_host_chrome"
+          />
+        )}
+      </div>
+      <div className="mt-4 flex flex-col gap-3">
+        {machinePicker}
+        {state === null && loadError === null && (
+          <p className="text-muted-foreground text-sm">
+            {offline
+              ? "This host is offline. Its Chrome browser setting shows once it's back."
+              : "Loading…"}
+          </p>
+        )}
+        {loadError !== null && (
+          <p role="alert" className="text-destructive text-sm">
+            {loadError}
+          </p>
+        )}
+        {loadError !== null && retryable && (
+          <div>
+            <Button
+              size="sm"
+              variant="outline"
+              {...settingsControlProps(CHROME_BROWSER_HOST_CHROME_ENTRY, "retry")}
+              onClick={() => setReadRequest((count) => count + 1)}
+            >
+              Try again
+            </Button>
+          </div>
+        )}
+        {state?.external && (
+          <p role="status" className="rounded-md bg-muted px-3 py-2 text-sm">
+            This host uses the Chrome that OMNIGENT_CHROME_BROWSER_CDP_URL names, so it doesn&apos;t
+            run its own.
+          </p>
+        )}
+        {state?.requestedByFlag && (
+          <p role="status" className="rounded-md bg-muted px-3 py-2 text-sm">
+            This host was started with --chrome-browser, which turns its Chrome on each time it
+            starts.
+          </p>
+        )}
+        {busy && <p className="text-muted-foreground text-sm">Waiting for the host…</p>}
+        {notice !== null && (
+          <p role="status" className="text-muted-foreground text-sm">
+            {notice}
+          </p>
+        )}
+        {error !== null && (
+          <p role="alert" className="text-destructive text-sm">
+            {error}
+          </p>
+        )}
+      </div>
+    </>
   );
 }
 

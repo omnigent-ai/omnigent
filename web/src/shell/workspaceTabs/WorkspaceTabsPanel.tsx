@@ -166,7 +166,7 @@ import {
   type StripEntry,
   type TerminalGroup,
 } from "@/lib/terminalGroups";
-import { useFloatingPanesShown } from "../useFloatingPanes";
+import { useFloatingLayoutShown, useFloatingPanesShown } from "../useFloatingPanes";
 import { WorkspaceRailEdgeHandle, WorkspaceRailGutterHandle } from "../WorkspaceRailResizeHandle";
 import { WorkspaceTabTooltip } from "../WorkspacePanel";
 import { NewTabPage, type NewTabRecent } from "./NewTabPage";
@@ -861,6 +861,8 @@ function WorkspaceTabsPanelImpl({
   // Where the panes float now: the flag on and 48rem or wider. The drawer keeps its classic strip.
   // A grid cell keeps its own layout, as the floating styles leave it.
   const floatingPanes = useFloatingPanesShown() && !inDrawer && !contained;
+  // The strip's controls follow the floating design in either Pane corners choice.
+  const floatingLayout = useFloatingLayoutShown() && !inDrawer && !contained;
   // Hotkeys and ⌘K rows act only while this panel is the keyboard target.
   const commandsActive = !pending && keyboardTarget;
   useNewBrowserHotkey(() => addBrowser(), showBrowserTab && commandsActive);
@@ -1670,7 +1672,7 @@ function WorkspaceTabsPanelImpl({
       }
       case "space":
         // A space runs once: in the sidebar, never as a pane too.
-        return inPane ? null : spaceTabs.render(tab, selected, spaceToolbar);
+        return inPane ? null : spaceTabs.render(tab, selected, active, spaceToolbar);
       case "agent":
         return (
           <SubagentTabPane
@@ -1682,11 +1684,11 @@ function WorkspaceTabsPanelImpl({
     }
   };
 
-  // All tabs: before the tabs in the classic strip; with floating panes the strip starts with the
-  // tabs, and the list opens from beside Full screen.
+  // All tabs: before the tabs in the classic strip; in the floating design the strip starts with
+  // the tabs, and the list opens from beside Full screen.
   const tabSearch = !pending && tabs.length > 0 && (
     <WorkspaceTabSearch
-      trailing={floatingPanes}
+      trailing={floatingLayout}
       open={tabSearchOpen}
       onOpenChange={setTabSearchOpen}
       entries={tabSearchEntries}
@@ -1776,7 +1778,7 @@ function WorkspaceTabsPanelImpl({
                 {!pending && onHistoryGo && (
                   <WorkspaceHistoryChevrons commands={historyCommands} onGo={onHistoryGo} />
                 )}
-                {!floatingPanes && tabSearch}
+                {!floatingLayout && tabSearch}
               </div>
             )
           }
@@ -1911,7 +1913,7 @@ function WorkspaceTabsPanelImpl({
             !pending &&
             !spaceTabs.fullScreen && (
               <div className="contents @max-[160px]/rail:hidden">
-                <NewTabButton onClick={newTab} divider={!floatingPanes} />
+                <NewTabButton onClick={newTab} divider={!floatingLayout} />
               </div>
             )
           }
@@ -1926,7 +1928,7 @@ function WorkspaceTabsPanelImpl({
                   className="text-muted-foreground hover:text-foreground"
                 />
               )}
-              {!spaceTabs.fullScreen && floatingPanes && tabSearch ? (
+              {!spaceTabs.fullScreen && floatingLayout && tabSearch ? (
                 <>
                   <StripDivider />
                   {tabSearch}
@@ -1968,13 +1970,13 @@ function WorkspaceTabsPanelImpl({
                     onClick={onHide}
                     size="icon-xs"
                     // A narrow strip leaves room to "+" while the header's toggle beside it also closes
-                    // the sidebar. Floating panes hide that toggle, so this one stays.
+                    // the sidebar. The floating design hides that toggle, so this one stays.
                     className={cn(
                       "flex size-6 text-muted-foreground hover:text-foreground",
-                      !floatingPanes && "@max-[240px]/rail:hidden",
+                      !floatingLayout && "@max-[240px]/rail:hidden",
                     )}
                   >
-                    {floatingPanes ? (
+                    {floatingLayout ? (
                       <PanelRightCloseIcon className="size-4" />
                     ) : (
                       <XIcon className="size-4" />

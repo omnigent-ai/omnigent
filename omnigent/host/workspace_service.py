@@ -64,6 +64,8 @@ from omnigent.api.workspace.v1alpha1.workspace_pb2 import (
     PullRequestImageMetadata,
     ReadBaseFileRequest,
     ReadBaseFileResponse,
+    ReadComparisonPatchRequest,
+    ReadComparisonPatchResponse,
     ReadFileRequest,
     ReadFileResponse,
     ReadLinkTextRequest,
@@ -87,6 +89,7 @@ from omnigent.host.frames import HostWorkspaceCallFrame, HostWorkspaceReplyFrame
 from omnigent.host.workspace_binding import WorkspaceSocketBinding, bind_workspace_socket
 from omnigent.host.workspace_git import (
     comparison,
+    comparison_patch,
     context,
     snapshots,
     working_copy,
@@ -184,6 +187,7 @@ _SERVED: dict[str, _Served] = {
     ),
     "ListWorkingCopyChanges": _Served(tool="git", optional_features=_snapshot_features),
     "ReadBaseFile": _Served(tool="git"),
+    "ReadComparisonPatch": _Served(tool="git"),
     "CaptureWorkingCopy": _Served(tool="git", listed=lambda: snapshots.available()),
     "ListRepositoryRefs": _Served(tool="git"),
     "ListBranchCommits": _Served(features=("branch_commits", "branch_commits.head"), tool="git"),
@@ -432,6 +436,19 @@ class WorkspaceService(WorkspaceServiceMethods):
             async for response in responses:
                 yield response
 
+    async def read_comparison_patch(
+        self,
+        request: ReadComparisonPatchRequest,
+        ctx: RequestContext[ReadComparisonPatchRequest, ReadComparisonPatchResponse] | None,
+    ) -> AsyncIterator[ReadComparisonPatchResponse]:
+        reader = await _read(self._reader_for, ctx)
+        folder = await repository_folder(reader, request.repository)
+        async with aclosing(
+            comparison_patch.read_comparison_patch(folder.path, request, folder.repository)
+        ) as responses:
+            async for response in responses:
+                yield response
+
     async def capture_working_copy(
         self,
         request: CaptureWorkingCopyRequest,
@@ -652,7 +669,10 @@ async def serve_tunnel_call(
     """
     pull_request_call = (
         PullRequestCall(
-            session_id=frame.session_id, vouch=frame.vouch, account_rights=frame.account_rights
+            session_id=frame.session_id,
+            vouch=frame.vouch,
+            account_rights=frame.account_rights,
+            github_read_budget=frame.github_read_budget,
         )
         if frame.session_id
         else None

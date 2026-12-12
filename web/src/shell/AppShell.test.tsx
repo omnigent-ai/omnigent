@@ -84,6 +84,8 @@ import { clearOptimisticTitles, recordOptimisticTitle } from "@/lib/optimisticTi
 import { writeOpenLinksInApp } from "@/lib/linkOpenPreferences";
 import { maybeOpenLinkInApp } from "@/lib/openLinkInApp";
 import { readSessionWorkspaceState, writeSessionWorkspaceState } from "@/lib/sessionWorkspaceState";
+import { useSandboxAutoWake } from "@/hooks/useSandboxAutoWake";
+import { useSessionReconnect } from "@/hooks/useSessionReconnect";
 import { writeWorkspacePanelDefault } from "@/lib/workspacePanelPreferences";
 import { writePinnedWorkspaceTabs } from "@/lib/workspaceTabPreferences";
 
@@ -314,6 +316,11 @@ vi.mock("./SubagentsPanel", () => ({
     <div data-testid="subagents-panel" data-conversation-id={conversationId} />
   ),
 }));
+vi.mock("./PullRequestPanel", () => ({
+  PullRequestPanel: ({ conversationId }: { conversationId: string }) => (
+    <div data-testid="pull-request-panel" data-conversation-id={conversationId} />
+  ),
+}));
 // The real WorkspacePanel mounts a rail xterm for an open shell tab; stub the
 // low-level view to a marker echoing the attached terminal id.
 vi.mock("@/components/blocks/TerminalView", () => ({
@@ -383,7 +390,9 @@ vi.mock("./TerminalsPanel", () => ({
   ),
 }));
 
-import { useConversations } from "@/hooks/useConversations";
+import { PROJECT_LABEL_KEY, useConversations, useProjects } from "@/hooks/useConversations";
+import { factoryKeys } from "@/lib/factoryApi";
+import { projectByIdKey } from "@/lib/projectsApi";
 import {
   useCreateTerminal,
   useTerminals,
@@ -695,6 +704,19 @@ function sessionShellTree(
   return shellTree(client, path, <Route path="c/:conversationId" element={content} />);
 }
 
+function SandboxAutoWakeProbe({ canWake }: { canWake: boolean | null }) {
+  const { conversationId } = useParams<{ conversationId: string }>();
+  const { reconnect } = useSessionReconnect({
+    sessionId: conversationId ?? null,
+    hostId: "sandbox-1",
+    hostResumable: true,
+    hostOnline: false,
+    isOwner: true,
+  });
+  useSandboxAutoWake(conversationId, canWake, () => void reconnect());
+  return null;
+}
+
 function renderShell(
   path: string,
   info?: ServerInfo,
@@ -702,6 +724,7 @@ function renderShell(
     rerenderable?: boolean;
     sessionNavTo?: string;
     dirtyFileViewer?: boolean;
+    sandboxAutoWake?: boolean | null;
     seedQueryClient?: (client: QueryClient) => void;
   } = {},
 ) {
@@ -731,6 +754,9 @@ function renderShell(
             <NavProbe />
             {options.sessionNavTo && <SessionNavButton to={options.sessionNavTo} />}
             {options.dirtyFileViewer && <DirtyFileViewerProbe />}
+            {options.sandboxAutoWake !== undefined && (
+              <SandboxAutoWakeProbe canWake={options.sandboxAutoWake} />
+            )}
             <LocationDisplay />
           </>
         }
@@ -769,6 +795,7 @@ function mockConversations(
     id: string;
     permission_level: number | null;
     labels?: Record<string, string>;
+    project_id?: string | null;
     host_id?: string | null;
     runner_id?: string | null;
     workspace?: string | null;
@@ -787,6 +814,7 @@ function mockConversations(
             created_at: c.created_at ?? 0,
             updated_at: 0,
             labels: c.labels ?? {},
+            project_id: c.project_id,
             permission_level: c.permission_level,
             host_id: c.host_id ?? null,
             runner_id: c.runner_id ?? null,
@@ -1019,6 +1047,217 @@ describe("AppShell header", () => {
     expect(screen.getByText("Docs worker")).toBeInTheDocument();
     expect(screen.queryByText(/Created by/)).toBeNull();
     expect(getSessionSlimMock).not.toHaveBeenCalledWith("conv_manager");
+  });
+
+  it.each([1, 3, 4])(
+    "renders authorized Factory data and cache updates for an off-window Lead (access=%s)",
+    async (permissionLevel) => {
+      const projectId = "0123456789abcdef0123456789abcdef";
+      let projectName = "Example Factory";
+      const projectReads: string[] = [];
+      if (permissionLevel === 3) {
+        const originalFetch = globalThis.fetch;
+        vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) => {
+          const path = new URL(
+            input instanceof Request ? input.url : String(input),
+            location.origin,
+          ).pathname;
+          if (path !== `/v1/projects/${projectId}`) return originalFetch(input, init);
+          projectReads.push(path);
+          return Promise.resolve(Response.json({ id: projectId, name: projectName, config: {} }));
+        });
+        onTestFinished(() => {
+          vi.stubGlobal("fetch", originalFetch);
+        });
+      }
+      const projectsMock = vi.mocked(useProjects);
+      projectsMock.mockImplementation(
+        () =>
+          ({
+            data:
+              permissionLevel === 4
+                ? [
+                    { id: "other-project", name: projectName, icon: "🌳" },
+                    { id: projectId, name: projectName, icon: "🚀" },
+                  ]
+                : [],
+          }) as ReturnType<typeof useProjects>,
+      );
+      onTestFinished(() => {
+        projectsMock.mockReturnValue({ data: [] } as unknown as ReturnType<typeof useProjects>);
+      });
+      mockConversations([]);
+      useSessionMock.mockReturnValue({
+        session: {
+          id: "lead-session",
+          title: "Lead",
+          projectId,
+          permissionLevel,
+          labels: {
+            [PROJECT_LABEL_KEY]: "Old Factory",
+            "omnigent.project_identity_id": "00000000000000000000000000000001",
+          },
+          parentSessionId: null,
+          items: [],
+          pendingElicitations: [],
+        } as unknown as Session,
+        isLoading: false,
+        error: null,
+      });
+      const shell = renderShell("/c/lead-session", serverInfo({ factory_available: true }), {
+        rerenderable: true,
+        seedQueryClient: (client) => {
+          client.setQueryData(factoryKeys.settings(projectId), { enabled: true });
+          client.setQueryData(factoryKeys.identities(projectId), {
+            data: [{ id: "orchestrator", name: "Lead" }],
+          });
+          if (permissionLevel === 1)
+            client.setQueryData(projectByIdKey(projectId), {
+              id: projectId,
+              name: projectName,
+              config: {},
+            });
+        },
+      });
+      const breadcrumb = screen.getByRole("navigation", { name: "Conversation" });
+      await waitFor(() =>
+        expect(within(breadcrumb).getByText("Example Factory")).toBeInTheDocument(),
+      );
+      if (permissionLevel === 3) expect(projectReads).toHaveLength(1);
+      if (permissionLevel === 4)
+        expect(within(breadcrumb).getByTestId("project-icon")).toHaveTextContent("🚀");
+      else expect(screen.getByLabelText(`Project: ${projectName}`)).toHaveClass("opacity-100");
+      expect(breadcrumb).toHaveTextContent("Example Factory/Lead");
+      expect(screen.queryByTestId("header-project-tag")).not.toBeInTheDocument();
+      expect(within(breadcrumb).getByText("Example Factory").closest("button, a")).toBeNull();
+
+      projectName = "Renamed Factory";
+      if (permissionLevel !== 4)
+        await act(() =>
+          shell.queryClient.setQueryData(projectByIdKey(projectId), {
+            id: projectId,
+            name: projectName,
+            config: {},
+          }),
+        );
+      fireEvent.click(screen.getByTestId("rerender-shell"));
+      expect(within(breadcrumb).getByText(projectName)).toBeInTheDocument();
+      expect(within(breadcrumb).queryByText("Old Factory")).not.toBeInTheDocument();
+      if (permissionLevel !== 4) {
+        const originalFetch = globalThis.fetch;
+        vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) =>
+          String(input).endsWith(`/v1/projects/${projectId}`)
+            ? Promise.resolve(Response.json({}, { status: 403 }))
+            : originalFetch(input, init),
+        );
+        onTestFinished(() => {
+          vi.stubGlobal("fetch", originalFetch);
+        });
+        await act(() =>
+          shell.queryClient.invalidateQueries({ queryKey: projectByIdKey(projectId) }),
+        );
+        await waitFor(() =>
+          expect(within(breadcrumb).queryByText(projectName)).not.toBeInTheDocument(),
+        );
+      }
+      await act(() =>
+        shell.queryClient.setQueryData(factoryKeys.settings(projectId), { enabled: false }),
+      );
+      await waitFor(() =>
+        expect(within(breadcrumb).queryByText(projectName)).not.toBeInTheDocument(),
+      );
+    },
+  );
+
+  it.each([
+    ["project-denied", "project", 403],
+    ["project-missing", "project", 404],
+    ["session-only-share", "factory", 403],
+    ["project-access-revoked", "factory", 404],
+    ["role-denied", "identities", 403],
+    ["role-missing", "identities", 404],
+    ["factory-off", "off", 200],
+    ["ordinary-session", "ordinary", 200],
+    ["unfiled-row-stale-snapshot", "unfiled", 200],
+    ["moved-row-stale-snapshot", "moved", 200],
+  ])("does not reveal a Factory for %s", async (scenario, deniedResource, status) => {
+    const projectId = `project-${scenario}`;
+    mockConversations(
+      deniedResource === "unfiled" || deniedResource === "moved"
+        ? [
+            {
+              id: "shared-session",
+              permission_level: 1,
+              project_id: deniedResource === "unfiled" ? null : "different-project",
+            },
+          ]
+        : [
+            {
+              id: "shared-session",
+              permission_level: 1,
+              project_id: projectId,
+              labels:
+                deniedResource === "ordinary" ? {} : { [PROJECT_LABEL_KEY]: "Private Factory" },
+            },
+          ],
+    );
+    useSessionMock.mockReturnValue({
+      session: {
+        id: "shared-session",
+        title: "Lead",
+        projectId,
+        permissionLevel: 1,
+        labels:
+          deniedResource === "ordinary"
+            ? {}
+            : { "omnigent.project_identity_id": "00000000000000000000000000000001" },
+        parentSessionId: null,
+        items: [],
+        pendingElicitations: [],
+      } as unknown as Session,
+      isLoading: false,
+      error: null,
+    });
+    const originalFetch = globalThis.fetch;
+    const requests: string[] = [];
+    vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = new URL(input instanceof Request ? input.url : String(input), location.origin)
+        .pathname;
+      if (!path.startsWith(`/v1/projects/${projectId}`)) return originalFetch(input, init);
+      requests.push(path);
+      let resource = "project";
+      if (path.endsWith("/factory")) resource = "factory";
+      if (path.endsWith("/identities")) resource = "identities";
+      if (resource === deniedResource)
+        return Promise.resolve(
+          Response.json({ error: { message: "Private Factory" } }, { status }),
+        );
+      if (resource === "factory") return Promise.resolve(Response.json({ enabled: true }));
+      if (resource === "identities")
+        return Promise.resolve(
+          Response.json({ data: [{ id: "orchestrator", name: "Lead" }], next_cursor: null }),
+        );
+      return Promise.resolve(Response.json({ id: projectId, name: "Private Factory", config: {} }));
+    });
+    onTestFinished(() => {
+      vi.stubGlobal("fetch", originalFetch);
+    });
+    const shell = renderShell(
+      "/c/shared-session",
+      serverInfo({ factory_available: deniedResource !== "off" }),
+    );
+    if (!["off", "ordinary", "unfiled", "moved"].includes(deniedResource)) {
+      const resourceKeys = {
+        factory: factoryKeys.settings(projectId),
+        identities: factoryKeys.identities(projectId),
+        project: projectByIdKey(projectId),
+      };
+      const key = resourceKeys[deniedResource as keyof typeof resourceKeys];
+      await waitFor(() => expect(shell.queryClient.getQueryState(key)?.status).toBe("error"));
+    } else expect(requests).toHaveLength(0);
+    expect(screen.getByRole("navigation", { name: "Conversation" })).toHaveTextContent("Lead");
+    expect(screen.queryByText("Private Factory")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText(/^Project:/)).not.toBeInTheDocument();
   });
 
   it.each([
@@ -3955,29 +4194,40 @@ describe("Right workspace card visibility", () => {
     });
   }
   const workspaceRail = () => screen.queryByRole("complementary", { name: "Workspace" });
-  const tasksTabShown = () =>
-    waitFor(() => expect(readSessionWorkspaceState("conv_tasks").rightRailTab).toBe("tasks"));
+  // Lets the session's tasks load, which once selected the Tasks tab, before checking the rail.
+  const tasksSettled = () =>
+    act(
+      () =>
+        new Promise<void>((resolve) => {
+          setTimeout(resolve, 50);
+        }),
+    );
 
   it.each([
     ["follows the collapsed default", "collapsed", undefined, false],
     ["keeps the rail the user left open", "collapsed", true, true],
     ["keeps the rail the user collapsed", "open", false, false],
   ] as const)(
-    "opening a session with tasks %s, on the Tasks tab",
+    "opening a session with tasks %s, on the tab it last showed",
     async (_, panelDefault, savedOpen, expectOpen) => {
       writeWorkspacePanelDefault(panelDefault);
-      if (savedOpen !== undefined) writeSessionWorkspaceState("conv_tasks", { open: savedOpen });
+      writeSessionWorkspaceState("conv_tasks", {
+        ...(savedOpen === undefined ? {} : { open: savedOpen }),
+        rightRailTab: "changes",
+      });
       bindSessionWithTasks();
       renderShell("/c/conv_tasks", serverInfo());
 
-      await tasksTabShown();
+      await tasksSettled();
       if (expectOpen) {
         expect(workspaceRail()).toBeInTheDocument();
       } else {
         expect(workspaceRail()).toBeNull();
         fireEvent.click(screen.getByRole("button", { name: "Expand right panel" }));
       }
-      expect(screen.getByRole("tab", { name: "Tasks" })).toHaveAttribute("aria-selected", "true");
+      expect(screen.getByRole("tab", { name: "Changes" })).toHaveAttribute("aria-selected", "true");
+      expect(screen.getByRole("tab", { name: "Tasks" })).toHaveAttribute("aria-selected", "false");
+      expect(readSessionWorkspaceState("conv_tasks").rightRailTab).toBe("changes");
     },
   );
 
@@ -3997,34 +4247,25 @@ describe("Right workspace card visibility", () => {
         )}
       </CapabilitiesProvider>,
     );
-    await tasksTabShown();
-    expect(workspaceRail()).toBeInTheDocument();
+    await waitFor(() => expect(workspaceRail()).toBeInTheDocument());
 
     fireEvent.click(screen.getByRole("button", { name: "Collapse right panel" }));
     fireEvent.click(screen.getByRole("link", { name: "Other chat" }));
-    const requests: string[] = [];
-    onTestFinished(
-      useSessionTasksActions.subscribe(({ tasksTabToOpen }) => {
-        if (tasksTabToOpen) requests.push(tasksTabToOpen);
-      }),
-    );
     fireEvent.click(screen.getByRole("link", { name: "Chat with tasks" }));
 
-    await waitFor(() => {
-      expect(requests).toContain("conv_tasks");
-      expect(useSessionTasksActions.getState().tasksTabToOpen).toBeNull();
-    });
+    await tasksSettled();
+    expect(useSessionTasksActions.getState().tasksTabToOpen).toBeNull();
     expect(workspaceRail()).toBeNull();
   });
 
   it.each([
-    ["the agent's first plan", () => showTasksTabBesideChat("conv_tasks", "first-plan")],
+    ["the agent's first plan", () => showTasksTabBesideChat("conv_tasks")],
     ["a click", () => openTasksTab("conv_tasks")],
   ])("opens a collapsed rail on the Tasks tab for %s", async (_, requestTasksTab) => {
     writeWorkspacePanelDefault("collapsed");
     bindSessionWithTasks();
     renderShell("/c/conv_tasks", serverInfo());
-    await tasksTabShown();
+    await tasksSettled();
     expect(workspaceRail()).toBeNull();
 
     act(requestTasksTab);
@@ -4052,8 +4293,7 @@ describe("Right workspace card visibility", () => {
   });
 
   it.each([
-    ["the session opening", "closed", () => showTasksTabBesideChat("conv_tasks", "session-open")],
-    ["the agent's first plan", "closed", () => showTasksTabBesideChat("conv_tasks", "first-plan")],
+    ["the agent's first plan", "closed", () => showTasksTabBesideChat("conv_tasks")],
     ["a click", "open", () => openTasksTab("conv_tasks")],
   ] as const)("on a phone, %s leaves the Tasks drawer %s", async (_, state, requestTasksTab) => {
     bindSessionWithTasks({ phone: true });
@@ -6055,6 +6295,34 @@ describe("Mobile session menu", () => {
     return trigger;
   }
 
+  /** Capture outgoing POST /v1/sessions/:id/events retry_session requests at fetch. */
+  function captureWakeRequests() {
+    const wakes: { url: string; body: unknown }[] = [];
+    const originalFetch = globalThis.fetch;
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (init?.method === "POST" && /\/v1\/sessions\/[^/]+\/events(?:\?|$)/.test(url)) {
+        const body = typeof init.body === "string" ? JSON.parse(init.body) : null;
+        if (body?.type === "retry_session") {
+          wakes.push({ url, body });
+          return new Response(JSON.stringify({ ok: true }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+      }
+      return new Response(JSON.stringify({}), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+    onTestFinished(() => {
+      vi.stubGlobal("fetch", originalFetch);
+    });
+    return wakes;
+  }
+
   it("lists the native session's menu entries (Terminals folds into the pill)", () => {
     useEnvironmentMock.mockReturnValue({
       data: { available: true, root: null },
@@ -6200,7 +6468,8 @@ describe("Mobile session menu", () => {
       error: null,
     });
 
-    renderShell("/c/conv_abc");
+    const wakes = captureWakeRequests();
+    renderShell("/c/conv_abc", undefined, { sandboxAutoWake: true });
 
     // Drawer starts closed and its content unmounted. Scope to the drawer:
     // the desktop rail renders its own default panel (Files), and jsdom
@@ -6222,16 +6491,20 @@ describe("Mobile session menu", () => {
       "conv_abc",
     );
     expect(openDrawer).toHaveClass("mobile-panel-drawer");
+    // Agents does not require the host, so it must not wake an asleep sandbox.
+    expect(wakes).toHaveLength(0);
   });
 
-  it("opens the files drawer in the tree view from the Files entry", () => {
+  it("opens the files drawer in the tree view from the Files entry and wakes an asleep sandbox", async () => {
     useEnvironmentMock.mockReturnValue({
       data: { available: true, root: null },
       isLoading: false,
     } as unknown as ReturnType<typeof useWorkspaceEnvironment>);
     mockConversations([{ id: "conv_abc", permission_level: null }]);
+    const wakes = captureWakeRequests();
 
-    renderShell("/c/conv_abc");
+    renderShell("/c/conv_abc", undefined, { sandboxAutoWake: true });
+    expect(wakes).toHaveLength(0);
 
     openSessionMenu();
     fireEvent.click(screen.getByRole("menuitem", { name: /^Files$/i }));
@@ -6241,16 +6514,26 @@ describe("Mobile session menu", () => {
     const drawer = screen.getByTestId("files-panel-drawer");
     expect(drawer).toHaveAttribute("data-state", "open");
     expect(drawer).toHaveAttribute("data-flat-view", "false");
+    await waitFor(() =>
+      expect(wakes).toEqual([
+        {
+          url: expect.stringMatching(/\/v1\/sessions\/conv_abc\/events$/),
+          body: { type: "retry_session", data: {} },
+        },
+      ]),
+    );
   });
 
-  it("opens the files drawer in the changed-only list from the Changes entry", () => {
+  it("opens the files drawer in the changed-only list from the Changes entry and wakes an asleep sandbox", async () => {
     useEnvironmentMock.mockReturnValue({
       data: { available: true, root: null },
       isLoading: false,
     } as unknown as ReturnType<typeof useWorkspaceEnvironment>);
     mockConversations([{ id: "conv_abc", permission_level: null }]);
+    const wakes = captureWakeRequests();
 
-    renderShell("/c/conv_abc");
+    renderShell("/c/conv_abc", undefined, { sandboxAutoWake: true });
+    expect(wakes).toHaveLength(0);
 
     openSessionMenu();
     fireEvent.click(screen.getByRole("menuitem", { name: /^Changes$/i }));
@@ -6260,6 +6543,61 @@ describe("Mobile session menu", () => {
     const drawer = screen.getByTestId("files-panel-drawer");
     expect(drawer).toHaveAttribute("data-state", "open");
     expect(drawer).toHaveAttribute("data-flat-view", "true");
+    await waitFor(() =>
+      expect(wakes).toEqual([
+        {
+          url: expect.stringMatching(/\/v1\/sessions\/conv_abc\/events$/),
+          body: { type: "retry_session", data: {} },
+        },
+      ]),
+    );
+  });
+
+  it("opens the Pull Requests drawer from the mobile menu and wakes an asleep sandbox", async () => {
+    useEnvironmentMock.mockReturnValue({
+      data: { available: true, root: null },
+      isLoading: false,
+    } as unknown as ReturnType<typeof useWorkspaceEnvironment>);
+    mockConversations([{ id: "conv_abc", permission_level: null }]);
+    const wakes = captureWakeRequests();
+
+    renderShell("/c/conv_abc", undefined, { sandboxAutoWake: true });
+    expect(wakes).toHaveLength(0);
+
+    openSessionMenu();
+    fireEvent.click(screen.getByRole("menuitem", { name: /^Pull Requests$/i }));
+
+    const drawer = screen.getByTestId("github-panel-drawer");
+    expect(drawer).toHaveAttribute("data-state", "open");
+    expect(within(drawer).getByTestId("pull-request-panel")).toHaveAttribute(
+      "data-conversation-id",
+      "conv_abc",
+    );
+    await waitFor(() =>
+      expect(wakes).toEqual([
+        {
+          url: expect.stringMatching(/\/v1\/sessions\/conv_abc\/events$/),
+          body: { type: "retry_session", data: {} },
+        },
+      ]),
+    );
+  });
+
+  it("does not wake the sandbox from mobile Files when wake eligibility is false", () => {
+    useEnvironmentMock.mockReturnValue({
+      data: { available: true, root: null },
+      isLoading: false,
+    } as unknown as ReturnType<typeof useWorkspaceEnvironment>);
+    mockConversations([{ id: "conv_abc", permission_level: null }]);
+    const wakes = captureWakeRequests();
+
+    renderShell("/c/conv_abc", undefined, { sandboxAutoWake: false });
+
+    openSessionMenu();
+    fireEvent.click(screen.getByRole("menuitem", { name: /^Files$/i }));
+
+    expect(screen.getByTestId("files-panel-drawer")).toHaveAttribute("data-state", "open");
+    expect(wakes).toHaveLength(0);
   });
 
   it("keeps the kebab with only the Agents entry for a minimal agent", () => {
@@ -6993,8 +7331,12 @@ describe("AppShell share action", () => {
       expect(
         screen.getByText(/This session's working directory \(a home or root directory\)/),
       ).toBeInTheDocument();
-      expect(screen.getByText(/Please be careful when sharing/)).toBeInTheDocument();
-      expect(screen.getByRole("button", { name: /^grant$/i })).toBeInTheDocument();
+      expect(
+        screen.getByText(
+          "This server allows read-only sharing, so people can only be added as Viewers.",
+        ),
+      ).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: /^invite$/i })).toBeInTheDocument();
     });
   });
 

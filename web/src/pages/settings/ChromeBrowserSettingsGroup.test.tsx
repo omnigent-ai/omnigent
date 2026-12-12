@@ -3,6 +3,7 @@ import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { settingsRouteTable } from "@/test/settingsPageRoutes";
 import {
   ChromeBrowserSettingsGroup,
   formFromSetting,
@@ -45,6 +46,16 @@ const SAVED = {
 beforeEach(() => {
   vi.mocked(getHostProfileSetup).mockReset();
   vi.mocked(saveHostProfileSetup).mockReset();
+  // The group's switch reads the picked host; its own tests are in ChromeBrowserHostChromeSetting.
+  vi.stubGlobal(
+    "fetch",
+    settingsRouteTable([
+      {
+        url: "/v1/hosts/h1/chrome_browser/host_chrome",
+        body: { status: "ok", enabled: false, saved: false },
+      },
+    ]).fetch,
+  );
   hosts.list = [
     { host_id: "h1", name: "laptop", status: "online" },
     { host_id: "h2", name: "build-box", status: "offline" },

@@ -142,6 +142,24 @@ is saved.
   `scheduled` run keyed `retry:<attempt>:<original key>`. Its `scheduled_at` is
   the failure time, or one second after the failed run's own if the startup
   failed within that second, so a retry always sorts after the run it retries.
+- **Deferred starts.** With the `automation_deferred_starts` release feature, a
+  startup whose runner launched but never connected while its host still
+  reported it alive, as under a rate limit, fails with `rate_limited`. It never
+  started, so it is deferred whatever `max_retries` allows, and deferred starts
+  don't use up the task's retries: each try is due after a jittered step from
+  `DEFERRED_START_STEPS_S` (30 s, 60, 120, 240, then 300), half to all of the
+  step, and none is recorded `DEFERRED_START_DEADLINE_S` (30 minutes) after the
+  occurrence was due, or once the task's next occurrence is due. A new-session
+  run's deferred start stops the runner it launched, which never got the prompt,
+  since the next try launches its own; a continued session keeps its runner. The
+  scheduler starts a retry only when it is due. A scheduler from before deferred
+  starts handles a deferred try as it handles any retry: it claims it on its next poll,
+  then cancels it as `retry_cancelled` once it is past `max_retries`, or starts
+  it. Either way the occurrence ends as it does today without the feature, and
+  the claim keeps it from running twice, so the feature is safe while older
+  schedulers still share the database. Off, such a startup fails
+  `launch_failed` and its host isn't asked about the runner; a deferred try
+  already waiting still starts.
 - **Proof that a prompt was not sent.** A claim sets the run's `prompt_dispatch`
   to `not_started`. `StartupLease.begin_dispatch` sets it to `started` under the
   live lease, and the built-in executor calls it just before it sends the prompt
@@ -889,6 +907,7 @@ scheduled_task_scheduler:
   recovery_seconds: 30   # Time limit for inspecting and recovering one run
   batch_size: 100        # Most rows read in one database page
   max_startups: 100      # Startups in progress per server (not running agent turns)
+  automation_idle_archive_seconds: 0  # Idle age at which automation sessions are archived
 ```
 
 - Leave out the section, or any setting, to use the default.
@@ -902,7 +921,82 @@ scheduled_task_scheduler:
   and capacities must be whole numbers, and `renewal_seconds` must be less than
   `lease_seconds`.
 - With the flag on, an invalid setting stops the server from starting. With the
-  flag off, only `startup_retry_seconds` is read and checked.
+  flag off, only `startup_retry_seconds`, `host_reconnect_grace_seconds` and
+  `automation_idle_archive_seconds` are read and checked.
+
+### Archiving idle automation sessions
+
+`automation_idle_archive_seconds` is unset or `0` by default, which keeps every
+session. The sweep also needs the `automation_idle_archive` feature flag
+(default off, set in `OMNIGENT_FEATURES`). Retention runs on the database
+scheduler (the `automations_v2` default); the timer scheduler has no poll loop
+to drive it, so it reads the setting only in database-scheduler mode. The
+archiver keeps no timer of its own: each scheduler poll checks the flag and,
+when a sweep is due — every half the idle window, never faster than a poll or
+slower than thirty minutes, jittered so replicas do not sweep together — starts
+one, so the flag turning on starts retention at the next poll and turning off
+stops a running sweep at its next page. A closed flag reads nothing.
+
+Roll out the setting with the binary: upgrade every replica before adding
+`automation_idle_archive_seconds` to the server configuration — an older
+server rejects the whole section as unknown — and remove the setting before
+rolling back to one.
+
+A sweep archives a session when it, or a session its `created_by` provenance
+chain roots in, was created by an automation, and every unarchived member of
+that chain has been idle for the whole window. The sessions an automation
+started through the session-create tool are those chain members; they carry only
+their creator's id. Archiving is the ordinary reversible archive write — no
+teardown, no deletion, and unarchiving restores the session — and a pin is
+never removed: pinned sessions are skipped instead. A session is kept when it
+is busy (mid-turn, waiting on input, or holding background work), when it or
+an unarchived member of its chain had activity inside the window, when any user
+pinned it or one of its session families, when any automation has ever
+continued it, or when an unarchived member of its chain is kept for any of
+those reasons. The archive write re-checks busy state, activity, pins and the
+continued marker under the session's row locks, so a resume, pin or
+continuation that lands after the sweep's snapshot keeps the session.
+
+Each sweep walks the sessions in fixed-size primary-key batches — every query
+examines only the rows it returns — and reads only the three provenance label
+keys per session. Pins are checked inside the conditional archive write: one
+bounded read of the session's label rows, compared in application code (a key
+range in SQL follows the database's collation and can miss keys), keeping any
+session whose labels exceed the read cap. Pin writes serialize with that write
+through the conversation row lock — per-user pins in `set_labels` and
+`delete_label`, family pins in `set_family_pin`, which locks every member row
+— and a pin that commits inside it anyway, from a writer that does not lock
+like an older server in a mixed fleet, is caught by a locked second read that
+rolls the archive back. Those pin locks exist only while retention runs:
+ordinary label mutations, and every pin operation on a deployment with
+retention disabled, keep their previous statements. The sweep checks the
+flag before each of its pages, so a closed flag stops it within one bounded
+batch. Deployments should choose a window of at least
+hours: the sweep walks every conversation row each pass, so a very short
+window repeats that walk frequently on every replica.
+
+A session that any automation has ever continued is never archived: the
+task-save path and every continue-mode firing stamp a server-owned
+continued-by-automation marker on the target under its conversation lock, the
+conditional archive re-reads that marker under the same lock, and the sweep
+keeps a marked session and its creator descendants. A fork drops the marker,
+so a person's fork of a continued session is their own. The other order is
+refused instead: a task cannot be saved onto a session the archive already
+archived; unarchive it first.
+
+Targets saved before retention ran are covered twice: a backfill pages the
+whole task table in bounded batches before this process's first sweep,
+marking every continue target it finds, and a continue task's first firing
+marks the session it adopts. Residuals, accepted: a continue save is not marked when the replica
+handling it does not run retention (an older version, or a zero
+`automation_idle_archive_seconds`) after another replica's backfill, or when
+the flag was briefly off and returned on before that replica's next poll
+re-ran the backfill. If such a target goes idle and is archived before the
+task fires, the firing reports the session as archived and the task keeps
+failing until someone unarchives the session. Enable the flag only after every
+replica is upgraded with the same positive window, and leave it on; to
+re-enable it after turning it off, restart the replicas or leave it off for
+at least one poll interval so the backfill re-runs.
 
 ## Turning automations off for some callers
 

@@ -2,9 +2,11 @@
 // project, and the owner's way into each role's session.
 // Controls follow the caller's level; anything the server refuses shows inline.
 
-import { useId, useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ChevronRightIcon, PlusIcon, UserIcon } from "lucide-react";
+import { ComposerHarnessTrigger } from "@/components/composer/ComposerControls";
+import { Select, SelectContent, SelectItem, SelectTrigger } from "@/components/ui/select";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
@@ -156,31 +158,6 @@ export function FactoryTeamDialog({
   reviewWorkflow: boolean;
   onClose: () => void;
 }) {
-  const identities = useQuery({
-    queryKey: factoryKeys.identities(projectId),
-    queryFn: () => listIdentities(projectId),
-  });
-  // The new-member form or an identity's id; Routing opens over it without closing it.
-  const [selected, setSelected] = useState<string>(initialSelection);
-  const [routingOpen, setRoutingOpen] = useState(initialSelection === TEAM_ROUTING);
-  const select = (id: string) => {
-    setSelected(id);
-    setRoutingOpen(false);
-  };
-  const retiredLabel = useId();
-  const routingLabel = useId();
-  const all = identities.data?.data ?? [];
-  const lead = all.find((identity) => identity.is_lead);
-  const agentSelectionSupported =
-    all.length > 0 &&
-    all.every((identity) => identity.agent_id === null || typeof identity.agent_id === "string");
-  const reviewerSupported = reviewerAssignmentSupported(identities.data);
-  const roles = all.filter((identity) => !identity.is_lead && !identity.retired);
-  const retired = all.filter((identity) => !identity.is_lead && identity.retired);
-  // A missing selection, such as a deleted role, falls back to the Lead.
-  const current = all.find((identity) => identity.id === selected) ?? lead;
-  const editorPane = selected === NEW_ROLE && access.canManage ? NEW_ROLE : current?.id;
-  const pane = routingOpen ? TEAM_ROUTING : editorPane;
   return (
     <Dialog open onOpenChange={(next) => !next && onClose()}>
       <DialogContent
@@ -204,133 +181,271 @@ export function FactoryTeamDialog({
             tickets from a ticket’s Assignee picker.
           </DialogDescription>
         </DialogHeader>
-        {identities.isError && identities.data !== undefined && (
-          <div role="alert" className="text-sm text-destructive">
-            Couldn't refresh the team. Your changes are kept.
-            <Button variant="outline" size="sm" onClick={() => void identities.refetch()}>
-              Try again
-            </Button>
-          </div>
-        )}
-        {identities.isPending && (
-          <Spinner className="size-5 text-muted-foreground" aria-label="Loading team" />
-        )}
-        {identities.isError && identities.data === undefined && (
-          <div role="alert" className="flex flex-col items-start gap-2 text-sm">
-            <span className="text-muted-foreground">Couldn’t load this project’s team.</span>
-            <Button variant="outline" size="sm" onClick={() => void identities.refetch()}>
-              Try again
-            </Button>
-          </div>
-        )}
-        {identities.data !== undefined && (
-          <div className="flex flex-col gap-4 sm:flex-row">
-            <nav aria-label="Team" className="flex shrink-0 flex-col gap-1 sm:w-48">
-              {access.canManage && (
-                <TeamNavItem active={pane === NEW_ROLE} onClick={() => select(NEW_ROLE)}>
-                  <PlusIcon /> New team member
-                </TeamNavItem>
-              )}
-              {lead && (
-                <TeamNavItem active={pane === lead.id} onClick={() => select(lead.id)}>
-                  <FactoryAvatar name={lead.name} colorKey={lead.id} />
-                  <span className="truncate">{lead.name}</span>
-                </TeamNavItem>
-              )}
-              {roles.map((identity) => (
-                <TeamNavItem
-                  key={identity.id}
-                  active={pane === identity.id}
-                  onClick={() => select(identity.id)}
-                >
-                  <FactoryAvatar name={identity.name} colorKey={identity.id} />
-                  <span className="truncate">{identity.name}</span>
-                </TeamNavItem>
-              ))}
-              {retired.length > 0 && (
-                <div
-                  role="group"
-                  aria-labelledby={retiredLabel}
-                  className="mt-2 flex flex-col gap-1 border-t border-border/60 pt-2"
-                >
-                  <span
-                    id={retiredLabel}
-                    className="px-2 text-xs font-medium text-muted-foreground"
-                  >
-                    Retired
-                  </span>
-                  {retired.map((identity) => (
-                    <RetiredNavItem
-                      key={identity.id}
-                      projectId={projectId}
-                      identity={identity}
-                      active={pane === identity.id}
-                      canRestore={access.canManage}
-                      onSelect={() => select(identity.id)}
-                    />
-                  ))}
-                </div>
-              )}
-              <div className="mt-2 flex flex-col border-t border-border/60 pt-2">
-                <TeamNavItem active={pane === TEAM_ROUTING} onClick={() => setRoutingOpen(true)}>
-                  Routing
-                  <ChevronRightIcon className="ml-auto" />
-                </TeamNavItem>
-              </div>
-            </nav>
-            <div className="flex min-w-0 flex-1 flex-col gap-3">
-              {/* Kept mounted while hidden, so a write's error outlives a visit elsewhere. */}
-              <section
-                aria-labelledby={routingLabel}
-                hidden={pane !== TEAM_ROUTING}
-                className={cn("flex flex-col gap-2", pane !== TEAM_ROUTING && "hidden")}
-              >
-                <h3 id={routingLabel} className="text-base font-medium">
-                  Routing
-                </h3>
-                <p className="text-sm text-muted-foreground">
-                  Who receives the board’s routed events, and who reviews changes.
-                </p>
-                <RoutingChoices
-                  projectId={projectId}
-                  identities={all}
-                  access={access}
-                  reviewerSupported={reviewerSupported}
-                  reviewerIdentityId={identities.data?.reviewer_identity_id ?? null}
-                  reviewerIdentityIds={identities.data.reviewer_identity_ids}
-                  reviewWorkflow={reviewWorkflow}
-                />
-              </section>
-              {/* Kept mounted under Routing, so an unsaved draft survives a look at it. */}
-              <div
-                hidden={routingOpen}
-                className={cn("flex flex-col gap-3", routingOpen && "hidden")}
-              >
-                {editorPane === NEW_ROLE && (
-                  <NewMemberForm
-                    projectId={projectId}
-                    owner={access.owner}
-                    agentSelectionSupported={agentSelectionSupported}
-                    onCreated={select}
-                  />
-                )}
-                {editorPane !== NEW_ROLE && current && (
-                  <IdentityPane
-                    key={current.id}
-                    projectId={projectId}
-                    identity={current}
-                    access={access}
-                    betaAvailable={betaAvailable}
-                    leadSessionControls={identities.data.lead_session_controls === true}
-                    onDeleted={() => select(LEAD_IDENTITY_ID)}
-                  />
-                )}
-              </div>
-            </div>
-          </div>
-        )}
+        <FactoryTeamEditor
+          projectId={projectId}
+          access={access}
+          betaAvailable={betaAvailable}
+          focusOnEntry={initialSelection === TEAM_ROUTING}
+          initialSelection={initialSelection}
+          reviewWorkflow={reviewWorkflow}
+        />
       </DialogContent>
     </Dialog>
+  );
+}
+
+/** Shared Team editor used by the Rules page and the legacy-server dialog shell. */
+export function FactoryTeamEditor({
+  projectId,
+  access,
+  active = true,
+  betaAvailable = false,
+  focusOnEntry = false,
+  initialSelection = LEAD_IDENTITY_ID,
+  reviewWorkflow,
+  rulesRefusal = false,
+  onSelectionChange,
+}: {
+  projectId: string;
+  access: TeamAccess;
+  /** Keeps the page shell mounted without running its editor or reads while it is hidden. */
+  active?: boolean;
+  betaAvailable?: boolean;
+  /** Moves focus only when an action has just entered this editor. */
+  focusOnEntry?: boolean;
+  initialSelection?: string;
+  reviewWorkflow: boolean;
+  /** Turns identity-route denials into the durable Rules refusal state. */
+  rulesRefusal?: boolean;
+  onSelectionChange?: (selection: string, replace?: boolean) => void;
+}) {
+  const root = useRef<HTMLDivElement>(null);
+  const routingHeading = useRef<HTMLHeadingElement>(null);
+  const focusedRouting = useRef(false);
+  const mounted = useRef(true);
+  const activeRef = useRef(active);
+  const queryClient = useQueryClient();
+  const identities = useQuery({
+    queryKey: factoryKeys.identities(projectId),
+    queryFn: () => listIdentities(projectId),
+    enabled: active,
+  });
+  const accessDenied =
+    rulesRefusal &&
+    identities.error instanceof ApiError &&
+    [401, 403, 404].includes(identities.error.status);
+  useEffect(() => {
+    if (accessDenied) queryClient.setQueryData(["factory", projectId, "rules-refused"], true);
+  }, [accessDenied, projectId, queryClient]);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+  activeRef.current = active;
+  // The new-member form or an identity's id; Routing opens over it without closing it.
+  const [selected, setSelected] = useState<string>(initialSelection);
+  const selectedRef = useRef(selected);
+  selectedRef.current = selected;
+  const [routingOpen, setRoutingOpen] = useState(initialSelection === TEAM_ROUTING);
+  const routingOpenRef = useRef(routingOpen);
+  useEffect(() => {
+    if (initialSelection === TEAM_ROUTING) {
+      routingOpenRef.current = true;
+      setRoutingOpen(true);
+    } else {
+      setSelected(initialSelection);
+      routingOpenRef.current = false;
+      setRoutingOpen(false);
+    }
+  }, [initialSelection]);
+  useEffect(() => {
+    if (!active || !focusOnEntry || initialSelection !== TEAM_ROUTING) {
+      focusedRouting.current = false;
+      return;
+    }
+    if (focusedRouting.current || identities.data === undefined) return;
+    const target =
+      root.current?.querySelector<HTMLElement>("[data-reviewer-picker]:not(:disabled)") ??
+      routingHeading.current;
+    if (!target) return;
+    focusedRouting.current = true;
+    target.focus();
+  }, [active, focusOnEntry, identities.data, initialSelection]);
+  const select = (id: string, replace = false) => {
+    setSelected(id);
+    routingOpenRef.current = false;
+    setRoutingOpen(false);
+    onSelectionChange?.(id, replace);
+  };
+  const selectAfterWrite = (id: string, expected: string) => {
+    if (!mounted.current || !activeRef.current || selectedRef.current !== expected) return;
+    if (routingOpenRef.current) {
+      selectedRef.current = id;
+      setSelected(id);
+      return;
+    }
+    select(id, true);
+  };
+  const openRouting = () => {
+    // Clicking the nav item keeps focus there; entry-point actions focus the picker.
+    focusedRouting.current = true;
+    routingOpenRef.current = true;
+    setRoutingOpen(true);
+    onSelectionChange?.(TEAM_ROUTING);
+  };
+  const retiredLabel = useId();
+  const routingLabel = useId();
+  const all = identities.data?.data ?? [];
+  const lead = all.find((identity) => identity.is_lead);
+  const agentSelectionSupported =
+    all.length > 0 &&
+    all.every((identity) => identity.agent_id === null || typeof identity.agent_id === "string");
+  const reviewerSupported = reviewerAssignmentSupported(identities.data);
+  const roles = all.filter((identity) => !identity.is_lead && !identity.retired);
+  const retired = all.filter((identity) => !identity.is_lead && identity.retired);
+  // A missing selection, such as a deleted role, falls back to the Lead.
+  const current = all.find((identity) => identity.id === selected) ?? lead;
+  const editorPane = selected === NEW_ROLE && access.canManage ? NEW_ROLE : current?.id;
+  const pane = routingOpen ? TEAM_ROUTING : editorPane;
+  return (
+    <div
+      ref={root}
+      className="@container/team flex flex-col gap-4"
+      data-testid="factory-team-editor"
+    >
+      {active && accessDenied && (
+        <p role="status">Rules are unavailable. Reload the page to check access again.</p>
+      )}
+      {active && !accessDenied && identities.isError && identities.data !== undefined && (
+        <div role="alert" className="text-sm text-destructive">
+          Couldn't refresh the team. Your changes are kept.
+          <Button variant="outline" size="sm" onClick={() => void identities.refetch()}>
+            Try again
+          </Button>
+        </div>
+      )}
+      {active && !accessDenied && identities.isPending && (
+        <Spinner className="size-5 text-muted-foreground" aria-label="Loading team" />
+      )}
+      {active && !accessDenied && identities.isError && identities.data === undefined && (
+        <div role="alert" className="flex flex-col items-start gap-2 text-sm">
+          <span className="text-muted-foreground">Couldn’t load this project’s team.</span>
+          <Button variant="outline" size="sm" onClick={() => void identities.refetch()}>
+            Try again
+          </Button>
+        </div>
+      )}
+      {active && !accessDenied && identities.data !== undefined && (
+        <div className="flex flex-col gap-4 @min-[36rem]/team:flex-row">
+          <nav aria-label="Team" className="flex shrink-0 flex-col gap-1 @min-[36rem]/team:w-48">
+            {access.canManage && (
+              <TeamNavItem active={pane === NEW_ROLE} onClick={() => select(NEW_ROLE)}>
+                <PlusIcon /> New team member
+              </TeamNavItem>
+            )}
+            {lead && (
+              <TeamNavItem active={pane === lead.id} onClick={() => select(lead.id)}>
+                <FactoryAvatar name={lead.name} colorKey={lead.id} />
+                <span className="truncate">{lead.name}</span>
+              </TeamNavItem>
+            )}
+            {roles.map((identity) => (
+              <TeamNavItem
+                key={identity.id}
+                active={pane === identity.id}
+                onClick={() => select(identity.id)}
+              >
+                <FactoryAvatar name={identity.name} colorKey={identity.id} />
+                <span className="truncate">{identity.name}</span>
+              </TeamNavItem>
+            ))}
+            {retired.length > 0 && (
+              <div
+                role="group"
+                aria-labelledby={retiredLabel}
+                className="mt-2 flex flex-col gap-1 border-t border-border/60 pt-2"
+              >
+                <span id={retiredLabel} className="px-2 text-xs font-medium text-muted-foreground">
+                  Retired
+                </span>
+                {retired.map((identity) => (
+                  <RetiredNavItem
+                    key={identity.id}
+                    projectId={projectId}
+                    identity={identity}
+                    active={pane === identity.id}
+                    canRestore={access.canManage}
+                    onSelect={() => select(identity.id)}
+                  />
+                ))}
+              </div>
+            )}
+            <div className="mt-2 flex flex-col border-t border-border/60 pt-2">
+              <TeamNavItem active={pane === TEAM_ROUTING} onClick={openRouting}>
+                Routing
+                <ChevronRightIcon className="ml-auto" />
+              </TeamNavItem>
+            </div>
+          </nav>
+          <div className="flex min-w-0 flex-1 flex-col gap-3">
+            {/* Kept mounted while hidden, so a write's error outlives a visit elsewhere. */}
+            <section
+              aria-labelledby={routingLabel}
+              hidden={pane !== TEAM_ROUTING}
+              className={cn("flex flex-col gap-2", pane !== TEAM_ROUTING && "hidden")}
+            >
+              <h3
+                ref={routingHeading}
+                id={routingLabel}
+                tabIndex={-1}
+                className="text-base font-medium outline-none"
+              >
+                Routing
+              </h3>
+              <p className="text-sm text-muted-foreground">
+                Who receives the board’s routed events, and who reviews changes.
+              </p>
+              <RoutingChoices
+                projectId={projectId}
+                identities={all}
+                access={access}
+                reviewerSupported={reviewerSupported}
+                reviewerIdentityId={identities.data?.reviewer_identity_id ?? null}
+                reviewerIdentityIds={identities.data.reviewer_identity_ids}
+                reviewWorkflow={reviewWorkflow}
+              />
+            </section>
+            {/* Kept mounted under Routing, so an unsaved draft survives a look at it. */}
+            <div
+              hidden={routingOpen}
+              className={cn("flex flex-col gap-3", routingOpen && "hidden")}
+            >
+              {editorPane === NEW_ROLE && (
+                <NewMemberForm
+                  projectId={projectId}
+                  owner={access.owner}
+                  agentSelectionSupported={agentSelectionSupported}
+                  onCreated={(id) => selectAfterWrite(id, NEW_ROLE)}
+                />
+              )}
+              {editorPane !== NEW_ROLE && current && (
+                <IdentityPane
+                  key={current.id}
+                  projectId={projectId}
+                  identity={current}
+                  access={access}
+                  betaAvailable={betaAvailable}
+                  leadSessionControls={identities.data.lead_session_controls === true}
+                  onDeleted={() => selectAfterWrite(LEAD_IDENTITY_ID, current.id)}
+                />
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
   );
 }
 
@@ -1289,6 +1404,63 @@ function ManagerIdentityActions({
   );
 }
 
+// Radix reserves the empty string; the HTTP boundary still receives the original empty value.
+const PROJECT_DEFAULT_ROLE = "project-default-role";
+
+function TeamRoleSelect({
+  label,
+  value,
+  emptyLabel,
+  identities,
+  disabled,
+  onValueChange,
+  reviewerPicker,
+}: {
+  label: string;
+  value: string;
+  emptyLabel: string;
+  identities: ProjectIdentity[];
+  disabled: boolean;
+  onValueChange: (value: string) => void;
+  reviewerPicker?: boolean;
+}) {
+  return (
+    <div className="flex min-w-0 flex-col gap-1">
+      <span>{label}</span>
+      <Select
+        value={value || PROJECT_DEFAULT_ROLE}
+        disabled={disabled}
+        onValueChange={(next) => onValueChange(next === PROJECT_DEFAULT_ROLE ? "" : next)}
+      >
+        <SelectTrigger asChild hideIcon>
+          <ComposerHarnessTrigger
+            label={label}
+            model={identities.find((identity) => identity.id === value)?.name ?? emptyLabel}
+            className="w-full justify-between border border-input px-2.5 py-2"
+            data-reviewer-picker={reviewerPicker ? "" : undefined}
+          />
+        </SelectTrigger>
+        <SelectContent
+          position="popper"
+          align="end"
+          className="max-w-[min(var(--radix-select-content-available-width),calc(100vw-2rem))]"
+        >
+          <SelectItem value={PROJECT_DEFAULT_ROLE}>{emptyLabel}</SelectItem>
+          {identities.map((identity) => (
+            <SelectItem
+              key={identity.id}
+              value={identity.id}
+              className="break-words whitespace-normal"
+            >
+              {identity.name}
+            </SelectItem>
+          ))}
+        </SelectContent>
+      </Select>
+    </div>
+  );
+}
+
 function RoutingChoices({
   projectId,
   identities,
@@ -1332,25 +1504,16 @@ function RoutingChoices({
   const available = identities.filter((identity) => !identity.retired);
   return (
     <div className="flex flex-col gap-2 text-sm">
-      <label className="flex flex-col gap-1">
-        Receives routed events
-        <select
-          aria-label="Receives routed events"
-          className="rounded-md border bg-background p-2"
-          value={identities.find((identity) => identity.router)?.id ?? ""}
-          disabled={!access.canManage || routerBusy}
-          onChange={(event) => {
-            if (queryClient.isMutating(routerFilter) === 0) router.mutate(event.target.value);
-          }}
-        >
-          <option value="">Use project default routing</option>
-          {available.map((identity) => (
-            <option key={identity.id} value={identity.id}>
-              {identity.name}
-            </option>
-          ))}
-        </select>
-      </label>
+      <TeamRoleSelect
+        label="Receives routed events"
+        value={identities.find((identity) => identity.router)?.id ?? ""}
+        emptyLabel="Use project default routing"
+        identities={available}
+        disabled={!access.canManage || routerBusy}
+        onValueChange={(value) => {
+          if (queryClient.isMutating(routerFilter) === 0) router.mutate(value);
+        }}
+      />
       {reviewerSupported && reviewerIdentityIds !== undefined ? (
         <ReviewerChoices
           projectId={projectId}
@@ -1363,27 +1526,17 @@ function RoutingChoices({
         reviewerSupported && (
           <div className="flex flex-col gap-2">
             {reviewerIdentityId === null && <ReviewerEmptyState reviewWorkflow={reviewWorkflow} />}
-            <label className="flex flex-col gap-1">
-              Reviews changes
-              <select
-                aria-label="Reviews changes"
-                data-reviewer-picker
-                className="rounded-md border bg-background p-2"
-                value={reviewerIdentityId ?? ""}
-                disabled={!access.canManage || reviewerBusy}
-                onChange={(event) => {
-                  if (queryClient.isMutating(reviewerFilter) === 0)
-                    reviewer.mutate(event.target.value);
-                }}
-              >
-                <option value="">Project owner</option>
-                {available.map((identity) => (
-                  <option key={identity.id} value={identity.id}>
-                    {identity.name}
-                  </option>
-                ))}
-              </select>
-            </label>
+            <TeamRoleSelect
+              label="Reviews changes"
+              value={reviewerIdentityId ?? ""}
+              emptyLabel="Project owner"
+              identities={available}
+              disabled={!access.canManage || reviewerBusy}
+              reviewerPicker
+              onValueChange={(value) => {
+                if (queryClient.isMutating(reviewerFilter) === 0) reviewer.mutate(value);
+              }}
+            />
             {!access.canManage && <p role="status">{REVIEWER_EDIT_ACCESS_MESSAGE}</p>}
             {access.canManage && reviewerBusy && <p role="status">Saving reviewer…</p>}
           </div>
@@ -1479,28 +1632,24 @@ function ReviewerChoices({
           })}
         </ol>
       )}
-      <label className="flex flex-col gap-1">
-        Add reviewer
-        <select
-          aria-label="Add reviewer"
-          data-reviewer-picker
-          className="rounded-md border bg-background p-2"
-          value=""
-          disabled={identityIds.length >= FACTORY_REVIEWERS_MAX || available.length === 0}
-          onChange={(event) => {
-            if (available.some((identity) => identity.id === event.target.value)) {
-              choose([...identityIds, event.target.value]);
-            }
-          }}
-        >
-          <option value="">Choose a role…</option>
-          {available.map((identity) => (
-            <option key={identity.id} value={identity.id}>
-              {identity.name}
-            </option>
-          ))}
-        </select>
-      </label>
+      <TeamRoleSelect
+        label="Add reviewer"
+        value=""
+        emptyLabel="Choose a role…"
+        identities={available}
+        disabled={
+          !canManage ||
+          busy ||
+          identityIds.length >= FACTORY_REVIEWERS_MAX ||
+          available.length === 0
+        }
+        reviewerPicker
+        onValueChange={(value) => {
+          if (available.some((identity) => identity.id === value)) {
+            choose([...identityIds, value]);
+          }
+        }}
+      />
       {unavailableReason && <p role="status">{unavailableReason}</p>}
       <InlineError error={reviewer.error} />
     </fieldset>

@@ -10,6 +10,7 @@ lifespan exits.
 from __future__ import annotations
 
 import asyncio
+import gc
 import threading
 from pathlib import Path
 from unittest.mock import Mock
@@ -174,3 +175,70 @@ async def test_lifespan_starts_periodic_metrics_otel_publisher(
         assert len(watchdogs) == 1
     watchdogs[0].join(timeout=budget(3))
     assert not watchdogs[0].is_alive()
+
+
+@pytest.mark.parametrize(
+    ("setting", "freezes"),
+    [(None, True), ("1", True), ("0", False)],
+)
+async def test_lifespan_freezes_startup_heap_until_shutdown(
+    app: FastAPI,
+    monkeypatch: pytest.MonkeyPatch,
+    setting: str | None,
+    freezes: bool,
+) -> None:
+    """The startup heap stays frozen while the server runs and is released at shutdown.
+
+    A false ``OMNIGENT_SERVER_GC_FREEZE`` leaves the process's GC freezing alone, so a
+    deployment that freezes its own heap keeps it frozen through the server's lifespan.
+    """
+    if setting is None:
+        monkeypatch.delenv("OMNIGENT_SERVER_GC_FREEZE", raising=False)
+    else:
+        monkeypatch.setenv("OMNIGENT_SERVER_GC_FREEZE", setting)
+    if not freezes:
+        gc.freeze()  # The deployment's own freeze.
+    try:
+        before = gc.get_freeze_count()
+        async with app.router.lifespan_context(app):
+            running = gc.get_freeze_count()
+        after = gc.get_freeze_count()
+    finally:
+        if not freezes:
+            gc.unfreeze()
+    if freezes:
+        assert running > before
+        assert after <= before, "shutdown left the startup heap frozen"
+    else:
+        # Reference counting still frees frozen objects, so the count may only drop a
+        # little; an unfreeze would empty it.
+        assert running <= before, "the lifespan froze despite the opt-out"
+        assert after > before // 2, "shutdown unfroze the deployment's own freeze"
+
+
+@pytest.mark.parametrize("failure", ["serving", "shutdown"])
+async def test_lifespan_releases_startup_heap_when_it_fails_after_freezing(
+    app: FastAPI,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+) -> None:
+    """A server that fails while serving, or partway through shutdown, still unfreezes."""
+    from omnigent.runtime import get_terminal_registry
+
+    monkeypatch.delenv("OMNIGENT_SERVER_GC_FREEZE", raising=False)
+    registry = get_terminal_registry()
+    real_shutdown = registry.shutdown
+
+    async def failing_shutdown() -> None:
+        await real_shutdown()
+        raise RuntimeError("shutdown step failed")
+
+    if failure == "shutdown":
+        monkeypatch.setattr(registry, "shutdown", failing_shutdown)
+    before = gc.get_freeze_count()
+    with pytest.raises(RuntimeError, match="failed"):
+        async with app.router.lifespan_context(app):
+            assert gc.get_freeze_count() > before
+            if failure == "serving":
+                raise RuntimeError("serving failed")
+    assert gc.get_freeze_count() <= before, "a failed lifespan left the startup heap frozen"

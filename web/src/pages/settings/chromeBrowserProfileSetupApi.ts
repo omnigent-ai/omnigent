@@ -1,7 +1,6 @@
 /** Calls to read and save a host's own Chrome browser profile setup; `chrome_browser_setup.py` is their other end. */
 
-import { errorText, UNREACHABLE } from "@/components/ChromeBrowserPane/chromeBrowserSetupApi";
-import { authenticatedFetch } from "@/lib/identity";
+import { callHostChromeBrowserRoute } from "./hostChromeBrowserRoute";
 
 /** How a pattern field matches: a full-match regex, or a plain address prefix. */
 export type PatternSyntax = "regex" | "prefix";
@@ -36,10 +35,6 @@ export interface HostProfileSetupResult {
 
 const NOT_OWNER = "Only this host's owner can change its profile setup.";
 
-function profileSetupPath(hostId: string): string {
-  return `/v1/hosts/${encodeURIComponent(hostId)}/chrome_browser/profile_setup`;
-}
-
 function settingOrNull(value: unknown): ChromeBrowserProfileSetupValue | null {
   return typeof value === "object" && value !== null
     ? (value as ChromeBrowserProfileSetupValue)
@@ -47,34 +42,19 @@ function settingOrNull(value: unknown): ChromeBrowserProfileSetupValue | null {
 }
 
 async function call(hostId: string, init: RequestInit): Promise<HostProfileSetupResult> {
-  let response: Response;
-  try {
-    response = await authenticatedFetch(profileSetupPath(hostId), init);
-  } catch {
-    return {
-      status: "error",
-      deployment: null,
-      saved: null,
-      environment: null,
-      error: UNREACHABLE,
-    };
-  }
-  const body: unknown = await response.json().catch(() => null);
-  const fields = typeof body === "object" && body !== null ? (body as Record<string, unknown>) : {};
-  const result: HostProfileSetupResult = {
-    status: typeof fields.status === "string" ? fields.status : "error",
+  const { status, fields, error } = await callHostChromeBrowserRoute(
+    hostId,
+    "profile_setup",
+    init,
+    NOT_OWNER,
+  );
+  return {
+    status,
     deployment: settingOrNull(fields.deployment),
     saved: settingOrNull(fields.saved),
     environment: settingOrNull(fields.environment),
+    ...(error !== undefined ? { error } : {}),
   };
-  if (response.status === 403) {
-    // The host's owner, not the session's: errorText's own 403 text names sessions.
-    result.status = "forbidden";
-    result.error = NOT_OWNER;
-  } else if (result.status !== "ok") {
-    result.error = errorText(fields, response.status);
-  }
-  return result;
 }
 
 /** The host's saved profile setup, and the deployment's, which wins when set. */

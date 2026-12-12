@@ -9,6 +9,7 @@ import { Link, MemoryRouter, Route, Routes, useLocation, useNavigate } from "rea
 import type * as IdentityModule from "@/lib/identity";
 import type * as NewChatDialogModule from "@/shell/NewChatDialog";
 import * as imageSource from "@/lib/imageSource";
+import { ticketMediaMarkdown } from "./factoryTicketMediaFormat";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { userColor } from "@/lib/userBadge";
@@ -1503,7 +1504,36 @@ describe("Factory ticket owner", () => {
     fireEvent.click(within(panel).getByRole("button", { name: "Ticket owner" }));
     let chooser = await screen.findByRole("dialog", { name: "Choose ticket owner" });
     fireEvent.click(await within(chooser).findByRole("button", { name: "More people" }));
-    fireEvent.click(await within(chooser).findByRole("button", { name: "Next next@example.test" }));
+    // Rows show one line per person; the email moves to a tooltip on keyboard focus and hover.
+    const nextRow = await within(chooser).findByRole("button", { name: "Next next@example.test" });
+    expect(within(nextRow).queryByText(target)).toBeNull();
+    expect(within(nextRow).getByText("Next")).toBeInTheDocument();
+    fireEvent.focus(nextRow);
+    expect(await screen.findByRole("tooltip")).toHaveTextContent(target);
+    // Above the row and wrapping, so the email isn't cut off at the screen edge on a phone.
+    const emailTip = document.querySelector('[data-slot="tooltip-content"]');
+    expect(emailTip).toHaveAttribute("data-side", "top");
+    expect(emailTip).toHaveClass("break-all");
+    fireEvent.blur(nextRow);
+    // The disabled current owner's email must stay reachable by Tab and hover, without activating it.
+    const keys = userEvent.setup();
+    nextRow.focus();
+    await keys.tab({ shift: true });
+    const currentRow = within(chooser).getByRole("group", {
+      name: "Owner (you) owner@example.com",
+    });
+    expect(currentRow).toHaveFocus();
+    expect(await screen.findByRole("tooltip")).toHaveTextContent("owner@example.com");
+    const ownerWrites = () => recorded.filter((r) => r.path === ticketPath + "/owner").length;
+    await keys.keyboard("{Enter} ");
+    expect(ownerWrites()).toBe(0);
+    currentRow.blur();
+    await keys.hover(currentRow);
+    expect(await screen.findByRole("tooltip")).toHaveTextContent("owner@example.com");
+    await keys.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("tooltip")).toBeNull());
+    expect(screen.getByRole("dialog", { name: "Choose ticket owner" })).toBeInTheDocument();
+    fireEvent.click(nextRow);
     expect(await within(chooser).findByRole("alert")).toHaveTextContent("Owner changed");
     reloadFails = true;
     fireEvent.click(within(chooser).getByRole("button", { name: "Reload ticket" }));
@@ -1581,80 +1611,18 @@ describe("Factory ticket owner", () => {
   );
 });
 
-describe("Factory ticket cost", () => {
-  it.each([
-    { micros: 1234567, partial: false, error: false },
-    { micros: 1234567, partial: true, error: false },
-    { micros: null, partial: true, error: false },
-    { micros: null, partial: false, error: true },
-  ])(
-    "reads the exact allocation, retains drafts and hides denied cache (%s)",
-    async ({ micros, partial, error }) => {
-      let refuse = false;
-      const path = `/v1/projects/${PROJECT_ID}/factory/beta/spend/attribution/tickets/${TICKET_ID}`;
-      const recorded = serve({
-        owned: false,
-        level: LEVEL_READ,
-        betaAvailable: true,
-        override: (_method, target) =>
-          target === path
-            ? refuse
-              ? [403, { error: { code: "forbidden", message: "Denied" } }]
-              : error
-                ? [409, { error: { code: "conflict", message: "An Editor can refresh it." } }]
-                : [
-                    200,
-                    {
-                      generation: "a".repeat(32),
-                      ticket_id: TICKET_ID,
-                      micros,
-                      first_day: 19977,
-                      last_day: 20006,
-                      as_of: 1728600000,
-                      partial,
-                      skipped: partial ? 1 : 0,
-                      page_skipped: 0,
-                      approximate: true,
-                      approximation_reasons: ["lossy_spend_collection"],
-                      limitations: "Historical role changes are not reconstructed.",
-                    },
-                  ]
-            : undefined,
-      });
-      const client = renderHome(true);
-      const panel = await openTicketCard();
-      fireEvent.click(
-        await within(panel).findByRole("button", {
-          name: micros === null ? "Cost unavailable" : `≈ $1.23${partial ? " (partial)" : ""}`,
-        }),
-      );
-      const details = await screen.findByRole("dialog", { name: "Ticket cost details" });
-      if (error) {
-        expect(details).toHaveTextContent("An Editor can refresh it.");
-        expect(details).not.toHaveTextContent("Not saved");
-      } else {
-        expect(details).toHaveTextContent("2024-09-11 – 2024-10-10 UTC");
-        expect(details).toHaveTextContent("Root session-day costs allocated by ticket activity");
-        if (partial) expect(details).toHaveTextContent("Missing allocation is unknown");
-      }
-      expect(recorded.filter((r) => r.path.startsWith(path)).map((r) => r.path)).toEqual([
-        path + "?days=30",
-      ]);
-      expect(recorded.some((r) => r.method === "POST" && r.path.includes("attribution"))).toBe(
-        false,
-      );
-      refuse = true;
-      await act(async () => {
-        await client.invalidateQueries({
-          queryKey: factoryKeys.ticketSpend(PROJECT_ID, TICKET_ID, 30),
-        });
-      });
-      await waitFor(() =>
-        expect(screen.queryByRole("dialog", { name: "Ticket cost details" })).toBeNull(),
-      );
-      expect(within(panel).queryByText("Ticket cost · Beta")).toBeNull();
-    },
-  );
+// Ticket details show no cost line and opening a ticket makes no attribution read.
+describe("Factory ticket details without cost", () => {
+  it("renders no ticket cost and sends no attribution request", async () => {
+    const recorded = serve({ owned: false, level: LEVEL_READ, betaAvailable: true });
+    renderHome(true);
+    const panel = await openTicketCard();
+    await waitFor(() =>
+      expect(recorded.some((r) => r.path === `/v1/projects/${PROJECT_ID}/factory`)).toBe(true),
+    );
+    expect(within(panel).queryByText(/Ticket cost/)).toBeNull();
+    expect(recorded.filter((r) => r.path.includes("/spend/attribution/"))).toEqual([]);
+  });
 });
 
 describe("Factory project spend", () => {
@@ -2957,12 +2925,35 @@ describe("Factory Summary navigation", () => {
     return undefined;
   };
 
-  function serveNavigation(beta: boolean | undefined) {
+  function serveNavigation(beta: boolean | undefined, level = LEVEL_EDIT) {
     return serve({
       owned: false,
-      level: LEVEL_EDIT,
+      level,
       betaAvailable: beta,
       override: (method, path) => {
+        const projectPath = `/v1/projects/${PROJECT_ID}`;
+        if (method === "GET" && path === `${projectPath}/factory/shares`)
+          return [200, { object: "list", data: [], next_cursor: null }];
+        if (method === "GET" && path === `${projectPath}/factory/mandate-proposals`)
+          return [200, { items: [], next_cursor: null }];
+        if (method === "GET" && path === `${projectPath}/factory/session-defaults`)
+          return [
+            200,
+            {
+              host_type: null,
+              host_id: null,
+              host_name: null,
+              workspace: null,
+              use_worktree: null,
+              base_branch: null,
+              agent_id: null,
+              agent_name: null,
+              model: "saved-model",
+              effort: "medium",
+              can_edit: ["model", "effort"],
+              unavailable: {},
+            },
+          ];
         const ticketPath = `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`;
         if (method === "GET" && path === ticketPath)
           return [200, ticket({ related_ids: [NEW_TICKET_ID] })];
@@ -3054,6 +3045,33 @@ describe("Factory Summary navigation", () => {
     ).toHaveTextContent("Last 30 days");
     expect(summaryContent().getByText("Daily values").closest("details")).toHaveAttribute("open");
     expect(reads()).toHaveLength(5);
+  });
+
+  it("counts waiting mandate proposals on Rules' Edit mandate for a Manager", async () => {
+    const roster = serveRoster();
+    serve({
+      owned: true,
+      level: LEVEL_MANAGE,
+      betaAvailable: true,
+      override: (method, path) =>
+        method === "GET" && path === `/v1/projects/${PROJECT_ID}/factory/mandate-proposals`
+          ? [
+              200,
+              {
+                items: [{ id: "p1", text: "Ship daily.", source_session_id: null, updated_at: 1 }],
+                next_cursor: null,
+              },
+            ]
+          : roster(method, path),
+    });
+    renderHome(true, "/projects/Payments?tab=rules&rules_section=mandate", {
+      factoryAvailable: true,
+    });
+    const content = await screen.findByTestId("factory-rules-content");
+    const edit = await within(content).findByRole("button", {
+      name: "Edit mandate, 1 proposal waiting",
+    });
+    expect(within(edit).getByTestId("attention-count")).toHaveTextContent("1");
   });
 
   it("keeps ticket drafts and scroll through Rules navigation", async () => {
@@ -3163,8 +3181,8 @@ describe("Factory Summary navigation", () => {
   });
 
   it("keeps Rules focus and scroll across ticket, Files and Team navigation", async () => {
-    serveNavigation(true);
-    renderHome(true, `/projects/Payments?tab=rules&ticket=${TICKET_ID}`, {
+    const recorded = serveNavigation(true, LEVEL_MANAGE);
+    const client = renderHome(true, `/projects/Payments?tab=rules&ticket=${TICKET_ID}`, {
       factoryAvailable: true,
     });
     await screen.findByRole("navigation", { name: "Project views" });
@@ -3188,15 +3206,87 @@ describe("Factory Summary navigation", () => {
     fireEvent.click(within(files).getByRole("button", { name: "Close files" }));
     expect(rules().getByRole("heading", { name: "Rules" })).toBeVisible();
     expect(rulesScroll.scrollTop).toBe(80);
+    fireEvent.click(rulesSections().getByRole("link", { name: "Advanced" }));
+    const helperLimit = rules().getByRole("spinbutton", {
+      name: "Helpers per role at once",
+    });
+    const defaultModel = await rules().findByRole("combobox", { name: "Default model" });
+    const defaultEffort = rules().getByRole("combobox", { name: "Default effort" });
+    const sessionDefaultReads = () =>
+      recorded.filter(
+        ({ method, path }) =>
+          method === "GET" && path === `/v1/projects/${PROJECT_ID}/factory/session-defaults`,
+      );
+    const readsWhileAdvancedWasOpen = sessionDefaultReads().length;
+    expect(readsWhileAdvancedWasOpen).toBeGreaterThan(0);
+    fireEvent.change(helperLimit, { target: { value: "4" } });
+    fireEvent.pointerDown(defaultModel, { button: 0, pointerType: "mouse" });
+    fireEvent.click(await screen.findByRole("option", { name: "Agent default" }));
+    fireEvent.pointerDown(defaultEffort, { button: 0, pointerType: "mouse" });
+    fireEvent.click(await screen.findByRole("option", { name: "High" }));
+    expect(rules().getByText("Not saved yet.")).toBeVisible();
     fireEvent.click(rulesSections().getByRole("link", { name: "Who approves what" }));
     fireEvent.click(
       within(screen.getByTestId("factory-rules-content")).getByRole("button", {
-        name: "Open Team",
+        name: "Edit team and routing",
       }),
     );
-    const team = await screen.findByRole("dialog", { name: "Team" });
-    fireEvent.keyDown(team, { key: "Escape" });
-    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Team" })).toBeNull());
+    expect(await screen.findByRole("heading", { name: "Agent teams" })).toBeVisible();
+    expect(screen.getByRole("heading", { name: "Routing" })).toBeVisible();
+    expect(screen.getByTestId("location")).toHaveTextContent("rules_section=team");
+    fireEvent.click(rulesSections().getByRole("link", { name: "Advanced" }));
+    await act(async () => {});
+    await waitFor(() =>
+      expect(client.getQueryState(["factory", PROJECT_ID, "session-defaults"])?.fetchStatus).toBe(
+        "idle",
+      ),
+    );
+    expect(sessionDefaultReads()).toHaveLength(readsWhileAdvancedWasOpen);
+    expect(rules().getByRole("spinbutton", { name: "Helpers per role at once" })).toBe(helperLimit);
+    expect(helperLimit).toHaveValue(4);
+    expect(rules().getByRole("combobox", { name: "Default model" })).toBe(defaultModel);
+    expect(defaultModel).toHaveTextContent("Agent default");
+    expect(rules().getByRole("combobox", { name: "Default effort" })).toBe(defaultEffort);
+    expect(defaultEffort).toHaveTextContent("High");
+    expect(rules().getByText("Not saved yet.")).toBeVisible();
+    fireEvent.click(rulesSections().getByRole("link", { name: "Agent teams" }));
+    expect(await screen.findByRole("heading", { name: "Agent teams" })).toBeVisible();
+    const readsBeforeHiddenInvalidation = sessionDefaultReads().length;
+    await act(() =>
+      client.invalidateQueries({
+        queryKey: ["factory", PROJECT_ID, "session-defaults"],
+        exact: true,
+      }),
+    );
+    expect(sessionDefaultReads()).toHaveLength(readsBeforeHiddenInvalidation);
+    fireEvent.click(rulesSections().getByRole("link", { name: "Advanced" }));
+    await waitFor(() =>
+      expect(sessionDefaultReads().length).toBeGreaterThan(readsBeforeHiddenInvalidation),
+    );
+    await waitFor(() =>
+      expect(client.getQueryState(["factory", PROJECT_ID, "session-defaults"])?.fetchStatus).toBe(
+        "idle",
+      ),
+    );
+    expect(rules().getByRole("combobox", { name: "Default model" })).toBe(defaultModel);
+    expect(defaultModel).toHaveTextContent("Agent default");
+    expect(rules().getByRole("combobox", { name: "Default effort" })).toBe(defaultEffort);
+    expect(defaultEffort).toHaveTextContent("High");
+    fireEvent.click(rulesSections().getByRole("link", { name: "Agent teams" }));
+    const identityReads = () =>
+      recorded.filter(
+        ({ method, path }) =>
+          method === "GET" && path.startsWith(`/v1/projects/${PROJECT_ID}/identities`),
+      );
+    const overviewIdentitiesKey = [...factoryKeys.identities(PROJECT_ID), "rules"] as const;
+    await waitFor(() =>
+      expect(client.getQueryState(overviewIdentitiesKey)?.status).toBe("success"),
+    );
+    const readsWhileTeamOpen = identityReads().length;
+    await act(() => client.invalidateQueries({ queryKey: overviewIdentitiesKey, exact: true }));
+    expect(identityReads()).toHaveLength(readsWhileTeamOpen);
+    fireEvent.click(projectViews().getByRole("link", { name: "Board" }));
+    expect(screen.getByTestId("factory-team-editor")).not.toBeVisible();
   });
 
   it("keeps the phone lane scroll while Summary hides the mounted board", async () => {
@@ -4741,7 +4831,7 @@ describe("Factory board cursor and draft handling", () => {
     const form = description.closest("form")!;
     const attachControls = () => [
       within(form).getByRole("button", { name: "Attach media" }),
-      within(form).getByLabelText("Attach images or videos"),
+      within(form).getByLabelText("Attach images, videos or text files"),
     ];
     fireEvent.click(within(panel).getByRole("button", { name: "Edit title" }));
     const title = within(panel).getByRole("textbox", { name: "Title" });
@@ -4768,6 +4858,121 @@ describe("Factory board cursor and draft handling", () => {
       expect(within(panel).queryByRole("textbox", { name: "Description" })).toBeNull(),
     );
   });
+
+  it("attaches Markdown as a link that opens the file viewer, and refuses HTML", async () => {
+    const notesId = "e".repeat(32);
+    const filesPath = `/v1/projects/${PROJECT_ID}/files`;
+    const notes = {
+      id: notesId,
+      filename: "notes.md",
+      title: "notes.md",
+      description: "",
+      kind: "upload",
+      content_type: "text/markdown",
+      bytes: 7,
+      created_at: 0,
+      ticket_id: null,
+      folder: "",
+      user_id: null,
+      session_id: null,
+      url: `${filesPath}/${notesId}/content`,
+    };
+    const recorded = serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: (method, path) => {
+        if (method === "POST" && path === filesPath) return [201, notes];
+        if (method === "GET" && path === `${filesPath}/${notesId}`) return [200, notes];
+        if (method === "GET" && path === `${filesPath}/${notesId}/comments`)
+          return [200, { data: [], next_cursor: null }];
+        if (method === "GET" && path === notes.url)
+          return [
+            200,
+            new Response("# Notes", { headers: { "Content-Type": "text/plain; charset=utf-8" } }),
+          ];
+        return undefined;
+      },
+    });
+    renderHome(true);
+    const panel = await openTicketCard();
+    fireEvent.click(await within(panel).findByRole("button", { name: "Edit description" }));
+    const form = within(panel).getByRole("textbox", { name: "Description" }).closest("form")!;
+    const input = within(form).getByLabelText("Attach images, videos or text files");
+    const uploads = () =>
+      recorded.filter((request) => request.method === "POST" && request.path === filesPath);
+    fireEvent.change(input, {
+      target: { files: [new File(["# Notes"], "notes.md", { type: "text/markdown" })] },
+    });
+    await waitFor(() => expect(uploads()).toHaveLength(1));
+    const attached = await within(form).findByLabelText("Attached media");
+    fireEvent.click(within(attached).getByRole("button", { name: "notes.md" }));
+    const viewer = await screen.findByRole("dialog");
+    expect(await within(viewer).findByRole("heading", { name: "Notes" })).toBeInTheDocument();
+    fireEvent.click(within(viewer).getByRole("button", { name: /close/i }));
+
+    fireEvent.change(input, {
+      target: { files: [new File(["<p>Hi</p>"], "page.html", { type: "text/html" })] },
+    });
+    expect(await within(form).findByRole("alert")).toHaveTextContent(
+      "Choose a supported image, video or text file",
+    );
+    expect(uploads()).toHaveLength(1);
+  });
+
+  it.each([
+    ["an attached text file", (url: string) => ticketMediaMarkdown("notes.md", url, true), true],
+    ["a typed project-file link", (url: string) => `[notes.md](${url})`, false],
+  ])(
+    "posted description with %s: only the attachment opens the file viewer",
+    async (_kind, link, opens) => {
+      const notesId = "f".repeat(32);
+      const filesPath = `/v1/projects/${PROJECT_ID}/files`;
+      const notes = {
+        id: notesId,
+        filename: "notes.md",
+        title: "notes.md",
+        description: "",
+        kind: "upload",
+        content_type: "text/markdown",
+        bytes: 7,
+        created_at: 0,
+        ticket_id: null,
+        folder: "",
+        user_id: null,
+        session_id: null,
+        url: `${filesPath}/${notesId}/content`,
+      };
+      const ticketPath = `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`;
+      serve({
+        owned: true,
+        level: LEVEL_EDIT,
+        override: (method, path) => {
+          if (method === "GET" && path === ticketPath)
+            return [200, ticket({ description: `Read the notes.\n\n${link(notes.url)}` })];
+          if (method === "GET" && path === `${filesPath}/${notesId}`) return [200, notes];
+          if (method === "GET" && path === `${filesPath}/${notesId}/comments`)
+            return [200, { data: [], next_cursor: null }];
+          if (method === "GET" && path === notes.url)
+            return [
+              200,
+              new Response("# Notes", { headers: { "Content-Type": "text/plain; charset=utf-8" } }),
+            ];
+          return undefined;
+        },
+      });
+      renderHome(true);
+      const panel = await openTicketCard();
+      if (!opens) {
+        await within(panel).findByText("Read the notes.");
+        expect(within(panel).queryByRole("button", { name: "notes.md" })).toBeNull();
+        expect(screen.queryByRole("dialog")).toBeNull();
+        return;
+      }
+      fireEvent.click(await within(panel).findByRole("button", { name: "notes.md" }));
+      const viewer = await screen.findByRole("dialog");
+      expect(await within(viewer).findByRole("heading", { name: "Notes" })).toBeInTheDocument();
+    },
+  );
 
   it("edits the title only from its pencil; leaving the field saves, Escape and ✕ cancel", async () => {
     let current = ticket();
@@ -5035,12 +5240,12 @@ function serveRoster(...roles: Record<string, unknown>[]) {
       : undefined;
 }
 
-describe("Factory Lead panel", () => {
+describe("Factory team session panel", () => {
   it("opens under the app's StrictMode effect replay", async () => {
     serve({ owned: true, level: LEVEL_EDIT, override: serveRoster() });
     renderHome(true, undefined, { reactStrictMode: true });
 
-    fireEvent.click(await screen.findByRole("button", { name: "Lead" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Lead chat" }));
 
     expect(await screen.findByRole("complementary", { name: "Lead chat" })).toBeVisible();
   });
@@ -5049,8 +5254,10 @@ describe("Factory Lead panel", () => {
     serve({ owned: true, level: LEVEL_EDIT, override: serveRoster() });
     renderHome(true);
     const board = await screen.findByTestId("factory-ticket-board");
-    const lead = await screen.findByRole("button", { name: "Lead" });
-    expect(lead).toHaveAttribute("aria-expanded", "false");
+    const lead = await screen.findByRole("button", { name: "Lead chat" });
+    expect(lead).toHaveAttribute("aria-pressed", "false");
+    // Wider screens open the Lead only from the tool rail, not from the header too.
+    expect(screen.queryByTestId("project-lead-button")).not.toBeInTheDocument();
 
     fireEvent.click(lead);
     const panel = await screen.findByRole("complementary", { name: "Lead chat" });
@@ -5058,7 +5265,7 @@ describe("Factory Lead panel", () => {
     expect(board).toBeVisible();
     expect(screen.getByTestId("project-session-panel")).toHaveTextContent("Lead");
     expect(screen.getByTestId("location")).toHaveTextContent("?session=lead-1");
-    expect(lead).toHaveAttribute("aria-expanded", "true");
+    expect(lead).toHaveAttribute("aria-pressed", "true");
 
     fireEvent.click(within(panel).getByRole("link", { name: "Open full session" }));
     expect(screen.getByText("Full session page")).toBeInTheDocument();
@@ -5068,13 +5275,13 @@ describe("Factory Lead panel", () => {
     expect(await screen.findByRole("complementary", { name: "Lead chat" })).toBeVisible();
     expect(screen.getByTestId("location")).toHaveTextContent("?session=lead-1");
 
-    fireEvent.click(await screen.findByRole("button", { name: "Lead" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Lead chat" }));
     await waitFor(() =>
       expect(screen.queryByRole("complementary", { name: "Lead chat" })).toBeNull(),
     );
     expect(screen.getByTestId("location")).not.toHaveTextContent("session=");
 
-    fireEvent.click(screen.getByRole("button", { name: "Lead" }));
+    fireEvent.click(screen.getByRole("button", { name: "Lead chat" }));
     let composer = await screen.findByRole("textbox", { name: "Message" });
     composer.focus();
     expect(composer).toHaveFocus();
@@ -5084,21 +5291,21 @@ describe("Factory Lead panel", () => {
     await waitFor(() =>
       expect(screen.queryByRole("complementary", { name: "Lead chat" })).toBeNull(),
     );
-    await waitFor(() => expect(screen.getByRole("button", { name: "Lead" })).toHaveFocus());
+    await waitFor(() => expect(screen.getByRole("button", { name: "Lead chat" })).toHaveFocus());
 
-    fireEvent.click(screen.getByRole("button", { name: "Lead" }));
+    fireEvent.click(screen.getByRole("button", { name: "Lead chat" }));
     composer = await screen.findByRole("textbox", { name: "Message" });
     fireEvent.keyDown(composer, { key: "Escape" });
     await waitFor(() =>
       expect(screen.queryByRole("complementary", { name: "Lead chat" })).toBeNull(),
     );
-    await waitFor(() => expect(screen.getByRole("button", { name: "Lead" })).toHaveFocus());
+    await waitFor(() => expect(screen.getByRole("button", { name: "Lead chat" })).toHaveFocus());
   });
 
   it("closes the Lead panel when a project view takes over", async () => {
     serve({ owned: true, level: LEVEL_EDIT, betaAvailable: true, override: serveRoster() });
     renderHome(true);
-    fireEvent.click(await screen.findByRole("button", { name: "Lead" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Lead chat" }));
     await screen.findByRole("complementary", { name: "Lead chat" });
 
     const views = within(screen.getByRole("navigation", { name: "Project views" }));
@@ -5110,8 +5317,9 @@ describe("Factory Lead panel", () => {
     expect(screen.getByTestId("location")).not.toHaveTextContent("session=");
 
     fireEvent.click(views.getByRole("link", { name: "Board" }));
-    expect(await screen.findByRole("button", { name: "Lead" })).toHaveAttribute(
-      "aria-expanded",
+    expect(await screen.findByTestId("factory-ticket-board")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Lead chat" })).toHaveAttribute(
+      "aria-pressed",
       "false",
     );
   });
@@ -5142,7 +5350,7 @@ describe("Factory Lead panel", () => {
       },
     });
     renderHome(true);
-    const lead = await screen.findByRole("button", { name: "Lead" });
+    const lead = await screen.findByRole("button", { name: "Lead chat" });
     lead.focus();
 
     fireEvent.click(lead);
@@ -5168,12 +5376,15 @@ describe("Factory Lead panel", () => {
     });
     renderHome(true);
 
-    fireEvent.click(await screen.findByRole("button", { name: "Lead" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Lead chat" }));
 
     await waitFor(() =>
       expect(error).toHaveBeenCalledExactlyOnceWith("Couldn’t open Lead chat. Try again."),
     );
-    expect(screen.getByRole("button", { name: "Lead" })).toHaveAttribute("aria-expanded", "false");
+    expect(screen.getByRole("button", { name: "Lead chat" })).toHaveAttribute(
+      "aria-pressed",
+      "false",
+    );
     expect(screen.getByTestId("location")).not.toHaveTextContent("session=");
   });
 
@@ -5206,11 +5417,91 @@ describe("Factory Lead panel", () => {
     });
     renderHome(true);
 
-    fireEvent.click(await screen.findByRole("button", { name: "Lead" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Lead chat" }));
 
     await waitFor(() => expect(info).toHaveBeenCalledExactlyOnceWith("Lead has no session"));
-    expect(screen.queryByRole("button", { name: "Lead" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Lead chat" })).not.toBeInTheDocument();
     expect(screen.getByTestId("location")).not.toHaveTextContent("session=");
+  });
+
+  it("restores an active non-Lead team member from the panel URL", async () => {
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: serveRoster(
+        rosterIdentity({ id: "designer", name: "Designer", active_session_id: "designer-1" }),
+      ),
+    });
+
+    renderHome(true, "/projects/Payments?session=designer-1");
+
+    expect(await screen.findByRole("complementary", { name: "Designer chat" })).toBeVisible();
+    expect(screen.getByTestId("project-session-panel")).toHaveTextContent("Designer");
+    expect(screen.getByTestId("factory-ticket-board")).toBeVisible();
+  });
+
+  it.each([
+    [
+      "retired member",
+      "archivist-1",
+      rosterIdentity({
+        id: "archivist",
+        name: "Archivist",
+        active_session_id: "archivist-1",
+        retired: { retired_at: 1_700_000_200, reason: "Work moved" },
+      }),
+    ],
+    [
+      "unknown session",
+      "missing-1",
+      rosterIdentity({ id: "designer", name: "Designer", active_session_id: "designer-1" }),
+    ],
+  ])("does not restore a %s from the panel URL", async (_case, sessionId, member) => {
+    serve({ owned: true, level: LEVEL_EDIT, override: serveRoster(member) });
+
+    renderHome(true, `/projects/Payments?session=${sessionId}`);
+
+    await screen.findByTestId("factory-ticket-board");
+    await screen.findByRole("button", { name: "Lead chat" });
+    expect(screen.queryByRole("complementary")).toBeNull();
+  });
+
+  it("returns phone session closes to the project actions trigger", async () => {
+    viewport.phone = true;
+    mockProjectFolderMenu();
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: serveRoster(
+        rosterIdentity({ id: "designer", name: "Designer", active_session_id: "designer-1" }),
+      ),
+    });
+    try {
+      renderHome(true);
+      const projectActions = await screen.findByRole("button", {
+        name: "Project actions for Payments",
+      });
+
+      async function openDesigner() {
+        openProjectMenu();
+        fireEvent.click(await screen.findByRole("menuitem", { name: "Team" }));
+        const team = await screen.findByRole("tabpanel", { name: "Team" });
+        fireEvent.click(within(team).getByRole("link", { name: "Designer" }));
+        return screen.findByRole("complementary", { name: "Designer chat" });
+      }
+
+      let panel = await openDesigner();
+      fireEvent.click(within(panel).getByRole("button", { name: "Close panel" }));
+      await waitFor(() => expect(projectActions).toHaveFocus());
+
+      panel = await openDesigner();
+      fireEvent.keyDown(within(panel).getByRole("textbox", { name: "Message" }), {
+        key: "Escape",
+      });
+      await waitFor(() => expect(projectActions).toHaveFocus());
+    } finally {
+      viewport.phone = false;
+    }
   });
 
   it("restores the Lead panel from the URL and fills a phone while hiding the board", async () => {
@@ -5245,6 +5536,7 @@ describe("Factory Lead panel", () => {
       expect(recorded.some(({ path }) => path.endsWith("/identities?limit=100"))).toBe(true),
     );
     expect(screen.queryByTestId("project-lead-button")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Lead chat/ })).not.toBeInTheDocument();
   });
 });
 
@@ -5567,10 +5859,12 @@ describe("Factory project tools", () => {
     expect(openedPanel).not.toHaveAttribute("inert");
   });
 
-  it("lists the Lead and active roles, links each to its session, and opens the Team dialog from Edit team", async () => {
+  it("opens any active team member beside the board and keeps full-session links", async () => {
+    const user = userEvent.setup();
     serve({
       owned: true,
       level: LEVEL_EDIT,
+      betaAvailable: true,
       override: serveRoster(
         rosterIdentity({ id: "designer", name: "Designer", active_session_id: "designer-1" }),
         rosterIdentity({ id: "reviewer", name: "Reviewer" }),
@@ -5583,8 +5877,8 @@ describe("Factory project tools", () => {
       ),
     });
     renderHome(true, "/projects/Payments?tool=team");
-    const panel = await screen.findByRole("tabpanel", { name: "Team" });
-    const members = await within(panel).findByRole("list", { name: "Team members" });
+    let panel = await screen.findByRole("tabpanel", { name: "Team" });
+    let members = await within(panel).findByRole("list", { name: "Team members" });
     // A page loaded with Team open leaves focus where it was.
     expect(within(panel).getByRole("heading", { name: "Team" })).not.toHaveFocus();
     expect(within(members).getAllByRole("listitem")).toHaveLength(3);
@@ -5592,26 +5886,130 @@ describe("Factory project tools", () => {
       "href",
       "/c/lead-1",
     );
-    expect(within(members).getByRole("link", { name: "Designer" })).toHaveAttribute(
-      "href",
-      "/c/designer-1",
-    );
+    // Team origin belongs to this opening only. Toggling Team's Lead closed while its
+    // rail trigger keeps focus must not redirect a later rail opening back to Team.
+    fireEvent.click(within(members).getByRole("link", { name: "Lead" }));
+    await screen.findByRole("complementary", { name: "Lead chat" });
+    const railLead = screen.getByRole("button", { name: "Lead chat" });
+    railLead.focus();
+    fireEvent.click(railLead);
+    await waitFor(() => expect(screen.queryByRole("complementary")).toBeNull());
+    expect(railLead).toHaveFocus();
+    fireEvent.click(railLead);
+    const leadComposer = await screen.findByRole("textbox", { name: "Message" });
+    fireEvent.keyDown(leadComposer, { key: "Escape" });
+    await waitFor(() => expect(railLead).toHaveFocus());
+
+    fireEvent.click(screen.getByRole("tab", { name: "Team" }));
+    panel = await screen.findByRole("tabpanel", { name: "Team" });
+    members = within(panel).getByRole("list", { name: "Team members" });
+    const designer = within(members).getByRole("link", { name: "Designer" });
+    expect(designer).toHaveAttribute("href", "/c/designer-1");
     expect(within(members).getByText("Reviewer").closest("li")).toHaveTextContent("No session");
     expect(within(members).queryByText("Archivist")).toBeNull();
+    // A plain click keeps the board in place and opens this member's session. The href remains
+    // the normal full-session target for modified clicks and browser link actions.
+    expect(fireEvent.click(designer, { ctrlKey: true })).toBe(true);
+    expect(screen.getByTestId("location")).toHaveTextContent("?tool=team");
+    expect(screen.queryByRole("complementary")).toBeNull();
+    designer.focus();
+    await user.keyboard("{Enter}");
+    const designerPanel = await screen.findByRole("complementary", { name: "Designer chat" });
+    expect(designerPanel).toHaveFocus();
+    expect(screen.getByTestId("factory-ticket-board")).toBeVisible();
+    expect(screen.getByTestId("project-session-panel")).toHaveTextContent("Designer");
+    expect(screen.getByTestId("location")).toHaveTextContent("?session=designer-1");
+    expect(screen.queryByRole("tabpanel", { name: "Team" })).toBeNull();
+    // Back restores the Team surface that opened the session.
+    fireEvent.click(
+      within(screen.getByTestId("history-controls")).getByRole("button", { name: "Back once" }),
+    );
+    panel = await screen.findByRole("tabpanel", { name: "Team" });
+    expect(screen.queryByRole("complementary", { name: "Designer chat" })).toBeNull();
+    expect(screen.getByTestId("location")).toHaveTextContent("?tool=team");
+    await waitFor(() => expect(within(panel).getByRole("heading", { name: "Team" })).toHaveFocus());
+    // Closing directly returns to the Team tab when there is no Team panel to focus.
+    members = within(panel).getByRole("list", { name: "Team members" });
+    fireEvent.click(within(members).getByRole("link", { name: "Designer" }));
+    const session = await screen.findByRole("complementary", { name: "Designer chat" });
+    fireEvent.click(within(session).getByRole("button", { name: "Close panel" }));
+    await waitFor(() =>
+      expect(screen.queryByRole("complementary", { name: "Designer chat" })).toBeNull(),
+    );
+    await waitFor(() => expect(screen.getByRole("tab", { name: "Team" })).toHaveFocus());
+    fireEvent.click(screen.getByRole("tab", { name: "Team" }));
+    panel = await screen.findByRole("tabpanel", { name: "Team" });
+    members = within(panel).getByRole("list", { name: "Team members" });
+    // A member with no session opens at that member in Rules → Agent teams.
+    fireEvent.click(within(members).getByRole("button", { name: /Reviewer/ }));
+    const reviewer = await screen.findByTestId("factory-team-editor");
+    expect(screen.getByRole("heading", { name: "Agent teams" })).toHaveFocus();
+    expect(await within(reviewer).findByRole("textbox", { name: "Name" })).toHaveValue("Reviewer");
+    expect(screen.getByTestId("location")).toHaveTextContent(
+      "tab=rules&rules_section=team&team_member=reviewer",
+    );
+    fireEvent.click(
+      within(screen.getByTestId("history-controls")).getByText("Back once", {
+        selector: "button",
+      }),
+    );
+    panel = await screen.findByRole("tabpanel", { name: "Team" });
     // Edit team sits in the panel's header, beside its title and close button.
     const editTeam = within(panel).getByRole("button", { name: "Edit team" });
     expect(within(panel).getByRole("heading", { name: "Team" }).parentElement).toContainElement(
       editTeam,
     );
     fireEvent.click(editTeam);
-    const lead = await screen.findByRole("dialog", { name: "Team" });
+    const lead = await screen.findByTestId("factory-team-editor");
     expect(await within(lead).findByRole("textbox", { name: "Charter" })).toBeInTheDocument();
-    fireEvent.keyDown(lead, { key: "Escape" });
-    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Team" })).toBeNull());
-    // A member with no session opens in the Team dialog, where it can be started.
-    fireEvent.click(within(members).getByRole("button", { name: /Reviewer/ }));
-    const reviewer = await screen.findByRole("dialog", { name: "Team" });
-    expect(await within(reviewer).findByRole("textbox", { name: "Name" })).toHaveValue("Reviewer");
+    expect(screen.getByTestId("location")).not.toHaveTextContent("team_member=");
+  });
+
+  it("reveals Agent teams when a phone ticket was behind the Team tool", async () => {
+    viewport.phone = true;
+    mockProjectFolderMenu();
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      betaAvailable: true,
+      override: serveRoster(),
+    });
+    try {
+      renderHome(true, `/projects/Payments?ticket=${TICKET_ID}&tool=team`, {
+        factoryAvailable: true,
+      });
+      const panel = await screen.findByRole("tabpanel", { name: "Team" });
+      fireEvent.click(within(panel).getByRole("button", { name: "Edit team" }));
+      expect(await screen.findByRole("heading", { name: "Agent teams" })).toBeVisible();
+      const location = screen.getByTestId("location");
+      expect(location).toHaveTextContent("tab=rules&rules_section=team");
+      expect(location).not.toHaveTextContent("ticket=");
+      expect(location).not.toHaveTextContent("tool=team");
+    } finally {
+      viewport.phone = false;
+    }
+  });
+
+  it("keeps keyboard focus on a Team session opened beside a ticket", async () => {
+    const user = userEvent.setup();
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: serveRoster(
+        rosterIdentity({ id: "designer", name: "Designer", active_session_id: "designer-1" }),
+      ),
+    });
+    renderHome(true, `/projects/Payments?ticket=${TICKET_ID}&tool=team`);
+    const team = await screen.findByRole("tabpanel", { name: "Team" });
+    const designer = await within(team).findByRole("link", { name: "Designer" });
+    await within(screen.getByTestId("factory-ticket-board")).findByRole("link", {
+      name: /Fix the login redirect/,
+    });
+
+    designer.focus();
+    await user.keyboard("{Enter}");
+
+    expect(await screen.findByRole("complementary", { name: "Designer chat" })).toHaveFocus();
   });
 
   /** The roster with *initial* as the ordered reviewers (none for an older server), and writes. */
@@ -5636,21 +6034,29 @@ describe("Factory project tools", () => {
     };
   }
 
-  /** Chooses the Reviewer in the Team dialog *dialog*, then closes it. */
+  /** Chooses the Reviewer in Agent teams, then returns to the Team panel. */
   async function chooseReviewer(dialog: HTMLElement, written: () => string[] | undefined) {
-    fireEvent.change(within(dialog).getByRole("combobox", { name: "Add reviewer" }), {
-      target: { value: "reviewer" },
+    fireEvent.pointerDown(within(dialog).getByRole("combobox", { name: "Add reviewer" }), {
+      button: 0,
+      pointerType: "mouse",
     });
+    fireEvent.click(await screen.findByRole("option", { name: "Reviewer" }));
     await waitFor(() => expect(written()).toEqual(["reviewer"]));
-    fireEvent.keyDown(dialog, { key: "Escape" });
-    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Team" })).toBeNull());
+    fireEvent.click(
+      within(screen.getByTestId("history-controls")).getByText("Back once", {
+        selector: "button",
+      }),
+    );
+    await waitFor(() => expect(screen.queryByTestId("factory-team-editor")).toBeNull());
   }
 
+  // Choosing through the standard menu must clear the board’s missing-reviewer warning.
   it("marks Team while review has no reviewer, points to choosing one, and clears once chosen", async () => {
     const reviewers = serveReviewers([]);
     serve({
       owned: true,
       level: LEVEL_EDIT,
+      betaAvailable: true,
       extraSettings: () => ({ review_stage: "open" }),
       override: reviewers.override,
     });
@@ -5665,15 +6071,16 @@ describe("Factory project tools", () => {
       "No reviewer set. Reviews won’t be handed off until you pick a reviewer.",
     );
     fireEvent.click(within(setup).getByRole("button", { name: "Choose reviewer" }));
-    // The Team dialog opens on Routing, at the reviewer picker.
-    const dialog = await screen.findByRole("dialog", { name: "Team" });
+    // Agent teams opens on Routing, at the reviewer picker.
+    const dialog = await screen.findByTestId("factory-team-editor");
     await waitFor(() =>
       expect(within(dialog).getByRole("combobox", { name: "Add reviewer" })).toHaveFocus(),
     );
     await chooseReviewer(dialog, reviewers.written);
     expect(await within(rail).findByRole("tab", { name: "Team" })).toBeInTheDocument();
     expect(within(rail).queryByTestId("attention-dot")).toBeNull();
-    expect(within(panel).queryByRole("region", { name: "Needs attention" })).toBeNull();
+    const returnedPanel = await screen.findByRole("tabpanel", { name: "Team" });
+    expect(within(returnedPanel).queryByRole("region", { name: "Needs attention" })).toBeNull();
   });
 
   it.each([
@@ -5710,10 +6117,9 @@ describe("Factory project tools", () => {
     renderHome(true);
     const rail = await screen.findByRole("tablist", { name: "Project tools" });
     await screen.findByTestId("factory-ticket-board");
-    // Lead discovery reads roles once; an owned review project also reads them for the mark.
-    const reads = 1 + (owned && stage !== null ? 1 : 0);
+    // Lead discovery and reviewer setup share one current roster read.
     await waitFor(() =>
-      expect(recorded.filter(({ path }) => path.includes("/identities"))).toHaveLength(reads),
+      expect(recorded.filter(({ path }) => path.includes("/identities"))).toHaveLength(1),
     );
     fireEvent.click(within(rail).getByRole("tab", { name: /^Team/ }));
     const panel = await screen.findByRole("tabpanel", { name: "Team" });
@@ -5730,6 +6136,7 @@ describe("Factory project tools", () => {
     serve({
       owned: true,
       level: LEVEL_EDIT,
+      betaAvailable: true,
       extraSettings: () => ({ review_stage: "open" }),
       override: reviewers.override,
     });
@@ -5745,7 +6152,7 @@ describe("Factory project tools", () => {
     fireEvent.click(team);
     const panel = await screen.findByRole("tabpanel", { name: "Team" });
     fireEvent.click(await within(panel).findByRole("button", { name: "Choose reviewer" }));
-    await chooseReviewer(await screen.findByRole("dialog", { name: "Team" }), reviewers.written);
+    await chooseReviewer(await screen.findByTestId("factory-team-editor"), reviewers.written);
     const cleared = await screen.findByRole("button", { name: "Project actions for Payments" });
     expect(within(cleared).queryByTestId("attention-dot")).toBeNull();
     fireEvent.pointerDown(cleared, { button: 0 });
@@ -5753,7 +6160,7 @@ describe("Factory project tools", () => {
     expect(within(item).queryByTestId("attention-dot")).toBeNull();
   });
 
-  it("opens the Team dialog from Rules' Edit team and routing, with no Team button in the header", async () => {
+  it("opens Agent teams from Rules' Edit team and routing, with no Team button in the header", async () => {
     serve({
       owned: true,
       level: LEVEL_MANAGE,
@@ -5769,7 +6176,9 @@ describe("Factory project tools", () => {
       }),
     );
     fireEvent.click(await within(rules).findByRole("button", { name: "Edit team and routing" }));
-    expect(await screen.findByRole("dialog", { name: "Team" })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "Agent teams" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Routing" })).toBeInTheDocument();
+    expect(screen.getByTestId("location")).toHaveTextContent("rules_section=team");
   });
 
   it("doesn't read or mark a ticket's activity while a phone's tool covers it", async () => {
@@ -6507,59 +6916,150 @@ describe("Factory board groups", () => {
     }
   });
 
-  it("loads owner candidates on demand, retries pages and replaces or clears one exact owner", async () => {
+  async function renderOwnerCandidates(paginate = false) {
     identity.owner = "owner@example.com";
     const firstOwner = "sam@example.test";
     const secondOwner = "sam@example.org";
-    let fail = true;
+    const rows = [
+      { ...ticket({ title: "First owner's ticket" }), owner_id: firstOwner },
+      {
+        ...ticket({ id: NEW_TICKET_ID, title: "Second owner's ticket" }),
+        owner_id: secondOwner,
+      },
+    ];
     let release!: (reply: Reply) => void;
     const held = new Promise<Reply>((resolve) => {
       release = resolve;
     });
-    let groups = ["owner"];
-    let ownerHandoffs = true;
-    let permission = LEVEL_MANAGE;
+    const state = {
+      fail: true,
+      groups: ["owner"],
+      ownerHandoffs: true,
+      permission: LEVEL_MANAGE,
+      ownerEcho: "valid" as "valid" | "missing" | "different",
+    };
     const recorded = serve({
       owned: true,
       level: LEVEL_MANAGE,
       extraSettings: () => ({
         ticket_filters: true,
-        ticket_owner_handoffs: ownerHandoffs,
-        permission_level: permission,
-        ticket_filter_groups: groups,
+        ticket_owner_handoffs: state.ownerHandoffs,
+        permission_level: state.permission,
+        ticket_filter_groups: state.groups,
         ticket_action_filters: { needs: ["you", "input"], unknown_counts: true },
       }),
       override: (_method, path, _body, url) => {
+        const owners = url.searchParams.getAll("owner");
+        const applied = state.ownerEcho === "valid" ? owners : owners.slice(-1);
+        const filtered = rows.filter((row) => !applied.length || applied.includes(row.owner_id));
+        const echo =
+          owners.length > 1 && state.ownerEcho !== "missing"
+            ? { applied_owners: state.ownerEcho === "valid" ? owners : ["other@example.test"] }
+            : {};
+        if (path.endsWith("/tickets/summary"))
+          return [
+            200,
+            {
+              ...echo,
+              stages: [{ id: "open", name: "Open", count: filtered.length, more: false }],
+            },
+          ];
+        if (path.endsWith("/tickets"))
+          return [
+            200,
+            {
+              ...echo,
+              data: url.searchParams.get("stage_id") === "open" ? filtered : [],
+              next_cursor: null,
+            },
+          ];
         if (!path.endsWith("/tickets/owner-candidates")) return undefined;
-        if (!url.searchParams.has("after")) return held;
-        return fail
+        if (!url.searchParams.has("after"))
+          return paginate
+            ? held
+            : [
+                200,
+                { data: [{ user_id: firstOwner }, { user_id: secondOwner }], next_cursor: null },
+              ];
+        return state.fail
           ? [503, { error: { message: "People unavailable" } }]
           : [200, { data: [{ user_id: firstOwner }, { user_id: secondOwner }], next_cursor: null }];
       },
     });
     const client = renderHome(true);
+    const controls = within(await screen.findByRole("region", { name: "Board controls" }));
+    const board = () => within(screen.getByRole("region", { name: "Payments ticket board" }));
+    const menu = () => within(screen.getAllByRole("menu").at(-1)!);
+    const toggleOwner = async (option: string) => {
+      fireEvent.keyDown(await controls.findByRole("button", { name: /^Filter tickets/ }), {
+        key: "ArrowDown",
+      });
+      fireEvent.click(await menu().findByRole("menuitem", { name: /^Owner/ }));
+      fireEvent.click(await menu().findByRole("menuitemcheckbox", { name: option }));
+      fireEvent.keyDown(screen.getAllByRole("menu").at(-1)!, { key: "Escape" });
+      await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+    };
     const candidates = () => recorded.filter(({ path }) => path.includes("/owner-candidates"));
-    await screen.findByRole("link", { name: /Fix the login redirect/ });
+    const refreshOwners = (since: number) =>
+      recorded
+        .slice(since)
+        .filter(({ path }) => /\/tickets(?:\?|\/summary)/.test(path))
+        .map(({ path }) => new URL(path, "http://localhost").searchParams.getAll("owner"));
+    return {
+      state,
+      firstOwner,
+      secondOwner,
+      client,
+      controls,
+      board,
+      menu,
+      toggleOwner,
+      candidates,
+      recorded,
+      refreshOwners,
+      release,
+    };
+  }
+
+  it("loads owner candidates on demand, retries pages and combines exact owners", async () => {
+    const {
+      state,
+      firstOwner,
+      secondOwner,
+      client,
+      controls,
+      board,
+      menu,
+      candidates,
+      recorded,
+      refreshOwners,
+      release,
+    } = await renderOwnerCandidates(true);
+    await board().findByRole("link", { name: /First owner's ticket/ });
     expect(candidates()).toHaveLength(0);
-    fireEvent.keyDown(screen.getByRole("button", { name: "Filter tickets" }), { key: "ArrowDown" });
-    fireEvent.click(await screen.findByRole("menuitem", { name: "Owner" }));
-    expect(await screen.findByText("Loading owners…")).toHaveAttribute("role", "status");
+    fireEvent.keyDown(controls.getByRole("button", { name: "Filter tickets" }), {
+      key: "ArrowDown",
+    });
+    fireEvent.click(await menu().findByRole("menuitem", { name: "Owner" }));
+    expect(await menu().findByText("Loading owners…")).toHaveAttribute("role", "status");
     await act(async () =>
       release([200, { data: [{ user_id: firstOwner }], next_cursor: "next/+" }]),
     );
-    const firstOption = await screen.findByRole("menuitemcheckbox", { name: `Sam ${firstOwner}` });
+    const firstOption = await menu().findByRole("menuitemcheckbox", { name: `Sam ${firstOwner}` });
     expect(within(firstOption).getByText("Sam")).toBeInTheDocument();
     expect(within(firstOption).queryByText(firstOwner)).toBeNull();
-    fireEvent.click(await screen.findByRole("menuitem", { name: "More owners" }));
-    expect(await screen.findByRole("alert")).toHaveTextContent("People unavailable");
-    expect(screen.getAllByRole("menuitemcheckbox", { name: `Sam ${firstOwner}` })).toHaveLength(1);
-    fail = false;
-    fireEvent.click(screen.getByRole("menuitem", { name: "Retry owners" }));
-    const secondOption = await screen.findByRole("menuitemcheckbox", {
+    fireEvent.click(await menu().findByRole("menuitem", { name: "More owners" }));
+    expect(await menu().findByRole("alert")).toHaveTextContent("People unavailable");
+    expect(menu().getAllByRole("menuitemcheckbox", { name: `Sam ${firstOwner}` })).toHaveLength(1);
+    state.fail = false;
+    fireEvent.click(menu().getByRole("menuitem", { name: "Retry owners" }));
+    const secondOption = await menu().findByRole("menuitemcheckbox", {
       name: `Sam ${secondOwner}`,
     });
     const ownerOrder = () =>
-      screen.getAllByRole("menuitemcheckbox").map((option) => option.getAttribute("aria-label"));
+      menu()
+        .getAllByRole("menuitemcheckbox")
+        .map((option) => option.getAttribute("aria-label"));
     const order = ownerOrder();
     await act(async () => {
       await client.invalidateQueries({ queryKey: ["factory", PROJECT_ID] });
@@ -6567,76 +7067,171 @@ describe("Factory board groups", () => {
     expect(candidates()).toHaveLength(3);
     fireEvent.click(secondOption);
     expect(ownerOrder()).toEqual(order);
-    expect(screen.getByRole("menuitemcheckbox", { name: `Sam ${firstOwner}` })).toHaveAttribute(
+    expect(menu().getByRole("menuitemcheckbox", { name: `Sam ${firstOwner}` })).toHaveAttribute(
       "aria-checked",
       "false",
     );
-    fireEvent.click(screen.getByRole("menuitemcheckbox", { name: "Yours" }));
-    expect(screen.getByRole("menuitemcheckbox", { name: `Sam ${secondOwner}` })).toHaveAttribute(
+    fireEvent.click(menu().getByRole("menuitemcheckbox", { name: "Yours" }));
+    expect(menu().getByRole("menuitemcheckbox", { name: `Sam ${secondOwner}` })).toHaveAttribute(
       "aria-checked",
-      "false",
+      "true",
     );
+    fireEvent.click(menu().getByRole("menuitemcheckbox", { name: `Sam ${firstOwner}` }));
+    fireEvent.click(menu().getByRole("menuitemcheckbox", { name: "Yours" }));
     fireEvent.keyDown(screen.getAllByRole("menu").at(-1)!, { key: "Escape" });
     await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
-    expect(screen.getByRole("button", { name: "Filter tickets, 1 applied" })).toBeInTheDocument();
-    await toggleFilter("Owner", "Yours");
-    expect(screen.getByRole("button", { name: "Filter tickets" })).toBeInTheDocument();
-    await toggleFilter("Owner", `Sam ${firstOwner}`);
-    expect(candidates()).toHaveLength(3);
+    expect(controls.getByRole("button", { name: "Filter tickets, 2 applied" })).toBeInTheDocument();
+    await board().findByRole("link", { name: /First owner's ticket/ });
+    await board().findByRole("link", { name: /Second owner's ticket/ });
+    expect(board().getByRole("heading", { name: "Open2" })).toBeInTheDocument();
+    const filteredRefresh = recorded.length;
+    await act(async () => {
+      await client.refetchQueries({ queryKey: factoryKeys.board(PROJECT_ID), type: "active" });
+    });
+    expect(refreshOwners(filteredRefresh).length).toBeGreaterThan(0);
+    for (const owners of refreshOwners(filteredRefresh)) {
+      expect(owners).toEqual([firstOwner, secondOwner].sort());
+    }
     expect(candidates()[1].path).toContain("after=next%2F%2B");
-    fireEvent.keyDown(screen.getByRole("button", { name: /^Filter tickets/ }), {
+  });
+
+  it("falls back to one owner when multi-owner replies are unsupported, then clears filters", async () => {
+    const {
+      state,
+      firstOwner,
+      secondOwner,
+      client,
+      controls,
+      board,
+      menu,
+      toggleOwner,
+      candidates,
+      recorded,
+      refreshOwners,
+    } = await renderOwnerCandidates();
+    await board().findByRole("link", { name: /First owner's ticket/ });
+    fireEvent.keyDown(controls.getByRole("button", { name: "Filter tickets" }), {
       key: "ArrowDown",
     });
-    fireEvent.click(await screen.findByRole("menuitem", { name: "Clear filters" }));
+    fireEvent.click(await menu().findByRole("menuitem", { name: "Owner" }));
+    fireEvent.click(await menu().findByRole("menuitemcheckbox", { name: `Sam ${secondOwner}` }));
+    fireEvent.click(menu().getByRole("menuitemcheckbox", { name: `Sam ${firstOwner}` }));
+    fireEvent.keyDown(screen.getAllByRole("menu").at(-1)!, { key: "Escape" });
     await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
-    expect(screen.getByRole("button", { name: "Filter tickets" })).toBeInTheDocument();
-    await toggleFilter("Owner", `Sam ${firstOwner}`);
-    groups = [];
+    await act(async () => {
+      await client.refetchQueries({ queryKey: factoryKeys.board(PROJECT_ID), type: "active" });
+    });
+    const assertUnsupportedOwner = async (mode: "missing" | "different") => {
+      state.ownerEcho = mode;
+      await act(async () => {
+        await client.refetchQueries({ queryKey: factoryKeys.board(PROJECT_ID), type: "active" });
+      });
+      expect(
+        await controls.findByText(
+          "This server can filter by one owner at a time. Kept the first selected owner.",
+        ),
+      ).toHaveAttribute("role", "status");
+      expect(
+        controls.getByRole("button", { name: "Filter tickets, 1 applied" }),
+      ).toBeInTheDocument();
+      await board().findByRole("link", { name: /Second owner's ticket/ });
+      expect(board().queryByRole("link", { name: /First owner's ticket/ })).toBeNull();
+      expect(board().getByRole("heading", { name: "Open1" })).toBeInTheDocument();
+      state.ownerEcho = "valid";
+      await toggleOwner(`Sam ${firstOwner}`);
+      await board().findByRole("link", { name: /First owner's ticket/ });
+      expect(
+        controls.getByRole("button", { name: "Filter tickets, 2 applied" }),
+      ).toBeInTheDocument();
+    };
+    await assertUnsupportedOwner("missing");
+    await assertUnsupportedOwner("different");
+    expect(candidates()).toHaveLength(1);
+    fireEvent.keyDown(controls.getByRole("button", { name: /^Filter tickets/ }), {
+      key: "ArrowDown",
+    });
+    fireEvent.click(await menu().findByRole("menuitem", { name: "Clear filters" }));
+    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+    expect(controls.getByRole("button", { name: "Filter tickets" })).toBeInTheDocument();
+    const clearedRefresh = recorded.length;
+    await act(async () => {
+      await client.refetchQueries({ queryKey: factoryKeys.board(PROJECT_ID), type: "active" });
+    });
+    expect(refreshOwners(clearedRefresh).length).toBeGreaterThan(0);
+    expect(refreshOwners(clearedRefresh).every((owners) => owners.length === 0)).toBe(true);
+  });
+
+  it("keeps Yours when a multi-owner reply rejects No owner", async () => {
+    const { state, client, controls, toggleOwner, recorded, refreshOwners } =
+      await renderOwnerCandidates();
+    await toggleOwner("Yours");
+    state.ownerEcho = "missing";
+    await toggleOwner("No owner");
+    await controls.findByText(
+      "This server can filter by one owner at a time. Kept the first selected owner.",
+    );
+    const fallbackRefresh = recorded.length;
+    await act(async () => {
+      await client.refetchQueries({ queryKey: factoryKeys.board(PROJECT_ID), type: "active" });
+    });
+    expect(refreshOwners(fallbackRefresh).length).toBeGreaterThan(0);
+    expect(refreshOwners(fallbackRefresh).every((owners) => owners.join() === identity.owner)).toBe(
+      true,
+    );
+    state.ownerEcho = "valid";
+    await toggleOwner("Yours");
+  });
+
+  it("clears exact owners when grouping, permission or handoff support changes", async () => {
+    const { state, firstOwner, client, controls, menu, toggleOwner, candidates, recorded } =
+      await renderOwnerCandidates();
+    await toggleOwner(`Sam ${firstOwner}`);
+    state.groups = [];
     await act(async () => {
       await client.invalidateQueries({ queryKey: factoryKeys.settings(PROJECT_ID) });
     });
-    expect(await screen.findByRole("button", { name: "Filter tickets" })).toBeInTheDocument();
+    expect(await controls.findByRole("button", { name: "Filter tickets" })).toBeInTheDocument();
     const before = recorded.length;
-    groups = ["owner"];
+    state.groups = ["owner"];
     await act(async () => {
       await client.invalidateQueries({ queryKey: factoryKeys.settings(PROJECT_ID) });
     });
-    await screen.findByRole("button", { name: "Group tickets into lanes" });
+    await controls.findByRole("button", { name: "Group tickets into lanes" });
     expect(recorded.slice(before).some(({ path }) => /[?&]owner=/.test(path))).toBe(false);
-    expect(candidates()).toHaveLength(3);
-    await toggleFilter("Owner", `Sam ${firstOwner}`);
-    permission = LEVEL_READ;
+    expect(candidates()).toHaveLength(1);
+    await toggleOwner(`Sam ${firstOwner}`);
+    state.permission = LEVEL_READ;
     await act(async () => {
       await client.invalidateQueries({ queryKey: factoryKeys.settings(PROJECT_ID) });
     });
-    fireEvent.keyDown(await screen.findByRole("button", { name: "Filter tickets" }), {
+    fireEvent.keyDown(await controls.findByRole("button", { name: "Filter tickets" }), {
       key: "ArrowDown",
     });
-    fireEvent.click(await screen.findByRole("menuitem", { name: "Owner" }));
-    expect(screen.queryByRole("menuitemcheckbox", { name: `Sam ${firstOwner}` })).toBeNull();
-    expect(screen.getByRole("menuitemcheckbox", { name: "Yours" })).toBeInTheDocument();
+    fireEvent.click(await menu().findByRole("menuitem", { name: "Owner" }));
+    expect(menu().queryByRole("menuitemcheckbox", { name: `Sam ${firstOwner}` })).toBeNull();
+    expect(menu().getByRole("menuitemcheckbox", { name: "Yours" })).toBeInTheDocument();
     expect(
-      screen.getByText("Other owners are unavailable for this account or server."),
+      menu().getByText("Other owners are unavailable for this account or server."),
     ).toBeInTheDocument();
     fireEvent.keyDown(screen.getAllByRole("menu").at(-1)!, { key: "Escape" });
     await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
-    permission = LEVEL_MANAGE;
-    ownerHandoffs = false;
+    state.permission = LEVEL_MANAGE;
+    state.ownerHandoffs = false;
     await act(async () => {
       await client.invalidateQueries({ queryKey: factoryKeys.settings(PROJECT_ID) });
     });
-    fireEvent.keyDown(screen.getByRole("button", { name: "Filter tickets" }), {
+    fireEvent.keyDown(controls.getByRole("button", { name: "Filter tickets" }), {
       key: "ArrowDown",
     });
-    fireEvent.click(await screen.findByRole("menuitem", { name: "Owner" }));
-    expect(screen.queryByRole("menuitemcheckbox", { name: `Sam ${firstOwner}` })).toBeNull();
+    fireEvent.click(await menu().findByRole("menuitem", { name: "Owner" }));
+    expect(menu().queryByRole("menuitemcheckbox", { name: `Sam ${firstOwner}` })).toBeNull();
     expect(
-      screen.getByText("Other owners are unavailable for this account or server."),
+      menu().getByText("Other owners are unavailable for this account or server."),
     ).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("menuitemcheckbox", { name: "Yours" }));
+    fireEvent.click(menu().getByRole("menuitemcheckbox", { name: "Yours" }));
     fireEvent.keyDown(screen.getAllByRole("menu").at(-1)!, { key: "Escape" });
     await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
-    expect(candidates()).toHaveLength(3);
+    expect(candidates()).toHaveLength(1);
   });
 
   it("groups by the server's owner lanes and filters each cell by its exact owner and stage", async () => {
@@ -9427,7 +10022,7 @@ describe("Factory ticket inline media", () => {
       let textbox = await within(panel).findByRole("textbox", { name: label });
       fireEvent.change(textbox, { target: { value: "Keep this context" } });
       const editor = textbox.closest("form")!;
-      const input = within(editor).getByLabelText("Attach images or videos");
+      const input = within(editor).getByLabelText("Attach images, videos or text files");
       const clip = new File(["clip"], "clip.mp4", { type: "video/mp4" });
       if (surface === "create") fireEvent.change(input, { target: { files: [clip] } });
       else if (surface === "description")
@@ -9532,7 +10127,7 @@ describe("Factory ticket inline media", () => {
       await act(async () => {});
       expect(metadataReads()).toHaveLength(beforeTyping);
       const form = textbox.closest("form")!;
-      const attachInput = within(form).getByLabelText("Attach images or videos");
+      const attachInput = within(form).getByLabelText("Attach images, videos or text files");
       fireEvent.change(attachInput, {
         target: {
           files: [
@@ -10507,11 +11102,9 @@ describe("Rules contents", () => {
     const projectViews = within(navigation);
     const projectHeader = within(navigation.parentElement!);
     const ticketPanel = () => within(screen.getByTestId("factory-ticket-panel"));
-    // Lead discovery reads identities for everyone; the owner also reads reviewer setup.
+    // Lead discovery and reviewer setup share one current roster read.
     await waitFor(() =>
-      expect(recorded.filter(({ path }) => path.includes("/identities"))).toHaveLength(
-        owner ? 2 : 1,
-      ),
+      expect(recorded.filter(({ path }) => path.includes("/identities"))).toHaveLength(1),
     );
     expect(recorded.filter(({ path }) => path.includes("/shares"))).toEqual([]);
     if (manager && editing) {
@@ -10725,14 +11318,13 @@ describe("Rules contents", () => {
       expect(within(rules).queryByText(mandate)).toBeNull();
       expect(within(rules).queryByText("Synthetic helper")).toBeNull();
       if (manager) expect(within(rules).queryByText(/second@example.test/)).toBeNull();
-      if (!manager) {
-        fireEvent.keyDown(await screen.findByRole("dialog", { name: "Team" }), { key: "Escape" });
-        await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-      }
       const count = recorded.length;
+      select("Agent teams");
+      expect(await within(rules).findByText(/Rules are unavailable/)).toBeVisible();
+      expect(within(rules).queryByText("Synthetic helper")).toBeNull();
       select("Advanced");
       select("Mandate");
-      expect(recorded.length).toBe(count);
+      expect(recorded.slice(count)).toEqual([]);
     } else if ("sharesDenial" in row) {
       sharesRefused = true;
       await act(() => client.invalidateQueries({ queryKey: factorySharesKey(PROJECT_ID) }));

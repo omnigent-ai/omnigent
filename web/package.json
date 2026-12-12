@@ -20,6 +20,7 @@
     "test:coverage": "vitest run --coverage",
     "build:overlay": "vite build --config vite.update-overlay.config.ts",
     "build:server-selector-v2": "vite build --config vite.server-selector-v2.config.ts",
+    "build:browser-react-desktop": "vite build --config vite.browser-react-desktop.config.ts",
     "dev:server-selector-v2": "vite --config vite.server-selector-v2.config.ts"
   },
   "dependencies": {
@@ -147,6 +148,7 @@
     "@vitest/coverage-v8": "catalog:",
     "ai": "^6.0.304",
     "ai-elements": "^1.9.0",
+    "bippy": "0.7.3",
     "fake-indexeddb": "^6.2.5",
     "jsdom": "^29.1.1",
     "lightningcss": "^1.29.1",

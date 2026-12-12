@@ -51,7 +51,7 @@ def _caller(
     return FactoryCaller(person, project, level, session)
 
 
-def _working_as(db_uri: str, project: str, identity: str) -> str:
+def _working_as(db_uri: str, project: str, identity: str, *, active: bool = True) -> str:
     agent = uuid.uuid4().hex
     SqlAlchemyAgentStore(db_uri).create(
         agent_id=agent, name=f"Checker {agent[:8]}", bundle_location=agent
@@ -62,7 +62,10 @@ def _working_as(db_uri: str, project: str, identity: str) -> str:
         project_id=project,
         labels={PROJECT_IDENTITY_LABEL_KEY: identity},
     )
-    assert SqlAlchemyProjectIdentityStore(db_uri).set_active_session(project, identity, session.id)
+    if active:
+        assert SqlAlchemyProjectIdentityStore(db_uri).set_active_session(
+            project, identity, session.id
+        )
     return session.id
 
 
@@ -218,7 +221,10 @@ def test_concurrent_sign_offs(board: tuple[FactoryRuntime, str]) -> None:
     assert sum("sign_off" in event["payload"] for event in events) == 1
 
 
-def test_reviewer_handover_journey(board: tuple[FactoryRuntime, str], db_uri: str) -> None:
+@pytest.mark.parametrize("reviewer_author", [OWNER, MANAGER, EDITOR])
+def test_reviewer_handover_journey(
+    board: tuple[FactoryRuntime, str], db_uri: str, reviewer_author: str
+) -> None:
     """Persisted role selection, session rollover and deletion must agree across stores."""
     factory, project = board
     first, second = [
@@ -232,7 +238,7 @@ def test_reviewer_handover_journey(board: tuple[FactoryRuntime, str], db_uri: st
     def approve(session: str, sha: str) -> None:
         tickets.update_ticket(
             factory,
-            _caller(board, OWNER, session),
+            _caller(board, reviewer_author, session),
             ticket,
             add_labels=[{"key": "approved", "value": sha}],
         )
@@ -251,6 +257,155 @@ def test_reviewer_handover_journey(board: tuple[FactoryRuntime, str], db_uri: st
     listed = identities.list_identities(factory, _caller(board, OWNER), after=None, limit=50)
     assert listed["reviewer_identity_ids"] == [second]
     approve(sessions[1], "e" * 40)
+
+
+@pytest.mark.parametrize("operation", ["create", "update"])
+def test_reviewer_approval_locks_its_active_session_binding(
+    board: tuple[FactoryRuntime, str],
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    operation: str,
+) -> None:
+    """A reviewer rollover serializes with approval instead of racing its binding check."""
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    factory, project = board
+    reviewer = identities.create_identity(factory, _caller(board, OWNER), name="Reviewer")["id"]
+    identities.set_reviewer(factory, _caller(board, OWNER), reviewer)
+    ticket = tickets.create_ticket(factory, _caller(board, EDITOR), title="Review")["id"]
+    previous = _working_as(db_uri, project, reviewer)
+    replacement = _working_as(db_uri, project, reviewer, active=False)
+    locked, release, rollover_started, rollover_finished = (Event() for _ in range(4))
+    get_identity = factory.identities.get_identity
+
+    def hold_locked_binding(
+        project_id: str,
+        identity_id: str,
+        *,
+        session=None,
+        lock: bool = False,
+    ):
+        current = get_identity(project_id, identity_id, session=session, lock=lock)
+        if session is not None and lock:
+            locked.set()
+            assert release.wait(5)
+        return current
+
+    monkeypatch.setattr(factory.identities, "get_identity", hold_locked_binding)
+
+    def approve(sha: str = "a" * 40) -> str:
+        caller = _caller(board, MANAGER, previous)
+        labels = [{"key": "approved", "value": sha}]
+        if operation == "create":
+            return tickets.create_ticket(factory, caller, title="Reviewed", labels=labels)["id"]
+        return tickets.update_ticket(factory, caller, ticket, add_labels=labels)["id"]
+
+    def rollover() -> bool:
+        rollover_started.set()
+        try:
+            return factory.identities.set_active_session(
+                project, reviewer, replacement, expected=previous
+            )
+        finally:
+            rollover_finished.set()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        approved = pool.submit(approve)
+        assert locked.wait(5)
+        moved = pool.submit(rollover)
+        assert rollover_started.wait(5)
+        assert not rollover_finished.wait(0.1)
+        release.set()
+        approved_ticket = approved.result(timeout=5)
+        assert moved.result(timeout=5)
+
+    stored = factory.tickets.get_ticket(project, approved_ticket)
+    assert stored is not None and {"key": "approved", "value": "a" * 40} in stored.labels
+    with pytest.raises(OmnigentError, match="Only the project owner or its reviewer"):
+        approve("b" * 40)
+
+
+@pytest.mark.parametrize("operation", ["create", "update"])
+@pytest.mark.parametrize("change", ["unconfigure", "revoke", "rollover"])
+def test_reviewer_approval_rechecks_authority_before_write(
+    board: tuple[FactoryRuntime, str],
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+    operation: str,
+) -> None:
+    """A label checked before a write cannot retain a revoked Reviewer binding."""
+    factory, project = board
+    owner = _caller(board, OWNER)
+    reviewer = identities.create_identity(factory, owner, name="Reviewer")["id"]
+    identities.set_reviewer(factory, owner, reviewer)
+    previous = _working_as(db_uri, project, reviewer)
+    caller = _caller(board, MANAGER, previous)
+    ticket = (
+        tickets.create_ticket(factory, owner, title="Review")["id"]
+        if operation == "update"
+        else None
+    )
+    before = factory.tickets.list_tickets(project).items
+    events = factory.tickets.list_events(project, ticket).items if ticket else []
+    method = "create_ticket" if operation == "create" else "edit_ticket"
+    write = getattr(factory.tickets, method)
+
+    def change_before_write(*args, **kwargs):
+        if change == "unconfigure":
+            identities.set_reviewer(factory, owner, [])
+        elif change == "revoke":
+            factory.identities.set_active_session(project, reviewer, None)
+        else:
+            _working_as(db_uri, project, reviewer)
+        return write(*args, **kwargs)
+
+    monkeypatch.setattr(factory.tickets, method, change_before_write)
+    refusal = "Only the project owner or its reviewer"
+    with pytest.raises(OmnigentError, match=refusal):
+        labels = [{"key": "approved", "value": "a" * 40}]
+        if ticket:
+            tickets.update_ticket(factory, caller, ticket, add_labels=labels)
+        else:
+            tickets.create_ticket(factory, caller, title="Reviewed", labels=labels)
+    assert factory.tickets.list_tickets(project).items == before
+    if ticket:
+        assert factory.tickets.list_events(project, ticket).items == events
+
+
+def test_reviewer_approval_retains_the_manager_authors_level_cap(
+    board: tuple[FactoryRuntime, str], db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The locked access refresh never restores authority removed by the turn cap."""
+    from dataclasses import replace
+
+    factory, project = board
+    reviewer = identities.create_identity(factory, _caller(board, OWNER), name="Reviewer")["id"]
+    identities.set_reviewer(factory, _caller(board, OWNER), reviewer)
+    session = _working_as(db_uri, project, reviewer)
+    ticket = tickets.create_ticket(factory, _caller(board, EDITOR), title="Review")["id"]
+    caller = replace(_caller(board, MANAGER, session), level=LEVEL_EDIT, level_cap=LEVEL_EDIT)
+    observed: list[tuple[int, int | None]] = []
+    given_sign_offs = tickets.given_sign_offs
+
+    def capture_effective_level(current: FactoryCaller, *args, **kwargs):
+        observed.append((current.level, current.level_cap))
+        return given_sign_offs(current, *args, **kwargs)
+
+    monkeypatch.setattr(tickets, "given_sign_offs", capture_effective_level)
+    before = factory.tickets.get_ticket(project, ticket)
+    events = factory.tickets.list_events(project, ticket).items
+    with pytest.raises(OmnigentError, match="Only the project owner or its reviewer"):
+        tickets.update_ticket(
+            factory,
+            caller,
+            ticket,
+            add_labels=[{"key": "approved", "value": "a" * 40}],
+        )
+    assert observed == [(LEVEL_EDIT, LEVEL_EDIT)]
+    assert factory.tickets.get_ticket(project, ticket) == before
+    assert factory.tickets.list_events(project, ticket).items == events
 
 
 def test_routed_ask_journey(board: tuple[FactoryRuntime, str]) -> None:

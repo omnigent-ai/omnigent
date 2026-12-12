@@ -63,6 +63,11 @@ service WorkspaceService {
   // Streams a file's content at a commit, as ReadFile streams a working file.
   rpc ReadBaseFile(ReadBaseFileRequest) returns (stream ReadBaseFileResponse);
 
+  // Streams the patch between two commits of a comparison, one file at a time, in
+  // pages: the files ListWorkingCopyChanges lists for them, beneath the same folder.
+  // A working-copy comparison's head is its snapshot commit.
+  rpc ReadComparisonPatch(ReadComparisonPatchRequest) returns (stream ReadComparisonPatchResponse);
+
   // Captures the working copy as a snapshot, or joins the capture already
   // running, and streams its state until it finishes. Closing the stream never
   // stops the capture, which other callers and the host's own refresh share.
@@ -969,6 +974,60 @@ message ReadBaseFileResponse {
 
   // The next part of the content. Concatenate every message's `data`.
   bytes data = 2;
+}
+
+// The patch between `base` and `head`, as `git diff` writes it, for the files a
+// listing of those two commits names beneath the folder. INVALID_ARGUMENT for a
+// malformed name, path or cursor; NOT_FOUND when the clone lacks either commit;
+// FAILED_PRECONDITION when a snapshot head is no longer kept, so the client lists
+// the comparison again.
+message ReadComparisonPatchRequest {
+  // As ReadBaseFileRequest's `repository`. Paths are relative to that folder.
+  string repository = 1;
+
+  // Full commit names, e.g. a WorkingCopyBase's `base`, and its `snapshot.commit`
+  // or committed `head`.
+  string base = 2;
+  string head = 3;
+
+  // Only these of the comparison's files, at most 1,000; empty for all of them.
+  repeated string paths = 4;
+
+  // A page's `next_start_after`: the files after it.
+  string start_after = 5;
+
+  // Ignore whitespace when comparing lines, as `git diff -w`.
+  bool ignore_whitespace = 6;
+
+  // Patch bytes a page holds at most; 0 means the server's limit. Larger values
+  // are lowered to it. A page always holds at least one file.
+  uint64 maximum_bytes = 7;
+}
+
+// Each file in order, then one `page`.
+message ReadComparisonPatchResponse {
+  oneof part {
+    FilePatch file = 1;
+    PatchPage page = 2;
+  }
+}
+
+message FilePatch {
+  // As the listing names it.
+  string path = 1;
+
+  // The file's `diff --git` block, or two for a type change. Empty when Git
+  // shows no change for it, e.g. one in whitespace alone with `ignore_whitespace`.
+  bytes patch = 2;
+
+  // None is sent: its patch is over the server's limit for one file, or one of
+  // its blobs is over ReadBaseFile's read limit and Git isn't asked for it.
+  bool too_large = 3;
+}
+
+message PatchPage {
+  // Set when files remain: ask again with it as `start_after`.
+  string next_start_after = 1;
 }
 
 // FAILED_PRECONDITION when the path isn't a symlink.

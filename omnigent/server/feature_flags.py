@@ -2,8 +2,8 @@
 
 Release feature defaults can be overridden by comma-separated names in
 ``OMNIGENT_FEATURES``; prefix a name with ``-`` to disable it. Values are
-resolved once when an application, route factory or runner resource registry
-is built, giving each one an immutable snapshot.
+returned as immutable snapshots. Application and registry instances may retain
+one, while launch-time gates resolve a fresh snapshot for each launch.
 """
 
 from __future__ import annotations
@@ -43,15 +43,18 @@ class Feature(StrEnum):
     IMPORT_REVIEW = "import_review"
     SIDEBAR_GROUPING_UI = "sidebar_grouping_ui"
     CLAUDE_OSC_STATUS = "claude_osc_status"
+    CLAUDE_EMPTY_STDIN_SHELL = "claude_empty_stdin_shell"
     WORKSPACE_CONTENT_SEARCH = "workspace_content_search"
     GRID_SESSIONS_DISPLAY_UI = "grid_sessions_display_ui"
     AUTOMATIONS = "automations"
     AUTOMATIONS_V2 = "automations_v2"
     ONE_TIME_AUTOMATIONS = "one_time_automations"
     AUTOMATION_RETRIES = "automation_retries"
+    AUTOMATION_DEFERRED_STARTS = "automation_deferred_starts"
     AUTOMATION_OVERLAP_MODE = "automation_overlap_mode"
     AUTOMATION_OVERLAP_QUEUE = "automation_overlap_queue"
     AUTOMATION_RUN_HISTORY_CHART = "automation_run_history_chart"
+    AUTOMATION_IDLE_ARCHIVE = "automation_idle_archive"
     SESSION_TIMERS = "session_timers"
     SESSION_LOOPS = "session_loops"
     SPLITTABLE_TERMINAL_VIEW_UI = "splittable_terminal_view_ui"
@@ -73,6 +76,7 @@ class Feature(StrEnum):
     WORKSPACE_SIDEBAR_V2 = "workspace_sidebar_v2"
     SIDEBAR_SAVED_VIEWS = "sidebar_saved_views"
     CHROME_BROWSER = "chrome_browser"
+    CHROME_BROWSER_AGENT_TOOLS = "chrome_browser_agent_tools"
     FLOATING_PANES = "floating_panes"
     SPACES = "spaces"
     SPACE_SHARING = "space_sharing"
@@ -88,6 +92,8 @@ class Feature(StrEnum):
     TERMINAL_THEME_COLORS = "terminal_theme_colors"
     TERMINAL_FILE_UPLOAD = "terminal_file_upload"
     WORKING_COPY_SNAPSHOT = "working_copy_snapshot"
+    COMPARISON_PATCH_DIFFS = "comparison_patch_diffs"
+    GITHUB_READ_BUDGET = "github_read_budget"
     HOST_SAVED_INPUT_SCAN = "host_saved_input_scan"
     SERVING_CAPACITY = "serving_capacity"
     SAVED_MESSAGE_DELIVERY = "saved_message_delivery"
@@ -248,6 +254,20 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         frontend_visible=False,
     ),
     FeatureDefinition(
+        feature=Feature.AUTOMATION_DEFERRED_STARTS,
+        description=(
+            "Defer an automation run whose runner a rate limit kept from connecting while "
+            "its host reported it alive: it starts again after a growing, jittered wait, "
+            "for up to 30 minutes, with or without retries. Safe beside older database "
+            "schedulers: one that claims a deferred run cancels it past max_retries or "
+            "starts it at once, as it does any retry, and never runs it twice"
+        ),
+        owner="server",
+        review_by_release="0.32.0",
+        frontend_visible=False,
+        follows=Feature.SERVING_CAPACITY,
+    ),
+    FeatureDefinition(
         feature=Feature.AUTOMATION_OVERLAP_MODE,
         description=(
             "Save an overlap_mode other than allow on automations, so a scheduled run is "
@@ -281,6 +301,17 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         ),
         owner="web",
         review_by_release="0.27.0",
+    ),
+    FeatureDefinition(
+        feature=Feature.AUTOMATION_IDLE_ARCHIVE,
+        description=(
+            "Idle-retention sweep that archives automation-created sessions once "
+            "automation_idle_archive_seconds is also set to a positive window"
+        ),
+        owner="server",
+        review_by_release="0.27.0",
+        frontend_visible=False,
+        default_enabled=False,
     ),
     FeatureDefinition(
         feature=Feature.SESSION_LOOPS,
@@ -383,6 +414,17 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         review_by_release="0.20.0",
         frontend_visible=False,
         default_enabled=True,
+    ),
+    FeatureDefinition(
+        feature=Feature.CLAUDE_EMPTY_STDIN_SHELL,
+        description=(
+            "Run Claude's Bash commands through a packaged wrapper with empty stdin, "
+            "so a command that reads input ends at once"
+        ),
+        owner="runner",
+        review_by_release="0.33.0",
+        frontend_visible=False,
+        default_enabled=False,
     ),
     FeatureDefinition(
         feature=Feature.WORKSPACE_CONTENT_SEARCH,
@@ -527,11 +569,19 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         review_by_release="0.28.0",
     ),
     FeatureDefinition(
+        feature=Feature.CHROME_BROWSER_AGENT_TOOLS,
+        description=(
+            "With chrome_browser on, agents' browser tools drive the session host's own "
+            "Chrome instead of the desktop app's embedded browser"
+        ),
+        owner="server",
+        review_by_release="0.30.0",
+    ),
+    FeatureDefinition(
         feature=Feature.FLOATING_PANES,
         description="Float the session's panes as rounded cards on the sidebar's color",
         owner="web",
         review_by_release="0.27.0",
-        follows=Feature.WORKSPACE_SIDEBAR_V2,
     ),
     FeatureDefinition(
         feature=Feature.REDUCED_UI_POLLING,
@@ -625,6 +675,26 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         review_by_release="0.32.0",
         frontend_visible=False,
     ),
+    FeatureDefinition(
+        feature=Feature.COMPARISON_PATCH_DIFFS,
+        description=(
+            "Show the Changes review's diffs from the host's patch of the comparison, "
+            "reading whole files only to expand them"
+        ),
+        owner="web",
+        review_by_release="0.33.0",
+        default_enabled=True,
+    ),
+    FeatureDefinition(
+        feature=Feature.GITHUB_READ_BUDGET,
+        description=(
+            "Spend less of the host's GitHub API budget: slower pull request polls, fewer "
+            "repeat reads, and a pause until GitHub's rate limit resets"
+        ),
+        owner="server",
+        review_by_release="0.33.0",
+        default_enabled=True,
+    ),
 )
 
 
@@ -683,6 +753,53 @@ class FeatureFlags:
 DeploymentGate = bool | Callable[[], bool]
 HarnessInstallGate = DeploymentGate
 McpDisabledServersGate = DeploymentGate
+
+
+# The flags this process serves with, read live, so what it sends runners can carry
+# its current answers; unset outside a server.
+_serving_feature_flags: Callable[[], FeatureFlags] | None = None
+
+
+def serve_feature_flags(current: Callable[[], FeatureFlags]) -> None:
+    """Record where this server's flags are read, for :func:`host_chrome_agent_tools_stamp`."""
+    global _serving_feature_flags
+    _serving_feature_flags = current
+
+
+def host_chrome_agent_tools_stamp() -> bool | None:
+    """
+    Whether agents' browser tools may drive the session host's Chrome, right now.
+
+    Stamped on what a server sends a runner, so a connected runner hears the feature
+    turned on without asking. ``None`` outside a server; a failing provider is off.
+    """
+    current = _serving_feature_flags
+    if current is None:
+        return None
+    try:
+        flags = current()
+        return flags.enabled(Feature.CHROME_BROWSER) and flags.enabled(
+            Feature.CHROME_BROWSER_AGENT_TOOLS
+        )
+    except Exception:  # a live provider fails closed
+        _logger.warning("Couldn't read the host Chrome agent flags; stamping off", exc_info=True)
+        return False
+
+
+def github_read_budget_stamp() -> bool | None:
+    """
+    Whether ``github_read_budget`` is on right now, stamped on the GitHub reads a server
+    forwards to a runner or host. ``None`` outside a server; a failing provider answers the
+    flag's default, on.
+    """
+    current = _serving_feature_flags
+    if current is None:
+        return None
+    try:
+        return current().enabled(Feature.GITHUB_READ_BUDGET)
+    except Exception:  # the default is the safe side: it only removes reads
+        _logger.warning("Couldn't read github_read_budget; stamping on", exc_info=True)
+        return True
 
 
 def deployment_gate_enabled(gate: DeploymentGate, name: str) -> bool:

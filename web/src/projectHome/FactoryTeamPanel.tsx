@@ -1,7 +1,14 @@
 // A Factory project's team beside its board: the Lead and the active roles, each opening
-// its session. Editing the team opens the Team dialog, which keeps its own permissions.
+// its session. Editing the team opens the full editor, which keeps its own permissions.
 
-import { useCallback, useEffect, useId, useRef, useSyncExternalStore } from "react";
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useRef,
+  useSyncExternalStore,
+  type MouseEvent,
+} from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ChevronRightIcon, UserPlusIcon, XIcon } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
@@ -16,30 +23,31 @@ import { LIST_ROW_QUERY_ROOTS, type ConversationsInfiniteData } from "@/lib/sess
 import { AttentionDot } from "./FactoryAttentionBadges";
 import { FactoryAvatar } from "./FactoryAvatar";
 import { reviewerEmptyStateText, TEAM_ROUTING } from "./FactoryTeamDialog";
+import { useTicketSessionRow } from "./FactoryTicketRoles";
 
 const ROW_CLASS = "flex items-center gap-2 rounded-md px-2 py-2 text-sm";
 const ROW_ACTION_CLASS =
   "cursor-pointer hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none";
 
-function useTeamSessionStatus(sessionId: string | null): string {
+/**
+ * The newest complete row for *sessionId* among the active session lists, as the sidebar
+ * shows it: undefined when no active list holds it, null when a list holding it failed.
+ */
+function useListedSessionRow(sessionId: string | null): Conversation | null | undefined {
   const client = useQueryClient();
   const cache = client.getQueryCache();
   const subscribe = useCallback(
     (onChange: () => void) =>
       cache.subscribe(({ query }) => {
         const root = query.queryKey[0];
-        if (
-          LIST_ROW_QUERY_ROOTS.some((key) => key === root) ||
-          root === "pinned-conversations" ||
-          (root === "conversation-backfill" && query.queryKey[1] === sessionId)
-        ) {
+        if (LIST_ROW_QUERY_ROOTS.some((key) => key === root) || root === "pinned-conversations") {
           onChange();
         }
       }),
-    [cache, sessionId],
+    [cache],
   );
   return useSyncExternalStore(subscribe, () => {
-    if (!sessionId) return "Unknown";
+    if (!sessionId) return undefined;
     let latest: Conversation | undefined;
     let latestRead = -1;
     for (const query of cache.getAll()) {
@@ -54,32 +62,43 @@ function useTeamSessionStatus(sessionId: string | null): string {
         row = (
           query.state.data as { conversations: Conversation[] } | undefined
         )?.conversations.find((item) => item.id === sessionId);
-      } else if (root === "conversation-backfill" && query.queryKey[1] === sessionId) {
-        row = query.state.data as Conversation | undefined;
-      } else {
-        continue;
       }
-      if (!row && !(root === "conversation-backfill" && query.queryKey[1] === sessionId)) continue;
-      if (query.state.status !== "success" || !row) return "Unknown";
+      if (!row) continue;
+      if (query.state.status !== "success") return null;
       if (
         typeof row.pending_elicitations_count !== "number" ||
-        typeof row.background_work_running !== "boolean" ||
-        (root === "conversation-backfill" && row.blocked_on === undefined)
+        typeof row.background_work_running !== "boolean"
       )
         continue;
-      const readAt = query.state.dataUpdatedAt;
-      if (readAt < latestRead) continue;
-      latestRead = readAt;
+      if (query.state.dataUpdatedAt < latestRead) continue;
+      latestRead = query.state.dataUpdatedAt;
       latest = row;
     }
-    if (!latest) return "Unknown";
-    const state = getSessionState(latest, latestErrorFromLabels(latest.labels, latest.host_online));
-    if (state?.kind === "awaiting") return "Needs response";
-    if (state?.kind === "running") return state.background ? "Running in background" : "Running";
-    if (state?.kind === "error") return "Failed";
-    if (state?.kind === "disconnected") return "Disconnected";
-    return latest.status === "idle" ? "Idle" : "Unknown";
+    return latest;
   });
+}
+
+/**
+ * A role session's status. A loaded session list's row is used when one holds it, with
+ * no request; otherwise the session's own row, read and kept current as ticket cards
+ * do. Empty until that read settles; "Unknown" when a read fails or finds no session.
+ */
+function useTeamSessionStatus(sessionId: string | null): string {
+  const listed = useListedSessionRow(sessionId);
+  const { query, denied } = useTicketSessionRow(listed === undefined ? sessionId : null);
+  if (listed === null) return "Unknown";
+  let row = listed;
+  if (row === undefined) {
+    if (denied || (query.isError && query.dataUpdatedAt === 0)) return "Unknown";
+    row = query.data ?? undefined;
+    if (!row) return "";
+  }
+  const state = getSessionState(row, latestErrorFromLabels(row.labels, row.host_online));
+  if (state?.kind === "awaiting") return "Needs response";
+  if (state?.kind === "running") return state.background ? "Running in background" : "Running";
+  if (state?.kind === "error") return "Failed";
+  if (state?.kind === "disconnected") return "Disconnected";
+  return row.status === "idle" ? "Idle" : "Unknown";
 }
 
 export function FactoryTeamPanel({
@@ -88,6 +107,7 @@ export function FactoryTeamPanel({
   focusOnOpen,
   onClose,
   onEditTeam,
+  onOpenSession,
 }: {
   projectId: string;
   /** Whether tickets enter review with no reviewer set, which the panel points to fixing. */
@@ -95,8 +115,10 @@ export function FactoryTeamPanel({
   /** Whether the person just opened the panel, so its heading takes focus. */
   focusOnOpen: boolean;
   onClose: () => void;
-  /** Opens the Team dialog, on *memberId* or `TEAM_ROUTING` when given. */
+  /** Opens the full editor, on *memberId* or `TEAM_ROUTING` when given. */
   onEditTeam: (memberId?: string) => void;
+  /** Opens an active member's session beside the board. */
+  onOpenSession: (identity: ProjectIdentity) => void;
 }) {
   const identities = useQuery({
     queryKey: factoryKeys.identities(projectId),
@@ -108,7 +130,7 @@ export function FactoryTeamPanel({
     if (focusHeading.current) heading.current?.focus();
   }, []);
   const all = identities.data?.data ?? [];
-  // Retired roles start no sessions, so they stay in the Team dialog only.
+  // Retired roles start no sessions, so they stay in the full editor only.
   const members = [
     ...all.filter((identity) => identity.is_lead),
     ...all.filter((identity) => !identity.is_lead && !identity.retired),
@@ -162,7 +184,11 @@ export function FactoryTeamPanel({
           <ul aria-label="Team members" className="flex flex-col gap-1">
             {members.map((identity) => (
               <li key={identity.id}>
-                <TeamMemberRow identity={identity} onOpenInTeam={() => onEditTeam(identity.id)} />
+                <TeamMemberRow
+                  identity={identity}
+                  onOpenInTeam={() => onEditTeam(identity.id)}
+                  onOpenSession={() => onOpenSession(identity)}
+                />
               </li>
             ))}
           </ul>
@@ -175,9 +201,11 @@ export function FactoryTeamPanel({
 function TeamMemberRow({
   identity,
   onOpenInTeam,
+  onOpenSession,
 }: {
   identity: ProjectIdentity;
   onOpenInTeam: () => void;
+  onOpenSession: () => void;
 }) {
   const sessionId = identity.active_session_id;
   const status = useTeamSessionStatus(sessionId);
@@ -188,7 +216,7 @@ function TeamMemberRow({
       <span className="min-w-0 flex-1 truncate">{identity.name}</span>
     </>
   );
-  // With no session to open, the row opens the member in the Team dialog, where it starts.
+  // With no session to open, the row opens the member in the full editor, where it starts.
   if (!sessionId) {
     return (
       <button
@@ -201,6 +229,12 @@ function TeamMemberRow({
       </button>
     );
   }
+  function openBesideBoard(event: MouseEvent<HTMLAnchorElement>) {
+    if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey)
+      return;
+    event.preventDefault();
+    onOpenSession();
+  }
   return (
     <Link
       to={`/c/${encodeURIComponent(sessionId)}`}
@@ -208,6 +242,7 @@ function TeamMemberRow({
       aria-label={identity.name}
       aria-describedby={statusId}
       title="Open session"
+      onClick={openBesideBoard}
     >
       {name}
       {status === "Needs response" ? (

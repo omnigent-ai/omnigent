@@ -1,0 +1,23 @@
+#!/bin/sh
+refuse() {
+    printf '%s\n' 'Invalid OMNIGENT_CLAUDE_REAL_SHELL: use an absolute shell outside the wrapper folder.' >&2
+    exit 64
+}
+
+real=${OMNIGENT_CLAUDE_REAL_SHELL-}
+case "$real" in
+    /*) ;;
+    *) refuse ;;
+esac
+folder=$(CDPATH= cd -P -- "${0%/*}" && pwd -P) || refuse
+parent=$(CDPATH= cd -P -- "${real%/*}" 2>/dev/null && pwd -P) || refuse
+case "$parent/" in
+    "$folder/"*) refuse ;;
+esac
+if [ "$real" -ef "$0" ] || [ "$real" -ef "$folder/bash" ] || [ "$real" -ef "$folder/zsh" ]; then
+    refuse
+fi
+unset OMNIGENT_CLAUDE_REAL_SHELL CLAUDE_CODE_SHELL
+SHELL=$real
+export SHELL
+exec "$real" "$@" < /dev/null
