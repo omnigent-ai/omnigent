@@ -130,8 +130,8 @@ command finishes. Each update:
    without linger) mid-switch rolls back too, links and host. `status` shows
    `interrupted; rolling back` while it runs and `interrupted; rolled back` after.
    A stop during the drain ends the update at once with nothing changed. The unit
-   gives a rollback `OMNIGENT_DOGFOOD_HEALTH_TIMEOUT` + 160 s before systemd kills it:
-   enough for its probe, the host's stop and its start, each bounded.
+   gives a rollback `OMNIGENT_DOGFOOD_HEALTH_TIMEOUT` + 175 s before systemd kills it:
+   enough for its probe, the host's stop, a MainPID check and its start, each bounded.
 6. Deletes releases beyond `OMNIGENT_DOGFOOD_KEEP`, never `current` or `previous`.
    It deletes only the `releases/<sha12>` directories it built, nothing else there.
 

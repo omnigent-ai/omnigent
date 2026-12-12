@@ -1143,8 +1143,9 @@ def test_a_ctrl_c_during_the_rollback_probe_leaves_the_links_under_a_running_hos
     assert result == "interrupted; rollback interrupted; the failed release may still run"
 
 
+@pytest.mark.parametrize("bus_hangs", [False, True], ids=["slow stop", "stop and MainPID hang"])
 def test_the_stop_timeout_covers_the_rollback_a_stop_signal_starts(
-    system, tmp_path, monkeypatch
+    system, tmp_path, monkeypatch, bus_hangs
 ) -> None:
     install(system, tmp_path, "z")
     install(system, tmp_path, "a")
@@ -1158,7 +1159,11 @@ def test_the_stop_timeout_covers_the_rollback_a_stop_signal_starts(
     def duration(argv: list[str]) -> float:
         if "stop" in argv and dogfood.HOST_SYSTEMD_UNIT in argv:
             stopped.append(system.now)
-            return 90.0  # the host's own stop: systemd's default TimeoutStopSec
+            # The host's own stop (systemd's default TimeoutStopSec), or a user bus that
+            # doesn't answer the stop or the MainPID query that follows it.
+            return 600.0 if bus_hangs else 90.0
+        if "--property=MainPID" in argv:
+            return 600.0 if bus_hangs else 0.0
         # The failed host's status hangs until the rollback stops it.
         return 600.0 if "status" in argv and not stopped else 0.0
 
@@ -1173,9 +1178,12 @@ def test_the_stop_timeout_covers_the_rollback_a_stop_signal_starts(
     with pytest.raises(SystemExit):
         dogfood.main(["update", "--foreground"])
 
-    assert links(system.config) == ("a", "z")
-    assert system.host_release == "a" * 12
-    assert dogfood.read_state(system.config)["last_update"]["result"] == "interrupted; rolled back"
+    # A MainPID query that times out says nothing, so the links stay where they were.
+    assert links(system.config) == (("b", "a") if bus_hangs else ("a", "z"))
+    result = "rollback failed" if bus_hangs else "rolled back"
+    assert dogfood.read_state(system.config)["last_update"]["result"] == f"interrupted; {result}"
+    if not bus_hangs:
+        assert system.host_release == "a" * 12
     # The rollback's start and health check finished before systemd would have killed it.
     assert system.now - signalled_at[0] <= budget
 

@@ -94,6 +94,8 @@ DETACH_ENV_PREFIXES = ("XDG_", "LC_", "OMNIGENT_DOGFOOD_")
 ROLLBACK_PROBE_TIMEOUT_S = 15.0
 HOST_STOP_TIMEOUT_S = 100.0
 HOST_START_TIMEOUT_S = 30.0
+# After a failed stop, the rollback asks systemd whether the host is gone.
+MAIN_PID_TIMEOUT_S = 15.0
 # Link renames, logging and the last health probe's overrun.
 ROLLBACK_SLACK_S = 15
 
@@ -1243,10 +1245,12 @@ def host_stopped(runner: Runner) -> bool:
 def service_main_pid(runner: Runner) -> int | None:
     """The host service's running main process, or ``None`` when systemd reports none.
 
-    A failed or unreadable answer raises :class:`StatusUnavailable`: it isn't a stopped host.
+    A failed or unreadable answer raises :class:`StatusUnavailable`, and one that takes
+    longer than :data:`MAIN_PID_TIMEOUT_S` raises :class:`ProbeTimeout`: neither is a
+    stopped host.
     """
     args = ["systemctl", "--user", "show", "--property=MainPID", "--value", HOST_SYSTEMD_UNIT]
-    result = runner.run(args, check=False, capture=True)
+    result = runner.run(args, check=False, capture=True, timeout=MAIN_PID_TIMEOUT_S)
     output = result.stdout.strip()
     if result.returncode != 0 or not output.isdigit():
         raise StatusUnavailable(f"systemd didn't report the host's MainPID: {output!r}")
@@ -1384,7 +1388,9 @@ def rollback_stop_timeout(config: Config) -> int:
 
     That rollback's waits run one after another, and each is bounded: the sum covers them.
     """
-    waits = ROLLBACK_PROBE_TIMEOUT_S + HOST_STOP_TIMEOUT_S + HOST_START_TIMEOUT_S
+    waits = (
+        ROLLBACK_PROBE_TIMEOUT_S + HOST_STOP_TIMEOUT_S + MAIN_PID_TIMEOUT_S + HOST_START_TIMEOUT_S
+    )
     return math.ceil(waits + config.health_timeout) + ROLLBACK_SLACK_S
 
 
