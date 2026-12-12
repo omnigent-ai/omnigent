@@ -134,6 +134,7 @@ from omnigent.server.scheduled.session_triggers import (
     SessionTriggerConfig,
     apply_trigger_subscription_update,
     parse_session_trigger,
+    widened_conditions,
 )
 from omnigent.server.scheduled.telemetry import log_task_created
 from omnigent.server.scheduled.workflow_automations import (
@@ -3256,10 +3257,9 @@ def create_scheduled_tasks_router(
                 if attempt == 0
                 else await asyncio.to_thread(_require_owned, scheduled_task_id, owner_id)
             )
+            current_config = _check_target(current)
             try:
-                next_config = apply_trigger_subscription_update(
-                    _check_target(current), patch_fields
-                )
+                next_config = apply_trigger_subscription_update(current_config, patch_fields)
             except (ValidationError, ValueError) as exc:
                 raise OmnigentError(
                     f"invalid trigger subscription update: {exc}", code=ErrorCode.INVALID_INPUT
@@ -3272,6 +3272,17 @@ def create_scheduled_tasks_router(
             )
             # The merged trigger, with any cleared filter, must stay in a scoped agent's projects.
             await require_scoped_trigger_projects(request, next_trigger)
+            # This route needs no approval, so it only mutes and narrows; a wider trigger
+            # starts unattended runs the person never approved.
+            widened = widened_conditions(current_config, next_config)
+            if widened:
+                raise OmnigentError(
+                    "This update would widen the trigger ("
+                    + ", ".join(widened)
+                    + "). Widening needs the person's approval: change trigger_config "
+                    "with sys_scheduled_task_update instead.",
+                    code=ErrorCode.FORBIDDEN,
+                )
 
             def guard(locked: ScheduledTask) -> None:
                 _check_target(locked)

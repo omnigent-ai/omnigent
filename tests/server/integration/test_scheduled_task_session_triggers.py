@@ -314,6 +314,30 @@ async def test_continued_session_can_edit_only_its_own_omnigent_trigger_subscrip
     assert unmuted.status_code == 200, unmuted.text
     assert unmuted.json()["trigger_config"]["muted_session_ids"] == ["s_noisy_2"]
 
+    # It can narrow its trigger without approval, but not widen it back: dropping an
+    # event or adding a filter narrows; adding an event or clearing a filter widens.
+    narrowed = await client.patch(
+        f"/v1/scheduled-tasks/{task_id}/trigger-subscription",
+        json={"events": ["input.requested", "turn.failed"], "agent_ids": [agent_id]},
+        headers=orch_headers,
+    )
+    assert narrowed.status_code == 200, narrowed.text
+    for widening, field in (
+        ({"events": ["input.requested", "turn.failed", "turn.completed"]}, "events"),
+        ({"agent_ids": None}, "agent_ids"),
+        ({"agent_ids": [agent_id, "another-agent"]}, "agent_ids"),
+    ):
+        refused = await client.patch(
+            f"/v1/scheduled-tasks/{task_id}/trigger-subscription",
+            json=widening,
+            headers=orch_headers,
+        )
+        assert refused.status_code == 403, (widening, refused.text)
+        assert f"widen the trigger ({field})" in refused.text
+    kept = await client.get(f"/v1/scheduled-tasks/{task_id}", headers=_headers())
+    assert kept.json()["trigger_config"]["events"] == ["input.requested", "turn.failed"]
+    assert kept.json()["trigger_config"]["agent_ids"] == [agent_id]
+
     # Another session owned by the same user cannot edit the orchestrator's subscription.
     other_headers = {
         **_headers(),

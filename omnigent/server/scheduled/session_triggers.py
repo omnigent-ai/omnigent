@@ -407,6 +407,39 @@ _SUBSCRIPTION_MUTABLE_FIELDS = frozenset(
 )
 
 
+def widened_conditions(current: SessionTriggerConfig, new: SessionTriggerConfig) -> list[str]:
+    """The conditions *new* widens against *current*: what it would start runs for.
+
+    Muting and unmuting sessions don't count: a mute only quiets an approved
+    trigger. Adding a filter or dropping an event narrows it.
+    """
+    widened: list[str] = []
+    if not set(new.events) <= set(current.events):
+        widened.append("events")
+    for name, before, after in (
+        ("agent_ids", current._effective_agent_ids(), new._effective_agent_ids()),
+        ("project_ids", current.effective_project_ids(), new.effective_project_ids()),
+        (
+            "session_ids",
+            None if current.session_ids is None else frozenset(current.session_ids),
+            None if new.session_ids is None else frozenset(new.session_ids),
+        ),
+    ):
+        if before is not None and (after is None or not after <= before):
+            widened.append(name)
+    if current.created_by_session_id is not None and (
+        new.created_by_session_id != current.created_by_session_id
+    ):
+        widened.append("created_by_session_id")
+    if current.labels and not (
+        new.labels is not None and current.labels.items() <= new.labels.items()
+    ):
+        widened.append("labels")
+    if current.title_contains is not None and new.title_contains != current.title_contains:
+        widened.append("title_contains")
+    return widened
+
+
 def apply_trigger_subscription_update(
     current: SessionTriggerConfig, patch: Mapping[str, Any]
 ) -> SessionTriggerConfig:

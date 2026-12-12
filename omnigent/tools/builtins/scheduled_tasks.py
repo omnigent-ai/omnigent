@@ -737,10 +737,12 @@ class SysTriggerSubscriptionUpdateTool(Tool):
     def description(cls) -> str:
         """:returns: Human-readable description of the tool."""
         return (
-            "Adjust the event filters or muted sessions on the omnigent event trigger "
-            "that continues this session (for example, mute a noisy polling session or "
-            "unmute it later). Cannot change the automation's prompt, permission mode, "
-            "schedule, or any other automation. Safety events (input.requested, "
+            "Mute or unmute sessions, or narrow the event filters, on the omnigent event "
+            "trigger that continues this session (for example, mute a noisy polling "
+            "session, or drop an event). A change that would widen the trigger, such as "
+            "adding an event or clearing a filter, is refused: that needs the person's "
+            "approval through sys_scheduled_task_update. Cannot change the prompt, "
+            "permission mode, schedule, or any other automation. Safety events (input.requested, "
             "turn.failed, ticket.ask) are never muted. Pass the scheduled_task_id of that "
             "trigger, as sys_scheduled_task_create returned it."
         )
