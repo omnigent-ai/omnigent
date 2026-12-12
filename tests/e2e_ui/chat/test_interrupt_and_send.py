@@ -7,13 +7,13 @@ from __future__ import annotations
 import contextlib
 import os
 import shutil
-import subprocess
 import uuid
 
 import httpx
 import pytest
 from playwright.sync_api import Page, expect
 
+from tests._helpers.live_server import terminate_process
 from tests._helpers.polling import poll_until
 from tests.e2e_ui._claude_sdk_session import create_claude_sdk_session
 from tests.e2e_ui.conftest import _ensure_runner_online, _server_state, configure_mock_llm
@@ -41,17 +41,7 @@ def _start_session(
     if shutil.which("claude") is None:
         pytest.skip("the claude CLI is required for the claude-sdk harness")
     respawned_runner = _ensure_runner_online(live_server, tmp_path_factory)
-    if respawned_runner is not None:
-
-        def stop_respawned_runner() -> None:
-            respawned_runner.terminate()
-            try:
-                respawned_runner.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                respawned_runner.kill()
-                respawned_runner.wait(timeout=5)
-
-        request.addfinalizer(stop_respawned_runner)
+    request.addfinalizer(lambda: terminate_process(respawned_runner))
     uid = uuid.uuid4().hex[:6]
     configure_mock_llm(mock_llm_server_url, [_HELD_REPLY] * 3, match=f"{uid}long")
     # Spare entries absorb the claude CLI's side calls that also carry the user text. A

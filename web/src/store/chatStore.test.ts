@@ -14894,11 +14894,23 @@ describe("chatStore — client-side message queue", () => {
       expect(useChatStore.getState().queuedMessages).toEqual(before);
     });
 
+    it("gets no queue id for a message the idle flush already sent", () => {
+      const { sendSpy } = seedRunningTurnWithQueue(async () => mockResponse({}));
+      useChatStore.setState({ sessionStatus: "idle", queuedMessages: [] });
+      expect(useChatStore.getState().enqueueMessage("right away")).toBeNull();
+      expect(sendSpy.mock.calls.map((c) => c[0])).toEqual(["right away"]);
+      useChatStore.setState({ sessionStatus: "running" });
+      expect(useChatStore.getState().enqueueMessage("later")).toEqual(expect.any(String));
+    });
+
     it("ignores a message queued for another conversation", () => {
       const { sendSpy, interrupts } = seedRunningTurnWithQueue(async () => mockResponse({}));
+      const before = useChatStore.getState().queuedMessages;
       useChatStore.getState().interruptAndSendQueuedMessage("o_1");
       expect(interrupts).toEqual([]);
       expect(sendSpy).not.toHaveBeenCalled();
+      expect(useChatStore.getState().queuedMessages).toEqual(before);
+      expect(useChatStore.getState().sessionStatus).toBe("running");
     });
   });
 

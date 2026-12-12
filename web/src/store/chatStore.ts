@@ -2864,7 +2864,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     // to the queue but the turn had already ended) would otherwise wait for an
     // idle edge that never comes — flush now, unless it waits for the host.
     if (!waitingForHost) get().maybeFlushQueuedHead(targetId);
-    return queueId;
+    return get().queuedMessages.some((m) => m.queueId === queueId) ? queueId : null;
   },
 
   dequeueMessage: (queueId) => {
