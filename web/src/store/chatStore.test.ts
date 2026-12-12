@@ -4818,6 +4818,170 @@ describe("chatStore — handleSessionEvent (resource events)", () => {
       expect(spy).toHaveBeenCalledTimes(5);
       spy.mockRestore();
     });
+
+    interface PendingChangedFilesRead {
+      signal: AbortSignal;
+      resolve: (files: string[]) => void;
+      reject: (err: Error) => void;
+    }
+
+    function observeChangedFiles(sessionId: string) {
+      const reads: PendingChangedFilesRead[] = [];
+      const observer = new QueryObserver<string[]>(client, {
+        queryKey: ["workspace-changed-files", sessionId],
+        retry: false,
+        queryFn: ({ signal }) =>
+          new Promise<string[]>((resolve, reject) => {
+            reads.push({ signal, resolve, reject });
+          }),
+      });
+      const unsubscribe = observer.subscribe(() => {});
+      onTestFinished(unsubscribe);
+      return { reads, unsubscribe };
+    }
+
+    it("recovers with a fresh listing when an in-flight read fails after invalidation", async () => {
+      vi.useFakeTimers();
+      const { reads } = observeChangedFiles("conv_abc");
+      await vi.advanceTimersByTimeAsync(0);
+      reads[0].resolve(["before.txt"]);
+      await vi.advanceTimersByTimeAsync(0);
+
+      void client.invalidateQueries({ queryKey: ["workspace-changed-files", "conv_abc"] });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(reads).toHaveLength(2);
+
+      handleSessionEvent({
+        type: "session_changed_files_invalidated",
+        sessionId: "conv_abc",
+        environmentId: "default",
+      });
+      await vi.advanceTimersByTimeAsync(750);
+
+      reads[1].reject(new Error("502"));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(reads).toHaveLength(3);
+
+      reads[2].resolve(["before.txt", "after_error.txt"]);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(reads).toHaveLength(3);
+      expect(client.getQueryState(["workspace-changed-files", "conv_abc"])?.status).toBe("success");
+      expect(client.getQueryData(["workspace-changed-files", "conv_abc"])).toEqual([
+        "before.txt",
+        "after_error.txt",
+      ]);
+    });
+
+    it("refreshes again when another invalidation arrives during the follow-up read", async () => {
+      vi.useFakeTimers();
+      const { reads } = observeChangedFiles("conv_abc");
+      await vi.advanceTimersByTimeAsync(0);
+      reads[0].resolve(["v0.txt"]);
+      await vi.advanceTimersByTimeAsync(0);
+
+      void client.invalidateQueries({ queryKey: ["workspace-changed-files", "conv_abc"] });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(reads).toHaveLength(2);
+
+      // Wave 1: invalidation while read #1 is in flight.
+      handleSessionEvent({
+        type: "session_changed_files_invalidated",
+        sessionId: "conv_abc",
+        environmentId: "default",
+      });
+      await vi.advanceTimersByTimeAsync(750);
+      reads[1].resolve(["v1.txt"]);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(reads).toHaveLength(3);
+
+      // Wave 2: another invalidation while the follow-up read #2 is in flight.
+      handleSessionEvent({
+        type: "session_changed_files_invalidated",
+        sessionId: "conv_abc",
+        environmentId: "default",
+      });
+      await vi.advanceTimersByTimeAsync(750);
+      reads[2].resolve(["v2.txt"]);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(reads).toHaveLength(4);
+
+      reads[3].resolve(["v3.txt"]);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(reads).toHaveLength(4);
+      expect(client.getQueryData(["workspace-changed-files", "conv_abc"])).toEqual(["v3.txt"]);
+    });
+
+    it("lets sandbox launch ready cancel a pending refresh without aborting the post-launch read", async () => {
+      vi.useFakeTimers();
+      const { reads } = observeChangedFiles("conv_abc");
+      await vi.advanceTimersByTimeAsync(0);
+      reads[0].resolve(["before_launch.txt"]);
+      await vi.advanceTimersByTimeAsync(0);
+
+      void client.invalidateQueries({ queryKey: ["workspace-changed-files", "conv_abc"] });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(reads).toHaveLength(2);
+
+      handleSessionEvent({
+        type: "session_changed_files_invalidated",
+        sessionId: "conv_abc",
+        environmentId: "default",
+      });
+      await vi.advanceTimersByTimeAsync(750);
+
+      // Runner becomes ready while the refresh is still waiting on read #1.
+      handleSessionEvent({
+        type: "session_sandbox_status",
+        conversationId: "conv_abc",
+        stage: "ready",
+        error: null,
+      });
+      // Capture the post-launch read synchronously, before the cancelled wait settles.
+      const postLaunchRead = reads.at(-1)!;
+      const countAtLaunch = reads.length;
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(reads[1].signal.aborted).toBe(true);
+      expect(postLaunchRead).not.toBe(reads[1]);
+      expect(postLaunchRead.signal.aborted).toBe(false);
+      expect(reads).toHaveLength(countAtLaunch);
+
+      postLaunchRead.resolve(["after_launch.txt"]);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(reads).toHaveLength(countAtLaunch);
+      expect(client.getQueryData(["workspace-changed-files", "conv_abc"])).toEqual([
+        "after_launch.txt",
+      ]);
+    });
+
+    it("does not start a follow-up read after the last observer unsubscribes", async () => {
+      vi.useFakeTimers();
+      const { reads, unsubscribe } = observeChangedFiles("conv_abc");
+      await vi.advanceTimersByTimeAsync(0);
+      reads[0].resolve(["v0.txt"]);
+      await vi.advanceTimersByTimeAsync(0);
+
+      void client.invalidateQueries({ queryKey: ["workspace-changed-files", "conv_abc"] });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(reads).toHaveLength(2);
+
+      handleSessionEvent({
+        type: "session_changed_files_invalidated",
+        sessionId: "conv_abc",
+        environmentId: "default",
+      });
+      await vi.advanceTimersByTimeAsync(750);
+
+      const countBeforeUnmount = reads.length;
+      unsubscribe();
+      reads.at(-1)!.resolve(["stale.txt"]);
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(reads).toHaveLength(countBeforeUnmount);
+      expect(client.getQueryState(["workspace-changed-files", "conv_abc"])?.isInvalidated).toBe(
+        true,
+      );
+    });
   });
 
   describe("session.terminal.activity", () => {

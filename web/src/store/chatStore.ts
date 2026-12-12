@@ -241,6 +241,7 @@ import {
   noteFirstInputAccepted,
 } from "@/lib/sessionCreations";
 import { getSessionHost, subscribeSessionHostChanges } from "@/lib/sessionHost";
+import { refreshWorkspaceChangedFiles } from "@/lib/workspaceChangedFilesRefresh";
 import {
   isClaudeAgentMessageContent,
   isSystemUserContent,
@@ -2479,9 +2480,7 @@ function scheduleWorkspaceFilesystemInvalidation(sessionId: string): void {
   if (workspaceInvalidationTimers.has(sessionId)) return;
   const timer = setTimeout(() => {
     workspaceInvalidationTimers.delete(sessionId);
-    queryClient?.invalidateQueries({
-      queryKey: ["workspace-changed-files", sessionId],
-    });
+    refreshWorkspaceChangedFiles(queryClient, sessionId);
     queryClient?.invalidateQueries({
       queryKey: ["workspace-all-files", sessionId],
     });
