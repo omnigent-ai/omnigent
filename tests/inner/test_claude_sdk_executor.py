@@ -8679,6 +8679,59 @@ async def test_effort_changes_rebuild_client_with_history(initial_effort, compac
     assert [call.args[0] for call in close.await_args_list] == fake_sdk.created_clients[:2]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "content",
+    [
+        "MCP error -32603: SDK MCP server 'omnigent' stopped: its run() returned",
+        [{"type": "text", "text": "SDK MCP server 'omnigent' stopped: its run() returned"}],
+    ],
+)
+async def test_stopped_omnigent_mcp_server_rebuilds_client_next_turn(content) -> None:
+    """A stopped Omnigent MCP server stays down for its client, so the next turn replaces it."""
+    from claude_agent_sdk.types import ToolResultBlock as SDKToolResultBlock
+    from claude_agent_sdk.types import UserMessage as SDKUserMessage
+
+    from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
+
+    fake_sdk = _make_recovery_fake_sdk()
+    fake_sdk.UserMessage = SDKUserMessage
+    fake_sdk.ToolResultBlock = SDKToolResultBlock
+    finished = fake_sdk.ClaudeSDKClient.receive_response
+    stopped_result = SDKUserMessage(
+        content=[SDKToolResultBlock(tool_use_id="call-1", content=content, is_error=True)]
+    )
+
+    async def receive_stopped_then_finish(self):
+        if self is fake_sdk.created_clients[0]:
+            yield stopped_result
+        async for message in finished(self):
+            yield message
+
+    fake_sdk.ClaudeSDKClient.receive_response = receive_stopped_then_finish
+    executor = ClaudeSDKExecutor()
+    messages = [{"role": "user", "content": "question 0", "session_id": "stopped"}]
+    with (
+        patch("omnigent.inner.claude_sdk_executor._ensure_sdk", return_value=fake_sdk),
+        patch.object(executor, "_force_close_client", new_callable=AsyncMock) as close,
+    ):
+        for index in range(3):
+            events = [event async for event in executor.run_turn(messages, [], "")]
+            assert any(isinstance(event, TurnComplete) for event in events)
+            messages += [
+                {"role": "assistant", "content": f"answer {index}"},
+                {"role": "user", "content": f"question {index + 1}", "session_id": "stopped"},
+            ]
+
+    first, second = fake_sdk.created_clients
+    assert executor._clients["stopped"].client is second
+    assert not executor._clients["stopped"].omnigent_mcp_stopped
+    assert [call.args[0] for call in close.await_args_list] == [first]
+    # The replacement starts from the history; the turn after reuses it.
+    assert "question 0" in second.prompts[0] and "answer 0" in second.prompts[0]
+    assert second.prompts[1] == "question 2"
+
+
 def test_tool_call_metadata_marks_only_omnigent_mcp_tools_as_dispatched() -> None:
     """Only the in-process ``omnigent`` MCP server's tools come back for dispatch.
 
