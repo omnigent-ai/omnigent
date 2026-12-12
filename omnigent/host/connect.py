@@ -144,6 +144,8 @@ from omnigent.host.frames import (
     HostModelOptionsResultFrame,
     HostPluginsFrame,
     HostPluginsResultFrame,
+    HostPrimeSessionsFrame,
+    HostPrimeSessionsResultFrame,
     HostProbeAccountsFrame,
     HostProbeAccountsResultFrame,
     HostRecoverSessionsFrame,
@@ -4737,6 +4739,34 @@ class HostProcess:
             payload=payload,
         )
 
+    def _handle_prime_sessions(
+        self, frame: HostPrimeSessionsFrame
+    ) -> HostPrimeSessionsResultFrame:
+        from omnigent.harnesses.prime_native.sessions import list_prime_sessions
+
+        try:
+            payload = list_prime_sessions(
+                status=frame.status,
+                query=frame.query,
+                limit=frame.limit,
+                offset=frame.offset,
+                refresh=frame.refresh,
+            )
+            return HostPrimeSessionsResultFrame(
+                request_id=frame.request_id,
+                status="ok",
+                counts=payload["counts"],
+                sessions=payload["sessions"],
+                total_filtered=payload["total_filtered"],
+                has_more=payload["has_more"],
+            )
+        except (RuntimeError, OSError, ValueError) as exc:
+            return HostPrimeSessionsResultFrame(
+                request_id=frame.request_id,
+                status="error",
+                error=str(exc),
+            )
+
     def _handle_skills(self, frame: HostSkillsFrame) -> HostSkillsResultFrame:
         """Discover directory or session skills in a worker thread."""
         from pathlib import Path
@@ -7282,6 +7312,9 @@ class HostProcess:
             # gh/git writes can block; run off the event loop and reply back.
             fs_write_result = await asyncio.to_thread(self._handle_fs_write, frame)
             await self._send_text(ws, self._encode_frame(fs_write_result))
+        elif isinstance(frame, HostPrimeSessionsFrame):
+            prime_result = await asyncio.to_thread(self._handle_prime_sessions, frame)
+            await self._send_text(ws, self._encode_frame(prime_result))
         elif isinstance(frame, HostSkillsFrame):
             skills_result = await asyncio.to_thread(self._handle_skills, frame)
             await self._send_text(ws, self._encode_frame(skills_result))

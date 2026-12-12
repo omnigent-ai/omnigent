@@ -179,6 +179,7 @@ def register_resource_routes(
     _ensure_session_registered: Callable[[str], Coroutine[Any, Any, None]],
     _goose_terminal_ensure_locks: dict[str, asyncio.Lock],
     _hermes_terminal_ensure_locks: dict[str, asyncio.Lock],
+    _prime_terminal_ensure_locks: dict[str, asyncio.Lock],
     _kimi_terminal_ensure_locks: dict[str, asyncio.Lock],
     _kiro_terminal_ensure_locks: dict[str, asyncio.Lock],
     _native_pane_names: Callable[[str], set[str]],
@@ -442,6 +443,7 @@ def register_resource_routes(
                     "opencode": _opencode_terminal_ensure_locks,
                     "goose": _goose_terminal_ensure_locks,
                     "hermes": _hermes_terminal_ensure_locks,
+                    "prime": _prime_terminal_ensure_locks,
                     "qwen": _qwen_terminal_ensure_locks,
                     "kimi": _kimi_terminal_ensure_locks,
                     "devin": _devin_terminal_ensure_locks,
@@ -549,6 +551,7 @@ def register_resource_routes(
                 "goose",
                 "hermes",
                 "kiro",
+                "prime",
                 "qwen",
             ):
 

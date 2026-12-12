@@ -78,6 +78,7 @@ from omnigent.host.frames import (
     HostMcpToolsResultFrame,
     HostModelOptionsResultFrame,
     HostPluginsResultFrame,
+    HostPrimeSessionsResultFrame,
     HostProbeAccountsResultFrame,
     HostRecoverSessionsFrame,
     HostRefreshHarnessesResultFrame,
@@ -1398,6 +1399,11 @@ async def _receive_loop(
                         "error": frame.error,
                     }
                 )
+            continue
+        if isinstance(frame, HostPrimeSessionsResultFrame):
+            prime_future = conn.pending_prime_sessions.pop(frame.request_id, None)
+            if prime_future is not None and not prime_future.done():
+                prime_future.set_result(frame)
             continue
         if isinstance(frame, HostSkillsResultFrame):
             skills_future = conn.pending_skills.pop(frame.request_id, None)

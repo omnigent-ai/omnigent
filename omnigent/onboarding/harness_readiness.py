@@ -60,6 +60,7 @@ from omnigent.onboarding.harness_install import (
     KIRO_KEY,
     OPENCODE_KEY,
     PI_KEY,
+    PRIME_KEY,
     QWEN_KEY,
     READINESS_CLI_PROBE_TIMEOUT_S,
     harness_cli_binary,
@@ -164,6 +165,9 @@ _KIMI_NATIVE_HARNESSES: frozenset[str] = frozenset({"kimi-native", "native-kimi"
 # native CLI harnesses. Hermes owns its own auth (``hermes setup`` /
 # ``hermes model``); the headless ``hermes`` harness gates on the same binary.
 _HERMES_NATIVE_HARNESSES: frozenset[str] = frozenset({"hermes-native", "native-hermes"})
+_PRIME_NATIVE_HARNESSES: frozenset[str] = frozenset(
+    {"prime-native", "native-prime", "prime", "prime-agent"}
+)
 
 # Native Devin harnesses boot the resident ``devin`` TUI (``omni devin``). Devin
 # owns its own auth (``devin auth login`` writes a credential file it reads back
@@ -268,6 +272,8 @@ def _harness_availability_core(harness: str) -> HarnessAvailability:
         return _installer_only_availability(HERMES_KEY)
     if canonical in _DEVIN_NATIVE_HARNESSES:
         return _installer_only_availability(DEVIN_KEY)
+    if canonical in _PRIME_NATIVE_HARNESSES:
+        return _installer_only_availability(PRIME_KEY)
     if canonical == CURSOR_KEY:
         # Cursor runs in-process via ``cursor-sdk`` and authenticates with a
         # ``CURSOR_API_KEY`` (a ``cursor-agent login`` does not apply). So,
@@ -1128,6 +1134,7 @@ def configured_harness_map() -> dict[str, HarnessAvailability]:
     spellings.update(_KIMI_NATIVE_HARNESSES)
     spellings.update(_HERMES_NATIVE_HARNESSES)
     spellings.update(_DEVIN_NATIVE_HARNESSES)
+    spellings.update(_PRIME_NATIVE_HARNESSES)
     spellings.update(_QWEN_HARNESSES)
     spellings.add(CURSOR_KEY)
     spellings.add(KIMI_SURFACE)

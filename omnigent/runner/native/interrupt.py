@@ -214,6 +214,14 @@ _UNIFORM_INTERRUPT: dict[str, _UniformInterrupt] = {
         (RuntimeError,),
         True,
     ),
+    "prime": _UniformInterrupt(
+        "omnigent.harnesses.prime_native.bridge",
+        "inject_interrupt",
+        "prime_native_interrupt_failed",
+        "prime-native interrupt",
+        (RuntimeError,),
+        True,
+    ),
     "qwen": _UniformInterrupt(
         "omnigent.harnesses.qwen_native.bridge",
         "inject_interrupt",
@@ -264,6 +272,12 @@ _UNIFORM_STOP: dict[str, _UniformStop] = {
         "hermes_native_stop_failed",
         "hermes-native stop",
         "Hermes",
+    ),
+    "prime": _UniformStop(
+        "omnigent.harnesses.prime_native.bridge",
+        "prime_native_stop_failed",
+        "prime-native stop",
+        "Prime Agent",
     ),
     "qwen": _UniformStop(
         "omnigent.harnesses.qwen_native.bridge",

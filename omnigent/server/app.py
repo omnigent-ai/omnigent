@@ -6650,6 +6650,7 @@ def create_app(
         from omnigent.server.routes.mcp_servers import create_mcp_servers_router
         from omnigent.server.routes.mcp_tools import create_mcp_tools_router
         from omnigent.server.routes.plugins import create_plugins_router
+        from omnigent.server.routes.prime_sessions import create_prime_sessions_router
         from omnigent.server.routes.skill_content import create_skill_content_router
         from omnigent.server.routes.skills import create_skills_router
 
@@ -6715,6 +6716,17 @@ def create_app(
             ),
             prefix="/v1",
             tags=["skills"],
+        )
+        app.include_router(
+            create_prime_sessions_router(
+                host_registry,
+                host_store,
+                conversation_store,
+                auth_provider=auth_provider,
+                permission_store=permission_store,
+            ),
+            prefix="/v1",
+            tags=["hosts"],
         )
         app.include_router(
             create_harness_startup_router(host_registry, host_store, auth_provider=auth_provider),

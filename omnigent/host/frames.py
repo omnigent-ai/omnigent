@@ -332,6 +332,8 @@ class HostFrameKind(str, Enum):
     MCP_TOOLS_RESULT = "host.mcp_tools_result"
     HARNESS_STARTUP = "host.harness_startup"
     HARNESS_STARTUP_RESULT = "host.harness_startup_result"
+    PRIME_SESSIONS = "host.prime_sessions"
+    PRIME_SESSIONS_RESULT = "host.prime_sessions_result"
     MCP_SERVERS = "host.mcp_servers"
     MCP_SERVERS_RESULT = "host.mcp_servers_result"
     IMPORT_LOCAL = "host.import_local"
@@ -1547,6 +1549,31 @@ class HostSkillsResultFrame:
 
 
 @dataclass
+class HostPrimeSessionsFrame:
+    """Server → host: list local Prime Agent sessions with filter/search/pagination."""
+
+    request_id: str
+    status: str = "all"
+    query: str | None = None
+    limit: int = 50
+    offset: int = 0
+    refresh: bool = False
+
+
+@dataclass
+class HostPrimeSessionsResultFrame:
+    """Host → server: categorized, paginated Prime Agent sessions."""
+
+    request_id: str
+    status: str
+    counts: dict[str, int] = field(default_factory=dict)
+    sessions: list[dict[str, object]] = field(default_factory=list)
+    total_filtered: int = 0
+    has_more: bool = False
+    error: str | None = None
+
+
+@dataclass
 class HostHarnessStartupFrame:
     """Server → host: read host defaults for a native harness launch."""
 
@@ -2085,6 +2112,8 @@ HostFrame = (
     | HostModelOptionsResultFrame
     | HostSkillsFrame
     | HostSkillsResultFrame
+    | HostPrimeSessionsFrame
+    | HostPrimeSessionsResultFrame
     | HostPluginsFrame
     | HostPluginsResultFrame
     | HostSkillContentFrame
@@ -2746,6 +2775,31 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "models": frame.models,
                 "error": frame.error,
                 "routable_models": frame.routable_models,
+            }
+        )
+    if isinstance(frame, HostPrimeSessionsFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.PRIME_SESSIONS.value,
+                "request_id": frame.request_id,
+                "status": frame.status,
+                "query": frame.query,
+                "limit": frame.limit,
+                "offset": frame.offset,
+                "refresh": frame.refresh,
+            }
+        )
+    if isinstance(frame, HostPrimeSessionsResultFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.PRIME_SESSIONS_RESULT.value,
+                "request_id": frame.request_id,
+                "status": frame.status,
+                "counts": frame.counts,
+                "sessions": frame.sessions,
+                "total_filtered": frame.total_filtered,
+                "has_more": frame.has_more,
+                "error": frame.error,
             }
         )
     if isinstance(frame, HostSkillsFrame):
@@ -3506,6 +3560,59 @@ def _decode_known_host_frame(
             return _decode_model_options(msg)
         case HostFrameKind.MODEL_OPTIONS_RESULT:
             return _decode_model_options_result(msg)
+        case HostFrameKind.PRIME_SESSIONS:
+            raw_limit = msg.get("limit", 50)
+            raw_offset = msg.get("offset", 0)
+            limit = (
+                raw_limit
+                if isinstance(raw_limit, int) and not isinstance(raw_limit, bool)
+                else 50
+            )
+            offset = (
+                raw_offset
+                if isinstance(raw_offset, int) and not isinstance(raw_offset, bool)
+                else 0
+            )
+            return HostPrimeSessionsFrame(
+                request_id=_required_str(msg, "request_id"),
+                status=_optional_nullable_str(msg, "status") or "all",
+                query=_optional_nullable_str(msg, "query"),
+                limit=limit,
+                offset=offset,
+                refresh=bool(msg.get("refresh", False)),
+            )
+        case HostFrameKind.PRIME_SESSIONS_RESULT:
+            raw_counts = msg.get("counts")
+            counts = (
+                {
+                    str(k): int(v)
+                    for k, v in raw_counts.items()
+                    if isinstance(v, int) and not isinstance(v, bool)
+                }
+                if isinstance(raw_counts, dict)
+                else {}
+            )
+            raw_sessions = msg.get("sessions")
+            sessions = (
+                [item for item in raw_sessions if isinstance(item, dict)]
+                if isinstance(raw_sessions, list)
+                else []
+            )
+            raw_total = msg.get("total_filtered", 0)
+            total_filtered = (
+                raw_total
+                if isinstance(raw_total, int) and not isinstance(raw_total, bool)
+                else 0
+            )
+            return HostPrimeSessionsResultFrame(
+                request_id=_required_str(msg, "request_id"),
+                status=_required_str(msg, "status"),
+                counts=counts,
+                sessions=sessions,
+                total_filtered=total_filtered,
+                has_more=bool(msg.get("has_more", False)),
+                error=_optional_nullable_str(msg, "error"),
+            )
         case HostFrameKind.SKILLS:
             raw_filter = msg.get("skills_filter", "all")
             skills_filter: str | list[str]
