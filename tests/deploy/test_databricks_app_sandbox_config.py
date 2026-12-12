@@ -331,3 +331,49 @@ def test_databricks_boot_fails_loud_on_invalid_memory_config(
     assert exit_codes == [1]
     assert expected_message in capsys.readouterr().err
     sys.modules.pop(_APP_MODULE, None)
+
+
+def _space_store_stub() -> MagicMock:
+    """The stubbed volume space-store class, after a boot ran through it."""
+    import omnigent.stores.space_store.databricks_volume as volume_store
+
+    return volume_store.DatabricksVolumeSpaceStore
+
+
+def test_the_space_store_reaches_create_app_with_spaces_off(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The app always builds the volume space store; spaces off means no maintenance.
+
+    With the feature off the routes stay dark and the store must do no volume
+    or database I/O — its construction is the only thing that runs.
+    """
+    exit_codes = request.getfixturevalue("boot_exit_codes")
+    monkeypatch.delenv("OMNIGENT_FEATURES", raising=False)
+    create_app = _boot_with_config(monkeypatch, tmp_path, None)
+
+    assert exit_codes == []
+    create_app.assert_called_once()
+    space_store = create_app.call_args.kwargs["space_store"]
+    built = _space_store_stub().call_args
+    assert built.args[0] == "dbfs:/Volumes/test/catalog/vol/spaces"
+    assert built.args[1].startswith("postgresql+psycopg://")
+    # The maintenance flag is read live, so turning spaces off stops the cleanup.
+    assert built.kwargs["maintain"]() is False
+    # The workspace client the entry point already built is reused, and the
+    # app hands the store to create_app so /v1/spaces can answer behind the flag.
+    assert built.kwargs["workspace_client"] is not None
+    assert space_store is _space_store_stub().return_value
+
+
+def test_the_space_store_follows_the_spaces_feature(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Turning spaces on in the app's environment turns the store's maintenance on."""
+    exit_codes = request.getfixturevalue("boot_exit_codes")
+    monkeypatch.setenv("OMNIGENT_FEATURES", "spaces")
+    create_app = _boot_with_config(monkeypatch, tmp_path, None)
+
+    assert exit_codes == []
+    assert _space_store_stub().call_args.kwargs["maintain"]() is True
+    assert create_app.call_args.kwargs["space_store"] is _space_store_stub().return_value
