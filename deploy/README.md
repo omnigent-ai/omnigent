@@ -88,6 +88,9 @@ deploy/
 ├── e2b/               ← E2B sandbox-provider guide (boots from a pre-built
 │   └── README.md         E2B template); NOT a server deploy target.
 │
+├── sandboxplease/     ← SandboxPlease sandbox-provider guide (one API key,
+│   └── README.md         several providers); NOT a server deploy target.
+│
 ├── gensee/            ← Gensee managed sandbox-provider guide (ephemeral
 │   └── README.md         provider-managed runtimes); NOT a server deploy target.
 │
@@ -398,6 +401,8 @@ Modal credentials come from the server's environment (`MODAL_TOKEN_ID` /
 `MODAL_TOKEN_SECRET`, or a mounted `~/.modal.toml`), not the config file.
 Daytona reads `DAYTONA_API_KEY`. Blaxel reads `BL_WORKSPACE` and `BL_API_KEY`.
 Islo reads `ISLO_API_KEY` and optional `ISLO_BASE_URL`. E2B reads `E2B_API_KEY`.
+SandboxPlease reads `SANDBOXPLEASE_API_KEY`; see
+[`sandboxplease/README.md`](sandboxplease/README.md).
 Gensee reads `GENSEE_CONTROLLER_API_TOKEN`; see
 [`gensee/README.md`](gensee/README.md) for its managed-only configuration.
 All credentials come from the server environment.

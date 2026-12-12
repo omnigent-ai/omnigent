@@ -183,6 +183,10 @@ def sandbox() -> None:
       islo     Uses the built-in HTTP client. Needs ISLO_API_KEY
                (and optionally ISLO_BASE_URL for non-default API
                endpoints).
+      sandboxplease
+               Needs `pip install 'omnigent[sandboxplease]'` +
+               SANDBOXPLEASE_API_KEY. Set OMNIGENT_SANDBOXPLEASE_SANDBOX
+               to pick a provider (e.g. `e2b`); default `auto`.
 
     For provider-side sandbox lifecycle (list / status / delete /
     start / stop), use the provider's own CLI or dashboard directly

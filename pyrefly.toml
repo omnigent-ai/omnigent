@@ -55,6 +55,8 @@ ignore-missing-imports = [
     "omnigent.onboarding.internal_beta",
     "openshell",
     "openshell.*",
+    "sandboxplease",
+    "sandboxplease.*",
 ]
 
 ignore-errors-in-generated-code = true

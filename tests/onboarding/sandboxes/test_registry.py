@@ -151,6 +151,13 @@ def test_instantiate_loads_microsandbox_without_optional_sdk() -> None:
     assert launcher.provider == "microsandbox"
 
 
+def test_instantiate_loads_sandboxplease_without_optional_sdk() -> None:
+    """The lazy SandboxPlease module imports before the optional SDK is installed."""
+    reset_plugin_state_for_tests()
+    launcher = instantiate("sandboxplease")
+    assert launcher.provider == "sandboxplease"
+
+
 def test_instantiate_loads_gensee_from_core() -> None:
     """Gensee resolves to the built-in launcher without a plugin package."""
     reset_plugin_state_for_tests()

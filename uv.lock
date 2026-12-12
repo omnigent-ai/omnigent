@@ -3495,6 +3495,9 @@ s3 = [
     { name = "boto3" },
     { name = "botocore" },
 ]
+sandboxplease = [
+    { name = "sandboxplease" },
+]
 slack = [
     { name = "omnigent-slack" },
 ]
@@ -3662,6 +3665,7 @@ requires-dist = [
     { name = "python-dateutil", specifier = ">=2.8,<3" },
     { name = "pyyaml", specifier = ">=6.0,<7" },
     { name = "rich", specifier = ">=14,<16" },
+    { name = "sandboxplease", marker = "extra == 'sandboxplease'", specifier = ">=0.3.0,<0.6" },
     { name = "sherpa-onnx", marker = "extra == 'dictation'", specifier = ">=1.13,<2" },
     { name = "sherpa-onnx-core", marker = "extra == 'dictation'", specifier = ">=1.13,<2" },
     { name = "sqlalchemy", specifier = ">=2.0,<3" },
@@ -3674,7 +3678,7 @@ requires-dist = [
     { name = "websockets", specifier = ">=10.4,<15" },
     { name = "zstandard", specifier = ">=0.22,<1" },
 ]
-provides-extras = ["claude-sdk", "openai-agents", "cockroachdb", "all", "bedrock", "kms", "s3", "vertex", "modal", "daytona", "blaxel", "boxlite", "microsandbox", "cwsandbox", "e2b", "islo", "openshell", "workspace-api", "kubernetes", "lambda-microvm", "vault", "tracing", "agents-sdk", "antigravity", "copilot", "dictation", "cursor", "hindsight", "nimble", "slack", "postgres", "databricks", "loadtest"]
+provides-extras = ["claude-sdk", "openai-agents", "cockroachdb", "all", "bedrock", "kms", "s3", "vertex", "modal", "daytona", "blaxel", "boxlite", "microsandbox", "cwsandbox", "e2b", "islo", "sandboxplease", "openshell", "workspace-api", "kubernetes", "lambda-microvm", "vault", "tracing", "agents-sdk", "antigravity", "copilot", "dictation", "cursor", "hindsight", "nimble", "slack", "postgres", "databricks", "loadtest"]
 
 [package.metadata.requires-dev]
 dev = [
@@ -5839,6 +5843,19 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/49/c5/0a5ce655109cb96b8dfad36908a4e108d15f5dc2eff8fbc3146c4312e704/s3transfer-0.19.3.tar.gz", hash = "sha256:8326acc3d056d7f7b8a37110c7d2aea41f67e83f6ae79cd3b5fbcca34c726406", size = 166087, upload-time = "2026-10-19T19:19:49.751Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/e2/a4/88f9e10498759121060b8050a1554753dfc04df39bbbcc7aad9ecc8d9440/s3transfer-0.19.3-py3-none-any.whl", hash = "sha256:24eb7535804306355e31c952a90022bf5b2f9d760f9a11062c7493a217c08553", size = 90252, upload-time = "2026-10-19T19:19:48.309Z" },
+]
+
+[[package]]
+name = "sandboxplease"
+version = "0.3.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "httpx" },
+    { name = "typing-extensions" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/4a/37/3a1efaabb849dc9765a576b4517a6e196630a1530338a1ba1c1fb823dde4/sandboxplease-0.3.0.tar.gz", hash = "sha256:53d9cc8b73ad6d1e78caa08c3a5efb7e4a4bdda5b1487ddeb714f95daedf24c2", size = 31485, upload-time = "2026-11-30T17:25:05.312Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/62/0b/02d10ac03abfa9fe85135d499f5b595cc5738c8031a948c3eb373e839463/sandboxplease-0.3.0-py3-none-any.whl", hash = "sha256:10a9e352ae8db1294cefbe22e6401fd5285c8801ff495cf81ed63410b882bc82", size = 35255, upload-time = "2026-11-30T17:25:03.641Z" },
 ]
 
 [[package]]

@@ -34,7 +34,7 @@ stores into ``create_app``):
 
        sandbox:
          # lakebox|databricks|modal|daytona|blaxel|boxlite|cwsandbox|islo|
-         # e2b|openshell|kubernetes|microsandbox|gensee
+         # e2b|openshell|kubernetes|microsandbox|gensee|sandboxplease
          provider: modal
          server_url: https://omnigent.example.com
          # For SEVERAL providers, replace `provider:` with a `providers:`
@@ -133,7 +133,13 @@ stores into ``create_app``):
            network: host                     # host (default)|public-only|all
            host_ports: [8317]                # extra guest-to-host ports (the
                                              # server_url port is always allowed)
-         gensee:                 # optional block (provider: gensee)
+          sandboxplease:           # optional block (provider: sandboxplease)
+           template: ghcr.io/me/omnigent-host:latest  # default: official image
+           env: [OPENAI_API_KEY, GIT_TOKEN]  # SERVER env var NAMES injected
+                                             # as sandbox env
+           sandbox: auto                     # auto (default), e2b, e2b/large, …
+           provider: {order: [e2b, blaxel]}  # optional routing preferences
+        gensee:                 # optional block (provider: gensee)
            endpoint: https://sandbox.gensee.ai
            api_token_env: GENSEE_CONTROLLER_API_TOKEN
            workspace_root: /mnt/gensee-tclone/workspaces
@@ -160,7 +166,8 @@ stores into ``create_app``):
    launcher reads ``DAYTONA_API_KEY`` (plus optional
    ``DAYTONA_TARGET`` / ``DAYTONA_OUTBOUND_PROXY_URL``), and the Islo launcher
    reads ``ISLO_API_KEY`` (plus optional ``ISLO_BASE_URL``) from the
-   server process environment. Gensee reads the environment variable named by
+   server process environment. The SandboxPlease launcher reads
+   ``SANDBOXPLEASE_API_KEY``. Gensee reads the environment variable named by
    ``sandbox.gensee.api_token_env`` (``GENSEE_CONTROLLER_API_TOKEN`` by
    default). The Blaxel launcher reads ``BL_WORKSPACE``
    and ``BL_API_KEY`` or the local ``bl login`` profile. The OpenShell
@@ -264,6 +271,7 @@ SUPPORTED_SANDBOX_PROVIDERS: frozenset[str] = frozenset(
         "cwsandbox",
         "islo",
         "e2b",
+        "sandboxplease",
         "gensee",
         "openshell",
         "kubernetes",
@@ -282,6 +290,7 @@ PROVIDERS_WITH_MANAGED_LAUNCH: frozenset[str] = frozenset(
         "cwsandbox",
         "islo",
         "e2b",
+        "sandboxplease",
         "gensee",
         "openshell",
         "kubernetes",
@@ -2181,6 +2190,21 @@ def _parse_single_provider_sandbox_config(raw: dict[str, object]) -> ManagedSand
         # outlives the (operator-overridable) sandbox lifetime — mirrors
         # the cwsandbox path.
         token_ttl_s = managed_token_ttl_s()
+    elif provider == "sandboxplease":
+        from omnigent.onboarding.sandboxes.sandboxplease import managed_token_ttl_s
+
+        section = _parse_provider_section(raw, "sandboxplease")
+        if section is not None:
+            _reject_unknown_keys(
+                section, {"template", "env", "sandbox", "provider"}, "sandbox.sandboxplease"
+            )
+        launcher_factory = _sandboxplease_launcher_factory(
+            template=_parse_provider_string(raw, "sandboxplease", "template"),
+            env=_parse_provider_env(raw, "sandboxplease"),
+            sandbox=_parse_provider_string(raw, "sandboxplease", "sandbox"),
+            provider=_parse_sandboxplease_provider(section),
+        )
+        token_ttl_s = managed_token_ttl_s()
     elif provider == "gensee":
         from omnigent.onboarding.sandboxes.gensee import MANAGED_TOKEN_TTL_S
 
@@ -2901,6 +2925,55 @@ def _e2b_launcher_factory(
         return E2BSandboxLauncher(template=template, env=env)
 
     return _build
+
+
+def _sandboxplease_launcher_factory(
+    *,
+    template: str | None,
+    env: list[str] | None,
+    sandbox: str | None,
+    provider: dict[str, object] | None,
+) -> Callable[[], SandboxHostLauncher]:
+    """
+    Build the launcher factory for the YAML ``provider: sandboxplease`` path.
+
+    :param template: Template name or public container image, or ``None``
+        for the launcher's default.
+    :param env: Server environment variable NAMES injected into every
+        sandbox, or ``None``.
+    :param sandbox: ``auto``, a provider or ``provider/size``, or ``None``.
+    :param provider: SandboxPlease routing preferences, e.g.
+        ``{"only": ["e2b"], "allow_fallbacks": False}``, or ``None``.
+    :returns: A factory producing parameterized SandboxPlease launchers.
+    """
+
+    def _build() -> SandboxHostLauncher:
+        from omnigent.onboarding.sandboxes.sandboxplease import SandboxPleaseSandboxLauncher
+
+        return SandboxPleaseSandboxLauncher(
+            template=template, env=env, sandbox=sandbox, provider=provider
+        )
+
+    return _build
+
+
+def _parse_sandboxplease_provider(section: dict[str, object] | None) -> dict[str, object] | None:
+    """
+    Extract ``sandbox.sandboxplease.provider``, passed to the SDK unchanged.
+
+    :param section: The ``sandbox.sandboxplease`` mapping, or ``None``.
+    :returns: The routing preferences, or ``None`` when omitted.
+    :raises ValueError: When the field is present but not a mapping.
+    """
+    if section is None or section.get("provider") is None:
+        return None
+    value = section["provider"]
+    if not isinstance(value, dict):
+        raise ValueError(
+            "server config 'sandbox.sandboxplease.provider' must be a mapping of "
+            "routing preferences, e.g. {only: [e2b], allow_fallbacks: false}"
+        )
+    return {str(key): item for key, item in value.items()}
 
 
 def _gensee_launcher_factory(
