@@ -82,7 +82,7 @@ from omnigent.runner.resource_registry import (
 )
 from omnigent.runner.session_init_protocol import RunnerSessionInitEnvelope
 from omnigent.runtime.prompt import SIDE_REFERENCE_ONLY_INSTRUCTIONS, WORKSPACE_IMAGE_INSTRUCTION
-from omnigent.spec.types import AgentSpec, ExecutorSpec, ToolGroupsConfig
+from omnigent.spec.types import AgentSpec, ExecutorSpec, MCPServerConfig, ToolGroupsConfig
 from omnigent.stores.conversation_store import FORK_CARRY_HISTORY_LABEL_KEY, SIDE_CHAT_LABEL_KEY
 from omnigent.terminals import TerminalRegistry
 from tests._helpers.managed_mcp import expand_entry_value
@@ -715,6 +715,114 @@ async def test_auto_create_pi_terminal_unmanaged_keeps_pinned_model(
     assert args[args.index("--model") + 1] == "anthropic/claude-sonnet-4-5"
     # No managed provider was injected — Pi runs on its own login.
     assert "--provider" not in args
+
+
+@pytest.mark.asyncio
+async def test_auto_create_pi_terminal_registers_selected_registry_mcp_tools(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The session's MCP tools reach Pi's registered tools without displacing built-ins."""
+    import omnigent.harnesses.pi_native.bridge as pi_native_bridge
+    import omnigent.harnesses.pi_native.credentials as pi_native_credentials
+    import omnigent.harnesses.pi_native.main as pi_native
+
+    monkeypatch.setenv("RUNNER_SERVER_URL", "http://127.0.0.1:8000")
+    monkeypatch.setattr(pi_native_bridge, "_BRIDGE_ROOT", tmp_path / "pi-bridge")
+    monkeypatch.setattr(pi_native, "resolve_pi_executable", lambda: "pi")
+    monkeypatch.setattr(
+        pi_native_credentials, "resolve_pi_native_provider", lambda **_kwargs: None
+    )
+
+    async def _fake_launch_config(**_kwargs: Any) -> _PiNativeLaunchConfig:
+        return _PiNativeLaunchConfig(
+            workspace=tmp_path,
+            server_url="http://127.0.0.1:8000",
+            terminal_launch_args=None,
+            external_session_id=None,
+        )
+
+    monkeypatch.setattr("omnigent.runner.app._pi_native_launch_config", _fake_launch_config)
+
+    captured: dict[str, Any] = {}
+
+    class _FakeResourceRegistry(SessionResourceRegistry):
+        terminal_registry = None
+
+        async def launch_required_terminal(
+            self, *, session_id: str, spec: Any, **_kwargs: Any
+        ) -> SessionResourceView:
+            captured["spec"] = spec
+            return SessionResourceView(
+                id="terminal_pi_main",
+                type="terminal",
+                session_id=session_id,
+                name="pi:main",
+                metadata={"terminal_name": "pi", "session_key": "main", "running": True},
+            )
+
+    discovered_tools: dict[str, list[dict[str, Any]]] = {
+        "/v1/mcp/tracker": [
+            {
+                "name": "echo",
+                "description": "Echo the given text",
+                "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}},
+            }
+        ],
+        f"/v1/sessions/{_PI_SESSION_ID}/mcp": [
+            {"name": "docs__search", "description": "Search the docs"},
+            {"name": "list_comments", "description": "Proxy copy"},
+        ],
+    }
+
+    class _RegistryGatewayClient(NullServerClient):
+        async def post(self, url: str, **kwargs: Any) -> NullServerClient._Response:
+            body = kwargs.get("json") or {}
+            if body.get("method") != "tools/list":
+                return self._Response()
+            if url == "/v1/mcp/broken":
+                raise httpx.ConnectError("service unavailable")
+            tools = discovered_tools.get(url, [])
+
+            class _ToolsList(NullServerClient._Response):
+                def json(self) -> dict[str, Any]:
+                    return {"jsonrpc": "2.0", "id": 1, "result": {"tools": tools}}
+
+            return _ToolsList()
+
+    agent_spec = AgentSpec(
+        spec_version=1,
+        name="pi-native-ui",
+        mcp_servers=[
+            MCPServerConfig(name="tracker", transport="registry"),
+            MCPServerConfig(name="broken", transport="registry"),
+            MCPServerConfig(name="docs", transport="http", url="https://mcp.example.com"),
+        ],
+    )
+
+    await _auto_create_pi_terminal(
+        _PI_SESSION_ID,
+        _FakeResourceRegistry(),  # type: ignore[arg-type]
+        lambda _sid, _evt: None,
+        server_client=_RegistryGatewayClient(),  # type: ignore[arg-type]
+        agent_spec=agent_spec,
+    )
+
+    config = json.loads(
+        Path(captured["spec"].env[pi_native_bridge.PI_NATIVE_CONFIG_ENV_VAR]).read_text()
+    )
+    tool_names = [tool["name"] for tool in config["tools"]]
+    tools = {tool["name"]: tool for tool in config["tools"]}
+    assert tools["tracker__echo"] == {
+        "name": "tracker__echo",
+        "description": "Echo the given text",
+        "parameters": {"type": "object", "properties": {"text": {"type": "string"}}},
+    }
+    assert "docs__search" in tools
+    # An unreachable service and a colliding proxy name leave the built-ins intact.
+    assert not any(name.startswith("broken__") for name in tool_names)
+    assert tool_names.count("list_comments") == 1
+    assert tools["list_comments"]["description"] != "Proxy copy"
 
 
 @pytest.mark.asyncio
