@@ -27,8 +27,8 @@ export interface PaneCornersState {
 }
 
 /**
- * The server's `floating_panes` policy (which follows `workspace_sidebar_v2` by default) combined
- * with this device's choice. Touch clients keep the edge-to-edge layout, as they keep the classic sidebar.
+ * The server's `floating_panes` policy (off unless a deployment turns it on) combined with this
+ * device's choice. Touch clients keep the edge-to-edge layout, as they keep the classic sidebar.
  */
 export function usePaneCorners(): PaneCornersState {
   const serverInfo = useServerInfo();
@@ -65,9 +65,26 @@ function wideEnough(): boolean {
   return window.matchMedia(FLOATING_PANES_QUERY).matches;
 }
 
+function useWideEnough(): boolean {
+  return useSyncExternalStore(subscribeToWidth, wideEnough, () => false);
+}
+
 /** Whether the panes float in this window now: the flag on, and 48rem or wider. */
 export function useFloatingPanesShown(): boolean {
   const floatingPanes = useFloatingPanes();
-  const wide = useSyncExternalStore(subscribeToWidth, wideEnough, () => false);
-  return floatingPanes && wide;
+  return useWideEnough() && floatingPanes;
+}
+
+/**
+ * Whether the floating design's controls and behavior apply: wherever its panes can float,
+ * whichever Pane corners this device chose. Corners change only the styling.
+ */
+export function useFloatingLayout(): boolean {
+  return usePaneCorners().available;
+}
+
+/** {@link useFloatingLayout} in this window now: 48rem or wider, where the panes could float. */
+export function useFloatingLayoutShown(): boolean {
+  const available = useFloatingLayout();
+  return useWideEnough() && available;
 }

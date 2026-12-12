@@ -13,9 +13,8 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { usePickerDraft } from "@/hooks/usePickerDraft";
 import { pickerDraftSummary, pickerDraftTargets } from "@/lib/pickerDraft";
 import { cn } from "@/lib/utils";
-import { parseCodeHostPullRequestUrl } from "@/lib/codeHosts";
 import { labelPickerGroups } from "@/lib/labelPickerList";
-import { reconcileRecentLabels, useRecentLabels } from "@/lib/recentLabels";
+import { reconcileRecentLabels, recentLabelsScopeOf, useRecentLabels } from "@/lib/recentLabels";
 import { Loader2Icon, PlusIcon, XIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
@@ -188,10 +187,7 @@ function PullRequestLabelPicker({
   const repoLabels = usePullRequestRepoLabels(conversationId, prUrl, open);
   const labels = repoLabels.data?.data ?? NO_LABELS;
   const hasMore = repoLabels.data?.has_more ?? false;
-  const scope = useMemo(() => {
-    const target = parseCodeHostPullRequestUrl(prUrl);
-    return target ? { host: target.host, repository: target.repository } : null;
-  }, [prUrl]);
+  const scope = useMemo(() => recentLabelsScopeOf(prUrl), [prUrl]);
   const recent = useRecentLabels(scope);
   const searchOffered = usePullRequestLabelSearchOffered(conversationId, prUrl);
   const search = usePullRequestLabelSearch(conversationId, prUrl, query, open && hasMore);

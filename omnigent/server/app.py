@@ -217,6 +217,10 @@ from omnigent.server.scheduled.dispatch_scheduler import (
     PersistentTaskScheduler,
     ScheduledTaskDispatchHooks,
 )
+from omnigent.server.scheduled.idle_archive import (
+    AutomationIdleArchiver,
+    sweep_interval_seconds,
+)
 from omnigent.server.seeded_agents import (
     SEEDED_AGENTS_ENV,
     seeded_agent_allowed,
@@ -3057,6 +3061,38 @@ def create_app(
         # which would run context-free (default workspace) over a
         # workspace-blind registry and never stamp a multi-tenant row.
 
+        # Opt-in retention: archive automation-created sessions idle past the
+        # configured window. The archiver keeps no timer of its own — the
+        # database scheduler's poll loop triggers it below, and the live flag
+        # gates every sweep and every page, so a closed flag adds no load and
+        # an opened one starts retention at the next poll.
+        automation_idle_archiver: AutomationIdleArchiver | None = None
+        if (
+            dispatch_config.automation_idle_archive_seconds > 0
+            and automations_v2_enabled
+            and automations_enabled
+            and scheduled_task_store is not None
+            and conversation_store is not None
+        ):
+            automation_idle_archiver = AutomationIdleArchiver(
+                conversations=conversation_store,
+                scheduled_tasks=scheduled_task_store,
+                idle_seconds=dispatch_config.automation_idle_archive_seconds,
+                sweep_interval_s=sweep_interval_seconds(
+                    dispatch_config.automation_idle_archive_seconds,
+                    dispatch_config.poll_seconds,
+                ),
+                enabled=lambda: app.state.feature_flags.enabled(Feature.AUTOMATION_IDLE_ARCHIVE),
+            )
+            # Pin writes and continuation saves take their coordination
+            # locks only while retention actually runs: the gate is evaluated
+            # live against the flag, the same check every sweep makes, and
+            # the block only exists when the window is set.
+            conversation_store.idle_archive_gate = lambda: app.state.feature_flags.enabled(
+                Feature.AUTOMATION_IDLE_ARCHIVE
+            )
+            app_inst.state.automation_idle_archiver = automation_idle_archiver
+
         # The release flag selects one scheduler for the lifetime of this server.
         scheduler_start_retry: asyncio.Task[None] | None = None
         scheduled_task_scheduler: ScheduledTaskScheduler | PersistentTaskScheduler | None = None
@@ -3131,6 +3167,9 @@ def create_app(
                         build_busy_until(fire_deps) if dispatch_hooks.on_fire is None else None
                     ),
                     session_busy=build_session_busy(fire_deps),
+                    on_poll=None
+                    if automation_idle_archiver is None
+                    else automation_idle_archiver.poll_due,
                     poll_seconds=dispatch_config.poll_seconds,
                     renewal_seconds=dispatch_config.renewal_seconds,
                     lease_seconds=dispatch_config.lease_seconds,
@@ -3324,6 +3363,8 @@ def create_app(
                 scheduled_task_scheduler.stop()
             if managed_sandbox_reaper is not None:
                 await managed_sandbox_reaper.shutdown()
+            if automation_idle_archiver is not None:
+                await automation_idle_archiver.shutdown()
             metrics_publish_task.cancel()
             with suppress(asyncio.CancelledError):
                 await metrics_publish_task

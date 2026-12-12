@@ -44,7 +44,11 @@ import { ShellCommandContext, ShellCommandDraftContext } from "./ShellCommandCon
 import { useSplitOnScreen } from "./chatPaneToolbarHost";
 import { ChatPaneStrip } from "./ChatPaneStrip";
 import { usePanesView } from "./panesViewGate";
-import { useFloatingPanes, useFloatingPanesShown } from "./useFloatingPanes";
+import {
+  useFloatingLayoutShown,
+  useFloatingPanes,
+  useFloatingPanesShown,
+} from "./useFloatingPanes";
 import {
   Outlet,
   useLocation,
@@ -694,6 +698,7 @@ function AppShellImpl() {
   const pullRequestsV2 = usePullRequestsV2();
   const floatingPanes = useFloatingPanes();
   const floatingPanesShown = useFloatingPanesShown();
+  const floatingLayoutShown = useFloatingLayoutShown();
   const panesView = usePanesView();
   // The panes view shows the incoming session's panes from the store's switch, before the route
   // commits; its column switches with them, so they never paint in the outgoing session's card.
@@ -2131,6 +2136,7 @@ function AppShellImpl() {
         const leftFullScreen =
           tabsLinkRestoreRef.current !== restoredWorkspace && !!restoredWorkspace?.exitedMaximized;
         if (!leftFullScreen) sidebarOpenBeforeMaximizeRef.current = sidebarOpen;
+        maximizeKeptSidebarRef.current = false;
         setSidebarOpen(false);
         setRightPanelMaximized(true);
       }
@@ -2410,26 +2416,24 @@ function AppShellImpl() {
     }
     setSidebarOpen(sidebarOpenBeforeMaximizeRef.current);
   }, [setSidebarOpen]);
-  // A space opened from inside Omnigent or maximized from its right-sidebar tab fills the screen
-  // and leaves the sidebar as it was, open or closed, and leaving full screen leaves it as the
-  // viewer then has it. A space tab never has a file selected, so the file URL is left alone.
+  // A space that fills the screen leaves the sidebar as it was, open or closed, and leaving full
+  // screen leaves it as the viewer then has it. A space tab never has a file selected, so the file
+  // URL is left alone.
   const maximizeRightPanelKeepingSidebar = useCallback(() => {
     if (rightPanelMaximized) return;
     maximizeKeptSidebarRef.current = true;
     setRightPanelMaximized(true);
   }, [rightPanelMaximized]);
-  // A space link opened fresh in a new tab fills the screen and collapses the sidebar, without
-  // reopening the sidebar when the viewer later exits full screen.
-  const maximizeRightPanelCollapsingSidebar = useCallback(() => {
-    maximizeKeptSidebarRef.current = true;
-    setSidebarOpen(false);
-    if (!rightPanelMaximized) setRightPanelMaximized(true);
-  }, [rightPanelMaximized, setSidebarOpen]);
+  // Full screen for a file collapses the sidebar and exit reopens it. A space shown in the panel
+  // never changes the sidebar, whichever control entered full screen.
   const toggleRightPanelMaximized = useCallback(() => {
     if (!rightPanelMaximized) {
-      maximizeKeptSidebarRef.current = false;
-      sidebarOpenBeforeMaximizeRef.current = sidebarOpen;
-      setSidebarOpen(false);
+      const spaceShown = useSpaceRailRequest.getState().shownSpaceId !== null;
+      maximizeKeptSidebarRef.current = spaceShown;
+      if (!spaceShown) {
+        sidebarOpenBeforeMaximizeRef.current = sidebarOpen;
+        setSidebarOpen(false);
+      }
     } else {
       restoreSidebarAfterMaximize();
     }
@@ -3893,9 +3897,9 @@ function AppShellImpl() {
                     hasRailContent={hasRailContent}
                     rightPanelOpen={rightPanelOpen}
                     onToggleRightPanel={toggleRightPanel}
-                    // The floating tabs sidebar collapses from its own corner button, where the toggle sits.
+                    // In the floating design the tabs sidebar collapses from its own corner button, where the toggle sits.
                     rightPanelCollapsesItself={rightPanelCollapsesItself({
-                      floatingPanesShown,
+                      floatingLayoutShown,
                       tabsSidebar,
                       tabsInDrawer,
                       rightPanelOpen,
@@ -4135,7 +4139,6 @@ function AppShellImpl() {
                     maximized={rightPanelMaximized}
                     onToggleMaximized={toggleRightPanelMaximized}
                     onMaximizeKeepingSidebar={maximizeRightPanelKeepingSidebar}
-                    onMaximizeCollapsingSidebar={maximizeRightPanelCollapsingSidebar}
                     sidebarOpen={sidebarOpen}
                     onOpenSidebar={handleSidebarOpen}
                     permissionLevel={permissionLevel}
@@ -4157,7 +4160,6 @@ function AppShellImpl() {
                   active={!conversationId}
                   sidebarOpen={sidebarOpen}
                   onOpenSidebar={handleSidebarOpen}
-                  onSidebarOpenChange={setSidebarOpen}
                 />
               </div>
 

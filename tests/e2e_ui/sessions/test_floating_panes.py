@@ -1,8 +1,8 @@
 """E2E: the ``floating_panes`` flag floats a session's panes as cards on the sidebar's color.
 
 The flag is turned on by answering ``/v1/info`` with it added to the server's own features,
-alongside ``workspace_sidebar_v2``; the server side, where it follows ``workspace_sidebar_v2``
-until a deployment names it, is covered by ``tests/server/test_feature_flags.py``. Pixels are
+alongside ``workspace_sidebar_v2``; the server side, where it's off unless a deployment names
+it, is covered by ``tests/server/test_feature_flags.py``. Pixels are
 read as painted: rows run from inside the sidebar across its edge to the chat's card, and one
 surface has no step along them. Set ``OMNIGENT_E2E_CAPTURES`` to a directory to keep the
 screenshots.
