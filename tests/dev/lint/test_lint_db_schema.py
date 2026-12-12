@@ -300,6 +300,40 @@ def test_migration_rules_judge_each_migration_on_its_own() -> None:
     # Only the checked migrations are judged.
     assert lint.migration_violations(_HISTORY, []) == []
 
+    def rules(upgrade: str) -> set[tuple[str, str, str]]:
+        return _rules(_single(upgrade), ["b2_change.py"])
+
+    # A new table's key is the migration's own; created only on some engines, it is not.
+    assert (
+        rules(
+            'op.create_table("scratch", sa.Column("id", sa.Integer))\n'
+            'op.create_primary_key("pk_scratch", "scratch", ["id"])'
+        )
+        == set()
+    )
+    assert rules(
+        """
+        if op.get_bind().dialect.name == "mysql":
+            op.create_table("scratch", sa.Column("id", sa.Integer))
+        op.create_primary_key("pk_scratch", "scratch", ["id"])
+        """
+    ) == {("db-primary-key-change", "scratch", "")}
+    # Raw SQL changes primary keys and declares foreign keys too.
+    assert rules('op.execute("ALTER TABLE notes DROP PRIMARY KEY, ADD PRIMARY KEY (id)")') == {
+        ("db-primary-key-change", "notes", "")
+    }
+    assert rules(
+        'op.execute("ALTER TABLE notes ADD CONSTRAINT fk_owner FOREIGN KEY (owner) '
+        'REFERENCES users (id)")'
+    ) == {("db-no-foreign-keys", "?", "")}
+    assert (
+        rules(
+            'op.execute("CREATE TABLE scratch (id INT PRIMARY KEY)")\n'
+            'op.execute("ALTER TABLE scratch ADD PRIMARY KEY (id)")'
+        )
+        == set()
+    )
+
 
 def test_baseline_grandfathers_model_findings_and_asks_to_remove_fixed_ones() -> None:
     model = lint.Violation("db-no-text", "notes", "body", "is TEXT.", "omnigent/db/models.py", 3)
@@ -386,13 +420,69 @@ def test_drop_needs_a_deprecated_name_from_an_earlier_migration() -> None:
         )
         == set()
     )
-    # A table or column that this migration creates may be dropped in it.
+    # Creating and dropping an object in one migration is not staged either; in
+    # alternative branches the creation may not even run on the engine that drops.
+    assert rules(
+        'op.create_table("scratch", sa.Column("id", sa.Integer))\n'
+        'op.add_column("notes", sa.Column("tmp", sa.Integer))\n'
+        'op.drop_column("notes", "tmp")\n'
+        'op.drop_table("scratch")'
+    ) == {("db-rename-before-drop", "notes", "tmp"), ("db-rename-before-drop", "scratch", "")}
     assert (
         rules(
-            'op.create_table("scratch", sa.Column("id", sa.Integer))\n'
-            'op.add_column("notes", sa.Column("tmp", sa.Integer))\n'
-            'op.drop_column("notes", "tmp")\n'
-            'op.drop_table("scratch")'
+            """
+            if op.get_bind().dialect.name == "mysql":
+                op.add_column("notes", sa.Column("body", sa.Integer))
+            else:
+                op.drop_column("notes", "body")
+            """
+        )
+        == drop_body
+    )
+    # Renames written in raw SQL count like Alembic renames, so a raw rename to a
+    # deprecated name and its drop in one migration are unstaged.
+    for rename, drop, finding in (
+        (
+            'op.execute("ALTER TABLE notes RENAME COLUMN body TO body_deprecated")',
+            'op.execute("ALTER TABLE notes DROP COLUMN body_deprecated")',
+            ("db-rename-before-drop", "notes", "body_deprecated"),
+        ),
+        (
+            'op.execute("ALTER TABLE `notes` CHANGE body body_deprecated INT")',
+            'op.drop_column("notes", "body_deprecated")',
+            ("db-rename-before-drop", "notes", "body_deprecated"),
+        ),
+        (
+            'op.execute("ALTER TABLE IF EXISTS notes RENAME TO notes_deprecated")',
+            'op.execute("DROP TABLE notes_deprecated")',
+            ("db-rename-before-drop", "notes_deprecated", ""),
+        ),
+        (
+            'op.execute("RENAME TABLE drafts TO drafts_old, notes TO notes_deprecated")',
+            'op.drop_table("notes_deprecated")',
+            ("db-rename-before-drop", "notes_deprecated", ""),
+        ),
+    ):
+        assert rules(f"{rename}\n{drop}") == {finding}, rename
+        assert rules(f"{drop}\n{rename}") == {finding}, rename
+    # A rename this migration makes that the lint can't read leaves no drop staged; an
+    # index or constraint rename renames no table or column.
+    assert rules(
+        'op.execute(f"ALTER TABLE notes RENAME COLUMN title TO {_COLUMN}")\n'
+        'op.drop_column("notes", "body_deprecated")'
+    ) == {("db-rename-before-drop", "notes", "body_deprecated")}
+    assert rules(
+        'op.alter_column("notes", "body", new_column_name=_COLUMN)\n'
+        'op.drop_column("notes", "body_deprecated")'
+    ) == {("db-rename-before-drop", "notes", "body_deprecated")}
+    assert rules(
+        'op.execute("ALTER TABLE notes RENAME")\nop.drop_column("notes", "body_deprecated")'
+    ) == {("db-rename-before-drop", "notes", "body_deprecated")}
+    assert (
+        rules(
+            'op.execute("ALTER TABLE notes RENAME INDEX ix_a TO ix_b")\n'
+            'op.execute("ALTER INDEX ix_c RENAME TO ix_d")\n'
+            'op.drop_column("notes", "body_deprecated")'
         )
         == set()
     )
@@ -407,9 +497,9 @@ def test_drop_needs_a_deprecated_name_from_an_earlier_migration() -> None:
     assert (
         rules('_add("notes", "temporary")\n_drop("notes", "body")', helpers=helpers) == drop_body
     )
-    assert (
-        rules('_add("notes", "temporary")\n_drop("notes", "temporary")', helpers=helpers) == set()
-    )
+    assert rules('_add("notes", "temporary")\n_drop("notes", "temporary")', helpers=helpers) == {
+        ("db-rename-before-drop", "notes", "temporary")
+    }
     # A name the lint can't resolve is reported when it is dropped.
     assert rules(
         'for column in ("body", "title"):\n    _drop("notes", column)', helpers=helpers
@@ -423,11 +513,10 @@ def test_drop_needs_a_deprecated_name_from_an_earlier_migration() -> None:
             op.drop_table(_TABLE)
         """,
     ) == {("db-rename-before-drop", "notes", "")}
-    # A nested helper sees the function that defines it, so this one drops `scratch`;
-    # a sibling it calls is followed too.
-    assert (
-        rules(
-            """
+    # A nested helper sees the function that defines it, so this one drops `scratch`
+    # (unstaged, though this migration made it); a sibling it calls is followed too.
+    assert rules(
+        """
             _TABLE = "scratch"
             op.create_table(_TABLE, sa.Column("id", sa.Integer))
 
@@ -440,9 +529,7 @@ def test_drop_needs_a_deprecated_name_from_an_earlier_migration() -> None:
 
             _cleanup()
             """
-        )
-        == drop_body
-    )
+    ) == drop_body | {("db-rename-before-drop", "scratch", "")}
     # A module constant reassigned to something the lint can't read resolves to nothing.
     reassigned = _single("op.drop_table(_LATER)")
     reassigned["b2_change.py"] = reassigned["b2_change.py"].replace(
@@ -491,6 +578,13 @@ def test_index_recreated_under_its_name_is_an_in_place_change() -> None:
             batch_op.drop_index(op.f("ix_notes_owner"))
             batch_op.create_index(op.f("ix_notes_owner"), ["owner", "created", "id"])
         """
+        )
+        == in_place
+    )
+    assert (
+        rules(
+            'op.create_index("ix_notes_owner", "notes", ["owner", "id"])\n'
+            'op.drop_index("ix_notes_owner", table_name="notes")'
         )
         == in_place
     )
