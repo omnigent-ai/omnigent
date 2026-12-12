@@ -24,6 +24,7 @@ async def request_host_model_options(
     harness: str,
     timeout_s: float,
     refresh: bool = False,
+    accepts_pending: bool = False,
 ) -> dict[str, Any]:
     """
     Send a ``host.model_options`` frame and await the host's result.
@@ -34,6 +35,8 @@ async def request_host_model_options(
     :param timeout_s: Seconds to wait for the result frame.
     :param refresh: Ask the host to re-run its model check now, even while a
         recent failure is backing off.
+    :param accepts_pending: The caller asks again after a "still checking"
+        answer, so the host may give one instead of waiting for its check.
     :returns: The result payload, e.g. ``{"status": "ok", "models": [...]}``.
     :raises ConnectionError: The host connection dropped before the frame
         could be enqueued.
@@ -43,11 +46,12 @@ async def request_host_model_options(
     request_id = secrets.token_hex(8)
     future: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
     host_conn.pending_model_options[request_id] = future
-    # This server maps the host's "still checking" answer, so the host need
-    # not hold the request until its check finishes.
     frame = encode_host_frame(
         HostModelOptionsFrame(
-            request_id=request_id, harness=harness, refresh=refresh, accepts_pending=True
+            request_id=request_id,
+            harness=harness,
+            refresh=refresh,
+            accepts_pending=accepts_pending,
         )
     )
     try:

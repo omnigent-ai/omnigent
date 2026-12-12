@@ -261,6 +261,7 @@ async def _proxy_model_options(
     host_conn: HostConnection,
     harness: str,
     refresh: bool = False,
+    accepts_pending: bool = False,
 ) -> dict[str, Any]:
     """Ask a host for the model catalog it would use for a new session."""
     from omnigent.server.routes._host_model_options import request_host_model_options
@@ -272,6 +273,7 @@ async def _proxy_model_options(
             harness=harness,
             timeout_s=_MODEL_OPTIONS_TIMEOUT_S,
             refresh=refresh,
+            accepts_pending=accepts_pending,
         )
     except ConnectionError as exc:
         raise HTTPException(
@@ -1298,6 +1300,8 @@ def create_hosts_router(
             host_conn=conn,
             harness=canonical_harness,
             refresh=refresh,
+            # The picker asks again after "still checking"; other callers wait.
+            accepts_pending=True,
         )
         if result.get("status") == "failed":
             return _model_options_without_catalog(result, host.host_id, canonical_harness)

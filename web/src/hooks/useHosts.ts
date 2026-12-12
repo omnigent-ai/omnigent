@@ -441,10 +441,7 @@ export function useHostModelOptions(
     ...(poll
       ? { refetchOnWindowFocus: stillListable, refetchOnReconnect: stillListable }
       : { refetchOnWindowFocus: false, refetchOnReconnect: false }),
-    // Retry boot-probe races while any picker uses this catalog. Persistent
-    // failures surface after bounded backoff (~22 s). A host that answered
-    // without a catalog is re-asked on its own schedule, and a host that did
-    // not answer in time (504) on the next poll, instead.
+    // Retry boot-probe races; catalog failures and 504s wait for the next poll.
     retry: (failureCount, error) =>
       !(error instanceof HostModelCatalogUnavailable) &&
       !(error instanceof ApiError && error.status === 504) &&

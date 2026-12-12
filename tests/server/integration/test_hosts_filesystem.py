@@ -196,6 +196,9 @@ async def fs_setup(
                 replies.setdefault(f"model-refresh:{frame.harness}", {}).setdefault(
                     "seen", []
                 ).append(frame.refresh)
+                replies.setdefault(f"model-accepts-pending:{frame.harness}", {}).setdefault(
+                    "seen", []
+                ).append(frame.accepts_pending)
                 await comm.send_input(
                     {
                         "type": "websocket.receive",
@@ -564,6 +567,31 @@ async def test_host_model_options_refresh_asks_the_host_to_check_again(
     assert (plain.status_code, forced.status_code) == (200, 200)
     assert plain.json()["models"] == forced.json()["models"] == [{"id": "sonnet"}]
     assert replies["model-refresh:claude-native"]["seen"] == [False, True]
+
+
+async def test_only_the_picker_route_takes_still_checking_answers(
+    fs_setup: tuple[
+        FastAPI,
+        HostRegistry,
+        ApplicationCommunicator,
+        dict[str, dict[str, Any]],
+        asyncio.Task[None],
+    ],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The picker re-asks after "still checking"; a sleeping session's catalog load waits."""
+    from omnigent.server.routes._sessions import helpers
+
+    app, reg, _comm, replies, _drain = fs_setup
+    replies["model:claude-native"] = {"models": [{"id": "sonnet"}]}
+    monkeypatch.setattr(helpers, "get_server_host_registry", lambda: reg)
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        picker = await client.get(f"/v1/hosts/{_HOST_ID}/harnesses/claude-native/model-options")
+    session_rows = await helpers._host_model_options_via_registry(_HOST_ID, "claude-native")
+
+    assert picker.json()["models"] == session_rows == [{"id": "sonnet"}]
+    assert replies["model-accepts-pending:claude-native"]["seen"] == [True, False]
 
 
 async def test_host_model_options_reports_probe_error_without_500(
