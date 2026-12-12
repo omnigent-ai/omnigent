@@ -20,11 +20,13 @@ from sqlalchemy import (
     Select,
     and_,
     asc,
+    bindparam,
     case,
     delete,
     desc,
     func,
     insert,
+    inspect,
     literal,
     literal_column,
     or_,
@@ -828,6 +830,54 @@ def _label_upsert_statement(dialect: str, rows: list[dict[str, Any]]) -> Any | N
     )
 
 
+def _row_columns(model: type[Any]) -> list[Any]:
+    """Return the columns an ORM load of ``model`` reads: every mapped column not deferred."""
+    return [prop.columns[0] for prop in inspect(model).column_attrs if not prop.deferred]
+
+
+_CONVERSATIONS = SqlConversation.__table__
+_CONVERSATION_METADATA = SqlConversationMetadata.__table__
+_CONVERSATION_LABELS = SqlConversationLabel.__table__
+
+# Session reads run on nearly every request. Building their selects on each call,
+# and loading them as ORM rows, costs more than the queries, so these are built
+# once over table columns and take every value as a bind parameter.
+_SELECT_CONVERSATION_ROW = select(*_row_columns(SqlConversation)).where(
+    _CONVERSATIONS.c.workspace_id == bindparam("workspace_id"),
+    _CONVERSATIONS.c.id == bindparam("conversation_id"),
+)
+_SELECT_CONVERSATION_ROWS = select(*_row_columns(SqlConversation)).where(
+    _CONVERSATIONS.c.workspace_id == bindparam("workspace_id"),
+    _CONVERSATIONS.c.id.in_(bindparam("conversation_ids", expanding=True)),
+)
+_SELECT_METADATA_ROW = select(*_row_columns(SqlConversationMetadata)).where(
+    _CONVERSATION_METADATA.c.workspace_id == bindparam("workspace_id"),
+    _CONVERSATION_METADATA.c.id == bindparam("conversation_id"),
+)
+_SELECT_METADATA_ROWS = select(*_row_columns(SqlConversationMetadata)).where(
+    _CONVERSATION_METADATA.c.workspace_id == bindparam("workspace_id"),
+    _CONVERSATION_METADATA.c.id.in_(bindparam("conversation_ids", expanding=True)),
+)
+_SELECT_LABELS = select(_CONVERSATION_LABELS.c.key, _CONVERSATION_LABELS.c.value).where(
+    _CONVERSATION_LABELS.c.workspace_id == bindparam("workspace_id"),
+    _CONVERSATION_LABELS.c.conversation_id == bindparam("conversation_id"),
+)
+_SELECT_LABELS_WITH_KEYS = _SELECT_LABELS.where(
+    _CONVERSATION_LABELS.c.key.in_(bindparam("keys", expanding=True))
+)
+_SELECT_BULK_LABELS = select(
+    _CONVERSATION_LABELS.c.conversation_id,
+    _CONVERSATION_LABELS.c.key,
+    _CONVERSATION_LABELS.c.value,
+).where(
+    _CONVERSATION_LABELS.c.workspace_id == bindparam("workspace_id"),
+    _CONVERSATION_LABELS.c.conversation_id.in_(bindparam("conversation_ids", expanding=True)),
+)
+_SELECT_BULK_LABELS_WITH_KEYS = _SELECT_BULK_LABELS.where(
+    _CONVERSATION_LABELS.c.key.in_(bindparam("keys", expanding=True))
+)
+
+
 def _fetch_labels(
     session: Session,
     conversation_id: str,
@@ -849,14 +899,16 @@ def _fetch_labels(
     """
     if keys == ():
         return {}
+    params: dict[str, Any] = {
+        "workspace_id": current_workspace_id(),
+        "conversation_id": conversation_id,
+    }
+    statement = _SELECT_LABELS
+    if keys is not None:
+        statement = _SELECT_LABELS_WITH_KEYS
+        params["keys"] = list(keys)
     with query_name_scope("omnigent.conversation_store.select_conversation_labels"):
-        statement = select(SqlConversationLabel.key, SqlConversationLabel.value).where(
-            SqlConversationLabel.workspace_id == current_workspace_id(),
-            SqlConversationLabel.conversation_id == conversation_id,
-        )
-        if keys is not None:
-            statement = statement.where(SqlConversationLabel.key.in_(keys))
-        rows = session.execute(statement).tuples().all()
+        rows = session.execute(statement, params).tuples().all()
     return {key: value for key, value in rows if not key.startswith(RECOVERY_LABEL_PREFIX)}
 
 
@@ -935,17 +987,15 @@ def _fetch_labels_bulk(
     """
     if not conversation_ids:
         return {}
-    statement = select(
-        SqlConversationLabel.conversation_id,
-        SqlConversationLabel.key,
-        SqlConversationLabel.value,
-    ).where(
-        SqlConversationLabel.workspace_id == current_workspace_id(),
-        SqlConversationLabel.conversation_id.in_(conversation_ids),
-    )
+    params: dict[str, Any] = {
+        "workspace_id": current_workspace_id(),
+        "conversation_ids": list(conversation_ids),
+    }
+    statement = _SELECT_BULK_LABELS
     if keys is not None:
-        statement = statement.where(SqlConversationLabel.key.in_(keys))
-    rows = session.execute(statement).all()
+        statement = _SELECT_BULK_LABELS_WITH_KEYS
+        params["keys"] = list(keys)
+    rows = session.execute(statement, params).all()
     out: dict[str, dict[str, str]] = {}
     for conv_id, key, value in rows:
         # Recovery pages opt into the expiry count; ordinary reads keep it private.
@@ -1435,9 +1485,12 @@ class SqlAlchemyConversationStore(ConversationStore):
         when both logical databases share one engine.
         """
         with self._session("select_conversation_metadata_by_id") as meta_sess:
-            return meta_sess.get(
-                SqlConversationMetadata, (current_workspace_id(), conversation_id)
-            )
+            row = meta_sess.execute(
+                _SELECT_METADATA_ROW,
+                {"workspace_id": current_workspace_id(), "conversation_id": conversation_id},
+            ).one_or_none()
+        # A Core row reads by attribute like the ORM row, but has no deferred columns.
+        return cast(SqlConversationMetadata | None, row)
 
     def _lock_conversation(self, session: Session, conversation_id: str) -> None:
         """
@@ -1887,12 +1940,17 @@ class SqlAlchemyConversationStore(ConversationStore):
             ``None``.
         """
         with shared_read_scope(), self._conv_session("select_conversation_by_id") as session:
-            row = session.get(SqlConversation, (current_workspace_id(), conversation_id))
+            row = session.execute(
+                _SELECT_CONVERSATION_ROW,
+                {"workspace_id": current_workspace_id(), "conversation_id": conversation_id},
+            ).one_or_none()
             if row is None:
                 return None
             meta = self._get_meta(conversation_id)
             return _to_conversation(
-                row, meta, _fetch_labels(session, conversation_id, keys=label_keys)
+                cast(SqlConversation, row),
+                meta,
+                _fetch_labels(session, conversation_id, keys=label_keys),
             )
 
     def has_stored_conversation(self, conversation_id: str) -> bool:
@@ -2120,43 +2178,29 @@ class SqlAlchemyConversationStore(ConversationStore):
         """
         if not conversation_ids:
             return {}
-        unique_ids = list(set(conversation_ids))
+        workspace_id = current_workspace_id()
         with self._conv_session("get_conversations") as session:
-            rows = list(
-                session.execute(
-                    select(SqlConversation).where(
-                        SqlConversation.workspace_id == current_workspace_id(),
-                        SqlConversation.id.in_(unique_ids),
-                    )
-                )
-                .scalars()
-                .all()
-            )
+            rows = session.execute(
+                _SELECT_CONVERSATION_ROWS,
+                {"workspace_id": workspace_id, "conversation_ids": list(set(conversation_ids))},
+            ).all()
             # Batch the labels in the same session so the bulk fetch sees a
             # consistent snapshot and avoids the per-row label fan-out that
-            # get_conversation incurs. Build the entities inside the session
-            # too — _to_conversation reads ORM columns, which would raise
-            # DetachedInstanceError once the session closes.
+            # get_conversation incurs.
             labels_by_conv = _fetch_labels_bulk(session, [row.id for row in rows], keys=label_keys)
-        meta_rows: list[SqlConversationMetadata] = []
+        meta_rows: Sequence[Any] = []
         if rows:
-            row_ids = [r.id for r in rows]
             with self._session("get_conversations") as meta_sess:
-                meta_rows = list(
-                    meta_sess.execute(
-                        select(SqlConversationMetadata).where(
-                            SqlConversationMetadata.workspace_id == current_workspace_id(),
-                            SqlConversationMetadata.id.in_(row_ids),
-                        )
-                    )
-                    .scalars()
-                    .all()
-                )
-        meta_by_id = {m.id: m for m in meta_rows}
+                meta_rows = meta_sess.execute(
+                    _SELECT_METADATA_ROWS,
+                    {"workspace_id": workspace_id, "conversation_ids": [row.id for row in rows]},
+                ).all()
+        meta_by_id = {meta.id: meta for meta in meta_rows}
+        # Core rows read by attribute like ORM rows, but have no deferred columns.
         return {
             row.id: _to_conversation(
-                row,
-                meta_by_id.get(row.id),
+                cast(SqlConversation, row),
+                cast(SqlConversationMetadata | None, meta_by_id.get(row.id)),
                 labels_by_conv.get(row.id, {}),
             )
             for row in rows
