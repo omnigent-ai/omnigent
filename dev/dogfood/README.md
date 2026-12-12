@@ -95,7 +95,9 @@ command finishes. Each update:
 2. Builds `releases/<sha>` with `uv sync`, and checks that the new venv imports
    the host entry point. A failed build leaves
    the running release alone.
-3. Waits up to `OMNIGENT_DOGFOOD_DRAIN_TIMEOUT` for running turns to finish.
+3. Waits up to `OMNIGENT_DOGFOOD_DRAIN_TIMEOUT` for running turns to finish. This
+   covers top-level sessions only: `omnigent host status` doesn't list sub-agent
+   sessions, so a sub-agent's running turn isn't waited on and ends with the restart.
 4. Stops the host, points `current` at the new release and `previous` at the old
    one, then starts the host. The host runs through `current`, so it is stopped
    before `current` moves and never sees another release's files. The downtime is
@@ -192,12 +194,17 @@ Run `loginctl enable-linger` so the host keeps running after you log out.
 
 ## Not covered yet
 
-Each of these refuses with a message that names the manual way:
+These refuse with a message that names the manual way:
 
 - **macOS, or Linux without `systemd-run`.** Run your host from a checkout you keep
   current yourself: `uv sync` there, then `omnigent host enable --server <url>`.
 - **Switching servers.** A dogfood home serves the server setup saved. To switch,
   follow [Removing it](#removing-it), then run setup with the new
   `OMNIGENT_DOGFOOD_SERVER`.
+
+And two gaps to work around by hand:
+
+- **Waiting for sub-agent turns.** The drain sees top-level sessions only; wait for
+  running sub-agents yourself before an update if you need them to finish.
 - **The web UI as a service.** Run `just dev ui --prod --server <url>` from
   `current` (see [The host and the web UI](#the-host-and-the-web-ui)).

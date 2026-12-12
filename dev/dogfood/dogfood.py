@@ -1007,7 +1007,10 @@ def install_self(config: Config) -> Path:
     source = Path(__file__).resolve()
     target.parent.mkdir(parents=True, exist_ok=True)
     if not (target.exists() and target.samefile(source)):
-        shutil.copy2(source, target)
+        # A transient updater starting now must never read a half-written copy.
+        temp = target.with_name(f".{target.name}.tmp")
+        shutil.copy2(source, temp)
+        os.replace(temp, target)
     return target
 
 

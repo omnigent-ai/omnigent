@@ -324,6 +324,8 @@ class FakeSystem:
                 dogfood.shutil.rmtree(argv[-1], ignore_errors=True)
         elif argv[0] == "uv":
             code = self.code("uv")
+        elif "-I" in argv and "-c" in argv:
+            code = self.code("smoke")
         elif "-m" in argv and "omnigent" in argv:
             code, out = self.omnigent(argv[argv.index("omnigent") + 1 :], dict(env or {}))
         elif argv[0] == "systemctl" and "stop" in argv and dogfood.HOST_SYSTEMD_UNIT in argv:
@@ -510,10 +512,12 @@ def test_an_interrupt_after_the_restart_puts_the_old_release_back(system, tmp_pa
     assert seen_during_rollback and set(seen_during_rollback) == {"interrupted; rolling back"}
 
 
-def test_failed_build_leaves_the_running_release_alone(system, tmp_path) -> None:
+@pytest.mark.parametrize("step", ["uv", "smoke"])
+def test_failed_build_leaves_the_running_release_alone(system, tmp_path, step) -> None:
     install(system, tmp_path, "a")
     pid = system.host_pid
-    system.returncodes["uv"] = 1
+    # `uv sync` fails, or it succeeds and the new venv can't import the host entry point.
+    system.returncodes[step] = 1
 
     assert update(system, tmp_path, "b") == 1
 
@@ -532,15 +536,22 @@ def test_forced_update_of_the_current_release_does_not_roll_onto_itself(system, 
     assert links(system.config) == ("a", "z")
 
 
-def test_a_failed_rollback_undoes_itself(system, tmp_path) -> None:
+@pytest.mark.parametrize("target_healthy", [True, False])
+def test_rollback_switches_to_previous_or_undoes_itself(system, tmp_path, target_healthy) -> None:
     install(system, tmp_path, "z")
     install(system, tmp_path, "a")
-    system.broken.add("z" * 12)
+    if not target_healthy:
+        system.broken.add("z" * 12)
 
-    assert dogfood.do_rollback(system.config, runner(), environ_for(tmp_path)) == 1
+    code = dogfood.do_rollback(system.config, runner(), environ_for(tmp_path))
 
-    assert links(system.config) == ("a", "z")
-    assert dogfood.read_state(system.config)["last_rollback"]["outcome"] == "rolled back"
+    rollback = dogfood.read_state(system.config)["last_rollback"]
+    if target_healthy:
+        assert code == 0 and links(system.config) == ("z", "a")
+        assert system.host_release == "z" * 12 and rollback["outcome"] == "ok"
+    else:
+        assert code == 1 and links(system.config) == ("a", "z")
+        assert system.host_release == "a" * 12 and rollback["outcome"] == "rolled back"
 
 
 def test_rollback_and_update_never_restart_a_host_unit_dogfood_did_not_write(
