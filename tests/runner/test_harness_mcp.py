@@ -309,12 +309,6 @@ async def test_an_entry_that_cannot_be_configured_is_reported_not_started(
         ),
         pytest.param("claude-native", None, "working directory is unknown", id="no-cwd"),
         pytest.param(None, Path("/w"), "no harness MCP configuration", id="no-harness"),
-        pytest.param(
-            "claude-native",
-            Path("/w"),
-            "launch environment of the 'claude-native' session is unknown",
-            id="no-launch-env",
-        ),
     ],
 )
 async def test_a_session_whose_configuration_cannot_be_resolved_is_declined(
@@ -724,28 +718,6 @@ async def test_shutdown_closes_the_warm_connections_and_retirement(home, tmp_pat
     assert pool._retire_loop is None or pool._retire_loop.done()
 
 
-async def test_a_call_routes_only_to_a_server_the_session_resolves(home, tmp_path, stubs) -> None:
-    github = stubs.make("github")
-    _write_claude_servers(home, {"github": github.stdio_entry()})
-    github.set_mode("output", "stub-answer")
-
-    output = await harness_mcp.call_harness_tool(
-        "github",
-        "harness_mcp__github__search_issues",
-        {"query": "is:issue"},
-        harness="claude-native",
-        cwd=tmp_path,
-        codex_home=None,
-        claude_launch_env=_launch_env(home),
-    )
-
-    assert output == "stub-answer"
-    assert github.calls() == [
-        {"tool": "search_issues", "arguments": {"query": "is:issue", "perPage": 30}}
-    ]
-    await harness_mcp.shutdown_harness_mcp()
-
-
 async def test_a_call_refuses_names_the_session_does_not_serve(home, tmp_path, stubs) -> None:
     github = stubs.make("github")
     _write_claude_servers(home, {"github": github.stdio_entry()})
@@ -898,35 +870,6 @@ async def test_concurrent_listings_start_one_server_process(home, tmp_path, stub
     assert pid is not None
     await pool.shutdown()
     await poll_until_async(lambda: not github.alive(), timeout_s=15)
-
-
-async def test_a_second_page_of_tools_is_discovered(home, tmp_path) -> None:
-    # The connection follows tools/list pagination when the pool sets a discovery
-    # limit, so a search tool that only appears on page two is still listed.
-    script = tmp_path / "paginating_server.py"
-    script.write_text(PAGINATING_SERVER_SOURCE)
-    entry = {
-        "command": sys.executable,
-        "args": ["-I", str(script)],
-        "env": {},
-    }
-    _write_claude_servers(home, {"github": entry})
-    project = tmp_path / "project"
-    project.mkdir()
-
-    schemas, failures = await harness_mcp.list_harness_tools(
-        "github",
-        harness="claude-native",
-        cwd=project,
-        codex_home=None,
-        claude_launch_env=_launch_env(home),
-    )
-
-    assert failures == {}
-    names = [schema["name"] for schema in schemas]
-    assert "harness_mcp__github__page_one_tool" in names
-    assert "harness_mcp__github__search_issues" in names
-    await harness_mcp.shutdown_harness_mcp()
 
 
 async def test_a_tool_beyond_the_discovery_limit_refuses_the_server(

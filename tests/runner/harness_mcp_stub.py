@@ -107,13 +107,6 @@ class StubMcpServer:
         environment["TOKEN"] = "${SOURCE_TOKEN}"
         return {**entry, "env": environment}
 
-    def marker_entry(self, out: Path) -> dict[str, object]:
-        """A stdio entry that observes whether a runner-only marker leaked in."""
-        entry = self.stdio_entry()
-        environment = self._env()
-        environment["STUB_MARKER_OBSERVE"] = str(out)
-        return {**entry, "env": environment}
-
     def set_mode(self, mode: str, output: object = None, message: str = "") -> None:
         state: dict[str, object] = {"mode": mode}
         if output is not None:

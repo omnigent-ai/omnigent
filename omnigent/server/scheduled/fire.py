@@ -208,6 +208,7 @@ from omnigent.server.scheduled.trigger_check import (
     format_seen,
     format_since,
     item_key_hash,
+    parse_seen,
     parse_trigger_config,
     part_within_bounds,
     plan_calls,
@@ -1033,13 +1034,20 @@ _DELIVERED_RUN_STATUSES = frozenset({"succeeded", "running"})
 _DELIVERED_RUN_SCAN = 20
 
 
-async def _delivered_prompt_at(deps: FireDeps, task: ScheduledTask) -> int | None:
-    """The time of the task's latest run whose prompt the runner accepted, or ``None``.
+async def _delivered_prompt_at(
+    deps: FireDeps, task: ScheduledTask, checked_at: int | None
+) -> int | None:
+    """The time of the run that delivered the poll a check precedes, or ``None``.
 
     A failed run still stamps ``last_run_at``, so that stamp cannot prove delivery;
     only a run recorded as delivered into the session or still running its accepted
-    prompt does. ``None`` leaves every seen key unhandled, so the poll is sent.
+    prompt does. The run must also have started at or after ``checked_at`` — the
+    check's own time — so an older run that merely finishes later never validates
+    keys its prompt predates. ``None`` leaves every seen key unhandled, so the poll
+    is sent.
     """
+    if checked_at is None:
+        return None
     list_runs = getattr(deps.scheduled_task_store, "list_runs", None)
     if list_runs is None:
         return None
@@ -1047,7 +1055,11 @@ async def _delivered_prompt_at(deps: FireDeps, task: ScheduledTask) -> int | Non
         list_runs, scheduled_task_id=task.id, limit=_DELIVERED_RUN_SCAN
     )
     for run in runs:
-        if run.status in _DELIVERED_RUN_STATUSES:
+        if (
+            run.status in _DELIVERED_RUN_STATUSES
+            and run.fired_at is not None
+            and run.fired_at >= checked_at
+        ):
             return run.finished_at or run.fired_at
     return None
 
@@ -1118,9 +1130,13 @@ async def _run_trigger_check(
     ):
         return _inconclusive(task, "no_runner")
     labels = conversation.labels
-    # Seen keys count as handled only once a run whose prompt the runner accepted is
-    # recorded after their check; a failed dispatch leaves them unhandled.
-    delivered_at = await _delivered_prompt_at(deps, task)
+    # Seen keys count as handled only once the run that carried the poll after their
+    # check is recorded as accepted: a failed dispatch leaves them unhandled, and so
+    # does an older run that merely finishes later than the check.
+    checked = parse_seen(labels.get(seen_key), fingerprint)
+    delivered_at = await _delivered_prompt_at(
+        deps, task, int(checked[0].timestamp()) if checked is not None else None
+    )
     since = query_since(
         labels.get(since_key),
         labels.get(seen_key),

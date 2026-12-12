@@ -300,10 +300,16 @@ TRIGGER_FINGERPRINT_MAX_BYTES = 2 * 1024
 def parse_trigger_config(prompt: str) -> dict[str, Any] | None:
     """The trigger header's JSON object in ``prompt``, or ``None`` if missing or malformed.
 
-    A header larger than ``TRIGGER_HEADER_MAX_BYTES`` reads as malformed: the check
-    is skipped and the normal poll is sent, without parsing or copying the bytes.
+    Only the opening header line is bounded, not the prompt: rendered template bodies
+    run long, so a prompt longer than ``TRIGGER_HEADER_MAX_BYTES`` still parses while
+    its first line ends within the bound. A header line that reaches past the bound
+    reads as malformed — the check is skipped and the normal poll is sent, without
+    scanning or copying the rest.
     """
-    if len(prompt) > TRIGGER_HEADER_MAX_BYTES:
+    if (
+        len(prompt) > TRIGGER_HEADER_MAX_BYTES
+        and prompt.find("\n", 0, TRIGGER_HEADER_MAX_BYTES) < 0
+    ):
         return None
     match = _TRIGGER_HEADER.match(prompt)
     if match is None:

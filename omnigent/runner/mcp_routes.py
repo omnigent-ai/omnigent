@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import os
+import sys
 from collections.abc import Callable, Coroutine, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -118,38 +119,134 @@ def _parse_launch_json(value: str, workspace: Path | None) -> dict[str, object] 
     return parsed if isinstance(parsed, dict) else None
 
 
-def _claude_launch_selection(
-    command: str, args: Sequence[str], workspace: Path | None
-) -> ClaudeLaunchSelection | None:
-    """The launch arguments' MCP selection, or ``None`` when it cannot be modeled.
+def _claude_cli_pid(pane_pid: int | None, session_id: str) -> int | None:
+    """The Claude CLI process of one session terminal, from its pane's process tree.
 
-    A normal Omnigent launch carries the relay's ``--mcp-config``, inline or file
-    ``--settings``, and skill-bundle ``--plugin-dir`` arguments; those are modeled
-    here. The remaining selection flags have no model, so such sessions decline.
+    The pane's foreground process may be a wrapper chain, so descendants are scanned
+    for the one whose arguments carry this session's ``--resume``/``--session-id``
+    value. ``None`` when the pane pid is unknown, the tree is unreadable, or no
+    single candidate carries it.
+
+    Only process ids and argument positions are read; no argument value is logged.
     """
-    for token in [command, *args]:
+    if pane_pid is None:
+        return None
+    if sys.platform != "linux" or pane_pid <= 0:
+        return None
+
+    def cmdline(pid: int) -> list[bytes]:
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as handle:
+                raw = handle.read(_LAUNCH_VALUE_MAX_BYTES)
+        except OSError:
+            return []
+        return [part for part in raw.split(b"\0") if part]
+
+    def children_of(pid: int) -> list[int]:
+        # A wrapper may be multithreaded and fork the CLI from a non-leader
+        # thread, so every task of the process contributes its children.
+        result: list[int] = []
+        try:
+            tasks = os.listdir(f"/proc/{pid}/task")
+        except OSError:
+            return result
+        for tid in tasks:
+            try:
+                with open(f"/proc/{pid}/task/{tid}/children", "rb") as handle:
+                    raw = handle.read(1 << 20)
+            except OSError:
+                continue
+            for part in raw.split():
+                try:
+                    result.append(int(part))
+                except ValueError:
+                    continue
+        return result
+
+    pending = [pane_pid]
+    seen: set[int] = set()
+    candidates: list[int] = []
+    while pending:
+        pid = pending.pop()
+        if pid in seen:
+            continue
+        seen.add(pid)
+        tokens = cmdline(pid)
+        # Wrapper chains (launchers, env and gateway wrappers) also name the
+        # session in their argv, so a candidate is the Claude CLI itself: its
+        # executable is ``claude`` and its arguments carry this session's id.
+        carries_session_id = any(
+            token in (b"--resume", b"--session-id")
+            and index + 1 < len(tokens)
+            and tokens[index + 1].decode("utf-8", "replace") == session_id
+            for index, token in enumerate(tokens)
+        )
+        is_claude_cli = bool(tokens) and (
+            os.path.basename(tokens[0].decode("utf-8", "replace")) == "claude"
+        )
+        if carries_session_id and is_claude_cli:
+            candidates.append(pid)
+        pending.extend(children_of(pid))
+    return candidates[0] if len(candidates) == 1 else None
+
+
+def _claude_cli_context(pid: int) -> ClaudeSessionLaunch | None:
+    """The Claude CLI process's environment, directory and MCP selection.
+
+    Reads the process's ``environ``, ``cmdline`` and ``cwd`` from procfs. Values are
+    never logged. ``None`` when any of them cannot be read.
+    """
+
+    try:
+        with open(f"/proc/{pid}/environ", "rb") as handle:
+            env_raw = handle.read(8 * _LAUNCH_VALUE_MAX_BYTES)
+        with open(f"/proc/{pid}/cmdline", "rb") as handle:
+            argv = [
+                part.decode("utf-8", "replace")
+                for part in handle.read(_LAUNCH_VALUE_MAX_BYTES).split(b"\0")
+                if part
+            ]
+        cwd = Path(os.readlink(f"/proc/{pid}/cwd"))
+    except OSError:
+        return None
+    env: dict[str, str] = {}
+    for part in env_raw.split(b"\0"):
+        key, separator, value = part.partition(b"=")
+        if separator:
+            env[key.decode("utf-8", "replace")] = value.decode("utf-8", "replace")
+
+    # The Claude CLI's own argv carries every effective flag, whatever wrapper
+    # chain started it; the same parsing as a direct launch reads it.
+    selection = _parse_launch_arguments(argv)
+    if selection is None:
+        return None
+    return ClaudeSessionLaunch(env, cwd, selection=selection)
+
+
+def _parse_launch_arguments(argv: Sequence[str]) -> ClaudeLaunchSelection | None:
+    """The MCP selection a Claude argv spells, or ``None`` when it cannot be modeled."""
+    for token in argv:
         head, _separator, _value = token.partition("=")
         if head in _UNMODELED_MCP_ARGS:
             return None
     settings: list[Mapping[str, object]] = []
-    for value in _flag_values(args, "--settings"):
-        parsed = _parse_launch_json(value, workspace)
+    for value in _flag_values(argv, "--settings"):
+        parsed = _parse_launch_json(value, None)
         if parsed is None:
             return None
         settings.append(parsed)
     mcp_tables: list[Mapping[str, object]] = []
-    for value in _flag_values(args, "--mcp-config"):
-        parsed = _parse_launch_json(value, workspace)
+    for value in _flag_values(argv, "--mcp-config"):
+        parsed = _parse_launch_json(value, None)
         if parsed is None:
             return None
         mcp_tables.append(parsed)
-    strict = any(token == "--strict-mcp-config" for token in [command, *args])
-    plugin_dirs = _flag_values(args, "--plugin-dir")
-    if any(_plugin_dir_defines_servers(value) for value in plugin_dirs):
+    strict = any(token == "--strict-mcp-config" for token in argv)
+    if any(_plugin_dir_defines_servers(value) for value in _flag_values(argv, "--plugin-dir")):
         return None
     from omnigent.harnesses.claude_native.bridge import _claude_setting_sources
 
-    sources = _claude_setting_sources([command, *args])
+    sources = _claude_setting_sources(list(argv))
     return ClaudeLaunchSelection(
         settings_layers=tuple(settings),
         mcp_config_tables=tuple(mcp_tables),
@@ -216,6 +313,10 @@ async def _session_claude_launch(
     if harness not in ("claude-native", "claude-sdk"):
         return ClaudeSessionLaunch(None, None)
     if harness == "claude-native":
+        # The launch's effective Claude process decides both: a native terminal may
+        # run the CLI through any wrapper chain, so the live process's own
+        # environment, directory and argv — read from procfs, never reconstructed —
+        # are the ones its MCP selection actually uses.
         if workspace is None:
             return ClaudeSessionLaunch(None, None, declined="unknown explicit workspace")
         if terminal_registry is None:
@@ -223,45 +324,26 @@ async def _session_claude_launch(
         instance = terminal_registry.get(session_id, "claude", "main")
         if instance is None:
             return ClaudeSessionLaunch(None, None, declined="no live claude terminal")
-        from omnigent.inner.datamodel import OSEnvSpec, TerminalEnvSpec
-        from omnigent.runner.native.orchestration import (
-            _claude_terminal_launch_cwd,
-            _resolve_claude_terminal_launch_env,
-        )
-
-        spec = TerminalEnvSpec(
-            command=instance.command,
-            args=list(instance.args),
-            env=dict(instance.env),
-            env_unset=list(instance.env_unset),
-            inherit_env=instance.inherit_env,
-        )
         if getattr(instance, "sandbox_policy", None) is not None:
             # The terminal launcher wraps the CLI's whole process tree, MCP children
             # included, in its sandbox; the check has no such boundary, so it declines.
             return ClaudeSessionLaunch(None, None, declined="sandboxed terminal")
-        selection = _claude_launch_selection(
-            instance.command or "", list(instance.args), workspace
-        )
-        if selection is None:
-            # The launch's MCP selection cannot be modeled here: an unmodeled flag,
-            # or a value that could not be read.
+        pane_pid = None
+        try:
+            pane_pid = instance.pane_pid_sync()
+        except Exception:  # noqa: BLE001 — a dead pane only declines the check
+            pane_pid = None
+        cli_pid = _claude_cli_pid(pane_pid, session_id)
+        if cli_pid is None:
+            # No single Claude CLI process carries this session's id: the pane is
+            # gone, the tree is unreadable, or more than one candidate matched.
+            return ClaudeSessionLaunch(None, None, declined="no single claude cli process")
+        launch = _claude_cli_context(cli_pid)
+        if launch is None:
             return ClaudeSessionLaunch(None, None, declined="launch selects its own MCP servers")
-        try:
-            launch_env, resolved = _resolve_claude_terminal_launch_env(spec, require_resolved=True)
-        except Exception:  # noqa: BLE001 — any unmodeled wrapper only declines the check
-            return ClaudeSessionLaunch(None, None, declined="unresolved env wrapper")
-        if not resolved:
-            return ClaudeSessionLaunch(None, None, declined="unresolved env wrapper")
-        try:
-            # The launch resolves the pane's directory from the agent's os_env, whose
-            # cwd is the session's workspace, then applies any env -C override.
-            launch_cwd = _claude_terminal_launch_cwd(
-                spec, OSEnvSpec(type="caller_process", cwd=str(workspace))
-            )
-        except Exception:  # noqa: BLE001 — an unresolvable chdir target declines
-            return ClaudeSessionLaunch(None, None, declined="unresolved launch directory")
-        return ClaudeSessionLaunch(launch_env, launch_cwd, selection=selection)
+        if launch.cwd is None or launch.env is None:
+            return ClaudeSessionLaunch(None, None, declined="unreadable claude cli process")
+        return launch
     spec = await resolve_session_spec(session_id)
     if spec is None or not spec.loads_user_settings:
         # ``skills: none`` launches with ``setting_sources=[]``: only managed

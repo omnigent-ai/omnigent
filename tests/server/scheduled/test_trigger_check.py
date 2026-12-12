@@ -481,7 +481,7 @@ async def test_a_deployment_adapter_returning_an_oversized_part_declines(
             return None if name is None else PlannedCall(name, {"since": "x"})
 
         def items(self, output, since, call):
-            return CheckResult((f"https://example.test/{n}" for n in range(400)), True)
+            return CheckResult([f"https://example.test/{n}" for n in range(400)], True)
 
     register_trigger_check_adapter("fake", _Unbounded())
 
@@ -561,19 +561,26 @@ async def test_a_session_without_the_tool_falls_back_to_the_harness(store, monke
     assert conversations.writes == [{SINCE_LABEL: format_since(NOW, FAKE_FP)}]
 
 
-async def test_an_oversized_trigger_header_sends_the_poll(store, monkeypatch) -> None:
-    # A header larger than the bound is not parsed or fingerprinted: the check
-    # never starts and the normal poll is sent.
+async def test_a_long_template_body_still_checks_but_an_oversized_header_does_not(
+    store, monkeypatch, db_uri: str
+) -> None:
+    # Only the opening header is bounded: a small header followed by a
+    # realistically long template body still checks, while a header line that
+    # reaches past the bound does not.
+    conversation_store, conversation_id = _real_conversation(db_uri)
+    _connect(monkeypatch, _Runner(session_id=conversation_id))
+    long_body = TRIGGER_BODY + "\n" + ("line of template body text\n" * 5000)
+    task = _task(store, session_id=conversation_id, prompt=TRIGGER_HEADER + long_body)
+    register_trigger_check_adapter("fake", _FakeAdapter(False))
+    check = build_trigger_check(_deps(conversation_store, task_store=store))
+    assert parse_trigger_config(task.prompt) is not None
+    assert await check(task, NOW) is True
+
     huge_scope = ",".join(f"owner-{n}/repo-{n}" for n in range(5000))
     header = json.dumps({"source": "fake", "event": "new", "scope": huge_scope})
-    prompt = f"<!-- omnigent-trigger v1 {header} -->\n" + TRIGGER_BODY
-    task = _task(store, prompt=prompt)
-    conversations = _Conversations()
-
-    register_trigger_check_adapter("fake", _FakeAdapter(False))
-    assert parse_trigger_config(prompt) is None
-    assert await build_trigger_check(_deps(conversations))(task, NOW) is False
-    assert conversations.writes == []
+    oversized = f"<!-- omnigent-trigger v1 {header} -->\n" + long_body
+    assert parse_trigger_config(oversized) is None
+    assert await check(_task(store, seed="oversized-header", prompt=oversized), NOW) is False
 
 
 async def test_an_ambiguous_session_tool_never_falls_back_to_the_harness(
@@ -2621,3 +2628,67 @@ async def test_a_multi_channel_check_records_the_keys_of_every_channel(
     # Both were reported by a poll sent after their check: skipped.
     _record_poll(store, task_id, NOW + 300)
     assert await _check_stored(store, conversations, task_id, NOW + 360) is True
+
+
+async def test_an_older_run_finishing_later_does_not_validate_seen_keys(
+    store, monkeypatch, github_builtin, db_uri: str
+) -> None:
+    # The review's ordering: an accepted run is still running; the check finds X and
+    # writes prospective seen keys; the next prompt is refused (a failed run); the
+    # older run then finishes. Its start predates the check, so its completion is
+    # not delivery of the checked poll, and X still answers "new".
+    conversation_store, conversation_id = _real_conversation(db_uri)
+    runner = _github_runner(_search(ITEM_A), conversation_id)
+    _connect(monkeypatch, runner)
+    task_id = _task(store, prompt=GITHUB_PROMPT, session_id=conversation_id).id
+    check = build_trigger_check(_deps(conversation_store, task_store=store))
+
+    # An older run: started before the check, still running its accepted prompt.
+    store.create_run(
+        uuid.uuid4().hex,
+        task_id,
+        "running",
+        scheduled_at=NOW - 600,
+        fired_at=NOW - 600,
+        finished_at=None,
+    )
+
+    # The check finds X and writes prospective seen keys.
+    assert await check(store.get(task_id), NOW) is False
+    saved = conversation_store.get_conversation(
+        conversation_id, label_keys=(SINCE_LABEL, SEEN_LABEL)
+    ).labels
+    _, hashes = parse_seen(saved[SEEN_LABEL], GITHUB_FP)
+    assert hashes == {item_key_hash(ITEM_A)}
+
+    # The next prompt is refused: a failed run, started after the check.
+    refused_at = NOW + 60
+    store.create_run(
+        uuid.uuid4().hex,
+        task_id,
+        "failed",
+        scheduled_at=refused_at,
+        fired_at=refused_at,
+        finished_at=refused_at,
+    )
+
+    # The older run finishes after the check: succeeded, but started before it.
+    store.create_run(
+        uuid.uuid4().hex,
+        task_id,
+        "succeeded",
+        scheduled_at=NOW - 600,
+        fired_at=NOW - 600,
+        finished_at=NOW + 120,
+    )
+    store.update(task_id, last_run_at=NOW + 120)
+
+    # The same complete result still answers "new": neither the refused run nor
+    # the older run's late completion validates X.
+    assert await check(store.get(task_id), NOW + 180) is False
+    saved = conversation_store.get_conversation(
+        conversation_id, label_keys=(SINCE_LABEL, SEEN_LABEL)
+    ).labels
+    _, still = parse_seen(saved[SEEN_LABEL], GITHUB_FP)
+    assert still == {item_key_hash(ITEM_A)}
+    assert all("harness_tools" not in call for call in runner.calls)
