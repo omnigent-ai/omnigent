@@ -1249,6 +1249,14 @@ class _CodexForwarderState:
         """
         return self.child_turn_status_by_thread.get(thread_id)
 
+    def has_running_child_threads(self) -> bool:
+        """
+        Return whether any child thread's own lifecycle last reported it running.
+
+        :returns: ``True`` while a sub-agent turn is still in flight.
+        """
+        return "running" in tuple(self.child_turn_status_by_thread.values())
+
     def note_user_message_posted(self, turn_id: str) -> None:
         """
         Record that a turn's user message has been posted to AP.
