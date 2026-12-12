@@ -1,5 +1,5 @@
-// A collapsed project folder holds the open session's family so nested agents stay
-// reachable. Drives the real Sidebar and its data hooks against a fetch stub.
+// Families keep their count and active row across display pages and collapsed
+// project folders. Drives the real Sidebar and its data hooks against a fetch stub.
 
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
@@ -12,6 +12,7 @@ import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { LEVEL_OWNER } from "@/lib/permissionsApi";
 import { writeNestedAgentsPlacement } from "@/lib/nestedAgentsPlacementPreferences";
 import { writeProjectFolderPageSize } from "@/lib/projectFolderPaginationPreferences";
+import { sidebarConfig, type SidebarConfig } from "@/lib/sidebarConfig";
 import { Sidebar } from "./Sidebar";
 import { COLLAPSED_SESSION_FAMILIES_STORAGE_KEY } from "./sidebarNav";
 
@@ -44,7 +45,7 @@ function projectSessions(nestedB: Record<string, unknown> = {}) {
   ];
 }
 
-let sessions = projectSessions();
+let sessions: Record<string, unknown>[] = projectSessions();
 
 function json(body: unknown): Response {
   return new Response(JSON.stringify(body), {
@@ -75,13 +76,17 @@ function setViewport(mobile: boolean) {
   }));
 }
 
-async function openAt(sessionId: string, listedSessionId = sessionId) {
+async function openAt(
+  sessionId: string,
+  listedSessionId = sessionId,
+  config: SidebarConfig = sidebarConfig,
+) {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const sidebar = <Sidebar open onClose={vi.fn()} />;
   render(
     <QueryClientProvider client={queryClient}>
       <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, sibling_sessions: true }}>
-        <SidebarDataProvider>
+        <SidebarDataProvider config={config}>
           <TooltipProvider>
             <MemoryRouter initialEntries={[`/c/${sessionId}`]}>
               <Routes>
@@ -93,9 +98,12 @@ async function openAt(sessionId: string, listedSessionId = sessionId) {
       </CapabilitiesProvider>
     </QueryClientProvider>,
   );
-  await screen.findByRole("button", { name: /^Oncall/ });
   // The open session's row arrives with the rest of its family in one list page.
-  await waitFor(() => expect(listedIds()).toContain(listedSessionId));
+  await waitFor(() =>
+    expect(
+      document.querySelector(`li[data-sidebar-session-id="${listedSessionId}"]`),
+    ).not.toBeNull(),
+  );
 }
 
 function folder() {
@@ -120,7 +128,22 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-describe("a collapsed project folder", () => {
+describe("sidebar family navigation", () => {
+  it.each([2, 3])(
+    "counts the complete top-level family with a %s-row display page",
+    async (displayPageSize) => {
+      setViewport(false);
+      writeNestedAgentsPlacement("title");
+      sessions = projectSessions().map((session) => ({ ...session, project_id: undefined }));
+      await openAt("conv_coordinator", "conv_coordinator", { ...sidebarConfig, displayPageSize });
+
+      const head = screen.getByRole("link", { name: /conv_coordinator/ });
+      expect(within(head).getByTestId("session-row-family-count")).toHaveTextContent("+2");
+      expect(screen.getByRole("link", { name: /conv_standalone/ })).toBeInTheDocument();
+      expect(screen.queryByRole("link", { name: /conv_nested_/ })).toBeNull();
+    },
+  );
+
   it.each([true, false])(
     "keeps an open nested agent reachable with title placement (mobile=%s)",
     async (mobile) => {

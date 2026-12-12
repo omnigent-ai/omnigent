@@ -4516,6 +4516,7 @@ function ConversationList({
                           collapsedFamilies={collapsedFamilies}
                           onToggleFamily={toggleFamily}
                           conversations={sections.pinned}
+                          familyConversations={loadedSections.pinned}
                           activeConversationId={displayedActiveId}
                           pinnedConversationIds={pinnedConversationIds}
                           sessionShortcutSlots={sessionShortcutSlots}
@@ -4710,6 +4711,7 @@ function ConversationList({
                     <ConversationSection
                       title="Shared with me"
                       conversations={sections.shared}
+                      familyConversations={loadedSections.shared}
                       emptyMessage={
                         sharedListOnly && !sessionStatus ? SIDEBAR_FILTER_EMPTY.shared : undefined
                       }
@@ -4753,6 +4755,7 @@ function ConversationList({
                                     )
                               }
                               conversations={group.conversations}
+                              familyConversations={loadedSections.sessions}
                               emptyMessage={
                                 group.title === "Working" && !sessionStatus
                                   ? emptyMessage
@@ -4776,6 +4779,7 @@ function ConversationList({
                         <ConversationSection
                           title="Sessions"
                           conversations={sections.sessions}
+                          familyConversations={loadedSections.sessions}
                           emptyMessage={sessionStatus ? undefined : SIDEBAR_FILTER_EMPTY[activeTab]}
                           footer={sessionStatus}
                           collapsed={effectiveCollapsedSections.includes("Chats")}
@@ -5680,7 +5684,7 @@ function ConversationSection({
   muted,
   active,
   conversations,
-  familyConversations = conversations,
+  familyConversations,
   heldConversations,
   activeConversationId,
   pinnedConversationIds,
@@ -5721,7 +5725,7 @@ function ConversationSection({
   active?: boolean;
   conversations: Conversation[];
   /** Complete loaded family data before display pagination. */
-  familyConversations?: Conversation[];
+  familyConversations: Conversation[];
   /** Rows still listed while collapsed (a project folder's open session). */
   heldConversations?: Conversation[];
   /** The active conversation's resolved top-level root id, or null — each row
