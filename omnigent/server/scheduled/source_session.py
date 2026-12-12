@@ -58,6 +58,8 @@ MANAGER_CHECKPOINT: ContextVar[str | None] = ContextVar("manager_checkpoint", de
 MANAGER_CHECKPOINT_CLAIM: ContextVar[tuple[tuple[str, str], str] | None] = ContextVar(
     "manager_checkpoint_claim", default=None
 )
+# A replaced sandbox manager's saved record, already fenced; set per run by the fire path.
+MANAGER_RECOVERY: ContextVar[str | None] = ContextVar("manager_recovery", default=None)
 
 
 def run_prompt_text(task: ScheduledTask) -> str:
@@ -77,6 +79,9 @@ def run_prompt_text(task: ScheduledTask) -> str:
     checkpoint = MANAGER_CHECKPOINT.get()
     if checkpoint is not None:
         text = f"{text.rstrip()}\n\n{_checkpoint_note(checkpoint)}"
+    recovery = MANAGER_RECOVERY.get()
+    if recovery is not None:
+        text = f"{text.rstrip()}\n\n{recovery}"
     return f"{text.rstrip()}\n\n{MANAGER_SENDER_FACTS_NOTE}"
 
 

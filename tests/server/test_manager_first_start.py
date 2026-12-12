@@ -275,7 +275,7 @@ async def test_failed_first_starts_retry_fresh_then_the_third_ends_needs_repair(
     state = manager_state(app.state.factory, app.state.factory.project(project), binding)
     assert state == "needs_repair"
     assert binding["manager_reason"].startswith("The Slack manager's sandbox didn't start: ")
-    assert binding["manager_reason"].endswith("Unlink and link the channel again to retry.")
+    assert binding["manager_reason"].endswith("Use Repair to try again.")
 
 
 @pytest.mark.asyncio
@@ -843,7 +843,7 @@ async def test_a_third_failure_outside_the_launch_path_still_stops_a_fourth_star
     assert tasks.get(task.id).state == "paused"
     skipped = [run for run in tasks.list_runs(task.id)[0] if run.status == "skipped"]
     assert [run.error_code for run in skipped] == ["first_start_attempts_exhausted"]
-    assert skipped[0].error.endswith("Unlink and link the channel again to retry.")
+    assert skipped[0].error.endswith("Use Repair to try again.")
     binding = {"id": binding_id, "manager_task_id": task.id, "channel_id": "C0FIRSTSTART"}
     assert manager_state(app.state.factory, app.state.factory.project(project), binding) == (
         "needs_repair"

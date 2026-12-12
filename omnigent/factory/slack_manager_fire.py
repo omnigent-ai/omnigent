@@ -48,11 +48,13 @@ async def manager_fire_problem(
     from omnigent.server.scheduled.source_session import (
         MANAGER_CHECKPOINT,
         MANAGER_CHECKPOINT_CLAIM,
+        MANAGER_RECOVERY,
     )
 
-    # Each run names only the checkpoint its own binding read carries.
+    # Each run names only the checkpoint and record its own binding read carries.
     MANAGER_CHECKPOINT.set(None)
     MANAGER_CHECKPOINT_CLAIM.set(None)
+    MANAGER_RECOVERY.set(None)
     target = factory_target(task.prompt)
     if target is None:
         return None
@@ -80,16 +82,26 @@ async def manager_fire_problem(
 
 
 def publish_manager_checkpoint(app_state: Any, task: ScheduledTask, payload: Any) -> None:
-    """Name a replaced manager's checkpoint in this run, from the binding preflight read."""
-    from omnigent.factory.beta.slack_manager import CHECKPOINT_FIELD, CHECKPOINT_TASK_FIELD
+    """Name a replaced manager's checkpoint, or its saved record, from the preflight read."""
+    from omnigent.factory.beta.slack_manager import (
+        CHECKPOINT_FIELD,
+        CHECKPOINT_TASK_FIELD,
+        INITIALIZING_FIELD,
+    )
+    from omnigent.factory.beta.slack_recovery import RECOVERY_FIELD, recovery_note
     from omnigent.server.scheduled.source_session import (
         MANAGER_CHECKPOINT,
         MANAGER_CHECKPOINT_CLAIM,
+        MANAGER_RECOVERY,
     )
 
     del app_state
     if payload is None:
         return
+    record = payload.get(RECOVERY_FIELD)
+    if payload.get(INITIALIZING_FIELD) == task.id and isinstance(record, dict):
+        # Cleared with the marker once this start binds, so a retried start carries it too.
+        MANAGER_RECOVERY.set(recovery_note(record))
     target = factory_target(task.prompt)
     value = payload.get(CHECKPOINT_FIELD)
     if (
@@ -123,8 +135,7 @@ async def clear_manager_checkpoint_after_send(app_state: Any) -> None:
 
 
 MAX_FIRST_START_ATTEMPTS = 3
-# Repair refuses a sandbox Lead, so a failed first start is retried by linking again.
-START_RETRY_ADVICE = "Unlink and link the channel again to retry."
+START_RETRY_ADVICE = "Use Repair to try again."
 
 
 def manager_factory(app_state: Any, task: ScheduledTask) -> Any | None:
@@ -176,9 +187,10 @@ async def record_first_start_failure(app_state: Any, task: ScheduledTask, reason
 
 
 async def clear_manager_initializing(app_state: Any, task: ScheduledTask) -> None:
-    """Drop the first-start marker once the watcher's first prompt is saved to its session."""
+    """Drop the first-start marker and its record once the first prompt is saved and bound."""
     from omnigent.factory.beta.slack_link import BINDING_KIND, CLAIM_KIND
     from omnigent.factory.beta.slack_manager import INITIALIZING_FIELD, START_FAILURE_FIELD
+    from omnigent.factory.beta.slack_recovery import RECOVERY_FIELD
 
     target = factory_target(task.prompt)
     factory = manager_factory(app_state, task)
@@ -190,7 +202,7 @@ async def clear_manager_initializing(app_state: Any, task: ScheduledTask) -> Non
             target[0],
             BINDING_KIND,
             target[1],
-            {INITIALIZING_FIELD: None, START_FAILURE_FIELD: None},
+            {INITIALIZING_FIELD: None, START_FAILURE_FIELD: None, RECOVERY_FIELD: None},
             claim_kind=CLAIM_KIND,
             expected_metadata={INITIALIZING_FIELD: task.id},
         )

@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import json
 import logging
-import re
+import time
 import uuid
 from collections.abc import Callable
-from contextlib import suppress
+from contextlib import nullcontext, suppress
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -24,6 +25,16 @@ from omnigent.factory.beta.slack_link import (
     manager_operation,
     manager_operation_expired,
     record,
+)
+from omnigent.factory.beta.slack_recovery import (
+    CHECKED_THROUGH_PATTERN,
+    RECOVERY_FIELD,
+    RecoveryUnreadable,
+    _text,
+    fallback_record,
+    read_recovery_record,
+    recovery_residual,
+    validated_checkpoint,
 )
 from omnigent.factory.beta.store import BetaStoreError
 from omnigent.factory.project_settings import factory_enabled
@@ -868,12 +879,21 @@ def ensure_manager(
     agent_id: str | Callable[[ScheduledTask | None], tuple[str, tuple[str, ...]]],
     *,
     placement: ManagerPlacement,
+    held: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Rebuild a canonical watcher; the binding is the only source of desired state."""
+    """Rebuild a canonical watcher; the binding is the only source of desired state.
+
+    *held* is the payload of a manager operation the caller already holds.
+    """
     tasks = factory.slack_manager_tasks()
     if tasks is None:
         raise OmnigentError("Automations are unavailable", code=ErrorCode.CONFLICT)
-    with manager_operation(factory.beta, project.id, binding_id) as payload:
+    operation = (
+        nullcontext(held)
+        if held is not None
+        else manager_operation(factory.beta, project.id, binding_id)
+    )
+    with operation as payload:
         cleanup_pending_manager(factory, project.id, binding_id, payload, actor=project.user_id)
         previous_id: str | None = payload.get("manager_task_id")
         previous = tasks.get(previous_id) if previous_id else None
@@ -1090,8 +1110,6 @@ CHECKPOINT_RESIDUAL = (
     "Deliveries the replaced manager left uncertain (DELIVERY_PENDING) are not carried over; "
     "check the Lead's threads for them."
 )
-_CHECKED_THROUGH_PATTERN = re.compile(r"CHECKED_THROUGH:\s*(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)")
-_CHECKPOINT_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 
 
 def carried_checkpoint(
@@ -1111,25 +1129,9 @@ def carried_checkpoint(
         data = item.data
         if not isinstance(data, MessageData) or data.role != "assistant":
             continue
-        text = "\n".join(
-            block.get("text", "")
-            for block in data.content
-            if isinstance(block, dict) and isinstance(block.get("text"), str)
-        )
-        found = _CHECKED_THROUGH_PATTERN.findall(text)
-        if not found:
-            continue
-        try:
-            value = datetime.strptime(found[-1], _CHECKPOINT_FORMAT).replace(tzinfo=UTC)
-        except ValueError:
-            return stored
-        if value > now:
-            return stored
-        if stored is not None and value < datetime.strptime(stored, _CHECKPOINT_FORMAT).replace(
-            tzinfo=UTC
-        ):
-            return stored
-        return value.strftime(_CHECKPOINT_FORMAT)
+        found = CHECKED_THROUGH_PATTERN.findall(_text(data))
+        if found:
+            return validated_checkpoint(found[-1], stored, now)
     return stored
 
 
@@ -1146,6 +1148,229 @@ def clear_manager_checkpoint(
         claim_kind=CLAIM_KIND,
         expected_metadata={CHECKPOINT_TASK_FIELD: task_id},
     )
+
+
+# A check in flight for less than this is waited out; an older one is stopped once.
+SETTLE_SECONDS = 15 * 60
+ALREADY_STARTING = "The Slack manager is already starting; check again in a few minutes"
+
+
+def repair_sandbox_manager(
+    factory: FactoryRuntime,
+    project: Project,
+    binding_id: str,
+    agent_id: str | Callable[[ScheduledTask | None], tuple[str, tuple[str, ...]]],
+    *,
+    placement: ManagerPlacement,
+    interrupt: Callable[[str], None],
+) -> dict[str, Any]:
+    """Repair a sandbox Lead's manager: save its record, delete it, then start one watcher.
+
+    Each step repeats safely, so a Repair interrupted anywhere is finished by the next one.
+    """
+    tasks = factory.slack_manager_tasks()
+    if tasks is None:
+        raise OmnigentError("Automations are unavailable", code=ErrorCode.CONFLICT)
+    if callable(agent_id):
+        agent_id, _services = agent_id(None)
+    target = (project.id, binding_id)
+    with manager_operation(factory.beta, project.id, binding_id) as payload:
+        cleanup_pending_manager(factory, project.id, binding_id, payload, actor=project.user_id)
+        operation = payload["manager_operation"]
+        task_id: str | None = payload.get("manager_task_id")
+        task = tasks.get(task_id) if task_id else None
+        if placement.guard is not None:
+            placement.guard(task)
+        if task is not None:
+            _require_owner(task, project.user_id)
+        live = (
+            task is not None
+            and task.state != "deleted"
+            and payload.get("created_manager_task_id") == task.id
+            and factory_target(task.prompt) == target
+        )
+        saved = payload.get(RECOVERY_FIELD)
+        recovery = saved if isinstance(saved, dict) else None
+        if live:
+            assert task is not None
+            if payload.get(INITIALIZING_FIELD) == task.id:
+                _refuse_a_start_in_flight(tasks, task)
+            # The watcher still exists, so its own transcript is the newest state.
+            recovery = _settle_and_read(factory, tasks, task, payload, interrupt, recovery)
+        elif recovery is None:
+            recovery = fallback_record(
+                payload["channel_id"], payload.get(CHECKPOINT_FIELD), payload.get("linked_at")
+            )
+        changes: dict[str, Any] = {RECOVERY_FIELD: recovery}
+        if recovery.get("complete") and recovery.get("checked_through"):
+            changes[CHECKPOINT_FIELD] = recovery["checked_through"]
+        if not factory.beta.update_claim_metadata(
+            project.id,
+            BINDING_KIND,
+            binding_id,
+            changes,
+            claim_kind=CLAIM_KIND,
+            expected_metadata={"manager_task_id": task_id, "manager_operation": operation},
+        ):
+            raise OmnigentError("The Slack link changed; retry Repair", code=ErrorCode.CONFLICT)
+        payload.update(changes)
+        if task_id is not None:
+            _delete_watcher(factory, tasks, task, payload, target, owner=project.user_id)
+        # The guard checked the old watcher above; the new one starts on a clear pointer.
+        found = ensure_manager(
+            factory,
+            project,
+            binding_id,
+            agent_id,
+            placement=replace(placement, guard=None),
+            held=payload,
+        )
+    found["manager_residual"] = recovery_residual(recovery)
+    return found
+
+
+def _refuse_a_start_in_flight(tasks: ScheduledTaskStore, task: ScheduledTask) -> None:
+    """A marked first start still in flight answers Repair; a paused or idle one is replaced."""
+    from omnigent.server.scheduled.run_reconciler import STALE_RUN_MAX_AGE_SECONDS
+
+    if task.state != "active" or task.session_id is None:
+        return
+    if tasks.get_in_flight_run_for_conversation(
+        task.session_id, running_since=int(time.time()) - STALE_RUN_MAX_AGE_SECONDS
+    ):
+        raise OmnigentError(ALREADY_STARTING, code=ErrorCode.CONFLICT)
+
+
+def _settle_and_read(
+    factory: FactoryRuntime,
+    tasks: ScheduledTaskStore,
+    task: ScheduledTask,
+    payload: dict[str, Any],
+    interrupt: Callable[[str], None],
+    record: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Pause the watcher, let its check finish, then read its record before any deletion."""
+    from omnigent.server.scheduled.run_reconciler import STALE_RUN_MAX_AGE_SECONDS
+
+    target = factory_target(task.prompt)
+    assert target is not None
+    paused = _pause_repair_snapshot(tasks, task, target)
+    conversations = factory.conversation_store
+    session_id = task.session_id
+    session = (
+        conversations.get_conversation(session_id)
+        if conversations is not None and session_id is not None
+        else None
+    )
+    if session is not None and session_id is not None and conversations is not None:
+        now = int(time.time())
+        run = tasks.get_in_flight_run_for_conversation(
+            session_id, running_since=now - STALE_RUN_MAX_AGE_SECONDS
+        )
+        if run is not None or session.live_status in ("running", "waiting"):
+            began = (run.fired_at or run.scheduled_at) if run is not None else session.updated_at
+            if now - began < SETTLE_SECONDS:
+                raise OmnigentError(
+                    "A check is still running; try Repair again in a minute",
+                    code=ErrorCode.CONFLICT,
+                )
+            try:
+                interrupt(session_id)
+            except Exception:  # the session's status decides below
+                _logger.warning("Could not stop Slack manager %s's check", task.id, exc_info=True)
+            session = conversations.get_conversation(session_id)
+            if session is not None and session.live_status in ("running", "waiting"):
+                raise OmnigentError(
+                    "The stuck check hasn't stopped yet; try Repair again in a minute",
+                    code=ErrorCode.CONFLICT,
+                )
+    stored = payload.get(CHECKPOINT_FIELD)
+    try:
+        found = (
+            read_recovery_record(
+                conversations, session_id, payload["channel_id"], stored, datetime.now(UTC)
+            )
+            if session is not None and session_id is not None and conversations is not None
+            else None
+        )
+    except RecoveryUnreadable:
+        # Nothing is deleted, so the old watcher polls again as the link wants.
+        desired = "paused" if payload.get("desired_state", "active") != "active" else "active"
+        with suppress(OmnigentError):
+            tasks.update(
+                task.id,
+                state=desired,
+                guard=lambda current: _require_repair_snapshot(current, paused),
+            )
+        raise
+    if found is not None:
+        return found
+    # A replacement that never replied still owes the record it was started from.
+    if record is not None and payload.get(INITIALIZING_FIELD) == task.id:
+        return record
+    return fallback_record(payload["channel_id"], stored, payload.get("linked_at"))
+
+
+def _delete_watcher(
+    factory: FactoryRuntime,
+    tasks: ScheduledTaskStore,
+    task: ScheduledTask | None,
+    payload: dict[str, Any],
+    target: tuple[str, str],
+    *,
+    owner: str | None,
+) -> None:
+    """Unlink's order: a retryable teardown, the retirement, then a best-effort teardown."""
+    project_id, binding_id = target
+    task_id = payload["manager_task_id"]
+    linked = dict(payload)
+    if task is not None:
+        teardown_link_sandbox(factory, task, linked, target)
+    action = retire_manager(
+        tasks,
+        project_id,
+        linked,
+        actor=owner,
+        permissions=factory.slack_manager_permissions,
+        snapshot=tasks.get(task_id),
+        target=target,
+    )
+    record(
+        factory.beta,
+        project_id,
+        action,
+        actor=owner,
+        binding_id=binding_id,
+        manager_task_id=task_id,
+    )
+    if action == "manager_removal_failed":
+        raise OmnigentError(
+            "Could not remove the old Slack manager; retry Repair", code=ErrorCode.CONFLICT
+        )
+    cleared = {
+        "manager_task_id": None,
+        "created_manager_task_id": None,
+        INITIALIZING_FIELD: None,
+        START_FAILURE_FIELD: None,
+    }
+    if not factory.beta.update_claim_metadata(
+        project_id,
+        BINDING_KIND,
+        binding_id,
+        cleared,
+        claim_kind=CLAIM_KIND,
+        expected_metadata={
+            "manager_task_id": task_id,
+            "manager_operation": payload["manager_operation"],
+        },
+    ):
+        raise OmnigentError("The Slack link changed; retry Repair", code=ErrorCode.CONFLICT)
+    payload.update(cleared)
+    if task is not None:
+        try:
+            teardown_link_sandbox(factory, task, linked, target)
+        except OmnigentError:
+            _logger.warning("Could not stop Slack link %s's sandbox", binding_id, exc_info=True)
 
 
 def teardown_link_sandbox(

@@ -23,6 +23,7 @@ import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import replace
+from functools import partial
 from typing import Any
 
 from fastapi import APIRouter, Depends, Query, Request
@@ -757,7 +758,11 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         request: Request, binding_id: str, caller: BetaCaller = owner
     ) -> dict[str, Any]:
         """Repair a link's private manager without changing its channel."""
-        from omnigent.factory.beta.slack_manager import ensure_manager, manager_state
+        from omnigent.factory.beta.slack_manager import (
+            ensure_manager,
+            manager_state,
+            repair_sandbox_manager,
+        )
 
         key = parse_id(binding_id)
         if key is None:
@@ -782,12 +787,6 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                 "Start the Lead, then use Repair to set up its Slack manager"
             )
             return binding
-        if placement.execution_target == "managed_sandbox":
-            # Only Link's first start runs a sandbox Lead's manager; Repair can't replace it yet.
-            raise OmnigentError(
-                "The Slack manager can't run yet when the Lead runs in a managed sandbox",
-                code=ErrorCode.CONFLICT,
-            )
         loop = asyncio.get_running_loop()
 
         def resolve_agent(_previous: ScheduledTask | None) -> tuple[str, tuple[str, ...]]:
@@ -796,8 +795,17 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             ).result()
             return chosen, ()
 
+        def interrupt(session_id: str) -> None:
+            handler = getattr(request.app.state, "session_interrupt", None)
+            if handler is None:
+                raise OmnigentError("Interrupt isn't available", code=ErrorCode.RUNNER_UNAVAILABLE)
+            # Bounded: Repair checks the session's status afterwards instead of waiting.
+            asyncio.run_coroutine_threadsafe(handler(request, session_id), loop).result(10)
+
+        # A sandbox Lead's manager is deleted before its replacement starts.
+        sandbox = placement.execution_target == "managed_sandbox"
         found = await request.app.state.factory.slack_manager_executor.run(
-            ensure_manager,
+            partial(repair_sandbox_manager, interrupt=interrupt) if sandbox else ensure_manager,
             request.app.state.factory,
             caller.project,
             key,
