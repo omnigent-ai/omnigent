@@ -368,10 +368,13 @@ def service_command(content: bytes) -> tuple[str, ...]:
 
 
 def loaded_unit() -> dict[str, str]:
-    """What systemd has loaded for the host unit: its file, drop-ins and reload state."""
-    properties = [
-        f"--property={name}" for name in ("FragmentPath", "DropInPaths", "NeedDaemonReload")
-    ]
+    """What systemd has loaded for the host unit: its file, drop-ins and reload state.
+
+    An empty ``FragmentPath`` means no unit; a failed or incomplete answer raises, since
+    it could hide a unit dogfood didn't write.
+    """
+    names = ("FragmentPath", "DropInPaths", "NeedDaemonReload")
+    properties = [f"--property={name}" for name in names]
     result = subprocess.run(
         ["systemctl", "--user", "show", *properties, HOST_SYSTEMD_UNIT],
         capture_output=True,
@@ -379,7 +382,14 @@ def loaded_unit() -> dict[str, str]:
         check=False,
     )
     pairs = (line.partition("=") for line in result.stdout.splitlines())
-    return {key: value.strip() for key, _, value in pairs}
+    loaded = {key: value.strip() for key, _, value in pairs}
+    if result.returncode != 0 or not set(names) <= set(loaded):
+        raise DogfoodError(
+            f"systemd didn't say which {HOST_SYSTEMD_UNIT} it has loaded "
+            f"(`systemctl --user show` exited {result.returncode}). "
+            "Run this again once `systemctl --user status` works."
+        )
+    return loaded
 
 
 def classify_host_service(

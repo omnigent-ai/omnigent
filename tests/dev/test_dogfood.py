@@ -235,6 +235,8 @@ class FakeSystem:
         # What systemd has loaded: drop-ins that override the unit file, and whether its
         # loaded copy is stale.
         self.drop_ins: list[str] = []
+        # The user manager doesn't answer `systemctl show` for the loaded unit, e.g. bus down.
+        self.discovery_fails = False
         self.fragment: str | None = None
         self.on_enable: Callable[[], None] | None = None
         # Runs once `host enable` has replaced the unit; may raise, or return an exit code.
@@ -401,6 +403,8 @@ class FakeSystem:
                 self.host_release = self.running_release()
         elif argv[0] == "systemctl" and "--property=MainPID" in argv:
             code, out = self.main_pid_reply or (0, f"{self.service_pid or 0}\n")
+        elif argv[0] == "systemctl" and "--property=FragmentPath" in argv and self.discovery_fails:
+            code = 1
         elif argv[0] == "systemctl" and "--property=FragmentPath" in argv:
             # systemd may load the unit from elsewhere, e.g. /etc/systemd/user, whether or
             # not the per-user file exists.
@@ -709,6 +713,27 @@ def test_setup_refuses_a_host_unit_it_did_not_write_and_gives_the_manual_steps(
     if where in {"per-user", "elsewhere"}:
         # Only read-only probes of what systemd has loaded ran.
         assert all(argv[:3] == ["systemctl", "--user", "show"] for argv in system.commands)
+
+
+def test_setup_refuses_when_systemd_cant_say_which_host_unit_it_loaded(system, tmp_path) -> None:
+    # A stopped foreign unit in /etc/systemd/user, hidden while the user bus is down.
+    foreign = tmp_path / "etc" / "systemd" / "user" / dogfood.HOST_SYSTEMD_UNIT
+    foreign.parent.mkdir(parents=True)
+    foreign.write_bytes(SYSTEMD_WRAPPED)
+    system.fragment = str(foreign)
+    system.discovery_fails = True
+
+    def manager_recovers() -> None:
+        system.discovery_fails = False
+
+    # The bus is back by the time `host enable` would write a per-user unit over it.
+    system.on_enable = manager_recovers
+
+    with pytest.raises(dogfood.DogfoodError, match="systemd didn't say"):
+        install(system, tmp_path, "a")
+
+    assert not system.ran("host", "enable") and system.events == []
+    assert not system.unit.exists() and foreign.read_bytes() == SYSTEMD_WRAPPED
 
 
 @pytest.mark.parametrize(
