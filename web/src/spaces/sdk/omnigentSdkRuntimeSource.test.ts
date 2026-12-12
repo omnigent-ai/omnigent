@@ -2048,6 +2048,64 @@ describe("omnigent SDK runtime", () => {
           .every((snapshot) => snapshot.items.map((item) => item.id).join() === "a"),
       ).toBe(true);
     });
+    it("sends a follower released by a cancellation with the answered create's ID and version", async () => {
+      await pushEvent({ event: "space.push", live: true });
+      client.data.collection("cards").watch((snapshot) => snapshots.push(snapshot));
+      answerEveryList([]);
+      await vi.advanceTimersByTimeAsync(0);
+
+      void client.data
+        .collection("cards")
+        .create({ title: "New" })
+        .catch(() => undefined);
+      const pendingId = snapshots.at(-1)?.pending?.[0]?.id ?? "";
+      const controller = new AbortController();
+      const first = client.data
+        .collection("cards")
+        .replace(pendingId, { title: "A" }, { ifVersion: "pending", signal: controller.signal });
+      void first.catch(() => undefined);
+      const second = client.data
+        .collection("cards")
+        .replace(pendingId, { title: "B" }, { ifVersion: "pending" });
+      const secondOutcome = second.then(
+        () => "ok",
+        (error: { code?: string }) => error.code,
+      );
+      // The create answers, and the first replacement is cancelled before the answer is processed.
+      answerLast("data.v1.create", { ok: true, result: { id: "card-9", version: "1", value: {} } });
+      controller.abort();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(lastRequest("data.v1.replace").params).toMatchObject({
+        id: "card-9",
+        ifVersion: "1",
+        value: { title: "B" },
+      });
+
+      answerLast("data.v1.replace", {
+        ok: true,
+        result: { id: "card-9", version: "2", value: { title: "B" } },
+      });
+      expect(await secondOutcome).toBe("ok");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(snapshots.at(-1)?.items.map((item) => [item.id, item.version, item.value])).toEqual([
+        ["card-9", "2", { title: "B" }],
+      ]);
+    });
+
+    it("lists a create in pending while the watch's first read is still unanswered", async () => {
+      await pushEvent({ event: "space.push", live: true });
+      client.data.collection("cards").watch((snapshot) => snapshots.push(snapshot));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(snapshots.at(-1)?.status).toBe("loading");
+
+      void client.data
+        .collection("cards")
+        .create({ title: "New" })
+        .catch(() => undefined);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(snapshots.at(-1)?.status).toBe("loading");
+      expect(snapshots.at(-1)?.pending?.map((entry) => entry.value)).toEqual([{ title: "New" }]);
+    });
   });
 
   describe("watch", () => {

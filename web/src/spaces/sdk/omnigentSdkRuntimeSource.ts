@@ -984,6 +984,10 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     (write.followers || []).forEach(function (follower) {
       follower.waitFor = write.waitFor;
       follower.predecessor = previous;
+      // An already-answered predecessor's identity and version go to the followers before they are released.
+      if (previous !== undefined && previous.answer !== undefined) {
+        retargetWrite(follower, previous.answer);
+      }
       linkReady(follower);
     });
     if (writeChains.get(write.chainKey) === write) {
@@ -1575,7 +1579,8 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
           },
           // Shows the current state to the listener, when the watch is live.
           publish: function () {
-            if (active && !stopped && snapshot.status !== 'loading') {
+            // Pending changes show while the watch is still loading its first page; the status stays loading.
+            if (active && !stopped) {
               emit();
             }
           },
