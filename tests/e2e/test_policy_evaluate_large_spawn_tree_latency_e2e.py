@@ -1,4 +1,4 @@
-"""A policy check in a 3,000-member spawn tree costs about what it does in a small one.
+"""A policy check in a 3,000-member spawn tree builds about the rows a small one does.
 
 Claude Code's ``PreToolUse`` hook posts every tool call to
 ``/v1/sessions/{id}/policies/evaluate`` and waits for the verdict before the tool
@@ -9,13 +9,19 @@ proportion to the tree, and the build holds the GIL while it hydrates rows.
 
 The checks run against a real server process, through the real route and real
 policy evaluation. A root session carries a session cost budget that its
-sub-agents inherit, so every check of a sub-agent loads the tree. The test times
-a sub-agent's checks, serially and with four concurrent callers, first in a
-2-member tree and then after growing it to about 3,000 members, past one page of
-the tree read. The extra members are seeded through the server's store, so the
-setup takes seconds. Both sizes are measured on the same server in the same run,
-so box load cancels: neither serial nor concurrent checks may let a large tree
-amplify the check's latency beyond a fixed multiple of the small tree's.
+sub-agents inherit, so every check of a sub-agent loads the tree. The test runs a
+sub-agent's checks, serially and with four concurrent callers, first in a 2-member
+tree and then after growing it to about 3,000 members, past one page of the tree
+read. The extra members are seeded through the server's store, so the setup takes
+seconds.
+
+A server bootstrap counts the conversation rows the store builds: it wraps the
+store's row builder, ``_to_conversation``, with a wrapper that only counts each call
+and calls through with the same arguments, returning the same row. A check in the
+large tree must build at most a fixed handful more rows than one in the small tree:
+the tree's members are read, but only the session's and its root's full rows are
+built. The checks' latencies are reported, and asserted as a ratio only in the CPU
+lane, since how much a built row costs depends on the machine.
 """
 
 from __future__ import annotations
@@ -30,6 +36,7 @@ import httpx
 import pytest
 
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from tests._helpers.cpu_budget import cpu_budgets_enabled
 from tests._helpers.live_server import isolated_local_server
 from tests._helpers.native_session import create_native_session
 from tests._helpers.session import create_sub_agent_sessions
@@ -47,10 +54,63 @@ LARGE_TREE_CHILDREN = 3000
 SERIAL_CHECKS = 15
 CONCURRENT_CALLERS = 4
 CONCURRENT_CHECKS_EACH = 6
-# How much slower a check in the large tree may be than in the small one, serially
-# and with four concurrent callers. Hydrating every member of a 3,002-member tree
-# makes it about 9-22x; reading full rows for only the session and its root, 2-4x.
+# How many more conversation rows a check in the 3,002-member tree may build than one
+# in the 2-member tree. Pre-registered from 3 runs on each side: building every
+# member's full row is 3,001 more per check; building only the session's and its
+# root's is 1 more.
+MAX_EXTRA_ROWS_PER_CHECK = 50
+# CPU lane only: how much slower a check in the large tree may be than in the small one.
 MAX_LATENCY_RATIO = 6.0
+
+# Count every conversation row the server's store builds, and publish the total.
+_SERVER_BOOTSTRAP = """\
+import os
+import threading
+import time
+
+import omnigent.stores.conversation_store.sqlalchemy_store as _store
+
+_built = [0]
+_build = _store._to_conversation
+
+
+def _counted(*args, **kwargs):
+    _built[0] += 1
+    return _build(*args, **kwargs)
+
+
+_store._to_conversation = _counted
+_path = os.environ["CONVERSATION_ROWS_BUILT_FILE"]
+
+
+def _publish():
+    published = None
+    while True:
+        if _built[0] != published:
+            published = _built[0]
+            with open(_path + ".tmp", "w") as out:
+                out.write(str(published))
+            os.replace(_path + ".tmp", _path)
+        time.sleep(0.02)
+
+
+threading.Thread(target=_publish, name="rows-built", daemon=True).start()
+
+from omnigent.cli import main
+
+main()
+"""
+
+
+def _rows_built(path: Path) -> int:
+    """The server's total once it has held still for a moment."""
+    last, steady_since = -1, time.monotonic()
+    while time.monotonic() - steady_since < 0.3:
+        now = int(path.read_text()) if path.exists() else 0
+        if now != last:
+            last, steady_since = now, time.monotonic()
+        time.sleep(0.05)
+    return last
 
 
 def _check(client: httpx.Client, session_id: str) -> float:
@@ -63,10 +123,14 @@ def _check(client: httpx.Client, session_id: str) -> float:
     return elapsed_ms
 
 
-def _latencies(base_url: str, client: httpx.Client, session_id: str) -> dict[str, float]:
-    """Median serial latency, and median latency with concurrent callers."""
+def _latencies(
+    base_url: str, client: httpx.Client, session_id: str, rows_file: Path
+) -> dict[str, float]:
+    """Rows built per serial check, median serial latency, and with concurrent callers."""
     _check(client, session_id)  # the first check after the tree changes can fill caches
+    before = _rows_built(rows_file)
     serial = [_check(client, session_id) for _ in range(SERIAL_CHECKS)]
+    rows_per_check = (_rows_built(rows_file) - before) / SERIAL_CHECKS
 
     def caller(_: int) -> list[float]:
         with httpx.Client(base_url=base_url, trust_env=False, timeout=120) as own:
@@ -75,6 +139,7 @@ def _latencies(base_url: str, client: httpx.Client, session_id: str) -> dict[str
     with ThreadPoolExecutor(CONCURRENT_CALLERS) as pool:
         concurrent = [ms for batch in pool.map(caller, range(CONCURRENT_CALLERS)) for ms in batch]
     return {
+        "rows_built_per_check": rows_per_check,
         "serial_p50_ms": round(statistics.median(serial), 1),
         "concurrent_p50_ms": round(statistics.median(concurrent), 1),
     }
@@ -111,8 +176,13 @@ def test_policy_checks_in_a_large_spawn_tree_cost_about_what_they_do_in_a_small_
     tmp_path: Path,
 ) -> None:
     server_dir = tmp_path / "server"
+    rows_file = tmp_path / "rows_built"
     with (
-        isolated_local_server(server_dir) as base_url,
+        isolated_local_server(
+            server_dir,
+            bootstrap=_SERVER_BOOTSTRAP,
+            env={"CONVERSATION_ROWS_BUILT_FILE": str(rows_file)},
+        ) as base_url,
         httpx.Client(base_url=base_url, trust_env=False, timeout=120) as client,
     ):
         root = create_native_session(
@@ -133,10 +203,10 @@ def test_policy_checks_in_a_large_spawn_tree_cost_about_what_they_do_in_a_small_
             client, agent_id=agent_id, parent_id=root_id, count=1
         )[0]
 
-        small = _latencies(base_url, client, evaluated)
+        small = _latencies(base_url, client, evaluated, rows_file)
 
         _seed_sub_agents(server_dir, root_id=root_id, agent_id=agent_id, count=LARGE_TREE_CHILDREN)
-        large = _latencies(base_url, client, evaluated)
+        large = _latencies(base_url, client, evaluated, rows_file)
 
     print(
         json.dumps(
@@ -147,6 +217,13 @@ def test_policy_checks_in_a_large_spawn_tree_cost_about_what_they_do_in_a_small_
             }
         )
     )
+    extra = large["rows_built_per_check"] - small["rows_built_per_check"]
+    assert extra <= MAX_EXTRA_ROWS_PER_CHECK, (
+        f"a check in the {2 + LARGE_TREE_CHILDREN}-member tree built {extra:.0f} more "
+        f"conversation rows than one in the 2-member tree (limit {MAX_EXTRA_ROWS_PER_CHECK})"
+    )
+    if not cpu_budgets_enabled():
+        return
     problems = []
     for key in ("serial_p50_ms", "concurrent_p50_ms"):
         ratio = large[key] / small[key]
