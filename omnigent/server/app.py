@@ -3770,6 +3770,8 @@ def create_app(
             sandbox_config=sandbox_config,
             deployment_gate=host_session_recovery,
             recovery_prompt=(server_config or {}).get("recovery_prompt"),
+            startup_inputs=factory_inputs,
+            app=app,
         )
         if host_store is not None and host_session_recovery is not False
         else None

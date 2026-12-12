@@ -5,11 +5,11 @@ from __future__ import annotations
 import asyncio
 import logging
 from dataclasses import replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from omnigent.db.utils import now_epoch
-from omnigent.entities import Conversation
+from omnigent.entities import Conversation, ConversationItem
 from omnigent.server.feature_flags import DeploymentGate, deployment_gate_enabled
 from omnigent.server.schemas import ErrorDetail
 from omnigent.session_recovery import (
@@ -21,7 +21,7 @@ from omnigent.session_recovery import (
     RECOVERY_RETRY_S,
     SessionRecovery,
 )
-from omnigent.stores.conversation_store import runner_seen_is_fresh
+from omnigent.stores.conversation_store import STARTUP_LABEL, runner_seen_is_fresh
 from omnigent.util.session_lifecycle import is_session_closed
 
 if TYPE_CHECKING:
@@ -29,6 +29,7 @@ if TYPE_CHECKING:
     from omnigent.server.host_registry import HostConnection, HostRegistry
     from omnigent.server.managed_hosts import ManagedSandboxDeployment
     from omnigent.server.runner_session_init import RunnerSessionInitializer
+    from omnigent.server.startup_inputs import ManagedStartupInputs
     from omnigent.stores.conversation_store import ConversationStore
     from omnigent.stores.host_store import HostStore
 
@@ -183,6 +184,8 @@ class HostSessionRecoverer:
         *,
         deployment_gate: DeploymentGate = False,
         recovery_prompt: str | None = None,
+        startup_inputs: ManagedStartupInputs | None = None,
+        app: Any = None,
     ) -> None:
         self.store = store
         self.hosts = hosts
@@ -192,6 +195,11 @@ class HostSessionRecoverer:
         self.sandbox_config = sandbox_config
         self.deployment_gate = deployment_gate
         self.recovery_prompt = recovery_prompt
+        # Saved-input service and app, used to drain queued input after a runner restart.
+        self.startup_inputs = startup_inputs
+        self.app = app
+        # Host id -> (its current connection, queued session id -> restart state).
+        self._queued_restarts: dict[str, tuple[HostConnection, dict[str, str]]] = {}
         self._retirement_tasks: set[asyncio.Task[None]] = set()
         self._validate_prompt(recovery_prompt)
         for config in sandbox_config.configs if sandbox_config is not None else ():
@@ -373,7 +381,11 @@ class HostSessionRecoverer:
         owner = await asyncio.to_thread(self.store.get_session_owner, session_id, owner_only=True)
         if owner is not None and owner != connection.owner:
             return
-        if await asyncio.to_thread(self.store.list_pending_inputs, session_id):
+        queued = await asyncio.to_thread(self.store.list_pending_inputs, session_id)
+        if queued:
+            await self._restart_for_queued_input(
+                connection, conv, session_id, queued, live_runners
+            )
             return
         recovery = await asyncio.to_thread(self.store.get_session_recovery, session_id)
         if recovery is not None:
@@ -524,6 +536,65 @@ class HostSessionRecoverer:
             )
             if attempt.attempts >= MAX_RECOVERY_ATTEMPTS:
                 await self._fail(conv, retry, f"Automatic session recovery stopped: {exc}")
+
+    def _queued_restart_states(self, connection: HostConnection) -> dict[str, str]:
+        """Restart states for this connection; a replacement connection starts over."""
+        entry = self._queued_restarts.get(connection.host_id)
+        if entry is None or entry[0] is not connection:
+            entry = (connection, {})
+            self._queued_restarts[connection.host_id] = entry
+        return entry[1]
+
+    async def _restart_for_queued_input(
+        self,
+        connection: HostConnection,
+        conv: Conversation,
+        session_id: str,
+        queued: list[ConversationItem],
+        live_runners: list[str],
+    ) -> None:
+        """Queued input is the next turn: restart its runner once per connection, then drain."""
+        from omnigent.server.routes.sessions import _launch_runner_on_host
+
+        if (
+            self.startup_inputs is None
+            or self.app is None
+            or conv.labels.get(STARTUP_LABEL) == "cancelled"
+            or all(item.status == "failed" for item in queued)
+        ):
+            return
+        states = self._queued_restart_states(connection)
+        if session_id in states:
+            return
+        if conv.runner_id and self.runners.runner_is_online(conv.runner_id):
+            states[session_id] = "drained"
+            await self.startup_inputs.deliver_pending(self.app, session_id, conv)
+            return
+        if conv.runner_id in live_runners or runner_seen_is_fresh(conv.runner_last_seen):
+            return
+        states[session_id] = "relaunched"
+        try:
+            async with asyncio.timeout(RECOVERY_ATTEMPT_S):
+                launch = await _launch_runner_on_host(conv, self.store, self.hosts, connection)
+                if launch.error or launch.error_code:
+                    raise RuntimeError(launch.error or launch.error_code)
+                while not self.runners.runner_is_online(launch.runner_id):
+                    if self.hosts.get(connection.host_id) is not connection:
+                        return
+                    await asyncio.sleep(0.25)
+        except Exception as exc:  # noqa: BLE001 — any failed launch is reported once, never retried.
+            states[session_id] = "failed"
+            detail = str(exc) or "the runner did not come online"
+            await self.startup_inputs._report_failure(
+                session_id,
+                "queued_relaunch",
+                f"The agent could not restart on its host: {detail[:1000]}",
+            )
+            return
+        states[session_id] = "drained"
+        fresh = await asyncio.to_thread(self.store.get_conversation, session_id)
+        if fresh is not None:
+            await self.startup_inputs.deliver_pending(self.app, session_id, fresh)
 
     async def _continue(
         self, connection: HostConnection, conv: Conversation, attempt: SessionRecovery

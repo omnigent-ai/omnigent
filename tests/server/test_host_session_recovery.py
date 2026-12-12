@@ -7,21 +7,27 @@ from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, Mock
+from uuid import uuid4
 
 import httpx
 import pytest
 
 from omnigent.db.utils import generate_agent_id
 from omnigent.entities import MessageData, NewConversationItem
+from omnigent.server.feature_flags import resolve_feature_flags
 from omnigent.server.host_session_recovery import HostSessionRecoverer, record_turn
 from omnigent.server.managed_hosts import ManagedSandboxConfig, ManagedSandboxDeployment
+from omnigent.server.startup_inputs import ManagedStartupInputs
 from omnigent.session_recovery import (
     RECOVERY_MAX_AGE_S,
     RECOVERY_NOTICE,
     RECOVERY_PROMPT,
 )
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
+from omnigent.stores.conversation_store import PENDING_INPUT_RESPONSE_ID
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, CLOSED_LABEL_VALUE
+from tests._helpers.polling import poll_until_async
 
 
 @pytest.fixture
@@ -980,3 +986,180 @@ async def test_policy_is_rechecked_after_dispatch_claim(recovery: Any, disabled:
         assert state is None
     else:
         assert state.phase == "stopped"
+
+
+QUEUED_TEXT = "Queued while the host was away."
+
+
+def queued_input(store: SqlAlchemyConversationStore, session_id: str) -> str:
+    """Save one queued input, as the send path does."""
+    [item] = store.append(
+        session_id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id=PENDING_INPUT_RESPONSE_ID,
+                status="in_progress",
+                stable_id=uuid4().hex,
+                data=MessageData(
+                    role="user", content=[{"type": "input_text", "text": QUEUED_TEXT}]
+                ),
+            )
+        ],
+    )
+    return item.id
+
+
+def restart_server(recovery: Any, monkeypatch: pytest.MonkeyPatch) -> Any:
+    """A new recoverer and saved-input service on the same store, as after a server restart.
+
+    The runner's host launch is stubbed to bring the runner online; delivery to the runner
+    is stubbed to echo the input back as its transcript item, which the real store then keeps.
+    """
+    service = recovery.service
+    inputs = ManagedStartupInputs(recovery.store, service.hosts)
+    app = SimpleNamespace(
+        state=SimpleNamespace(
+            feature_flags=resolve_feature_flags({}), tunnel_registry={"new": True}
+        )
+    )
+    restarted = HostSessionRecoverer(
+        recovery.store,
+        service.hosts,
+        service.host_store,
+        service.runners,
+        service.initializer,
+        sandbox_config=recovery.sandbox_config,
+        deployment_gate=True,
+        startup_inputs=inputs,
+        app=app,
+    )
+    delivered: list[str] = []
+
+    async def deliver(_app: Any, session_id: str, item: Any, **_: Any) -> None:
+        delivered.append(item.id)
+        recovery.store.append(
+            session_id,
+            [
+                NewConversationItem(
+                    type="message",
+                    response_id="turn-2",
+                    stable_id=uuid4().hex,
+                    replaces_pending_id=item.id,
+                    data=MessageData(
+                        role="user", content=[{"type": "input_text", "text": QUEUED_TEXT}]
+                    ),
+                )
+            ],
+        )
+
+    async def host_launch(conv: Any, store: Any, _hosts: Any, _connection: Any, **_: Any) -> Any:
+        store.replace_runner_id(conv.id, "new")
+        recovery.online.add("new")
+        return SimpleNamespace(runner_id="new", error=None, error_code=None)
+
+    recovery.launch.side_effect = host_launch
+    monkeypatch.setattr(inputs, "_deliver", deliver)
+    return SimpleNamespace(service=restarted, inputs=inputs, delivered=delivered)
+
+
+async def assert_queued_input_restarted_once_and_drained(recovery: Any, restarted: Any) -> None:
+    session_id = recovery.conv.id
+    await restarted.service.recover(recovery.connection, [])
+    try:
+        await poll_until_async(lambda: not recovery.store.list_pending_inputs(session_id))
+        recovery.launch.assert_awaited_once()
+        assert len(restarted.delivered) == 1
+        recovery.initializer.initialize.assert_not_awaited()
+        await restarted.service.recover(recovery.connection, [])
+        recovery.launch.assert_awaited_once()
+        assert len(restarted.delivered) == 1
+        recovery.initializer.initialize.assert_not_awaited()
+    finally:
+        await restarted.inputs.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_queued_input_restarts_runner_once_after_host_returns(
+    recovery: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The owner's message is queued mid-turn; the host drops and the server restarts.
+    queued_input(recovery.store, recovery.conv.id)
+    restarted = restart_server(recovery, monkeypatch)
+    await assert_queued_input_restarted_once_and_drained(recovery, restarted)
+
+
+@pytest.mark.asyncio
+async def test_message_sent_after_stop_restarts_runner_once(
+    recovery: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The Stop route fences the session and cancels its queue; a later message is new work.
+    recovery.service.stop_recovery(recovery.conv)
+    await ManagedStartupInputs(recovery.store, recovery.service.hosts).cancel(recovery.conv.id)
+    queued_input(recovery.store, recovery.conv.id)
+    restarted = restart_server(recovery, monkeypatch)
+    await assert_queued_input_restarted_once_and_drained(recovery, restarted)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ended", ["stop", "close"])
+async def test_session_ended_before_outage_is_not_restarted(
+    recovery: Any, monkeypatch: pytest.MonkeyPatch, ended: str
+) -> None:
+    session_id = recovery.conv.id
+    queued_input(recovery.store, session_id)
+    if ended == "stop":
+        recovery.service.stop_recovery(recovery.conv)
+        await ManagedStartupInputs(recovery.store, recovery.service.hosts).cancel(session_id)
+        assert recovery.store.list_pending_inputs(session_id) == []
+    else:
+        recovery.store.set_labels(session_id, {CLOSED_LABEL_KEY: CLOSED_LABEL_VALUE})
+    restarted = restart_server(recovery, monkeypatch)
+    await restarted.service.recover(recovery.connection, [])
+    recovery.launch.assert_not_awaited()
+    assert restarted.delivered == []
+    recovery.initializer.initialize.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("opted_in", [True, False])
+async def test_queued_input_restart_requires_host_opt_in(
+    recovery: Any, monkeypatch: pytest.MonkeyPatch, opted_in: bool
+) -> None:
+    queued_input(recovery.store, recovery.conv.id)
+    recovery.connection.hello.recover_interrupted_sessions = opted_in
+    restarted = restart_server(recovery, monkeypatch)
+    if not opted_in:
+        await restarted.service.recover(recovery.connection, [])
+        recovery.launch.assert_not_awaited()
+        assert restarted.delivered == []
+        assert recovery.store.list_pending_inputs(recovery.conv.id)
+        recovery.initializer.initialize.assert_not_awaited()
+        return
+    await assert_queued_input_restarted_once_and_drained(recovery, restarted)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["raises", "error_code"])
+async def test_failed_queued_restart_is_reported_once_and_not_retried(
+    recovery: Any, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    queued_input(recovery.store, recovery.conv.id)
+    restarted = restart_server(recovery, monkeypatch)
+    if failure == "raises":
+        recovery.launch.side_effect = RuntimeError("host refused the launch")
+    else:
+        recovery.launch.side_effect = None
+        recovery.launch.return_value = SimpleNamespace(
+            runner_id="new", error=None, error_code="host_refused"
+        )
+    try:
+        await restarted.service.recover(recovery.connection, [])
+        await restarted.service.recover(recovery.connection, [])
+        recovery.launch.assert_awaited_once()
+        assert recovery.publish_status.call_count == 1
+        assert recovery.publish_status.call_args.args[1] == "failed"
+        assert restarted.delivered == []
+        recovery.initializer.initialize.assert_not_awaited()
+    finally:
+        await restarted.inputs.shutdown()
