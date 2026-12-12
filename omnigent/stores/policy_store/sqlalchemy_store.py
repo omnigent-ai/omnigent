@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from sqlalchemy import asc, select
+from sqlalchemy import Select, asc, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -54,6 +54,33 @@ def _to_entity(row: SqlPolicy) -> Policy:
         created_by=row.created_by,
         workspace_id=row.workspace_id,
     )
+
+
+def _name_taken_query(
+    name: str,
+    *,
+    session_id: str | None = None,
+    exclude_policy_id: str | None = None,
+) -> Select[tuple[str]]:
+    """Select one policy id holding ``name`` in a session, or among defaults when no session.
+
+    Naming the scope lets the planner seek ix_policies_scope_session as well as
+    ix_policies_name_cksum and take whichever range is smaller.
+    """
+    query = (
+        select(SqlPolicy.id)
+        .where(SqlPolicy.workspace_id == current_workspace_id())
+        .where(SqlPolicy.name_cksum == policy_name_cksum(name))
+    )
+    if session_id is None:
+        query = query.where(SqlPolicy.scope == encode_policy_scope("default"))
+    else:
+        query = query.where(SqlPolicy.scope == encode_policy_scope("session")).where(
+            SqlPolicy.session_id == session_id
+        )
+    if exclude_policy_id is not None:
+        query = query.where(SqlPolicy.id != exclude_policy_id)
+    return query.limit(1)
 
 
 class SqlAlchemyPolicyStore(PolicyStore):
@@ -111,19 +138,7 @@ class SqlAlchemyPolicyStore(PolicyStore):
         encoded_params = json.dumps(factory_params) if factory_params else None
 
         def write(session: Session) -> Policy:
-            existing = (
-                session.execute(
-                    select(SqlPolicy)
-                    .where(SqlPolicy.workspace_id == current_workspace_id())
-                    # Only session policies carry a session_id; naming the scope lets
-                    # the check seek ix_policies_scope_session.
-                    .where(SqlPolicy.scope == encode_policy_scope("session"))
-                    .where(SqlPolicy.session_id == session_id)
-                    .where(SqlPolicy.name_cksum == policy_name_cksum(name))
-                )
-                .scalars()
-                .first()
-            )
+            existing = session.scalar(_name_taken_query(name, session_id=session_id))
             if existing is not None:
                 raise IntegrityError(
                     "Duplicate session policy name",
@@ -202,17 +217,8 @@ class SqlAlchemyPolicyStore(PolicyStore):
                 # Session-name uniqueness is enforced here in the application
                 # layer (no unique constraint on the table), so this check is
                 # the guard, not just a nicer error.
-                conflict = (
-                    session.execute(
-                        select(SqlPolicy)
-                        .where(SqlPolicy.workspace_id == current_workspace_id())
-                        .where(SqlPolicy.scope == encode_policy_scope("session"))
-                        .where(SqlPolicy.session_id == session_id)
-                        .where(SqlPolicy.name_cksum == policy_name_cksum(name))
-                        .where(SqlPolicy.id != policy_id)
-                    )
-                    .scalars()
-                    .first()
+                conflict = session.scalar(
+                    _name_taken_query(name, session_id=session_id, exclude_policy_id=policy_id)
                 )
                 if conflict is not None:
                     raise IntegrityError(
@@ -280,16 +286,7 @@ class SqlAlchemyPolicyStore(PolicyStore):
         def write(session: Session) -> Policy:
             # Default-name uniqueness is enforced here (no DB constraint):
             # scan for an existing default with the same name digest.
-            existing = (
-                session.execute(
-                    select(SqlPolicy)
-                    .where(SqlPolicy.workspace_id == current_workspace_id())
-                    .where(SqlPolicy.scope == encode_policy_scope("default"))
-                    .where(SqlPolicy.name_cksum == policy_name_cksum(name))
-                )
-                .scalars()
-                .first()
-            )
+            existing = session.scalar(_name_taken_query(name))
             if existing is not None:
                 raise IntegrityError(
                     "Duplicate default policy name",
@@ -358,17 +355,7 @@ class SqlAlchemyPolicyStore(PolicyStore):
                 # Default-policy name uniqueness is enforced here in the
                 # application layer (no partial unique index — MySQL has
                 # none), so this check is the guard, not just a nicer error.
-                conflict = (
-                    session.execute(
-                        select(SqlPolicy)
-                        .where(SqlPolicy.workspace_id == current_workspace_id())
-                        .where(SqlPolicy.scope == encode_policy_scope("default"))
-                        .where(SqlPolicy.name_cksum == policy_name_cksum(name))
-                        .where(SqlPolicy.id != policy_id)
-                    )
-                    .scalars()
-                    .first()
-                )
+                conflict = session.scalar(_name_taken_query(name, exclude_policy_id=policy_id))
                 if conflict is not None:
                     raise IntegrityError(
                         "Duplicate default policy name",

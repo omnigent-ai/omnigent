@@ -6,9 +6,16 @@ and ``delete`` methods against a real SQLite database.
 
 from __future__ import annotations
 
+import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
+
 import pytest
+import sqlalchemy as sa
+from sqlalchemy.dialects import mysql
 from sqlalchemy.exc import IntegrityError
 
+from omnigent.db.utils import get_or_create_engine
 from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
@@ -50,6 +57,60 @@ def other_session_id(db_uri: str) -> str:
     """
     conv_store = SqlAlchemyConversationStore(db_uri)
     return conv_store.create_conversation().id
+
+
+@contextmanager
+def _name_checks(db_uri: str) -> Iterator[list[sa.sql.compiler.SQLCompiler]]:
+    """Record each policy-id SELECT the store runs, compiled for MySQL."""
+    engine = get_or_create_engine(db_uri)
+    checks: list[sa.sql.compiler.SQLCompiler] = []
+
+    def record(_connection, _cursor, _statement, _parameters, context, _many) -> None:
+        query = context.compiled.statement if context.compiled is not None else None
+        if isinstance(query, sa.Select) and [c.name for c in query.selected_columns] == ["id"]:
+            checks.append(query.compile(dialect=mysql.dialect()))
+
+    sa.event.listen(engine, "before_cursor_execute", record)
+    try:
+        yield checks
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", record)
+
+
+def test_name_checks_select_one_id_by_scope_past_same_named_copies(
+    db_uri: str,
+    store: SqlAlchemyPolicyStore,
+    session_id: str,
+) -> None:
+    """Name checks filter on scope and fetch one id; same names elsewhere never conflict."""
+    conversations = SqlAlchemyConversationStore(db_uri)
+    other = conversations.create_conversation().id
+    store.create(uuid.uuid4().hex, other, "guard", "python", "mod.f")
+    store.create(uuid.uuid4().hex, other, "audit", "python", "mod.f")
+    store.create_default(uuid.uuid4().hex, "shared", "python", "mod.f")
+    local_default = store.create_default(uuid.uuid4().hex, "local", "python", "mod.f")
+
+    with _name_checks(db_uri) as checks:
+        store.create("a" * 32, session_id, "guard", "python", "mod.f")
+        with pytest.raises(IntegrityError):
+            store.create("b" * 32, session_id, "guard", "python", "mod.f")
+        store.create("c" * 32, session_id, "other", "python", "mod.f")
+        assert store.update("c" * 32, session_id, name="audit") is not None
+        with pytest.raises(IntegrityError):
+            store.update("c" * 32, session_id, name="guard")
+        store.create_default("d" * 32, "guard", "python", "mod.f")
+        with pytest.raises(IntegrityError):
+            store.create_default("e" * 32, "shared", "python", "mod.f")
+        assert store.update_default(local_default.id, name="audit") is not None
+        with pytest.raises(IntegrityError):
+            store.update_default(local_default.id, name="shared")
+
+    assert len(checks) == 9
+    for compiled in checks:
+        assert compiled.string.startswith("SELECT policies.id \nFROM policies \nWHERE")
+        assert "policies.scope = %s" in compiled.string
+        assert compiled.string.endswith("LIMIT %s")
+        assert compiled.params[compiled.positiontup[-1]] == 1
 
 
 # ── create_session_policy ───────────────────────────────────────────────────
