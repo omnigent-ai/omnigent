@@ -116,7 +116,8 @@ async def execute_message_tool(
 
     try:
         response = await retry_unaccepted(send, budget=60, retryable=_retryable_send_failure)
-        if response.status_code >= 500 or response.status_code in (408, 429):
+        # 499 is the server's upstream_cancelled, which a backing call can raise after the save.
+        if response.status_code >= 500 or response.status_code in (408, 429, 499):
             raise httpx.HTTPError("Delivery acknowledgement unavailable")
     except httpx.HTTPError as error:
         if _send_was_not_accepted(error):

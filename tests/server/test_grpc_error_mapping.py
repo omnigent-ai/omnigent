@@ -1,4 +1,4 @@
-"""Backend permission denials are handled consistently across session APIs."""
+"""Backend gRPC failures are handled consistently across session APIs."""
 
 from __future__ import annotations
 
@@ -115,19 +115,72 @@ async def test_permission_denied_maps_to_403(
     assert record.attributes["code"] == error["code"]
     assert record.attributes["http_status"] == "403"
     assert record.attributes["error_category"] == ErrorCategory.UPSTREAM.value
+    assert record.attributes["request_id"] == response.headers["X-Request-Id"]
 
 
-@pytest.mark.parametrize("status_name", ["UNAVAILABLE", "UNAUTHENTICATED"])
+@pytest.mark.parametrize("implementation", ["vendored", "grpcio"])
+@pytest.mark.parametrize(
+    ("method", "suffix", "store_method"),
+    [
+        pytest.param("GET", "", "list_conversations", id="listing"),
+        pytest.param("POST", "/events", "_encode_item_data_batch", id="encrypt"),
+    ],
+)
+async def test_unavailable_backing_store_maps_to_retryable_503(
+    catchall_client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    implementation: str,
+    method: str,
+    suffix: str,
+    store_method: str,
+) -> None:
+    session = await create_test_session(catchall_client, name="unavailable-test")
+    path = f"/v1/sessions/{session['id']}{suffix}" if suffix else "/v1/sessions"
+    unavailable = Mock(side_effect=_rpc_error("UNAVAILABLE", implementation))
+    monkeypatch.setattr(SqlAlchemyConversationStore, store_method, unavailable)
+    kwargs = {}
+    if method == "POST":
+        kwargs["json"] = {
+            "type": "external_conversation_item",
+            "data": {
+                "item_type": "message",
+                "item_data": {
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "throttled"}],
+                },
+                "response_id": "resp_throttled",
+            },
+        }
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="omnigent.server.app"):
+        response = await catchall_client.request(method, path, **kwargs)
+
+    unavailable.assert_called()
+    assert response.status_code == 503, response.text
+    error = response.json()["error"]
+    assert error["code"] == "upstream_unavailable"
+    assert "retry" in error["message"]
+    # One WARNING, not an additional "Internal error" ERROR for the 503.
+    (record,) = [r for r in caplog.records if r.name == "omnigent.server.app"]
+    assert record.levelno == logging.WARNING
+    assert record.getMessage().startswith("Backing service unavailable:")
+    assert record.exc_info is not None
+    assert record.attributes["code"] == error["code"]
+    assert record.attributes["http_status"] == "503"
+    assert record.attributes["error_category"] == ErrorCategory.UPSTREAM.value
+    assert record.attributes["request_id"] == response.headers["X-Request-Id"]
+
+
 async def test_other_rpc_errors_remain_500(
     catchall_client: httpx.AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
-    status_name: str,
 ) -> None:
     monkeypatch.setattr(
         SqlAlchemyConversationStore,
         "list_conversations",
-        Mock(side_effect=_rpc_error(status_name)),
+        Mock(side_effect=_rpc_error("UNAUTHENTICATED")),
     )
     with caplog.at_level(logging.WARNING, logger="omnigent.server.app"):
         response = await catchall_client.get("/v1/sessions")
