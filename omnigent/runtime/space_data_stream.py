@@ -169,6 +169,14 @@ class SpaceUpdateHub:
         """Tell a user's sockets on *space_id* that their access ended. Any thread."""
         self._to_loop(self._revoke, space_id, user_id)
 
+    def reconnect_space(self, space_id: str) -> None:
+        """Close every socket on *space_id* with 4409 so each re-subscribes and is re-checked.
+
+        Used when any access to the space changes, including through a group: the hub
+        indexes sockets by user, so it cannot tell which ones a change reaches. Any thread.
+        """
+        self._to_loop(self._close_subscribers, space_id, CLOSE_MOVED, None)
+
     # -- lock-protected helpers (hold ``_lock``) -------------------------------------------
 
     def _log_locked(self, space_id: str) -> SpaceLog:

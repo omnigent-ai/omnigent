@@ -881,6 +881,15 @@ class SpaceService:
             return resolved
         return self._resolve_uncached(app_id)
 
+    def can_read(self, app_id: str) -> bool:
+        """Whether the viewer may read the space now. Refuses without distinguishing a missing
+        space from one the viewer cannot read, as every other call does."""
+        try:
+            self._resolve(app_id)
+        except NotFound:
+            return False
+        return True
+
     def _resolve_uncached(self, app_id: str) -> tuple[Space, SpacePermissions]:
         space = self._record(app_id)
         if space is None:
@@ -982,6 +991,15 @@ class SpaceService:
         return ImmutableDocumentStore(self._files(space), "code/state", limits=_STATE_STORE_LIMITS)
 
     def _publication(self, space: Space) -> dict | None:
+        if self._memoize_access:
+            # One subscribe's snapshot reads the publication once, for all its collections.
+            memo: dict[str, dict | None] = self.__dict__.setdefault("_publications", {})
+            if space.id not in memo:
+                memo[space.id] = self._publication_uncached(space)
+            return memo[space.id]
+        return self._publication_uncached(space)
+
+    def _publication_uncached(self, space: Space) -> dict | None:
         publication = self._state(space).get("publication", "current")
         return publication.to_dict() if publication is not None else None
 

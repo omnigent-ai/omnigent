@@ -1045,7 +1045,9 @@ def create_spaces_router(
         """Answer the space's share mode (``{"mode"}``), which is fixed at creation: naming
         another mode is refused (409 ``mode_fixed``). Needs manage. Answers the space."""
         body = await _body(request)
-        return _json(await run(request, lambda service: service.set_share_mode(app_id, body)))
+        answer = await run(request, lambda service: service.set_share_mode(app_id, body))
+        hub.reconnect_space(app_id)
+        return _json(answer)
 
     @router.get("/spaces/{app_id}/session/status")
     async def space_session_status(app_id: str, request: Request) -> Response:
@@ -1420,6 +1422,9 @@ def create_spaces_router(
                 cache=cache,
                 memoize_access=True,
             )
+            if not service.can_read(app_id):
+                # Read access ended since the reconnect: the socket closes with 4403.
+                raise _Close(4403)
             answers: dict[str, list[dict[str, Any]]] = {}
             errors: dict[str, str] = {}
             for name, limit in collections:
@@ -1644,6 +1649,7 @@ def create_spaces_router(
         space_access=space_access,
         auth_provider=auth_provider,
         permission_store=permission_store,
-        on_access_changed=hub.revoke_user,
+        # Every socket on the space re-subscribes, and its subscribe-time check decides.
+        on_access_changed=lambda space_id, _grantee: hub.reconnect_space(space_id),
     )
     return router

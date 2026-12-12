@@ -30,7 +30,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConver
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.space_store.cache import SpaceCache
 from omnigent.stores.space_store.local import LocalSpaceStore
-from tests.server.routes.test_spaces_routes import ALICE, _as, _published, _rpc
+from tests.server.routes.test_spaces_routes import ALICE, BOB, _as, _published, _rpc
 from tests.spaces.grant_store import SpaceGrantStore
 
 pytestmark = pytest.mark.asyncio
@@ -1058,3 +1058,45 @@ async def test_an_unchanged_epoch_keeps_the_cache(
 
     assert fetched.json()["result"]["value"] == {"title": "v1"}
     assert reads == []  # the same epoch: served from the cache
+
+
+class _GroupGrantStore(SpaceGrantStore):
+    """BOB belongs to the "team" group; every other user stands alone."""
+
+    def caller_principals(self, user_id: str) -> list[str]:
+        return [user_id, "team"] if user_id == BOB else [user_id]
+
+
+def test_removing_a_group_grant_reconnects_its_member_who_then_loses_access(
+    stores: SimpleNamespace, tmp_path: Path
+) -> None:
+    from omnigent.server.auth import LEVEL_READ
+
+    grants = _GroupGrantStore(stores.db_uri)
+    grouped = SimpleNamespace(**{**vars(stores), "permissions": grants})
+    with _client_for(grouped, tmp_path, features="spaces,space_owner_cache") as client:
+        space = _published_sync(client)
+        grants.grant_for_space("team", space["id"], LEVEL_READ)
+
+        with client.websocket_connect(_socket_path(space), headers=_as(BOB)) as member:
+            member.send_json(_subscribe(space))
+            assert member.receive_json()["type"] == "snapshot"
+
+            removed = client.delete(
+                f"/v1/spaces/{space['id']}/permissions/team", headers=_as(ALICE)
+            )
+            assert removed.status_code == 204, removed.text
+            # Every socket on the space reconnects; the member's own check then refuses.
+            with pytest.raises(WebSocketDisconnect) as closed:
+                member.receive_json()
+            assert closed.value.code == 4409
+
+        with client.websocket_connect(_socket_path(space), headers=_as(BOB)) as member:
+            member.send_json(_subscribe(space))
+            with pytest.raises(WebSocketDisconnect) as refused:
+                member.receive_json()
+            assert refused.value.code == 4403
+
+        with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as owner:
+            owner.send_json(_subscribe(space))
+            assert owner.receive_json()["type"] == "snapshot"
