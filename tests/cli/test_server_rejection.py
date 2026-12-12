@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import threading
+import time
 from collections.abc import Iterator
 
 import click
@@ -19,6 +21,7 @@ from omnigent.server_rejection import (
     ServerRejection,
     ServerRejectionError,
     rejection_of,
+    send_waiting_out_rate_limits,
     server_rejection,
 )
 from omnigent.util import http_retry
@@ -249,6 +252,47 @@ def test_streamed_body_is_not_resent(virtual_time: _VirtualTime) -> None:
 
     assert response.status_code == 429
     assert (len(sent), virtual_time.sleeps) == (1, [])
+
+
+def test_a_set_stop_returns_the_429_without_waiting_or_resending(
+    virtual_time: _VirtualTime,
+) -> None:
+    """A 429 that comes back after the stop was set is returned at once, unannounced.
+
+    :param virtual_time: The pacing's deterministic clock.
+    :returns: None.
+    """
+    stop = threading.Event()
+    sent: list[int] = []
+
+    def send() -> httpx.Response:
+        sent.append(1)
+        stop.set()  # e.g. the user pressed Ctrl-C while this request was in flight
+        return httpx.Response(429, headers={"retry-after": "1"})
+
+    response = send_waiting_out_rate_limits(send, stop=stop)
+
+    assert (response.status_code, len(sent), virtual_time.sleeps) == (429, 1, [])
+
+
+def test_setting_the_stop_ends_a_wait_without_a_resend() -> None:
+    """A stop set mid-wait ends the wait at once and returns the last 429, unsent again.
+
+    :returns: None.
+    """
+    stop = threading.Event()
+    sent: list[int] = []
+
+    def send() -> httpx.Response:
+        sent.append(1)
+        return httpx.Response(429, headers={"retry-after": "30"})
+
+    threading.Timer(0.2, stop.set).start()
+    started = time.monotonic()
+    response = send_waiting_out_rate_limits(send, stop=stop)
+
+    assert (response.status_code, len(sent)) == (429, 1)
+    assert time.monotonic() - started < 5
 
 
 def test_cli_help_documents_the_rejection_exit_codes() -> None:
