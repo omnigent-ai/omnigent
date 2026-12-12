@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import importlib.util
+import json
 import re
 import sys
 import textwrap
@@ -253,16 +254,6 @@ def _migration(revision: str, down: str | None, upgrade: str, downgrade: str = "
 
 
 _HISTORY = {
-    "a1_create.py": _migration(
-        "a1",
-        None,
-        """
-        op.create_table("notes", sa.Column("id", sa.Integer, primary_key=True))
-        op.create_index("ix_notes_owner", "notes", ["owner", "id"])
-        op.alter_column("notes", "body", new_column_name="body_deprecated")
-        op.rename_table("old_notes", "old_notes_deprecated")
-        """,
-    ),
     "b2_change.py": _migration(
         "b2",
         "a1",
@@ -276,7 +267,8 @@ _HISTORY = {
             batch_op.drop_column("kind")
             batch_op.alter_column("kind_code", new_column_name="kind")
         op.drop_index("ix_notes_owner", table_name="notes")
-        op.create_index("ix_notes_owner", "notes", ["created", "owner", "id"])
+        op.create_index("ix_notes_owner", "notes", ["owner", "id", "created"])
+        op.create_index("ix_notes_owner_created", "notes", ["owner", "created", "id"])
         op.drop_constraint("pk_notes", "notes", type_="primary")
         op.create_primary_key("pk_notes", "notes", ["owner", "id"])
         op.create_foreign_key("fk_notes_owner", "notes", "owners", ["owner"], ["id"])
@@ -291,32 +283,22 @@ _HISTORY["b2_change.py"] += (
 )
 
 
-def test_migration_rules_use_earlier_migrations_as_history() -> None:
+def test_migration_rules_judge_each_migration_on_its_own() -> None:
     found = lint.migration_violations(_HISTORY, ["b2_change.py"])
     assert {(item.rule, item.table, item.item) for item in found} == {
         ("db-rename-before-drop", "notes", "title"),
         ("db-rename-before-drop", "drafts", ""),
+        # A column swap inside one migration drops the original column.
+        ("db-rename-before-drop", "notes", "kind"),
+        # Recreated under its own name, even with columns appended; the new name passes.
         ("db-index-changed-in-place", "notes", "ix_notes_owner"),
         ("db-primary-key-change", "notes", ""),
         ("db-no-foreign-keys", "notes", ""),
         ("db-no-stored-procedures", "?", ""),
     }
     assert all(item.path == "b2_change.py" and item.line > 0 for item in found)
-    # Unchecked migrations are history only: nothing is reported for them.
+    # Only the checked migrations are judged.
     assert lint.migration_violations(_HISTORY, []) == []
-    # Recreating an index with columns appended keeps every seek it served.
-    appended = {
-        **_HISTORY,
-        "b2_change.py": _migration(
-            "b2",
-            "a1",
-            """
-            op.drop_index("ix_notes_owner", table_name="notes")
-            op.create_index("ix_notes_owner", "notes", ["owner", "id", "created"])
-            """,
-        ),
-    }
-    assert lint.migration_violations(appended, ["b2_change.py"]) == []
 
 
 def test_baseline_grandfathers_model_findings_and_asks_to_remove_fixed_ones() -> None:
@@ -341,26 +323,11 @@ def test_baseline_grandfathers_model_findings_and_asks_to_remove_fixed_ones() ->
 
 
 def _single(upgrade: str, *, helpers: str = "") -> dict[str, str]:
-    """A history of one migration after one that creates ``notes``."""
+    """One migration whose ``upgrade()`` runs ``upgrade``, plus module-level ``helpers``."""
     source = _migration("b2", "a1", upgrade) + (
         f"\n\n{textwrap.dedent(helpers)}" if helpers else ""
     )
-    return {
-        "a1_create.py": _migration(
-            "a1",
-            None,
-            """
-            op.create_table(
-                "notes",
-                sa.Column("id", sa.Integer, primary_key=True),
-                sa.Column("body", sa.String(64)),
-                sa.Column("title", sa.String(64)),
-                sa.Column("kind", sa.String(16)),
-            )
-            """,
-        ),
-        "b2_change.py": source,
-    }
+    return {"b2_change.py": source}
 
 
 def _rules(history: dict[str, str], checked: list[str]) -> set[tuple[str, str, str]]:
@@ -368,42 +335,68 @@ def _rules(history: dict[str, str], checked: list[str]) -> set[tuple[str, str, s
     return {(item.rule, item.table, item.item) for item in found}
 
 
-def test_drop_is_staged_only_for_the_object_that_was_renamed() -> None:
+def test_drop_needs_a_deprecated_name_from_an_earlier_migration() -> None:
+    def rules(upgrade: str, *, helpers: str = "") -> set[tuple[str, str, str]]:
+        return _rules(_single(upgrade, helpers=helpers), ["b2_change.py"])
+
+    drop_body = {("db-rename-before-drop", "notes", "body")}
+    # Names an earlier migration marked deprecated may be dropped.
+    assert rules('op.drop_column("notes", "body_deprecated")') == set()
+    assert rules('op.drop_table("notes_deprecated")') == set()
     # Dropping a table and creating another under its name loses the old rows.
-    recreated = _single(
+    assert rules(
         'op.drop_table("notes")\nop.create_table("notes", sa.Column("id", sa.Integer))'
+    ) == {("db-rename-before-drop", "notes", "")}
+    # A replacement created or renamed into the name, before or after, keeps no data.
+    assert (
+        rules(
+            'op.drop_column("notes", "body")\n'
+            'op.alter_column("notes", "title", new_column_name="body")'
+        )
+        == drop_body
     )
-    assert _rules(recreated, ["b2_change.py"]) == {("db-rename-before-drop", "notes", "")}
-    # Renaming an unrelated column into the dropped name does not keep its data.
-    stolen = _single(
-        'op.drop_column("notes", "body")\n'
-        'op.alter_column("notes", "title", new_column_name="body")'
+    assert (
+        rules(
+            'op.drop_column("notes", "body")\n'
+            'op.add_column("notes", sa.Column("replacement", sa.Integer))\n'
+            'op.alter_column("notes", "replacement", new_column_name="body")'
+        )
+        == drop_body
     )
-    assert _rules(stolen, ["b2_change.py"]) == {("db-rename-before-drop", "notes", "body")}
-    # A rename authorizes dropping the renamed table, not a later table with that name.
-    history = {
-        "a1_create.py": _migration(
-            "a1", None, 'op.create_table("notes", sa.Column("id", sa.Integer))'
-        ),
-        "b2_rename.py": _migration("b2", "a1", 'op.rename_table("notes", "notes_deprecated")'),
-        "c3_drop.py": _migration("c3", "b2", 'op.drop_table("notes_deprecated")'),
-        "d4_create.py": _migration(
-            "d4", "c3", 'op.create_table("notes_deprecated", sa.Column("id", sa.Integer))'
-        ),
-        "e5_drop.py": _migration("e5", "d4", 'op.drop_table("notes_deprecated")'),
+    # The rename to a deprecated name has to be in an earlier, deployed migration.
+    assert rules(
+        'op.alter_column("notes", "body", new_column_name="body_deprecated")\n'
+        'op.drop_column("notes", "body_deprecated")\n'
+        'op.rename_table("drafts", "drafts_deprecated")\n'
+        'op.drop_table("drafts_deprecated")'
+    ) == {
+        ("db-rename-before-drop", "notes", "body_deprecated"),
+        ("db-rename-before-drop", "drafts_deprecated", ""),
     }
-    assert _rules(history, ["c3_drop.py"]) == set()
-    assert _rules(history, ["e5_drop.py"]) == {("db-rename-before-drop", "notes_deprecated", "")}
-    # A table or column that lives only within one migration may be dropped there.
-    scratch = _single(
-        'op.create_table("scratch", sa.Column("id", sa.Integer))\n'
-        'op.add_column("notes", sa.Column("tmp", sa.Integer))\n'
-        'op.drop_column("notes", "tmp")\n'
-        'op.drop_table("scratch")'
+    # Each dialect branch drops the deprecated column; only one runs on an engine.
+    assert (
+        rules(
+            """
+            if op.get_bind().dialect.name == "mysql":
+                op.drop_column("notes", "body_deprecated")
+            else:
+                with op.batch_alter_table("notes") as batch_op:
+                    batch_op.drop_column("body_deprecated")
+            """
+        )
+        == set()
     )
-    assert _rules(scratch, ["b2_change.py"]) == set()
-    # Helper parameters are bound to the call's literals, so an unrelated add through
-    # the same helper does not make a drop look like cleanup of that column.
+    # A table or column that this migration creates may be dropped in it.
+    assert (
+        rules(
+            'op.create_table("scratch", sa.Column("id", sa.Integer))\n'
+            'op.add_column("notes", sa.Column("tmp", sa.Integer))\n'
+            'op.drop_column("notes", "tmp")\n'
+            'op.drop_table("scratch")'
+        )
+        == set()
+    )
+    # Helper parameters are bound to the call's literals.
     helpers = """
         def _add(table, column):
             op.add_column(table, sa.Column(column, sa.Integer))
@@ -411,61 +404,45 @@ def test_drop_is_staged_only_for_the_object_that_was_renamed() -> None:
         def _drop(table, column):
             op.drop_column(table, column)
         """
-    unrelated = _single('_add("notes", "temporary")\n_drop("notes", "body")', helpers=helpers)
-    assert _rules(unrelated, ["b2_change.py"]) == {("db-rename-before-drop", "notes", "body")}
-    own = _single('_add("notes", "temporary")\n_drop("notes", "temporary")', helpers=helpers)
-    assert _rules(own, ["b2_change.py"]) == set()
-    # A name the lint can't resolve identifies nothing: its drop is reported, and an
-    # add or rename under it authorizes no later drop.
-    dynamic = _single(
-        """
-        for column in ("body", "title"):
-            _add("notes", column + "_tmp")
-            _drop("notes", column)
-        """,
-        helpers=helpers,
+    assert (
+        rules('_add("notes", "temporary")\n_drop("notes", "body")', helpers=helpers) == drop_body
     )
-    assert _rules(dynamic, ["b2_change.py"]) == {("db-rename-before-drop", "notes", "?")}
-    history = {
-        "a1_create.py": _migration(
-            "a1", None, 'op.create_table("notes", sa.Column("id", sa.Integer))'
-        ),
-        "b2_rename.py": _migration(
-            "b2",
-            "a1",
-            'for name in ("notes_deprecated",):\n    op.rename_table("notes", name)',
-        ),
-        "c3_drop.py": _migration("c3", "b2", 'op.drop_table("notes_deprecated")'),
-    }
-    assert _rules(history, ["c3_drop.py"]) == {("db-rename-before-drop", "notes_deprecated", "")}
+    assert (
+        rules('_add("notes", "temporary")\n_drop("notes", "temporary")', helpers=helpers) == set()
+    )
+    # A name the lint can't resolve is reported when it is dropped.
+    assert rules(
+        'for column in ("body", "title"):\n    _drop("notes", column)', helpers=helpers
+    ) == {("db-rename-before-drop", "notes", "?")}
     # A module-level helper sees module constants, never its caller's locals: this
     # drops `notes` (the module's `_TABLE`), not the `scratch` table made here.
-    module_scope = _single(
+    assert rules(
         '_TABLE = "scratch"\nop.create_table(_TABLE, sa.Column("id", sa.Integer))\n_drop_table()',
         helpers="""
         def _drop_table():
             op.drop_table(_TABLE)
         """,
-    )
-    assert _rules(module_scope, ["b2_change.py"]) == {("db-rename-before-drop", "notes", "")}
+    ) == {("db-rename-before-drop", "notes", "")}
     # A nested helper sees the function that defines it, so this one drops `scratch`;
     # a sibling it calls is followed too.
-    nested_scope = _single(
-        """
-        _TABLE = "scratch"
-        op.create_table(_TABLE, sa.Column("id", sa.Integer))
+    assert (
+        rules(
+            """
+            _TABLE = "scratch"
+            op.create_table(_TABLE, sa.Column("id", sa.Integer))
 
-        def _drop_scratch():
-            op.drop_table(_TABLE)
+            def _drop_scratch():
+                op.drop_table(_TABLE)
 
-        def _cleanup():
-            _drop_scratch()
-            op.drop_column("notes", "body")
+            def _cleanup():
+                _drop_scratch()
+                op.drop_column("notes", "body")
 
-        _cleanup()
-        """
+            _cleanup()
+            """
+        )
+        == drop_body
     )
-    assert _rules(nested_scope, ["b2_change.py"]) == {("db-rename-before-drop", "notes", "body")}
     # A module constant reassigned to something the lint can't read resolves to nothing.
     reassigned = _single("op.drop_table(_LATER)")
     reassigned["b2_change.py"] = reassigned["b2_change.py"].replace(
@@ -480,85 +457,55 @@ def test_drop_is_staged_only_for_the_object_that_was_renamed() -> None:
         ('getattr(op, "drop_table")("notes")', ""),
         ('drop = op.drop_table\ndrop("notes")', ""),
     ):
-        assert _rules(_single(statement), ["b2_change.py"]) == {
-            ("db-rename-before-drop", "notes", item)
-        }, statement
+        assert rules(statement) == {("db-rename-before-drop", "notes", item)}, statement
+    assert rules('op.execute("ALTER TABLE notes DROP COLUMN body_deprecated")') == set()
     # Dropping a default, a constraint or an index in SQL drops no column, and SQL text
     # inside a string literal runs nothing.
-    harmless = _single(
-        'op.execute("ALTER TABLE notes ALTER COLUMN body DROP DEFAULT")\n'
-        'op.execute("ALTER TABLE notes ALTER COLUMN body DROP NOT NULL, DROP INDEX ix_x")\n'
-        "op.execute(\"SELECT 'DROP TABLE notes'\")"
+    assert (
+        rules(
+            'op.execute("ALTER TABLE notes ALTER COLUMN body DROP DEFAULT")\n'
+            'op.execute("ALTER TABLE notes ALTER COLUMN body DROP NOT NULL")\n'
+            "op.execute(\"SELECT 'DROP TABLE notes'\")"
+        )
+        == set()
     )
-    assert _rules(harmless, ["b2_change.py"]) == set()
-    # Only a rename to a deprecated name retires a column; an ordinary rename does not.
-    renamed = {
-        "a1_create.py": _single("pass")["a1_create.py"],
-        "b2_rename.py": _migration(
-            "b2", "a1", 'op.alter_column("notes", "body", new_column_name="text")'
-        ),
-        "c3_drop.py": _migration("c3", "b2", 'op.drop_column("notes", "text")'),
-    }
-    assert _rules(renamed, ["c3_drop.py"]) == {("db-rename-before-drop", "notes", "text")}
 
 
-def test_type_change_swap_is_not_a_destructive_drop() -> None:
-    literal = _single(
+def test_index_recreated_under_its_name_is_an_in_place_change() -> None:
+    def rules(upgrade: str) -> set[tuple[str, str, str]]:
+        return _rules(_single(upgrade), ["b2_change.py"])
+
+    in_place = {("db-index-changed-in-place", "notes", "ix_notes_owner")}
+    # Whatever the columns, and in either order, recreating under the name is in place.
+    assert (
+        rules(
+            'op.drop_index("ix_notes_owner", table_name="notes")\n'
+            'op.create_index("ix_notes_owner", "notes", ["owner", "id"])'
+        )
+        == in_place
+    )
+    assert (
+        rules(
+            """
+        with op.batch_alter_table("notes") as batch_op:
+            batch_op.drop_index(op.f("ix_notes_owner"))
+            batch_op.create_index(op.f("ix_notes_owner"), ["owner", "created", "id"])
         """
-        op.add_column("notes", sa.Column("kind_code", sa.SmallInteger()))
-        op.execute("UPDATE notes SET kind_code = 1")
-        with op.batch_alter_table("notes") as batch:
-            batch.drop_column("kind")
-            batch.alter_column("kind_code", new_column_name="kind")
-        """
+        )
+        == in_place
     )
-    assert _rules(literal, ["b2_change.py"]) == set()
-    # The shape existing migrations use: a helper whose names are parameters.
-    helper = _single(
-        '_swap("notes", "kind", "kind_code")',
-        helpers="""
-        def _swap(table, column, temporary):
-            op.add_column(table, sa.Column(temporary, sa.SmallInteger()))
-            with op.batch_alter_table(table) as batch:
-                batch.drop_column(column)
-                batch.alter_column(temporary, new_column_name=column)
-        """,
+    assert rules(
+        'op.execute("DROP INDEX ix_notes_owner ON notes")\n'
+        'op.execute("CREATE INDEX ix_notes_owner ON notes (owner, id, created)")'
+    ) == {("db-index-changed-in-place", "?", "ix_notes_owner")}
+    # The extension under a new name, retiring the old index, passes.
+    assert (
+        rules(
+            'op.create_index("ix_notes_owner_created", "notes", ["owner", "created", "id"])\n'
+            'op.drop_index("ix_notes_owner", table_name="notes")'
+        )
+        == set()
     )
-    assert _rules(helper, ["b2_change.py"]) == set()
-    # A temporary name built from bound parameters resolves too.
-    derived = _single(
-        '_swap("notes", "kind")',
-        helpers="""
-        def _swap(table, column):
-            temporary = f"{column}_code"
-            op.add_column(table, sa.Column(temporary, sa.SmallInteger()))
-            with op.batch_alter_table(table) as batch:
-                batch.drop_column(column)
-                batch.alter_column(temporary, new_column_name=column)
-        """,
-    )
-    assert _rules(derived, ["b2_change.py"]) == set()
-    # A copy renamed into another column's name doesn't make this drop a swap.
-    crossed = _single(
-        '_swap("notes", "kind", "kind_code", "title")',
-        helpers="""
-        def _swap(table, column, temporary, target):
-            op.add_column(table, sa.Column(temporary, sa.SmallInteger()))
-            with op.batch_alter_table(table) as batch:
-                batch.drop_column(column)
-                batch.alter_column(temporary, new_column_name=target)
-        """,
-    )
-    assert _rules(crossed, ["b2_change.py"]) == {("db-rename-before-drop", "notes", "kind")}
-    # Without the added copy, the same rename is not a swap.
-    unsupported = _single(
-        """
-        with op.batch_alter_table("notes") as batch:
-            batch.drop_column("kind")
-            batch.alter_column("title", new_column_name="kind")
-        """
-    )
-    assert _rules(unsupported, ["b2_change.py"]) == {("db-rename-before-drop", "notes", "kind")}
 
 
 def test_only_code_that_upgrade_runs_is_checked() -> None:
@@ -704,7 +651,9 @@ def test_model_suppression_goes_on_the_first_line_of_the_column(
     assert unexplained == []
 
 
-def test_the_rule_stays_wired_into_lint_and_ci() -> None:
+def test_ci_rejects_a_newly_grandfathered_finding_at_the_merge_base(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     # Owners review this file, so it pins the wiring that lives in shared files: the
     # rule is registered, the hook runs on a baseline-only change, and CI fails
     # without a merge base instead of skipping the baseline and edit checks.
@@ -722,25 +671,51 @@ def test_the_rule_stays_wired_into_lint_and_ci() -> None:
     assert precommit["env"]["DB_SCHEMA_REQUIRE_BASE"] == "1"
     assert precommit["env"]["DB_SCHEMA_BASE_REF"]
 
-
-def test_baseline_entries_absent_at_the_merge_base_are_reported() -> None:
+    # A repository whose merge base has a baseline and one existing migration.
     base = {
         "existing_tables": ["notes"],
-        "existing_migrations": ["a1.py"],
+        "existing_migrations": ["a1_old.py"],
         "violations": ["db-no-text notes.body", "db-no-json notes.doc"],
     }
+    migration = f"{lint.MIGRATIONS_DIR.as_posix()}/a1_old.py"
+    old_source = _migration("a1", None, 'op.create_table("notes", sa.Column("id", sa.Integer))')
+    (tmp_path / "dev/lint").mkdir(parents=True)
+    (tmp_path / lint.MIGRATIONS_DIR).mkdir(parents=True)
+    (tmp_path / "dev/lint" / lint.BASELINE.name).write_text(json.dumps(base), encoding="utf-8")
+    (tmp_path / migration).write_text(old_source, encoding="utf-8")
+    git(tmp_path, "init", "-q")
+    git(tmp_path, "config", "user.name", "Test")
+    git(tmp_path, "config", "user.email", "test@example.com")
+    git(tmp_path, "add", ".")
+    git(tmp_path, "-c", "core.hooksPath=/dev/null", "commit", "-qm", "base")
+    git(tmp_path, "branch", "base")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv(lint.BASE_REF_ENV, "base")
+    monkeypatch.setenv(lint.REQUIRE_BASE_ENV, "1")
+
+    # Shrinking the baseline is fine; grandfathering a new case in any section is not.
     shrunk = {**base, "violations": ["db-no-text notes.body"]}
-    assert lint.baseline_growth(shrunk, base) == []
+    assert lint._base_checks(shrunk, {}, set()) == ([], [])
     grown = {
         "existing_tables": ["notes", "drafts"],
-        "existing_migrations": ["a1.py", "b2.py"],
+        "existing_migrations": ["a1_old.py", "b2_new.py"],
         "violations": [*base["violations"], "db-no-float notes.ratio"],
     }
-    messages = lint.baseline_growth(grown, base)
+    edited = old_source.replace(
+        'op.create_table("notes", sa.Column("id", sa.Integer))',
+        'op.create_table("notes", sa.Column("id", sa.Integer))\n'
+        '    op.drop_column("drafts", "body")',
+    )
+    (tmp_path / migration).write_text(edited, encoding="utf-8")
+    messages, found = lint._base_checks(grown, {migration: edited}, {"a1_old.py"})
     assert [message.split("`")[1:4] for message in messages] == [
         ["drafts", " was added to ", "existing_tables"],
-        ["b2.py", " was added to ", "existing_migrations"],
+        ["b2_new.py", " was added to ", "existing_migrations"],
         ["db-no-float notes.ratio", " was added to ", "violations"],
+    ]
+    # The edit to the existing migration is checked too, against its merge-base copy.
+    assert [(item.rule, item.table, item.item) for item in found] == [
+        ("db-rename-before-drop", "drafts", "body")
     ]
 
 

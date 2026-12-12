@@ -8,12 +8,13 @@ and the guide section.
 Model rules run over ``OmnigentBase.metadata`` and ``ConversationBase.metadata``,
 with column types compiled for MySQL and PostgreSQL. Migration rules run over the
 ``upgrade()`` path of every migration not listed in the baseline, and of a listed
-migration that the branch edits, reporting only what the edit adds. Migrations are
-replayed in revision order; helper calls bind their parameters to the call's
-literals. A table or column the lint can't resolve identifies nothing: its drop is
-reported, and adding or renaming it authorizes no later drop. A drop is staged only
-when an earlier migration renamed that object to a deprecated name (one containing
-``deprecated``, such as ``body_deprecated``).
+migration that the branch edits, reporting only what the edit adds. Each migration
+is judged on its own: a drop is staged only when the dropped name contains
+``deprecated`` (renamed in an earlier migration, such as ``body_deprecated``) or the
+migration created the object; and recreating an index under a name the migration
+drops is an in-place change. Helper calls bind their parameters to the call's
+literals; a name the lint can't resolve is reported when it is dropped. Whether the
+observation period has passed and no code still uses the object is left to review.
 
 Existing cases are grandfathered in ``db_schema_baseline.json``:
 
@@ -720,36 +721,10 @@ def _mysql_limit_violations(table: Any, mysql_dialect: Any) -> Iterator[Violatio
 class _Migration:
     name: str
     tree: ast.Module
-    revision: str
-    down_revisions: tuple[str, ...]
 
 
 def _parse_migration(name: str, source: str) -> _Migration:
-    tree = ast.parse(source)
-    revision = ""
-    down: tuple[str, ...] = ()
-    for node in tree.body:
-        targets: Sequence[ast.expr] = ()
-        value: ast.expr | None = None
-        if isinstance(node, ast.Assign):
-            targets, value = node.targets, node.value
-        elif isinstance(node, ast.AnnAssign) and node.value is not None:
-            targets, value = [node.target], node.value
-        for target in targets:
-            if not isinstance(target, ast.Name):
-                continue
-            try:
-                literal = ast.literal_eval(value) if value is not None else None
-            except ValueError:
-                continue
-            if target.id == "revision" and isinstance(literal, str):
-                revision = literal
-            elif target.id == "down_revision":
-                if isinstance(literal, str):
-                    down = (literal,)
-                elif isinstance(literal, list | tuple):
-                    down = tuple(str(item) for item in literal)
-    return _Migration(name, tree, revision, down)
+    return _Migration(name, ast.parse(source))
 
 
 def _module_strings(tree: ast.Module) -> dict[str, str | None]:
@@ -1066,46 +1041,9 @@ def _bind(
     return bound
 
 
-def _sorted_migrations(migrations: list[_Migration]) -> list[_Migration]:
-    """Migrations in revision order: each after every revision it revises."""
-    by_revision = {migration.revision: migration for migration in migrations}
-    ordered: list[_Migration] = []
-    seen: set[str] = set()
-
-    def visit(migration: _Migration) -> None:
-        if migration.revision in seen:
-            return
-        seen.add(migration.revision)
-        for parent in migration.down_revisions:
-            if parent in by_revision:
-                visit(by_revision[parent])
-        ordered.append(migration)
-
-    for migration in sorted(migrations, key=lambda item: item.name):
-        visit(migration)
-    return ordered
-
-
 def _deprecated(name: str) -> bool:
     """Whether a rename target marks the object as deprecated, such as ``body_deprecated``."""
     return "deprecated" in name.lower()
-
-
-@dataclass(frozen=True)
-class _Lifetime:
-    """When the table or column now under a name came to have it.
-
-    :param created_in: The migration that created it, ``""`` if before the history.
-    :param renamed_in: The migration that renamed it to this deprecated name, if any.
-        A rename to an ordinary name (``owner`` to ``user_id``) retires nothing.
-    """
-
-    created_in: str = ""
-    renamed_in: str = ""
-
-    def retired_before(self, migration: str) -> bool:
-        """Whether an earlier migration renamed it, so dropping it now is staged."""
-        return bool(self.renamed_in) and self.renamed_in != migration
 
 
 def _column_name(call: ast.Call, names: Mapping[str, str | None]) -> str | None:
@@ -1141,32 +1079,6 @@ def _renamed_column(op: _Op) -> tuple[str, str] | None:
 
 def _resolved(*names: str) -> bool:
     return _UNRESOLVED not in names
-
-
-def _swap_targets(operations: list[_Op]) -> set[tuple[str, str]]:
-    """Columns that a copy added in this migration is renamed to: a type-change swap.
-
-    ``add_column(tmp)``, copy, ``drop_column(col)``, then ``alter_column(tmp,
-    new_column_name=col)`` keeps ``col``'s data, so that drop is not a destructive one.
-    A rename of a column the migration did not add does not make a drop safe, and
-    neither does an add or a rename whose names are unresolved.
-    """
-    added: set[tuple[str, str]] = set()
-    targets: set[tuple[str, str]] = set()
-    for op in operations:
-        if op.name == "add_column":
-            column = _added_column(op)
-            if column is not None and _resolved(op.table, column):
-                added.add((op.table, column))
-        elif op.name == "alter_column":
-            renamed = _renamed_column(op)
-            if (
-                renamed is not None
-                and _resolved(op.table, *renamed)
-                and (op.table, renamed[0]) in added
-            ):
-                targets.add((op.table, renamed[1]))
-    return targets
 
 
 def _sql_text(node: ast.AST | None, strings: Mapping[str, str | None]) -> str | None:
@@ -1206,141 +1118,106 @@ def _sql_drops(sql: str) -> Iterator[tuple[str, str]]:
             yield table, _sql_name(column.group(1))
 
 
+_SQL_DROP_INDEX = re.compile(
+    rf"\bDROP\s+(?:INDEX|KEY)\s+(?:CONCURRENTLY\s+)?(?:IF\s+EXISTS\s+)?({_SQL_IDENTIFIER})",
+    re.IGNORECASE,
+)
+_SQL_CREATE_INDEX = re.compile(
+    rf"\b(?:CREATE\s+(?:UNIQUE\s+)?INDEX|ADD\s+(?:UNIQUE\s+)?(?:INDEX|KEY))\s+"
+    rf"(?:CONCURRENTLY\s+)?(?:IF\s+NOT\s+EXISTS\s+)?({_SQL_IDENTIFIER})",
+    re.IGNORECASE,
+)
+
+
+def _sql_indexes(sql: str, pattern: re.Pattern[str]) -> Iterator[str]:
+    """Index names that ``pattern`` (a drop or a create) finds in the SQL text."""
+    for match in pattern.finditer(_SQL_LITERALS.sub(" ", sql)):
+        name = _sql_name(match.group(1))
+        if name.upper() not in {"ON", "IF"}:
+            yield name
+
+
 def migration_violations(sources: dict[str, str], checked: Iterable[str]) -> list[Violation]:
-    """Change-safety findings in the ``upgrade()`` path of the ``checked`` migrations.
+    """Change-safety findings in the ``upgrade()`` path of each ``checked`` migration.
 
-    Every migration is replayed in revision order and each ``upgrade()`` in source
-    order, tracking when each table and column got its current name. A drop is
-    staged only if that object was renamed by an earlier migration, or lived only
-    within this one; creating or renaming another object under the name later does
-    not count.
+    Each migration is judged on its own, so no state carries between migrations or
+    between alternative branches of one (`if dialect == "mysql": ... else: ...`):
 
-    :param sources: Every migration's source, by path. All of them are history for
-        the checked ones.
+    * A drop of a table or column is staged only when its name contains
+      ``deprecated`` (the rename happened in an earlier migration) or this migration
+      created it. Renaming something into the dropped name here, an unresolved name,
+      and a column swap inside one migration all count as unstaged drops.
+    * Recreating an index under a name this migration also drops is an in-place
+      change; an extension goes under a new name.
+
+    :param sources: Migration sources by path.
     :param checked: Paths of the migrations to report on.
     """
-    migrations = _sorted_migrations(
-        [_parse_migration(name, source) for name, source in sources.items()]
-    )
-    checked = set(checked)
-    tables: dict[str, _Lifetime] = {}
-    columns: dict[tuple[str, str], _Lifetime] = {}
-    index_columns: dict[str, tuple[str, ...]] = {}
     found: list[Violation] = []
-    for migration in migrations:
-        found.extend(_replay(migration, migration.name in checked, tables, columns, index_columns))
+    for path in dict.fromkeys(checked):
+        if path in sources:
+            found.extend(_migration_findings(_parse_migration(path, sources[path])))
     return found
 
 
-def _replay(
-    migration: _Migration,
-    report: bool,
-    tables: dict[str, _Lifetime],
-    columns: dict[tuple[str, str], _Lifetime],
-    index_columns: dict[str, tuple[str, ...]],
-) -> Iterator[Violation]:
-    """Apply one migration's operations to the history, yielding findings if ``report``.
+def _drop_message(kind: str, how: str = "") -> str:
+    return (
+        f"drops a {kind}{how} whose name does not mark it deprecated by an earlier "
+        "migration. Rename it first (to a name containing `deprecated`, such as "
+        "`<name>_deprecated`), observe the deployment, then drop it in a later migration "
+        f"({GUIDE} > Deployment practices)."
+    )
 
-    An operation whose table or column is unresolved records nothing: it does not
-    create, rename or authorize dropping any object, and a drop of it is reported.
-    """
-    operations = _operations(migration)
-    swaps = _swap_targets(operations)
+
+def _migration_findings(migration: _Migration) -> Iterator[Violation]:
+    """The findings of one migration's ``upgrade()`` path, in source order."""
+    created_tables: set[str] = set()
+    created_columns: set[tuple[str, str]] = set()
+    renamed_tables: set[str] = set()
+    renamed_columns: set[tuple[str, str]] = set()
     dropped_indexes: set[str] = set()
+    created_indexes: list[tuple[str, str, _Op]] = []
     primary_key_tables: set[str] = set()
-    here = migration.name
 
     def violation(rule: str, op: _Op, table: str, item: str, message: str) -> Violation:
         return Violation(rule, table, item, message, migration.name, op.line)
 
-    def created_here(table: str) -> bool:
-        return tables.get(table, _Lifetime()).created_in == here
+    def table_drop_staged(table: str) -> bool:
+        if not _resolved(table):
+            return False
+        return table in created_tables or (_deprecated(table) and table not in renamed_tables)
 
-    def move_columns(old: str, new: str | None) -> None:
-        for key in [key for key in columns if key[0] == old]:
-            lifetime = columns.pop(key)
-            if new is not None:
-                columns[(new, key[1])] = lifetime
+    def column_drop_staged(table: str, column: str) -> bool:
+        if not _resolved(table, column):
+            return False
+        if table in created_tables or (table, column) in created_columns:
+            return True
+        return _deprecated(column) and (table, column) not in renamed_columns
 
-    for op in operations:
+    for op in _operations(migration):
         table = op.table
-        if op.name == "create_table":
-            if not _resolved(table):
-                continue
-            move_columns(table, None)
-            tables[table] = _Lifetime(created_in=here)
-            for argument in op.call.args[1:]:
-                if isinstance(argument, ast.Call) and (name := _column_name(argument, op.names)):
-                    columns[(table, name)] = _Lifetime(created_in=here)
+        if op.name == "create_table" and _resolved(table):
+            created_tables.add(table)
         elif op.name == "rename_table":
-            new = _string(_argument(op.call, 1, "new_table_name"), op.names) or _UNRESOLVED
-            lifetime = tables.pop(table, _Lifetime()) if _resolved(table) else None
-            if not _resolved(new):
-                move_columns(table, None)
-                continue
-            # From an unresolved table, whatever now has the new name is unknown.
-            tables[new] = (
-                replace(lifetime, renamed_in=here if _deprecated(new) else "")
-                if lifetime is not None
-                else _Lifetime()
-            )
-            move_columns(new, None)
-            if lifetime is not None:
-                move_columns(table, new)
-        elif op.name == "drop_table" and not op.batch:
-            lifetime = tables.pop(table, _Lifetime())
-            move_columns(table, None)
-            staged = _resolved(table) and (
-                lifetime.created_in == here or lifetime.retired_before(here)
-            )
-            if report and not staged:
-                yield violation(
-                    "db-rename-before-drop",
-                    op,
-                    table,
-                    "",
-                    "drops a table that no earlier migration renamed to a deprecated name. "
-                    "Rename it first (to a name containing `deprecated`, such as "
-                    "`<name>_deprecated`), observe the deployment, then drop it in a later "
-                    f"migration ({GUIDE} > Deployment practices).",
-                )
+            new = _string(_argument(op.call, 1, "new_table_name"), op.names)
+            if new:
+                renamed_tables.add(new)
         elif op.name == "add_column":
             column = _added_column(op)
             if column is not None and _resolved(table, column):
-                columns[(table, column)] = _Lifetime(created_in=here)
+                created_columns.add((table, column))
         elif op.name == "alter_column":
             renamed = _renamed_column(op)
-            if renamed is not None:
-                old, new = renamed
-                lifetime = (
-                    columns.pop((table, old), _Lifetime()) if _resolved(table, old) else None
-                )
-                if _resolved(table, new):
-                    # From an unresolved column, whatever now has the new name is unknown.
-                    columns[(table, new)] = (
-                        replace(lifetime, renamed_in=here if _deprecated(new) else "")
-                        if lifetime is not None
-                        else _Lifetime()
-                    )
+            if renamed is not None and _resolved(table, renamed[1]):
+                renamed_columns.add((table, renamed[1]))
+        elif op.name == "drop_table" and not op.batch:
+            if not table_drop_staged(table):
+                yield violation("db-rename-before-drop", op, table, "", _drop_message("table"))
         elif op.name == "drop_column":
-            name = _dropped_column(op)
-            lifetime = columns.pop((table, name), _Lifetime())
-            staged = _resolved(table, name) and (
-                created_here(table)
-                or lifetime.created_in == here
-                or lifetime.retired_before(here)
-                or (table, name) in swaps
-            )
-            if report and not staged:
+            column = _dropped_column(op)
+            if not column_drop_staged(table, column):
                 yield violation(
-                    "db-rename-before-drop",
-                    op,
-                    table,
-                    name,
-                    "drops a column that no earlier migration renamed to a deprecated name. "
-                    "Rename it first (to a name containing `deprecated`, such as "
-                    "`<name>_deprecated`), observe the deployment, then drop it in a later "
-                    f"migration ({GUIDE} > Deployment practices).",
+                    "db-rename-before-drop", op, table, column, _drop_message("column")
                 )
         elif op.name == "drop_index":
             name = _string(_argument(op.call, 0, "index_name"), op.names)
@@ -1348,42 +1225,21 @@ def _replay(
                 dropped_indexes.add(name)
         elif op.name == "create_index":
             name = _string(_argument(op.call, 0, "index_name"), op.names)
-            new_columns = _string_list(
-                _argument(op.call, 1 if op.batch else 2, "columns"), op.names
-            )
-            before = index_columns.get(name or "")
-            if (
-                report
-                and name in dropped_indexes
-                and before is not None
-                and new_columns is not None
-                and new_columns[: len(before)] != before
-            ):
+            if name:
+                created_indexes.append((name, table, op))
+        elif _changes_primary_key(op) and table not in created_tables:
+            if table not in primary_key_tables:  # The drop and the create are one change.
+                primary_key_tables.add(table)
                 yield violation(
-                    "db-index-changed-in-place",
+                    "db-primary-key-change",
                     op,
                     table,
-                    name or "",
-                    f"recreates the index with columns ({', '.join(new_columns)}) instead of "
-                    f"({', '.join(before)}). Add a new index under a new name and retire the "
-                    f"old one through the staged process ({GUIDE} > Deployment practices).",
+                    "",
+                    "changes an existing table's primary key. Lookups by the old key lose "
+                    "their index; keep a secondary index that leads with the old key columns "
+                    f"and explain the rollout in the PR ({GUIDE} > Primary keys).",
                 )
-            if name and new_columns is not None:
-                index_columns[name] = new_columns
-        elif report and _changes_primary_key(op) and not created_here(table):
-            if table in primary_key_tables:
-                continue  # One finding per table: the drop and the create are one change.
-            primary_key_tables.add(table)
-            yield violation(
-                "db-primary-key-change",
-                op,
-                table,
-                "",
-                "changes an existing table's primary key. Lookups by the old key lose their "
-                "index; keep a secondary index that leads with the old key columns and "
-                f"explain the rollout in the PR ({GUIDE} > Primary keys).",
-            )
-        elif report and op.name == "create_foreign_key":
+        elif op.name == "create_foreign_key":
             yield violation(
                 "db-no-foreign-keys",
                 op,
@@ -1392,7 +1248,7 @@ def _replay(
                 "adds a foreign key. Keep the relationship in bounded application operations "
                 f"({GUIDE} > Types and constraints).",
             )
-        elif report and op.name in ("ForeignKey", "ForeignKeyConstraint"):
+        elif op.name in ("ForeignKey", "ForeignKeyConstraint"):
             yield violation(
                 "db-no-foreign-keys",
                 op,
@@ -1402,35 +1258,28 @@ def _replay(
                 f"operations ({GUIDE} > Types and constraints).",
             )
         elif op.name in _SQL_CALLS:
-            sql = _sql_text(_argument(op.call, 0, "statement"), op.names)
+            sql = _sql_text(_argument(op.call, 0, "statement"), op.names) or ""
             # Raw `DROP TABLE` / `ALTER TABLE ... DROP COLUMN` follow the same staging.
-            for dropped_table, dropped_column in _sql_drops(sql or ""):
-                if dropped_column:
-                    lifetime = columns.pop((dropped_table, dropped_column), _Lifetime())
-                    staged = _resolved(dropped_table, dropped_column) and (
-                        created_here(dropped_table)
-                        or lifetime.created_in == here
-                        or lifetime.retired_before(here)
-                    )
-                else:
-                    lifetime = tables.pop(dropped_table, _Lifetime())
-                    move_columns(dropped_table, None)
-                    staged = _resolved(dropped_table) and (
-                        lifetime.created_in == here or lifetime.retired_before(here)
-                    )
-                if report and not staged:
+            for dropped_table, dropped_column in _sql_drops(sql):
+                staged = (
+                    column_drop_staged(dropped_table, dropped_column)
+                    if dropped_column
+                    else table_drop_staged(dropped_table)
+                )
+                if not staged:
                     kind = "column" if dropped_column else "table"
                     yield violation(
                         "db-rename-before-drop",
                         op,
                         dropped_table,
                         dropped_column,
-                        f"drops a {kind} in raw SQL that no earlier migration renamed to a "
-                        "deprecated name. Rename it first (to a name containing `deprecated`), "
-                        "observe the deployment, then drop it in a later migration "
-                        f"({GUIDE} > Deployment practices).",
+                        _drop_message(kind, " in raw SQL"),
                     )
-            match = _STORED_ROUTINE.search(_SQL_NOISE.sub(" ", sql)) if report and sql else None
+            dropped_indexes.update(_sql_indexes(sql, _SQL_DROP_INDEX))
+            created_indexes.extend(
+                (name, _UNRESOLVED, op) for name in _sql_indexes(sql, _SQL_CREATE_INDEX)
+            )
+            match = _STORED_ROUTINE.search(_SQL_NOISE.sub(" ", sql))
             if match:
                 yield violation(
                     "db-no-stored-procedures",
@@ -1440,6 +1289,17 @@ def _replay(
                     f"creates a stored {match.group(1).lower()}. Keep the logic in the "
                     f"application data-access layer ({GUIDE} > Stored procedures).",
                 )
+    for name, table, op in created_indexes:
+        if name in dropped_indexes:
+            yield violation(
+                "db-index-changed-in-place",
+                op,
+                table,
+                name,
+                "recreates an index under a name this migration drops. Create the changed "
+                "index under a new name, move the queries and hints to it, then retire the "
+                f"old one through the staged process ({GUIDE} > Secondary indexes).",
+            )
 
 
 def _changes_primary_key(op: _Op) -> bool:
@@ -1451,17 +1311,6 @@ def _changes_primary_key(op: _Op) -> bool:
         and item.value.value == "primary"
         for item in op.call.keywords
     )
-
-
-def _string_list(
-    node: ast.AST | None, strings: Mapping[str, str | None]
-) -> tuple[str, ...] | None:
-    if not isinstance(node, ast.List | ast.Tuple):
-        return None
-    values = [_string(element, strings) for element in node.elts]
-    if any(value is None for value in values):
-        return None
-    return tuple(value for value in values if value is not None)
 
 
 # ---------------------------------------------------------------------------
@@ -1514,10 +1363,9 @@ def edited_migration_violations(
 ) -> list[Violation]:
     """Findings that an edit to the existing migration ``path`` adds.
 
-    The migration is checked twice with the rest of history unchanged: as edited and
-    as it was at the merge base. Only findings beyond the base version's are new, so
-    an edit near old drops doesn't report them again. A migration absent at the merge
-    base is new, and all of its findings count.
+    The migration is checked as edited and as it was at the merge base; only findings
+    beyond the base version's are new, so an edit near old drops doesn't report them
+    again. A migration absent at the merge base is new, and all of its findings count.
     """
     found = migration_violations(sources, [path])
     if base_source is None:
