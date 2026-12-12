@@ -31,7 +31,8 @@ code under a running host.
 There is one host service per user. Setup never replaces a host service or a
 running host it didn't start: it stops and prints the manual steps (see
 [Switching from your own host](#switching-from-your-own-host)). `state.json` records
-the path and hash of the unit setup wrote, so dogfood recognizes its own unit.
+the path and hash of the unit setup wrote. Only that exact unit counts as dogfood's: if
+you edit it, setup refuses it like any other unit.
 Update and rollback refuse to restart any other unit.
 
 A host started by a CLI wrapper runs the wrapper's own omnigent, so the dogfood host

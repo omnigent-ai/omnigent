@@ -104,23 +104,6 @@ ExecStart="/opt/tools/corp" "omni" "host-service-entry" "--server" "https://omni
 """
 
 
-def test_classify_tells_own_units_from_users(tmp_path: Path) -> None:
-    host = dogfood.classify_host_service(
-        Path("/u/omnigent-host.service"), SYSTEMD_WRAPPED, tmp_path, "Linux"
-    )
-    assert not host.ours
-    assert host.command[:3] == ("/opt/tools/corp", "omni", "host-service-entry")
-
-    home = tmp_path / "home"
-    python = f"{home}/current/.venv/bin/python"
-    ours = f'ExecStart="{python}" "-P" "-m" "omnigent.host.service_entry" "--server" "x"\n'
-    assert dogfood.classify_host_service(Path("u"), ours.encode(), home, "Linux").ours
-    plist = plistlib.dumps(
-        {"ProgramArguments": ["/usr/bin/python3", "-m", "omnigent.host.service_entry"]}
-    )
-    assert not dogfood.classify_host_service(Path("p"), plist, home, "Darwin").ours
-
-
 def test_prune_keeps_current_previous_and_newest(tmp_path: Path) -> None:
     releases = []
     for index in range(5):
@@ -529,15 +512,22 @@ def test_rollback_and_update_never_restart_a_host_unit_dogfood_did_not_write(
     assert not system.ran("systemctl", "--user", "restart", dogfood.HOST_SYSTEMD_UNIT)
 
 
-@pytest.mark.parametrize("unit", [SYSTEMD_WRAPPED, b'[Service]\nExecStart="/usr/bin/python3"\n'])
+@pytest.mark.parametrize("case", ["wrapper-run unit", "dogfood unit edited since setup"])
 def test_setup_refuses_a_host_unit_it_did_not_write_and_gives_the_manual_steps(
-    system, tmp_path, unit
+    system, tmp_path, case
 ) -> None:
-    system.unit.parent.mkdir(parents=True)
+    if case == "wrapper-run unit":
+        system.unit.parent.mkdir(parents=True)
+        unit = SYSTEMD_WRAPPED
+    else:
+        # It still runs from the dogfood home, but only the recorded hash makes it dogfood's.
+        install(system, tmp_path, "a")
+        unit = system.unit.read_bytes() + b"# edited by the user\n"
+        system.commands.clear()
     system.unit.write_bytes(unit)
 
     with pytest.raises(dogfood.DogfoodError) as refused:
-        install(system, tmp_path, "a")
+        install(system, tmp_path, "b")
 
     message = str(refused.value)
     assert "never replaces a host service it didn't write" in message
@@ -582,11 +572,19 @@ def test_the_installed_copy_reinstalls_itself_without_error(tmp_path, monkeypatc
     assert installed.read_bytes() == SCRIPT.read_bytes()
 
 
-def test_a_unit_dogfood_wrote_through_a_wrapper_is_recognized_as_its_own(system, tmp_path) -> None:
+def test_only_the_unit_dogfood_recorded_is_its_own(system, tmp_path) -> None:
     config, environ = system.config, environ_for(tmp_path)
     system.unit.parent.mkdir(parents=True)
-    system.unit.write_bytes(SYSTEMD_WRAPPED)
+    python = config.current / ".venv" / "bin" / "python"
+    system.unit.write_text(f'[Service]\nExecStart="{python}" "-P" "-m" "omnigent"\n')
+    # Running from the dogfood home isn't enough without the record.
     assert not dogfood.existing_host(config, environ).ours
+    plist = plistlib.dumps({"ProgramArguments": [str(python), "-m", "omnigent"]})
+    assert not dogfood.classify_host_service(Path("p"), plist, "Darwin").ours
+    system.unit.write_bytes(SYSTEMD_WRAPPED)
+    host = dogfood.existing_host(config, environ)
+    assert not host.ours
+    assert host.command[:3] == ("/opt/tools/corp", "omni", "host-service-entry")
 
     dogfood.record_host_unit(config, environ)
 

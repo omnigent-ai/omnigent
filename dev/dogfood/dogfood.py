@@ -312,20 +312,18 @@ def service_command(content: bytes, system: str) -> tuple[str, ...]:
 
 
 def classify_host_service(
-    path: Path, content: bytes, home: Path, system: str, recorded: object = None
+    path: Path, content: bytes, system: str, recorded: object = None
 ) -> ExistingHost:
-    """Tell a dogfood host from a user's own one.
+    """Tell a dogfood host from a user's own one: only the exact unit setup wrote is dogfood's.
 
     :param recorded: ``state.json``'s ``host_unit`` record of the unit dogfood last wrote.
     """
-    command = service_command(content, system)
-    executable = command[0] if command else ""
-    ours = executable.startswith(str(home) + os.sep) or (
+    ours = (
         isinstance(recorded, dict)
         and recorded.get("path") == str(path)
         and recorded.get("sha256") == hashlib.sha256(content).hexdigest()
     )
-    return ExistingHost(path=path, command=command, ours=ours)
+    return ExistingHost(path=path, command=service_command(content, system), ours=ours)
 
 
 def existing_host(config: Config, environ: Mapping[str, str]) -> ExistingHost | None:
@@ -335,7 +333,6 @@ def existing_host(config: Config, environ: Mapping[str, str]) -> ExistingHost | 
     return classify_host_service(
         path,
         path.read_bytes(),
-        config.home,
         platform.system(),
         read_state(config).get("host_unit"),
     )
