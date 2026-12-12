@@ -1052,13 +1052,16 @@ class ManagedStartupInputs:
         if connection is None:
             return
 
+        def runner_is_live() -> bool:
+            return tunnels.get(runner_id) is connection and _feature_enabled(
+                app, Feature.SAVED_MESSAGE_DELIVERY
+            )
+
         async def serve() -> None:
             await asyncio.sleep(random.uniform(0, 1))
             after = None
             attempts = 0
-            while tunnels.get(runner_id) is connection and _feature_enabled(
-                app, Feature.SAVED_MESSAGE_DELIVERY
-            ):
+            while runner_is_live():
                 try:
                     page = await asyncio.to_thread(
                         self.conversations.list_runner_session_statuses,
@@ -1068,9 +1071,7 @@ class ManagedStartupInputs:
                     )
                     if not page:
                         return
-                    if tunnels.get(runner_id) is not connection or not _feature_enabled(
-                        app, Feature.SAVED_MESSAGE_DELIVERY
-                    ):
+                    if not runner_is_live():
                         return
                     ids = [session_id for session_id, _status in page]
                     conversations = await asyncio.to_thread(
@@ -1093,9 +1094,7 @@ class ManagedStartupInputs:
                     )
                     failed_sessions: list[Conversation] = []
                     for conv in conversations.values():
-                        if tunnels.get(runner_id) is not connection or not _feature_enabled(
-                            app, Feature.SAVED_MESSAGE_DELIVERY
-                        ):
+                        if not runner_is_live():
                             return
                         if not self.drains_here(app, conv):
                             continue
@@ -1112,6 +1111,8 @@ class ManagedStartupInputs:
                     if failed_sessions:
                         # A transient read fault gets one more try after the rest of the page.
                         await asyncio.sleep(5)
+                        if not runner_is_live():
+                            return
                         # A failed read may come after a catch-up note committed, so re-read these.
                         failed_ids = [conv.id for conv in failed_sessions]
                         pending = set(
@@ -1125,9 +1126,7 @@ class ManagedStartupInputs:
                             label_keys=(STARTUP_LABEL, EXPIRED_AUTOMATIC_LABEL),
                         )
                         for failed_id in failed_ids:
-                            if tunnels.get(runner_id) is not connection or not _feature_enabled(
-                                app, Feature.SAVED_MESSAGE_DELIVERY
-                            ):
+                            if not runner_is_live():
                                 return
                             conv = fresh_conversations.get(failed_id)
                             if conv is None:

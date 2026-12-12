@@ -1137,6 +1137,7 @@ async def test_runner_recovery_gives_up_after_three_failed_reads(
 @pytest.mark.timeout(60)
 @pytest.mark.parametrize("features", ["saved_message_delivery"])
 @pytest.mark.parametrize("stop", ["flag_off", "disconnect"])
+@pytest.mark.parametrize("fault", ["page_read", "session_error"])
 async def test_runner_recovery_ends_a_retry_wait_when_its_runner_or_flag_goes(
     budget_app: FastAPI,
     db_uri: str,
@@ -1144,6 +1145,7 @@ async def test_runner_recovery_ends_a_retry_wait_when_its_runner_or_flag_goes(
     mock_llm_server_url: str,
     monkeypatch: pytest.MonkeyPatch,
     stop: str,
+    fault: str,
 ) -> None:
     # A stop during the five-second wait ends the pass without another read.
     from tests.server.integration.test_saved_message_recovery_grid import _recovery_stack
@@ -1153,6 +1155,34 @@ async def test_runner_recovery_ends_a_retry_wait_when_its_runner_or_flag_goes(
     ) as env:
         conv = env.session()
         await env.save(conv, "Held while the first read fails.")
+        if fault == "session_error":
+            # One session raises after the page's reads, leaving only the deferred retry.
+            original_deliver = ManagedStartupInputs._deliver_recovered_session
+            raised: list[str] = []
+
+            async def raise_once(self, app, conversation, pending) -> None:
+                if not raised:
+                    raised.append(conversation.id)
+                    raise RuntimeError("Injected session recovery failure")
+                await original_deliver(self, app, conversation, pending)
+
+            monkeypatch.setattr(ManagedStartupInputs, "_deliver_recovered_session", raise_once)
+            with _recovery_queries(
+                env.store, frozenset({"sessions_with_pending_inputs", "get_conversations"})
+            ) as queries:
+                await env.connect()
+                await poll_until_async(lambda: bool(raised), timeout_s=10)
+                reads_before_wait = len(queries)
+                if stop == "flag_off":
+                    env.app.state.feature_flags = FeatureFlags(frozenset())
+                else:
+                    await env.disconnect()
+                await poll_until_async(
+                    lambda: not env.app.state.session_inputs._runner_workers, timeout_s=15
+                )
+            assert len(queries) == reads_before_wait, queries[reads_before_wait:]
+            assert await env.requests() == []
+            return
         with _failing_pending_batch_reads(
             env.store, fail_attempt=lambda attempt: attempt == 1
         ) as (attempts):
