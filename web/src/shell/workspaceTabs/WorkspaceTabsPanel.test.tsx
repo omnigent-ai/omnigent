@@ -48,6 +48,7 @@ import type { PaneSizing } from "../paneSizing";
 import { registerSplitSizing } from "../splitTargetActions";
 import { mainSplitTarget } from "../terminalSplitTarget";
 import { type TerminalLayout, terminalLayoutKeys } from "@/lib/terminalSplitLayout";
+import { useChatStore } from "@/store/chatStore";
 import { useFileFinderStore } from "@/store/fileFinder";
 import type { TerminalGroup } from "@/lib/terminalGroups";
 import {
@@ -173,6 +174,11 @@ vi.mock("./useRecentPullRequestFacts", async (importOriginal) => {
 vi.mock("@/components/BrowserPane/BrowserPane", () => ({
   BrowserPane: ({ active }: { active?: boolean }) => (
     <div data-testid="browser-pane-stub" data-active={String(active ?? true)} />
+  ),
+}));
+vi.mock("@/components/chat/SideChatPane", () => ({
+  SideChatPane: ({ childId }: { childId: string }) => (
+    <div data-testid="side-chat-pane-stub">{childId}</div>
   ),
 }));
 vi.mock("@/hooks/useTerminals", async (importOriginal) => ({
@@ -3643,5 +3649,36 @@ describe("a tab shown as a pane", () => {
     act(() => void openTabAsPane(conversationId, filesId!, { agentKey: AGENT_KEY }));
     act(() => appPaneTabActions(conversationId)!.close(filesId!));
     await waitFor(() => expect(session.store.findTab(filesId!)).toBeUndefined());
+  });
+});
+
+describe("a side chat announced for the session", () => {
+  afterEach(() => useChatStore.setState({ sideChatToOpen: null }));
+
+  const chatTabIds = (sessionId: string) =>
+    workspaceTabsSession(sessionId)
+      .store.tabs()
+      .flatMap((tab) => ("binding" in tab && tab.binding?.kind === "chat" ? [tab.binding.id] : []));
+
+  it("opens its tab, revealing the sidebar unless the chat started in its own tab", async () => {
+    const onReveal = vi.fn();
+    renderPanels([{ conversationId: "s-side-chats", onReveal }]);
+
+    act(() =>
+      useChatStore.setState({
+        sideChatToOpen: { childId: "conv_started", parentId: "s-side-chats", startedInTab: true },
+      }),
+    );
+    await waitFor(() => expect(chatTabIds("s-side-chats")).toEqual(["conv_started"]));
+    expect(onReveal).not.toHaveBeenCalled();
+
+    act(() =>
+      useChatStore.setState({
+        sideChatToOpen: { childId: "conv_asked", parentId: "s-side-chats" },
+      }),
+    );
+    await waitFor(() => expect(chatTabIds("s-side-chats")).toEqual(["conv_started", "conv_asked"]));
+    expect(onReveal).toHaveBeenCalledTimes(1);
+    expect(useChatStore.getState().sideChatToOpen).toBeNull();
   });
 });

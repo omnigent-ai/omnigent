@@ -2726,6 +2726,8 @@ function AppShellImpl() {
     // signal, so it stays queued). Keyed on `conversationId` too, so coming
     // back to the owner re-runs this and still reveals the tab.
     if (sideChatToOpen === null || sideChatToOpen.parentId !== conversationId) return;
+    // Its own tab already shows it; the user may have closed the rail or drawer since.
+    if (sideChatToOpen.startedInTab) return;
     if (tabsModeRef.current) {
       revealTabsSidebar();
       return;

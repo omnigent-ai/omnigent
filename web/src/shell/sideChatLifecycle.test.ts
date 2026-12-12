@@ -23,6 +23,7 @@ function options(overrides: Partial<StartSideChatOptions> = {}): StartSideChatOp
     text: "What changed?",
     awaitingDrafts: { current: [] },
     onCreated: vi.fn(),
+    visit: { current: 0 },
     ...overrides,
   };
 }
@@ -55,7 +56,27 @@ describe("startSideChat on a server-side fork", () => {
     const state = useChatStore.getState();
     expect(state.sideChatComposers["pending:one"]).toBeUndefined();
     expect(state.sideChatDrafts.conv_child).toBe("What changed?");
-    expect(state.sideChatToOpen).toEqual({ childId: "conv_child", parentId: "conv_parent" });
+    expect(state.sideChatToOpen).toEqual({
+      childId: "conv_child",
+      parentId: "conv_parent",
+      startedInTab: true,
+    });
+  });
+
+  it("leaves the reveal to the shell when the panel left the parent during the start", async () => {
+    const visit = { current: 0 };
+    vi.spyOn(sessionsApi, "createSideChat").mockImplementationOnce(async () => {
+      visit.current += 1;
+      return { childSessionId: "conv_child" } as CreatedSideChat;
+    });
+
+    await startSideChat(options({ visit }));
+
+    expect(useChatStore.getState().sideChatToOpen).toEqual({
+      childId: "conv_child",
+      parentId: "conv_parent",
+      startedInTab: false,
+    });
   });
 
   it("keeps the draft and rejects with a toast when the create fails", async () => {
@@ -78,15 +99,21 @@ describe("startSideChat on a native fork", () => {
     useChatStore.setState({ send });
     const create = vi.spyOn(sessionsApi, "createSideChat");
     const awaitingDrafts = { current: ["pending:zero"] };
+    const visit = { current: 0 };
 
-    await startSideChat(options({ harness: "codex-native", awaitingDrafts }));
+    await startSideChat(options({ harness: "codex-native", awaitingDrafts, visit }));
 
     expect(send).toHaveBeenCalledWith("/side What changed?", "agent_parent", undefined, {
       pinnedConversationId: "conv_parent",
+      stayedInSideChatTab: expect.any(Function),
       onError: expect.any(Function),
     });
     expect(awaitingDrafts.current).toEqual(["pending:zero", "pending:one"]);
     expect(create).not.toHaveBeenCalled();
+    const stayed = send.mock.calls[0][3]?.stayedInSideChatTab;
+    expect(stayed?.()).toBe(true);
+    visit.current += 1;
+    expect(stayed?.()).toBe(false);
   });
 
   it("drops the queued draft and rejects when the send fails", async () => {

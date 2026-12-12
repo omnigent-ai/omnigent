@@ -105,7 +105,7 @@ import { SideChatPane } from "@/components/chat/SideChatPane";
 import { useChatStore } from "@/store/chatStore";
 import { useCanStartSideChat, useIsSessionOwner } from "@/hooks/usePermissions";
 import { supportsSideChat } from "@/lib/sideChat";
-import { startSideChat, stopSideChat } from "./sideChatLifecycle";
+import { startSideChat, stopSideChat, useConversationVisit } from "./sideChatLifecycle";
 import { subagentSessionIdFromTab } from "@/lib/subagentTabs";
 import { useSessionAgent } from "@/hooks/useAgents";
 import type { SessionLiveness } from "@/hooks/useSessionLiveness";
@@ -1660,6 +1660,7 @@ function WorkspacePanelImpl({
   // would cross-assign when two launches overlap; the generic path skips the
   // queue entirely and rekeys its own tab directly (see startPendingSideChat).
   const awaitingPendingIdsRef = useRef<string[]>([]);
+  const sideChatVisit = useConversationVisit(conversationId);
   // A side chat the server just created (Codex's native fork, or the generic
   // fork) announces itself via `sideChatToOpen`. If a pending tab is awaiting,
   // rekey it in place; otherwise open a fresh tab. AppShell reveals the rail.
@@ -1689,7 +1690,7 @@ function WorkspacePanelImpl({
         sideChats.open(childId);
       }
     }
-    onRightRailTabChange("sidechat");
+    if (!sideChatToOpen.startedInTab) onRightRailTabChange("sidechat");
     clearSideChatToOpen();
   }, [sideChatToOpen, conversationId, sideChats, onRightRailTabChange, clearSideChatToOpen]);
   // "New side chat" opens an EMPTY tab; the fork isn't created until the first
@@ -1736,6 +1737,7 @@ function WorkspacePanelImpl({
       text,
       awaitingDrafts: awaitingPendingIdsRef,
       onCreated: (childId) => sideChats.rekey(pendingId, childId),
+      visit: sideChatVisit,
     });
   // The selected side chat's pane, shown in the rail or the mobile drawer. A
   // `pending:` tab has no child yet; its first send creates the fork.

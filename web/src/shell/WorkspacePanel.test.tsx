@@ -2722,6 +2722,25 @@ describe("WorkspacePanel mobile side chats", () => {
     expect(screen.queryByTestId("side-chats-panel-drawer")).toBeNull();
     expect(screen.getByTestId("side-chat-pane-stub")).toHaveTextContent("conv_side_b");
   });
+
+  it("keeps the rail on the user's tab for a side chat that started in its own tab", () => {
+    openTabs();
+    const { onRightRailTabChange } = renderWorkspace({ rightRailTab: "files" });
+    const announce = (childId: string, startedInTab?: boolean) =>
+      act(() => {
+        useChatStore.setState({ sideChatToOpen: { childId, parentId: "conv_ws", startedInTab } });
+      });
+
+    announce("conv_side_new", true);
+    expect(onRightRailTabChange).not.toHaveBeenCalledWith("sidechat");
+    expect(readSessionWorkspaceState("conv_ws")).toMatchObject({
+      selectedSideChatId: "conv_side_new",
+    });
+    expect(useChatStore.getState().sideChatToOpen).toBeNull();
+
+    announce("conv_side_other");
+    expect(onRightRailTabChange).toHaveBeenCalledWith("sidechat");
+  });
 });
 
 describe("WorkspacePanel side chat view mode", () => {
