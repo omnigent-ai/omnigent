@@ -101,7 +101,10 @@ command finishes. Each update:
    the running release alone.
 3. Waits up to `OMNIGENT_DOGFOOD_DRAIN_TIMEOUT` for running turns to finish. The
    deadline includes the `host status` probes: one still running at the deadline is
-   killed, and the drain counts as timed out. The same holds for the health wait in
+   killed, and the drain counts as timed out. A probe that can't list the host's
+   sessions (a failed command, or an error such as a lost sign-in) doesn't count as
+   idle: the drain keeps asking until the deadline. Setup refuses when it can't tell
+   whose host is running. The same holds for the health wait in
    step 5, where a probe killed at the deadline means rolling back. This
    covers top-level sessions only: `omnigent host status` doesn't list sub-agent
    sessions, so a sub-agent's running turn isn't waited on and ends with the restart.

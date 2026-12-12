@@ -101,6 +101,10 @@ class ProbeTimeout(DogfoodError):
     """A command ran past the deadline it was given and was killed."""
 
 
+class StatusUnavailable(DogfoodError):
+    """`host status` gave no usable answer: that says nothing about whether the host is idle."""
+
+
 # The longest any one `host status` may take where no drain or health deadline applies.
 STATUS_TIMEOUT_S = 60.0
 
@@ -619,11 +623,12 @@ def host_status(
     *,
     timeout: float = STATUS_TIMEOUT_S,
 ) -> list[dict[str, object]]:
-    """Return ``host status`` daemons serving this server's workspace, or ``[]``.
+    """Return ``host status`` daemons serving this server's workspace (``[]`` for none).
 
     Scoped with ``--server`` so another workspace's healthy host can't stand in for ours.
     ``host status --sessions`` makes several requests in a row, so the whole command gets
-    *timeout*; past it, :class:`ProbeTimeout` is raised.
+    *timeout*; past it, :class:`ProbeTimeout` is raised. A failed command or unreadable
+    output raises :class:`StatusUnavailable`.
     """
     args = ("host", "status", "--json", "--sessions", "--server", config.server)
     result = runner.run(
@@ -634,9 +639,11 @@ def host_status(
         timeout=timeout,
     )
     try:
-        daemons = json.loads(result.stdout).get("daemons", [])
-    except (json.JSONDecodeError, AttributeError):
-        return []
+        daemons = json.loads(result.stdout)["daemons"]
+    except (json.JSONDecodeError, KeyError, TypeError) as exc:
+        raise StatusUnavailable(f"`host status` failed (exit {result.returncode})") from exc
+    if result.returncode != 0 or not isinstance(daemons, list):
+        raise StatusUnavailable(f"`host status` failed (exit {result.returncode})")
     return [daemon for daemon in daemons if isinstance(daemon, dict)]
 
 
@@ -670,26 +677,37 @@ def host_pid(daemons: Sequence[Mapping[str, object]]) -> object:
 def drain(
     config: Config, runner: Runner, environ: Mapping[str, str], release: Path | None = None
 ) -> bool:
-    """Wait a bounded time for running turns; return whether some were still running.
+    """Wait a bounded time for running turns; return whether some may still be running.
 
     Each status probe gets only what is left of the deadline (at least a second); a probe
-    that runs past it counts as a drain that timed out.
+    that runs past it counts as a drain that timed out. A probe without a usable session
+    listing (a failed command, or a daemon reporting an error) is retried until the
+    deadline: an unknown host isn't an idle one.
     """
     deadline = time.monotonic() + config.drain_timeout
 
-    def probe() -> list[str]:
+    def probe() -> list[str] | None:
         left = max(deadline - time.monotonic(), 1.0)
-        return running_session_ids(host_status(config, runner, environ, release, timeout=left))
+        try:
+            daemons = host_status(config, runner, environ, release, timeout=left)
+        except StatusUnavailable as exc:
+            runner.say(f"can't list the host's sessions: {exc}")
+            return None
+        if any(daemon.get("error") for daemon in daemons):
+            runner.say(f"can't list the host's sessions: {daemons[0].get('error')}")
+            return None
+        return running_session_ids(daemons)
 
     try:
         running = probe()
-        while running and (left := deadline - time.monotonic()) > 0:
-            runner.say(f"waiting for {len(running)} running session(s) to finish")
+        while running != [] and (left := deadline - time.monotonic()) > 0:
+            known = f"{len(running)} running session(s)" if running else "the host's sessions"
+            runner.say(f"waiting for {known} to finish")
             time.sleep(min(10.0, left))
             running = probe()
     except ProbeTimeout:
         return True
-    return bool(running)
+    return running != []
 
 
 def enable_host(config: Config, runner: Runner, environ: Mapping[str, str]) -> None:
@@ -712,6 +730,8 @@ def wait_for_health(
             daemons = host_status(config, runner, environ, timeout=max(left, 1.0))
         except ProbeTimeout:
             return False
+        except StatusUnavailable:
+            daemons = []  # no answer yet; ask again until the deadline
         if host_is_healthy(daemons, old_pid):
             return True
         time.sleep(min(5.0, max(deadline - time.monotonic(), 0.0)))
@@ -1118,7 +1138,14 @@ def refuse_foreign_daemon(
 
     A unit file isn't enough: the live host must be the dogfood service's own process.
     """
-    pid = host_pid(host_status(config, runner, environ, release))
+    try:
+        daemons = host_status(config, runner, environ, release)
+    except StatusUnavailable as exc:
+        raise DogfoodError(
+            f"Setup couldn't check whether another host serves {config.server}: {exc}. "
+            "Run setup again once `omnigent host status` works."
+        ) from exc
+    pid = host_pid(daemons)
     if pid is None or (existing_host(config, environ) and pid == service_main_pid(runner)):
         return
     raise DogfoodError(

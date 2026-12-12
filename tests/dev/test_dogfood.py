@@ -214,6 +214,9 @@ class FakeSystem:
         # The release the host process was started from, which can differ from `current`.
         self.host_release: str | None = None
         self.on_status: Callable[[], None] | None = None
+        # `host status` calls so far, and how call N fails ("exit", "error" or None).
+        self.status_calls = 0
+        self.status_failure: Callable[[int], str | None] | None = None
         # Releases whose interpreter is gone after the build, so `host status` can't launch.
         self.missing_python: set[str] = set()
         self.broken: set[str] = set()
@@ -277,7 +280,16 @@ class FakeSystem:
         if args[:2] == ["host", "status"]:
             if self.on_status is not None:
                 self.on_status()
-            return 0, json.dumps({"daemons": self.daemons(args)})
+            self.status_calls += 1
+            failure = self.status_failure(self.status_calls) if self.status_failure else None
+            if failure == "exit":
+                return 1, ""
+            daemons = self.daemons(args)
+            if failure == "error":
+                # What the CLI reports when it can't list the host's sessions, e.g. auth.
+                for daemon in daemons:
+                    daemon.update(sessions=[], error="host status failed: 401 Unauthorized")
+            return 0, json.dumps({"daemons": daemons})
         if args[:2] == ["host", "enable"]:
             if self.on_enable is not None:
                 self.on_enable()
@@ -613,8 +625,9 @@ def test_setup_refuses_a_host_unit_it_did_not_write_and_gives_the_manual_steps(
         assert all(argv[:3] == ["systemctl", "--user", "show"] for argv in system.commands)
 
 
-@pytest.mark.parametrize("dogfood_unit", [False, True])
-def test_setup_refuses_a_running_host_it_did_not_start(system, tmp_path, dogfood_unit) -> None:
+@pytest.mark.parametrize("case", ["no unit", "stopped dogfood unit", "status unavailable"])
+def test_setup_refuses_a_running_host_it_did_not_start(system, tmp_path, case) -> None:
+    dogfood_unit = case == "stopped dogfood unit"
     if dogfood_unit:
         # dogfood's own unit is installed but stopped; a host started by hand serves the server.
         install(system, tmp_path, "a")
@@ -622,8 +635,13 @@ def test_setup_refuses_a_running_host_it_did_not_start(system, tmp_path, dogfood
     unit = system.unit.read_bytes() if dogfood_unit else None
     system.host_pid = 4242
     system.commands.clear()
+    expected = "pid 4242"
+    if case == "status unavailable":
+        # Without an answer, setup can't tell whose host it is, so it refuses.
+        system.status_failure = lambda call: "exit"
+        expected = "couldn't check"
 
-    with pytest.raises(dogfood.DogfoodError, match="pid 4242"):
+    with pytest.raises(dogfood.DogfoodError, match=expected):
         install(system, tmp_path, "b")
 
     assert not system.ran("host", "enable")
@@ -792,11 +810,22 @@ def test_an_unexpected_error_after_the_switch_rolls_back(system, tmp_path) -> No
     assert system.host_release == "a" * 12
 
 
-def test_setup_rerun_drains_for_a_bounded_time_then_replaces_the_host(system, tmp_path) -> None:
+@pytest.mark.parametrize("probes", ["answer", "exit", "error"])
+def test_setup_rerun_drains_for_a_bounded_time_then_replaces_the_host(
+    system, tmp_path, probes
+) -> None:
     install(system, tmp_path, "a")
     object.__setattr__(system.config, "drain_timeout", 30.0)
-    system.running_sessions.append({"id": "s1", "status": "running"})
     start = system.now
+    if probes == "answer":
+        system.running_sessions.append({"id": "s1", "status": "running"})
+    else:
+        # No session listing during the drain: an unknown host isn't an idle one. The
+        # first probe after the build, the live-host check, still answers.
+        system.status_calls = 0
+        system.status_failure = lambda call: (
+            probes if call > 1 and system.now < start + 30.0 else None
+        )
 
     assert install(system, tmp_path, "b") == 0
 
