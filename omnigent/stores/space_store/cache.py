@@ -396,7 +396,9 @@ class CachedSpaceFiles(SpaceFiles):
         path = _normalized(path)
         directory, name = _split(path)
         self._cache.commit.run(lambda: self._inner.create_json(path, value))
-        # The write is committed; the listing it changed is refreshed on its next read.
+        # The write is committed. Whatever this path cached for the file before (an absent
+        # answer, say) and for the listing is dropped first, whether or not the fill below lands.
+        self._cache.invalidate(self._space_id, self._scope, directory, name)
         self._cache.invalidate(self._space_id, self._scope, directory, None)
         with self._cache.filling(self._space_id):
             epoch = self._cache.epoch(self._space_id)
