@@ -49,6 +49,7 @@ import type {
   SpaceSelection,
 } from "./spaceBridge";
 import { BridgeError, SELECTION_TEXT_LIMIT, startSpaceBridge } from "./spaceBridge";
+import { subscribeSpacePush, type SpacePushSubscription } from "./spacePushSocket";
 import { ApiError } from "@/lib/sessionsApi";
 import { createSpaceTicketReader, lookupTicketProjectName } from "./spaceTickets";
 import { SPACE_CACHED_READS_MAX_BYTES, spaceWatchCache } from "./spaceWatchCache";
@@ -536,6 +537,7 @@ export function SpaceFrame({
   const frameWindowRef = useRef<Window | null>(null);
   const pendingHelloRef = useRef<unknown>(undefined);
   const bridgeRef = useRef<SpaceBridge | null>(null);
+  const pushRef = useRef<SpacePushSubscription | null>(null);
   // A document gets one port. A later load is a reload or a navigation away, which gets a fresh
   // document and nonce, so a page the frame navigated to can never take over the port.
   const handshakeDoneRef = useRef(false);
@@ -1386,6 +1388,31 @@ export function SpaceFrame({
           }
         },
       });
+      // Push delivers this space's changes once live. Until then, or with no owner key, the frame polls.
+      pushRef.current?.release();
+      pushRef.current = preview
+        ? null
+        : subscribeSpacePush(
+            latest.app.id,
+            {
+              revisionId: latest.content.revision_id,
+              hidden: frameOffScreen(parkedRef.current, latest.ticketsActive),
+            },
+            {
+              onFrame: (frame) => {
+                const bridge = bridgeRef.current;
+                if (!bridge) return;
+                if (frame.kind === "snapshot") {
+                  bridge.deliverChanges(Object.keys(frame.changed), frame.resync, frame.changed);
+                } else if (frame.kind === "changed") {
+                  bridge.deliverChanges(Object.keys(frame.changed), false, frame.changed);
+                } else if (frame.kind === "resync") {
+                  bridge.deliverChanges([], true);
+                }
+              },
+              onLive: (live) => bridgeRef.current?.setPushLive(live),
+            },
+          );
       onStartedRef.current?.();
       // The context carries the same visibility; this keeps the bridge refusing calls off screen.
       bridgeRef.current.setHidden(frameOffScreen(parkedRef.current, latest.ticketsActive));
@@ -1422,6 +1449,8 @@ export function SpaceFrame({
   const stopLeavingFrame = useCallback(() => {
     bridgeRef.current?.dispose();
     bridgeRef.current = null;
+    pushRef.current?.release();
+    pushRef.current = null;
     // A reloaded space asks again before it reads the viewer's sessions or tickets.
     sessionsAccessRef.current = null;
     setSessionsAccess(null);
@@ -1541,6 +1570,8 @@ export function SpaceFrame({
       pendingHelloRef.current = undefined;
       bridgeRef.current?.dispose();
       bridgeRef.current = null;
+      pushRef.current?.release();
+      pushRef.current = null;
     },
     [],
   );
@@ -1549,6 +1580,7 @@ export function SpaceFrame({
   const offScreen = frameOffScreen(parked, ticketsActive);
   useEffect(() => {
     bridgeRef.current?.setHidden(offScreen);
+    pushRef.current?.setHidden(offScreen);
   }, [offScreen]);
   // Parked, the frame's polls wait and what it showed over the page closes. Shown again while
   // connected, it counts as a frame of its space coming up, for a page waiting for one.

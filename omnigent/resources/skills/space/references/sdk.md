@@ -386,6 +386,15 @@ export type SpaceWireErrorCode = SpaceErrorCode | (string & Record<never, never>
   load read: show it at once, and let the fresh read replace it. Do not create or change records because
   something is missing from it. After failed reads `status` is `reconnecting` or `stale`, and the last items stay.
   `watch` is not an async iterator.
+- **Live push.** When the server pushes the space's changes, outside changes arrive at once and the periodic
+  change checks stop. Each change names the records that moved, and a watch re-reads only when a moved record
+  differs from the one it shows. Each watch's safety read then comes every 15 to 30 minutes instead of 5. If push
+  drops, the checks resume at their usual cadence. Nothing changes for your code.
+- **Optimistic writes.** A `create`, `replace` or `delete` from this page shows in each watch of its collection
+  before the server answers. A created record first has a temporary `id` that starts with `pending-` and a `null`
+  `version`, so do not pass that `version` as `ifVersion` before the write settles. On success the server's record
+  replaces the temporary one. On failure the view rolls back and the watch re-reads. These entries live only in
+  the page, never in the cache.
 - **Writes.** `replace` replaces the whole value, it does not merge. `ifVersion` is the record's `version`; a
   stale one fails with `CONFLICT`. Mutations are never `retryable`. To retry a write whose outcome is unknown
   (`DEADLINE_EXCEEDED`, or `UNAVAILABLE`), pass `idempotencyKey: error.operationId`: the server returns the

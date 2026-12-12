@@ -876,6 +876,165 @@ describe("omnigent SDK runtime", () => {
     });
   });
 
+  describe("host push", () => {
+    let client: OmnigentClient;
+    let hostPort: FakePort;
+    const snapshots: OmnigentWatchSnapshot[] = [];
+    // The frame reads host messages asynchronously, so each one settles before the test goes on.
+    const pushEvent = async (event: Record<string, unknown>) => {
+      hostPort.postMessage({ v: 1, kind: "event", ...event });
+      await vi.advanceTimersByTimeAsync(0);
+    };
+    const listsOf = (collection: string) =>
+      requestsWithMethod(hostPort, "data.v1.list").filter(
+        (request) => (request.params as { collection: string }).collection === collection,
+      );
+    const answerLatestList = (items: unknown[]) => {
+      const request = listsOf("cards").at(-1);
+      if (!request) throw new Error("no list request");
+      respond(hostPort, { id: request.id, ok: true, result: { items, nextCursor: null } });
+    };
+
+    beforeEach(async () => {
+      snapshots.length = 0;
+      vi.useFakeTimers();
+      const runtime = loadRuntime();
+      ({ client, hostPort } = await connected(runtime));
+    });
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it("stops periodic change checks while push is live, and reads a watch once when it starts", async () => {
+      await pushEvent({ event: "space.push", live: true });
+      client.data.collection("cards").watch((snapshot) => snapshots.push(snapshot));
+
+      expect(requestsWithMethod(hostPort, "data.v1.changes")).toHaveLength(0);
+      expect(listsOf("cards")).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(requestsWithMethod(hostPort, "data.v1.changes")).toHaveLength(0);
+    });
+
+    it("sends no change checks for a five-watch page under live push, and about one read per watch every 15 to 30 minutes", async () => {
+      await pushEvent({ event: "space.push", live: true });
+      const collections = ["cards", "notes", "tasks", "people", "events"];
+      for (const collection of collections) {
+        client.data.collection(collection).watch(() => undefined);
+      }
+      const listsPerCollection = () =>
+        collections.map(
+          (collection) =>
+            requestsWithMethod(hostPort, "data.v1.list").filter(
+              (request) => (request.params as { collection: string }).collection === collection,
+            ).length,
+        );
+      const answeredReads = new Set<unknown>();
+      const answerNewReads = () => {
+        for (const request of requestsWithMethod(hostPort, "data.v1.list")) {
+          if (answeredReads.has(request.id)) continue;
+          answeredReads.add(request.id);
+          respond(hostPort, { id: request.id, ok: true, result: { items: [], nextCursor: null } });
+        }
+      };
+      answerNewReads();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(listsPerCollection()).toEqual([1, 1, 1, 1, 1]);
+
+      // Thirty-one minutes is past the longest push safety interval, so each watch reads at least once more.
+      for (let minute = 0; minute < 31; minute += 1) {
+        // oxlint-disable-next-line no-await-in-loop -- each minute passes on the fake clock in turn
+        await vi.advanceTimersByTimeAsync(60_000);
+        answerNewReads();
+      }
+      expect(requestsWithMethod(hostPort, "data.v1.changes")).toHaveLength(0);
+      for (const count of listsPerCollection()) {
+        expect(count).toBeGreaterThanOrEqual(2);
+        expect(count).toBeLessThanOrEqual(3);
+      }
+    });
+
+    it("returns to periodic checks when push goes down", async () => {
+      await pushEvent({ event: "space.push", live: true });
+      client.data.collection("cards").watch(() => undefined);
+      await pushEvent({ event: "space.push", live: false });
+
+      expect(requestsWithMethod(hostPort, "data.v1.changes")).toHaveLength(1);
+    });
+
+    it("reads a watch only when a pushed entry differs from the record it holds", async () => {
+      await pushEvent({ event: "space.push", live: true });
+      client.data.collection("cards").watch((snapshot) => snapshots.push(snapshot));
+      answerLatestList([{ id: "a", value: {}, version: "1" }]);
+      await vi.advanceTimersByTimeAsync(0);
+      const reads = listsOf("cards").length;
+
+      await pushEvent({
+        event: "space.changes",
+        changed: ["cards"],
+        resync: false,
+        entries: { cards: [{ id: "a", version: "1", deleted: false }] },
+      });
+      expect(listsOf("cards")).toHaveLength(reads);
+
+      await pushEvent({
+        event: "space.changes",
+        changed: ["cards"],
+        resync: false,
+        entries: { cards: [{ id: "a", version: "2", deleted: false }] },
+      });
+      expect(listsOf("cards")).toHaveLength(reads + 1);
+
+      await pushEvent({
+        event: "space.changes",
+        changed: ["cards"],
+        resync: false,
+        entries: { cards: [{ id: "never-held", version: "1", deleted: true }] },
+      });
+      expect(listsOf("cards")).toHaveLength(reads + 1);
+    });
+
+    it("shows a write at once and settles it with the server's record", async () => {
+      await pushEvent({ event: "space.push", live: true });
+      client.data.collection("cards").watch((snapshot) => snapshots.push(snapshot));
+      answerLatestList([{ id: "a", value: { title: "A" }, version: "1" }]);
+      await vi.advanceTimersByTimeAsync(0);
+
+      const write = client.data.collection("cards").create({ title: "New" });
+      const shown = snapshots.at(-1)?.items ?? [];
+      expect(shown.map((item) => item.value)).toEqual([{ title: "New" }, { title: "A" }]);
+      expect(shown[0]?.id.startsWith("pending-")).toBe(true);
+
+      respond(hostPort, {
+        id: lastRequestId(hostPort),
+        ok: true,
+        result: { id: "card-9", version: "1", value: { title: "New" } },
+      });
+      await write;
+      const settled = snapshots.at(-1)?.items ?? [];
+      expect(settled.map((item) => item.id)).toEqual(["card-9", "a"]);
+    });
+
+    it("rolls a failed write back and re-reads its collection", async () => {
+      await pushEvent({ event: "space.push", live: true });
+      client.data.collection("cards").watch((snapshot) => snapshots.push(snapshot));
+      answerLatestList([{ id: "a", value: { title: "A" }, version: "1" }]);
+      await vi.advanceTimersByTimeAsync(0);
+      const reads = listsOf("cards").length;
+
+      const write = client.data.collection("cards").delete("a", { ifVersion: "1" });
+      expect(snapshots.at(-1)?.items).toEqual([]);
+      respond(hostPort, {
+        id: lastRequestId(hostPort),
+        ok: false,
+        error: { code: "CONFLICT", message: "changed" },
+      });
+      await expect(write).rejects.toThrow();
+
+      expect(snapshots.at(-1)?.items.map((item) => item.id)).toEqual(["a"]);
+      expect(listsOf("cards").length).toBe(reads + 1);
+    });
+  });
+
   describe("watch", () => {
     const RUNNING_ITEM = {
       id: "a1",

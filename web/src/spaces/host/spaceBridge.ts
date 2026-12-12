@@ -159,6 +159,17 @@ export interface SpaceBridge {
   setPendingInput: (items: SpacePendingInputItem[], answeredSessionIds?: string[]) => void;
   /** Tells the frame that the answer UI `token` names closed. */
   pendingInputClosed: (token: string, answered: boolean) => void;
+  /** Tells the frame whether push delivers its space's changes, so it can stop checking on its own. */
+  setPushLive: (live: boolean) => void;
+  /**
+   * Hands the frame changes the push stream delivered. `entries` names each changed collection's
+   * records and versions when the frame can compare them with what it holds.
+   */
+  deliverChanges: (
+    changed: string[],
+    resync: boolean,
+    entries?: Record<string, { id: string; version: string; deleted: boolean }[]>,
+  ) => void;
   /** Asks the frame to return focus to the opener of `token` after its close redraw settles. */
   returnPendingInputFocus: (token: string) => void;
   /** Tells the frame the app's look changed, when it did. */
@@ -1294,6 +1305,7 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge 
   port.postMessage({ v: SPACE_PROTOCOL_VERSION, kind: "init", context });
 
   let agentStarting = false;
+  let pushLive = false;
   return {
     dispose: () => close("disposed"),
     setAgentStarting: (starting) => {
@@ -1353,6 +1365,27 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge 
         kind: "event",
         event: "ui.visibility",
         hidden,
+      });
+    },
+    setPushLive: (live) => {
+      if (closed || live === pushLive) return;
+      pushLive = live;
+      port.postMessage({
+        v: SPACE_PROTOCOL_VERSION,
+        kind: "event",
+        event: "space.push",
+        live,
+      });
+    },
+    deliverChanges: (changed, resync, entries) => {
+      if (closed) return;
+      port.postMessage({
+        v: SPACE_PROTOCOL_VERSION,
+        kind: "event",
+        event: "space.changes",
+        changed,
+        resync,
+        ...(entries !== undefined ? { entries } : {}),
       });
     },
     pendingInputClosed: (token, answered) => {
