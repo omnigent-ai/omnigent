@@ -907,3 +907,24 @@ def test_an_event_that_left_the_tasks_project_before_it_fired_is_not_delivered(
     assert fresh is not None
     rendered = render_event_prompt(fresh.prompt, run.trigger_key, owner_user_id=ALICE, task=fresh)
     assert f'"project_id": "{p_project}"' in rendered
+
+
+def test_tasks_of_one_owner_read_a_sessions_grant_once_per_event(
+    monkeypatch: pytest.MonkeyPatch, stores: _Stores
+) -> None:
+    first, second = stores.task(), stores.task()
+    conv = stores.session()
+    reads: list[tuple[str, str]] = []
+    original = stores.permissions.get
+
+    def counting_get(user_id: str, session_id: str) -> Any:
+        reads.append((user_id, session_id))
+        return original(user_id, session_id)
+
+    monkeypatch.setattr(stores.permissions, "get", counting_get)
+    _notify("turn.completed", conv.id, occurrence="r1")
+    assert reads == [(ALICE, conv.id)]
+    assert len(stores.events(first)) == len(stores.events(second)) == 1
+    # The next event reads it again: the answer is kept only within one event.
+    _notify("turn.completed", conv.id, occurrence="r2")
+    assert reads == [(ALICE, conv.id)] * 2
