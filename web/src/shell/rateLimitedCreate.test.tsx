@@ -12,7 +12,7 @@ function answer(status: number, headers: Record<string, string> = {}): Response 
 describe("createWithRateLimitRetries", () => {
   beforeEach(() => {
     vi.useFakeTimers();
-    // Midpoint jitter: each wait is exactly its backoff base (1, 2, 4, 8 s) or the hint.
+    // Midpoint jitter: each wait is exactly its backoff base (1, 2, 4, 8, 16 s) or the hint.
     vi.spyOn(Math, "random").mockReturnValue(0.5);
   });
 
@@ -52,8 +52,9 @@ describe("createWithRateLimitRetries", () => {
     await vi.advanceTimersByTimeAsync(60_000);
 
     expect((await created).status).toBe(429);
-    // The first try and four retries.
-    expect(send).toHaveBeenCalledTimes(5);
+    // The first try, five retries at 1, 3, 7, 15 and 31 s, then the last try at 59 s,
+    // the budget's edge: the next wait (30 s) would have ended past it.
+    expect(send).toHaveBeenCalledTimes(7);
   });
 
   it("doesn't send once the budget has passed, even if its timer fires late", async () => {

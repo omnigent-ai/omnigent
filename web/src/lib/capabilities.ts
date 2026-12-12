@@ -98,7 +98,8 @@ export type FeatureKey =
   | "reduced_ui_polling"
   | "factory"
   | "terminal_theme_colors"
-  | "terminal_file_upload";
+  | "terminal_file_upload"
+  | "comparison_patch_diffs";
 
 /** Deployment-wide release-feature values advertised by the server. */
 export type FeatureValues = Record<string, boolean>;
@@ -721,6 +722,11 @@ export function isFeatureEnabled(info: ServerInfo | "loading", feature: FeatureK
 /** Read the server's polling policy without adding another capability request. */
 export function reducedUiPollingEnabled(): boolean {
   return isFeatureEnabled(getCachedServerInfo() ?? "loading", "reduced_ui_polling");
+}
+
+/** Whether a listed comparison's diffs come from the host's patch, read at each file load. */
+export function comparisonPatchDiffsEnabled(): boolean {
+  return isFeatureEnabled(getCachedServerInfo() ?? "loading", "comparison_patch_diffs");
 }
 
 export function sandboxProfilesEnabled(info: ServerInfo | "loading"): boolean {

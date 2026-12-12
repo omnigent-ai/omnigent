@@ -1,7 +1,7 @@
 // Routed asks must never make another person's question look like the viewer's approval.
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider, useMutation } from "@tanstack/react-query";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter, useLocation, useNavigate } from "react-router-dom";
 import { expect, it, vi } from "vitest";
 import type { Ticket, TicketAsk } from "@/lib/factoryApi";
 import type * as IdentityModule from "@/lib/identity";
@@ -12,6 +12,7 @@ import { askAttentionText } from "./factoryTicketDecision";
 
 const VIEWER = "viewer@example.test";
 const OTHER = "pat@example.test";
+const THIRD = "sam.lee@example.test";
 vi.mock("@/lib/identity", async (original) => ({
   ...(await original<typeof IdentityModule>()),
   getCurrentUserId: () => VIEWER,
@@ -41,9 +42,13 @@ const ticket: Ticket = {
 function Attention({
   ask,
   post,
+  askText = null,
+  onShowAsk,
 }: {
   ask: Ticket["ask"];
   post: (text: string) => Promise<unknown>;
+  askText?: string | null;
+  onShowAsk?: (position: number) => void;
 }) {
   const answer = useMutation({ mutationFn: post });
   return (
@@ -55,10 +60,11 @@ function Attention({
         <FactoryTicketDecision
           ask={ask}
           viewerId={VIEWER}
-          requestedBy={VIEWER}
           identities={undefined}
           canAnswer
           answer={answer}
+          askText={askText}
+          onShowAsk={onShowAsk}
         />
       )}
     </>
@@ -96,6 +102,8 @@ it.each([
   expect(card.classList.contains("border-brand-accent/60!")).toBe(needsViewer);
   const mayReply = needsViewer && ask.reason === "question";
   expect(within(detail).queryAllByRole("button").length > 0).toBe(mayReply);
+  // A short question shows whole, with no fold.
+  expect(within(detail).queryByRole("button", { name: "Show more" })).toBeNull();
   if (ask.reason !== "question") expect(detail).toHaveTextContent("Required sign-off: risk-ok");
   expect(screen.queryByRole("button", { name: /approve|decline/i })).toBeNull();
   expect(post).not.toHaveBeenCalled();
@@ -126,9 +134,176 @@ it("retains the ask after a comment until the server clears it, then removes att
   expect(screen.getByTestId("factory-label-needs")).toHaveTextContent("Needs a person");
 });
 
+// Following See the full ask links the page to the ask's position, as the ticket panel does.
+function LinkedAsk({ ask, askText }: { ask: TicketAsk; askText: string | null }) {
+  const navigate = useNavigate();
+  const location = useLocation();
+  return (
+    <>
+      <Attention
+        ask={ask}
+        post={vi.fn(async () => ({}))}
+        askText={askText}
+        onShowAsk={(position) => navigate({ search: `?event=${position}` })}
+      />
+      <output data-testid="location">{location.search}</output>
+    </>
+  );
+}
+
+const renderAsk = (ask: TicketAsk, askText: string | null = null) =>
+  render(
+    <MemoryRouter>
+      <QueryClientProvider client={new QueryClient()}>
+        <LinkedAsk ask={ask} askText={askText} />
+      </QueryClientProvider>
+    </MemoryRouter>,
+  );
+
+// Cut detection reads the server's stored copy, counted in code points as the server counts,
+// so trimming, removing choice lines or UTF-16 pairs can't change whether it folds.
+it.each([
+  ["500 characters ending in a space", "Pick a window. ".repeat(40).slice(0, 500), true],
+  ["499 characters", "Pick a window. ".repeat(40).slice(0, 499), false],
+  ["259 code points but 509 UTF-16 units", "Approve? " + "😀".repeat(250), false],
+])("offers the rest of a stored question of %s only when it hit the cap", (_case, stored, more) => {
+  renderAsk({ ...question, question: stored });
+  const detail = screen.getByRole("region", { name: "Question for you" });
+  const showMore = within(detail).queryByRole("button", { name: "Show more" });
+  expect(showMore !== null).toBe(more);
+  expect(detail.textContent?.includes("…")).toBe(more);
+  // Short or long, an ask with a position links to it.
+  fireEvent.click(within(detail).getByRole("button", { name: "See the full ask" }));
+  expect(screen.getByTestId("location")).toHaveTextContent("?event=3");
+  if (!showMore) return;
+  fireEvent.click(showMore);
+  expect(detail).toHaveTextContent("The rest of this question hasn’t loaded here.");
+});
+
+// Buttons built from a cut final choice must not hide that choice's full line in the expanded
+// ask, even when removing the choices leaves no question text.
+const emptyStemAsk = `Reply with A or B.\nA. Compact\nB. ${"Spacious ".repeat(60)}Tail retained only in the full comment.`;
+it.each([
+  [
+    "with question text",
+    "Which layout?\nA. Compact\nB. Spacious, with room for two panes side by side",
+    40,
+    "B. Spacious, with room for two panes side by side",
+  ],
+  ["with only choices", emptyStemAsk, 500, "Tail retained only in the full comment."],
+  [
+    "with a later line repeating a choice",
+    `Which layout?\nA. Compact\nB. Spacious\n${"Background detail. ".repeat(30)}\nB. Spacious: Preserve a rollback window before choosing this option.`,
+    500,
+    "B. Spacious: Preserve a rollback window before choosing this option.",
+  ],
+  [
+    "with a repeated choice inside the stored copy",
+    `Which layout?\nA. Compact\nB. Spacious\nB. Spacious: Preserve a rollback window.\n${"Background detail. ".repeat(30)}Tail retained only in the full comment.`,
+    500,
+    "Tail retained only in the full comment.",
+  ],
+])(
+  "keeps a choice that continues past the stored cut readable when expanded, %s",
+  (_case, whole, cut, tail) => {
+    const stored = Array.from(whole).slice(0, cut).join("");
+    renderAsk({ ...question, question: stored }, whole);
+    const detail = screen.getByRole("region", { name: "Question for you" });
+    expect(detail).not.toHaveTextContent(tail);
+    const repeatsInStored = stored.includes("rollback window.");
+    if (repeatsInStored)
+      expect(detail).toHaveTextContent("B. Spacious: Preserve a rollback window.");
+    const showMore = within(detail).getByRole("button", { name: "Show more" });
+    fireEvent.click(showMore);
+    const folded = document.getElementById(showMore.getAttribute("aria-controls")!)!;
+    expect(folded).toHaveTextContent(tail);
+    // The lines the buttons show stay out of the text; a repeated choice isn't a button.
+    expect(folded).not.toHaveTextContent("A. Compact");
+    if (whole.includes("rollback window")) {
+      expect(folded).toHaveTextContent("B. Spacious: Preserve a rollback window");
+      // The button's own "B. Spacious" line stays hidden beside the repeat.
+      expect(folded.textContent).not.toMatch(/B\. Spacious(?!:)/);
+    }
+  },
+);
+
+// A new ask replacing an expanded one starts folded, so it can't claim a remainder it lacks,
+// on the viewer's card and on the card for an ask that waits on someone else.
+it.each([
+  ["for the viewer", [VIEWER], "factory-ticket-decision"],
+  ["waiting on someone else", [OTHER], "factory-ticket-waiting"],
+])("starts a replacing ask folded %s", (_case, responders, testId) => {
+  const client = new QueryClient();
+  const view = (ask: TicketAsk) => (
+    <MemoryRouter>
+      <QueryClientProvider client={client}>
+        <LinkedAsk ask={ask} askText={null} />
+      </QueryClientProvider>
+    </MemoryRouter>
+  );
+  const long = {
+    ...question,
+    responders,
+    question: "Pick a window. ".repeat(40).slice(0, 500),
+  };
+  const rendered = render(view(long));
+  fireEvent.click(screen.getByRole("button", { name: "Show more" }));
+  expect(screen.getByText(/The rest of this question hasn’t loaded here/)).toBeInTheDocument();
+  rendered.rerender(view({ ...question, responders, question: "Ship it?", position: 7 }));
+  const detail = screen.getByTestId(testId);
+  expect(detail).toHaveTextContent("Ship it?");
+  expect(within(detail).queryByRole("button", { name: /Show (more|less)/ })).toBeNull();
+  expect(detail).not.toHaveTextContent("hasn’t loaded");
+  // A new ask repeating the old one's long text is still a new ask, so it starts folded too.
+  rendered.rerender(view(long));
+  fireEvent.click(screen.getByRole("button", { name: "Show more" }));
+  rendered.rerender(view({ ...long, position: 9 }));
+  expect(screen.getByRole("button", { name: "Show more" })).toHaveAttribute(
+    "aria-expanded",
+    "false",
+  );
+});
+
 it("does not identify an unknown viewer or an ask's author as its responder", () => {
   expect(askAttentionText(question, null)).toBe("Question · Waiting on Viewer");
   expect(askAttentionText({ ...question, raised_by_user_id: VIEWER }, VIEWER)).toBe(
     "Question · Waiting on a person",
   );
+});
+
+// The "for" line names the ask's responders, never the ticket's requester or the asker.
+it.each([
+  ["only the viewer", [VIEWER], "From Pat"],
+  ["the viewer and another person", [VIEWER, THIRD], "From Pat, for you and Sam Lee"],
+  [
+    "the viewer, another person and the asker",
+    [VIEWER, THIRD, OTHER],
+    "From Pat, for you and Sam Lee",
+  ],
+] as const)("names who the question waits on: %s", (_case, responders, line) => {
+  render(
+    <MemoryRouter>
+      <QueryClientProvider client={new QueryClient()}>
+        <Attention ask={{ ...question, responders: [...responders] }} post={vi.fn()} />
+      </QueryClientProvider>
+    </MemoryRouter>,
+  );
+  const detail = screen.getByRole("region", { name: "Question for you" });
+  expect(
+    within(detail)
+      .getByText(/^From /)
+      .textContent?.split(" · ")[0],
+  ).toBe(line);
+});
+
+it("names nobody on a question that waits on no one", () => {
+  render(
+    <MemoryRouter>
+      <QueryClientProvider client={new QueryClient()}>
+        <Attention ask={{ ...question, responders: [] }} post={vi.fn()} />
+      </QueryClientProvider>
+    </MemoryRouter>,
+  );
+  const detail = screen.getByRole("region", { name: "Question · Waiting on a person" });
+  expect(detail).not.toHaveTextContent(/\bfor\b/);
 });

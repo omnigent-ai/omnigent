@@ -60,10 +60,11 @@ import { FactoryProjectSpend } from "./FactoryProjectSpend";
 import { FactoryConnectionsMenu } from "./FactoryConnectionsMenu";
 import { reviewerEmptyStateText, teamAccess } from "./FactoryTeamDialog";
 import { useReviewerSetupNeeded } from "./FactoryReviewerStatus";
-import { AttentionDot } from "./FactoryAttentionBadges";
+import { AttentionCount, AttentionDot } from "./FactoryAttentionBadges";
 import { ProjectLeadButton } from "./ProjectLeadButton";
 import { useSpacesEnabled } from "@/spaces/ui/spaceQueries";
 import { useUnavailableProjectTools } from "./FactoryProjectAutomations";
+import { pendingProposalsLabel, usePendingMandateProposals } from "./usePendingMandateProposals";
 
 interface ProjectComposerState {
   open: boolean;
@@ -197,10 +198,10 @@ export function ProjectHomeHeaderActions({ projectName }: { projectName: string 
       {projectId === null && <ProjectBoardSearch label={searchLabel} />}
       {projectId !== null && (
         <>
-          {boardOpen && (
+          {/* Wider screens open the Lead from the board's tool rail, which phones don't show. */}
+          {boardOpen && isMobile && (
             <ProjectLeadButton
               projectId={projectId}
-              compact={isMobile}
               onOpen={() => useProjectComposerStore.getState().setOpen(false)}
             />
           )}
@@ -342,6 +343,13 @@ function ProjectHomeActionsMenu({
   const canEditMandate =
     factory.permissionLevel !== null &&
     teamAccess(factory.owner, factory.permissionLevel).canManage;
+  const pendingProposals = usePendingMandateProposals(
+    mandateProjectId,
+    canEditMandate,
+    factory.betaAvailable === true,
+  );
+  // One dot on ⋯ for anything waiting behind it; the button's name says what.
+  const menuMarked = pendingProposals > 0 || teamNeeds !== null;
   // The project each dialog opened for; losing access to it, or another project,
   // closes the dialog for good rather than until the access comes back.
   const [editingStages, setEditingStages] = useState<string | null>(null);
@@ -409,13 +417,15 @@ function ProjectHomeActionsMenu({
             type="button"
             variant="ghost"
             size="icon-sm"
-            aria-label={`Project actions for ${projectName}${teamNeeds ? `, Team: ${teamNeeds}` : ""}`}
+            aria-label={`Project actions for ${projectName}${
+              pendingProposals > 0 ? pendingProposalsLabel(pendingProposals) : ""
+            }${teamNeeds ? `, Team: ${teamNeeds}` : ""}`}
             data-testid="project-home-actions"
             {...{ [PROJECT_ACTIONS_TRIGGER_ATTRIBUTE]: "" }}
-            className={cn(buttonClass, teamNeeds && "relative")}
+            className={cn(buttonClass, menuMarked && "relative")}
           >
             <MoreHorizontalIcon className={iconClass} />
-            {teamNeeds && <AttentionDot corner />}
+            {menuMarked && <AttentionDot corner />}
           </MobileHeaderButton>
         </DropdownMenuTrigger>
         <DropdownMenuContent
@@ -527,6 +537,11 @@ function ProjectHomeActionsMenu({
             >
               <ScrollTextIcon className="size-3.5" />
               {canEditMandate ? "Edit mandate" : "View mandate"}
+              <AttentionCount
+                count={pendingProposals}
+                label={pendingProposalsLabel(pendingProposals)}
+                className="ml-auto"
+              />
             </DropdownMenuItem>
           )}
           {shareProjectId !== null && (

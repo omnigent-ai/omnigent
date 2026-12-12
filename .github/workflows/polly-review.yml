@@ -282,24 +282,25 @@ jobs:
         with:
           enable-cache: true
 
-      - name: Install tmux
+      - name: Install sandbox tools
         if: steps.creds.outputs.available == 'true'
         # tmux: Polly uses it for its shell terminal.
         run: |
           sudo apt-get update
-          sudo apt-get install -y tmux
+          sudo apt-get install -y tmux bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
       - name: Cache virtualenv
         if: steps.creds.outputs.available == 'true'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .venv
-          key: venv-${{ runner.os }}-${{ hashFiles('.python-version') }}-${{ hashFiles('uv.lock') }}-${{ hashFiles('uv.toml') }}
+          key: polly-copy-venv-${{ runner.os }}-${{ hashFiles('.python-version') }}-${{ hashFiles('uv.lock') }}-${{ hashFiles('uv.toml') }}
 
       - name: Install dependencies
         if: steps.creds.outputs.available == 'true'
         # Reviews a prefetched diff against trusted main; it does not run PR checks.
-        run: uv sync --extra all
+        run: uv sync --extra all --link-mode copy --no-editable
 
       - name: Install Claude Code CLI
         if: steps.creds.outputs.available == 'true'
@@ -312,80 +313,6 @@ jobs:
         uses: omnigent-ai/omnigent/.github/actions/setup-harness-cli@75d817057138bd2cf5cd5af1cd954fdaca12e03d
         with:
           harness: codex
-
-      - name: Set LLM credentials
-        if: steps.creds.outputs.available == 'true'
-        env:
-          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
-        run: echo "LLM_API_KEY=${LLM_API_KEY}" >> "$GITHUB_ENV"
-
-      - name: Write gateway profile (~/.databrickscfg)
-        if: steps.creds.outputs.available == 'true'
-        env:
-          GATEWAY_BASE_URL: ${{ secrets.GATEWAY_BASE_URL }}
-          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
-        run: |
-          # Use python to write the config safely — avoids interpolating
-          # secrets into a heredoc where special chars could break YAML.
-          python3 -c "
-          import pathlib, os
-          cfg = '[default]\nhost  = {host}\ntoken = {token}\n'.format(
-              host=os.environ['GATEWAY_BASE_URL'].removesuffix('/serving-endpoints'),
-              token=os.environ['LLM_API_KEY'],
-          )
-          pathlib.Path.home().joinpath('.databrickscfg').write_text(cfg)
-          "
-          echo "DATABRICKS_BEARER=${LLM_API_KEY}" >> "$GITHUB_ENV"
-
-      - name: Write Omnigent provider config
-        if: steps.creds.outputs.available == 'true'
-        env:
-          GATEWAY_BASE_URL: ${{ secrets.GATEWAY_BASE_URL }}
-          OMNIGENT_ANTHROPIC_MODEL: ${{ vars.OMNIGENT_CI_ANTHROPIC_MODEL }}
-          OMNIGENT_ANTHROPIC_OPUS_MODEL: ${{ vars.OMNIGENT_CI_ANTHROPIC_OPUS_MODEL }}
-          OMNIGENT_OPENAI_MODEL: ${{ vars.OMNIGENT_CI_OPENAI_MODEL }}
-        run: |
-          : "${OMNIGENT_ANTHROPIC_MODEL:?Set OMNIGENT_CI_ANTHROPIC_MODEL}"
-          : "${OMNIGENT_ANTHROPIC_OPUS_MODEL:?Set OMNIGENT_CI_ANTHROPIC_OPUS_MODEL}"
-          : "${OMNIGENT_OPENAI_MODEL:?Set OMNIGENT_CI_OPENAI_MODEL}"
-          mkdir -p "$HOME/.omnigent"
-          # Use python to write the config safely — avoids interpolating
-          # secrets/URLs into a heredoc where special chars could break YAML.
-          # Uses json (stdlib) instead of yaml to avoid needing PyYAML on
-          # the system python; the output is valid YAML (JSON is a subset).
-          python3 -c "
-          import pathlib, os, json
-          from omnigent.databricks_ai_gateway import ci_gateway_base_url, ci_request_tags
-          if not ci_request_tags(strict=True).get('pipeline'):
-              raise ValueError('CI pipeline is required')
-          gw = os.environ['GATEWAY_BASE_URL']
-          cfg = {
-              'providers': {
-                  'databricks-gateway': {
-                      'kind': 'gateway',
-                      'default': ['anthropic', 'openai'],
-                      'anthropic': {
-                          'base_url': ci_gateway_base_url(gw, 'anthropic'),
-                          'api_key_ref': 'env:LLM_API_KEY',
-                          # Fable's auto-permission classifier needs a routable Opus fallback.
-                          'models': {
-                              'default': os.environ['OMNIGENT_ANTHROPIC_MODEL'],
-                              'opus': os.environ['OMNIGENT_ANTHROPIC_OPUS_MODEL'],
-                          },
-                      },
-                      'openai': {
-                          'base_url': ci_gateway_base_url(gw, 'codex/v1'),
-                          'api_key_ref': 'env:LLM_API_KEY',
-                          'wire_api': 'responses',
-                          'models': {'default': os.environ['OMNIGENT_OPENAI_MODEL']},
-                      },
-                  }
-              }
-          }
-          pathlib.Path.home().joinpath('.omnigent', 'config.yaml').write_text(
-              json.dumps(cfg, indent=2)
-          )
-          "
 
       - name: Collect PR context
         if: steps.creds.outputs.available == 'true'
@@ -648,6 +575,10 @@ jobs:
           Put test-specific action items only in the notes described below.
 
           ### Tests
+          Above the table, count how many new or materially changed test cases meet
+          the test rule out of all assessed, naming the rest. This is a rule judgment,
+          not an execution result. Count parameterized cases separately; include
+          obviously useful exceptions only with a one-line reason.
           Include a compact table with columns: Test / case, Behavior protected,
           Layer, Needed?, and Action / rationale. Use exact file paths and test/case
           names in the table. When only one test/support file changed, you may
@@ -658,6 +589,8 @@ jobs:
           cases may share a row only when their purpose and recommendation match.
           Use one of keep, consolidate, move layer, remove, or uncertain in Needed?,
           and explain each one. All five fields are required for each assessment row.
+          Behavior protected names the production code and bug guarded; Action /
+          rationale gives the more-than-10% miss judgment or the exception's reason.
           Assess changed fixtures/helpers or documentation-only
           test edits explicitly without inventing test cases. Every changed test/support
           file listed above must appear here. Also describe missing coverage and whether
@@ -842,21 +775,36 @@ jobs:
           verified coverage from unavailable context, and do not claim tests passed
           unless execution evidence is provided. Pass these checks to every reviewer.
 
-          - **Necessity and consolidation:** Identify the distinct behavior or failure
-            each test protects. A test earns its place if a careful reviewer reading
-            only the diff could plausibly miss its bug, or if it is obviously useful;
-            ask for a one-line reason. Judge this from the diff and flag tests whose
-            bug is obvious. Flag redundant scenarios, assertions that merely
+          - **Necessity and consolidation:** For each new or materially changed test,
+            name the production code and bug it guards. Judge from the diff whether
+            an AI reviewer reading only that diff would miss the bug more than 10%
+            of the time. If not, propose removing or consolidating the test unless
+            it is obviously useful; ask for a one-line reason for that exception.
+            This is your judgment, not a measured rate; do not plant bugs or run
+            blind reviewers. A test guarding only a missing or inverted check in a
+            few plain diff lines usually fails. Ordering, concurrency, retries,
+            state across calls, database dialects and code outside the diff often
+            hide bugs. Flag redundant scenarios, assertions that merely
             mirror implementation details, and excessive fixtures or setup. Suggest
             extending an existing test or parameterizing cases when it preserves
             distinct assertions and useful failure diagnostics. Name the tests to
             combine or remove and the coverage that remains; do not demand fewer
             tests merely because the diff is large or the suite already has many.
-          - **Real outcomes:** Read the setup each test uses, including inherited suite
-            setup. Flag mocks of the project's own functions, classes, hooks, components
-            or stores, and assertions that only check a call or call count instead of
-            an outcome. Fakes are fine at real outside boundaries: LLM or model
-            providers, Slack, GitHub, other third-party services, and the network.
+            The more-than-10% miss judgment, not size, is the reason to cut tests.
+          - **Real outcomes:** A patch or replacement fails the rule when it replaces
+            project logic the test exists to check, or logic on the path from its input
+            to the outcome asserted, even for error-only fault injection. Inspect inherited
+            setup; count every parameterized case running under such a patch as failing.
+            A fault requiring such a patch suggests the wrong test layer. Use move layer
+            when real code or an outside-boundary fake can produce the outcome, and say
+            how; use remove when nothing distinct remains. Fakes are fine at real outside
+            boundaries: runner transport, network, clock, randomness, generated IDs, LLM
+            or model providers, Slack, GitHub and other third-party services, including
+            through project seams or thin wrappers (e.g. patched now_epoch or fake runner
+            client). An inherited stand-in for a separate subsystem the assertions do not
+            depend on is a note at most, not a failure. Assertions that a project function
+            was called or how often fail the rule; call checks on outside fakes need an
+            outcome check too.
           - **Header:** Flag new test files without a one-line module docstring or top
             comment saying what they guard.
           - **Coverage:** Map changed behavior to meaningful assertions. Check the
@@ -869,6 +817,10 @@ jobs:
           - **Test layer:** Prefer route-level journeys through real stores, a few UI
             smoke journeys per area, and grids for security, flags-off behavior,
             retries, limits, database dialects, migrations, and query and time budgets.
+            When several tests fail the rule, name the tests to replace with a journey
+            or grid and what stays covered. A long shared parameterized body branching
+            between refusals and successes is a sign to split: propose one main-path
+            journey and focused refusal/failure grids, naming what each keeps.
             Do not require both unit and E2E tests for the same assertion by default.
             Explain what an E2E test uniquely verifies before recommending one.
             Existing coverage may suffice; do not request a waiver label for missing E2E edits.
@@ -911,19 +863,15 @@ jobs:
           HEAD_SHA: ${{ steps.ctx.outputs.head_sha }}
         run: ':'
 
-      - name: Mint App token
-        id: app-token
-        if: steps.creds.outputs.available == 'true' && vars.OMNIGENT_BOT_APP_ID != ''
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
-        with:
-          client-id: ${{ vars.OMNIGENT_BOT_APP_ID }}
-          private-key: ${{ secrets.OMNIGENT_BOT_APP_KEY }}
-
       - name: Run Polly review
         if: steps.creds.outputs.available == 'true'
         id: polly
         env:
           LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+          GATEWAY_BASE_URL: ${{ secrets.GATEWAY_BASE_URL }}
+          OMNIGENT_ANTHROPIC_MODEL: ${{ vars.OMNIGENT_CI_ANTHROPIC_MODEL }}
+          OMNIGENT_ANTHROPIC_OPUS_MODEL: ${{ vars.OMNIGENT_CI_ANTHROPIC_OPUS_MODEL }}
+          OMNIGENT_OPENAI_MODEL: ${{ vars.OMNIGENT_CI_OPENAI_MODEL }}
           OMNIGENT_CI_PIPELINE: polly-review
           OMNIGENT_CI_PR_NUMBER: ${{ steps.pr.outputs.pr_number }}
           OMNIGENT_CI_REVIEWED_SHA: ${{ steps.ctx.outputs.head_sha }}
@@ -933,7 +881,6 @@ jobs:
         run: |
           set -euo pipefail
 
-          prompt=$(cat /tmp/review_prompt.txt)
           review_started=$(date +%s)
           review_timeout=$(( POLLY_REVIEW_DEADLINE - review_started ))
           if [ "$review_timeout" -le 0 ]; then
@@ -941,15 +888,12 @@ jobs:
             exit 124
           fi
 
-          # Run Polly headlessly with -p; it starts a local server, sends
-          # one turn, prints the assistant response, and exits.
-          # --no-session: ephemeral run, no persistent session state.
+          # The outer jail contains the coordinator, tools, server, and all workers.
           review_status=0
           OMNIGENT_HEADLESS_TIMEOUT_S="$review_timeout" \
-            timeout --signal=INT --kill-after=30s "$review_timeout" uv run omnigent run examples/polly/ \
-            --harness "$OMNIGENT_POLLY_HARNESS" --model "$OMNIGENT_POLLY_MODEL" \
-            -p "$prompt" \
-            --no-session \
+            timeout --signal=INT --kill-after=30s "$review_timeout" uv run --no-sync python -m dev.polly_review \
+            --prompt /tmp/review_prompt.txt --diff /tmp/pr_diff.txt \
+            --process-logs /tmp/polly-process-logs \
             2>polly-stderr.log \
             | tee /tmp/polly_output.txt \
             || review_status=$?
@@ -1001,7 +945,7 @@ jobs:
       - name: Note model-capacity failure
         if: ${{ !cancelled() && steps.polly.outputs.model_at_capacity == 'true' }}
         env:
-          GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
+          GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           PR_NUMBER: ${{ steps.pr.outputs.pr_number }}
           RUN_URL: "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
@@ -1042,6 +986,17 @@ jobs:
             exit 1
           fi
 
+      - name: Mint App token
+        id: app-token
+        if: steps.polly.outputs.review_ready == 'true' && vars.OMNIGENT_BOT_APP_ID != ''
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          client-id: ${{ vars.OMNIGENT_BOT_APP_ID }}
+          private-key: ${{ secrets.OMNIGENT_BOT_APP_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-pull-requests: write
+
       - name: Post review comment
         id: publish
         if: steps.polly.outputs.review_ready == 'true'
@@ -1075,7 +1030,8 @@ jobs:
           GATEWAY_BASE_URL: ${{ secrets.GATEWAY_BASE_URL }}
         run: |
           python3 <<'PY'
-          import os, pathlib
+          import os, pathlib, runpy
+          process_logs = runpy.run_path('.github/scripts/polly-review-summary.py')['process_logs']
           destination = pathlib.Path('/tmp/polly-diagnostics')
           destination.mkdir(parents=True, exist_ok=True)
           sources = {
@@ -1084,13 +1040,11 @@ jobs:
               'polly-review.txt': pathlib.Path('/tmp/polly_review.txt'),
               'diff-summary.json': pathlib.Path('/tmp/pr_diff_summary.json'),
           }
-          logs = pathlib.Path.home() / '.omnigent' / 'logs'
-          for source in logs.rglob('*.log'):
-              sources['process-logs/' + str(source.relative_to(logs))] = source
-          for name, source in sources.items():
-              if not source.is_file():
-                  continue
-              text = source.read_text(errors='replace')
+          texts = {name: source.read_text(errors='replace')
+                   for name, source in sources.items() if source.is_file()}
+          for name, text in process_logs(pathlib.Path('/tmp/polly-process-logs')):
+              texts['process-logs/' + name] = text
+          for name, text in texts.items():
               for key in ('LLM_API_KEY', 'GATEWAY_BASE_URL'):
                   value = os.environ.get(key)
                   if value:

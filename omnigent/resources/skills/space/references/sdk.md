@@ -133,13 +133,23 @@ export interface OmnigentPendingInputChipOptions {
   onClose?: (result: { answered: boolean }) => void;
 }
 
-export interface OmnigentTickets {
-  readonly canRead: boolean;
+export interface OmnigentProjectTickets {
   summary: (options?: OmnigentCallOptions) => Promise<OmnigentTicketSummary>;
   list: (
     params?: { stageId?: string; limit?: number; cursor?: string },
     options?: OmnigentCallOptions,
   ) => Promise<OmnigentTicketListPage>;
+}
+
+export interface OmnigentTickets {
+  readonly canRead: boolean;
+  readonly canReadProjects: boolean;
+  summary: (options?: OmnigentCallOptions) => Promise<OmnigentTicketSummary>;
+  list: (
+    params?: { stageId?: string; limit?: number; cursor?: string },
+    options?: OmnigentCallOptions,
+  ) => Promise<OmnigentTicketListPage>;
+  forProject: (projectId: string) => OmnigentProjectTickets;
 }
 
 export interface OmnigentSessions {
@@ -416,15 +426,17 @@ export type SpaceWireErrorCode = SpaceErrorCode | (string & Record<never, never>
   to render a clickable "Needs approval" / "Needs answer" chip that opens Omnigent's answer popover beside itself,
   rather than hand-rolling static badges.
 - **Tickets.** `client.tickets` reads the Factory project whose Home tab shows this space, as the viewer. It needs
-  the `tickets.read` capability and works only while the space is that project's Home. When `canRead` is false (the
-  space was opened on its own, or in a session's side panel), calls fail with `UNSUPPORTED`; show the page as
-  needing a project's Home instead of retrying. `summary()` lists the stages in board order with each one's `id`,
+  the `tickets.read` capability. A call without a project works only while the space is that project's Home. When
+  `canRead` is false and the call names no project (the space was opened on its own, or in a session's side panel),
+  calls fail with `UNSUPPORTED`; name a project with `forProject` (below) or show the page as needing a project's Home
+  instead of retrying. `summary()` lists the stages in board order with each one's `id`,
   `name`, `outcome` (`done` or `cancelled` on an end stage, else null) and `count`. `count` is null when the server
   could not count, and `more` is true when the server stopped counting at its cap. `list({ stageId, limit, cursor })` returns a page of
   tickets, newest first, each with `id`, `number` (or null), `title`, `stageId`, `needsInput` and `updatedAt` (Unix
   seconds), `assignee` (the Factory role the ticket is assigned to, or null; a retired role still counts, and a
   free-text assignee is never shared), `ownedByViewer` (true when the viewer owns the ticket) and `ownerKey`. An
-  `ownerKey` groups tickets by owner without naming the owner: equal keys mean the same owner, and the key is stable
+  `ownerKey` groups tickets by owner without naming the owner: within one project, equal keys mean the same owner
+  (keys from two projects say nothing about each other), and the key is stable
   only until the space reloads, so do not store it in records. Tickets carry no description, comments, labels or
   owner identity. Pass `nextCursor` as `cursor` to continue. Identical reads share a result for about 5 seconds, so
   poll at a few seconds or more.
@@ -435,6 +447,18 @@ export type SpaceWireErrorCode = SpaceErrorCode | (string & Record<never, never>
   call, and the next call asks again. While the project's Home tab is not on screen, a ticket call fails with `UNAVAILABLE` and reads nothing, with
   no prompt: it is retryable, so call again once the Home tab is shown. Treat `PERMISSION_DENIED` as the viewer's
   choice, not a fault, and show a message that the space needs their allowance.
+- **Other projects' tickets.** `client.tickets.forProject(projectId)` returns `summary(options)` and `list(params,
+  options)` for that project, with the same results as above, from any space with `tickets.read`, not only a project's
+  Home. `client.tickets.canReadProjects` is true when the space has that capability and the host can read named
+  projects. There is no call that lists the viewer's projects, so the space must get a project's ID from its own code
+  or data, for example an ID the agent wrote into the space. `forProject` throws `INVALID_ARGUMENT` at once for an ID
+  that is not 1 to 128 characters of letters, digits, `_`, `.`, `:` or `-`, or that is `.` or `..`. The viewer is asked about each project
+  separately, the first time the space reads it. The prompt names the project, and Allow, Don't allow and Not now work
+  as they do for the Home project. A page load asks about at most five named projects; a sixth is refused without a
+  prompt. A project that does not exist, or that the viewer cannot see, is refused with `PERMISSION_DENIED` and the
+  same message as a declined prompt, without a prompt. If the project can't be looked up in time, the call fails with
+  `UNAVAILABLE`; call again. While the space is off screen (its panel closed, or kept running in the background), a ticket call
+  for a project fails with `UNAVAILABLE` and reads nothing, as it does for the Home project.
 - **Navigation.** Each navigation call must follow a click inside the app. `display` is `tab` (the default), `page`
   (this tab, with Back returning to the app), or `panel` (beside this app, for `newSession` and `openSession` only).
   `newSession`'s prompt is a draft the viewer reads before sending. `newAutomation` always opens the create dialog.

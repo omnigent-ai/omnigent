@@ -231,26 +231,46 @@ async function ticketUpdateJourney(
     });
   }
   const missingTime = { ...userBubble("live-updates", raw), createdAtS: undefined };
-  const view = render(
-    renderMessages(raw, 110, true, undefined, mode === "history" ? missingTime : undefined),
-  );
+  const initialBubble =
+    mode === "history"
+      ? { ...missingTime, pending: true }
+      : mode === "loading"
+        ? { ...userBubble("updates", raw), pending: true, stillSending: true }
+        : undefined;
+  const view = render(renderMessages(raw, 110, true, undefined, initialBubble));
   if (mode === "loading") {
     // A delayed read must not expose the raw protocol while deciding whether to render cards.
     expect(screen.getByText(/<<<TICKET_EVENT/)).not.toBeVisible();
-    expect(screen.getByRole("status", { name: "Loading ticket activity" })).toBeInTheDocument();
+    const loadingPreview = screen
+      .getByRole("status", { name: "Loading ticket activity" })
+      .closest<HTMLElement>("[data-message-id]");
+    expect(loadingPreview).not.toBeNull();
+    expect(within(loadingPreview!).getByTestId("message-still-sending")).toHaveTextContent(
+      "Still sending",
+    );
+    expect(within(loadingPreview!).getByRole("button", { name: "Copy" })).toBeInTheDocument();
     await act(async () => {
       finishSettings?.();
     });
   }
   expect(await screen.findByText("4 background updates · 3 tickets")).toBeInTheDocument();
-  if (mode === "history") {
-    // Old messages must not scan an unbounded transcript just to decide whether an ask is current.
-    await waitFor(() =>
-      expect(
-        client.getQueryState(["session", "conv_retry", "ticket-update-time", "live-updates"])
-          ?.status,
-      ).toBe("success"),
+  if (mode === "loading") {
+    const resolvedPreview = screen
+      .getByText("4 background updates · 3 tickets")
+      .closest<HTMLElement>("[data-message-id]");
+    expect(resolvedPreview).not.toBeNull();
+    expect(within(resolvedPreview!).getByTestId("message-still-sending")).toHaveTextContent(
+      "Still sending",
     );
+    expect(within(resolvedPreview!).getByRole("button", { name: "Copy" })).toBeInTheDocument();
+  }
+  if (mode === "history") {
+    const receiptQueryKey = ["session", "conv_retry", "ticket-update-time", "live-updates"];
+    expect(client.getQueryState(receiptQueryKey)?.fetchStatus).toBe("idle");
+    expect(historyPages).toBe(0);
+    view.rerender(renderMessages(raw, 110, true, undefined, missingTime));
+    // Old messages must not scan an unbounded transcript just to decide whether an ask is current.
+    await waitFor(() => expect(client.getQueryState(receiptQueryKey)?.status).toBe("success"));
     expect(historyPages).toBe(5);
     expect(screen.queryByText(/Needs your answer/)).toBeNull();
     view.unmount();
@@ -258,6 +278,14 @@ async function ticketUpdateJourney(
     return;
   }
   expect(screen.getAllByText(/Needs your answer/)).toHaveLength(1);
+  expect(screen.getByText("3 tickets updated · needs your answer")).toBeVisible();
+  const backgroundUpdates = screen.getByRole("button", {
+    name: "4 background updates · 3 tickets",
+  });
+  expect(backgroundUpdates).toHaveAttribute("aria-expanded", "false");
+  expect(
+    document.getElementById(backgroundUpdates.getAttribute("aria-controls")!),
+  ).toContainElement(screen.getByRole("link", { name: /Prepare release/ }));
   if (mode === "polling") {
     // Historical asks stop periodic traffic but must still respond to shared-cache invalidation.
     const reads = () =>
@@ -270,6 +298,10 @@ async function ticketUpdateJourney(
       await act(() =>
         client.invalidateQueries({ queryKey: factoryKeys.ticket(projectId, ticketIds[0]!) }),
       );
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1);
+      });
+      expect(screen.queryByText(/needs your answer/i)).toBeNull();
       const before = reads();
       await act(async () => {
         await vi.advanceTimersByTimeAsync(31_000);
@@ -336,13 +368,41 @@ async function ticketUpdateJourney(
     client.clear();
     return;
   }
+  act(() => {
+    client.setQueryData(factoryKeys.ticket(projectId, ticketIds[0]!), (ticket: object) => ({
+      ...ticket,
+      ask: { question: "", responders: [viewer], raised_at: 100 },
+    }));
+  });
+  view.rerender(renderMessages(raw.replaceAll("Approve x > > > 1?", "")));
+  await waitFor(() => expect(screen.queryByText(/needs your answer/i)).toBeNull());
+  fireEvent.click(backgroundUpdates);
+  expect(screen.getByText("3 tickets updated")).toBeVisible();
+  expect(screen.queryByText(/needs your answer/i)).toBeNull();
+  fireEvent.click(backgroundUpdates);
+  act(() => {
+    client.setQueryData(factoryKeys.ticket(projectId, ticketIds[0]!), (ticket: object) => ({
+      ...ticket,
+      ask: { question: "Approve x >>> 1?", responders: [viewer], raised_at: 100 },
+    }));
+  });
+  view.rerender(renderMessages());
+  await waitFor(() =>
+    expect(screen.getByText("3 tickets updated · needs your answer")).toBeVisible(),
+  );
   expect(screen.getByRole("link", { name: /Prepare release/ })).toHaveAttribute(
     "href",
     `/projects/Example%20project?projectId=${projectId}&ticket=${ticketIds[0]}`,
   );
   fireEvent.click(screen.getByText("4 background updates · 3 tickets"));
+  expect(backgroundUpdates).toHaveAttribute("aria-expanded", "true");
+  expect(screen.getByText("3 tickets updated · needs your answer")).toBeVisible();
   expect(screen.getAllByText("Making progress")).toHaveLength(3);
   expect(screen.getByText("Checks are complete.")).toBeInTheDocument();
+  fireEvent.click(backgroundUpdates);
+  expect(screen.getByText("3 tickets updated · needs your answer")).toBeVisible();
+  expect(screen.queryByRole("link", { name: /Review migration/ })).toBeNull();
+  fireEvent.click(backgroundUpdates);
   expect(screen.getByText("An ordinary question.")).toBeInTheDocument();
   expect(screen.getByText("Here is the ordinary answer.")).toBeInTheDocument();
   await act(async () => {
@@ -398,6 +458,13 @@ async function ticketUpdateJourney(
   });
   view.rerender(renderMessages());
   await waitFor(() => expect(screen.getAllByText(/Needs your answer/)).toHaveLength(1));
+  const liveBackgroundUpdates = screen.getByRole("button", {
+    name: "4 background updates · 3 tickets",
+  });
+  expect(liveBackgroundUpdates).toHaveAttribute("aria-expanded", "false");
+  const systemDetails = screen.getByText("System details");
+  act(() => systemDetails.focus());
+  expect(systemDetails).toHaveFocus();
   act(() => {
     client.setQueryData(factoryKeys.ticket(projectId, ticketIds[0]!), (ticket: object) => ({
       ...ticket,
@@ -405,6 +472,7 @@ async function ticketUpdateJourney(
     }));
   });
   await waitFor(() => expect(screen.queryByText(/Needs your answer/)).toBeNull());
+  expect(liveBackgroundUpdates).toHaveFocus();
   fireEvent.click(screen.getByText("4 background updates · 3 tickets"));
   await act(() =>
     client.invalidateQueries({ queryKey: factoryKeys.ticket(projectId, ticketIds[0]!) }),
@@ -425,7 +493,11 @@ async function ticketUpdateJourney(
   expect(screen.queryByRole("status", { name: "Loading ticket activity" })).toBeNull();
   expect(screen.getAllByTestId("user-message-body")[0].textContent).toContain("TICKET_EVENT");
   view.rerender(renderMessages(raw, 110, true, viewer));
-  expect(screen.getByText(`From ${viewer}`)).toBeInTheDocument();
+  expect(screen.queryByText(`From ${viewer}`)).toBeNull();
+  fireEvent.click(screen.getByText("4 background updates · 3 tickets"));
+  fireEvent.click(screen.getByText("System details"));
+  expect(screen.getByText(`Message author: ${viewer}`)).toBeVisible();
+  expect(screen.getByTestId("ticket-update-system-text").textContent).toBe(raw);
   const malformed = raw.replace("TICKET_EVENT>>>", "TICKET_EVENT>>");
   view.rerender(renderMessages(malformed));
   expect(screen.queryByText("4 background updates · 3 tickets")).toBeNull();
@@ -2195,7 +2267,15 @@ it.each([
         stage_id: "review",
         ask: null,
       });
-    const withProviders = (text: string) => (
+    const withProviders = (
+      text: string,
+      delivery: {
+        pending?: boolean;
+        awaitingAgent?: boolean;
+        accepted?: boolean;
+        undelivered?: boolean;
+      } = {},
+    ) => (
       <QueryClientProvider client={client}>
         <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, factory_available: true }}>
           <MemoryRouter>
@@ -2205,6 +2285,7 @@ it.each([
                 itemId: "comment",
                 content: [{ type: "input_text", text }],
                 createdAtS: 110,
+                ...delivery,
               }}
               isLastAssistant={false}
             />
@@ -2212,7 +2293,12 @@ it.each([
         </CapabilitiesProvider>
       </QueryClientProvider>
     );
-    const view = render(withProviders(raw));
+    const view = render(
+      withProviders(
+        raw,
+        readable ? { pending: true, awaitingAgent: true, accepted: true } : undefined,
+      ),
+    );
     const card = await screen.findByRole("region", { name: "Ticket comment" });
     expect(card).toHaveTextContent(`${author} commented`);
     // The card names the ticket as the message did, even after a rename.
@@ -2243,6 +2329,22 @@ it.each([
       client.clear();
       return;
     }
+    // The ticket card is the stable surface while its delivery state settles.
+    expect(screen.queryByTestId("message-bubble")).toBeNull();
+    expect(screen.getByTestId("message-awaiting-agent")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Copy" })).toBeInTheDocument();
+    view.rerender(withProviders(raw));
+    expect(await screen.findByRole("region", { name: "Ticket comment" })).toBe(card);
+    expect(screen.queryByTestId("message-awaiting-agent")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Copy" })).toBeNull();
+    expect(screen.queryAllByRole("region", { name: "Ticket comment" })).toHaveLength(1);
+
+    view.rerender(withProviders(raw, { pending: true, undelivered: true }));
+    expect(await screen.findByRole("region", { name: "Ticket comment" })).toBe(card);
+    expect(screen.getByTestId("message-undelivered")).toHaveTextContent("Not delivered");
+    expect(screen.getByRole("button", { name: "Copy message to new session" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Copy" })).toBeInTheDocument();
+
     // A long comment folds as it does in the ticket panel's activity.
     const findings = Array.from({ length: 20 }, (_, index) => `Finding ${index + 1}.`);
     view.rerender(

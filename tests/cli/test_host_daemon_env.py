@@ -532,6 +532,25 @@ def test_runner_env_preserves_idle_timeout_knobs() -> None:
     assert {name: env.get(name) for name in _IDLE_TIMEOUT_KNOBS} == _IDLE_TIMEOUT_KNOBS
 
 
+def test_runner_env_preserves_policy_unavailable_action() -> None:
+    """The policy-server outage fallback set on the host reaches the runner."""
+    # Given
+    base_env = {"PATH": "/usr/bin", "OMNIGENT_POLICY_UNAVAILABLE_ACTION": "deny"}
+
+    # When
+    env = _build_runner_env(
+        base_env,
+        server_url=_REMOTE_SERVER_URL,
+        runner_id="runner_policy",
+        binding_token="binding-policy",
+        workspace="/tmp/workspace",
+        parent_pid=12345,
+    )
+
+    # Then
+    assert env.get("OMNIGENT_POLICY_UNAVAILABLE_ACTION") == "deny"
+
+
 _TELEMETRY_OPTOUTS = [
     ("CI", "true"),
     ("CI", ""),
