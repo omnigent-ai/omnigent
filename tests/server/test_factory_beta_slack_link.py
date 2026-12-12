@@ -1304,8 +1304,8 @@ async def test_factory_off_a_manager_run_names_no_checkpoint(make: Any) -> None:
     assert MANAGER_CHECKPOINT.get() is None
 
 
-# Measured before Factory became the only gate, with the old start switch off and on alike.
-BOUND_CONNECTED_POLL_STATEMENTS = 98
+# Queries, without connection PRAGMAs, measured before Factory became the only gate.
+BOUND_CONNECTED_POLL_STATEMENTS = 46
 
 
 @pytest.mark.asyncio
@@ -1316,4 +1316,6 @@ async def test_a_bound_connected_watcher_poll_runs_the_same_statements(make: Any
     with recorded_statements(engines=[sa.Engine]) as statements:
         delivered, _run = await _fire(app, task)
     assert len(delivered) == 1
-    assert len(statements) == BOUND_CONNECTED_POLL_STATEMENTS
+    # A fresh pooled connection's PRAGMAs depend on pool timing, not on the poll's work.
+    queries = [sql for sql in statements if not sql.startswith("PRAGMA")]
+    assert len(queries) == BOUND_CONNECTED_POLL_STATEMENTS
