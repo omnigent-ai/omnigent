@@ -736,6 +736,16 @@ class TimedFormatter(RichBlockFormatter):  # type: ignore[misc]
         return items
 
 
+# Session status -> OSC 7501 state. ``waiting`` is a turn parked on sub-agents or
+# background tools, so the agent is still working.
+_PROGRAM_STATUS_BY_SESSION_STATUS = {
+    "running": "working",
+    "waiting": "working",
+    "idle": "done",
+    "failed": "error",
+}
+
+
 class _ApprovalVerdict(enum.Enum):
     """
     How the user answered a policy approval prompt.
@@ -1215,7 +1225,11 @@ def _make_elicitation_prompt(
             elicitation_id=ctx.elicitation_id,
             url_mode=bool(_is_external_url),
         )
-        return await future
+        host.set_program_status("blocked", kind="permission", message=ctx.message)
+        try:
+            return await future
+        finally:
+            host.set_program_status("working")
 
     return _on_elicitation_request
 
@@ -2933,7 +2947,11 @@ class _SessionsChatReplAdapter:
             # everything: a single typo on field N shouldn't decline the
             # whole form. The user aborts the turn with Esc (→ ``aborted``).
             while True:
-                raw = await fis.begin(key)
+                host.set_program_status("blocked", kind="question", message=description)
+                try:
+                    raw = await fis.begin(key)
+                finally:
+                    host.set_program_status("working")
                 if fis.aborted:
                     return None
 
@@ -3697,6 +3715,8 @@ async def run_repl(
         if isinstance(event, _StatusEv):
             if tape_entry is not None:
                 _event_tape.update_translation(tape_entry, event)  # type: ignore[union-attr]
+            if event.status in _PROGRAM_STATUS_BY_SESSION_STATUS:
+                host.set_program_status(_PROGRAM_STATUS_BY_SESSION_STATUS[event.status])
             if event.status == "running":
                 from omnigent_client import BlockContext, ResponseStartBlock
 

@@ -20,6 +20,8 @@ from omnigent_ui_sdk.terminal._host import TerminalHost
 from prompt_toolkit.output import DummyOutput
 from rich.text import Text
 
+from omnigent.terminals.program_status import ProgramStatus, parse_report
+
 
 def _formatted_text_plain(fragments: Iterable[tuple[str, str]]) -> str:
     """
@@ -1755,3 +1757,68 @@ def test_subagent_finished_node_kept_visible_in_selector() -> None:
     node = host._subagents["conv_c1"]
     assert host._subagent_visible(node, host._monotonic()) is True
     assert host._subagent_status_label(node) == "Done"
+
+
+class _RawRecordingOutput(DummyOutput):
+    """``DummyOutput`` that keeps every ``write_raw`` payload."""
+
+    def __init__(self) -> None:
+        """Initialize an empty write log."""
+        super().__init__()
+        self.raw_writes: list[str] = []
+
+    def write_raw(self, data: str) -> None:
+        """Record one raw write.
+
+        :param data: The escape sequence the host sent, e.g. an OSC 7501 report.
+        """
+        self.raw_writes.append(data)
+
+
+def _program_status_reports(output: _RawRecordingOutput) -> list[ProgramStatus | None]:
+    """Parse each recorded OSC 7501 report with Omnigent's own terminal-side parser."""
+    reports = []
+    for data in output.raw_writes:
+        assert data.startswith("\x1b]7501;") and data.endswith("\x1b\\"), data
+        reports.append(parse_report(data[len("\x1b]7501;") : -len("\x1b\\")].encode()))
+    return reports
+
+
+@pytest.mark.asyncio
+async def test_program_status_reports_state_and_clears_on_exit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    ``set_program_status`` writes a valid OSC 7501 report, and leaving the host clears it.
+
+    Terminals that support the Program Status Protocol show these reports in tab
+    headers; a stale ``working`` record after the REPL exits would show a spinner
+    for a program that is gone.
+    """
+    stub = _RawRecordingOutput()
+    _patch_create_output(monkeypatch, stub)
+    host = TerminalHost(model_name="test")
+
+    async with host:
+        host.set_program_status("working")
+        host.set_program_status(
+            "blocked", kind="permission", message="Claude wants\nto use **Bash**"
+        )
+
+    assert _program_status_reports(stub) == [
+        ProgramStatus(state="working", app="omnigent"),
+        ProgramStatus(
+            state="blocked",
+            app="omnigent",
+            kind="permission",
+            message="Claude wants to use **Bash**",
+        ),
+        ProgramStatus(state="clear"),
+    ]
+
+
+def test_program_status_rejects_unknown_state() -> None:
+    """An unknown state is a caller bug, not something to send to the terminal."""
+    host = TerminalHost(model_name="test")
+    with pytest.raises(ValueError, match="unknown program status state"):
+        host.set_program_status("busy")
