@@ -51,9 +51,11 @@ or writes it to the unit.
 | `status` | Releases, service states, last update and rollback. |
 | `logs [-n N]` | Tail the latest setup, update or rollback log. |
 
-Run setup from a terminal that isn't a session on the host it installs. Setup runs
-`omnigent host enable`, which waits for the host's running turns, including the
-one that started setup.
+Run setup from a terminal that isn't a session on the host it installs. When setup
+runs again over its own host, it waits up to `OMNIGENT_DOGFOOD_DRAIN_TIMEOUT` for
+running turns, including the one that started setup, then replaces the host. If
+setup fails or you stop it (Ctrl-C) after switching `current`, it puts `current` and
+`previous` back.
 
 Setup passes `omnigent host enable` the environment you ran it in. `host enable`
 keeps the variables it allows in the host unit, as when you run it yourself.

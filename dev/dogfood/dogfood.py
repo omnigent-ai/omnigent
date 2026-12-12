@@ -607,19 +607,22 @@ def host_pid(daemons: Sequence[Mapping[str, object]]) -> object:
     return None
 
 
-def drain(config: Config, runner: Runner, environ: Mapping[str, str]) -> bool:
+def drain(
+    config: Config, runner: Runner, environ: Mapping[str, str], release: Path | None = None
+) -> bool:
     """Wait a bounded time for running turns; return whether some were still running."""
     deadline = time.monotonic() + config.drain_timeout
-    running = running_session_ids(host_status(config, runner, environ))
+    running = running_session_ids(host_status(config, runner, environ, release))
     while running and time.monotonic() < deadline:
         runner.say(f"waiting for {len(running)} running session(s) to finish")
         time.sleep(10)
-        running = running_session_ids(host_status(config, runner, environ))
+        running = running_session_ids(host_status(config, runner, environ, release))
     return bool(running)
 
 
 def enable_host(config: Config, runner: Runner, environ: Mapping[str, str]) -> None:
-    args = ("host", "enable", "--server", config.server)
+    # Setup has already drained for a bounded time; don't let `host enable` wait unbounded.
+    args = ("host", "enable", "--server", config.server, "--force")
     runner.run(omnigent_command(config, *args), env=host_enable_environment(config, environ))
 
 
@@ -791,7 +794,7 @@ def restart_services(
     return healthy
 
 
-# Expected failures while switching releases; any of these triggers a rollback.
+# Expected failures of an update; any of them leaves the running release alone.
 SWITCH_ERRORS = (DogfoodError, OSError, subprocess.SubprocessError)
 
 
@@ -804,7 +807,7 @@ def try_switch(
     old_pid: object,
     regenerate: bool,
 ) -> bool:
-    """Point the links at *links* and restart; report failures instead of raising."""
+    """Point the links at *links* and restart; report any error instead of raising."""
     try:
         switch_links(config, *links)
         return restart_services(
@@ -814,9 +817,17 @@ def try_switch(
             old_pid=old_pid,
             regenerate=regenerate,
         )
-    except SWITCH_ERRORS as exc:
-        runner.say(f"switching releases failed: {exc}")
+    except Exception as exc:  # noqa: BLE001 - any failure after the flip rolls back
+        runner.say(f"switching releases failed: {exc!r}")
         return False
+
+
+def restore_links(config: Config, current: Path | None, previous: Path | None) -> None:
+    if current is None:
+        config.current.unlink(missing_ok=True)
+        config.previous.unlink(missing_ok=True)
+    else:
+        switch_links(config, current, previous)
 
 
 def switch_to(
@@ -838,15 +849,23 @@ def switch_to(
     release = release.resolve()
     new_previous = old_current if old_current not in (None, release) else old_previous
     options = {"regenerate": regenerate}
-    if try_switch(config, runner, environ, (release, new_previous), old_pid=old_pid, **options):
-        return True, None
-    if old_current is None or old_current == release:
-        return False, "failed"
-    runner.say(f"rolling back to {old_current.name}")
-    failed_pid = host_pid(host_status(config, runner, environ))
-    back = (old_current, old_previous)
-    if try_switch(config, runner, environ, back, old_pid=failed_pid, **options):
-        return False, "rolled back"
+    try:
+        if try_switch(
+            config, runner, environ, (release, new_previous), old_pid=old_pid, **options
+        ):
+            return True, None
+        if old_current is None or old_current == release:
+            return False, "failed"
+        runner.say(f"rolling back to {old_current.name}")
+        failed_pid = host_pid(host_status(config, runner, environ))
+        back = (old_current, old_previous)
+        if try_switch(config, runner, environ, back, old_pid=failed_pid, **options):
+            return False, "rolled back"
+    except BaseException:
+        # Ctrl-C or a stop signal: leave the links on the release that was running.
+        restore_links(config, old_current, old_previous)
+        runner.say("interrupted; current and previous are back where they were")
+        raise
     runner.say(f"rolling back to {old_current.name} failed too; the host may be down")
     return False, "rollback failed"
 
@@ -1001,6 +1020,9 @@ def do_setup(config: Config, runner: Runner, environ: Mapping[str, str]) -> int:
         sha = fetch(config, runner)
         release = build_release(config, sha, runner, environ)
         refuse_foreign_daemon(config, runner, environ, release)
+        host = existing_host(config, environ)
+        if host is not None and host.ours:
+            drain(config, runner, environ, release)
         healthy, _ = switch_to(config, release, runner, environ, regenerate=True)
         current = resolve_link(config.current)
         write_state(
@@ -1213,6 +1235,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     except DogfoodError as exc:
         print(f"dogfood: {redact(str(exc))}", file=sys.stderr)
         return 1
+    except KeyboardInterrupt:
+        print("dogfood: interrupted", file=sys.stderr)
+        return 130
 
 
 if __name__ == "__main__":

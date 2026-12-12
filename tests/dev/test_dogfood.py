@@ -236,6 +236,8 @@ class FakeSystem:
         self.commands: list[list[str]] = []
         self.envs: list[dict[str, str]] = []
         self.restart_fails: set[str] = set()
+        self.running_sessions: list[dict[str, object]] = []
+        self.enable_raises: BaseException | None = None
 
     def code(self, key: str) -> int:
         return self.returncodes.get(key, 0)
@@ -254,7 +256,7 @@ class FakeSystem:
                     "host_status": "online" if healthy else "offline",
                     "pid": self.host_pid,
                     "server_url": self.config.server,
-                    "sessions": [],
+                    "sessions": self.running_sessions,
                 }
             )
         if "--server" not in argv:
@@ -266,6 +268,8 @@ class FakeSystem:
         if args[:2] == ["host", "status"]:
             return 0, json.dumps({"daemons": self.daemons(args)})
         if args[:2] == ["host", "enable"]:
+            if self.enable_raises is not None:
+                raise self.enable_raises
             if self.code("enable"):
                 return self.code("enable"), ""
             kept = [f'Environment="{k}={v}"' for k, v in sorted(env.items()) if k != "PATH"]
@@ -553,3 +557,40 @@ def test_a_rollback_that_fails_too_is_reported_as_such(system, tmp_path) -> None
 
     assert links(system.config) == ("a", None)
     assert dogfood.read_state(system.config)["last_update"]["result"] == "rollback failed"
+
+
+def test_interrupting_a_setup_rerun_puts_both_links_back(system, tmp_path) -> None:
+    install(system, tmp_path, "z")
+    install(system, tmp_path, "a")
+    system.enable_raises = KeyboardInterrupt()
+
+    with pytest.raises(KeyboardInterrupt):
+        install(system, tmp_path, "b")
+
+    assert links(system.config) == ("a", "z")
+
+
+def test_an_unexpected_error_after_the_switch_rolls_back(system, tmp_path, monkeypatch) -> None:
+    install(system, tmp_path, "z")
+    install(system, tmp_path, "a")
+
+    def broken_record(config, environ):
+        raise TypeError("state.json is not an object")
+
+    monkeypatch.setattr(dogfood, "record_host_unit", broken_record)
+    assert install(system, tmp_path, "b") == 1
+
+    assert links(system.config) == ("a", "z")
+
+
+def test_setup_rerun_drains_for_a_bounded_time_then_replaces_the_host(system, tmp_path) -> None:
+    install(system, tmp_path, "a")
+    system.running_sessions.append({"id": "s1", "status": "running"})
+    system.commands.clear()
+
+    assert install(system, tmp_path, "b") == 0
+
+    enable = next(index for index, argv in enumerate(system.commands) if "enable" in argv)
+    assert "--force" in system.commands[enable]
+    assert any("status" in argv for argv in system.commands[:enable])
+    assert links(system.config) == ("b", "a")
