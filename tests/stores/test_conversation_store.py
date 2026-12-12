@@ -3529,6 +3529,7 @@ def test_archive_if_idle_rolls_back_when_an_unlocking_pin_lands_mid_write(
                     conversation_id=session.id,
                     key=pin_key,
                     value="1",
+                    updated_at=1,
                 )
             )
 
@@ -3548,6 +3549,69 @@ def test_archive_if_idle_rolls_back_when_an_unlocking_pin_lands_mid_write(
     assert fetched.archived is False
     assert "omnigent.archived_at" not in fetched.labels
     assert pin_key in fetched.labels
+
+
+def test_loop_supersession_publication_serializes_with_loop_arming(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """Loop supersession cannot commit inside a loop-arming transaction.
+
+    Real two transactions: arm_loop pauses holding the conversation row lock,
+    and the supersession publication — which takes the same lock — runs on
+    another connection. It must wait for the arming rather than committing
+    invisibly inside it; once it lands, the next arming is refused.
+    """
+    engine = conversation_store._conv_engine
+    if engine.dialect.name in ("sqlite", "cockroachdb"):
+        pytest.skip("needs row locks across two open transactions")
+    import concurrent.futures
+
+    from sqlalchemy import event
+
+    from omnigent.stores.conversation_store import (
+        LOOP_TIMER_SUPERSEDED_LABEL_KEY,
+        LoopSessionSupersededError,
+    )
+
+    conversation = conversation_store.create_conversation(title="loop session")
+    armed_at_probe = threading.Event()
+    resume_arming = threading.Event()
+
+    def _pause_before_arming(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+        # Pause once, on the arming's label read; the hook is armed from the
+        # moment the event is set, and every later read passes through.
+        if "FROM conversation_labels" not in statement or armed_at_probe.is_set():
+            return
+        armed_at_probe.set()
+        resume_arming.wait(10)
+
+    event.listen(engine, "before_cursor_execute", _pause_before_arming)
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            arming = pool.submit(conversation_store.arm_loop, conversation.id, "timer-1")
+            assert armed_at_probe.wait(10)
+            supersede = pool.submit(
+                conversation_store.set_labels,
+                conversation.id,
+                {LOOP_TIMER_SUPERSEDED_LABEL_KEY: "1"},
+            )
+            # The publication cannot commit while the arming holds the lock.
+            assert (
+                conversation_store.get_labels(conversation.id, (LOOP_TIMER_SUPERSEDED_LABEL_KEY,))
+                == {}
+            )
+            resume_arming.set()
+            assert arming.result(20) is None  # No loop was armed before.
+            supersede.result(20)
+
+        assert (
+            LOOP_TIMER_SUPERSEDED_LABEL_KEY
+            in conversation_store.get_conversation(conversation.id).labels
+        )
+        with pytest.raises(LoopSessionSupersededError):
+            conversation_store.arm_loop(conversation.id, "timer-2")
+    finally:
+        event.remove(engine, "before_cursor_execute", _pause_before_arming)
 
 
 def test_ordinary_label_writes_keep_their_disabled_path_statements(
@@ -3698,6 +3762,31 @@ def test_archive_if_idle_refuses_a_child_whose_creator_is_protected(
         is not None
     )
     assert conversation_store.get_conversation(child.id).archived is True
+
+    # A creator restored after the caller's snapshot protects it again: the
+    # write re-decides the restored row under its locks, where the restore
+    # itself counts as activity inside the window.
+    import time as time_module
+
+    from omnigent.db.db_models import SqlConversation as SqlConversationRow
+
+    restored_creator = conversation_store.create_conversation(title="restored creator")
+    restored_child = conversation_store.create_conversation(title="restored child")
+    conversation_store.update_conversation(restored_creator.id, archived=True)
+    with conversation_store._conv_session("test_setup") as setup:
+        row = setup.get(SqlConversationRow, (0, restored_child.id))
+        assert row is not None
+        row.updated_at = 1  # Idle far past the window.
+    conversation_store.update_conversation(restored_creator.id, archived=False)
+    assert (
+        conversation_store.archive_conversation_if_idle(
+            restored_child.id,
+            idle_before=time_module.time() - 60,
+            chain_ids=(restored_creator.id,),
+        )
+        is None
+    )
+    assert conversation_store.get_conversation(restored_child.id).archived is False
 
 
 # ── list_items type filter ────────────────────────────

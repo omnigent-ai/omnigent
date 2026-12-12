@@ -127,8 +127,15 @@ class AutomationIdleArchiver:
             return
         if now < self._next_sweep_at:
             return
+        # A still-running sweep holds the next one.
         if self._sweep_task is not None and not self._sweep_task.done():
             return
+        # A completed sweep's failure is reported here: nothing else awaits
+        # the task, so the exception would otherwise vanish with it.
+        finished = self._sweep_task
+        failed = None if finished is None or finished.cancelled() else finished.exception()
+        if failed is not None:
+            _logger.warning("Idle automation retention sweep failed", exc_info=failed)
         self._next_sweep_at = now + int(
             self._sweep_interval_s
             * random.uniform(1 - _SWEEP_INTERVAL_JITTER, 1 + _SWEEP_INTERVAL_JITTER)
@@ -326,8 +333,10 @@ class AutomationIdleArchiver:
     ) -> list[tuple[Conversation, list[Conversation]]]:
         """Pick the candidates whose whole creator chain may be archived now.
 
-        Each pick carries its unarchived creator chain, root first, so the
-        conditional write can re-check those creators under their locks.
+        Each pick carries its full verified creator chain, root first —
+        archived members included — so the conditional write can re-check
+        every creator under its locks, including one a person restored after
+        the snapshot.
         """
         picked: list[tuple[Conversation, list[Conversation]]] = []
         for session in candidates:
@@ -348,15 +357,15 @@ class AutomationIdleArchiver:
     ) -> list[Conversation] | None:
         """The session's creator chain if it and every member may be archived.
 
-        Returns the unarchived creators root first, or ``None`` when the
-        session or any member is kept.
+        Returns the creators root first — archived ones included, since the
+        write re-decides their archive state under its locks — or ``None``
+        when the session or any member is kept.
 
         Follows the ``created_by`` label up to the chain's root. The root must
         be an automation firing's session; interactive roots leave their
         created sessions alone. Each unarchived member in between must itself
-        be archivable — a busy, pinned, continued or recently active member
-        protects everything below it, matching a person's own reading of the
-        tree.
+        be archivable — a busy, continued or recently active member protects
+        everything below it, matching a person's own reading of the tree.
         """
         chain: list[Conversation] = []
         seen = {session.id}
@@ -381,7 +390,7 @@ class AutomationIdleArchiver:
         for member in [*unarchived, session]:
             if self._member_is_protected(member, idle_before=idle_before, targets=targets):
                 return None
-        return unarchived
+        return chain
 
     def _member_is_protected(
         self, session: Conversation, *, idle_before: int, targets: frozenset[str]

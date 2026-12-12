@@ -2331,9 +2331,14 @@ class SqlAlchemyConversationStore(ConversationStore):
             closing = stable_updates.get("omnigent.closed") == "true"
             # Pin writes lock the conversation row so they serialize with the
             # conditional idle archive, which holds this lock across its pin
-            # reads; ordinary label mutations keep their previous,
-            # lock-free path.
-            if closing or any(_is_pin_label_key(key) for key in stable_updates):
+            # reads, and loop supersession must keep locking it against
+            # arm_loop's own lock; ordinary label mutations keep their
+            # previous, lock-free path.
+            if (
+                closing
+                or LOOP_TIMER_SUPERSEDED_LABEL_KEY in stable_updates
+                or any(_is_pin_label_key(key) for key in stable_updates)
+            ):
                 self._lock_conversation(session, conversation_id)
             if closing:
                 recovery = _read_session_recovery(session, conversation_id)
@@ -6352,13 +6357,14 @@ class SqlAlchemyConversationStore(ConversationStore):
     ) -> Conversation | None:
         """Archive only while the session and its creator chain stayed archivable.
 
-        The busy state of the session and every *chain_ids* creator is checked
-        under their metadata row locks, then activity, archive state and pins
-        under their conversation row locks — so a resume, pin or new activity
-        anywhere in the chain that landed after the caller's snapshot refuses
-        the write instead of racing it. An already archived creator passes: it
-        is out of the list, not protected. Rows lock in id order so concurrent
-        child archives cannot deadlock.
+        The busy state, activity, archive state and pins of the session and
+        every *chain_ids* creator are checked under their row locks, so a
+        resume, restore, pin or new activity anywhere in the chain that landed
+        after the caller's snapshot refuses the write instead of racing it. An
+        already archived creator passes: it is out of the list, not protected
+        — but a creator restored after the snapshot is decided again under the
+        locks, where the restore itself counts as activity. Rows lock in id
+        order so concurrent child archives cannot deadlock.
         """
         now = now_epoch()
         # Every id this write decides on, locked in a stable order.
@@ -6373,20 +6379,6 @@ class SqlAlchemyConversationStore(ConversationStore):
                 )
                 for session_id in decide_ids
             }
-            for metadata in metadata_by_id.values():
-                if metadata is None:
-                    continue  # Never-reported live state reads as not busy.
-                live_status = (
-                    decode_session_live_status(metadata.live_status)
-                    if metadata.live_status is not None
-                    else None
-                )
-                if (
-                    live_status in ("running", "waiting")
-                    or (metadata.pending_elicitation_count or 0) > 0
-                    or metadata.background_work_running is True
-                ):
-                    return None
             # Same-DB deployments use one transaction. Separate AP storage
             # commits its archive while the metadata lock still holds.
             archive_session = (
@@ -6402,7 +6394,9 @@ class SqlAlchemyConversationStore(ConversationStore):
                     for session_id in decide_ids
                 }
                 # The session and its unarchived creators; an archived
-                # creator is out of the list, not protected.
+                # creator is out of the list, not protected — but one
+                # restored after the caller's snapshot is decided again
+                # here, under the locks.
                 probe_ids: list[str] = []
                 for session_id in decide_ids:
                     row = rows[session_id]
@@ -6410,6 +6404,19 @@ class SqlAlchemyConversationStore(ConversationStore):
                         return None
                     if session_id != conversation_id and row.archived:
                         continue
+                    metadata = metadata_by_id.get(session_id)
+                    if metadata is not None:
+                        live_status = (
+                            decode_session_live_status(metadata.live_status)
+                            if metadata.live_status is not None
+                            else None
+                        )
+                        if (
+                            live_status in ("running", "waiting")
+                            or (metadata.pending_elicitation_count or 0) > 0
+                            or metadata.background_work_running is True
+                        ):
+                            return None
                     if (
                         row.updated_at > idle_before
                         or self._pin_label_state(session, session_id) != "open"
@@ -6421,12 +6428,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                     return None
                 row.archived, row.updated_at = True, now
                 _upsert_labels(session, conversation_id, {ARCHIVED_AT_LABEL_KEY: str(now)}, now)
-                # A pin written while this transaction ran — a writer that does
-                # not lock the conversation row, like an older server in a mixed
-                # fleet — can commit between the first read and this one. The
-                # locked re-read sees it and rolls the archive back; a pin that
-                # commits after still lands, and the next sweep keeps the
-                # session while it stays pinned.
+                # A locked re-read catches pins committed before this probe;
+                # later pins do not undo the archive.
                 for session_id in probe_ids:
                     if self._pin_label_state(session, session_id, for_update=True) != "open":
                         raise _IdleArchiveRefused(conversation_id)

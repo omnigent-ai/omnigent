@@ -379,6 +379,34 @@ async def test_keeps_a_descendant_whose_ancestor_is_recently_active(
     assert not _is_archived(conversations, child)
 
 
+async def test_keeps_a_child_whose_creator_was_restored_after_the_scan(
+    conversations: SqlAlchemyConversationStore, tasks: SqlAlchemyScheduledTaskStore
+) -> None:
+    """A creator restored after the scan snapshot protects its descendants.
+
+    The snapshot saw the creator archived and skipped it, but the write
+    passes every verified ancestor under its locks: the restored row is
+    decided again there, and the restore counts as activity inside the
+    window.
+    """
+    automation = _automation_session(conversations, "task-1")
+    child = _child_of(conversations, automation)
+    conversations.update_conversation(automation.id, archived=True)
+    page = conversations.scan_sessions_page(limit=100)
+    # The person restores the creator between the scan and the write; the
+    # frozen creation clock stamps the restore's activity at the sweep time.
+    conversations.update_conversation(automation.id, archived=False)
+    _bump_updated_at(conversations, automation, _SWEEP_AT - 10)
+
+    archived = await _archiver(conversations, tasks).sweep_page(
+        page, idle_before=_SWEEP_AT - _WINDOW, target_cache={}
+    )
+
+    assert archived == 0
+    assert not _is_archived(conversations, automation)
+    assert not _is_archived(conversations, child)
+
+
 async def test_archives_a_child_whose_ancestry_is_already_archived(
     conversations: SqlAlchemyConversationStore, tasks: SqlAlchemyScheduledTaskStore
 ) -> None:
