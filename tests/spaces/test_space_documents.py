@@ -1140,6 +1140,61 @@ def test_a_bulk_list_of_a_store_without_native_batching_reads_as_it_always_has(
     assert files.read_batches == []
 
 
+class _OrderRecorder(SpaceFiles):
+    """A scope that notes which order entries each read asks for, page by page."""
+
+    def __init__(self, inner: SpaceFiles) -> None:
+        self.inner = inner
+        self.supports_delete = inner.supports_delete
+        self.batches_reads = inner.batches_reads
+        self.pages: list[list[int]] = [[]]
+
+    def _note(self, path: str) -> None:
+        if "/.order/" in path:
+            self.pages[-1].append(int(path.rsplit("/", 1)[1].split(".")[0]))
+
+    def exclusive(self, name: str):  # type: ignore[override]
+        return self.inner.exclusive(name)
+
+    def read_json(self, path: str) -> dict:
+        self._note(path)
+        return self.inner.read_json(path)
+
+    def create_json(self, path: str, value: dict) -> None:
+        self.inner.create_json(path, value)
+
+    def list_paths(self, path: str) -> list[str]:
+        return self.inner.list_paths(path)
+
+    def list_page(self, path: str, *, after: str | None, limit: int) -> tuple[list[str], bool]:
+        return self.inner.list_page(path, after=after, limit=limit)
+
+    def mkdirs(self, path: str) -> None:
+        self.inner.mkdirs(path)
+
+    def delete_tree(self, path: str) -> None:
+        self.inner.delete_tree(path)
+
+
+def test_a_bulk_page_reads_no_order_entry_past_its_scan_budget(tmp_path: Path) -> None:
+    env = _mixed_collection(tmp_path)
+    recorder = _OrderRecorder(env.files)
+    docs = ImmutableDocumentStore(_batching(recorder), "data", limits=MIXED, clock=env.clock)
+    cursor = None
+    while True:
+        # Each page's speculative window asks for no order entry past the scan
+        # budget its own cursor leaves it.
+        started = 0 if cursor is None else env.docs._decode_cursor(cursor, "cards")
+        recorder.pages.append([])
+        page = docs.list("cards", 5, cursor, bulk=True)
+        assert not recorder.pages[-1] or max(recorder.pages[-1]) <= (
+            started + MIXED.max_scan_per_list
+        )
+        if page.next_cursor is None:
+            return
+        cursor = page.next_cursor
+
+
 def _damage_order_entry(env: Env, number: int) -> None:
     (env.root / ".order" / "cards" / "s00000001" / f"{number:08d}.json").write_text(
         json.dumps({"id": "not-an-id", "first": "no"})
