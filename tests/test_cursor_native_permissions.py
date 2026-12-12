@@ -426,6 +426,31 @@ async def test_supervise_transcript_parks_new_call_then_releases_on_resolve(
     assert any(j.get("type") == "external_elicitation_resolved" for _, j in posts)
 
 
+@pytest.mark.parametrize("persisted", [False, True])
+def test_elicitation_store_excludes_other_workspaces(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, persisted: bool
+) -> None:
+    from omnigent.harnesses.cursor_native import forwarder as cnf
+
+    chats_root = tmp_path / "chats"
+    monkeypatch.setattr(cnf, "_cursor_chats_root", lambda: chats_root)
+    launch_epoch_ms = 1_800_000_000_000
+    chat_dir = chats_root / cnf._workspace_hash("/another/workspace") / "chat"
+    chat_dir.mkdir(parents=True)
+    (chat_dir / "meta.json").write_text(_json.dumps({"createdAtMs": launch_epoch_ms}))
+    store = chat_dir / "store.db"
+    _write_store(
+        store,
+        [_framed(_pending_tool_call_obj("call_other\nfc", "Shell", {"command": "pwd"}))],
+    )
+    assert read_cursor_pending_tool_calls(store)
+    bridge_dir = tmp_path / "bridge"
+    if persisted:
+        assert cnf._write_state(bridge_dir, cnf._ForwardState(store_path=str(store)))
+
+    assert cnp._resolve_elicitation_store(bridge_dir, "/ws", launch_epoch_ms) is None
+
+
 async def test_supervise_transcript_parks_call_in_cold_resumed_chat(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

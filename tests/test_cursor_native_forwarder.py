@@ -308,6 +308,7 @@ class TestDiscoverStore:
         ws = "/home/u/proj"
         self._seed_chat(tmp_path, ws, "old", 1_000)
         newest = self._seed_chat(tmp_path, ws, "new", 5_000)
+        self._seed_chat(tmp_path, "/another/workspace", "unrelated", 6_000)
         assert fwd._discover_store(ws, launch_epoch_ms=4_000) == newest
 
     def test_excludes_chats_created_before_launch(
@@ -319,25 +320,22 @@ class TestDiscoverStore:
         # launch is well after the only chat (beyond the skew) → no match
         assert fwd._discover_store(ws, launch_epoch_ms=1_000_000) is None
 
-    def test_falls_back_across_workspace_dirs(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    @pytest.mark.parametrize("other_chats", [1, 2])
+    @pytest.mark.parametrize("has_stale_chat", [False, True])
+    def test_excludes_other_workspaces(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        other_chats: int,
+        has_stale_chat: bool,
     ) -> None:
         monkeypatch.setattr(fwd, "_cursor_chats_root", lambda: tmp_path)
-        # The chat lives under a DIFFERENT hash than md5(queried workspace)
-        # (cursor normalized the path); with a SINGLE qualifying chat the
-        # fallback unambiguously binds it.
-        other = self._seed_chat(tmp_path, "/some/other/path", "c", 5_000)
-        assert fwd._discover_store("/queried/workspace", launch_epoch_ms=4_000) == other
-
-    def test_ambiguous_fallback_returns_none(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setattr(fwd, "_cursor_chats_root", lambda: tmp_path)
-        # Two qualifying chats under different non-exact dirs → we can't tell
-        # which session owns which, so bind nothing (avoid silent cross-talk).
-        self._seed_chat(tmp_path, "/path/a", "c1", 5_000)
-        self._seed_chat(tmp_path, "/path/b", "c2", 6_000)
-        assert fwd._discover_store("/queried/workspace", launch_epoch_ms=4_000) is None
+        workspace = "/queried/workspace"
+        if has_stale_chat:
+            self._seed_chat(tmp_path, workspace, "stale", 1_000)
+        for index in range(other_chats):
+            self._seed_chat(tmp_path, f"/other/workspace/{index}", "chat", 1_000_000)
+        assert fwd._discover_store(workspace, launch_epoch_ms=1_000_000) is None
 
 
 class TestStateRoundTrip:
@@ -1074,7 +1072,8 @@ class TestForwardLoopPreseedResume:
     ) -> None:
         """When bridge state is pre-seeded, forwarder skips _discover_store."""
         chat_id = _CHAT_ID
-        store = tmp_path / chat_id / "store.db"
+        monkeypatch.setattr(fwd, "_cursor_chats_root", lambda: tmp_path / "chats")
+        store = tmp_path / "chats" / fwd._workspace_hash("/ws") / chat_id / "store.db"
         store.parent.mkdir(parents=True)
         writer = _make_store(
             store,
@@ -1108,7 +1107,7 @@ class TestForwardLoopPreseedResume:
             delivered.append(item)
 
         monkeypatch.setattr(fwd, "_post_conversation_item", _collect)
-        monkeypatch.setattr(fwd, "_patch_external_session_id", lambda *a, **k: None)
+        monkeypatch.setattr(fwd, "_patch_external_session_id", AsyncMock())
 
         task = asyncio.create_task(
             fwd.forward_cursor_store_to_session(
@@ -1138,6 +1137,77 @@ class TestForwardLoopPreseedResume:
         assert delivered[0].item_data["content"][0]["text"] == "new message"
         # _discover_store was never called (pre-seed took the fast path).
         assert not discover_calls
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("has_workspace_chat", [False, True])
+    async def test_rejects_persisted_store_from_another_workspace(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        has_workspace_chat: bool,
+    ) -> None:
+        monkeypatch.setattr(fwd, "_cursor_chats_root", lambda: tmp_path / "chats")
+        other_store = (
+            tmp_path / "chats" / fwd._workspace_hash("/other/workspace") / _CHAT_ID / "store.db"
+        )
+        other_store.parent.mkdir(parents=True)
+        other_store.touch()
+        bridge_dir = tmp_path / "bridge"
+        assert fwd._write_state(
+            bridge_dir, fwd._ForwardState(store_path=str(other_store), last_rowid=99)
+        )
+        own_store = tmp_path / "chats" / fwd._workspace_hash("/ws") / _CHAT_ID_2 / "store.db"
+        if has_workspace_chat:
+            own_store.parent.mkdir(parents=True)
+            own_store.touch()
+            (own_store.parent / "meta.json").write_text(json.dumps({"createdAtMs": 1_000_000}))
+        polled = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        reads: list[tuple[Path, int]] = []
+        real_discover = fwd._discover_store
+
+        def discover_store(workspace: str, launch_ms: int) -> Path | None:
+            store = real_discover(workspace, launch_ms)
+            if store is None:
+                loop.call_soon_threadsafe(polled.set)
+            return store
+
+        def read_items(store: Path, rowid: int, _agent_name: str) -> list:
+            reads.append((store, rowid))
+            loop.call_soon_threadsafe(polled.set)
+            return []
+
+        monkeypatch.setattr(fwd, "_discover_store", discover_store)
+        monkeypatch.setattr(fwd, "_read_new_items", read_items)
+        patch_chat_id = AsyncMock()
+        monkeypatch.setattr(fwd, "_patch_external_session_id", patch_chat_id)
+        task = asyncio.create_task(
+            fwd.forward_cursor_store_to_session(
+                base_url="http://test",
+                headers={},
+                session_id="conv_1",
+                bridge_dir=bridge_dir,
+                agent_name="cursor-native-ui",
+                workspace="/ws",
+                launch_epoch_ms=1_000_000,
+                poll_interval_s=0.001,
+            )
+        )
+        try:
+            await asyncio.wait_for(polled.wait(), timeout=2)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+        assert reads == ([(own_store, 0)] if has_workspace_chat else [])
+        if has_workspace_chat:
+            patch_chat_id.assert_awaited_once()
+            assert patch_chat_id.await_args.kwargs == {
+                "session_id": "conv_1",
+                "chat_id": _CHAT_ID_2,
+            }
+        else:
+            patch_chat_id.assert_not_awaited()
 
 
 class TestForwardLoopExternalSessionId:
