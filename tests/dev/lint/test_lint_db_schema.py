@@ -15,6 +15,7 @@ import yaml
 from sqlalchemy.dialects.mysql import LONGTEXT, VARBINARY
 
 import dev.lint.lint_db_schema as lint
+from dev.lint.lint_reference_policy import git
 from omnigent.db.bounded_binary import BoundedBinary
 from omnigent.db.db_models import Uuid16
 
@@ -68,6 +69,17 @@ def test_column_types_and_sizes() -> None:
         ("db-column-size", "wide"),
         ("db-no-generated-columns", "doubled"),
     }
+    # Multiword type names: MySQL renders NATIONAL VARCHAR (utf8mb3, 3 bytes a
+    # character) and PostgreSQL renders DOUBLE PRECISION.
+    multiword = sa.Table(
+        "multiword",
+        sa.MetaData(),
+        sa.Column("id", Uuid16(), primary_key=True),
+        sa.Column("national", sa.String(64).with_variant(sa.NVARCHAR(10_000), "mysql")),
+        sa.Column("national_fits", sa.String(64).with_variant(sa.NVARCHAR(5_000), "mysql")),
+        sa.Column("precise", sa.Double()),
+    )
+    assert _findings(multiword) == {("db-column-size", "national"), ("db-no-float", "precise")}
 
 
 def test_keys_constraints_and_defaults() -> None:
@@ -237,9 +249,7 @@ def test_migration_rules_use_earlier_migrations_as_history() -> None:
         ("db-no-stored-procedures", "?", ""),
     }
     assert all(item.path == "b2_change.py" and item.line > 0 for item in found)
-
-
-def test_migration_rules_skip_unchecked_migrations() -> None:
+    # Unchecked migrations are history only: nothing is reported for them.
     assert lint.migration_violations(_HISTORY, []) == []
 
 
@@ -339,6 +349,51 @@ def test_drop_is_staged_only_for_the_object_that_was_renamed() -> None:
         'op.drop_table("scratch")'
     )
     assert _rules(scratch, ["b2_change.py"]) == set()
+    # Helper parameters are bound to the call's literals, so an unrelated add through
+    # the same helper does not make a drop look like cleanup of that column.
+    helpers = """
+        def _add(table, column):
+            op.add_column(table, sa.Column(column, sa.Integer))
+
+        def _drop(table, column):
+            op.drop_column(table, column)
+        """
+    unrelated = _single('_add("notes", "temporary")\n_drop("notes", "body")', helpers=helpers)
+    assert _rules(unrelated, ["b2_change.py"]) == {("db-rename-before-drop", "notes", "body")}
+    own = _single('_add("notes", "temporary")\n_drop("notes", "temporary")', helpers=helpers)
+    assert _rules(own, ["b2_change.py"]) == set()
+    # A name the lint can't resolve identifies nothing: its drop is reported, and an
+    # add or rename under it authorizes no later drop.
+    dynamic = _single(
+        """
+        for column in ("body", "title"):
+            _add("notes", column + "_tmp")
+            _drop("notes", column)
+        """,
+        helpers=helpers,
+    )
+    assert _rules(dynamic, ["b2_change.py"]) == {("db-rename-before-drop", "notes", "?")}
+    history = {
+        "a1_create.py": _migration(
+            "a1", None, 'op.create_table("notes", sa.Column("id", sa.Integer))'
+        ),
+        "b2_rename.py": _migration(
+            "b2",
+            "a1",
+            'for name in ("notes_deprecated",):\n    op.rename_table("notes", name)',
+        ),
+        "c3_drop.py": _migration("c3", "b2", 'op.drop_table("notes_deprecated")'),
+    }
+    assert _rules(history, ["c3_drop.py"]) == {("db-rename-before-drop", "notes_deprecated", "")}
+    # Only a rename to a deprecated name retires a column; an ordinary rename does not.
+    renamed = {
+        "a1_create.py": _single("pass")["a1_create.py"],
+        "b2_rename.py": _migration(
+            "b2", "a1", 'op.alter_column("notes", "body", new_column_name="text")'
+        ),
+        "c3_drop.py": _migration("c3", "b2", 'op.drop_column("notes", "text")'),
+    }
+    assert _rules(renamed, ["c3_drop.py"]) == {("db-rename-before-drop", "notes", "text")}
 
 
 def test_type_change_swap_is_not_a_destructive_drop() -> None:
@@ -364,6 +419,31 @@ def test_type_change_swap_is_not_a_destructive_drop() -> None:
         """,
     )
     assert _rules(helper, ["b2_change.py"]) == set()
+    # A temporary name built from bound parameters resolves too.
+    derived = _single(
+        '_swap("notes", "kind")',
+        helpers="""
+        def _swap(table, column):
+            temporary = f"{column}_code"
+            op.add_column(table, sa.Column(temporary, sa.SmallInteger()))
+            with op.batch_alter_table(table) as batch:
+                batch.drop_column(column)
+                batch.alter_column(temporary, new_column_name=column)
+        """,
+    )
+    assert _rules(derived, ["b2_change.py"]) == set()
+    # A copy renamed into another column's name doesn't make this drop a swap.
+    crossed = _single(
+        '_swap("notes", "kind", "kind_code", "title")',
+        helpers="""
+        def _swap(table, column, temporary, target):
+            op.add_column(table, sa.Column(temporary, sa.SmallInteger()))
+            with op.batch_alter_table(table) as batch:
+                batch.drop_column(column)
+                batch.alter_column(temporary, new_column_name=target)
+        """,
+    )
+    assert _rules(crossed, ["b2_change.py"]) == {("db-rename-before-drop", "notes", "kind")}
     # Without the added copy, the same rename is not a swap.
     unsupported = _single(
         """
@@ -431,11 +511,25 @@ def test_migration_suppression_goes_on_the_first_line_of_the_statement() -> None
             sa.Column("id", sa.Integer, primary_key=True),
             sa.Column("parent", sa.Integer, sa.ForeignKey("parents.id")),
         )
+        SPOOF
+        # custom-lint: disable-next=db-no-foreign-keys -- reviewed parent link
+        op.create_table(
+            "next_links",
+            sa.Column("id", sa.Integer, primary_key=True),
+            sa.Column("parent", sa.Integer, sa.ForeignKey("parents.id")),
+        )
         op.execute(
             "CREATE TRIGGER t AFTER UPDATE ON links FOR EACH ROW SET @a = 1"
         )
         """
-    history = _single(upgrade)
+    # One statement on one line: a string carrying a marker and its reason, then the
+    # real marker comment without one.
+    spoof = (
+        'op.create_table("custom-lint: disable=db-schema -- in a string", '
+        'sa.Column("p", sa.Integer, sa.ForeignKey("parents.id")))'
+        "  # custom-lint: disable=db-no-foreign-keys"
+    )
+    history = _single(upgrade.replace("SPOOF", spoof))
     source = history["b2_change.py"]
     lines = source.splitlines()
 
@@ -448,7 +542,12 @@ def test_migration_suppression_goes_on_the_first_line_of_the_statement() -> None
         ("db-no-stored-procedures", line_of("op.execute("))
     ]
     bare = line_of('"bare_links"') - 1  # The create_table line above the name.
-    assert [message.split(":")[:2] for message in unexplained] == [["b2_change.py", str(bare)]]
+    # A reason inside a string literal on the line does not explain the comment's marker.
+    spoofed = line_of("in a string")
+    assert [message.split(":")[:2] for message in unexplained] == [
+        ["b2_change.py", str(bare)],
+        ["b2_change.py", str(spoofed)],
+    ]
 
 
 def test_model_suppression_goes_on_the_first_line_of_the_column(
@@ -549,26 +648,17 @@ def test_edit_to_an_existing_migration_reports_only_what_it_adds() -> None:
     )
 
 
-def test_suppression_without_a_reason_is_reported() -> None:
-    source = (
-        "a = 1  # custom-lint: disable=db-no-float -- ratio of two floats\n"
-        "b = 2  # custom-lint: disable=db-no-float\n"
-        "# custom-lint: disable-next=db-no-json -- reviewed\n"
-        "c = 3\n"
-    )
-    found = [
-        lint.Violation("db-no-float", "t", "a", "", "m.py", 1),
-        lint.Violation("db-no-float", "t", "b", "", "m.py", 2),
-        lint.Violation("db-no-json", "t", "c", "", "m.py", 4),
-    ]
-    messages = lint.unexplained_suppressions(found, {"m.py": source})
-    assert [message.split(":")[:2] for message in messages] == [["m.py", "2"]]
-
-
 def test_missing_merge_base_skips_with_a_notice_unless_required(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    monkeypatch.setattr(lint, "_merge_base", lambda: None)
+    git(tmp_path, "init", "-q")
+    git(tmp_path, "config", "user.name", "Test")
+    git(tmp_path, "config", "user.email", "test@example.com")
+    (tmp_path / "README.md").write_text("x\n", encoding="utf-8")
+    git(tmp_path, "add", ".")
+    git(tmp_path, "-c", "core.hooksPath=/dev/null", "commit", "-qm", "initial")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv(lint.BASE_REF_ENV, "origin/no-such-branch")
     monkeypatch.delenv(lint.REQUIRE_BASE_ENV, raising=False)
     assert lint._base_checks({}, {}, set()) == ([], [])
     assert "not checked" in capsys.readouterr().err
@@ -577,8 +667,8 @@ def test_missing_merge_base_skips_with_a_notice_unless_required(
     assert found == [] and len(messages) == 1 and "no merge base" in messages[0]
 
 
-def test_column_type_findings_are_keyed_by_mysql_type() -> None:
-    """Changing a grandfathered column's type gives it a new key, so it is reported again."""
+def test_column_type_findings_are_keyed_by_both_engine_types() -> None:
+    """Changing a grandfathered column's type on either engine gives it a new key."""
 
     def keys(column_type: sa.types.TypeEngine[object]) -> set[str]:
         table = sa.Table(
@@ -589,7 +679,14 @@ def test_column_type_findings_are_keyed_by_mysql_type() -> None:
         )
         return {found.key for found in lint.table_violations(table, new_table=False)}
 
-    assert keys(sa.Text()) == {"db-no-text notes.body TEXT"}
-    assert keys(sa.Text().with_variant(LONGTEXT(), "mysql")) == {"db-no-text notes.body LONGTEXT"}
-    assert keys(sa.String(4096)) == {"db-column-size notes.body VARCHAR(4096)"}
-    assert keys(sa.String(5000)) == {"db-column-size notes.body VARCHAR(5000)"}
+    assert keys(sa.Text()) == {"db-no-text notes.body mysql=TEXT postgresql=TEXT"}
+    assert keys(sa.Text().with_variant(LONGTEXT(), "mysql")) == {
+        "db-no-text notes.body mysql=LONGTEXT postgresql=TEXT"
+    }
+    assert keys(sa.String(4096)) == {
+        "db-column-size notes.body mysql=VARCHAR(4096) postgresql=VARCHAR(4096)"
+    }
+    # Widening only the PostgreSQL definition changes the key as well.
+    assert keys(sa.String(4096).with_variant(sa.String(5000), "postgresql")) == {
+        "db-column-size notes.body mysql=VARCHAR(4096) postgresql=VARCHAR(5000)"
+    }
