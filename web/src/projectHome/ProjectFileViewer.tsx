@@ -6,7 +6,7 @@ import { ProjectFileScopeContext, projectFileScopeId } from "./projectFileViewer
 import { useWorkspaceDraftOwner } from "@/lib/workspaceDraftOwner";
 import { useParams, useSearchParams, useRebasePath, useLocation } from "@/lib/routing";
 import { projectHomePath } from "./projectHomeNavigation";
-import { withBasePath } from "@/lib/basePath";
+import { stripBasePath, withBasePath } from "@/lib/basePath";
 import { Maximize2Icon, Minimize2Icon, XIcon } from "lucide-react";
 import {
   useLayoutEffect,
@@ -241,10 +241,16 @@ function ProjectFileDialog({
   navigationGuard,
   projectReadRefusal: incomingProjectReadRefusal,
   hostAccessLost = false,
+  onOpenLink,
+  pendingComment,
+  commentActivation,
 }: ProjectFileViewerProps & {
   navigationGuard?: { current: (() => Promise<boolean>) | null };
   projectReadRefusal?: ProjectReadRefusal;
   hostAccessLost?: boolean;
+  onOpenLink?: (href: string, newTab?: boolean) => boolean;
+  pendingComment?: { current: ((targetFileId: string) => boolean) | null };
+  commentActivation?: number;
 }) {
   const hostReadError = useMemo(() => new Error("Project access is unavailable."), []);
   const previousHostAccessLost = useRef(hostAccessLost);
@@ -515,6 +521,9 @@ function ProjectFileDialog({
                 projectReadError={
                   hostAccessLost ? hostReadError : projectReadRefused ? projectReadError : undefined
                 }
+                onOpenLink={onOpenLink}
+                pendingComment={pendingComment}
+                commentActivation={commentActivation}
                 onRetryRead={retryRead}
                 readRecoveryPending={recovery.isPending}
                 readRecoveryRevision={
@@ -554,6 +563,9 @@ function ProjectFileDialog({
 /** A document uses the shared viewer while its data and permission scope stay project-local. */
 function ProjectDocumentBody({
   projectReadError,
+  onOpenLink,
+  pendingComment,
+  commentActivation,
   onRetryRead,
   readRecoveryPending,
   readRecoveryRevision,
@@ -569,6 +581,9 @@ function ProjectDocumentBody({
   portalContainer,
 }: {
   projectReadError?: Error;
+  onOpenLink?: (href: string, newTab?: boolean) => boolean;
+  pendingComment?: { current: ((targetFileId: string) => boolean) | null };
+  commentActivation?: number;
   onRetryRead: () => void;
   readRecoveryPending: boolean;
   readRecoveryRevision?: number;
@@ -618,6 +633,9 @@ function ProjectDocumentBody({
       onRetryRead,
       readRecoveryPending,
       readRecoveryRevision,
+      onOpenLink,
+      pendingComment,
+      commentActivation,
     }),
     [
       projectId,
@@ -632,8 +650,12 @@ function ProjectDocumentBody({
       onRetryRead,
       readRecoveryPending,
       readRecoveryRevision,
+      onOpenLink,
+      pendingComment,
+      commentActivation,
     ],
   );
+  const [search] = useSearchParams();
   const { projectName } = useParams<{ projectName: string }>();
   const rebasePath = useRebasePath();
   const [manage, setManage] = useState(false);
@@ -706,6 +728,7 @@ function ProjectDocumentBody({
           labelledActions
           fileLink={link.toString()}
           permissionLevel={level}
+          linkedCommentId={search.get("comment") ?? undefined}
           registerLeaveGuard={registerLeaveGuard}
           onOpenInNewTab={() => {
             const next = new URL(link);
@@ -829,6 +852,7 @@ export function ProjectFileViewerHost({
   const client = useQueryClient();
   const owner = useWorkspaceDraftOwner();
   const factoryAvailable = useFactoryFeature();
+  const rebasePath = useRebasePath();
   const hostAccessLost = !projectId || level === null;
   const [readRefusal, setReadRefusal] = useState<{
     projectId: string;
@@ -901,6 +925,8 @@ export function ProjectFileViewerHost({
   const closingId = useRef<string | null>(null);
   const opener = useRef<ProjectFileViewerProps | null>(null);
   const navigationGuard = useRef<(() => Promise<boolean>) | null>(null);
+  const pendingComment = useRef<((targetFileId: string) => boolean) | null>(null);
+  const [commentActivation, setCommentActivation] = useState(0);
   useEffect(() => {
     if (closingId.current !== null) {
       if (id === closingId.current) return;
@@ -950,7 +976,11 @@ export function ProjectFileViewerHost({
     );
   }, [displayedId, setSearch]);
   const open = useCallback(
-    async (fileId: string, request: ProjectFileViewerProps | null) => {
+    async (
+      fileId: string,
+      request: ProjectFileViewerProps | null,
+      comment: string | null = null,
+    ) => {
       if (
         request &&
         fileId === displayedIdRef.current &&
@@ -965,15 +995,62 @@ export function ProjectFileViewerHost({
       }
       if (opener.current !== request) opener.current?.onClose();
       opener.current = request;
+      if (
+        comment &&
+        fileId === displayedIdRef.current &&
+        acceptedSearch.current.get("comment") === comment
+      )
+        setCommentActivation((activation) => activation + 1);
       setSearch((current) => {
         const next = new URLSearchParams(current);
         next.set("artifact", fileId);
         next.delete("comment");
         next.delete("full");
+        if (comment) next.set("comment", comment);
         return next;
       });
     },
     [setSearch],
+  );
+  const onOpenLink = useCallback(
+    (href: string, newTab = false) => {
+      if (!projectId || level === null || href.startsWith("#")) return false;
+      let url: URL;
+      try {
+        url = new URL(href, window.location.href);
+      } catch {
+        return false;
+      }
+      const prefix = `/v1/projects/${encodeURIComponent(projectId)}/files/`;
+      const pathname = stripBasePath(url.pathname);
+      if (url.origin !== window.location.origin) return false;
+      const homePrefix = stripBasePath(rebasePath("/projects/"));
+      const hosted =
+        pathname.startsWith(homePrefix) &&
+        /^[^/]+$/.test(pathname.slice(homePrefix.length)) &&
+        url.searchParams.get("projectId") === projectId;
+      const match = pathname.startsWith(prefix)
+        ? /^([^/]+)\/content$/.exec(pathname.slice(prefix.length))
+        : null;
+      let fileId: string | null;
+      try {
+        fileId = hosted
+          ? url.searchParams.get("artifact")
+          : match
+            ? decodeURIComponent(match[1])
+            : null;
+      } catch {
+        return false;
+      }
+      if (!fileId) return false;
+      const keepDraft = pendingComment.current?.(fileId);
+      if (newTab || url.searchParams.has("download") || keepDraft) {
+        url.pathname = withBasePath(url.pathname);
+        window.open(url.href, "_blank", "noopener,noreferrer");
+      } else void open(fileId, null, url.searchParams.get("comment"));
+      return true;
+    },
+    [projectId, level, open, rebasePath],
   );
   useLayoutEffect(() => {
     if (!projectId || level === null) return;
@@ -983,11 +1060,42 @@ export function ProjectFileViewerHost({
       event.preventDefault();
       void open(request.fileId, request);
     };
+    const onClick = (event: MouseEvent) => {
+      if (
+        !factoryAvailable ||
+        !displayedId ||
+        event.defaultPrevented ||
+        event.button !== 0 ||
+        event.metaKey ||
+        event.ctrlKey ||
+        event.altKey ||
+        event.shiftKey
+      )
+        return;
+      const anchor = (event.target as Element | null)?.closest?.("a[href]");
+      if (!anchor || anchor.closest('[contenteditable="true"]') || anchor.hasAttribute("download"))
+        return;
+      const surface = anchor.closest("[data-project-document]");
+      if (
+        surface?.getAttribute("data-project-document") !== projectId ||
+        surface.getAttribute("data-project-file") !== displayedId
+      )
+        return;
+      const href = anchor.getAttribute("href")!;
+      try {
+        if (new URL(href, window.location.href).searchParams.has("download")) return;
+      } catch {
+        return;
+      }
+      if (onOpenLink(href)) event.preventDefault();
+    };
     window.addEventListener(OPEN_PROJECT_FILE, onRequest);
+    document.addEventListener("click", onClick, true);
     return () => {
       window.removeEventListener(OPEN_PROJECT_FILE, onRequest);
+      document.removeEventListener("click", onClick, true);
     };
-  }, [projectId, level, open]);
+  }, [projectId, level, open, onOpenLink, factoryAvailable, displayedId]);
   if (!factoryAvailable || !retainedProjectId || !displayedId) return null;
   return (
     <ProjectFileDialog
@@ -1001,6 +1109,9 @@ export function ProjectFileViewerHost({
       fileId={displayedId}
       level={level ?? 0}
       hostAccessLost={hostAccessLost}
+      onOpenLink={onOpenLink}
+      pendingComment={pendingComment}
+      commentActivation={commentActivation}
       initialAction={opener.current?.fileId === displayedId ? opener.current.initialAction : "view"}
       navigationGuard={navigationGuard}
       onClose={close}

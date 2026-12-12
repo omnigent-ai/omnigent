@@ -451,7 +451,7 @@ function ChatLinkPin({
  * (long-press on touch): with no href, neither the browser nor the desktop shell
  * offers to copy it.
  */
-function WorkspaceFileLink({
+export function WorkspaceFileLink({
   href,
   children,
   className,

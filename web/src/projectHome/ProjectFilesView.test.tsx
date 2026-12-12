@@ -8,10 +8,12 @@ import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import userEvent from "@testing-library/user-event";
 import { factoryKeys } from "@/lib/factoryApi";
-import { FileViewer } from "@/shell/FileViewer";
+import { FileViewer, PROJECT_COMMENT_LINK_MAX_PAGES } from "@/shell/FileViewer";
 import { ProjectFilesView } from "./ProjectFilesView";
 import { ProjectFileViewerHost } from "./ProjectFileViewer";
 import { FactoryTicketAttachments } from "./FactoryTicketAttachments";
+import { FileViewerContext } from "@/shell/FileViewerContext";
+import { basenamedRouting, RoutingProvider } from "@/lib/routing";
 import { captureDownloads } from "@/test/downloadTestHelpers";
 import {
   holdRequest,
@@ -39,8 +41,73 @@ function URLState() {
 
 afterEach(() => onlineManager.setOnline(true));
 
+const paths: string[] = [];
+const navigation = {
+  openFile: (p: string) => paths.push(p),
+  openGithubTab: () => {},
+  isChangedPath: () => false,
+  conversationId: "session",
+  workspaceRoot: null,
+  workspaceHome: null,
+};
+
 describe("Factory files", () => {
   // Persisted Edit preferences must never enable document writes or suppress comment permissions.
+  // Held HTTP reads expose link effects that otherwise miss readiness or outlive a refusal.
+  it.each(["content", "refusal"] as const)(
+    "resolves comment links only while readable after a held %s response",
+    async (held) => {
+      const state = await serve();
+      Object.assign(state.file, { filename: "notes.txt", content_type: "text/plain" });
+      state.content = held === "content" ? "" : "Release checklist before publishing";
+      let release!: () => void;
+      const pending = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let pageHeld = false;
+      state.onRequest = async (request) => {
+        if (held === "content" && request.url.pathname.endsWith("/content")) await pending;
+        if (!request.url.pathname.endsWith("/comments")) return undefined;
+        const cursor = request.url.searchParams.get("after");
+        if (!cursor) return json(page([], "held"));
+        if (held === "refusal" && cursor === "held") {
+          pageHeld = true;
+          await pending;
+          return json(page([], "target"));
+        }
+        return json(page([{ ...comment, status: "addressed", body: "Delayed linked review" }]));
+      };
+      const client = mount(
+        <>
+          <ProjectFilesView projectId="project" projectName="Example" canEdit={false} level={2} />
+          <ProjectFileViewerHost projectId="project" level={2} />
+        </>,
+        undefined,
+        ["/?artifact=file&comment=comment"],
+      );
+      if (held === "refusal") {
+        await waitFor(() => expect(pageHeld).toBe(true));
+        state.originStatus = 403;
+        await client.invalidateQueries({ queryKey: factoryKeys.fileList("project"), exact: true });
+        await screen.findByRole("heading", { name: "File" });
+      } else {
+        await waitFor(() =>
+          expect(client.getQueryState([...key, "comments"])?.status).toBe("success"),
+        );
+      }
+      await act(async () => {
+        release();
+      });
+      if (held === "content") {
+        expect(await screen.findByText("Delayed linked review")).toBeVisible();
+      } else {
+        await waitFor(() => expect(client.isFetching({ queryKey: [...key, "comments"] })).toBe(0));
+        expect(state.requests.filter((r) => r.url.pathname.endsWith("/comments"))).toHaveLength(2);
+        expect(screen.queryByText("Delayed linked review")).toBeNull();
+      }
+    },
+  );
+
   it.each([
     ["notes.md", "text/markdown", false, 1],
     ["notes.md", "text/markdown", false, 2],
@@ -237,11 +304,21 @@ describe("Factory files", () => {
     cleanup();
     state.file.bytes += 1;
     state.requests.length = 0;
-    mount();
+    state.onRequest = (request) =>
+      request.url.pathname.endsWith("/comments")
+        ? json(
+            request.url.searchParams.get("after")
+              ? page([{ ...comment, status: "addressed", body: "Review without preview" }])
+              : page([], "target"),
+          )
+        : undefined;
+    mount(undefined, undefined, ["/?comment=comment"]);
     expect(
       await screen.findByText("File is too large to preview. Download to open it."),
     ).toBeVisible();
     expect(state.requests.some((r) => r.url.pathname.endsWith("/content"))).toBe(false);
+    expect(await screen.findByText("Review without preview")).toBeVisible();
+    expect(state.requests.filter((r) => r.url.pathname.endsWith("/comments"))).toHaveLength(2);
   });
 
   it.each(["text/html", "image/svg+xml", "application/octet-stream"])(
@@ -305,7 +382,7 @@ describe("Factory files", () => {
     },
   );
 
-  // BOM decoding must preserve saved offsets when a resolved comment is selected.
+  // BOM decoding must preserve saved comment offsets, including resolved deep links.
   it.each([false, true])(
     "keeps text inert and existing BOM-file comment coordinates stable: %s",
     async (bom) => {
@@ -323,11 +400,9 @@ describe("Factory files", () => {
             anchor_content: "Beta",
           },
         ];
-      const client = mount(view(1));
+      const client = mount(view(1), undefined, [bom ? "/?comment=comment" : "/"]);
       if (bom) {
-        const panel = await screen.findByTestId("comments-panel");
-        fireEvent.click(within(panel).getByRole("button", { name: /^Resolved/ }));
-        fireEvent.click(await screen.findByText("Review this"));
+        expect(await screen.findByText("Review this")).toBeVisible();
         const line = document.querySelector('[data-line="1"]')!;
         expect(line.textContent?.slice(6, 10)).toBe("Beta");
         await waitFor(() =>
@@ -806,38 +881,295 @@ describe("Factory files", () => {
     await screen.findByText("1 / 1");
   });
 
-  it("uses ordinary browser links while retaining toolbar file sharing", async () => {
+  // A document capture listener must not steal the Files list's explicit new-tab action.
+  it("leaves saved-link external-open navigation to the browser with the viewer closed or open", async () => {
     const state = await serve();
-    state.content =
-      "[External guide](https://example.com/guide)\n\n[Project download](/v1/projects/project/files/other/content?download=1)";
-    state.comments = [comment];
-    vi.stubGlobal("__OMNIGENT_BASE_PATH__", "/proxy/6767");
-    userEvent.setup();
-    const opened: string[] = [];
-    vi.spyOn(window, "open").mockImplementation((url) => {
-      opened.push(String(url));
-      return null;
-    });
-    mount(view(1));
-    await mode("Preview");
-    const external = await screen.findByRole("link", { name: "External guide" });
-    expect(external).toHaveAttribute("href", "https://example.com/guide");
-    const download = screen.getByRole("link", { name: "Project download" });
-    expect(download).toHaveAttribute(
-      "href",
-      "/proxy/6767/v1/projects/project/files/other/content?download=1",
+    state.onRequest = (request) =>
+      request.url.pathname.endsWith("/files")
+        ? json(
+            page([
+              state.file,
+              {
+                ...state.file,
+                id: "saved",
+                type: "link",
+                title: "Saved review",
+                link_url: `${window.location.origin}/projects/Example?projectId=project&artifact=other`,
+              },
+            ]),
+          )
+        : undefined;
+    mount(
+      <>
+        <URLState />
+        <ProjectFilesView projectId="project" projectName="Example" canEdit={false} level={2} />
+        <ProjectFileViewerHost projectId="project" level={2} />
+      </>,
     );
-    expect(fireEvent.click(download)).toBe(true);
-    expect(state.requests.some((row) => row.url.pathname.endsWith("/files/other"))).toBe(false);
-    expect(screen.queryByRole("button", { name: "Copy link to comment" })).toBeNull();
-    fireEvent.pointerDown(button("File actions"), { button: 0 });
-    fireEvent.click(await screen.findByRole("menuitem", { name: "Copy link to file" }));
-    const copied = new URL(await navigator.clipboard.readText());
-    expect(copied.pathname).toBe("/proxy/6767/projects/project");
-    expect(copied.searchParams.get("artifact")).toBe("file");
-    click("Open in new tab");
-    expect(new URL(opened[0]).searchParams.get("full")).toBe("1");
+    const external = await screen.findByRole("link", { name: "Open link: Saved review" });
+    expect(external).toHaveAttribute("target", "_blank");
+    expect(fireEvent.click(external)).toBe(true);
+    expect(screen.getByTestId("url").textContent).toBe("");
+    expect(screen.queryByRole("dialog")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /Design notes/ }));
+    await screen.findByRole("dialog");
+    await waitFor(() => expect(screen.getByTestId("url")).toHaveTextContent("artifact=file"));
+    expect(fireEvent.click(external)).toBe(true);
+    expect(screen.getByTestId("url").textContent).toBe("?artifact=file");
+    expect(screen.getAllByRole("dialog")).toHaveLength(1);
   });
+
+  // Authored links may already contain the deployment prefix, including absolute same-origin URLs.
+  it.each([
+    ["", "", false, "canonical"],
+    ["/mount", "", false, "canonical"],
+    ["", "/proxy/6767", false, "canonical"],
+    ["", "/proxy/6767", false, "prefixed"],
+    ["", "/proxy/6767", false, "absolute"],
+    ["", "", true, "canonical"],
+  ] as const)(
+    "routes same-project links in Markdown Preview before the session-file fallback: %s / base %s / bounded %s / target %s",
+    async (prefix, deploymentBase, bounded, target) => {
+      const state = await serve();
+      vi.stubGlobal("__OMNIGENT_BASE_PATH__", deploymentBase);
+      userEvent.setup();
+      const opened: string[] = [];
+      vi.spyOn(window, "open").mockImplementation((url) => {
+        opened.push(String(url));
+        return null;
+      });
+      const authoredBase =
+        target === "absolute"
+          ? `${window.location.origin}${deploymentBase}`
+          : target === "prefixed"
+            ? deploymentBase
+            : "";
+      const contentLink = (id: string, query = "") =>
+        `${authoredBase}/v1/projects/project/files/${id}/content${query}`;
+      state.content = `[External guide](https://example.com/guide)\n\n[Relative notes](notes.txt)\n\n[Related notes](${contentLink("other")})\n\n[Download](${contentLink("other", "?download=1")})\n\n[Same-file review](${contentLink("file", "?comment=target")})\n\n[Session conversation](/c/conversation-id)\n\n[Other project](/projects/Other?projectId=other&artifact=file)\n\n[Protocol-relative guide](//docs.example.test/guide)`;
+      state.comments = [
+        comment,
+        { ...comment, id: "target", body: "Target review", status: "addressed" },
+        {
+          ...comment,
+          id: "linked",
+          body: "Linked review",
+          status: "addressed",
+          start_index: 1,
+          end_index: 15,
+          anchor_content: "External guide",
+        },
+      ];
+      let failContinuation = bounded;
+      let copiedComment = "";
+      state.onRequest = (request) => {
+        if (request.url.pathname.endsWith("/files/other/content")) {
+          const relative = copiedComment
+            ? new URL(copiedComment).pathname + new URL(copiedComment).search
+            : "";
+          return new Response(
+            `# Related document\n\n[Copied review](${copiedComment})\n\n[Origin-relative review](${relative})`,
+            {
+              headers: { "Content-Type": "text/markdown" },
+            },
+          );
+        }
+        if (request.url.pathname.endsWith("/files/other/comments")) return json(page([]));
+        if (request.method !== "GET" || !request.url.pathname.endsWith("/files/file/comments"))
+          return undefined;
+        const cursor = request.url.searchParams.get("after");
+        if (cursor === "empty" && failContinuation) {
+          failContinuation = false;
+          return json({ error: { code: "unavailable", message: "Comments offline" } }, 500);
+        }
+        if (cursor?.startsWith("page-")) {
+          const number = Number(cursor.slice(5));
+          return json(
+            page(
+              number > PROJECT_COMMENT_LINK_MAX_PAGES ? [state.comments[2]] : [],
+              `page-${number + 1}`,
+            ),
+          );
+        }
+        return json(
+          cursor === "linked"
+            ? page(bounded ? [] : [state.comments[2]], "page-4")
+            : cursor === "empty"
+              ? page([], "linked")
+              : page(state.comments.slice(0, 2), "empty"),
+        );
+      };
+      paths.length = 0;
+      mount(
+        <RoutingProvider value={basenamedRouting(prefix)}>
+          <FileViewerContext.Provider value={navigation}>
+            <URLState />
+            <ProjectFileViewerHost projectId="project" level={2} />
+          </FileViewerContext.Provider>
+        </RoutingProvider>,
+        undefined,
+        [`${prefix}/?artifact=file&comment=linked`],
+      );
+      const unresolved = "Linked comment could not be resolved.";
+      if (bounded) {
+        expect(await screen.findByText(unresolved)).toBeVisible();
+        click("Retry comments");
+        await waitFor(() =>
+          expect(state.requests.filter((r) => r.url.pathname.endsWith("/comments"))).toHaveLength(
+            PROJECT_COMMENT_LINK_MAX_PAGES + 1,
+          ),
+        );
+        expect(await screen.findByText(unresolved)).toBeVisible();
+        click("Load more comments");
+      }
+      expect(await screen.findByText("Linked review")).toBeVisible();
+      const commentReads = state.requests.filter((r) => r.url.pathname.endsWith("/comments"));
+      expect(commentReads.map((r) => r.url.searchParams.get("after"))).toEqual(
+        bounded
+          ? [
+              null,
+              "empty",
+              "empty",
+              "linked",
+              ...Array.from(
+                { length: PROJECT_COMMENT_LINK_MAX_PAGES - 2 },
+                (_, i) => `page-${i + 4}`,
+              ),
+            ]
+          : [null, "empty", "linked"],
+      );
+      expect(commentReads.every((r) => r.url.searchParams.get("limit") === "50")).toBe(true);
+      const linkedCard = screen.getByText("Linked review").closest(".rounded-lg")!;
+      fireEvent.click(
+        within(linkedCard as HTMLElement).getByRole("button", { name: "Copy link to comment" }),
+      );
+      copiedComment = await navigator.clipboard.readText();
+      expect(new URL(copiedComment).searchParams.get("comment")).toBe("linked");
+      await mode("Preview");
+      const related = await screen.findByRole("link", { name: "Related notes" });
+      // Copied URLs and ordinary links take different renderer and capture paths.
+      for (const name of ["Session conversation", "Other project", "Protocol-relative guide"]) {
+        expect.soft(screen.queryByRole("link", { name })).not.toBeNull();
+      }
+      const contentPath = `${deploymentBase}/v1/projects/project/files/other/content`;
+      expect
+        .soft(related)
+        .toHaveAttribute(
+          "href",
+          target === "absolute" ? `${window.location.origin}${contentPath}` : contentPath,
+        );
+      expect
+        .soft(screen.getByRole("link", { name: "External guide" }))
+        .toHaveAttribute("href", "https://example.com/guide");
+      expect(fireEvent.click(screen.getByRole("link", { name: "External guide" }))).toBe(false);
+      expect(opened.pop()).toBe("about:blank");
+      fireEvent.click(related, { ctrlKey: true });
+      expect.soft(opened.pop()).toBe(`${window.location.origin}${contentPath}`);
+      fireEvent.click(screen.getByRole("link", { name: "Download" }));
+      expect.soft(opened.pop()).toBe(`${window.location.origin}${contentPath}?download=1`);
+      fireEvent.pointerDown(button("File actions"), { button: 0 });
+      fireEvent.click(await screen.findByRole("menuitem", { name: "Copy link to file" }));
+      const copied = new URL(await navigator.clipboard.readText());
+      expect.soft(copied.pathname).toBe(`${deploymentBase}${prefix}/projects/project`);
+      expect(copied.searchParams.get("artifact")).toBe("file");
+      click("Open in new tab");
+      const openedViewer = new URL(opened.pop()!);
+      expect.soft(openedViewer.pathname).toBe(`${deploymentBase}${prefix}/projects/project`);
+      expect(openedViewer.searchParams.get("artifact")).toBe("file");
+      expect(openedViewer.searchParams.get("full")).toBe("1");
+      fireEvent.click(await screen.findByText("Relative notes"));
+      expect(paths).toEqual([]);
+      expect(screen.getByTestId("url")).toHaveTextContent("comment=linked");
+      // Repeating an explicit destination must override a later panel selection without remounting.
+      if (!prefix && !deploymentBase && !bounded) {
+        const card = (body: string) => screen.getByText(body).closest(".rounded-lg")!;
+        const reactivate = () =>
+          fireEvent.click(screen.getByRole("link", { name: "Same-file review" }));
+        reactivate();
+        await waitFor(() => expect(card("Target review")).toHaveClass("border-primary"));
+        fireEvent.click(screen.getByText("Linked review"));
+        expect(card("Linked review")).toHaveClass("border-primary");
+        expect(screen.getByTestId("url")).toHaveTextContent("comment=target");
+        await mode("Preview");
+        reactivate();
+        await waitFor(() => expect(card("Target review")).toHaveClass("border-primary"));
+      }
+      await select(1, 9);
+      fill("File comment", "Keep the original link excerpt");
+      await mode("Preview");
+      click("Hide comments");
+      fireEvent.click(await screen.findByText("Same-file review"));
+      expect(await screen.findByText("Target review")).toBeVisible();
+      fireEvent.click(
+        within(screen.getByTestId("comments-panel")).getByRole("button", { name: /^Open/ }),
+      );
+      expect(screen.getByLabelText("File comment")).toHaveValue("Keep the original link excerpt");
+      // A different-file link must not unmount an unsent body and its original anchor.
+      fireEvent.click(await screen.findByRole("link", { name: "Related notes" }));
+      await waitFor(() => expect(opened.at(-1)).toBe(`${window.location.origin}${contentPath}`));
+      opened.pop();
+      expect(screen.getByTestId("url")).toHaveTextContent("artifact=file");
+      expect(screen.getByLabelText("File comment")).toHaveValue("Keep the original link excerpt");
+      click("Post comment");
+      await waitFor(() =>
+        expect(state.posted[0]).toMatchObject({
+          start_index: 1,
+          end_index: 9,
+          anchor_content: "External",
+        }),
+      );
+      const editable = screen.getByText("Review this").closest(".rounded-lg")!;
+      fireEvent.click(
+        within(editable as HTMLElement).getByRole("button", { name: "Edit comment" }),
+      );
+      fill("Edit file comment", "Keep this unsaved review edit");
+      fireEvent.click(await screen.findByRole("link", { name: "Related notes" }));
+      await waitFor(() => expect(opened.at(-1)).toBe(`${window.location.origin}${contentPath}`));
+      opened.pop();
+      expect(screen.getByTestId("url")).toHaveTextContent("artifact=file");
+      expect(screen.getByLabelText("Edit file comment")).toHaveValue(
+        "Keep this unsaved review edit",
+      );
+      fireEvent.click(await screen.findByRole("link", { name: "Same-file review" }));
+      await waitFor(() =>
+        expect(opened.at(-1)).toBe(
+          `${window.location.origin}${deploymentBase}/v1/projects/project/files/file/content?comment=target`,
+        ),
+      );
+      opened.pop();
+      expect(screen.getByLabelText("Edit file comment")).toHaveValue(
+        "Keep this unsaved review edit",
+      );
+      click("Cancel");
+      const link = await screen.findByText("Related notes");
+      fireEvent.click(link);
+      await waitFor(() =>
+        expect(state.requests.some((r) => r.url.pathname.endsWith("/files/other"))).toBe(true),
+      );
+      expect(screen.getByTestId("url")).toHaveTextContent("artifact=other");
+      expect(await screen.findByRole("heading", { name: "Related document" })).toBeVisible();
+      if (!bounded) {
+        const followCopied = async (name: string) => {
+          const before = opened.length;
+          const permalink = await screen.findByRole("link", { name });
+          fireEvent.click(permalink);
+          await waitFor(() => expect(screen.getByTestId("url")).toHaveTextContent("artifact=file"));
+          expect(screen.getByTestId("url")).toHaveTextContent("comment=linked");
+          expect(await screen.findByText("Linked review")).toBeVisible();
+          expect(screen.getByText("Linked review").closest(".rounded-lg")).toHaveClass(
+            "border-primary",
+          );
+          expect(screen.getAllByRole("dialog")).toHaveLength(1);
+          expect(opened).toHaveLength(before);
+          fireEvent.click(await screen.findByRole("link", { name: "Related notes" }));
+          expect(await screen.findByRole("heading", { name: "Related document" })).toBeVisible();
+        };
+        await followCopied("Copied review");
+        await followCopied("Origin-relative review");
+      }
+      expect(paths).toEqual([]);
+    },
+  );
 });
 
 // These cases cross real renderers; mapped positions, not callback counts, establish the contract.
