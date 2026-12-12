@@ -23,7 +23,7 @@ from omnigent.factory.beta.slack_link import SlackLinkBody
 from omnigent.factory.beta.store import WORKSPACE_SCOPE
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.share_provider import SqlProjectShareProvider
-from omnigent.server.auth import LEVEL_MANAGE
+from omnigent.server.auth import LEVEL_MANAGE, LEVEL_OWNER
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.statements import recorded_statements
 from tests.server.test_factory_beta import ALICE, BOB
@@ -238,6 +238,62 @@ async def _manager(make: Any, **kwargs: Any) -> tuple[Any, Any, str, dict[str, A
         binding,
         app.state.scheduled_task_store.get(binding["manager_task_id"]),
     )
+
+
+@pytest.mark.asyncio
+async def test_a_failed_marker_write_keeps_the_attached_watcher_session(
+    make: Any, db_uri: str
+) -> None:
+    """A marker write that fails at the database keeps the committed target.
+
+    The watcher's update has committed the prepared session; the retention
+    marker is optional after it. Its failure must not discard the session or
+    its owner grant, pause the watcher, or fail the link request.
+    """
+    from sqlalchemy import event
+
+    from omnigent.stores.conversation_store import CONTINUED_BY_AUTOMATION_LABEL_KEY
+    from omnigent.stores.permission_store.sqlalchemy_store import (
+        SqlAlchemyPermissionStore,
+    )
+
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    _mount_automations(app)
+    conversations = app.state.factory.conversation_store
+    engine = conversations._conv_engine
+    # The marker write only runs while retention coordination is on; a wired
+    # deployment's gate evaluates the live flag, and this test turns it on.
+    conversations.idle_archive_gate = lambda: True
+    marker_writes = {"count": 0}
+
+    def fail_marker_insert(
+        _conn: Any, _cursor: Any, statement: str, parameters: Any, *_args: Any
+    ) -> None:
+        if CONTINUED_BY_AUTOMATION_LABEL_KEY in str(parameters):
+            marker_writes["count"] += 1
+            raise RuntimeError("marker storage unavailable")
+
+    assert engine is not None
+    event.listen(engine, "before_cursor_execute", fail_marker_insert)
+    try:
+        linked = await _link(client, project)
+    finally:
+        event.remove(engine, "before_cursor_execute", fail_marker_insert)
+    assert linked.status_code == 200, linked.text
+    # The marker write really reached the database, and really failed there.
+    assert marker_writes["count"] >= 1
+
+    # The committed target survives: the conversation exists, the owner grant
+    # stands, and the watcher is active — only the marker is missing.
+    task = app.state.scheduled_task_store.get(linked.json()["manager_task_id"])
+    assert task is not None and task.session_id is not None
+    assert task.state == "active"
+    target = conversations.get_conversation(task.session_id)
+    assert target is not None and not target.archived
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    grant = permissions.get(app.state.factory.project(project).user_id or "local", task.session_id)
+    assert grant is not None and grant.level >= LEVEL_OWNER
+    assert CONTINUED_BY_AUTOMATION_LABEL_KEY not in target.labels
 
 
 @pytest.mark.asyncio
