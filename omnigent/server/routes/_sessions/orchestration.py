@@ -3990,15 +3990,9 @@ async def _persist_external_conversation_item_unlocked(
         )
     if drained is not None:
         item = item.model_copy(update={"replaces_pending_id": drained.stable_id})
-    # Build the batch: skipped entries first (their positions must precede
-    # the matched item to match broadcast order), then the anchor. Each
-    # skipped entry gets a pair of items (user message + error) with stable
-    # IDs derived from pending_id, so the whole batch is idempotent under the
-    # append lock. A drain reports at most ``pending_inputs.
-    # _MAX_ENTRIES_PER_CONVERSATION`` skipped entries, so one append writes at
-    # most ``2 * cap + 1`` rows whatever state a rolled-back drain left the
-    # queue in. A concurrent retry that slipped past the probe above comes
-    # back deduplicated and its queue entries are unheld.
+    # Skipped entries precede the anchor to match broadcast order. Stable IDs from
+    # pending_id keep the batch (at most 2 * _MAX_ENTRIES_PER_CONVERSATION + 1 rows)
+    # idempotent, so a concurrent retry comes back deduplicated with its entries unheld.
     try:
         skipped_new_items = _build_skipped_native_items(session_id, conv, skipped_pending)
         batch = [*skipped_new_items, item, *claude_subagent_completion_markers(item)]
@@ -4051,23 +4045,30 @@ async def _persist_external_conversation_item_unlocked(
     if item.replaces_pending_id is not None and conv.host_id is not None:
         # A saved startup input's receipt frees the next one queued behind it.
         wake_startup_worker(conv.host_id)
-    # Not a duplicate: publish side effects for each skipped pair. Items are
-    # [user0, error0, user1, error1, ...]; 2 per skipped entry. The consumed
-    # event names each skipped entry so clients settle those bubbles in order
-    # before the matched message's own receipt arrives.
-    for i, skipped in enumerate(skipped_pending):
-        persisted_user = persisted_items[i * 2]
-        persisted_error = persisted_items[i * 2 + 1]
+    # Not a duplicate: publish each skipped entry's side effects in batch order, so
+    # clients settle those bubbles before the matched message's own receipt arrives.
+    position = 0
+    for skipped in skipped_pending:
+        persisted_user = persisted_items[position]
+        position += 1
+        persisted_error = None
+        if position < len(skipped_new_items) and skipped_new_items[position].type == "error":
+            persisted_error = persisted_items[position]
+            position += 1
         if not persisted_user.deduplicated:
             log_input_event(
                 _logger,
                 "native_input_settled",
                 session_id=session_id,
                 attributes=pending_inputs.delivery_attributes(skipped),
-                outcome="skipped_without_native_record",
+                outcome=(
+                    "accepted_without_native_record"
+                    if persisted_error is None
+                    else "skipped_without_native_record"
+                ),
                 item_id=persisted_user.id,
-                error_item_id=persisted_error.id,
-                response_id=persisted_error.response_id,
+                error_item_id=persisted_error.id if persisted_error is not None else None,
+                response_id=persisted_user.response_id,
                 matched_item_id=persisted.id,
                 matched_response_id=persisted.response_id,
                 matched_pending_id=cleared_pending_id,
@@ -4076,7 +4077,8 @@ async def _persist_external_conversation_item_unlocked(
             _publish_input_consumed(
                 session_id, persisted_user, cleared_pending_id=skipped.pending_id
             )
-            _publish_external_conversation_item(session_id, persisted_error)
+            if persisted_error is not None:
+                _publish_external_conversation_item(session_id, persisted_error)
     if drained is not None:
         log_input_event(
             _logger,
@@ -4676,29 +4678,39 @@ def _release_drained_inputs(
             pending_inputs.release(session_id, entry)
 
 
+# Executors that complete a turn only after the native TUI accepted its prompt.
+_ACCEPTANCE_VERIFYING_NATIVE_HARNESSES = frozenset({"claude-native", "codex-native"})
+
+
 def _build_skipped_native_items(
     session_id: str,
     conv: Conversation,
     skipped_entries: list[pending_inputs.DrainedInput],
 ) -> list[NewConversationItem]:
     """
-    Build ``NewConversationItem`` pairs for web inputs the native TUI never recorded.
+    Build ``NewConversationItem`` rows for web inputs the native TUI never recorded.
 
     Each skipped entry produces ``[user_message, error_item]``: the message the
     person sent, followed by an error saying the harness never recorded it, so
-    the transcript keeps the lost message instead of silently dropping it.
-    Stable IDs derived from ``pending_id`` make each pair idempotent under the
-    batch append so no pre-flight has_item probe is needed — if the anchor item
-    is already persisted (a forwarder retry), these items are too, and append
-    returns the whole batch deduplicated.
+    the transcript keeps the lost message instead of silently dropping it. An
+    entry whose turn completed under its identity, on a harness that verifies
+    acceptance before completing, was delivered and produces only
+    ``[user_message]``. Stable IDs derived from ``pending_id`` make
+    each row idempotent under the batch append so no pre-flight has_item probe
+    is needed — if the anchor item is already persisted (a forwarder retry),
+    these items are too, and append returns the whole batch deduplicated.
 
     :param session_id: Session/conversation identifier, e.g. ``"conv_abc123"``.
     :param conv: Conversation row, used to name the harness in the error.
     :param skipped_entries: Older queue entries skipped by a text-matched drain.
-    :returns: The item pairs in queue order, empty when nothing was skipped.
+    :returns: The items in queue order, empty when nothing was skipped.
     """
     if not skipped_entries:
         return []
+    native_agent = _native_coding_agent_for_session(conv)
+    verifies_acceptance = (
+        native_agent is not None and native_agent.harness in _ACCEPTANCE_VERIFYING_NATIVE_HARNESSES
+    )
     if _is_kiro_native_session(conv):
         harness_key = "kiro"
         code = "kiro_native_prompt_not_recorded"
@@ -4707,7 +4719,6 @@ def _build_skipped_native_items(
             "transcript. The native terminal may have shown the underlying error."
         )
     else:
-        native_agent = _native_coding_agent_for_session(conv)
         display_name = native_agent.display_name if native_agent is not None else "The agent"
         harness_key = "native"
         code = "native_prompt_not_recorded"
@@ -4734,6 +4745,8 @@ def _build_skipped_native_items(
                 replaces_pending_id=skipped.stable_id,
             )
         )
+        if verifies_acceptance and skipped.cause_class == "accepted_missing_native_record":
+            continue
         items.append(
             NewConversationItem(
                 type="error",

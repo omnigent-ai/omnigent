@@ -171,7 +171,32 @@ async def test_skipped_message_logs_committed_ids_once_and_keeps_enqueue_identit
     pending_inputs.resolve(conv.id, newer)
 
 
+def _record_native_turn(
+    conversation_id: str, pending_id: str, outcome: str, response_id: str
+) -> None:
+    identity = {
+        key: value
+        for key, value in pending_inputs.delivery_attributes_for(
+            conversation_id, pending_id
+        ).items()
+        if key in {"pending_id", "delivery_attempt_id", "input_stable_id"}
+    }
+    for event_type in ("response.in_progress", f"response.{outcome}"):
+        _record_native_input_lifecycle(
+            conversation_id, {"type": event_type, **identity, "response": {"id": response_id}}
+        )
+
+
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("wrapper", "error_code", "verifies_acceptance"),
+    [
+        ("codex-native-ui", "native_prompt_not_recorded", True),
+        ("claude-code-native-ui", "native_prompt_not_recorded", True),
+        ("pi-native-ui", "native_prompt_not_recorded", False),
+        ("kiro-native-ui", "kiro_native_prompt_not_recorded", False),
+    ],
+)
 @pytest.mark.parametrize("with_client_id", [False, True])
 @pytest.mark.parametrize(
     ("outcome", "cause_class", "reason_code"),
@@ -184,13 +209,18 @@ async def test_skipped_message_logs_committed_ids_once_and_keeps_enqueue_identit
 async def test_lifecycle_without_a_native_record_has_a_stable_cause_class(
     db_uri: str,
     caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
     outcome: str,
     cause_class: str,
     reason_code: str,
     with_client_id: bool,
+    wrapper: str,
+    error_code: str,
+    verifies_acceptance: bool,
 ) -> None:
+    delivered = verifies_acceptance and outcome == "completed"
     store = SqlAlchemyConversationStore(db_uri)
-    conv = store.create_conversation(title="Test", labels={"omnigent.wrapper": "codex-native"})
+    conv = store.create_conversation(title="Test", labels={"omnigent.wrapper": wrapper})
     first = pending_inputs.record(
         conv.id,
         [{"type": "input_text", "text": "missing"}],
@@ -203,35 +233,17 @@ async def test_lifecycle_without_a_native_record_has_a_stable_cause_class(
         stable_id="b" * 32,
         background_titles_enabled=False,
     )
-    identity = {
-        key: value
-        for key, value in pending_inputs.delivery_attributes_for(conv.id, first).items()
-        if key in {"pending_id", "delivery_attempt_id", "input_stable_id"}
-    }
-    _record_native_input_lifecycle(
-        conv.id,
-        {
-            "type": "response.in_progress",
-            **identity,
-            "response": {"id": "resp_missing"},
-        },
-    )
-    _record_native_input_lifecycle(
-        conv.id,
-        {
-            "type": f"response.{outcome}",
-            **identity,
-            "response": {"id": "resp_missing"},
-        },
-    )
+    _record_native_turn(conv.id, first, outcome, "resp_missing")
     assert pending_inputs.has_pending(conv.id)
     assert [entry["pending_id"] for entry in pending_inputs.snapshot_for(conv.id)] == [
         first,
         second,
     ]
     caplog.set_level(logging.INFO)
+    published = Mock()
+    monkeypatch.setattr(session_stream, "publish", published)
 
-    await _persist_external_conversation_item(
+    matched_id = await _persist_external_conversation_item(
         conv.id,
         conv,
         SessionEventInput(
@@ -255,13 +267,122 @@ async def test_lifecycle_without_a_native_record_has_a_stable_cause_class(
         if getattr(record, "event_name", None) == "native_input_settled"
         and record.attributes.get("pending_id") == first
     ]
-    assert record.attributes["outcome"] == "skipped_without_native_record"
+    items = store.list_items(conv.id).data
+    messages = [item for item in items if item.type == "message"]
+    assert [item.data.content[0]["text"] for item in messages] == ["missing", "later"]
+    errors = [item for item in items if item.type == "error"]
+    assert [error.data.code for error in errors] == ([] if delivered else [error_code])
+    assert messages[0].id == record.attributes["item_id"]
+    assert record.attributes["error_item_id"] == (errors[0].id if errors else None)
+    assert record.attributes["outcome"] == (
+        "accepted_without_native_record" if delivered else "skipped_without_native_record"
+    )
     assert record.attributes["cause_class"] == cause_class
     assert record.attributes["reason_code"] == reason_code
     assert record.attributes["lifecycle_response_id"] == "resp_missing"
-    saved = {item.id: item for item in store.list_items(conv.id).data}
-    assert saved[record.attributes["item_id"]].data.content[0]["text"] == "missing"
-    assert saved[record.attributes["error_item_id"]].data.code == "native_prompt_not_recorded"
+    receipts = [
+        session_stream._sse_safe_attributes(call.args[1]) for call in published.call_args_list
+    ]
+    assert [
+        (receipt["item_id"], receipt["cleared_pending_id"])
+        for receipt in receipts
+        if "cleared_pending_id" in receipt
+    ] == [(record.attributes["item_id"], first), (matched_id, second)]
+    assert {error.id for error in errors} <= {receipt.get("item_id") for receipt in receipts}
+    assert not pending_inputs.has_pending(conv.id)
+
+
+@pytest.mark.asyncio
+async def test_mixed_skipped_batch_keeps_each_error_with_its_own_message(
+    db_uri: str, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.create_conversation(
+        title="Test", labels={"omnigent.wrapper": "claude-code-native-ui"}
+    )
+    outcomes = ["completed", "cancelled", "completed"]
+    skipped = [
+        pending_inputs.record(
+            conv.id,
+            [{"type": "input_text", "text": f"skipped {index}"}],
+            background_titles_enabled=False,
+        )
+        for index in range(len(outcomes))
+    ]
+    matched_pending = pending_inputs.record(
+        conv.id, [{"type": "input_text", "text": "later"}], background_titles_enabled=False
+    )
+    for index, (pending_id, outcome) in enumerate(zip(skipped, outcomes, strict=True)):
+        _record_native_turn(conv.id, pending_id, outcome, f"resp_{index}")
+    caplog.set_level(logging.INFO)
+    published = Mock()
+    monkeypatch.setattr(session_stream, "publish", published)
+
+    matched_id = await _persist_external_conversation_item(
+        conv.id,
+        conv,
+        SessionEventInput(
+            type="external_conversation_item",
+            data={
+                "item_type": "message",
+                "item_data": {
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "later"}],
+                },
+                "response_id": "resp_later",
+                "source_id": "claude:later-record:0",
+            },
+        ),
+        store,
+    )
+
+    items = store.list_items(conv.id).data
+    assert [
+        (item.type, item.data.content[0]["text"] if item.type == "message" else None)
+        for item in items
+    ] == [
+        ("message", "skipped 0"),
+        ("message", "skipped 1"),
+        ("error", None),
+        ("message", "skipped 2"),
+        ("message", "later"),
+    ]
+    first_user, cancelled_user, cancelled_error, last_user, _ = items
+    settled = {
+        record.attributes["pending_id"]: record.attributes
+        for record in caplog.records
+        if getattr(record, "event_name", None) == "native_input_settled"
+        and record.attributes.get("pending_id") in skipped
+    }
+    assert [
+        (
+            settled[pending_id]["item_id"],
+            settled[pending_id]["error_item_id"],
+            settled[pending_id]["outcome"],
+        )
+        for pending_id in skipped
+    ] == [
+        (first_user.id, None, "accepted_without_native_record"),
+        (cancelled_user.id, cancelled_error.id, "skipped_without_native_record"),
+        (last_user.id, None, "accepted_without_native_record"),
+    ]
+    receipts = [
+        session_stream._sse_safe_attributes(call.args[1]) for call in published.call_args_list
+    ]
+    published_ids = [receipt.get("item_id") for receipt in receipts]
+    skipped_ids = [first_user.id, cancelled_user.id, cancelled_error.id, last_user.id]
+    assert [item_id for item_id in published_ids if item_id in skipped_ids] == skipped_ids
+    assert [
+        (receipt["item_id"], receipt["cleared_pending_id"])
+        for receipt in receipts
+        if "cleared_pending_id" in receipt
+    ] == [
+        (first_user.id, skipped[0]),
+        (cancelled_user.id, skipped[1]),
+        (last_user.id, skipped[2]),
+        (matched_id, matched_pending),
+    ]
+    assert not pending_inputs.has_pending(conv.id)
 
 
 @pytest.mark.parametrize("invalid_key", ["input_stable_id", "pending_id", "delivery_attempt_id"])
