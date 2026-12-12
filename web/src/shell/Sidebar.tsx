@@ -457,7 +457,9 @@ import {
   SIDEBAR_GRID_MEMBER_HIGHLIGHT,
   SIDEBAR_GRID_SELECTED_RING,
   SIDEBAR_OPEN_MENU_HIGHLIGHT,
+  SIDEBAR_FAMILY_BRANCH,
   SIDEBAR_FAMILY_LINE,
+  SIDEBAR_FAMILY_STEM,
 } from "./sidebarStyles";
 import { isCanvasPathname } from "@/canvas/canvasNavigation";
 import {
@@ -2488,6 +2490,7 @@ function ProjectFolder({
         loading={query.isFetchingNextPage}
         marker={hiddenMarker}
         onShowMore={showMore}
+        alignTitleWithFamilies
       />
     );
   }
@@ -2662,10 +2665,13 @@ function ProjectShowMoreRow({
   loading,
   marker,
   onShowMore,
+  alignTitleWithFamilies = false,
 }: {
   loading: boolean;
   marker: SessionState | null;
   onShowMore: () => unknown;
+  /** Start the label at the session titles' edge past the family icon gutter. */
+  alignTitleWithFamilies?: boolean;
 }) {
   return (
     <div className="pl-6">
@@ -2681,6 +2687,7 @@ function ProjectShowMoreRow({
           SIDEBAR_ROW,
           "relative flex w-full cursor-pointer items-center text-left text-muted-foreground transition-colors aria-disabled:cursor-default",
           SIDEBAR_HOVER_HIGHLIGHT,
+          alignTitleWithFamilies && "pl-8",
         )}
       >
         {loading ? (
@@ -5919,6 +5926,7 @@ function ConversationSection({
                   familyParentTitle={familyParentTitle(conv)}
                   familyParentId={familyParentId(conv)}
                   familyExpanded={familyExpandedState(conv)}
+                  alignTitleWithFamilies
                   onToggleFamily={() => onToggleFamily(conv.family!.id)}
                   isActive={
                     conv.id === activeConversationId ||
@@ -7062,6 +7070,7 @@ function ConversationRowImpl({
   conversation,
   familyIndented = false,
   familyExpanded,
+  alignTitleWithFamilies = false,
   familyNestedCount,
   familyParentTitle,
   familyParentId,
@@ -7086,6 +7095,8 @@ function ConversationRowImpl({
   conversation: Conversation;
   familyIndented?: boolean;
   familyExpanded?: boolean;
+  /** Reserve the family icon's gutter so every title lines up with nested titles. */
+  alignTitleWithFamilies?: boolean;
   /** Loaded nested sessions under this family parent, for its tooltip. */
   familyNestedCount?: number;
   /** The family parent's title, for a nested session's tooltip. */
@@ -7594,6 +7605,7 @@ function ConversationRowImpl({
   // mode) or wrapped in the right-click ContextMenuTrigger below.
   const rowLink = (
     <div className="relative">
+      {familyExpanded && <span aria-hidden="true" className={SIDEBAR_FAMILY_STEM} />}
       {familyExpanded !== undefined && (
         <button
           type="button"
@@ -7639,8 +7651,9 @@ function ConversationRowImpl({
           "w-full",
           // Touch reaches the row menu by long press.
           "mobile-touch-target",
-          // Aligns the parent title with its nested rows' titles (ml-6 + px-2).
-          familyExpanded !== undefined && "pl-8",
+          // Aligns the parent title with its nested rows' titles (ml-6 + px-2); other
+          // top-level rows keep the same gutter so every title starts at one edge.
+          (familyExpanded !== undefined || (alignTitleWithFamilies && !familyIndented)) && "pl-8",
           // Mobile drops the pin + kebab (see the trailing controls below), so it
           // reserves only what the badge needs — the same width desktop uses at
           // rest, before hover reveals the controls.
@@ -7743,7 +7756,12 @@ function ConversationRowImpl({
         data-sibling-session={familyIndented ? "true" : undefined}
         className={cn("group relative", familyIndented && "ml-6")}
       >
-        {familyIndented && <span aria-hidden="true" className={SIDEBAR_FAMILY_LINE} />}
+        {familyIndented && (
+          <>
+            <span aria-hidden="true" className={SIDEBAR_FAMILY_LINE} />
+            <span aria-hidden="true" className={SIDEBAR_FAMILY_BRANCH} />
+          </>
+        )}
         {draftSourceId && !selectionMode ? (
           <ContextMenu>
             <ContextMenuTrigger asChild>{rowLink}</ContextMenuTrigger>
@@ -7817,7 +7835,12 @@ function ConversationRowImpl({
         }
       }}
     >
-      {familyIndented && <span aria-hidden="true" className={SIDEBAR_FAMILY_LINE} />}
+      {familyIndented && (
+        <>
+          <span aria-hidden="true" className={SIDEBAR_FAMILY_LINE} />
+          <span aria-hidden="true" className={SIDEBAR_FAMILY_BRANCH} />
+        </>
+      )}
       {insertion && (
         <span
           data-testid={pinInsertion ? "pin-order-insertion" : "session-order-insertion"}
@@ -8189,6 +8212,7 @@ const ConversationRow = memo(ConversationRowImpl, (prev, next) => {
   return (
     prev.familyIndented === next.familyIndented &&
     prev.familyExpanded === next.familyExpanded &&
+    prev.alignTitleWithFamilies === next.alignTitleWithFamilies &&
     prev.familyNestedCount === next.familyNestedCount &&
     prev.familyParentTitle === next.familyParentTitle &&
     prev.familyParentId === next.familyParentId &&
