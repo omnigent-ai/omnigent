@@ -68,7 +68,8 @@ def _text(data: MessageData) -> str:
 
 
 def _reply_text(data: Any) -> str | None:
-    if isinstance(data, MessageData) and data.role == "assistant":
+    # An interrupted reply may stop before its records, so it is not a completed one.
+    if isinstance(data, MessageData) and data.role == "assistant" and not data.interrupted:
         return _text(data)
     return None
 

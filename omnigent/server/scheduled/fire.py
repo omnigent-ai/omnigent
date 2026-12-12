@@ -3602,8 +3602,9 @@ def _make_managed_sandbox_start(deps: FireDeps) -> ManagedLaunchStart:
 
 
 async def _manager_removed(deps: FireDeps, task: ScheduledTask) -> bool:
-    """Whether a flag-on Slack manager's watcher was deleted while its sandbox launched."""
-    if manager_factory(deps.app_state, task) is None:
+    """Whether a Slack manager's watcher was deleted while its sandbox launched."""
+    # Not gated on Factory: an Unlink that already ran still needs this launch stopped.
+    if factory_target(task.prompt) is None:
         return False
     current = await asyncio.to_thread(deps.scheduled_task_store.get, task.id)
     return current is None or current.state == "deleted"

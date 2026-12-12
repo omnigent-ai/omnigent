@@ -529,11 +529,15 @@ async def test_unlink_of_an_active_sandbox_watcher_terminates_its_host_and_not_t
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("path", ["direct", "claimed"])
+@pytest.mark.parametrize(
+    ("path", "factory_after_unlink"),
+    [("direct", "factory"), ("claimed", "factory"), ("direct", "-factory")],
+)
 async def test_unlink_before_a_first_start_registers_leaves_no_sandbox_or_prompt(
     make: Any,  # noqa: F811
     monkeypatch: pytest.MonkeyPatch,
     path: str,
+    factory_after_unlink: str,
 ) -> None:
     """Unlink lands while the first start's sandbox has not registered; the late bind is undone."""
     from omnigent.server.routes import sessions
@@ -559,6 +563,8 @@ async def test_unlink_before_a_first_start_registers_leaves_no_sandbox_or_prompt
     await asyncio.wait_for(reached.wait(), 30)
     removed = await asyncio.wait_for(client.delete(f"{_links(project)}/{binding['id']}"), 30)
     assert removed.status_code == 200, removed.text
+    # Turning Factory off after the Unlink must not keep the late launch alive.
+    _features(app, factory_after_unlink)
     release.set()
     await asyncio.wait_for(firing, 60)
     await _drain_managed_launches()

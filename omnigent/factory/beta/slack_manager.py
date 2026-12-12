@@ -1266,7 +1266,7 @@ def _settle_and_read(
         now = int(time.time())
         run = tasks.get_in_flight_run_for_conversation(
             session_id, running_since=now - STALE_RUN_MAX_AGE_SECONDS
-        )
+        ) or _unfinished_run(tasks, task.id, now - STALE_RUN_MAX_AGE_SECONDS)
         if run is not None or session.live_status in ("running", "waiting"):
             began = (run.fired_at or run.scheduled_at) if run is not None else session.updated_at
             if now - began < SETTLE_SECONDS:
@@ -1305,8 +1305,10 @@ def _settle_and_read(
             else None
         )
     except RecoveryUnreadable:
-        # Nothing is deleted, so the old watcher polls again as the link wants.
-        desired = "paused" if payload.get("desired_state", "active") != "active" else "active"
+        # Nothing is deleted, so the old watcher polls again as the link wants now.
+        current = factory.beta.get_doc(target[0], BINDING_KIND, target[1])
+        wanted = (current.payload if current is not None else payload).get("desired_state")
+        desired = "paused" if wanted not in (None, "active") else "active"
         with suppress(OmnigentError):
             tasks.update(
                 task.id,
@@ -1315,6 +1317,22 @@ def _settle_and_read(
             )
         raise
     return found if found is not None else fallback
+
+
+# A poll that continues a session names it on its run only when it finishes.
+RECENT_RUNS = 10
+
+
+def _unfinished_run(tasks: ScheduledTaskStore, task_id: str, since: int) -> Any | None:
+    runs, _cursor = tasks.list_runs(task_id, limit=RECENT_RUNS)
+    return next(
+        (
+            run
+            for run in runs
+            if run.status in ("starting", "running") and (run.fired_at or run.scheduled_at) > since
+        ),
+        None,
+    )
 
 
 def _delete_watcher(

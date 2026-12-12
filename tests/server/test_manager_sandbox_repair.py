@@ -647,3 +647,72 @@ async def test_a_bound_replacement_that_never_replied_is_repaired_from_the_same_
     assert repaired.status_code == 200, repaired.text
     _second, prompt = await _deliver(app, repaired.json()["manager_task_id"], fake, monkeypatch)
     _assert_full_record(prompt, repaired.json()["manager_residual"], facts)
+
+
+@pytest.mark.asyncio
+async def test_a_poll_that_has_not_named_its_session_yet_still_holds_repair(
+    make: Any,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A continuing poll names its session only when it finishes; Repair still waits for it."""
+    fake = _fake_launcher()
+    app, client, project, binding, watcher = await _old_watcher(make, fake, monkeypatch)
+    tasks = app.state.scheduled_task_store
+    tasks.create_run(uuid.uuid4().hex, watcher.id, "running", int(time.time()) - 60)
+    refused = await _repair(client, project, binding)
+    assert refused.status_code == 409 and "still running" in refused.text
+    assert tasks.get(watcher.id) is not None and fake.terminated == []
+
+
+@pytest.mark.asyncio
+async def test_an_interrupted_reply_does_not_replace_the_last_complete_record(
+    make: Any,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A reply cut off after its CHECKED_THROUGH is not read as complete."""
+    fake = _fake_launcher()
+    app, client, project, binding, watcher = await _old_watcher(make, fake, monkeypatch)
+    facts = _seed_record(app, watcher.session_id)
+    cut_off = _message("assistant", f"CHECKED_THROUGH: {_iso(30)}\nSlack thr")
+    cut_off.data.interrupted = True
+    app.state.factory.conversation_store.append(watcher.session_id, [cut_off])
+    repaired = await _repair(client, project, binding)
+    assert repaired.status_code == 200, repaired.text
+    _replacement, prompt = await _deliver(
+        app, repaired.json()["manager_task_id"], fake, monkeypatch
+    )
+    _assert_full_record(prompt, repaired.json()["manager_residual"], facts)
+
+
+@pytest.mark.asyncio
+async def test_a_refused_repair_keeps_a_resume_that_landed_while_it_read(
+    make: Any,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The old watcher goes back to the link's current desired state, not the one Repair read."""
+    fake = _fake_launcher()
+    app, client, project, binding, watcher = await _old_watcher(make, fake, monkeypatch)
+    paused = await client.post(f"{_links(project)}/{binding['id']}/pause")
+    assert paused.status_code == 200, paused.text
+    conversations = app.state.factory.conversation_store
+    conversations.append(
+        watcher.session_id,
+        [_message("assistant", f"CHECKED_THROUGH: {_iso(60)}\nSlack threads: [{{oops")],
+    )
+    list_items = conversations.list_items
+
+    def resumed_meanwhile(*args: Any, **kwargs: Any) -> Any:
+        # Resume's own CAS on the binding; it leaves the task to the operation holder.
+        app.state.factory.beta.update_claim_metadata(
+            project,
+            slack_link.BINDING_KIND,
+            binding["id"],
+            {"desired_state": "active"},
+            claim_kind=slack_link.CLAIM_KIND,
+        )
+        return list_items(*args, **kwargs)
+
+    monkeypatch.setattr(conversations, "list_items", resumed_meanwhile)
+    refused = await _repair(client, project, binding)
+    assert refused.status_code == 409, refused.text
+    assert app.state.scheduled_task_store.get(watcher.id).state == "active"
