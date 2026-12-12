@@ -2,7 +2,13 @@
 // shelf (pinned spaces) and the spaces each session shows in its side panel. The sidebar,
 // every session's side panel and the space pages share these caches.
 import { useCallback, useEffect } from "react";
-import { type QueryClient, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  type QueryClient,
+  useMutation,
+  useQueries,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
 import { toast } from "sonner";
 
 import { useServerInfo } from "@/lib/CapabilitiesContext";
@@ -156,17 +162,30 @@ export function useSpaceShelf() {
 // A space's session changes rarely, and this tab hears of the changes it makes itself.
 const SPACE_SESSION_STALE_MS = 5 * 60 * 1000;
 
-/** The viewer's space session for `spaceId`: where its actions go. Null for none, or not known. */
-export function useSpaceSessionId(spaceId: string): string | null {
-  const enabled = useSpacesEnabled();
-  const { data } = useQuery({
+function spaceSessionQuery(spaceId: string, enabled: boolean) {
+  return {
     queryKey: spaceSessionKey(spaceId),
-    queryFn: ({ signal }) => getSpaceSession(spaceId, signal),
+    queryFn: ({ signal }: { signal: AbortSignal }) => getSpaceSession(spaceId, signal),
     enabled,
     staleTime: SPACE_SESSION_STALE_MS,
     retry: false,
-  });
+  };
+}
+
+/** The viewer's space session for `spaceId`: where its actions go. Null for none, or not known. */
+export function useSpaceSessionId(spaceId: string): string | null {
+  const enabled = useSpacesEnabled();
+  const { data } = useQuery(spaceSessionQuery(spaceId, enabled));
   return data ?? null;
+}
+
+/** `useSpaceSessionId` for each of `spaceIds`, in order, sharing its cached answers. */
+export function useSpaceSessionIds(spaceIds: readonly string[]): (string | null)[] {
+  const enabled = useSpacesEnabled();
+  return useQueries({
+    queries: spaceIds.map((spaceId) => spaceSessionQuery(spaceId, enabled)),
+    combine: (results) => results.map((result) => result.data ?? null),
+  });
 }
 
 /**

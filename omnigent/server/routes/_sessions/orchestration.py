@@ -464,6 +464,7 @@ from omnigent.server.session_provenance import with_execution_source
 from omnigent.server.startup_inputs import (
     STARTUP_LABEL,
     StartupInputContext,
+    awaits_saved_echo,
     restore_pending_inputs,
     session_inputs,
     wake_startup_worker,
@@ -1370,6 +1371,7 @@ def _labels_for_viewer(labels: dict[str, str], user_id: str | None) -> dict[str,
     :returns: A copy with the pin and sandbox-repo families collapsed to their
         canonical bare keys.
     """
+    from omnigent.server.startup_inputs import SENT_AT_LABEL
     from omnigent.stores.conversation_store import (
         FAMILY_PIN_LABEL_PREFIX,
         LOOP_TIMER_LABEL_PREFIX,
@@ -1385,6 +1387,8 @@ def _labels_for_viewer(labels: dict[str, str], user_id: str | None) -> dict[str,
         if not k.startswith(FAMILY_PIN_LABEL_PREFIX)
         # Server-owned and per user: a client copying its labels must never carry one.
         and not k.startswith(LOOP_TIMER_LABEL_PREFIX)
+        # The drain's send time; a native /clear snapshot must not carry it into a create.
+        and k != SENT_AT_LABEL
         and not k.startswith(PROFILE_LABEL_PREFIX)
         and k != PINNED_LABEL_KEY
         and not k.startswith(f"{PINNED_LABEL_KEY}.")
@@ -3719,6 +3723,7 @@ async def _persist_external_conversation_item(
     enabled: bool = True,
     on_direct_input: Callable[[], Awaitable[None]] | None = None,
     on_input_receipt: Callable[[str], Awaitable[None]] | None = None,
+    saved_echo_waits: bool = False,
 ) -> str:
     """
     Persist and broadcast a conversation item produced outside AP.
@@ -3745,6 +3750,7 @@ async def _persist_external_conversation_item(
             enabled=enabled,
             on_direct_input=on_direct_input,
             on_input_receipt=on_input_receipt,
+            saved_echo_waits=saved_echo_waits,
         )
     )
     try:
@@ -3784,6 +3790,7 @@ async def _persist_external_conversation_item_serialized(
     enabled: bool = True,
     on_direct_input: Callable[[], Awaitable[None]] | None = None,
     on_input_receipt: Callable[[str], Awaitable[None]] | None = None,
+    saved_echo_waits: bool = False,
 ) -> str:
     """
     Run :func:`_persist_external_conversation_item_unlocked` under the mirror lock.
@@ -3801,6 +3808,7 @@ async def _persist_external_conversation_item_serialized(
             enabled=enabled,
             on_direct_input=on_direct_input,
             on_input_receipt=on_input_receipt,
+            saved_echo_waits=saved_echo_waits,
         )
 
 
@@ -3814,6 +3822,7 @@ async def _persist_external_conversation_item_unlocked(
     enabled: bool = True,
     on_direct_input: Callable[[], Awaitable[None]] | None = None,
     on_input_receipt: Callable[[str], Awaitable[None]] | None = None,
+    saved_echo_waits: bool = False,
 ) -> str:
     """
     Persist and broadcast a conversation item produced outside AP.
@@ -3863,8 +3872,13 @@ async def _persist_external_conversation_item_unlocked(
         existing = await asyncio.to_thread(conversation_store.get_item, session_id, item.stable_id)
         if existing is not None:
             return existing.id
+    # Saved inputs as this event loaded them; a session without the label has none.
+    saved_inputs: dict[str, ConversationItem] = {}
     if drains_pending_inputs and STARTUP_LABEL in conv.labels:
-        await restore_pending_inputs(conversation_store, session_id)
+        saved_inputs = {
+            saved.id: saved
+            for saved in await restore_pending_inputs(conversation_store, session_id)
+        }
     # A native user message round-tripping back from the transcript:
     # drain its optimistic pending-input entry and fold the entry's file
     # blocks (image / file) into the item BEFORE persisting. The transcript
@@ -3908,9 +3922,16 @@ async def _persist_external_conversation_item_unlocked(
             # pending match is evidence of a web submission; preserve others.
             held_older = [*matched.skipped, *matched.uncertain]
         elif item.stable_id is not None or _is_kiro_native_session(conv):
+            # With saved-message delivery, a saved input still awaiting its own echo stays queued.
+            awaiting_echo, missing = (
+                _split_saved_echo_waits(saved_inputs, matched.skipped)
+                if saved_echo_waits
+                else ([], matched.skipped)
+            )
             skipped_pending = [
-                pending_inputs.classify_missing_native_record(entry) for entry in matched.skipped
+                pending_inputs.classify_missing_native_record(entry) for entry in missing
             ]
+            held_older = awaiting_echo
             # Jumped-over entries that a positional drain may already have
             # settled: drained without an undelivered record.
             uncertain_pending = matched.uncertain
@@ -4679,6 +4700,19 @@ def _release_drained_inputs(
     for entry in entries:
         if entry is not None:
             pending_inputs.release(session_id, entry)
+
+
+def _split_saved_echo_waits(
+    saved_inputs: dict[str, ConversationItem],
+    entries: list[pending_inputs.DrainedInput],
+) -> tuple[list[pending_inputs.DrainedInput], list[pending_inputs.DrainedInput]]:
+    """Split jumped-over entries into saved inputs awaiting their echo, and the rest."""
+    awaiting: list[pending_inputs.DrainedInput] = []
+    others: list[pending_inputs.DrainedInput] = []
+    for entry in entries:
+        saved = saved_inputs.get(entry.stable_id) if entry.stable_id is not None else None
+        (awaiting if awaits_saved_echo(saved) else others).append(entry)
+    return awaiting, others
 
 
 def _build_skipped_native_items(

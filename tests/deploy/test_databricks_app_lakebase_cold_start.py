@@ -98,7 +98,9 @@ def boot_exit_codes(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator
     monkeypatch.setitem(sys.modules, "databricks.sdk", sdk_stub)
 
     # The SPA archive helper lives beside the entry point, not on sys.path.
-    monkeypatch.setitem(sys.modules, "web_ui_archive", MagicMock())
+    monkeypatch.setitem(
+        sys.modules, "web_ui_archive", MagicMock(find_web_ui_archive_parts=lambda _directory: [])
+    )
 
     # No real engines: the migration step is patched per test, so engines
     # are never used for I/O.

@@ -100,6 +100,7 @@ export type FeatureKey =
   | "terminal_theme_colors"
   | "terminal_file_upload"
   | "comparison_patch_diffs"
+  | "github_read_budget"
   | "main_session";
 
 /** Deployment-wide release-feature values advertised by the server. */
@@ -728,6 +729,11 @@ export function reducedUiPollingEnabled(): boolean {
 /** Whether a listed comparison's diffs come from the host's patch, read at each file load. */
 export function comparisonPatchDiffsEnabled(): boolean {
   return isFeatureEnabled(getCachedServerInfo() ?? "loading", "comparison_patch_diffs");
+}
+
+/** Whether pull request reads spend the host's GitHub budget sparingly, as the server says. */
+export function githubReadBudgetEnabled(): boolean {
+  return isFeatureEnabled(getCachedServerInfo() ?? "loading", "github_read_budget");
 }
 
 export function sandboxProfilesEnabled(info: ServerInfo | "loading"): boolean {

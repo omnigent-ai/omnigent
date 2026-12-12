@@ -3,7 +3,8 @@
 The session list reserves a scrollbar gutter. Where scrollbars take room, as in a desktop
 browser, the gutter is a few pixels wide; a phone overlays its scrollbars, so it takes none.
 The pinned list keeps the same gutter, and its marker sits at the same edge as a session row's,
-so the dots form one column in both modes. Each test checks which mode it ran in.
+so the dots form one column in both modes. Each test checks which mode it ran in. Folded, the
+Spaces row carries the hidden pins' marker, in the same column.
 """
 
 from __future__ import annotations
@@ -29,6 +30,21 @@ _MARKER_CENTERS = """() => {
     sessions: badges.filter((badge) => !pinned.contains(badge)).map(center),
     gutter: pinned.offsetWidth - pinned.clientWidth,
   };
+}"""
+
+# Measured together, so a sidebar still sliding in moves every marker alike.
+_FOLDED_MARKER_CENTERS = """() => {
+  const center = (badge) => {
+    const box = badge.getBoundingClientRect();
+    return (box.left + box.right) / 2;
+  };
+  const folded = document.querySelector(
+    '[data-testid="pinned-spaces-hidden-state"] [data-testid="session-state-badge"]',
+  );
+  const sessions = [...document.querySelectorAll('[data-testid="session-state-badge"]')].filter(
+    (badge) => badge !== folded,
+  );
+  return { spaces: center(folded), sessions: sessions.map(center) };
 }"""
 
 
@@ -61,6 +77,17 @@ def _check_markers_line_up(page: Page, base: str, *, scrollbars_take_room: bool)
     column = centers["pinned"][0]
     for center in centers["pinned"] + centers["sessions"]:
         assert abs(center - column) < 1, centers
+
+    # Fold the pins: Spaces now carries their marker, still in the session markers' column.
+    spaces = page.get_by_test_id("spaces-nav")
+    spaces.focus()
+    spaces.press("ArrowLeft")
+    expect(spaces).to_have_attribute("aria-expanded", "false", timeout=_UI_MS)
+    expect(page.get_by_test_id("pinned-spaces-hidden-state")).to_be_visible(timeout=_UI_MS)
+    folded = page.evaluate(_FOLDED_MARKER_CENTERS)
+    assert folded["sessions"], folded
+    for center in folded["sessions"]:
+        assert abs(center - folded["spaces"]) < 1, folded
 
 
 @pytest.mark.browser_context_args(
