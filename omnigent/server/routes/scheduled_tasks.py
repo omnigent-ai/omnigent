@@ -30,6 +30,7 @@ from typing import Annotated, Any, Literal, cast
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
@@ -634,6 +635,18 @@ def _hides_trigger_rrule(request: Request) -> bool:
     poll it on its saved rule, so they return it.
     """
     return getattr(request.app.state, "scheduled_task_dispatch_enabled", False)
+
+
+async def _encoded_task_list(build: Callable[[], dict[str, Any]]) -> JSONResponse:
+    """Build and encode a list of tasks in a thread.
+
+    Each task carries its policies with their arguments, so projecting and
+    serializing a page is work that grows with its content.
+
+    :param build: Makes the response body; called in the thread.
+    :returns: The encoded response.
+    """
+    return await asyncio.to_thread(lambda: JSONResponse(jsonable_encoder(build())))
 
 
 def _to_response(
@@ -2344,11 +2357,11 @@ def create_scheduled_tasks_router(
             ) from exc
         return {"timezone": body.timezone}
 
-    @router.get("/scheduled-tasks")
+    @router.get("/scheduled-tasks", response_model=dict[str, list[dict[str, Any]]])
     async def list_scheduled_tasks(
         request: Request,
         kind: Literal["automation", "all"] = Query(default="automation"),
-    ) -> dict[str, list[dict[str, Any]]]:
+    ) -> JSONResponse:
         """List the caller's scheduled tasks.
 
         Lists automations unless *kind* is ``all``, so the reminders and timers agents
@@ -2384,18 +2397,20 @@ def create_scheduled_tasks_router(
         await asyncio.to_thread(force_fail_stale_runs, store, running)
         latest_status = await asyncio.to_thread(store.list_latest_run_status_for_tasks, task_ids)
         hide_trigger_rrule = _hides_trigger_rrule(request)
-        return {
-            "scheduled_tasks": [
-                _to_response(
-                    t,
-                    shareable=scheduled_task_shareable(permission_store, t.id),
-                    hide_trigger_rrule=hide_trigger_rrule,
-                    last_run_status=latest_status.get(t.id),
-                    next_run_at=_next_run_at(t, request),
-                )
-                for t in tasks
-            ]
-        }
+        return await _encoded_task_list(
+            lambda: {
+                "scheduled_tasks": [
+                    _to_response(
+                        t,
+                        shareable=scheduled_task_shareable(permission_store, t.id),
+                        hide_trigger_rrule=hide_trigger_rrule,
+                        last_run_status=latest_status.get(t.id),
+                        next_run_at=_next_run_at(t, request),
+                    )
+                    for t in tasks
+                ]
+            }
+        )
 
     @router.get("/scheduled-tasks/inbox", response_model=AutomationFailurePage)
     async def list_automation_inbox(
@@ -2433,14 +2448,14 @@ def create_scheduled_tasks_router(
             next_cursor=f"{next_cursor[0]}:{next_cursor[1]}" if next_cursor else None,
         )
 
-    @router.get("/scheduled-tasks/shared")
+    @router.get("/scheduled-tasks/shared", response_model=dict[str, Any])
     async def list_shared_scheduled_tasks(
         request: Request,
         limit: int = Query(default=50, ge=1, le=MAX_SHARED_SCHEDULED_TASKS_PAGE_SIZE),
         after: str | None = Query(
             default=None, max_length=64, description="Cursor: a previous page's next_cursor"
         ),
-    ) -> dict[str, Any]:
+    ) -> JSONResponse:
         """List one page of the automations other users shared with the caller.
 
         A grant to the caller or to any of their groups counts, and each automation is
@@ -2495,21 +2510,23 @@ def create_scheduled_tasks_router(
         latest_status = await asyncio.to_thread(store.list_latest_run_status_for_tasks, ids)
         names = await _owner_display_names(tasks)
         hide_trigger_rrule = _hides_trigger_rrule(request)
-        return {
-            "scheduled_tasks": [
-                _to_response(
-                    task,
-                    shareable=scheduled_task_shareable(permission_store, task.id),
-                    hide_trigger_rrule=hide_trigger_rrule,
-                    last_run_status=latest_status.get(task.id),
-                    next_run_at=_next_run_at(task, request),
-                    viewer_role="viewer",
-                    owner_display_name=names.get(task.user_id or "", task.user_id),
-                )
-                for task in tasks
-            ],
-            "next_cursor": next_cursor,
-        }
+        return await _encoded_task_list(
+            lambda: {
+                "scheduled_tasks": [
+                    _to_response(
+                        task,
+                        shareable=scheduled_task_shareable(permission_store, task.id),
+                        hide_trigger_rrule=hide_trigger_rrule,
+                        last_run_status=latest_status.get(task.id),
+                        next_run_at=_next_run_at(task, request),
+                        viewer_role="viewer",
+                        owner_display_name=names.get(task.user_id or "", task.user_id),
+                    )
+                    for task in tasks
+                ],
+                "next_cursor": next_cursor,
+            }
+        )
 
     @router.get("/scheduled-tasks/{scheduled_task_id}")
     async def get_scheduled_task(
