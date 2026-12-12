@@ -743,46 +743,6 @@ def missing_harness_cli(harness: str, timeout: float | None = None) -> HarnessIn
     return spec
 
 
-def harness_cli_unusable_reason(harness: str) -> str | None:
-    """Why the CLI *harness* needs can't be used, for a launch refusal.
-
-    Names the two causes :func:`missing_harness_cli` rejects a CLI for: the binary
-    isn't found, or its version is outside the supported range. The refusal needs
-    the cause because installing a missing CLI and upgrading an outdated one are
-    different fixes.
-
-    A version probe that times out gives no reason: the version is unknown, and a
-    second probe would only delay the refusal.
-
-    :param harness: An executor harness identifier, e.g. ``"claude-native"``.
-    :returns: E.g. ``"claude was not found"`` or ``"claude 1.0.3 is outside the
-        supported range >=2.1.0"``; ``None`` when the harness needs no CLI, the
-        CLI is usable, or its version probe timed out, so the refusal has
-        another cause or none to name.
-    """
-    spec = required_cli_for_harness(harness)
-    key = _all_harness_name_to_key().get(harness)
-    if spec is None or key is None:
-        return None
-    binary = harness_cli_binary(key)
-    if binary is None:
-        return f"{spec.binary} was not found"
-    if spec.min_version is None and spec.max_version_exclusive is None:
-        return None
-    # One probe, bounded like the readiness check that already ran on this path.
-    try:
-        version = _harness_cli_version_string(
-            spec, binary, READINESS_CLI_PROBE_TIMEOUT_S, raise_on_timeout=True
-        )
-    except subprocess.TimeoutExpired:
-        return None
-    if version is None:
-        return f"{spec.binary} --version printed no version"
-    if _version_in_declared_range(spec, version):
-        return None
-    return f"{spec.binary} {version} is outside the supported range {_version_range_str(spec)}"
-
-
 def harness_setup_hint(harness: str | None) -> str:
     """Return actionable remediation when *harness* can't launch on a machine.
 
@@ -963,15 +923,6 @@ def _harness_cli_version_satisfies(
     version = _harness_cli_version_string(spec, binary, timeout, raise_on_timeout=raise_on_timeout)
     if version is None:
         return False
-    return _version_in_declared_range(spec, version)
-
-
-def _version_in_declared_range(spec: HarnessInstallSpec, version: str) -> bool:
-    """Whether an already-probed CLI *version* falls inside *spec*'s declared range.
-
-    :param version: The normalized version from :func:`_harness_cli_version_string`,
-        e.g. ``"2.1.161"``.
-    """
     if spec == _HARNESS_INSTALL[OPENCODE_KEY] and opencode_version_check_skipped():
         _warn_opencode_version_check_skipped(version, _version_range_str(spec))
         return True

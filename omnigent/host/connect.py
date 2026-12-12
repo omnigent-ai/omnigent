@@ -199,7 +199,6 @@ from omnigent.onboarding.harness_auth import (
 )
 from omnigent.onboarding.harness_install import (
     harness_cli_installed,
-    harness_cli_unusable_reason,
     harness_cli_version,
     harness_setup_hint,
     invalidate_harness_probe_caches,
@@ -213,6 +212,7 @@ from omnigent.onboarding.harness_login import (
 )
 from omnigent.onboarding.harness_readiness import (
     configured_harness_map,
+    harness_cli_unavailable_reason,
     harness_is_configured,
 )
 from omnigent.onboarding.provider_config import ANTHROPIC_FAMILY, OPENAI_FAMILY
@@ -2337,14 +2337,14 @@ class HostProcess:
                     )
         if not harness_ready:
             setup_hint = await asyncio.to_thread(harness_setup_hint, frame.harness)
-            # Say whether the CLI is missing or outdated, since the fixes differ; None
+            # Name the CLI state (e.g. binary-missing) when that is the cause; None
             # means the CLI is usable and the refusal has another cause.
-            unusable_reason = (
-                await asyncio.to_thread(harness_cli_unusable_reason, frame.harness)
+            cli_reason = (
+                await asyncio.to_thread(harness_cli_unavailable_reason, frame.harness)
                 if frame.harness is not None
                 else None
             )
-            reason = f" ({unusable_reason})" if unusable_reason else ""
+            reason = f" ({cli_reason})" if cli_reason else ""
             return self._launch_failed(
                 frame,
                 (

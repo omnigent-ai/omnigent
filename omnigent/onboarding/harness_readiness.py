@@ -47,6 +47,7 @@ from omnigent.harness_availability import (
     HARNESS_TMUX_UNAVAILABLE,
     HARNESS_VERSION_TOO_LOW,
     HarnessAvailability,
+    HarnessUnavailableReason,
 )
 from omnigent.harness_plugins import harness_install_keys, valid_harnesses
 from omnigent.harnesses.antigravity_native.credentials import antigravity_credentials_ready
@@ -62,6 +63,7 @@ from omnigent.onboarding.harness_install import (
     PI_KEY,
     QWEN_KEY,
     READINESS_CLI_PROBE_TIMEOUT_S,
+    _all_harness_name_to_key,
     harness_cli_binary,
     harness_cli_installed,
     required_cli_for_harness,
@@ -955,6 +957,26 @@ def _binary_availability_reason(install_key: str) -> HarnessAvailability:
     if harness_cli_binary(install_key) is not None:
         return HARNESS_VERSION_TOO_LOW
     return HARNESS_BINARY_MISSING
+
+
+def harness_cli_unavailable_reason(harness: str) -> HarnessUnavailableReason | None:
+    """Return why *harness*'s CLI can't be used, as the readiness gate classifies it.
+
+    Runs the binary and version probe that :func:`harness_is_configured` runs, so
+    a launch refusal names the state readiness just saw. A successful version
+    probe is cached, so the extra probe only runs when readiness's probe failed,
+    and it is bounded by :data:`READINESS_CLI_PROBE_TIMEOUT_S`.
+
+    :param harness: A harness id, e.g. ``"claude-native"``.
+    :returns: ``"binary-missing"``, ``"version-too-low"`` or
+        ``"cli-unresponsive"``; ``None`` when the harness needs no CLI or its CLI
+        is usable, so the refusal has another cause.
+    """
+    install_key = _all_harness_name_to_key().get(harness)
+    if install_key is None or required_cli_for_harness(harness) is None:
+        return None
+    state = _binary_availability_reason(install_key)
+    return state if isinstance(state, str) else None
 
 
 def _cli_family_availability(canonical: str, install_key: str) -> HarnessAvailability:

@@ -30,6 +30,7 @@ from omnigent.onboarding.harness_readiness import (
     _databricks_credential_source,
     _with_tmux_requirement,
     configured_harness_map,
+    harness_cli_unavailable_reason,
     harness_is_configured,
 )
 from tests.budgets import budget
@@ -1039,6 +1040,50 @@ def test_configured_harness_map_reports_version_too_low_for_outdated_clis(
         assert result[harness] == HARNESS_VERSION_TOO_LOW, (
             f"{harness} should report version-too-low, not binary-missing"
         )
+
+
+@pytest.mark.parametrize(
+    ("cli", "expected_reason"),
+    [
+        ("missing", HARNESS_BINARY_MISSING),
+        ("outdated", HARNESS_VERSION_TOO_LOW),
+        ("unresponsive", HARNESS_CLI_UNRESPONSIVE),
+        ("usable", None),
+    ],
+)
+def test_harness_cli_unavailable_reason_names_the_readiness_state(
+    monkeypatch: pytest.MonkeyPatch,
+    cli: str,
+    expected_reason: str | None,
+) -> None:
+    """A launch refusal names the CLI state readiness classifies, and nothing for a usable CLI.
+
+    The one version probe is bounded by the readiness timeout, and a missing
+    binary is never probed.
+    """
+    hi.invalidate_harness_probe_caches()
+    if cli == "missing":
+        _no_clis_installed(monkeypatch)
+    else:
+        _all_clis_installed(monkeypatch)
+    answered_run = hi.run_isolated
+    probe_timeouts: list[object] = []
+
+    def _version_probe(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if argv[1:] != ["--version"]:
+            return answered_run(argv, **kwargs)
+        probe_timeouts.append(kwargs.get("timeout"))
+        if cli == "unresponsive":
+            raise subprocess.TimeoutExpired(argv, kwargs.get("timeout"))
+        version = "0.0.1" if cli == "outdated" else "9.9.9"
+        return subprocess.CompletedProcess(
+            args=argv, returncode=0, stdout=f"{version} (Claude Code)\n", stderr=""
+        )
+
+    monkeypatch.setattr(hi, "run_isolated", _version_probe)
+
+    assert harness_cli_unavailable_reason("claude-native") == expected_reason
+    assert probe_timeouts == ([] if cli == "missing" else [hi.READINESS_CLI_PROBE_TIMEOUT_S])
 
 
 def test_timed_out_version_probe_reports_cli_unresponsive_and_passes_launch_gates(

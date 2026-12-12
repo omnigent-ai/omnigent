@@ -2521,8 +2521,8 @@ async def test_handle_launch_refusal_names_a_missing_harness_cli(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """
-    A refusal for a native harness whose CLI is absent must say the CLI is
-    missing, so the user knows to install it rather than look at credentials.
+    A refusal for a native harness whose CLI is absent names the ``binary-missing``
+    state, so the user installs the CLI rather than looking at credentials.
     """
     host = _make_host_process()
     workspace = tmp_path / "project"
@@ -2531,9 +2531,10 @@ async def test_handle_launch_refusal_names_a_missing_harness_cli(
         "omnigent.host.connect.harness_is_configured",
         lambda harness: False,
     )
+    # Readiness and the install helper resolve the binary through their own names.
+    monkeypatch.setattr("omnigent.onboarding.harness_install.harness_cli_binary", lambda key: None)
     monkeypatch.setattr(
-        "omnigent.onboarding.harness_install.harness_cli_binary",
-        lambda key: None,
+        "omnigent.onboarding.harness_readiness.harness_cli_binary", lambda key: None
     )
 
     result = await host._handle_launch(
@@ -2547,55 +2548,7 @@ async def test_handle_launch_refusal_names_a_missing_harness_cli(
 
     assert result.status == "failed"
     assert result.error_code == HARNESS_NOT_CONFIGURED_ERROR_CODE
-    assert "is not configured on host 'test-laptop' (claude was not found) — " in (
-        result.error or ""
-    )
-    assert host._runners == {}
-
-
-async def test_handle_launch_refusal_keeps_plain_message_when_cli_probe_hangs(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """
-    A refusal whose CLI ``--version`` probe hangs keeps the plain message, and the
-    refusal path makes only the one readiness-bounded probe, so the refusal returns
-    inside the host launch deadline instead of after two more 30 s probes.
-    """
-    host = _make_host_process()
-    workspace = tmp_path / "project"
-    workspace.mkdir()
-    monkeypatch.setattr(
-        "omnigent.host.connect.harness_is_configured",
-        lambda harness: False,
-    )
-    monkeypatch.setattr(
-        "omnigent.onboarding.harness_install.harness_cli_binary",
-        lambda key: "/usr/bin/kimi",
-    )
-    probe_timeouts: list[object] = []
-
-    def _hung_probe(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
-        probe_timeouts.append(kwargs.get("timeout"))
-        raise subprocess.TimeoutExpired(argv, kwargs.get("timeout"))
-
-    monkeypatch.setattr("omnigent.onboarding.harness_install.run_isolated", _hung_probe)
-
-    result = await host._handle_launch(
-        HostLaunchRunnerFrame(
-            request_id="req_hung_cli",
-            binding_token="token_abc",
-            workspace=str(workspace),
-            harness="kimi-native",
-        )
-    )
-
-    assert result.status == "failed"
-    assert result.error_code == HARNESS_NOT_CONFIGURED_ERROR_CODE
-    assert (result.error or "").startswith(
-        "harness 'kimi-native' is not configured on host 'test-laptop' — "
-    )
-    assert probe_timeouts == [READINESS_CLI_PROBE_TIMEOUT_S]
+    assert "is not configured on host 'test-laptop' (binary-missing) — " in (result.error or "")
     assert host._runners == {}
 
 
