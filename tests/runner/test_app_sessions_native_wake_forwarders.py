@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 from dataclasses import dataclass
+from itertools import pairwise
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -506,6 +507,247 @@ async def test_teardown_codex_native_app_server_noop_without_registered_server()
     finally:
         runner_app_mod._AUTO_FORWARDER_TASKS.pop(session_id, None)
         await _drain_forwarder_runs([run])
+
+
+@pytest.mark.parametrize("rotations", [1, 2, 3])
+async def test_rotated_codex_backend_teardown_uses_the_current_session(
+    tmp_path: Path, rotations: int
+) -> None:
+    """Deleting the replacement closes the original backend after repeated rotations."""
+    from omnigent.runner.native import orchestration
+
+    session_ids = [f"rotation_session_{index}" for index in range(rotations + 1)]
+    bridge_dir = tmp_path / "original-bridge"
+    run = _ForwarderRun()
+
+    class Backend:
+        closed = 0
+
+        async def close(self) -> None:
+            self.closed += 1
+
+    backend = Backend()
+
+    async def wait() -> None:
+        run.task = asyncio.current_task()
+        await asyncio.Event().wait()
+
+    try:
+        task = asyncio.create_task(wait())
+        runner_app_mod._register_auto_forwarder_task(session_ids[0], task)
+        runner_app_mod._AUTO_CODEX_APP_SERVERS[session_ids[0]] = backend
+        orchestration._AUTO_CODEX_BRIDGE_DIRS[session_ids[0]] = bridge_dir
+        await asyncio.sleep(0)
+        for previous, current in pairwise(session_ids):
+            orchestration._rekey_codex_native_session(previous, current)
+            assert orchestration.codex_native_bridge_dir(current) is bridge_dir
+
+        await runner_app_mod.teardown_codex_native_app_server(session_ids[-1])
+
+        assert backend.closed == 1
+        assert task.cancelled()
+        assert all(key not in runner_app_mod._AUTO_CODEX_APP_SERVERS for key in session_ids)
+        assert all(key not in runner_app_mod._AUTO_FORWARDER_TASKS for key in session_ids)
+        assert all(key not in orchestration._AUTO_CODEX_BRIDGE_DIRS for key in session_ids)
+    finally:
+        for key in session_ids:
+            runner_app_mod._AUTO_CODEX_APP_SERVERS.pop(key, None)
+            runner_app_mod._AUTO_FORWARDER_TASKS.pop(key, None)
+            orchestration._AUTO_CODEX_BRIDGE_DIRS.pop(key, None)
+        await _drain_forwarder_runs([run])
+
+
+async def test_codex_forwarder_completion_releases_its_rotated_backend(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The forwarder's finally and done callback find the transferred owner."""
+    from omnigent.harnesses.codex_native import forwarder
+    from omnigent.runner import _entry
+    from omnigent.runner.native import orchestration
+
+    old_session, new_session = "rotation_original", "rotation_replacement"
+
+    class Backend:
+        closed = False
+
+        async def close(self) -> None:
+            self.closed = True
+
+    backend = Backend()
+
+    async def rotate(**kwargs: Any) -> None:
+        kwargs["on_session_rotated"](old_session, new_session)
+        assert runner_app_mod._AUTO_CODEX_APP_SERVERS[new_session] is backend
+
+    monkeypatch.setenv("RUNNER_SERVER_URL", "http://server.example.test")
+    monkeypatch.setattr(_entry, "_make_auth_token_factory", lambda: None)
+    monkeypatch.setattr(forwarder, "supervise_forwarder", rotate)
+    try:
+        task = asyncio.create_task(
+            orchestration._codex_forward_known_thread(
+                session_id=old_session,
+                bridge_dir=tmp_path,
+                codex_ws_url="ws://127.0.0.1:9876",
+                thread_id="thread_original",
+                app_server=backend,
+            )
+        )
+        runner_app_mod._register_auto_forwarder_task(old_session, task)
+        runner_app_mod._AUTO_CODEX_APP_SERVERS[old_session] = backend
+        orchestration._AUTO_CODEX_BRIDGE_DIRS[old_session] = tmp_path
+        await task
+        await asyncio.sleep(0)
+
+        assert backend.closed
+        assert all(
+            key not in runner_app_mod._AUTO_FORWARDER_TASKS
+            and key not in runner_app_mod._AUTO_CODEX_APP_SERVERS
+            for key in (old_session, new_session)
+        )
+        assert orchestration.codex_native_bridge_dir(new_session) is tmp_path
+    finally:
+        for key in (old_session, new_session):
+            runner_app_mod._AUTO_CODEX_APP_SERVERS.pop(key, None)
+            runner_app_mod._AUTO_FORWARDER_TASKS.pop(key, None)
+            orchestration._AUTO_CODEX_BRIDGE_DIRS.pop(key, None)
+
+
+async def test_codex_rotation_conflict_stops_the_old_forwarder_without_posting_to_incumbent(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A refused ownership transfer cannot mirror or fail another backend's session."""
+    from omnigent.harnesses.codex_native import forwarder
+    from omnigent.runner import _entry
+    from omnigent.runner.native import orchestration
+    from tests.harnesses.codex_native.session._support import (
+        _FakeCodexAppServerClient,
+        _started_event,
+        _write_forwarder_bridge,
+    )
+
+    old_session, new_session = "rotation_old_owner", "rotation_existing_owner"
+    _write_forwarder_bridge(
+        tmp_path, session_id=old_session, thread_id="thread_old", active_turn_id=None
+    )
+    codex_native_bridge.update_mcp_server_startup(tmp_path, "pending", "starting")
+    client = _FakeCodexAppServerClient(
+        events=[
+            {"method": "thread/started", "params": {"thread": {"id": "thread_new"}}},
+            _started_event("turn_new"),
+        ]
+    )
+    new_session_events: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(200, json={"id": old_session, "agent_id": "fixture_agent"})
+        if request.url.path == "/v1/sessions":
+            return httpx.Response(200, json={"id": new_session})
+        if request.url.path == f"/v1/sessions/{new_session}/events":
+            new_session_events.append(json.loads(request.content))
+        return httpx.Response(200, json={})
+
+    supervise = forwarder.supervise_forwarder
+
+    async def use_local_transport(**kwargs: Any) -> None:
+        await supervise(ap_transport=httpx.MockTransport(handler), **kwargs)
+
+    class Backend:
+        closed = False
+
+        async def close(self) -> None:
+            self.closed = True
+
+    backend, incumbent = Backend(), Backend()
+    incumbent_task = asyncio.create_task(asyncio.Event().wait())
+    monkeypatch.setenv("RUNNER_SERVER_URL", "http://server.example.test")
+    monkeypatch.setattr(_entry, "_make_auth_token_factory", lambda: None)
+    monkeypatch.setattr(forwarder, "supervise_forwarder", use_local_transport)
+    try:
+        task = asyncio.create_task(
+            orchestration._codex_forward_known_thread(
+                session_id=old_session,
+                bridge_dir=tmp_path,
+                codex_ws_url="ws://127.0.0.1:9876",
+                thread_id="thread_old",
+                client=client,
+                app_server=backend,
+            )
+        )
+        runner_app_mod._register_auto_forwarder_task(old_session, task)
+        runner_app_mod._AUTO_CODEX_APP_SERVERS.update(
+            {old_session: backend, new_session: incumbent}
+        )
+        orchestration._AUTO_CODEX_BRIDGE_DIRS.update(
+            {old_session: tmp_path, new_session: tmp_path / "incumbent"}
+        )
+        runner_app_mod._AUTO_FORWARDER_TASKS[new_session] = incumbent_task
+        with pytest.raises(RuntimeError, match="backend ownership"):
+            await task
+
+        assert client.closed
+        assert backend.closed
+        assert not incumbent.closed
+        assert not incumbent_task.done()
+        assert runner_app_mod._AUTO_CODEX_APP_SERVERS[new_session] is incumbent
+        assert runner_app_mod._AUTO_FORWARDER_TASKS[new_session] is incumbent_task
+        assert old_session not in runner_app_mod._AUTO_CODEX_APP_SERVERS
+        assert new_session_events == []
+        assert codex_native_bridge.read_mcp_startup(tmp_path)["pending"]["status"] == "starting"
+    finally:
+        for key in (old_session, new_session):
+            runner_app_mod._AUTO_CODEX_APP_SERVERS.pop(key, None)
+            runner_app_mod._AUTO_FORWARDER_TASKS.pop(key, None)
+            orchestration._AUTO_CODEX_BRIDGE_DIRS.pop(key, None)
+        incumbent_task.cancel()
+        await asyncio.gather(incumbent_task, return_exceptions=True)
+
+
+@pytest.mark.parametrize("occupied", ["backend", "forwarder", "bridge"])
+async def test_codex_rotation_preserves_an_existing_replacement_owner(
+    tmp_path: Path, occupied: str
+) -> None:
+    """A rotation cannot discard another launch's resources or partly move its own."""
+    from omnigent.runner.native import orchestration
+
+    old_session, new_session = "rotation_conflict_original", "rotation_conflict_replacement"
+    backend, incumbent = object(), object()
+    forwarder = asyncio.create_task(asyncio.Event().wait())
+    incumbent_forwarder = asyncio.create_task(asyncio.Event().wait())
+    old_bridge, new_bridge = tmp_path / "old", tmp_path / "new"
+    try:
+        orchestration._AUTO_CODEX_APP_SERVERS[old_session] = backend
+        orchestration._AUTO_FORWARDER_TASKS[old_session] = forwarder
+        orchestration._AUTO_CODEX_BRIDGE_DIRS[old_session] = old_bridge
+        if occupied == "backend":
+            orchestration._AUTO_CODEX_APP_SERVERS[new_session] = incumbent
+        elif occupied == "forwarder":
+            orchestration._AUTO_FORWARDER_TASKS[new_session] = incumbent_forwarder
+        else:
+            orchestration._AUTO_CODEX_BRIDGE_DIRS[new_session] = new_bridge
+
+        with pytest.raises(RuntimeError, match="already owns a different Codex backend"):
+            orchestration._rekey_codex_native_session(old_session, new_session)
+
+        assert orchestration._AUTO_CODEX_APP_SERVERS[old_session] is backend
+        assert orchestration._AUTO_FORWARDER_TASKS[old_session] is forwarder
+        assert orchestration._AUTO_CODEX_BRIDGE_DIRS[old_session] is old_bridge
+        assert not forwarder.cancelled()
+        assert not incumbent_forwarder.cancelled()
+        if occupied == "backend":
+            assert orchestration._AUTO_CODEX_APP_SERVERS[new_session] is incumbent
+        elif occupied == "forwarder":
+            assert orchestration._AUTO_FORWARDER_TASKS[new_session] is incumbent_forwarder
+        else:
+            assert orchestration._AUTO_CODEX_BRIDGE_DIRS[new_session] is new_bridge
+    finally:
+        for key in (old_session, new_session):
+            orchestration._AUTO_CODEX_APP_SERVERS.pop(key, None)
+            orchestration._AUTO_FORWARDER_TASKS.pop(key, None)
+            orchestration._AUTO_CODEX_BRIDGE_DIRS.pop(key, None)
+        for task in (forwarder, incumbent_forwarder):
+            task.cancel()
+        await asyncio.gather(forwarder, incumbent_forwarder, return_exceptions=True)
 
 
 @pytest.mark.asyncio

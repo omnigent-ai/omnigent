@@ -1470,6 +1470,10 @@ class CodexAppServerClient:
             thread_id = thread.get("id") if isinstance(thread, dict) else params.get("threadId")
             if isinstance(thread_id, str) and thread_id:
                 self._subscribed_thread_ids.add(thread_id)
+        elif method == "thread/unsubscribe":
+            thread_id = params.get("threadId")
+            if isinstance(thread_id, str):
+                self._subscribed_thread_ids.discard(thread_id)
         return response
 
     def _disconnected_before_response(self, method: str, rpc_identity: str) -> ConnectionError:
@@ -1502,8 +1506,8 @@ class CodexAppServerClient:
         started or resumed the thread.
 
         :param thread_id: Codex thread id, e.g. ``"thread_123"``.
-        :returns: ``True`` after a successful ``thread/start`` or
-            ``thread/resume`` for the thread on this connection.
+        :returns: ``True`` after starting/resuming the thread on this
+            connection, until a successful unsubscribe or reconnect.
         """
         return thread_id in self._subscribed_thread_ids
 

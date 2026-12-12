@@ -410,8 +410,12 @@ def _register_auto_forwarder_task(session_id: str, task: asyncio.Task[object]) -
 
     def _evict(done_task: asyncio.Task[object]) -> None:
         """Drop the registry entry unless a successor already replaced it; log the exit."""
-        if _AUTO_FORWARDER_TASKS.get(session_id) is done_task:
-            del _AUTO_FORWARDER_TASKS[session_id]
+        owner = session_id
+        for key, registered in list(_AUTO_FORWARDER_TASKS.items()):
+            if registered is done_task:
+                del _AUTO_FORWARDER_TASKS[key]
+                owner = key
+                break
         # Obituary: a stopped forwarder takes mirroring, status and the busy
         # signal with it, so no exit path may be silent. ``exception()`` also
         # retrieves the failure (no "Task exception was never retrieved").
@@ -419,24 +423,24 @@ def _register_auto_forwarder_task(session_id: str, task: asyncio.Task[object]) -
             _logger.info(
                 "Transcript forwarder task %s cancelled; session=%s",
                 done_task.get_name(),
-                session_id,
-                extra={"session_id": session_id},
+                owner,
+                extra={"session_id": owner},
             )
         elif (exc := done_task.exception()) is not None:
             _logger.error(
                 "Transcript forwarder task %s died; session mirroring is down "
                 "until the terminal is recreated; session=%s",
                 done_task.get_name(),
-                session_id,
+                owner,
                 exc_info=exc,
-                extra={"session_id": session_id},
+                extra={"session_id": owner},
             )
         else:
             _logger.warning(
                 "Transcript forwarder task %s returned; session mirroring has stopped; session=%s",
                 done_task.get_name(),
-                session_id,
-                extra={"session_id": session_id},
+                owner,
+                extra={"session_id": owner},
             )
 
     task.add_done_callback(_evict)
@@ -530,12 +534,12 @@ def _codex_backend_key_for_session(
 ) -> str:
     """Return the registry key of the Codex backend a session's bridge points at.
 
-    A forwarder rotation moves the bridge onto a new session while its app-server and
-    forwarder stay registered under the session that launched them.
+    During rotation the bridge can name the replacement before the runner adopts
+    it. Match its transport while the backend is still registered to the old session.
 
     :param session_id: Session/conversation id, e.g. ``"conv_new"``.
     :param bridge_state: The session's current bridge state, if any.
-    :returns: The launching session's id for a rotated session, else *session_id*.
+    :returns: The backend's current owner, else *session_id*.
     """
     if (
         session_id in _AUTO_CODEX_APP_SERVERS
@@ -551,6 +555,39 @@ def _codex_backend_key_for_session(
         ),
         session_id,
     )
+
+
+def _rekey_codex_native_session(old_session_id: str, new_session_id: str) -> None:
+    """Transfer the live backend and bridge to the session that now owns its terminal."""
+    if old_session_id == new_session_id:
+        return
+    backend = _AUTO_CODEX_APP_SERVERS.get(old_session_id)
+    forwarder = _AUTO_FORWARDER_TASKS.get(old_session_id)
+    bridge_dir = _AUTO_CODEX_BRIDGE_DIRS.get(old_session_id)
+    if (
+        (
+            (incumbent := _AUTO_CODEX_APP_SERVERS.get(new_session_id)) is not None
+            and incumbent is not backend
+        )
+        or (
+            (incumbent_forwarder := _AUTO_FORWARDER_TASKS.get(new_session_id)) is not None
+            and incumbent_forwarder is not forwarder
+        )
+        or (
+            (incumbent_bridge := _AUTO_CODEX_BRIDGE_DIRS.get(new_session_id)) is not None
+            and incumbent_bridge != bridge_dir
+        )
+    ):
+        raise RuntimeError("The replacement session already owns a different Codex backend")
+    if backend is not None:
+        _AUTO_CODEX_APP_SERVERS.pop(old_session_id)
+        _AUTO_CODEX_APP_SERVERS[new_session_id] = backend
+    if forwarder is not None:
+        _AUTO_FORWARDER_TASKS.pop(old_session_id)
+        _AUTO_FORWARDER_TASKS[new_session_id] = forwarder
+    if bridge_dir is not None:
+        _AUTO_CODEX_BRIDGE_DIRS.pop(old_session_id)
+        _AUTO_CODEX_BRIDGE_DIRS[new_session_id] = bridge_dir
 
 
 # Background OpenCode ``opencode serve`` instances for host-spawned
@@ -6831,6 +6868,13 @@ async def _codex_discover_thread_and_forward(
     startup_pending_recorded = False
     sign_in_recorded = False
     cancelled = False
+    registry_key = session_id
+
+    def _on_rotation(old_session_id: str, new_session_id: str) -> None:
+        nonlocal registry_key
+        _rekey_codex_native_session(old_session_id, new_session_id)
+        registry_key = new_session_id
+
     try:
         while True:
             try:
@@ -7101,6 +7145,7 @@ async def _codex_discover_thread_and_forward(
             client=event_client,
             auth=_RunnerDatabricksAuth(auth_factory),
             relaunch_terminal=relaunch_terminal,
+            on_session_rotated=_on_rotation,
         )
     except asyncio.CancelledError:
         cancelled = True
@@ -7123,8 +7168,8 @@ async def _codex_discover_thread_and_forward(
             ),
         )
         leftover_app_server = app_server
-        if app_server is None or _AUTO_CODEX_APP_SERVERS.get(session_id) is app_server:
-            leftover_app_server = _AUTO_CODEX_APP_SERVERS.pop(session_id, None)
+        if app_server is None or _AUTO_CODEX_APP_SERVERS.get(registry_key) is app_server:
+            leftover_app_server = _AUTO_CODEX_APP_SERVERS.pop(registry_key, None)
             # A turn waiting on a still-starting record must not outlive this launch.
             end_startup_pending(bridge_dir)
             if not cancelled:
@@ -7182,6 +7227,13 @@ async def _codex_forward_known_thread(
     )
 
     cancelled = False
+    registry_key = session_id
+
+    def _on_rotation(old_session_id: str, new_session_id: str) -> None:
+        nonlocal registry_key
+        _rekey_codex_native_session(old_session_id, new_session_id)
+        registry_key = new_session_id
+
     try:
         server_url = _required_runner_env("RUNNER_SERVER_URL")
         auth_factory = await asyncio.to_thread(_make_auth_token_factory)
@@ -7197,6 +7249,7 @@ async def _codex_forward_known_thread(
             client=client,
             auth=_RunnerDatabricksAuth(auth_factory),
             relaunch_terminal=relaunch_terminal,
+            on_session_rotated=_on_rotation,
         )
     except asyncio.CancelledError:
         cancelled = True
@@ -7215,8 +7268,8 @@ async def _codex_forward_known_thread(
             ),
         )
         leftover_app_server = app_server
-        if app_server is None or _AUTO_CODEX_APP_SERVERS.get(session_id) is app_server:
-            leftover_app_server = _AUTO_CODEX_APP_SERVERS.pop(session_id, None)
+        if app_server is None or _AUTO_CODEX_APP_SERVERS.get(registry_key) is app_server:
+            leftover_app_server = _AUTO_CODEX_APP_SERVERS.pop(registry_key, None)
             if not cancelled:
                 # The pane outlives its app-server; mark it so the next ensure replaces it.
                 record_app_server_stopped(bridge_dir)
