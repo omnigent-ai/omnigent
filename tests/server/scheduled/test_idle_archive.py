@@ -9,6 +9,7 @@ later one.
 from __future__ import annotations
 
 import asyncio
+import threading
 import uuid
 from collections.abc import Callable
 
@@ -414,6 +415,125 @@ async def test_an_existing_target_at_enablement_is_kept_after_the_backfill(
     await asyncio.wait_for(sweep, 10)
 
     assert not _is_archived(conversations, target)
+    assert _is_archived(conversations, untargeted)
+
+
+async def test_a_stale_backfill_does_not_set_done_after_a_mid_run_closed_window(
+    conversations: SqlAlchemyConversationStore,
+    tasks: SqlAlchemyScheduledTaskStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A backfill that misses a closed-gate window abandons its run.
+
+    The run sits between pages when the gate closes and reopens, so it never
+    sees the closed gate. Without the generation check it would finish its
+    remaining pages and set done, hiding a save made during the window on a
+    page it had already passed. The stale run must exit without touching
+    done, and the fresh run the reopen spawns marks the missed target.
+    """
+    import omnigent.server.scheduled.idle_archive as archive_module
+    from omnigent.db.db_models import SqlConversation
+
+    def create_continue_task(task_id: str, session: Conversation) -> None:
+        tasks.create(
+            scheduled_task_id=task_id,
+            name="continue the run",
+            prompt="p",
+            rrule="FREQ=DAILY",
+            user_id=None,
+            agent_id=_uid("agent"),
+            timezone="UTC",
+            session_mode="continue",
+            session_id=session.id,
+        )
+
+    def backdate(session: Conversation) -> Conversation:
+        with conversations._conv_session("test_setup") as setup:
+            row = setup.get(SqlConversation, (0, session.id))
+            assert row is not None
+            row.updated_at = 1
+        fetched = conversations.get_conversation(session.id)
+        assert fetched is not None
+        return fetched
+
+    # Page one holds the mid-id task; the backfill stalls fetching page two.
+    mid_session = backdate(_automation_session(conversations, "task-1"))
+    late_session = backdate(_automation_session(conversations, "task-2"))
+    create_continue_task("80" + "0" * 30, mid_session)
+    create_continue_task("ff" + "0" * 30, late_session)
+    monkeypatch.setattr(archive_module, "_BACKFILL_PAGE_SIZE", 1)
+
+    # The scan runs on a worker thread; threading events pace it against the
+    # event loop, and the awaits below wrap loop-side futures.
+    page_one_returned = threading.Event()
+    release_stuck_fetch = threading.Event()
+    real_scan = tasks.scan_tasks_page
+    calls = {"count": 0}
+
+    def paced_scan(**kwargs: object) -> list[tuple[int, str, str | None, str]]:
+        calls["count"] += 1
+        page = real_scan(**kwargs)  # type: ignore[arg-type]
+        if calls["count"] == 1:
+            page_one_returned.set()
+            release_stuck_fetch.wait(10)
+        return page
+
+    monkeypatch.setattr(tasks, "scan_tasks_page", paced_scan)
+
+    gate = {"open": False}
+    conversations.idle_archive_gate = lambda: gate["open"]
+    clock = {"now": _SWEEP_AT}
+    archiver = AutomationIdleArchiver(
+        conversations=conversations,
+        scheduled_tasks=tasks,
+        idle_seconds=_WINDOW,
+        sweep_interval_s=30,
+        enabled=lambda: gate["open"],
+        clock=lambda: clock["now"],
+    )
+
+    # Enable: the backfill finishes page one and stalls inside the second
+    # fetch. The closed gate resets the state and bumps the generation.
+    gate["open"] = True
+    await archiver.poll_due()
+    stale = archiver._backfill_task
+    assert stale is not None
+    await asyncio.to_thread(page_one_returned.wait, 10)
+    gate["open"] = False
+    await archiver.poll_due()
+    assert archiver._backfill_done is False
+    assert archiver._backfill_cursor is None
+
+    # A continue task saved during the window, sorting before the passed
+    # page: the stale run resumes past it, so only a fresh full run marks it.
+    missed_session = backdate(_automation_session(conversations, "task-3"))
+    create_continue_task("00" + "0" * 30, missed_session)
+
+    # The stale run finishes its remaining page and must not set done.
+    release_stuck_fetch.set()
+    await asyncio.wait_for(stale, 10)
+    assert archiver._backfill_done is False
+
+    # Reopen: a fresh backfill marks everything, including the missed target.
+    gate["open"] = True
+    await archiver.poll_due()
+    fresh = archiver._backfill_task
+    assert fresh is not None and fresh is not stale
+    await asyncio.wait_for(fresh, 10)
+    assert archiver._backfill_done is True
+    for session in (mid_session, late_session, missed_session):
+        assert (
+            CONTINUED_BY_AUTOMATION_LABEL_KEY in conversations.get_conversation(session.id).labels
+        )
+
+    # The sweep that follows keeps every target and takes the untargeted peer.
+    untargeted = backdate(_automation_session(conversations, "task-4"))
+    await archiver.poll_due()
+    clock["now"] += 31
+    await archiver.poll_due()
+    await asyncio.wait_for(archiver._sweep_task, 10)
+    for session in (mid_session, late_session, missed_session):
+        assert not _is_archived(conversations, session)
     assert _is_archived(conversations, untargeted)
 
 

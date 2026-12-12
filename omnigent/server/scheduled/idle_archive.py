@@ -122,9 +122,12 @@ class AutomationIdleArchiver:
         self._next_sweep_at: int | None = None
         self._conditional_archive_supported = True
         # Backfill state is process-local: marking is idempotent, so a restart
-        # or a fresh replica repeats pages without harm.
+        # or a fresh replica repeats pages without harm. The generation
+        # invalidates a backfill whose closed-gate window it missed: a run
+        # that observes a newer generation exits without touching state.
         self._backfill_done = False
         self._backfill_cursor: tuple[int, str] | None = None
+        self._backfill_generation = 0
         self._backfill_task: asyncio.Task[None] | None = None
 
     async def poll_due(self) -> None:
@@ -140,9 +143,12 @@ class AutomationIdleArchiver:
             # A closed gate also hides saves from the marker writes, so a task
             # saved while it was closed carries no marker. The next open must
             # backfill again before any sweep: reset the done state, and the
-            # re-run's idempotent marks cover everything the table holds.
+            # re-run's idempotent marks cover everything the table holds. A
+            # backfill still in flight never saw this window — the generation
+            # bump makes it abandon its run without setting done.
             self._backfill_done = False
             self._backfill_cursor = None
+            self._backfill_generation += 1
             return
         # No session is archived until every continue target saved before this
         # process ran carries the marker: the backfill marks them first, page
@@ -158,7 +164,8 @@ class AutomationIdleArchiver:
             if failed is not None:
                 _logger.warning("Idle retention backfill failed", exc_info=failed)
             self._backfill_task = asyncio.create_task(
-                self._backfill_once(), name="automation-idle-backfill"
+                self._backfill_once(self._backfill_generation),
+                name="automation-idle-backfill",
             )
             return
         now = self._clock()
@@ -182,17 +189,20 @@ class AutomationIdleArchiver:
         )
         self._sweep_task = asyncio.create_task(self.sweep_once(), name="automation-idle-archive")
 
-    async def _backfill_once(self) -> None:
+    async def _backfill_once(self, generation: int) -> None:
         """Mark every continue target that exists before the first sweep.
 
         Raw primary-key batches over the task table, every filter applied
         here: each page holds one bounded query, and the cursor survives a
         closed gate so the next open poll resumes where this pass stopped.
+        The closed-gate reset bumps the generation; a run that observes a
+        newer one has missed a closed window's saves and exits without
+        touching the cursor or done — the next open poll starts a fresh run.
         A task store that cannot scan fails closed — the backfill never
         finishes, so no sweep ever runs.
         """
         while True:
-            if not self._enabled():
+            if not self._enabled() or generation != self._backfill_generation:
                 return
             try:
                 page = await asyncio.to_thread(
@@ -216,6 +226,8 @@ class AutomationIdleArchiver:
                         session_id,
                         None,  # The marker needs no hydrated row.
                     )
+            if generation != self._backfill_generation:
+                return  # A closed window intervened; a fresh run will finish.
             if len(page) < _BACKFILL_PAGE_SIZE:
                 self._backfill_done = True
                 self._backfill_cursor = None
