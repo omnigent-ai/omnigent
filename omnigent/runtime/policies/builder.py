@@ -1321,6 +1321,13 @@ def _load_session_state(
 # Bigger trees still page, so none is silently truncated.
 _SUBTREE_USAGE_PAGE_SIZE = SPAWN_TREE_READ_CAP + 1
 
+
+def _subtree_usage_page_size(conversation_store: ConversationStore) -> int:
+    """The store's spawn-tree page size, else :data:`_SUBTREE_USAGE_PAGE_SIZE`."""
+    size = getattr(conversation_store, "spawn_tree_usage_page_size", None)
+    return size if isinstance(size, int) and size > 0 else _SUBTREE_USAGE_PAGE_SIZE
+
+
 # Usage counters summed across a conversation subtree. Restricted to the
 # known numeric keys the PolicyEngine reads so an unexpected key in one
 # conversation's persisted usage can't leak into the aggregate.
@@ -1734,7 +1741,7 @@ def _load_tree_conversations(
     after: str | None = None
     while True:
         page = conversation_store.list_conversations(
-            limit=_SUBTREE_USAGE_PAGE_SIZE,
+            limit=_subtree_usage_page_size(conversation_store),
             after=after,
             # None disables the kind filter so sub_agent conversations
             # (not just "default") are included in the tree.
@@ -1779,7 +1786,7 @@ def _load_tree_pages(
     pages = 0
     while True:
         page = conversation_store.list_conversations(
-            limit=_SUBTREE_USAGE_PAGE_SIZE,
+            limit=_subtree_usage_page_size(conversation_store),
             after=after,
             kind=None,
             root_conversation_id=root_conversation_id,

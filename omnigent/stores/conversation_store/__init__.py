@@ -2514,6 +2514,12 @@ class ConversationStore(ABC):
         """Restore a failed profile rotation unless its binding changed or is authoritative."""
         raise NotImplementedError
 
+    # Rows per page when a whole spawn tree is listed to sum its usage. None keeps
+    # the caller's page of one bounded tree read. A store that rebuilds the whole
+    # tree for every page of a tree listing can raise it to the largest tree it
+    # reads at once, so such a tree loads in one listing instead of one per page.
+    spawn_tree_usage_page_size: int | None = None
+
     def list_spawn_tree(self, root_conversation_id: str, *, limit: int) -> PagedList[Conversation]:
         """Read one spawn tree in a single bounded read, to rebuild its hierarchy.
 

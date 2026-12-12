@@ -1544,6 +1544,9 @@ class _InMemorySpawnTree:
     through a real store takes seconds; the tree load needs only the listing.
     """
 
+    # Unset, as on a store that keeps the builder's default page.
+    spawn_tree_usage_page_size: object = None
+
     def __init__(self, sub_agents: int) -> None:
         self.rows = [
             Conversation(id="root", created_at=0, updated_at=0, root_conversation_id="root")
@@ -1589,6 +1592,44 @@ def test_tree_load_pages_only_past_one_bounded_tree_read(sub_agents: int, listin
     assert [row.id for row in verified.rows] == [row.id for row in store.rows]
     assert store.listings == listings
     assert verified.paged is (listings > 1)
+
+
+@pytest.mark.parametrize(
+    ("page_size", "listings"),
+    [(SPAWN_TREE_READ_CAP + 2, 1), (SPAWN_TREE_READ_CAP + 1, 2)],
+    ids=["store-page-covers-tree", "store-page-one-short"],
+)
+def test_tree_load_pages_by_the_store_spawn_tree_page_size(page_size: int, listings: int) -> None:
+    """
+    A store that sets ``spawn_tree_usage_page_size`` gets its trees listed in pages of that size.
+
+    The tree is one row past one bounded tree read, so the default page splits it.
+    A store page that covers it loads it in one unpaged listing; one row short
+    still pages, and every row is loaded either way.
+    """
+    store = _InMemorySpawnTree(SPAWN_TREE_READ_CAP + 1)
+    store.spawn_tree_usage_page_size = page_size
+
+    verified = load_verified_session_tree("root", store, "root")  # type: ignore[arg-type]
+
+    assert [row.id for row in verified.rows] == [row.id for row in store.rows]
+    assert store.listings == listings
+    assert verified.paged is (listings > 1)
+
+
+@pytest.mark.parametrize("page_size", [None, 0, "large"], ids=["unset", "zero", "not-an-int"])
+def test_tree_load_keeps_the_default_page_without_a_valid_store_page_size(
+    page_size: object,
+) -> None:
+    """Without a positive integer page size, the default page of one bounded tree read applies."""
+    store = _InMemorySpawnTree(SPAWN_TREE_READ_CAP + 1)
+    store.spawn_tree_usage_page_size = page_size
+
+    verified = load_verified_session_tree("root", store, "root")  # type: ignore[arg-type]
+
+    assert [row.id for row in verified.rows] == [row.id for row in store.rows]
+    assert store.listings == 2
+    assert verified.paged is True
 
 
 def test_build_counts_archived_spend_and_inherits_approval(
