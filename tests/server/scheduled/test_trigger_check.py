@@ -310,9 +310,11 @@ class _Conversations:
         self.labels.update(updates)
 
 
-def _deps(conversation_store, runner_router=None, permission_store=None) -> FireDeps:
+def _deps(
+    conversation_store, runner_router=None, permission_store=None, task_store=None
+) -> FireDeps:
     return FireDeps(
-        scheduled_task_store=Mock(),
+        scheduled_task_store=task_store,
         agent_store=Mock(),
         conversation_store=conversation_store,
         permission_store=permission_store,
@@ -342,7 +344,8 @@ def _resolver(enabled=True, hook=None, defaults=None) -> TriggerPollResolver:
 
 async def _check_stored(store, conversations, task_id: str, at: int, enabled=None) -> bool:
     check = build_trigger_check(
-        _deps(conversations), _resolver(enabled if enabled is not None else True)
+        _deps(conversations, task_store=store),
+        _resolver(enabled if enabled is not None else True),
     )
     return await check(store.get(task_id), at)
 
@@ -791,7 +794,7 @@ async def test_reported_items_are_not_reported_again_after_their_poll(
     runner = _github_runner(_search(ITEM_A), conversation_id)
     _connect(monkeypatch, runner)
     task_id = _task(store, prompt=GITHUB_PROMPT, session_id=conversation_id).id
-    check = build_trigger_check(_deps(conversation_store))
+    check = build_trigger_check(_deps(conversation_store, task_store=store))
 
     def labels() -> dict[str, str]:
         return conversation_store.get_conversation(
@@ -808,12 +811,12 @@ async def test_reported_items_are_not_reported_again_after_their_poll(
     )
 
     # The poll went out after that check, so A counts as reported: nothing new.
-    store.update(task_id, last_run_at=NOW + 60)
+    _record_poll(store, task_id, NOW + 60)
     assert await check(store.get(task_id), NOW + 120) is True
 
     # B appears beside A: the poll is sent, and the seen label now holds A and B.
     runner.reply = {"result": {"output": _search(ITEM_A, ITEM_B)}}
-    store.update(task_id, last_run_at=NOW + 180)
+    _record_poll(store, task_id, NOW + 180)
     assert await check(store.get(task_id), NOW + 240) is False
     assert parse_seen(labels()[SEEN_LABEL], GITHUB_FP) == (
         datetime.fromtimestamp(NOW + 240, tz=UTC),
@@ -821,7 +824,7 @@ async def test_reported_items_are_not_reported_again_after_their_poll(
     )
 
     # Both were reported by a poll sent after their check: skipped.
-    store.update(task_id, last_run_at=NOW + 300)
+    _record_poll(store, task_id, NOW + 300)
     assert await check(store.get(task_id), NOW + 360) is True
 
 
@@ -870,12 +873,12 @@ async def test_an_item_created_during_a_long_run_is_reported_by_the_next_check(
     runner = _github_runner(_search(ITEM_A), conversation_id)
     _connect(monkeypatch, runner)
     task_id = _task(store, prompt=GITHUB_PROMPT, session_id=conversation_id).id
-    check = build_trigger_check(_deps(conversation_store))
+    check = build_trigger_check(_deps(conversation_store, task_store=store))
 
     # The check at T finds A and sends. B is created at T+300, while the run is still going.
     assert await check(store.get(task_id), NOW) is False
     # The run ends at T+600, and that end time is stamped as last_run_at.
-    store.update(task_id, last_run_at=NOW + 600)
+    _record_poll(store, task_id, NOW + 600)
     runner.reply = {"result": {"output": _search(ITEM_A, ITEM_B)}}
 
     # The window starts at the check time T less the overlap, so B is in it and unseen.
@@ -929,6 +932,14 @@ async def test_the_label_read_and_write_round_trip_through_the_real_conversation
     assert saved.labels == {SINCE_LABEL: format_since(NOW, GITHUB_FP)}
 
 
+def _record_poll(store, task_id: str, at: int) -> None:
+    """Record a poll the runner accepted: a succeeded run, and the task's run stamp."""
+    store.create_run(
+        uuid.uuid4().hex, task_id, "succeeded", scheduled_at=at, fired_at=at, finished_at=at
+    )
+    store.update(task_id, last_run_at=at)
+
+
 def _real_conversation(db_uri: str) -> tuple[object, str]:
     """A real conversation store with one manager conversation for a task's session."""
     from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
@@ -941,6 +952,42 @@ def _real_conversation(db_uri: str) -> tuple[object, str]:
 
 def _review_runner(*items: dict) -> _Runner:
     return _github_runner(json.dumps({"total_count": len(items), "items": list(items)}))
+
+
+async def test_a_failed_dispatch_does_not_make_seen_keys_count(
+    store, monkeypatch, github_builtin, db_uri: str
+) -> None:
+    # The check finds A and records it; the fire's dispatch fails before the runner
+    # accepts the prompt, which still stamps last_run_at. After reconnection, the
+    # same complete result answers "new": the poll is sent, not skipped.
+    conversation_store, conversation_id = _real_conversation(db_uri)
+    runner = _github_runner(_search(ITEM_A), conversation_id)
+    _connect(monkeypatch, runner)
+    task_id = _task(store, prompt=GITHUB_PROMPT, session_id=conversation_id).id
+    check = build_trigger_check(_deps(conversation_store, task_store=store))
+
+    assert await check(store.get(task_id), NOW) is False
+    # The failed dispatch records a failed run and stamps the task's run time.
+    store.create_run(
+        uuid.uuid4().hex,
+        task_id,
+        "failed",
+        scheduled_at=NOW + 30,
+        fired_at=NOW + 30,
+        finished_at=NOW + 60,
+        error="runner disconnected",
+    )
+    store.update(task_id, last_run_at=NOW + 60)
+
+    assert await check(store.get(task_id), NOW + 120) is False
+
+    # The check re-answered "new", keeping A recorded as seen and the window unmoved.
+    saved = conversation_store.get_conversation(
+        conversation_id, label_keys=(SINCE_LABEL, SEEN_LABEL)
+    )
+    _, hashes = parse_seen(saved.labels[SEEN_LABEL], GITHUB_FP)
+    assert hashes == {item_key_hash(ITEM_A)}
+    assert SINCE_LABEL not in saved.labels
 
 
 async def test_a_review_request_is_new_again_after_its_update_time_changes(
@@ -956,7 +1003,7 @@ async def test_a_review_request_is_new_again_after_its_update_time_changes(
 
     # The request is new: the poll is sent and records the item's update time.
     assert await _check_stored(store, conversations, task_id, NOW) is False
-    store.update(task_id, last_run_at=NOW + 60)
+    _record_poll(store, task_id, NOW + 60)
 
     # The same request, unchanged since its poll: nothing new.
     assert await _check_stored(store, conversations, task_id, NOW + 120) is True
@@ -972,7 +1019,7 @@ async def test_a_review_request_is_new_again_after_its_update_time_changes(
             )
         }
     }
-    store.update(task_id, last_run_at=NOW + 180)
+    _record_poll(store, task_id, NOW + 180)
     assert await _check_stored(store, conversations, task_id, NOW + 240) is False
 
 
@@ -1229,6 +1276,10 @@ async def test_the_hook_sets_when_the_safety_net_fires(store) -> None:
     # 400 seconds since the last recorded poll is past a 300-second window: no check, a poll.
     check.assert_not_awaited()
     fire.assert_awaited_once()
+    runs, _ = store.list_runs(scheduled_task_id=task.id, limit=10)
+    [run] = runs
+    assert run.scheduled_at == task.next_run_at
+    assert store.get(task.id).next_run_at > task.next_run_at
 
 
 async def test_the_hook_sets_the_poll_interval_after_a_normal_poll(store) -> None:
@@ -1741,9 +1792,9 @@ async def test_an_incomplete_page_moves_no_state_and_repeats_its_query(
     else:
         page = [{"html_url": f"https://example.test/owner/repo/issues/{n}"} for n in range(5)]
     runner.reply = {"result": {"output": json.dumps({"total_count": 25, "items": page})}}
-    store.update(task_id, last_run_at=NOW + 60)
+    _record_poll(store, task_id, NOW + 60)
     assert await _check_stored(store, conversations, task_id, NOW + 120) is False
-    store.update(task_id, last_run_at=NOW + 180)
+    _record_poll(store, task_id, NOW + 180)
     assert await _check_stored(store, conversations, task_id, NOW + 240) is False
 
     assert conversations.labels == state
@@ -1756,22 +1807,31 @@ async def test_an_incomplete_page_moves_no_state_and_repeats_its_query(
 
 
 @pytest.mark.parametrize("feature", [True, False], ids=["feature-on", "feature-off"])
-async def test_enablement_is_decided_per_trigger_within_one_pass(store, feature: bool) -> None:
+async def test_enablement_is_decided_per_trigger_within_one_pass(
+    store, monkeypatch, db_uri: str, feature: bool
+) -> None:
     register_trigger_check_adapter("fake", _FakeAdapter(False))
-    on = _task(store, seed="enabled-trigger", last_run_at=None)
-    off = _task(store, seed="disabled-trigger", last_run_at=None)
+    conversation_store, conversation_id = _real_conversation(db_uri)
+    _connect(monkeypatch, _Runner(session_id=conversation_id))
+    on = _task(store, seed="enabled-trigger", session_id=conversation_id, last_run_at=None)
+    off = _task(store, seed="disabled-trigger", session_id=conversation_id, last_run_at=None)
     clock_now = max(on.next_run_at, off.next_run_at)
     store.update(on.id, last_run_at=clock_now - 600)
     store.update(off.id, last_run_at=clock_now - 600)
     on, off = store.get(on.id), store.get(off.id)
 
     def hook(task):
-        # The hook asks for checks on the first trigger, and the feature flag decides whether
-        # they run: a hook can restrict a check, never enable one the feature has turned off.
+        # The hook asks for checks on the first trigger, and the feature flag decides
+        # whether they run: a hook can restrict a check, never enable one the feature
+        # has turned off.
         return TriggerPollSettings(check_enabled=task.id == on.id)
 
-    check = AsyncMock(return_value=True)
-    scheduler, clock = _scheduler(store, trigger_check=check, enabled=feature, hook=hook)
+    scheduler, clock = _scheduler(
+        store,
+        trigger_check=build_trigger_check(_deps(conversation_store, task_store=store)),
+        enabled=feature,
+        hook=hook,
+    )
     fire = AsyncMock()
     scheduler._on_fire = fire
     clock["now"] = clock_now
@@ -1779,16 +1839,26 @@ async def test_enablement_is_decided_per_trigger_within_one_pass(store, feature:
     await scheduler.poll_once()
     await _drain(scheduler)
     await _settle_checks(scheduler)
+    await scheduler.poll_once()
+    await _drain(scheduler)
 
     if feature:
-        # Only the enabled trigger has its check; the disabled one is polled at once.
-        check.assert_awaited_once()
-        assert check.await_args.args[0].id == on.id
-        fire.assert_awaited_once()
+        # The disabled trigger fires; the enabled one's empty answer skips its poll.
+        assert fire.await_count == 1
         assert fire.await_args.args[0].id == off.id
+        off_runs, _ = store.list_runs(scheduled_task_id=off.id, limit=10)
+        [off_run] = off_runs
+        assert off_run.scheduled_at == off.next_run_at
+        on_runs, _ = store.list_runs(scheduled_task_id=on.id, limit=10)
+        assert on_runs == []
+        assert store.get(on.id).next_run_at == on.next_run_at + 120
     else:
-        check.assert_not_awaited()
+        # The feature flag is a prerequisite: no trigger is checked, so both fire.
         assert {call.args[0].id for call in fire.await_args_list} == {on.id, off.id}
+        for task_id in (on.id, off.id):
+            runs, _ = store.list_runs(scheduled_task_id=task_id, limit=10)
+            [run] = runs
+            assert run.scheduled_at in (on.next_run_at, off.next_run_at)
     await scheduler.stop()
 
 
@@ -2004,7 +2074,7 @@ async def test_a_busy_session_keeps_the_item_new_until_a_poll_goes_out(
     busy = {"until": None}
     scheduler, clock = _scheduler(
         store,
-        trigger_check=build_trigger_check(_deps(conversations)),
+        trigger_check=build_trigger_check(_deps(conversations, task_store=store)),
         busy_until=AsyncMock(side_effect=lambda _task, _now: busy["until"]),
     )
 
@@ -2374,14 +2444,14 @@ async def test_a_multi_channel_check_records_the_keys_of_every_channel(
     assert searched == [f"in:<#{SLACK_CHANNEL}>", f"in:<#{SLACK_OTHER_CHANNEL}>"]
 
     # Recorded after that check, the same messages are reported: nothing new.
-    store.update(task_id, last_run_at=NOW + 60)
+    _record_poll(store, task_id, NOW + 60)
     assert await _check_stored(store, conversations, task_id, NOW + 120) is True
 
     # A message appears in the other channel: sent, and both channels' keys are now recorded.
     runner.pages[SLACK_OTHER_CHANNEL] = _slack_search_page(
         SLACK_OTHER_CHANNEL, "1800000200.000100"
     )
-    store.update(task_id, last_run_at=NOW + 180)
+    _record_poll(store, task_id, NOW + 180)
     assert await _check_stored(store, conversations, task_id, NOW + 240) is False
     _, hashes = parse_seen(conversations.labels[SEEN_LABEL], fingerprint)
     assert hashes == {
@@ -2390,5 +2460,5 @@ async def test_a_multi_channel_check_records_the_keys_of_every_channel(
     }
 
     # Both were reported by a poll sent after their check: skipped.
-    store.update(task_id, last_run_at=NOW + 300)
+    _record_poll(store, task_id, NOW + 300)
     assert await _check_stored(store, conversations, task_id, NOW + 360) is True

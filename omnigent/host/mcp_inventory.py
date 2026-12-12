@@ -145,6 +145,8 @@ def _claude_servers(
     env: Mapping[str, str],
     cwd: Path | None = None,
     unreadable: list[Path] | None = None,
+    *,
+    session_config: bool = False,
 ) -> list[ConfiguredMcpServer]:
     """Claude Code's managed ``mcpServers``, or else its user-scope and enabled-plugin ones.
 
@@ -166,7 +168,14 @@ def _claude_servers(
     configured = env.get("CLAUDE_CONFIG_DIR")
     config_dir = Path(configured).expanduser() if configured else None
     config_home = config_dir or home
-    user_config = config_home / ".claude.json"
+    if session_config:
+        from omnigent.harnesses.claude_native.bridge import claude_global_config_path
+
+        # The terminal's own selection: legacy config, custom-OAuth file and a custom
+        # config directory, exactly as the launch reads it.
+        user_config = claude_global_config_path(cwd, env)
+    else:
+        user_config = config_home / ".claude.json"
     data = _read_config(user_config, "claude")
     if data is None and unreadable is not None and user_config.exists():
         unreadable.append(user_config)
@@ -370,23 +379,32 @@ SESSION_MCP_HARNESSES: dict[str, str] = {
 
 
 def session_configured_mcp_servers(
-    executor: str | None, cwd: Path | None, *, codex_home: Path | None = None
+    executor: str | None,
+    cwd: Path | None,
+    *,
+    codex_home: Path | None = None,
+    claude_launch_env: Mapping[str, str] | None = None,
 ) -> list[ConfiguredMcpServer]:
     """The harness-configured servers one session of ``executor`` working in ``cwd`` loads.
 
     The user-level layers of :func:`configured_mcp_servers` plus the project layers
     Claude itself reads at ``cwd`` (project ``.mcp.json``, per-project user entries and
-    the project settings that gate plugins). A Codex-native session reads the servers
-    its private ``CODEX_HOME`` materialized instead; pass it as ``codex_home``. Managed
-    Claude config keeps exclusive control, and ``enabled: false`` entries stay out, as
-    in the user-level inventory. The same server named in two layers appears twice, so
-    a caller that needs one authoritative entry per name treats the duplication as
-    unusable rather than picking one.
+    the project settings that gate plugins). A session's own launch environment and
+    config selection decide which user-level layers those are: pass it as
+    ``claude_launch_env``, resolved the way the terminal launches (it selects a custom
+    ``CLAUDE_CONFIG_DIR``, the legacy config and the custom-OAuth file, exactly as
+    :func:`omnigent.harnesses.claude_native.bridge.claude_global_config_path` reads it).
+    A Codex-native session reads the servers its private ``CODEX_HOME`` materialized
+    instead; pass it as ``codex_home``. Managed Claude config keeps exclusive control,
+    and ``enabled: false`` entries stay out, as in the user-level inventory. The same
+    server named in two layers appears twice, so a caller that needs one authoritative
+    entry per name treats the duplication as unusable rather than picking one.
 
     :raises ValueError: When the session's own configuration cannot be resolved: an
         executor whose harness this inventory does not read (it may still configure
-        servers), a Codex executor whose private home is missing or not resolvable, or
-        a project-layer harness whose ``cwd`` is unknown.
+        servers), a Codex executor whose private home is missing or not resolvable, a
+        Claude session whose launch environment is unknown, or a project-layer harness
+        whose ``cwd`` is unknown.
     """
     key = SESSION_MCP_HARNESSES.get(executor or "")
     if key is None:
@@ -401,9 +419,15 @@ def session_configured_mcp_servers(
         return session_codex_servers(codex_home, cwd)
     if cwd is None:
         raise ValueError(f"the session's working directory is unknown for harness {key!r}")
-    home = Path.home()
+    if claude_launch_env is None:
+        # The session's terminal may select another config directory or OAuth file;
+        # without its launch environment the ambient one is a guess.
+        raise ValueError(f"the launch environment of the {executor!r} session is unknown")
+    home = Path(claude_launch_env.get("HOME") or Path.home())
     unreadable: list[Path] = []
-    servers = _claude_servers(home, os.environ, cwd, unreadable=unreadable)
+    servers = _claude_servers(
+        home, dict(claude_launch_env), cwd, unreadable=unreadable, session_config=True
+    )
     if unreadable:
         # A layer that exists but cannot be read could hold any server, so the listing
         # refuses rather than silently omitting it.

@@ -99,7 +99,11 @@ class _ResolvedServer:
 
 
 def _resolve_source(
-    source: str, harness: str | None, cwd: Path | None, codex_home: Path | None
+    source: str,
+    harness: str | None,
+    cwd: Path | None,
+    codex_home: Path | None,
+    claude_launch_env: Mapping[str, str] | None,
 ) -> tuple[list[_ResolvedServer], dict[str, str]]:
     """The harness servers the session loads for ``source``, and the ones not usable.
 
@@ -108,7 +112,9 @@ def _resolve_source(
     disables) is simply absent: its launch never loads it, so it holds nothing new.
     """
     try:
-        configured = session_configured_mcp_servers(harness, cwd, codex_home=codex_home)
+        configured = session_configured_mcp_servers(
+            harness, cwd, codex_home=codex_home, claude_launch_env=claude_launch_env
+        )
     except ValueError as exc:
         return [], {"session": str(exc)}
     harness_key = SESSION_MCP_HARNESSES.get(harness or "", "")
@@ -279,11 +285,17 @@ class HarnessMcpPool:
                         self._reclaim_gate(key, gate)
 
     async def list_tools(
-        self, source: str, *, harness: str | None, cwd: Path | None, codex_home: Path | None
+        self,
+        source: str,
+        *,
+        harness: str | None,
+        cwd: Path | None,
+        codex_home: Path | None,
+        claude_launch_env: Mapping[str, str] | None,
     ) -> tuple[list[dict[str, Any]], dict[str, str]]:
         """The harness tool schemas the session can serve ``source`` with, and failures."""
         resolved, skipped = await asyncio.to_thread(
-            _resolve_source, source, harness, cwd, codex_home
+            _resolve_source, source, harness, cwd, codex_home, claude_launch_env
         )
         schemas: list[dict[str, Any]] = []
         for server in resolved:
@@ -308,6 +320,7 @@ class HarnessMcpPool:
         harness: str | None,
         cwd: Path | None,
         codex_home: Path | None,
+        claude_launch_env: Mapping[str, str] | None,
     ) -> str:
         """Call one harness tool, routed only to a server the session resolves."""
         if not tool_name.startswith(HARNESS_MCP_TOOL_PREFIX):
@@ -317,7 +330,9 @@ class HarnessMcpPool:
         )
         if not separator or not bare_name:
             raise LookupError(f"not a harness MCP tool name: {tool_name!r}")
-        resolved, _ = await asyncio.to_thread(_resolve_source, source, harness, cwd, codex_home)
+        resolved, _ = await asyncio.to_thread(
+            _resolve_source, source, harness, cwd, codex_home, claude_launch_env
+        )
         server = next((candidate for candidate in resolved if candidate.name == server_name), None)
         if server is None:
             raise LookupError(f"no harness MCP server serving tool {tool_name!r}")
@@ -343,10 +358,21 @@ _pool = HarnessMcpPool()
 
 
 async def list_harness_tools(
-    source: str, *, harness: str | None, cwd: Path | None, codex_home: Path | None
+    source: str,
+    *,
+    harness: str | None,
+    cwd: Path | None,
+    codex_home: Path | None,
+    claude_launch_env: Mapping[str, str] | None,
 ) -> tuple[list[dict[str, Any]], dict[str, str]]:
     """The session's harness tool schemas for ``source``, and the servers not listed."""
-    return await _pool.list_tools(source, harness=harness, cwd=cwd, codex_home=codex_home)
+    return await _pool.list_tools(
+        source,
+        harness=harness,
+        cwd=cwd,
+        codex_home=codex_home,
+        claude_launch_env=claude_launch_env,
+    )
 
 
 async def call_harness_tool(
@@ -357,10 +383,17 @@ async def call_harness_tool(
     harness: str | None,
     cwd: Path | None,
     codex_home: Path | None,
+    claude_launch_env: Mapping[str, str] | None,
 ) -> str:
     """Call one harness tool of ``source`` by its ``harness_mcp__`` name."""
     return await _pool.call(
-        source, tool_name, arguments, harness=harness, cwd=cwd, codex_home=codex_home
+        source,
+        tool_name,
+        arguments,
+        harness=harness,
+        cwd=cwd,
+        codex_home=codex_home,
+        claude_launch_env=claude_launch_env,
     )
 
 

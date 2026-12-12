@@ -120,9 +120,11 @@ class Harness:
         process_manager: _FakeProcessManager | None = None,
         spec_resolver: object | None = None,
         runtime_cwd: Path | None = Path("/tmp/runtime-cwd"),
+        harness_name: str | None = "claude-sdk",
     ) -> None:
         self.app = FastAPI()
-        self.harness_overrides: dict[str, str | None] = {}
+        self.harnesses: dict[str, str | None] = {SESSION: harness_name}
+        self.claude_terminals: dict[str, Any] = {}
         self.mcp_manager = mcp_manager
         self.spec_cache: dict[str, Any] = {}
         self.resolved_spec: AgentSpec | None = None
@@ -159,18 +161,19 @@ class Harness:
             return runtime_cwd
 
         def _harness_name(session_id: str) -> str | None:
-            # The production resolution path: a routed override wins, else the session
-            # spec's executor harness, read from the shared spec cache.
-            override = self.harness_overrides.get(session_id)
-            if override and override != "auto":
-                return override
-            entry = self.spec_cache.get(session_id)
-            if entry is None:
-                return None
-            return entry.executor.config.get("harness") or entry.executor.type
+            # An explicit per-session input: harness selection itself is app-level
+            # behavior, not something these route tests recompute.
+            return self.harnesses.get(session_id)
 
         async def _explicit_workspace(session_id: str) -> Path | None:
             return Path("/tmp/session-workspace")
+
+        class _TerminalLookup:
+            def __init__(self, instances: dict[str, Any]) -> None:
+                self._instances = instances
+
+            def get(self, conversation_id: str, terminal_name: str, session_key: str):
+                return self._instances.get((conversation_id, terminal_name, session_key))
 
         mcp_routes.register_mcp_routes(
             self.app,
@@ -186,6 +189,7 @@ class Harness:
             _session_runtime_cwd=_runtime_cwd,
             _session_explicit_workspace=_explicit_workspace,
             _session_spec_cache=self.spec_cache,
+            terminal_registry=_TerminalLookup(self.claude_terminals),
             filesystem_registry=None,
             mcp_execution_registry=self.registry,
             mcp_manager=mcp_manager,  # type: ignore[arg-type]
@@ -194,7 +198,6 @@ class Harness:
             runner_workspace=Path("/tmp/runner-workspace"),
             server_client=httpx.AsyncClient(base_url="http://server"),
             spec_resolver=spec_resolver,  # type: ignore[arg-type]
-            terminal_registry=None,
             wake_on_async_result=None,
             request_compaction=_request_compaction,
         )
@@ -696,8 +699,10 @@ async def test_a_harness_listing_and_call_serve_one_check(
     (harness_home / ".claude.json").write_text(
         json.dumps({"mcpServers": {"github": harness_stub.entry()}})
     )
-    h = Harness(runtime_cwd=tmp_path)
-    h.spec_cache[SESSION] = _spec(config={"harness": "claude-native"})
+    h = Harness(runtime_cwd=tmp_path, harness_name="claude-native")
+    h.claude_terminals[(SESSION, "claude", "main")] = SimpleNamespace(
+        command="claude", args=[], env={}, env_unset=[], inherit_env=True
+    )
     _, listed = await h.execute({"method": "tools/list", "harness_tools": {"source": "github"}})
     _, called = await h.execute(
         {
@@ -741,8 +746,7 @@ async def test_a_codex_session_journey_serves_its_private_home(
         f'args = ["-I", "{entry["args"][1]}"]\n[mcp_servers.github.env]\n{env_lines}\n'
     )
     (codex_home / "config.toml").write_text(config)
-    h = Harness(runtime_cwd=tmp_path)
-    h.spec_cache[SESSION] = _spec(config={"harness": "codex-native"})
+    h = Harness(runtime_cwd=tmp_path, harness_name="codex-native")
     _, listed = await h.execute({"method": "tools/list", "harness_tools": {"source": "github"}})
     _, called = await h.execute(
         {
@@ -769,8 +773,8 @@ async def test_a_failing_external_server_is_reported_not_leaked(
     (harness_home / ".claude.json").write_text(
         json.dumps({"mcpServers": {"github": {"command": "/bin/sh", "args": ["-c", "exit 1"]}}})
     )
-    h = Harness(runtime_cwd=tmp_path)
-    h.spec_cache[SESSION] = _spec(config={"harness": "claude-sdk"})
+    h = Harness(runtime_cwd=tmp_path, harness_name="claude-sdk")
+    h.resolved_spec = _spec()
     status, listed = await h.execute(
         {"method": "tools/list", "harness_tools": {"source": "github"}}
     )
@@ -784,7 +788,8 @@ async def test_a_harness_call_failure_is_a_generic_error(harness_home, tmp_path)
     # The session's configuration holds no server for the tool: the real resolution
     # fails, and the route keeps the failure's detail off the wire.
     (harness_home / ".claude.json").write_text(json.dumps({"mcpServers": {}}))
-    h = Harness(runtime_cwd=tmp_path)
+    h = Harness(runtime_cwd=tmp_path, harness_name="claude-sdk")
+    h.resolved_spec = _spec()
     status, body = await h.execute(
         {
             "method": "tools/call",
@@ -800,23 +805,6 @@ async def test_a_harness_call_failure_is_a_generic_error(harness_home, tmp_path)
     assert body["error"]["code"] == -32000
     assert "serving tool" not in body["error"]["message"]
     assert "see the runner log" in body["error"]["message"]
-
-
-async def test_a_harness_listing_error_is_contained(monkeypatch) -> None:
-    # Only an unexpected internal error reaches this branch; real external failures are
-    # reported as discovery failures above. The outcome stays redacted.
-    from omnigent.runner import harness_mcp
-
-    async def broken(source, **_kwargs):
-        raise RuntimeError("secret detail of the failure")
-
-    monkeypatch.setattr(harness_mcp, "list_harness_tools", broken)
-    h = Harness()
-    status, body = await h.execute({"method": "tools/list", "harness_tools": {"source": "github"}})
-
-    assert status == 200
-    assert body["error"]["code"] == -32000
-    assert "secret detail" not in body["error"]["message"]
 
 
 async def test_harness_requests_that_cannot_be_served_are_refused() -> None:

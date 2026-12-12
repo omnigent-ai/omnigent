@@ -702,7 +702,9 @@ def test_a_claude_session_includes_its_project_mcp_json_layers(home, tmp_path) -
         {"mcpServers": {"github": _stdio(), "jira": _stdio()}},
     )
 
-    servers = mcp_inventory.session_configured_mcp_servers("claude-native", project)
+    servers = mcp_inventory.session_configured_mcp_servers(
+        "claude-native", project, claude_launch_env={"HOME": str(home)}
+    )
 
     # Both layers stay visible, so a same-named server stays ambiguous to a caller
     # instead of hiding the project's instance behind the user's.
@@ -722,7 +724,9 @@ def test_a_claude_session_includes_its_per_project_user_config_entries(home, tmp
         },
     )
 
-    servers = mcp_inventory.session_configured_mcp_servers("claude-sdk", project)
+    servers = mcp_inventory.session_configured_mcp_servers(
+        "claude-sdk", project, claude_launch_env={"HOME": str(home)}
+    )
 
     assert [server.summary["name"] for server in servers] == ["github"]
 
@@ -735,7 +739,9 @@ def test_a_managed_config_keeps_exclusive_control_of_a_session_too(
     _write_json(project / ".mcp.json", {"mcpServers": {"jira": _stdio()}})
     _write_managed_mcp(tmp_path, monkeypatch, {"atlassian": _stdio()})
 
-    servers = mcp_inventory.session_configured_mcp_servers("claude-native", project)
+    servers = mcp_inventory.session_configured_mcp_servers(
+        "claude-native", project, claude_launch_env={"HOME": str(home)}
+    )
 
     assert [server.summary["name"] for server in servers] == ["atlassian"]
 
@@ -757,7 +763,9 @@ def test_sessions_of_other_harnesses_never_list_claude_servers(home, tmp_path) -
     _write_json(home / ".claude.json", {"mcpServers": {"github": _stdio()}})
     _write_json(home / ".cursor" / "mcp.json", {"mcpServers": {"slack": _stdio()}})
 
-    servers = mcp_inventory.session_configured_mcp_servers("claude-native", tmp_path)
+    servers = mcp_inventory.session_configured_mcp_servers(
+        "claude-native", tmp_path, claude_launch_env={"HOME": str(home)}
+    )
 
     # A Claude session reads only Claude's configuration; Cursor's server, which sits
     # right beside it, never appears.
@@ -772,7 +780,9 @@ def test_a_claude_session_refuses_an_unreadable_project_layer(home, tmp_path) ->
     (project / ".mcp.json").write_text("{not json")
 
     with pytest.raises(ValueError, match="unreadable harness MCP layer"):
-        mcp_inventory.session_configured_mcp_servers("claude-native", project)
+        mcp_inventory.session_configured_mcp_servers(
+            "claude-native", project, claude_launch_env={"HOME": str(home)}
+        )
 
 
 def _install_plugin(home: Path, key: str, servers: dict[str, object]) -> Path:
@@ -796,7 +806,9 @@ def test_a_claude_session_applies_project_plugin_settings(home, tmp_path) -> Non
         json.dumps({"enabledPlugins": {"tools@local": True}})
     )
 
-    listed = mcp_inventory.session_configured_mcp_servers("claude-native", project)
+    listed = mcp_inventory.session_configured_mcp_servers(
+        "claude-native", project, claude_launch_env={"HOME": str(home)}
+    )
     assert [server.summary["name"] for server in listed] == ["github"]
 
     # The project tier overrides the user's enablement in both directions.
@@ -804,7 +816,9 @@ def test_a_claude_session_applies_project_plugin_settings(home, tmp_path) -> Non
     (project / ".claude" / "settings.local.json").write_text(
         json.dumps({"enabledPlugins": {"tools@local": False}})
     )
-    listed = mcp_inventory.session_configured_mcp_servers("claude-native", project)
+    listed = mcp_inventory.session_configured_mcp_servers(
+        "claude-native", project, claude_launch_env={"HOME": str(home)}
+    )
     assert [server.summary["name"] for server in listed] == []
 
     (project / ".claude" / "settings.local.json").unlink()
@@ -814,5 +828,7 @@ def test_a_claude_session_applies_project_plugin_settings(home, tmp_path) -> Non
     (project / ".claude" / "settings.json").write_text(
         json.dumps({"enabledPlugins": {"tools@local": True}})
     )
-    listed = mcp_inventory.session_configured_mcp_servers("claude-native", project)
+    listed = mcp_inventory.session_configured_mcp_servers(
+        "claude-native", project, claude_launch_env={"HOME": str(home)}
+    )
     assert [server.summary["name"] for server in listed] == ["github"]

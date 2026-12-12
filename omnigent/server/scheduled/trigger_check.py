@@ -340,7 +340,7 @@ def parse_since(value: str | None, fingerprint: str) -> datetime | None:
 def query_since(
     since_label: str | None,
     seen_label: str | None,
-    last_run_at: int | None,
+    delivered_at: int | None,
     now: int,
     fingerprint: str,
 ) -> datetime:
@@ -348,16 +348,16 @@ def query_since(
 
     Labels written under another configuration are ignored, and so are anchors in the
     future: malformed or edited state must not narrow a window to one that has not
-    happened yet. ``last_run_at`` is not an anchor: a run stamps it when it ends, so it
-    can be long after the search it follows. It only validates the seen time. With no
-    valid time, the window starts an hour back.
+    happened yet. ``delivered_at`` is not an anchor: it is the time of a run whose
+    prompt the runner accepted, and it only validates the seen time. With no valid
+    time, the window starts an hour back.
     """
     limit = datetime.fromtimestamp(now, tz=UTC)
     starts: list[datetime] = []
     since = parse_since(since_label, fingerprint)
     if since is not None and since <= limit:
         starts.append(since)
-    seen = valid_seen(seen_label, last_run_at, fingerprint)
+    seen = valid_seen(seen_label, delivered_at, fingerprint)
     if seen is not None and seen[0] <= limit:
         starts.append(seen[0])
     if not starts:
@@ -412,25 +412,26 @@ def parse_seen(value: str | None, fingerprint: str) -> tuple[datetime, frozenset
 
 
 def valid_seen(
-    value: str | None, last_run_at: int | None, fingerprint: str
+    value: str | None, delivered_at: int | None, fingerprint: str
 ) -> tuple[datetime, frozenset[str]] | None:
-    """The check time and hashes of a ``seen`` label, if a poll was recorded after that check.
+    """The check time and hashes of a ``seen`` label, if a delivered poll followed it.
 
-    A label whose check had no poll recorded after it, such as a busy-deferred one, is not
-    valid: nothing it lists counts as handled, and it does not move the window.
+    ``delivered_at`` is the time of a run whose prompt the runner accepted: a failed
+    dispatch or an admission refusal does not validate a label, so nothing it lists
+    counts as handled and it does not move the window.
     """
     parsed = parse_seen(value, fingerprint)
-    if parsed is None or last_run_at is None:
+    if parsed is None or delivered_at is None:
         return None
     checked_at, hashes = parsed
-    if last_run_at < checked_at.timestamp():
+    if delivered_at < checked_at.timestamp():
         return None
     return checked_at, hashes
 
 
-def seen_keys(value: str | None, last_run_at: int | None, fingerprint: str) -> frozenset[str]:
+def seen_keys(value: str | None, delivered_at: int | None, fingerprint: str) -> frozenset[str]:
     """The hashes a ``seen`` label counts as handled, or none when the label is not valid."""
-    seen = valid_seen(value, last_run_at, fingerprint)
+    seen = valid_seen(value, delivered_at, fingerprint)
     return frozenset() if seen is None else seen[1]
 
 

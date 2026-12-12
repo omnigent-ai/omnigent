@@ -1020,6 +1020,33 @@ async def _runner_call(
     return None if called is None else called.get("output")
 
 
+#: Run outcomes whose prompt the runner accepted. A failed dispatch or an admission
+#: refusal records another status, so a check's prospective keys stay unhandled until
+#: a poll actually reaches the session.
+_DELIVERED_RUN_STATUSES = frozenset({"succeeded", "running"})
+#: How many of a task's recent runs one check scans for a delivered prompt.
+_DELIVERED_RUN_SCAN = 20
+
+
+async def _delivered_prompt_at(deps: FireDeps, task: ScheduledTask) -> int | None:
+    """The time of the task's latest run whose prompt the runner accepted, or ``None``.
+
+    A failed run still stamps ``last_run_at``, so that stamp cannot prove delivery;
+    only a run recorded as delivered into the session or still running its accepted
+    prompt does. ``None`` leaves every seen key unhandled, so the poll is sent.
+    """
+    list_runs = getattr(deps.scheduled_task_store, "list_runs", None)
+    if list_runs is None:
+        return None
+    runs, _ = await asyncio.to_thread(
+        list_runs, scheduled_task_id=task.id, limit=_DELIVERED_RUN_SCAN
+    )
+    for run in runs:
+        if run.status in _DELIVERED_RUN_STATUSES:
+            return run.finished_at or run.fired_at
+    return None
+
+
 def _live_check_enabled(resolver: TriggerPollResolver, task: ScheduledTask, now: int) -> bool:
     """Whether checks are still enabled for ``task``, read at each use."""
     return resolver.resolve(task, now).check_enabled
@@ -1086,10 +1113,13 @@ async def _run_trigger_check(
     ):
         return _inconclusive(task, "no_runner")
     labels = conversation.labels
+    # Seen keys count as handled only once a run whose prompt the runner accepted is
+    # recorded after their check; a failed dispatch leaves them unhandled.
+    delivered_at = await _delivered_prompt_at(deps, task)
     since = query_since(
         labels.get(since_key),
         labels.get(seen_key),
-        task.last_run_at,
+        delivered_at,
         now,
         fingerprint,
     )
@@ -1155,7 +1185,7 @@ async def _run_trigger_check(
         # The combined answer is larger than one check may read, so its later on-loop
         # work stays bounded and this poll is sent without recording anything.
         return _inconclusive(task, "result_unknown")
-    handled = seen_keys(labels.get(seen_key), task.last_run_at, fingerprint)
+    handled = seen_keys(labels.get(seen_key), delivered_at, fingerprint)
     if decide_check(result, handled) == "nothing_new":
         if not _live_check_enabled(resolver, task, now):
             return _inconclusive(task, "disabled")
