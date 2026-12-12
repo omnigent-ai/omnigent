@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import json
 import logging
 import math
 import time
@@ -116,6 +115,7 @@ from omnigent.server.scheduled.schedule import (
     LOOP_TIMER_NAME,
     continued_sandbox_host_id,
     continued_task_sandbox_host_id,
+    encode_event_trigger,
     fits_reminder,
     is_trigger_automation,
     is_trigger_prompt,
@@ -740,7 +740,7 @@ def _validate_trigger_or_400(
             f"invalid trigger_config: {details}", code=ErrorCode.INVALID_INPUT
         ) from exc
     stored = config.model_dump(exclude_none=True)
-    if len(json.dumps(stored, separators=(",", ":"), sort_keys=True)) > MAX_TRIGGER_CONFIG_CHARS:
+    if len(encode_event_trigger(stored)) > MAX_TRIGGER_CONFIG_CHARS:
         raise OmnigentError(
             f"trigger_config is larger than {MAX_TRIGGER_CONFIG_CHARS} characters",
             code=ErrorCode.INVALID_INPUT,

@@ -29,6 +29,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol, get_args
 import cachetools
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
+from omnigent.db.db_models import current_workspace_id
 from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.debug_logging import debug_event
 from omnigent.entities import Conversation, ScheduledTask
@@ -398,6 +399,11 @@ _pending: collections.deque[None] = collections.deque()
 # (loaded_at, tasks) per workspace; the workspace scope keys it.
 _task_lists: WorkspaceScopedCache[str, tuple[float, list[ScheduledTask]]] = WorkspaceScopedCache()
 _TASK_LIST_KEY = "session_triggered_tasks"
+# When each workspace's task list was last invalidated (monotonic time). Routes write it
+# on the event loop with a plain dict assignment, which takes no lock the worker holds;
+# the worker discards a list loaded before it.
+# custom-lint: disable-next=workspace-scoped-cache -- keyed by the workspace id itself
+_invalidated_at: dict[int, float] = {}
 # Tracks (ancestor_session_id, elicitation_id) pairs that were mirrored from a child
 # so their resolved events are not emitted a second time on the ancestor.
 _mirrored_lock = threading.Lock()
@@ -426,6 +432,7 @@ def configure(
     if previous is not None and previous.unsubscribe_tickets is not None:
         previous.unsubscribe_tickets()
     _task_lists.clear()
+    _invalidated_at.clear()
     with _mirrored_lock:
         _mirrored_elicitations.clear()
     if _executor is not None:
@@ -463,8 +470,11 @@ def enabled() -> bool:
 
 
 def invalidate_tasks() -> None:
-    """Forget the current workspace's cached task list after this replica changed a task."""
-    _task_lists.pop(_TASK_LIST_KEY, None)
+    """Forget the current workspace's cached task list after this replica changed a task.
+
+    Called on the event loop, so it only stamps the time; the worker drops the list.
+    """
+    _invalidated_at[current_workspace_id()] = time.monotonic()
 
 
 def notify(
@@ -507,6 +517,10 @@ def observe_elicitation(conversation_id: str, event: dict[str, Any]) -> None:
     ``params.target_session_id``; only the session that asked reports it and its
     subsequent resolution.
     """
+    if not enabled():
+        # Off: nothing is reported, so nothing needs remembering either. A mirrored
+        # request seen while off is reported by its own session if triggers turn on.
+        return
     event_type = event.get("type")
     elicitation_id = event.get("elicitation_id")
     if not isinstance(elicitation_id, str) or not elicitation_id:
@@ -595,7 +609,12 @@ def _done() -> None:
 def _session_triggered_tasks(wiring: _Wiring) -> list[ScheduledTask]:
     cached = _task_lists.get(_TASK_LIST_KEY)
     now = time.monotonic()
-    if cached is not None and now - cached[0] < _TASK_LIST_TTL_SECONDS:
+    invalidated = _invalidated_at.get(current_workspace_id())
+    if (
+        cached is not None
+        and now - cached[0] < _TASK_LIST_TTL_SECONDS
+        and (invalidated is None or invalidated < cached[0])
+    ):
         return cached[1]
     tasks: list[ScheduledTask] = []
     after: str | None = None
@@ -640,22 +659,37 @@ def _is_event_automation_session(
     )
 
 
+def _cached_conversation(
+    store: ConversationStore, session_id: str, cache: dict[str, Conversation | None]
+) -> Conversation | None:
+    if session_id not in cache:
+        cache[session_id] = store.get_conversation(session_id)
+    return cache[session_id]
+
+
 def _continued_project(
-    wiring: _Wiring, task: ScheduledTask, cache: dict[str, str | None]
+    wiring: _Wiring,
+    task: ScheduledTask,
+    cache: dict[str, str | None],
+    conversations: dict[str, Conversation | None] | None = None,
 ) -> str | None:
     """The project of the session *task* continues, or its root's; ``None`` if unfiled.
 
     Such a task hears only that project's events, whatever its stored trigger says, so
     a trigger written outside this server's checks can't reach past the session's project.
+
+    :param conversations: Sessions already read in this pass, reused and added to.
     """
     session_id = task.session_id
     if task.session_mode != "continue" or session_id is None:
         return None
     if session_id not in cache:
-        conv = wiring.conversation_store.get_conversation(session_id)
+        convs: dict[str, Conversation | None] = {} if conversations is None else conversations
+        store = wiring.conversation_store
+        conv = _cached_conversation(store, session_id, convs)
         root = None
         if conv is not None and conv.project_id is None and _access_root_id(conv) != conv.id:
-            root = wiring.conversation_store.get_conversation(_access_root_id(conv))
+            root = _cached_conversation(store, _access_root_id(conv), convs)
         cache[session_id] = _session_project(conv, root) if conv is not None else None
     return cache[session_id]
 
@@ -919,14 +953,6 @@ class EventOutOfScope(Exception):
     """The event a run names is no longer within its automation's projects."""
 
 
-def _cached_conversation(
-    store: ConversationStore, session_id: str, cache: dict[str, Conversation | None]
-) -> Conversation | None:
-    if session_id not in cache:
-        cache[session_id] = store.get_conversation(session_id)
-    return cache[session_id]
-
-
 def _check_event_scope(
     wiring: _Wiring,
     task: ScheduledTask,
@@ -957,7 +983,7 @@ def _check_event_scope(
     allowed = config.effective_project_ids()
     if allowed is not None and project not in allowed:
         raise EventOutOfScope("the event's project is no longer one the trigger names")
-    scope = _continued_project(wiring, task, {})
+    scope = _continued_project(wiring, task, {}, conv_cache)
     if scope is not None and project != scope:
         raise EventOutOfScope("the event is not in the project of the session the task continues")
 
