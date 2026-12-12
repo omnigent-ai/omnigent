@@ -887,3 +887,47 @@ async def test_the_cache_is_not_served_until_the_flag_has_been_on_for_the_warm_u
             f"/v1/spaces/{space['id']}/rpc", json=_rpc(space, "list"), headers=_as(ALICE)
         )
         assert cached and set(cached) == {space["id"]}
+
+
+async def test_a_cache_from_before_a_flag_off_period_is_not_served_after_it_is_on_again(
+    stores: SimpleNamespace, tmp_path: Path
+) -> None:
+    owner = _Ownership(True)
+    on = resolve_feature_flags({"OMNIGENT_FEATURES": "spaces,space_owner_cache"})
+    off = resolve_feature_flags({"OMNIGENT_FEATURES": "spaces"})
+    app = _app(stores, tmp_path, features="spaces,space_owner_cache", ownership=owner)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        space = await _published(client)
+        base = f"/v1/spaces/{space['id']}/rpc"
+        created = await client.post(
+            base,
+            json=_rpc(space, "create", value={"title": "v1"}, operation_id="c1"),
+            headers=_as(ALICE),
+        )
+        record = created.json()["result"]
+        await client.post(
+            base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE)
+        )  # warm
+
+        app.state.feature_flags = off
+        # Written while the feature is off, so the cache is not involved in this write.
+        replaced = await client.post(
+            base,
+            json=_rpc(
+                space,
+                "replace",
+                id=record["id"],
+                if_version=record["version"],
+                value={"title": "v2"},
+                operation_id="r1",
+            ),
+            headers=_as(ALICE),
+        )
+        assert replaced.status_code == 200, replaced.text
+        app.state.feature_flags = on
+        fetched = await client.post(
+            base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE)
+        )
+
+    assert fetched.json()["result"]["value"] == {"title": "v2"}

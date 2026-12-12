@@ -228,8 +228,14 @@ class SpaceCache:
             for key in list(self._space_entries.get(space_id, ())):
                 if key[1] != scope:
                     continue
+                # A file entry is named by its directory and its name, so both forms are matched:
+                # the directory under the path, and the file's own path.
                 if key[2] == path or key[2].startswith(prefix):
                     self._evict(key)
+                elif key[3] == _FILE:
+                    file_path = f"{key[2]}/{key[4]}" if key[2] else key[4]
+                    if file_path == path or file_path.startswith(prefix):
+                        self._evict(key)
             parent = path.rpartition("/")[0]
             listing = (space_id, scope, parent, _LISTING, "")
             if path and listing in self._entries:

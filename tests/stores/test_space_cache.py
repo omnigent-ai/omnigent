@@ -463,3 +463,17 @@ def test_a_batched_read_answers_hits_from_memory_and_sends_only_misses_to_the_st
     assert counting.reads - reads == 2  # b and the missing file; a came from memory
     assert files.read_json_batch(["data/cards/b.json"])[0].value == {"name": "b"}
     assert counting.reads - reads == 2  # the second batch is answered from memory entirely
+
+
+def test_deleting_one_file_drops_its_cached_contents(scope: LocalSpaceFiles) -> None:
+    _write(scope, "data/claims/one.json", {"claim": 1})
+    _write(scope, "data/claims/two.json", {"claim": 2})
+    files = _cache().files(CountingFiles(scope), SPACE, SHARED)
+    files.read_json("data/claims/one.json")
+    files.read_json("data/claims/two.json")
+
+    files.delete_tree("data/claims/one.json")
+
+    with pytest.raises(NotFound):
+        files.read_json("data/claims/one.json")
+    assert files.read_json("data/claims/two.json") == {"claim": 2}
