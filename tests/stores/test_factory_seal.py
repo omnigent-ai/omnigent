@@ -14,6 +14,7 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.stores.project_store.factory_seal import (
     _OpenedSettingsCache,
     open_factory_settings,
+    open_factory_settings_batch,
     plain_config_length,
     stored_factory_settings,
 )
@@ -121,5 +122,17 @@ def test_plain_length_of_a_row_without_a_stored_length_opens_it_once() -> None:
         config = {"host_type": "managed", "factory": stored_factory}
         opened = {**config, "factory": open_factory_settings(stored_factory)}
         assert plain_config_length(config) == len(json.dumps(opened, separators=(",", ":")))
+    finally:
+        set_envelope_cipher(None, domain=FACTORY_ENVELOPE_DOMAIN)
+
+
+def test_a_batch_open_reads_a_null_seal_as_plain_settings_without_a_key_call() -> None:
+    """A null seal is legacy plain text, as the single open reads it, so a page holding one
+    makes no key call and lists its settings."""
+    set_envelope_cipher(_XorCipher(), domain=FACTORY_ENVELOPE_DOMAIN)
+    try:
+        stored = {"enabled": True, "sealed_settings": None, "mandate": "Legacy plain text."}
+        assert open_factory_settings_batch([stored]) == {}
+        assert open_factory_settings(stored)["mandate"] == "Legacy plain text."
     finally:
         set_envelope_cipher(None, domain=FACTORY_ENVELOPE_DOMAIN)

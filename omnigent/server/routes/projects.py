@@ -42,7 +42,13 @@ from omnigent.server.schemas import (
 from omnigent.server.session_orchestration import require_named_source_private
 from omnigent.stores.conversation_store import ConversationStore
 from omnigent.stores.permission_store import PermissionStore
-from omnigent.stores.project_store import ProjectOrderPreference, ProjectStore, apply_project_order
+from omnigent.stores.project_store import (
+    FACTORY_CONFIG_KEY,
+    ProjectOrderPreference,
+    ProjectStore,
+    apply_project_order,
+)
+from omnigent.stores.project_store.factory_seal import open_factory_settings_batch
 
 _logger = logging.getLogger(__name__)
 _DEFAULT_PROJECT_PAGE = 50
@@ -90,9 +96,31 @@ def _to_response_or_plain(project: Project, open_settings: bool) -> dict[str, An
 def _to_responses(projects: list[Project], open_settings: bool) -> list[dict[str, Any]]:
     """Convert several projects; run in a thread, since opening a seal may call a key service.
 
-    One unreadable project is listed with its plain Factory flags, so the list still returns.
+    The page's sealed settings open with at most one key call, and each project renders from
+    its own result. A project whose settings could not be opened is listed with its plain
+    Factory flags, so the list still returns.
     """
-    return [_to_response_or_plain(project, open_settings) for project in projects]
+    if not open_settings:
+        return [_to_response(project, open_settings=False) for project in projects]
+    opened = open_factory_settings_batch(
+        [project.config.get(FACTORY_CONFIG_KEY) for project in projects]
+    )
+    listed: list[dict[str, Any]] = []
+    for index, project in enumerate(projects):
+        result = opened.get(index)
+        if result is None:
+            listed.append(_to_response(project, open_settings=True))
+        elif isinstance(result, Exception):
+            _logger.warning(
+                "Returned project %s without its Factory settings: %s",
+                project.id,
+                type(result).__name__,
+            )
+            listed.append(_to_response(project, open_settings=False))
+        else:
+            config = {**project.config, FACTORY_CONFIG_KEY: result}
+            listed.append(_to_response(project, config=config))
+    return listed
 
 
 def _opens_settings(request: Request, user_id: str | None) -> bool:
