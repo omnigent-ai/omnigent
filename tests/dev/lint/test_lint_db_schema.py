@@ -335,6 +335,66 @@ def test_migration_rules_judge_each_migration_on_its_own() -> None:
     )
 
 
+def test_sql_the_check_cannot_read_is_reported() -> None:
+    def rules(upgrade: str) -> set[tuple[str, str, str]]:
+        return _rules(_single(upgrade), ["b2_change.py"])
+
+    unchecked = {("db-unchecked-sql", "?", "")}
+    # Text the lint can't resolve: a parameter, a computed string, an unresolved text().
+    assert rules("op.execute(statement)") == unchecked
+    assert rules('op.execute(sa.text(" ".join(parts)))') == unchecked
+    assert rules('bind = op.get_bind()\nbind.exec_driver_sql(_SQL.format(table="notes"))') == (
+        unchecked
+    )
+    # A constant, a module constant, and an f-string all read; so do SQLAlchemy
+    # constructs, which drop and rename nothing.
+    assert rules('op.execute("UPDATE notes SET body = NULL")') == set()
+    assert rules("op.execute(sa.text(_TABLE))") == set()
+    assert rules('op.execute(f"UPDATE {_TABLE} SET body = NULL")') == set()
+    assert rules('op.execute(f"UPDATE {table} SET body = NULL")') == set()
+    assert rules('op.execute(sa.update(sa.table("notes")).values(body=None))') == set()
+    # SQL the lint can't read may rename, so no drop in that migration is staged.
+    assert rules('op.execute(statement)\nop.drop_column("notes", "body_deprecated")') == {
+        *unchecked,
+        ("db-rename-before-drop", "notes", "body_deprecated"),
+    }
+    # Reviewed and suppressed with a reason, it passes.
+    history = _single(
+        "op.execute(statement)  # custom-lint: disable=db-unchecked-sql -- reviewed: one UPDATE"
+    )
+    found = lint.migration_violations(history, ["b2_change.py"])
+    assert [item.rule for item in found] == ["db-unchecked-sql"]
+    kept, unexplained = lint.apply_suppressions(found, history)
+    assert kept == [] and unexplained == []
+
+
+def test_primary_key_drops_by_constraint_name_are_key_changes() -> None:
+    def rules(upgrade: str, names: dict[str, str] | None = None) -> set[tuple[str, str, str]]:
+        found = lint.migration_violations(_single(upgrade), ["b2_change.py"], names or {})
+        return {(item.rule, item.table, item.item) for item in found}
+
+    change = {("db-primary-key-change", "notes", "")}
+    for upgrade in (
+        'op.drop_constraint("notes_pkey", "notes")',
+        'op.drop_constraint("pk_notes", "notes")',
+        'op.execute("ALTER TABLE notes DROP CONSTRAINT IF EXISTS notes_pkey")',
+        'op.execute(\'ALTER TABLE "notes" DROP CONSTRAINT "PK_NOTES"\')',
+    ):
+        assert rules(upgrade) == change, upgrade
+    # The name the model declares counts too; another constraint's name does not.
+    assert rules('op.drop_constraint("notes_key", "notes")', {"notes": "notes_key"}) == change
+    assert rules('op.drop_constraint("uq_notes_owner", "notes")') == set()
+    assert rules('op.execute("ALTER TABLE notes DROP CONSTRAINT uq_notes_owner")') == set()
+    # A table this migration creates on every path shapes its own key.
+    assert (
+        rules(
+            'op.create_table("notes", sa.Column("id", sa.Integer))\n'
+            'op.drop_constraint("notes_pkey", "notes")'
+        )
+        == set()
+    )
+
+
 def test_baseline_grandfathers_model_findings_and_asks_to_remove_fixed_ones() -> None:
     model = lint.Violation("db-no-text", "notes", "body", "is TEXT.", "omnigent/db/models.py", 3)
     new = lint.Violation("db-no-float", "notes", "ratio", "is FLOAT.", "omnigent/db/models.py", 4)

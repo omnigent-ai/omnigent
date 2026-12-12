@@ -14,7 +14,8 @@ is judged on its own: a drop is staged only when the dropped name contains
 migration renames nothing into it, in Alembic operations or raw SQL; and recreating
 an index under a name the migration drops is an in-place change. Helper calls bind
 their parameters to the call's literals; a name the lint can't resolve, and a rename
-it can't read, leave the drop unstaged. Whether the
+it can't read, leave the drop unstaged. Raw SQL whose text the lint can't read at all
+is reported as ``db-unchecked-sql``, since none of these rules can judge it. Whether the
 observation period has passed and no code still uses the object is left to review.
 
 Existing cases are grandfathered in ``db_schema_baseline.json``:
@@ -43,6 +44,7 @@ as a string literal on the same line, does not count.
 from __future__ import annotations
 
 import ast
+import functools
 import inspect
 import json
 import os
@@ -62,7 +64,8 @@ HINT = (
     "`# custom-lint: disable=<sub-rule> -- <reason>` on the line the finding names (the\n"
     "first line of the definition or statement), and explain it in the PR. After fixing\n"
     "a grandfathered case, remove it from dev/lint/db_schema_baseline.json. Never add\n"
-    "entries to it."
+    "entries to it. For db-unchecked-sql, resolve the SQL to a constant, or suppress it\n"
+    "with a reason after confirming it drops, renames and creates nothing the rules cover."
 )
 BASELINE = Path(__file__).with_name("db_schema_baseline.json")
 MIGRATIONS_DIR = Path("omnigent/db/migrations/versions")
@@ -1209,11 +1212,47 @@ def _sql_renames(sql: str) -> tuple[list[tuple[str, str]], bool]:
     return targets, unreadable
 
 
-def _sql_primary_key_tables(sql: str) -> Iterator[str]:
-    """Tables whose primary key an ``ALTER TABLE`` adds or drops."""
+_SQL_DROP_CONSTRAINT = re.compile(
+    rf"\bDROP\s+CONSTRAINT\s+(?:IF\s+EXISTS\s+)?({_SQL_IDENTIFIER})", re.IGNORECASE
+)
+
+
+def _sql_primary_key_tables(sql: str, primary_key_names: Mapping[str, str]) -> Iterator[str]:
+    """Tables whose primary key an ``ALTER TABLE`` adds or drops, including a
+    PostgreSQL ``DROP CONSTRAINT`` that names the table's primary key."""
     for match in _SQL_ALTER_TABLE.finditer(_SQL_LITERALS.sub(" ", sql)):
-        if _SQL_PRIMARY_KEY_CHANGE.search(match.group(2)):
-            yield _sql_name(match.group(1))
+        table, clause = _sql_name(match.group(1)), match.group(2)
+        if _SQL_PRIMARY_KEY_CHANGE.search(clause) or any(
+            _is_primary_key_name(table, _sql_name(drop.group(1)), primary_key_names)
+            for drop in _SQL_DROP_CONSTRAINT.finditer(clause)
+        ):
+            yield table
+
+
+def _is_primary_key_name(table: str, name: str, primary_key_names: Mapping[str, str]) -> bool:
+    """Whether ``name`` is ``table``'s primary-key constraint: PostgreSQL's default
+    ``<table>_pkey``, the ``pk_<table>`` convention, or the name the model declares."""
+    if not _resolved(table, name):
+        return False
+    lowered = name.lower()
+    declared = primary_key_names.get(table)
+    return lowered in {f"{table.lower()}_pkey", f"pk_{table.lower()}"} or (
+        declared is not None and lowered == declared.lower()
+    )
+
+
+@functools.cache
+def _model_primary_key_names() -> dict[str, str]:
+    """Primary-key constraint names the models declare, by table."""
+    import omnigent.db  # noqa: F401  # Registers every model on the two metadatas.
+    from omnigent.db.db_models import ConversationBase, OmnigentBase
+
+    return {
+        table.name: table.primary_key.name
+        for metadata in (OmnigentBase.metadata, ConversationBase.metadata)
+        for table in metadata.sorted_tables
+        if isinstance(table.primary_key.name, str)
+    }
 
 
 _SQL_DROP_INDEX = re.compile(
@@ -1235,7 +1274,11 @@ def _sql_indexes(sql: str, pattern: re.Pattern[str]) -> Iterator[str]:
             yield name
 
 
-def migration_violations(sources: dict[str, str], checked: Iterable[str]) -> list[Violation]:
+def migration_violations(
+    sources: dict[str, str],
+    checked: Iterable[str],
+    primary_key_names: Mapping[str, str] | None = None,
+) -> list[Violation]:
     """Change-safety findings in the ``upgrade()`` path of each ``checked`` migration.
 
     Each migration is judged on its own, so no state carries between migrations or
@@ -1253,11 +1296,17 @@ def migration_violations(sources: dict[str, str], checked: Iterable[str]) -> lis
 
     :param sources: Migration sources by path.
     :param checked: Paths of the migrations to report on.
+    :param primary_key_names: Primary-key constraint names by table; the models' by
+        default.
     """
+    if primary_key_names is None:
+        primary_key_names = _model_primary_key_names()
     found: list[Violation] = []
     for path in dict.fromkeys(checked):
         if path in sources:
-            found.extend(_migration_findings(_parse_migration(path, sources[path])))
+            found.extend(
+                _migration_findings(_parse_migration(path, sources[path]), primary_key_names)
+            )
     return found
 
 
@@ -1270,7 +1319,9 @@ def _drop_message(kind: str, how: str = "") -> str:
     )
 
 
-def _migration_findings(migration: _Migration) -> Iterator[Violation]:
+def _migration_findings(
+    migration: _Migration, primary_key_names: Mapping[str, str]
+) -> Iterator[Violation]:
     """The findings of one migration's ``upgrade()`` path, in source order."""
     operations = _operations(migration)
     # Renames first, whatever their position: renaming into a name and dropping it in
@@ -1291,7 +1342,11 @@ def _migration_findings(migration: _Migration) -> Iterator[Violation]:
         elif op.name == "create_table" and not op.conditional and _resolved(op.table):
             created_tables.add(op.table)
         elif op.name in _SQL_CALLS:
-            sql = _sql_text(_argument(op.call, 0, "statement"), op.names) or ""
+            statement = _argument(op.call, 0, "statement")
+            text = _sql_text(statement, op.names)
+            if text is None and _is_sql_text(statement):
+                rename_unreadable = True  # SQL the check can't read may rename anything.
+            sql = text or ""
             targets, unreadable = _sql_renames(sql)
             rename_unreadable = rename_unreadable or unreadable
             for table, column in targets:
@@ -1361,7 +1416,7 @@ def _migration_findings(migration: _Migration) -> Iterator[Violation]:
             name = _string(_argument(op.call, 0, "index_name"), op.names)
             if name:
                 created_indexes.append((name, table, op))
-        elif _changes_primary_key(op):
+        elif _changes_primary_key(op, primary_key_names):
             yield from primary_key_change(op, table)
         elif op.name == "create_foreign_key":
             yield violation(
@@ -1382,7 +1437,20 @@ def _migration_findings(migration: _Migration) -> Iterator[Violation]:
                 f"operations ({GUIDE} > Types and constraints).",
             )
         elif op.name in _SQL_CALLS:
-            sql = _sql_text(_argument(op.call, 0, "statement"), op.names) or ""
+            statement = _argument(op.call, 0, "statement")
+            sql = _sql_text(statement, op.names)
+            if sql is None:
+                if _is_sql_text(statement):
+                    yield violation(
+                        "db-unchecked-sql",
+                        op,
+                        "?",
+                        "",
+                        "runs SQL the check cannot read. Resolve it to a constant, or suppress "
+                        "this with a reason after confirming it drops, renames and creates "
+                        f"nothing the rules cover ({GUIDE} > Deployment practices).",
+                    )
+                continue
             # Raw `DROP TABLE` / `ALTER TABLE ... DROP COLUMN` follow the same staging.
             for dropped_table, dropped_column in _sql_drops(sql):
                 staged = (
@@ -1399,7 +1467,7 @@ def _migration_findings(migration: _Migration) -> Iterator[Violation]:
                         dropped_column,
                         _drop_message(kind, " in raw SQL"),
                     )
-            for key_table in _sql_primary_key_tables(sql):
+            for key_table in _sql_primary_key_tables(sql, primary_key_names):
                 yield from primary_key_change(op, key_table)
             code = _SQL_NOISE.sub(" ", sql)
             if _SQL_FOREIGN_KEY.search(code):
@@ -1438,15 +1506,30 @@ def _migration_findings(migration: _Migration) -> Iterator[Violation]:
             )
 
 
-def _changes_primary_key(op: _Op) -> bool:
+def _changes_primary_key(op: _Op, primary_key_names: Mapping[str, str]) -> bool:
     if op.name == "create_primary_key":
         return True
-    return op.name == "drop_constraint" and any(
+    if op.name != "drop_constraint":
+        return False
+    if any(
         item.arg == "type_"
         and isinstance(item.value, ast.Constant)
         and item.value.value == "primary"
         for item in op.call.keywords
-    )
+    ):
+        return True
+    name = _string(_argument(op.call, 0, "constraint_name"), op.names)
+    return name is not None and _is_primary_key_name(op.table, name, primary_key_names)
+
+
+def _is_sql_text(node: ast.AST | None) -> bool:
+    """Whether an unreadable ``execute`` argument is SQL text rather than a SQLAlchemy
+    construct (``sa.update(...)``, ``table.delete()``), which can't drop or rename."""
+    if node is None:
+        return False
+    if isinstance(node, ast.Call):
+        return _call_name(node) in {"text", "format", "join"}
+    return True
 
 
 # ---------------------------------------------------------------------------
