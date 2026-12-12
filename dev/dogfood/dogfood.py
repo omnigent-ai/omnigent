@@ -170,8 +170,10 @@ def write_env_file(path: Path, values: Mapping[str, str]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     text = "".join(f"{key}={shlex.quote(value)}\n" for key, value in sorted(values.items()))
     temp = path.with_name(f".{path.name}.tmp")
-    temp.write_text(text)
-    temp.chmod(0o600)
+    # Created 0600, so a credential in a URL setting is never readable by others.
+    temp.unlink(missing_ok=True)
+    with os.fdopen(os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as handle:
+        handle.write(text)
     os.replace(temp, path)
 
 

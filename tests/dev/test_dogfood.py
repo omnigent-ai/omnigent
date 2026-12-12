@@ -39,7 +39,14 @@ def test_environment_overrides_saved_settings_and_defaults_apply(tmp_path: Path)
         "OMNIGENT_DOGFOOD_UV_SYNC_ARGS": "--extra all --index-url https://mirror.example.com/simple",
         "Q": "it's",
     }
-    dogfood.write_env_file(home / "config.env", saved)
+    # Private from creation on, not only after a chmod: settings can hold index credentials.
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(dogfood.Path, "chmod", lambda path, mode: None)
+        old_umask = os.umask(0o022)
+        try:
+            dogfood.write_env_file(home / "config.env", saved)
+        finally:
+            os.umask(old_umask)
     assert (home / "config.env").stat().st_mode & 0o777 == 0o600
     assert dogfood.read_env_file(home / "config.env") == saved
 
