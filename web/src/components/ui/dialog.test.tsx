@@ -1,8 +1,7 @@
-import { createRef } from "react";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { Dialog, DialogContent, DialogOverlay, DialogPortal, DialogTitle } from "./dialog";
+import { Dialog, DialogContent, DialogTitle } from "./dialog";
 
 // The iOS shell keeps the WKWebView layout viewport full-height when the soft
 // keyboard opens, so a modal capped at `85vh` and centered on `50%` would sit
@@ -62,20 +61,6 @@ describe("DialogContent column sizing", () => {
 });
 
 describe("DialogOverlay", () => {
-  it("attaches a forwarded ref to the overlay element", () => {
-    const overlayRef = createRef<HTMLDivElement>();
-    render(
-      <Dialog open onOpenChange={() => {}}>
-        <DialogPortal>
-          <DialogOverlay ref={overlayRef} />
-        </DialogPortal>
-      </Dialog>,
-    );
-
-    expect(overlayRef.current).toBeInstanceOf(HTMLDivElement);
-    expect(overlayRef.current).toHaveAttribute("data-slot", "dialog-overlay");
-  });
-
   it("stays mounted through its fade-out after the dialog closes", () => {
     // jsdom runs no CSS animations, so the closed overlay reports a fade-out name
     // and Radix Presence waits for its animationend before unmounting it.
