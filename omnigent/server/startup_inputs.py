@@ -1010,6 +1010,8 @@ class ManagedStartupInputs:
                     after = next_after
                 except Exception:
                     _logger.exception("Unable to recover startup messages on host %s", host_id)
+                    # A failure past the first page is not an idle end of scan; retry soon.
+                    scan_busy |= after is not None
                     after = None
                 if after is None:
                     # Full pages alone must not reset the backoff for an idle host.
