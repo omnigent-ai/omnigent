@@ -2710,6 +2710,72 @@ class SqlWorkflowShare(OmnigentBase):
     )
 
 
+class SqlSessionReadState(OmnigentBase):
+    """
+    SQLAlchemy model for the ``session_read_states`` table.
+
+    One row per user and session they have read or marked unread, so every server
+    replica and every device of that user sees the same unread state. The
+    application deletes rows with their session or user; there is no DB foreign
+    key (schema Rule R032).
+
+    :param user_id: The reader, e.g. ``"alice@example.com"``, or the reserved
+        ``"local"`` user in single-user mode. String(128) matches
+        ``session_permissions.user_id``.
+    :param session_id: The session (relates to ``conversations.id``).
+    :param last_seen: Unix epoch seconds of the newest session activity the user
+        has seen; later activity is unread.
+    :param unread: Whether the user explicitly marked the session unread.
+    :param revision: Incremented by every write to the row, so a client can tell
+        which of two values served by different replicas is newer.
+    """
+
+    __tablename__ = "session_read_states"
+
+    # Tenant partition key: Databricks workspace id owning this row (0 = default). Part of the PK.
+    # No database default; the ORM always supplies it.
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger,
+        primary_key=True,
+        nullable=False,
+        default=current_workspace_id,
+    )
+    # Exact comparison on MySQL, whose default collation ignores case and accents
+    # and would let two users share one read state.
+    user_id: Mapped[str] = mapped_column(
+        String(128).with_variant(
+            MySQLVarchar(128, charset="utf8mb4", collation="utf8mb4_0900_bin"), "mysql"
+        ),
+        primary_key=True,
+        nullable=False,
+    )
+    session_id: Mapped[str] = mapped_column(Uuid16(), primary_key=True, nullable=False)
+    last_seen: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    unread: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    revision: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+    __table_args__ = (
+        *sqlite_value_checks(
+            "session_read_states",
+            text_chars={"user_id": 128},
+            uuids=("session_id",),
+            integers=("workspace_id", "last_seen", "revision"),
+        ),
+        CheckConstraint(
+            "unread IN (0, 1)",
+            name="ck_session_read_states_unread_bool",
+        ).ddl_if(callable_=_on_sqlite_family),
+        # Finds every user's row for one session, to delete them with it; the
+        # primary key serves one user's reads.
+        Index(
+            "ix_session_read_states_session_id",
+            "workspace_id",
+            "session_id",
+            "user_id",
+        ),
+    )
+
+
 # Largest stored (compressed) value for a new column, per the database guide.
 INBOX_MAX_STORED_BYTES = 16_383
 
