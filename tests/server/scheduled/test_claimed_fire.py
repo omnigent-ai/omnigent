@@ -23,7 +23,7 @@ import httpx
 import pytest
 
 from omnigent.db.account_authority import account_checks_scope
-from omnigent.entities import ErrorData, ScheduledTask, ScheduledTaskRun
+from omnigent.entities import ErrorData, ScheduledTask, ScheduledTaskRun, StoredFile
 from omnigent.server.auth import (
     LEVEL_EDIT,
     LEVEL_OWNER,
@@ -53,6 +53,7 @@ from omnigent.server.scheduled.schedule import (
 from omnigent.server.session_journal import open_store as open_journal_store
 from omnigent.server.startup_inputs import STARTUP_LABEL
 from omnigent.server.workflows import open_store as open_workflow_store
+from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store import (
     LOOP_TIMER_LABEL_KEY,
     LOOP_TIMER_SUPERSEDED_LABEL_KEY,
@@ -181,6 +182,8 @@ def _deps(store: SqlAlchemyScheduledTaskStore, **overrides: Any) -> FireDeps:
         startup_inputs=overrides.get("startup_inputs"),
         project_store=overrides.get("project_store"),
         app_state=overrides.get("app_state"),
+        file_store=overrides.get("file_store"),
+        artifact_store=overrides.get("artifact_store"),
     )
 
 
@@ -756,6 +759,576 @@ async def test_a_deferred_new_session_start_leaves_no_unused_runner_running(
     assert host.launched == ["runner_1", "runner_2"] and host.live == {"runner_2"}
     assert host.prompted == [runs[deferred.trigger_key].conversation_id]
     assert first.conversation_id not in host.prompted
+
+
+class _Throttled(RuntimeError):
+    """What a store raises when its backend refuses a call for load."""
+
+    dependency_throttled = True
+
+
+def _deferred_starts_on(**state: Any) -> SimpleNamespace:
+    """An ``app.state`` whose persistent scheduler defers starts a limit stopped."""
+    from omnigent.server.feature_flags import resolve_feature_flags
+
+    return SimpleNamespace(
+        feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": "serving_capacity"}),
+        scheduled_task_dispatch_enabled=True,
+        **state,
+    )
+
+
+def _throttle_once(target: Any, name: str, error: BaseException | None = None) -> None:
+    """Make the next call to *target*'s *name* raise a throttle; later calls go through."""
+    original = getattr(target, name)
+    pending = [error or _Throttled("TEMPORARILY_UNAVAILABLE: Too many requests")]
+
+    def throttled(*args: Any, **kwargs: Any) -> Any:
+        if pending:
+            raise pending.pop()
+        return original(*args, **kwargs)
+
+    setattr(target, name, throttled)
+
+
+@pytest.mark.parametrize(
+    ("session_mode", "throttled", "stage"),
+    [
+        ("new", "create_conversation", "session_create"),
+        ("new", "grant", "owner_grant"),
+        ("first_continue", "adopt_session", "session_record"),
+        ("new", "dispatch", "runner_start"),
+        ("continue", "get_conversation", "session_validation"),
+        ("continue", "update_scheduled_run_label", "session_sharing"),
+    ],
+)
+async def test_a_start_a_throttled_store_stopped_is_deferred_and_then_runs_once(
+    store, caplog, session_mode, throttled, stage
+) -> None:
+    caplog.set_level(logging.INFO)
+    continues = session_mode == "continue"
+    claimed = _claim(
+        store,
+        session_mode="new" if session_mode == "new" else "continue",
+        session_id=_CONV_ID if continues else None,
+    )
+    assert claimed.task.max_retries == 0
+    conversations = _ConversationStore()
+    if continues:
+        conversations.existing[_CONV_ID] = _FakeConversation(
+            id=_CONV_ID, agent_id=_AGENT_ID, host_id=_HOST_ID, workspace="/repo"
+        )
+    permissions = FakePermissionStore()
+    prompted: list[str] = []
+
+    async def deliver(conv: Any, task: ScheduledTask) -> None:
+        prompted.append(conv.id)
+
+    seams = SimpleNamespace(dispatch=deliver)
+    targets = {"grant": permissions, "adopt_session": store, "dispatch": seams}
+    _throttle_once(targets.get(throttled, conversations), throttled)
+    executor = ClaimedRunExecutor(
+        _deps(
+            store,
+            conversation_store=conversations,
+            permission_store=permissions,
+            app_state=_deferred_starts_on(),
+        ),
+        launch_dispatch=lambda conv, task: seams.dispatch(conv, task),
+    )
+    await executor.fire(claimed.task, claimed.lease)
+
+    runs = {run.trigger_key: run for run in _runs(store, claimed.task)}
+    first = runs.pop(scheduled_trigger_key(claimed.task.next_run_at))
+    [deferred] = runs.values()
+    assert (first.status, first.error_code, deferred.status) == (
+        "failed",
+        "rate_limited",
+        "scheduled",
+    )
+    assert deferred.scheduled_at > first.finished_at
+    [ended] = [
+        r
+        for r in caplog.records
+        if getattr(r, "event_name", None) == "scheduled_run_startup_ended"
+    ]
+    assert ended.attributes["failure_stage"] == stage
+    # A session the throttled try created and never launched is gone before the retry.
+    if throttled in {"grant", "adopt_session"}:
+        assert conversations.deleted == conversations.ids != []
+    launched = conversations.ids[0] if throttled == "dispatch" else None
+    assert first.conversation_id == (
+        _CONV_ID if throttled == "update_scheduled_run_label" else launched
+    )
+
+    retry = store.claim_pending_run(deferred, now=deferred.scheduled_at, lease_seconds=60)
+    assert retry is not None
+    lease = StartupLease(
+        store, retry[1], now=FakeClock(deferred.scheduled_at).now, lease_seconds=_LEASE_SECONDS
+    )
+    await executor.fire(store.get(claimed.task.id), lease)
+
+    ran = _runs(store, claimed.task)[0]
+    assert ran.trigger_key == deferred.trigger_key
+    assert ran.status == ("succeeded" if continues else "running")
+    # The prompt went in once, into the session the retry ran in.
+    assert prompted == [ran.conversation_id]
+
+
+@pytest.mark.parametrize("case", ["prompt_sent", "deferred_starts_off"])
+async def test_a_throttle_is_not_deferred_once_the_prompt_send_began_or_with_the_feature_off(
+    store, case
+) -> None:
+    claimed = _claim(store)
+    conversations = _ConversationStore()
+
+    async def dispatch(conv: Any, task: ScheduledTask) -> None:
+        progress = fire_mod._PROMPT_SEND_PROGRESS.get()
+        assert progress is not None
+        await progress.begin()
+        raise _Throttled("TEMPORARILY_UNAVAILABLE: Too many requests")
+
+    if case == "deferred_starts_off":
+        _throttle_once(conversations, "create_conversation")
+    executor = ClaimedRunExecutor(
+        _deps(
+            store,
+            conversation_store=conversations,
+            app_state=_deferred_starts_on() if case == "prompt_sent" else None,
+        ),
+        launch_dispatch=dispatch,
+    )
+    await executor.fire(claimed.task, claimed.lease)
+
+    # A runner that may have taken the prompt could run it twice.
+    [run] = _runs(store, claimed.task)
+    assert (run.status, run.error_code) == (
+        "failed",
+        "launch_failed" if case == "prompt_sent" else "session_create_failed",
+    )
+
+
+async def test_a_throttled_write_after_a_continued_prompt_went_in_is_not_deferred(store) -> None:
+    claimed = _claim(store, session_mode="continue", session_id=_CONV_ID)
+    conversations = _ConversationStore()
+    conversations.existing[_CONV_ID] = _FakeConversation(
+        id=_CONV_ID, agent_id=_AGENT_ID, host_id=_HOST_ID, workspace="/repo"
+    )
+
+    async def dispatch(conv: Any, task: ScheduledTask) -> None:
+        progress = fire_mod._PROMPT_SEND_PROGRESS.get()
+        assert progress is not None
+        await progress.begin()
+
+    # The write that records the delivered prompt as succeeded.
+    _throttle_once(store, "transition_starting_run")
+    executor = ClaimedRunExecutor(
+        _deps(store, conversation_store=conversations, app_state=_deferred_starts_on()),
+        launch_dispatch=dispatch,
+    )
+    with pytest.raises(_Throttled):
+        await executor.fire(claimed.task, claimed.lease)
+
+    # The prompt went in, so no deferred try may send it again; recovery settles the run.
+    [run] = _runs(store, claimed.task)
+    assert (run.status, run.prompt_dispatch) == ("starting", "started")
+
+
+async def test_a_throttled_failure_record_after_a_refused_wake_is_not_deferred(store) -> None:
+    claimed = _claim(store, session_mode="continue", session_id=_CONV_ID)
+    conversations = _ConversationStore()
+    conversations.existing[_CONV_ID] = _FakeConversation(
+        id=_CONV_ID, agent_id=_AGENT_ID, host_id=_HOST_ID, workspace="/repo"
+    )
+    tracker = ManagedLaunchTracker()
+    # The session's sandbox has just failed to start, so a retry's wake is refused too.
+    tracker.begin(_CONV_ID)
+    tracker.fail(_CONV_ID, "the sandbox never connected")
+
+    async def dispatch(conv: Any, task: ScheduledTask) -> None:
+        raise RuntimeError("no runner can be reached or woken")
+
+    # The write that records the refused wake as failed.
+    _throttle_once(store, "transition_starting_run")
+    executor = ClaimedRunExecutor(
+        _deps(
+            store,
+            conversation_store=conversations,
+            managed_launches=tracker,
+            app_state=_deferred_starts_on(),
+        ),
+        launch_dispatch=dispatch,
+    )
+    with pytest.raises(_Throttled):
+        await executor.fire(claimed.task, claimed.lease)
+
+    # The run already chose a failure no retry gets past; recovery settles it, with no try.
+    [run] = _runs(store, claimed.task)
+    assert run.status == "starting"
+
+
+async def test_an_uncertain_first_session_record_is_not_deferred(store) -> None:
+    claimed = _claim(store, session_mode="continue")
+    conversations = _ConversationStore()
+    reread = store.get
+    recorded: list[bool] = []
+
+    def adopt_session(*args: Any, **kwargs: Any) -> Any:
+        recorded.append(True)
+        raise _Throttled("TEMPORARILY_UNAVAILABLE: Too many requests")
+
+    def get(*args: Any, **kwargs: Any) -> Any:
+        # The re-read that would show whether the record landed fails too.
+        if recorded:
+            recorded.clear()
+            raise _Throttled("TEMPORARILY_UNAVAILABLE: Too many requests")
+        return reread(*args, **kwargs)
+
+    store.adopt_session = adopt_session
+    store.get = get
+    executor = ClaimedRunExecutor(
+        _deps(store, conversation_store=conversations, app_state=_deferred_starts_on()),
+        launch_dispatch=AsyncMock(),
+    )
+    await executor.fire(claimed.task, claimed.lease)
+
+    # The task may already hold the session, so it's kept and nothing runs it again.
+    [run] = _runs(store, claimed.task)
+    assert (run.status, run.error_code) == ("failed", "session_record_failed")
+    assert conversations.ids != [] and conversations.deleted == []
+
+
+# Where the failure hits once the launched runner has connected, and whether it defers.
+@pytest.mark.parametrize(
+    ("where", "deferred"),
+    [
+        ("client_lookup", True),
+        ("session_reread", True),
+        ("prompt_prepare", True),
+        ("not_a_throttle", False),
+    ],
+)
+async def test_a_throttle_after_the_runner_connects_stops_it_before_deferring(
+    store, monkeypatch: pytest.MonkeyPatch, where: str, deferred: bool
+) -> None:
+    """The deferred try launches its own runner, so the one that never got the prompt stops."""
+    import omnigent.server.routes._host_launch as host_launch
+    import omnigent.server.routes.sessions as sessions_routes
+
+    claimed = _claim(store)
+    conversations = _ConversationStore()
+    host = SimpleNamespace(launched=[], live=set(), prompted=[])
+    throttle = _Throttled("TEMPORARILY_UNAVAILABLE: Too many requests")
+
+    def resolve(**kwargs: Any) -> Any:
+        conv = kwargs["conversation_store"].get_conversation(kwargs["session_id"])
+        return SimpleNamespace(conv=conv, conn=SimpleNamespace(host_id=kwargs["host_id"]))
+
+    async def launch(conv: Any, *_: Any) -> Any:
+        runner_id = f"runner_{len(host.launched) + 1}"
+        host.launched.append(runner_id)
+        host.live.add(runner_id)
+        return SimpleNamespace(error=None, runner_id=runner_id)
+
+    async def wait_for_runner(*_: Any, runner_id: str, **__: Any) -> Any:
+        if runner_id == "runner_1":
+            # Connected; resolving its client, or the session re-read after it, fails once.
+            if where == "client_lookup":
+                raise throttle
+            if where in ("session_reread", "not_a_throttle"):
+                _throttle_once(
+                    conversations,
+                    "get_conversation",
+                    throttle if where == "session_reread" else RuntimeError("read failed"),
+                )
+        return SimpleNamespace(runner_id=runner_id)
+
+    async def stop(session_id: str, host_id: str, runner_id: str, *_: Any, **__: Any) -> bool:
+        host.live.discard(runner_id)
+        return True
+
+    async def initialize(*_: Any, **__: Any) -> None:
+        return None
+
+    async def send(session_id: str, *_: Any, **__: Any) -> Any:
+        host.prompted.append(session_id)
+        return sessions_routes._SessionEventDispatchResult(item_id="item", pending_id=None)
+
+    monkeypatch.setattr(host_launch, "resolve_host_launch", resolve)
+    monkeypatch.setattr(sessions_routes, "_launch_runner_on_host", launch)
+    monkeypatch.setattr(sessions_routes, "_wait_for_runner_client", wait_for_runner)
+    monkeypatch.setattr(sessions_routes, "_stop_session_host_runner", stop)
+    monkeypatch.setattr(sessions_routes, "_ensure_runner_session_initialized", initialize)
+    monkeypatch.setattr(sessions_routes, "_dispatch_session_event_to_runner", send)
+    revisions: list[str] = []
+
+    async def revision(*_: Any, **__: Any) -> None:
+        # A pre-send step of the prompt send, before it marks the send as begun.
+        revisions.append(where)
+        if where == "prompt_prepare" and len(revisions) == 1:
+            raise throttle
+
+    monkeypatch.setattr(fire_mod, "_agent_revision", revision)
+    deps = replace(
+        _deps(store, conversation_store=conversations, app_state=_deferred_starts_on()),
+        host_registry=SimpleNamespace(get=lambda host_id: object()),
+    )
+    executor = ClaimedRunExecutor(
+        deps, launch_dispatch=fire_mod._make_connected_host_dispatch(deps)
+    )
+
+    await executor.fire(claimed.task, claimed.lease)
+
+    runs = {run.trigger_key: run for run in _runs(store, claimed.task)}
+    first = runs.pop(scheduled_trigger_key(claimed.task.next_run_at))
+    if not deferred:
+        # A failure that isn't deferred leaves its runner alone, as before.
+        assert (first.status, first.error_code, list(runs)) == ("failed", "launch_failed", [])
+        assert host.live == {"runner_1"} and host.prompted == []
+        return
+    [deferred_try] = runs.values()
+    assert (first.status, first.error_code, deferred_try.status) == (
+        "failed",
+        "rate_limited",
+        "scheduled",
+    )
+    assert host.launched == ["runner_1"] and host.live == set() and host.prompted == []
+
+    retry = store.claim_pending_run(deferred_try, now=deferred_try.scheduled_at, lease_seconds=60)
+    assert retry is not None
+    lease = StartupLease(
+        store,
+        retry[1],
+        now=FakeClock(deferred_try.scheduled_at).now,
+        lease_seconds=_LEASE_SECONDS,
+    )
+    await executor.fire(store.get(claimed.task.id), lease)
+
+    ran = {run.trigger_key: run for run in _runs(store, claimed.task)}[deferred_try.trigger_key]
+    assert ran.status == "running"
+    # Only the deferred try's runner is left, and only its session got the prompt, once.
+    assert host.launched == ["runner_1", "runner_2"] and host.live == {"runner_2"}
+    assert host.prompted == [ran.conversation_id]
+
+
+async def test_a_throttle_while_the_sandbox_relaunch_backs_off_is_not_deferred(store) -> None:
+    claimed = _claim(store, session_mode="continue", session_id=_CONV_ID)
+    conversations = _ConversationStore()
+    conversations.existing[_CONV_ID] = _FakeConversation(
+        id=_CONV_ID, agent_id=_AGENT_ID, host_id=_HOST_ID, workspace="/repo"
+    )
+    tracker = ManagedLaunchTracker()
+    tracker.begin(_CONV_ID)
+    tracker.fail(_CONV_ID, "the sandbox never connected")
+
+    async def dispatch(conv: Any, task: ScheduledTask) -> None:
+        raise _Throttled("TEMPORARILY_UNAVAILABLE: Too many requests")
+
+    executor = ClaimedRunExecutor(
+        _deps(
+            store,
+            conversation_store=conversations,
+            managed_launches=tracker,
+            app_state=_deferred_starts_on(),
+        ),
+        launch_dispatch=dispatch,
+    )
+    await executor.fire(claimed.task, claimed.lease)
+
+    # A retry's wake would be refused too, so the throttle isn't turned into a deferred try.
+    [run] = _runs(store, claimed.task)
+    assert (run.status, run.error_code) == ("failed", "launch_failed")
+
+
+@pytest.mark.parametrize("delete_fails", [False, True])
+@pytest.mark.parametrize(
+    ("throttled", "code"),
+    [
+        ("update_conversation", "session_create_failed"),
+        ("grant", "owner_grant_failed"),
+        ("adopt_session", "session_record_failed"),
+    ],
+)
+async def test_a_throttled_start_is_deferred_only_once_its_session_is_deleted(
+    store, throttled, code, delete_fails
+) -> None:
+    # A model override makes session creation update the session it just created.
+    claimed = _claim(store, session_mode="continue", model_override="gpt-test")
+    conversations = _ConversationStore()
+    permissions = FakePermissionStore()
+    target = {"grant": permissions, "adopt_session": store}.get(throttled, conversations)
+    _throttle_once(target, throttled)
+    if delete_fails:
+        # The delete that would discard the session the throttled try made fails too.
+        _throttle_once(conversations, "delete_conversation")
+    executor = ClaimedRunExecutor(
+        _deps(
+            store,
+            conversation_store=conversations,
+            permission_store=permissions,
+            app_state=_deferred_starts_on(),
+        ),
+        launch_dispatch=AsyncMock(),
+    )
+    await executor.fire(claimed.task, claimed.lease)
+
+    runs = [(run.status, run.error_code) for run in _runs(store, claimed.task)]
+    assert len(conversations.ids) == 1
+    if delete_fails:
+        # A deferred try would leave another session each time, so it fails as before.
+        assert runs == [("failed", code)] and conversations.deleted == []
+    else:
+        assert runs == [("scheduled", None), ("failed", "rate_limited")]
+        assert conversations.deleted == conversations.ids
+
+
+def _source_session(conversations: SqlAlchemyConversationStore) -> str:
+    """A session with one finished exchange, which an automation's runs copy."""
+    from omnigent.entities import MessageData, NewConversationItem
+
+    source = conversations.create_conversation(agent_id=_AGENT_ID, title="source")
+    exchange = [("user", "input_text", "summarize alerts"), ("assistant", "output_text", "done")]
+    conversations.append(
+        source.id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id="resp_1",
+                data=MessageData(
+                    role=role,
+                    content=[{"type": part, "text": text}],
+                    agent=None if role == "user" else "claude-native",
+                ),
+            )
+            for role, part, text in exchange
+        ],
+    )
+    return source.id
+
+
+class _SourceFileStore:
+    """Holds the source's one attachment; *throttled* makes the copy's file row fail."""
+
+    def __init__(self, *, throttled: bool) -> None:
+        self.throttled = throttled
+
+    def list(self, session_id: str, **kwargs: Any) -> SimpleNamespace:
+        stored = StoredFile(
+            id="f" * 32, created_at=1, filename="notes.txt", bytes=5, session_id=session_id
+        )
+        return SimpleNamespace(data=[stored], has_more=False, last_id=stored.id)
+
+    def create(self, **kwargs: Any) -> None:
+        if self.throttled:
+            raise _Throttled("TEMPORARILY_UNAVAILABLE: Too many requests")
+
+    def delete_all_for_session(self, session_id: str) -> list[str]:
+        return []
+
+
+@pytest.mark.parametrize("delete_fails", [False, True])
+@pytest.mark.parametrize("throttled", ["host_binding", "file_row"])
+async def test_a_throttled_source_copy_is_deferred_only_once_the_copy_is_deleted(
+    store, db_uri, tmp_path, throttled, delete_fails
+) -> None:
+    conversations = SqlAlchemyConversationStore(db_uri)
+    source_id = _source_session(conversations)
+    claimed = _claim(store, source_session_id=source_id)
+    if throttled == "host_binding":
+        _throttle_once(conversations, "set_host_id")
+    if delete_fails:
+        # The delete that would discard the throttled try's copy fails too.
+        _throttle_once(conversations, "delete_conversation")
+    executor = ClaimedRunExecutor(
+        _deps(
+            store,
+            conversation_store=conversations,
+            file_store=_SourceFileStore(throttled=throttled == "file_row"),
+            artifact_store=LocalArtifactStore(str(tmp_path / "artifacts")),
+            app_state=_deferred_starts_on(),
+        ),
+        launch_dispatch=AsyncMock(),
+    )
+    await executor.fire(claimed.task, claimed.lease)
+
+    runs = [(run.status, run.error_code) for run in _runs(store, claimed.task)]
+    copies = [c.id for c in conversations.list_conversations().data if c.id != source_id]
+    if delete_fails:
+        # A deferred try would leave another copy each time, so it fails as before.
+        assert runs == [("failed", "session_create_failed")] and len(copies) == 1
+    else:
+        assert runs == [("scheduled", None), ("failed", "rate_limited")] and copies == []
+
+
+async def test_a_throttle_after_a_new_session_was_kept_is_not_deferred(store) -> None:
+    claimed = _claim(store)
+    conversations = _ConversationStore()
+    # The write that attaches the run's new session to the run.
+    _throttle_once(store, "transition_starting_run")
+    executor = ClaimedRunExecutor(
+        _deps(store, conversation_store=conversations, app_state=_deferred_starts_on()),
+        launch_dispatch=AsyncMock(),
+    )
+    with pytest.raises(_Throttled):
+        await executor.fire(claimed.task, claimed.lease)
+
+    # A deferred try would make a second session; recovery settles this run instead.
+    [run] = _runs(store, claimed.task)
+    assert run.status == "starting" and len(conversations.ids) == 1
+
+
+def test_a_throttle_on_either_exception_link_is_found() -> None:
+    marked = _Throttled("TEMPORARILY_UNAVAILABLE: Too many requests")
+    wrapper = RuntimeError("launch step failed")
+    wrapper.__cause__ = ValueError("an unmarked cause")
+    wrapper.__context__ = marked
+    looped = RuntimeError("a cycle")
+    looped.__context__ = RuntimeError("its context")
+    looped.__context__.__context__ = looped
+    assert fire_mod._is_dependency_throttle(wrapper, None) is True
+    assert fire_mod._is_dependency_throttle(looped, None) is False
+
+
+class _ForeignThrottle(Exception):
+    """A client's throttle error that the deployment can't mark."""
+
+
+@pytest.mark.parametrize(
+    "mode", ["classified", "not_classified", "classifier_raises", "feature_off"]
+)
+async def test_a_deployment_classifies_throttles_its_clients_raise(store, mode) -> None:
+    from omnigent.server.feature_flags import resolve_feature_flags
+
+    claimed = _claim(store)
+    conversations = _ConversationStore()
+    wrapped = RuntimeError("could not create the session")
+    wrapped.__cause__ = _ForeignThrottle("UNAVAILABLE: Too many requests")
+    _throttle_once(conversations, "create_conversation", wrapped)
+    asked: list[BaseException] = []
+
+    def classify(exc: BaseException) -> bool:
+        asked.append(exc)
+        if mode == "classifier_raises":
+            raise RuntimeError("the classifier is broken")
+        return mode == "classified" and isinstance(exc, _ForeignThrottle)
+
+    app_state = _deferred_starts_on(dependency_throttle_classifier=classify)
+    if mode == "feature_off":
+        app_state.feature_flags = resolve_feature_flags({})
+    executor = ClaimedRunExecutor(
+        _deps(store, conversation_store=conversations, app_state=app_state),
+        launch_dispatch=AsyncMock(),
+    )
+    await executor.fire(claimed.task, claimed.lease)
+
+    runs = _runs(store, claimed.task)
+    assert [(run.status, run.error_code) for run in runs] == (
+        [("scheduled", None), ("failed", "rate_limited")]
+        if mode == "classified"
+        else [("failed", "session_create_failed")]
+    )
+    # With the feature off the classifier is never consulted.
+    assert (asked == []) == (mode == "feature_off")
 
 
 async def test_a_continued_fire_names_its_run_on_the_session_before_sending(store) -> None:
