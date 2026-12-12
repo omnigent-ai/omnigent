@@ -2,9 +2,10 @@
 // it up. Its host, agent and model start as New session's do.
 import { useEffect, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { HouseIcon, Loader2Icon } from "lucide-react";
+import { Loader2Icon } from "lucide-react";
 import { toast } from "sonner";
 
+import starfish from "@/assets/omnigent-starfish-icon.png";
 import { PageScroll } from "@/components/PageScroll";
 import { SessionStartFields, useSessionStart } from "@/components/sessionStart/SessionStartFields";
 import { Button } from "@/components/ui/button";
@@ -16,6 +17,7 @@ import {
   useMainSession,
 } from "@/hooks/useMainSession";
 import { useNavigate } from "@/lib/routing";
+import { MainSessionConversationPreview, MainSessionExplainers } from "@/pages/MainSessionIntro";
 
 /** Remembers what Main last started with, apart from other start forms. */
 const MAIN_SESSION_SCOPE = "main-session";
@@ -80,42 +82,56 @@ function MainSessionSetup({
   };
 
   return (
-    <div className="flex flex-col gap-5" data-testid="main-session-setup">
-      <div className="flex flex-col gap-1">
-        <h1 className="flex items-center gap-2 text-lg font-semibold">
-          <HouseIcon className="size-5" aria-hidden />
-          {MAIN_SESSION_TITLE}
-        </h1>
-        <p className="text-sm text-muted-foreground">
-          Your Main session is the one you come back to: ask it anything, and it hands longer work
-          to other sessions. You have one; archive it to start over.
-        </p>
+    <div className="flex flex-col gap-10" data-testid="main-session-setup">
+      <div className="grid items-start gap-8 lg:grid-cols-[minmax(0,1fr)_20rem]">
+        <div className="flex flex-col gap-5">
+          <div className="flex flex-col gap-2">
+            <span className="text-xs font-semibold tracking-wider text-muted-foreground uppercase">
+              Main session
+            </span>
+            <h1 className="flex items-center gap-2.5 text-3xl font-semibold tracking-tight">
+              Your coordinator
+              <img src={starfish} alt="" className="size-10 -translate-y-0.5 -rotate-6" />
+            </h1>
+            <p className="text-base text-muted-foreground">
+              For everything you’re working on: ask what’s going on, hand it new work, and check in
+              on your other sessions from one place.
+            </p>
+          </div>
+          <MainSessionConversationPreview />
+        </div>
+        <div className="flex flex-col gap-4 rounded-xl border border-border bg-card p-5">
+          <h2 className="text-sm font-semibold">Set up Main</h2>
+          {/* A started session keeps the choices it was made with. */}
+          <fieldset disabled={starting || created !== null} className="flex min-w-0 flex-col gap-4">
+            <SessionStartFields
+              start={start}
+              componentIdPrefix="main_session.setup"
+              testIdPrefix="main-session"
+              agentUnavailableText="The agent Main last started with is no longer available. Choose another agent."
+            />
+          </fieldset>
+          {error !== null && (
+            <p className="text-sm text-destructive" role="alert" data-testid="main-session-error">
+              {error}
+            </p>
+          )}
+          <Button
+            type="button"
+            onClick={() => void startMain()}
+            disabled={starting || (created === null && !start.ready)}
+            data-testid="main-session-start"
+            className="w-full bg-brand-accent text-white hover:bg-brand-accent/90"
+          >
+            {starting && <Loader2Icon className="size-4 animate-spin" aria-hidden />}
+            {created === null ? "Start Main" : "Try again"}
+          </Button>
+          <p className="text-xs text-muted-foreground">
+            You have one Main session. Archive it any time to start over.
+          </p>
+        </div>
       </div>
-      {/* A started session keeps the choices it was made with. */}
-      <fieldset disabled={starting || created !== null} className="flex min-w-0 flex-col gap-5">
-        <SessionStartFields
-          start={start}
-          componentIdPrefix="main_session.setup"
-          testIdPrefix="main-session"
-          agentUnavailableText="The agent Main last started with is no longer available. Choose another agent."
-        />
-      </fieldset>
-      {error !== null && (
-        <p className="text-sm text-destructive" role="alert" data-testid="main-session-error">
-          {error}
-        </p>
-      )}
-      <div className="flex justify-end">
-        <Button
-          type="button"
-          onClick={() => void startMain()}
-          disabled={starting || (created === null && !start.ready)}
-          data-testid="main-session-start"
-        >
-          {starting && <Loader2Icon className="size-4 animate-spin" aria-hidden />}
-          {created === null ? "Start" : "Try again"}
-        </Button>
-      </div>
+      <MainSessionExplainers />
     </div>
   );
 }
@@ -160,8 +176,8 @@ export function MainSessionPage() {
     content = <MainSessionSetup created={created} setCreated={setCreated} />;
   }
   return (
-    <PageScroll>
-      <div className="mx-auto w-full max-w-2xl px-4 py-8">{content}</div>
+    <PageScroll maxWidthClassName="max-w-5xl">
+      <div className="w-full px-4 py-8">{content}</div>
     </PageScroll>
   );
 }
