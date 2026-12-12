@@ -52,7 +52,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import type { ReactNode } from "react";
 
-import { authenticatedFetch } from "@/lib/identity";
+import { authenticatedFetch, getCurrentUserId } from "@/lib/identity";
 import { authorizeRegistryService, registryRequest } from "@/lib/mcpRegistry";
 import { readLastMcpServices, writeLastMcpServices } from "@/lib/mcpPreferences";
 
@@ -2094,6 +2094,10 @@ describe("NewChatLandingScreen create flow", () => {
   it.each(["original task", "corrected task", ""])(
     "returns only the canceled draft after creation fails: %j",
     async (corrected) => {
+      vi.mocked(getCurrentUserId).mockReturnValue("alice");
+      onTestFinished(() => {
+        vi.mocked(getCurrentUserId).mockReset();
+      });
       const tempConvId = "temp:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
       let resolveCreate!: (response: Response) => void;
       vi.mocked(authenticatedFetch).mockReturnValueOnce(
@@ -2131,12 +2135,12 @@ describe("NewChatLandingScreen create flow", () => {
       expect(screen.getByTestId("new-chat-landing-input")).toHaveValue(corrected);
       expect(hydrateLocalConversationMock).not.toHaveBeenCalled();
 
-      // Editing the recovered draft and reloading never brings the link's text back.
+      // A reload keeps the edited draft and never brings the link's text back.
       typeMessage(`${corrected} edited`);
       cleanup();
       resetLandingDraft();
       renderLanding();
-      expect(screen.getByTestId("new-chat-landing-input")).toHaveValue("");
+      expect(screen.getByTestId("new-chat-landing-input")).toHaveValue(`${corrected} edited`);
     },
   );
 

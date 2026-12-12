@@ -479,6 +479,9 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   Send now interrupts the turn and compacts. During compaction, queued messages
   wait in the web queue; immediate sends are retained by the Pi integration.
 - `draft-persistence`: unsent text survives arriving messages and prompts.
+  New session's text and "@"-tags also survive a reload of the same tab or
+  window for the same signed-in user, such as the desktop app's automatic
+  refresh; attachments and picker choices do not.
 - `prompt-history`: Up starts history recall only from empty text in an existing
   session. Up/Down at the text boundaries browse recalled messages; editing one
   returns to normal caret navigation. Whitespace and queued messages recalled
@@ -714,6 +717,10 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   deployment stays under its mount path. Browser proof:
   `tests/browser_ui/chat/test_prompt_url.py`; router and draft edge cases:
   `web/src/shell/NewChatDialog.test.tsx` (`prompt URL handoff`).
+- Type a prompt in New session, inside a project or not, and reload without
+  sending. The text and its "@"-tags come back. Browser proof:
+  `tests/browser_ui/chat/test_prompt_url.py::test_unsent_new_session_prompt_survives_page_reload`;
+  reload edge cases: `web/src/shell/NewChatDialog.linkedPrompt.test.tsx`.
 - From the Inbox, expand an Omni Advisor suggestion and click one of its action
   buttons. The New Chat composer opens with the action's prompt as an editable
   draft, through the same one-time handoff token; nothing is sent until Send.
