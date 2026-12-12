@@ -691,7 +691,7 @@ export interface SlackLink {
   created_manager_task_id?: string | null;
   desired_state?: "active" | "paused";
   manager_operation_pending?: boolean;
-  manager_state?: "active" | "paused" | "needs_repair" | "lead_not_started";
+  manager_state?: "active" | "paused" | "starting" | "needs_repair" | "lead_not_started";
   manager_reason?: string;
   id: string;
   channel_id: string;

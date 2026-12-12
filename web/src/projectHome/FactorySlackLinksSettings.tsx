@@ -165,6 +165,7 @@ function EnabledSlackLinksSettings({ projectId }: { projectId: string }) {
   const stateLabels = {
     active: "Active",
     paused: "Paused",
+    starting: "Starting",
     needs_repair: "Needs repair",
     lead_not_started: "Lead not started",
   };
