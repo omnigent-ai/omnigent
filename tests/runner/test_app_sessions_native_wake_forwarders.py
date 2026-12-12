@@ -491,6 +491,13 @@ def _register_parent_forwarder(bridge_dir: Path, child_work: str | None) -> Any:
         state.pending_child_threads["thread_child"] = "thread_codex"
     elif child_work == "child_waiting":
         state.child_turn_status_by_thread["thread_child"] = "waiting"
+    elif child_work == "child_queued":
+        # A mapped child whose turn/started still waits in its delivery lane: the
+        # stream exists, but the forwarder hasn't applied the new turn yet.
+        state.subagents_by_thread["thread_child"] = "conv_child"
+        state.child_stream(httpx.AsyncClient(), "thread_child", "conv_child")
+    elif child_work == "child_idle":
+        state.subagents_by_thread["thread_child"] = "conv_child"
     client = object()
     side_chat.register_side_chat_forwarder(
         bridge_dir,
@@ -510,10 +517,13 @@ def _register_parent_forwarder(bridge_dir: Path, child_work: str | None) -> Any:
         (True, "pending_shell", False),
         (True, "active_shell", False),
         (True, "no-state", False),
-        # An idle parent with a working side chat or sub-agent on its app-server.
+        # An idle parent with a side chat or sub-agent on its app-server, working or not:
+        # child turns can lag the forwarder, so any known child keeps codex's shutdown.
         (True, "child_turn", False),
         (True, "child_pending", False),
         (True, "child_waiting", False),
+        (True, "child_queued", False),
+        (True, "child_idle", False),
         # Without its live forwarder, child work is unknown.
         (True, "no-forwarder", False),
         (False, None, False),

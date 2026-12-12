@@ -100,17 +100,14 @@ def register_side_chat_forwarder(
     )
 
 
-_IN_FLIGHT_CHILD_STATUSES = frozenset({"running", "waiting"})
-
-
 def child_work_may_be_in_flight(bridge_dir: Path) -> bool:
     """
-    Whether a child thread on this parent's app-server may still be working.
+    Whether the parent's app-server may be running a child thread's work.
 
-    Side chats and sub-agents run on the parent's app-server, and their turns never
-    touch the parent's bridge state. Unknown counts as working: no live forwarder,
-    a child announced but not yet mapped, an open child turn, or a child whose
-    latest status is running or waiting.
+    Side chats and sub-agents run on the parent's app-server, their turns never touch
+    the parent's bridge state, and their turn notifications can wait in a queue before
+    the forwarder applies them. So any child thread the live forwarder knows of counts,
+    mapped, pending or streaming, and so does a missing forwarder.
 
     :param bridge_dir: The parent session's native Codex bridge directory.
     """
@@ -118,13 +115,11 @@ def child_work_may_be_in_flight(bridge_dir: Path) -> bool:
     if active is None:
         return True
     state = active.state
-    return (
-        bool(state.pending_child_threads)
-        or any(stream.active_turn_id is not None for stream in state.child_streams.values())
-        or any(
-            status in _IN_FLIGHT_CHILD_STATUSES
-            for status in state.child_turn_status_by_thread.values()
-        )
+    return bool(
+        state.subagents_by_thread
+        or state.pending_child_threads
+        or state.child_streams
+        or state.child_turn_status_by_thread
     )
 
 
