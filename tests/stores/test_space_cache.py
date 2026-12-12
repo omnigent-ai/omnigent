@@ -563,3 +563,24 @@ def test_a_submission_failure_settles_every_caller_and_runs_the_submitted_ones()
     assert all(slot.done.is_set() for slot in slots)
     assert slots[0].result == 1
     assert isinstance(slots[1].error, RuntimeError) and isinstance(slots[2].error, RuntimeError)
+
+
+def test_a_batched_write_runs_under_its_callers_deadline() -> None:
+    from omnigent.stores.space_store.deadline import (
+        WriteDeadlineExceeded,
+        check_write_fence,
+        write_fence,
+    )
+    from omnigent.stores.space_store.group_commit import _Slot
+
+    commit = GroupCommit(workers=2)
+    # Both callers are queued in a batch from a thread with no fence: the pool runs them, and the
+    # fence each was created under must still apply to its own write.
+    with write_fence(-1.0):
+        expired = _Slot(check_write_fence)
+    open_slot = _Slot(lambda: "written")
+
+    commit._execute([expired, open_slot])
+
+    assert isinstance(expired.error, WriteDeadlineExceeded)
+    assert open_slot.result == "written"

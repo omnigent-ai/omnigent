@@ -11,6 +11,7 @@ next flush takes.
 
 from __future__ import annotations
 
+import contextvars
 import threading
 import time
 from collections.abc import Callable
@@ -29,10 +30,13 @@ DEFAULT_WORKERS = 8
 class _Slot:
     """One caller's operation and its outcome."""
 
-    __slots__ = ("done", "error", "operation", "result")
+    __slots__ = ("context", "done", "error", "operation", "result")
 
     def __init__(self, operation: Callable[[], Any]) -> None:
         self.operation = operation
+        # The caller's context (its write deadline and ownership fence), captured here, where the
+        # caller is; a pool thread would otherwise run the operation without it.
+        self.context = contextvars.copy_context()
         self.result: Any = None
         self.error: Exception | None = None
         self.done = threading.Event()
@@ -118,7 +122,7 @@ class GroupCommit:
 
 def _run_slot(slot: _Slot) -> None:
     try:
-        slot.result = slot.operation()
+        slot.result = slot.context.run(slot.operation)
     except Exception as error:  # noqa: BLE001 - any failure belongs to this caller alone
         slot.error = error
     finally:
