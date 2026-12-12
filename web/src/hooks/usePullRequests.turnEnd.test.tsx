@@ -5,6 +5,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, render, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type * as CapabilitiesModule from "@/lib/capabilities";
+import type * as GitHubPollFocusModule from "@/lib/githubPollFocus";
 
 vi.mock("@/hooks/RunnerHealthProvider", () => ({
   useSessionRunnerOnline: vi.fn(),
@@ -13,6 +14,11 @@ vi.mock("@/hooks/RunnerHealthProvider", () => ({
 vi.mock("@/store/chatStore", () => ({
   useChatStore: vi.fn(),
 }));
+// The window-focus pause, on the faked clock (the page's own reads the real one).
+vi.mock("@/lib/githubPollFocus", async (importOriginal) => {
+  const actual = await importOriginal<typeof GitHubPollFocusModule>();
+  return { ...actual, githubPollFocus: actual.createGitHubPollFocus({ now: () => Date.now() }) };
+});
 // The `github_read_budget` flag, off here unless a test turns it on, as with an older server.
 const budget = vi.hoisted(() => ({ on: false }));
 vi.mock("@/lib/capabilities", async (importOriginal) => ({
@@ -21,6 +27,7 @@ vi.mock("@/lib/capabilities", async (importOriginal) => ({
 }));
 
 import { useSessionHostOnline, useSessionRunnerOnline } from "@/hooks/RunnerHealthProvider";
+import { githubPollFocus, UNFOCUSED_POLL_PAUSE_MS } from "@/lib/githubPollFocus";
 import { useChatStore } from "@/store/chatStore";
 import {
   usePullRequestInfo,
@@ -80,6 +87,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   budget.on = false;
+  githubPollFocus.resetForTests();
   vi.useRealTimers();
   vi.unstubAllGlobals();
   vi.resetAllMocks();
@@ -288,4 +296,30 @@ describe("the open PR's poll with the read budget", () => {
     // Off: every 10 s, as before. On: every 30 s.
     expect(fetchMock).toHaveBeenCalledTimes(reads);
   });
+
+  it.each([
+    [false, 18],
+    [true, 0],
+  ])(
+    "with the flag %s, an open PR in a window unfocused past 2 min reads %i times in 3 min",
+    async (on, reads) => {
+      vi.useFakeTimers();
+      budget.on = on;
+      vi.spyOn(document, "hasFocus").mockReturnValue(false);
+      stubChatStore("conv_live", "idle");
+      fetchMock.mockResolvedValue(pullRequestInfoResponse({ tracking_available: true }));
+      const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      render(
+        <QueryClientProvider client={client}>
+          <Probe id="conv_live" poll />
+        </QueryClientProvider>,
+      );
+      // Past the pause, and the read it had already scheduled, polls stop.
+      await act(() => vi.advanceTimersByTimeAsync(UNFOCUSED_POLL_PAUSE_MS + 60_000));
+      fetchMock.mockClear();
+      await act(() => vi.advanceTimersByTimeAsync(3 * 60_000));
+
+      expect(fetchMock).toHaveBeenCalledTimes(reads);
+    },
+  );
 });

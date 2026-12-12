@@ -1,0 +1,115 @@
+// With `github_read_budget` on, the open PR's own poll in a session that tracks its PRs reads
+// every 30 s rather than 10 s, and slows further while nobody uses the window.
+
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act, cleanup, renderHook } from "@testing-library/react";
+import { createElement, type ReactNode } from "react";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import type * as CapabilitiesModule from "@/lib/capabilities";
+
+vi.mock("@/hooks/RunnerHealthProvider", () => ({
+  useSessionRunnerOnline: () => true,
+  useSessionHostOnline: () => true,
+}));
+vi.mock("@/store/chatStore", () => ({
+  useChatStore: (selector: unknown) =>
+    typeof selector === "function"
+      ? (selector as (state: { conversationId: null; sessionStatus: "idle" }) => unknown)({
+          conversationId: null,
+          sessionStatus: "idle",
+        })
+      : undefined,
+}));
+// The `github_read_budget` flag, read at each use.
+const budget = vi.hoisted(() => ({ on: true }));
+vi.mock("@/lib/capabilities", async (importOriginal) => ({
+  ...(await importOriginal<typeof CapabilitiesModule>()),
+  githubReadBudgetEnabled: () => budget.on,
+}));
+vi.mock("@/lib/pullRequestRpc", async (importOriginal) =>
+  (await import("@/test/pullRequestRpcOverRest")).pullRequestRpcOverRest(await importOriginal()),
+);
+
+import { IDLE_POLL_AFTER_MS, IDLE_POLL_FACTOR } from "@/lib/githubPollIdle";
+import { resetHostTransportRecovery } from "@/lib/hostTransportRecovery";
+import { usePullRequestInfo } from "./usePullRequests";
+
+const PR = "https://github.com/acme/app/pull/7";
+
+beforeEach(() => {
+  // A focused window, so only idle pacing applies (jsdom's window is never focused).
+  vi.spyOn(document, "hasFocus").mockReturnValue(true);
+});
+
+afterEach(() => {
+  cleanup();
+  budget.on = true;
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+  resetHostTransportRecovery();
+});
+
+/** The open PR's poll for `ms`; returns the waits between its reads. */
+async function openPullRequestReadGaps(ms: number): Promise<number[]> {
+  vi.useFakeTimers();
+  const readsAt: number[] = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () => {
+      readsAt.push(Date.now());
+      return new Response(
+        JSON.stringify({
+          object: "session.github.info",
+          available: true,
+          provider: "github",
+          gh_available: true,
+          authenticated: true,
+          tracking_available: true,
+          repo: { name_with_owner: "acme/app" },
+          selected_pr_url: PR,
+          pr: {
+            number: 7,
+            title: "Add offline PRs",
+            state: "OPEN",
+            url: PR,
+            is_draft: false,
+            author: "octocat",
+            base_ref: "main",
+            head_ref: "feature",
+            head_sha: "a1",
+            checks: { passing: 1, failing: 0, pending: 0, total: 1, runs: [] },
+          },
+        }),
+      );
+    }),
+  );
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const wrapper = ({ children }: { children: ReactNode }) =>
+    createElement(QueryClientProvider, { client }, children);
+  renderHook(() => usePullRequestInfo("session", { poll: true, prUrl: PR }), { wrapper });
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(ms);
+  });
+  client.clear();
+  return readsAt.slice(1).map((at, index) => at - readsAt[index]!);
+}
+
+it.each([
+  [true, 30_000],
+  [false, 10_000],
+])("with the flag %s, the open PR reads every %i ms in a window in use", async (on, every) => {
+  budget.on = on;
+  const gaps = await openPullRequestReadGaps(IDLE_POLL_AFTER_MS - 1);
+  expect(gaps.length).toBeGreaterThan(0);
+  expect(new Set(gaps)).toEqual(new Set([every]));
+});
+
+it.each([
+  [true, 30_000 * IDLE_POLL_FACTOR],
+  [false, 10_000],
+])("with the flag %s, the open PR reads every %i ms in an idle window", async (on, every) => {
+  budget.on = on;
+  const gaps = await openPullRequestReadGaps(IDLE_POLL_AFTER_MS + 10 * 60_000);
+  expect(gaps.slice(-3)).toEqual([every, every, every]);
+});
