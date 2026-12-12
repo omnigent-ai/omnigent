@@ -553,6 +553,7 @@ async def test_delayed_native_input_refreshes_the_author_before_forwarding(
 
     from omnigent.server.routes import sessions as sessions_mod
     from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
+    from omnigent.server.routes.sessions import routes_events
     from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
     from tests.server.routes.test_factory_identity_sessions import HEADERS, _message
     from tests.server.test_factory_tools import SHA, _call, _with_tools, _work_as_reviewer
@@ -575,7 +576,7 @@ async def test_delayed_native_input_refreshes_the_author_before_forwarding(
     store.update_conversation(source_id, harness_override=harness)
     editor = "bob@example.com"
     owner = "alice@example.com"
-    store.set_labels(source_id, {"omnigent.startup": "ready", _TURN_ACTOR_LABEL: editor})
+    store.set_labels(source_id, {"omnigent.startup": "ready", _TURN_ACTOR_LABEL: owner})
     _stub_late_runner_bind(monkeypatch)
     runner = await sessions_mod._get_runner_client(source_id, None)
     original_post = type(runner).post
@@ -591,6 +592,15 @@ async def test_delayed_native_input_refreshes_the_author_before_forwarding(
         return await original_post(runner_client, path, **kwargs)
 
     monkeypatch.setattr(type(runner), "post", post)
+    queued = asyncio.Event()
+    original_wait_for_turn = routes_events._DispatchOrder.wait_for_turn
+
+    async def wait_for_turn(order, ticket):
+        if ticket > 0:
+            queued.set()
+        await original_wait_for_turn(order, ticket)
+
+    monkeypatch.setattr(routes_events._DispatchOrder, "wait_for_turn", wait_for_turn)
     delayed = asyncio.create_task(
         client.post(
             f"/v1/sessions/{source_id}/events",
@@ -600,18 +610,24 @@ async def test_delayed_native_input_refreshes_the_author_before_forwarding(
     )
     try:
         await asyncio.wait_for(initializing.wait(), 5)
-        intervening = await client.post(
-            f"/v1/sessions/{source_id}/events",
-            headers=HEADERS,
-            json=_message("Please include the test results"),
+        # The Owner's later input waits for the Editor's to be dispatched first.
+        intervening = asyncio.create_task(
+            client.post(
+                f"/v1/sessions/{source_id}/events",
+                headers=HEADERS,
+                json=_message("Please include the test results"),
+            )
         )
-        assert intervening.status_code == 202, intervening.text
-        assert store.get_labels(source_id, (_TURN_ACTOR_LABEL,)) == {_TURN_ACTOR_LABEL: owner}
+        await asyncio.wait_for(queued.wait(), 5)
+        assert not intervening.done()
     finally:
         resume.set()
         delivered = await asyncio.wait_for(delayed, 5)
     assert delivered.status_code == 202, delivered.text
-    assert forwarded_actors == [{_TURN_ACTOR_LABEL: owner}, {_TURN_ACTOR_LABEL: editor}]
+    intervening_response = await asyncio.wait_for(intervening, 5)
+    assert intervening_response.status_code == 202, intervening_response.text
+    # Each input is forwarded under its own author, in the order they arrived.
+    assert forwarded_actors == [{_TURN_ACTOR_LABEL: editor}, {_TURN_ACTOR_LABEL: owner}]
     failed, result = await _call(
         client,
         headers,

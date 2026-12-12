@@ -351,3 +351,145 @@ def test_messages_during_runner_tunnel_rate_limit_are_answered_without_relaunchi
             )
     finally:
         proxy.close()
+
+
+# Short enough that the messages wait inside the ordinary connect grace, so no
+# runner is relaunched and only the order the waiting messages resume in matters.
+_ORDER_LIMIT_S = 5.0
+_ORDER_TRIALS = 5
+_ORDER_LABELS = ("FIRST", "SECOND", "THIRD")
+
+
+def _post_messages_one_second_apart(
+    base_url: str, session_id: str, markers: dict[str, str]
+) -> dict[str, int | str]:
+    """POST one user message per label, 1 s apart, each on its own connection."""
+    statuses: dict[str, int | str] = {}
+
+    def post(label: str) -> None:
+        body = {
+            "type": "message",
+            "data": {
+                "role": "user",
+                "content": [{"type": "input_text", "text": f"Reply with {markers[label]}"}],
+            },
+        }
+        with httpx.Client(
+            base_url=base_url, timeout=200.0, headers={"Origin": OMNIGENT_INTERNAL_WS_ORIGIN}
+        ) as client:
+            try:
+                statuses[label] = client.post(
+                    f"/v1/sessions/{session_id}/events", json=body
+                ).status_code
+            except httpx.HTTPError as exc:
+                statuses[label] = repr(exc)
+
+    senders = [threading.Thread(target=post, args=(label,)) for label in markers]
+    for sender in senders:
+        sender.start()
+        time.sleep(1.0)
+    for sender in senders:
+        sender.join(timeout=150.0)
+    return statuses
+
+
+@pytest.mark.timeout(600)
+def test_messages_waiting_for_a_throttled_runner_are_stored_in_send_order(
+    live_server: str,
+    http_client: httpx.Client,
+    tmp_path: Path,
+    mock_llm_server_url: str,
+) -> None:
+    parsed = urlparse(live_server)
+    assert parsed.hostname is not None and parsed.port is not None
+    proxy = _RunnerTunnelLimiter(parsed.hostname, parsed.port)
+    trials: list[dict[str, object]] = []
+    try:
+        with isolated_host(
+            tmp_path / "host",
+            proxy.url,
+            env={"OPENAI_BASE_URL": f"{mock_llm_server_url}/v1", "OPENAI_API_KEY": "mock-key"},
+            ready=lambda host: host.wait_online(http_client, timeout=90),
+        ) as host:
+            agent_id = lookup_agent_id(
+                http_client, upload_agent(http_client, _write_agent(tmp_path))
+            )
+            (tmp_path / "workspace").mkdir()
+            created = http_client.post(
+                "/v1/sessions",
+                json={
+                    "agent_id": agent_id,
+                    "host_id": host.host_id,
+                    "workspace": str(tmp_path / "workspace"),
+                },
+                timeout=120.0,
+            )
+            created.raise_for_status()
+            session_id = created.json()["id"]
+            poll_until(
+                lambda: _runner_online(
+                    http_client, _session(http_client, session_id)["runner_id"]
+                ),
+                timeout_s=120,
+            )
+            warmup = f"SEND_ORDER_WARMUP_{uuid.uuid4().hex[:8].upper()}"
+            configure_mock_llm(mock_llm_server_url, [{"text": f"ACK {warmup}"}], match=warmup)
+            warmup_turn = poll_session_until_terminal(
+                http_client,
+                session_id=session_id,
+                response_id=send_user_message_to_session(
+                    http_client, session_id=session_id, content=f"Reply with {warmup}"
+                ),
+                timeout=120,
+            )
+            assert warmup_turn["status"] == "completed", warmup_turn
+
+            for trial in range(_ORDER_TRIALS):
+                run = uuid.uuid4().hex[:8].upper()
+                markers = {label: f"SEND_ORDER_{trial}_{label}_{run}" for label in _ORDER_LABELS}
+                for marker in markers.values():
+                    configure_mock_llm(
+                        mock_llm_server_url, [{"text": f"ACK {marker}"}], match=marker
+                    )
+                runner_id = _session(http_client, session_id)["runner_id"]
+                launches_before = _launches(host.log_path)
+                proxy.limit_runner_tunnels(_ORDER_LIMIT_S)
+                poll_until(
+                    lambda runner=runner_id: not _runner_online(http_client, runner),
+                    timeout_s=15,
+                )
+                statuses = _post_messages_one_second_apart(live_server, session_id, markers)
+                assert all(
+                    isinstance(statuses.get(label), int) and 200 <= statuses[label] < 300
+                    for label in _ORDER_LABELS
+                ), f"trial {trial}: a message was not accepted: {statuses}"
+                poll_until(
+                    lambda wanted=list(markers.values()): _answered(
+                        http_client, mock_llm_server_url, session_id, wanted
+                    ),
+                    timeout_s=120,
+                )
+                stored = [
+                    label
+                    for item in _session(http_client, session_id).get("items", [])
+                    if (item.get("data") or {}).get("role") == "user"
+                    for label, marker in markers.items()
+                    if marker in json.dumps(item)
+                ]
+                trials.append(
+                    {
+                        "trial": trial,
+                        "stored": stored,
+                        "relaunches": _launches(host.log_path) - launches_before,
+                    }
+                )
+            print(f"send-order trials: {json.dumps(trials)}")
+            assert proxy.throttled_upgrades > 0, "the runner never retried its tunnel"
+            out_of_order = [t for t in trials if t["stored"] != list(_ORDER_LABELS)]
+            assert not out_of_order, (
+                f"messages sent {' -> '.join(_ORDER_LABELS)} 1 s apart while the runner "
+                f"reconnected were stored out of order in {len(out_of_order)} of "
+                f"{_ORDER_TRIALS} trials: {json.dumps(trials)}"
+            )
+    finally:
+        proxy.close()
