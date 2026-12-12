@@ -17,11 +17,13 @@ import pytest
 
 from omnigent.harness_plugins import BackgroundTitleGeneratorSpec
 from omnigent.harnesses.codex_native.app_server import NativeCodexLaunch
+from omnigent.harnesses.pi_native.credentials import PiProviderConfig
 from omnigent.inner.codex_executor import _provider_codex_config_overrides
 from omnigent.runner import create_runner_app
 from omnigent.runner.background_titles import BackgroundTitleContext
 from omnigent.runner.background_titles import claude_native as claude_native_titles
 from omnigent.runner.background_titles import codex_native as codex_native_titles
+from omnigent.runner.background_titles import pi_native as pi_native_titles
 from omnigent.runner.background_titles import sdk as sdk_titles
 from omnigent.runner.background_titles import service as title_service
 from omnigent.runner.background_titles.service import (
@@ -1333,7 +1335,7 @@ async def test_background_title_skips_unsupported_harness_without_spawning(
 
     async def resolve_harness_config(**kwargs: Any) -> tuple[str, None]:
         del kwargs
-        return "pi", None
+        return "cursor", None
 
     monkeypatch.setattr(
         "omnigent.runner.app._resolve_harness_config",
@@ -1527,3 +1529,354 @@ async def test_background_title_timeout_releases_process(
     assert response.json()["error"] == "title_harness_timeout"
     [process_key] = process_manager.released
     assert uuid.UUID(process_key).hex == process_key
+
+
+@pytest.mark.asyncio
+async def test_background_title_uses_isolated_pi_sdk_process(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    harness_client = _FakeHarnessClient()
+    process_manager = _FakeProcessManager(harness_client)
+
+    async def resolve_harness_config(**kwargs: Any) -> tuple[str, dict[str, str]]:
+        assert kwargs["agent_id"] == "agent_pi"
+        assert kwargs["session_id"] == "conv_pi"
+        return "pi", {
+            "HARNESS_PI_MODEL": "databricks-claude-sonnet-4-6",
+            "HARNESS_PI_SKILLS_FILTER": json.dumps("all"),
+            "HARNESS_PI_CONTEXT_FILES": "true",
+            "HARNESS_PI_SYSTEM_PROMPT_MODE": "append",
+            "HARNESS_PI_AGENT_NAME": "custom-pi",
+            "HARNESS_PI_BUNDLE_DIR": "/tmp/bundle",
+        }
+
+    monkeypatch.setattr(
+        "omnigent.runner.app._resolve_harness_config",
+        resolve_harness_config,
+    )
+    app = create_runner_app(
+        process_manager=process_manager,  # type: ignore[arg-type]
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+
+    async with _runner_client(app) as client:
+        response = await client.post(
+            "/v1/sessions/conv_pi/background-title",
+            json={
+                "prompt": "please investigate the authentication timeout",
+                "agent_id": "agent_pi",
+            },
+        )
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "status": "generated",
+        "title": "Debug authentication timeout",
+    }
+    [(process_key, harness, env)] = process_manager.get_client_calls
+    assert uuid.UUID(process_key).hex == process_key
+    assert harness == "pi"
+    assert env is not None
+    assert env["HARNESS_PI_MODEL"] == "databricks-claude-sonnet-4-6"
+    assert env["HARNESS_PI_SKILLS_FILTER"] == json.dumps("none")
+    assert env["HARNESS_PI_CONTEXT_FILES"] == "false"
+    assert env["HARNESS_PI_SYSTEM_PROMPT_MODE"] == "replace"
+    assert "HARNESS_PI_AGENT_NAME" not in env
+    assert "HARNESS_PI_BUNDLE_DIR" not in env
+    assert process_manager.released == [process_key]
+    [(_url, body)] = harness_client.requests
+    assert body["tools"] == []
+    assert body["model"] == "session-title"
+    assert body["reasoning"] == {"effort": "low"}
+
+
+@pytest.mark.asyncio
+async def test_background_title_uses_native_pi_without_spawning_headless_harness(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    harness_client = _FakeHarnessClient()
+    process_manager = _FakeProcessManager(harness_client)
+    cli_calls: list[tuple[str, str | None]] = []
+
+    async def resolve_harness_config(**_kwargs: Any) -> tuple[str, None]:
+        return "pi-native", None
+
+    async def generate_pi_title(context: BackgroundTitleContext) -> str:
+        cli_calls.append((context.prompt, context.model_override))
+        return "Debug authentication timeout"
+
+    monkeypatch.setattr(
+        "omnigent.runner.app._resolve_harness_config",
+        resolve_harness_config,
+    )
+    monkeypatch.setattr(
+        "omnigent.runner.background_titles.pi_native.generate_background_title",
+        generate_pi_title,
+    )
+    app = create_runner_app(
+        process_manager=process_manager,  # type: ignore[arg-type]
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+
+    async with _runner_client(app) as client:
+        response = await client.post(
+            "/v1/sessions/conv_test/background-title",
+            json={
+                "prompt": "please investigate the authentication timeout",
+                "model_override": "omnigent/databricks-claude-haiku-5-5",
+            },
+        )
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "status": "generated",
+        "title": "Debug authentication timeout",
+    }
+    assert cli_calls == [
+        (
+            "please investigate the authentication timeout",
+            "omnigent/databricks-claude-haiku-5-5",
+        )
+    ]
+    assert process_manager.get_client_calls == []
+    assert process_manager.released == []
+    assert harness_client.requests == []
+
+
+@pytest.mark.asyncio
+async def test_pi_native_title_uses_isolated_tool_free_print_mode_with_managed_provider(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: dict[str, Any] = {}
+
+    class FakeProcess:
+        returncode = 0
+
+        async def communicate(self) -> tuple[bytes, bytes]:
+            agent_dir = Path(captured["kwargs"]["env"]["PI_CODING_AGENT_DIR"])
+            models_path = agent_dir / "models.json"
+            captured["agent_dir_mode"] = stat.S_IMODE(agent_dir.stat().st_mode)
+            captured["models_mode"] = stat.S_IMODE(models_path.stat().st_mode)
+            captured["models_json"] = json.loads(models_path.read_text(encoding="utf-8"))
+            captured["settings_exists"] = (agent_dir / "settings.json").exists()
+            return b"Debug authentication timeout\n", b""
+
+    async def create_subprocess_exec(command: str, *args: str, **kwargs: Any) -> FakeProcess:
+        captured.update(command=command, args=list(args), kwargs=kwargs)
+        return FakeProcess()
+
+    provider = PiProviderConfig(
+        provider_id="omnigent",
+        base_url="https://gateway.example.test/ai-gateway/anthropic",
+        api="anthropic-messages",
+        model="databricks-claude-haiku-5-5",
+        api_key="sk-sentinel-do-not-use",
+        auth_header=True,
+    )
+
+    monkeypatch.setenv("OMNIGENT_PI_ENV_UNSET", "ANTHROPIC_AUTH_TOKEN")
+    monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "should-be-scrubbed")
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", create_subprocess_exec)
+    monkeypatch.setattr(
+        "omnigent.harnesses.pi_native.main.resolve_pi_executable",
+        lambda: "/usr/local/bin/pi",
+    )
+    monkeypatch.setattr(
+        "omnigent.harnesses.pi_native.credentials.resolve_pi_native_provider",
+        lambda *, model=None, auth=None: provider,
+    )
+    monkeypatch.setattr(
+        "omnigent.inference_config.load_runtime_inference_config",
+        lambda *args, **kwargs: {},
+    )
+
+    title = await pi_native_titles.generate_background_title(
+        BackgroundTitleContext(
+            prompt="please investigate the authentication timeout",
+            harness="pi-native",
+            spawn_env={"OMNIGENT_CLIENT_SURFACE": "web"},
+            process_manager=None,
+            model_override="omnigent/databricks-claude-haiku-5-5",
+        )
+    )
+
+    assert title == "Debug authentication timeout"
+    assert captured["command"] == "/usr/local/bin/pi"
+    args = captured["args"]
+    for flag in (
+        "-p",
+        "--no-session",
+        "--no-tools",
+        "--no-extensions",
+        "--no-skills",
+        "--no-prompt-templates",
+        "--no-themes",
+        "--no-context-files",
+        "--no-mcp",
+        "--offline",
+    ):
+        assert flag in args
+    assert args[args.index("--thinking") + 1] == "low"
+    assert args[args.index("--provider") + 1] == "omnigent"
+    assert args[args.index("--model") + 1] == "databricks-claude-haiku-5-5"
+    assert args[args.index("--append-system-prompt") + 1] == ""
+    assert args[-2] == "--"
+    assert "<user_message>" in args[-1]
+    assert "please investigate the authentication timeout" in args[-1]
+    assert all("sk-sentinel-do-not-use" not in arg for arg in args)
+    assert "omnigent-pi-title-" in captured["kwargs"]["cwd"]
+    assert captured["kwargs"]["stdin"] is asyncio.subprocess.DEVNULL
+    assert "ANTHROPIC_AUTH_TOKEN" not in captured["kwargs"]["env"]
+    assert captured["agent_dir_mode"] == 0o700
+    assert captured["models_mode"] == 0o600
+    assert captured["settings_exists"] is False
+    assert "omnigent" in captured["models_json"]["providers"]
+
+
+@pytest.mark.asyncio
+async def test_pi_native_title_falls_back_to_own_login_and_prefers_title_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    resolved_models: list[str | None] = []
+    captured_args: list[str] = []
+
+    class FakeProcess:
+        returncode = 0
+
+        async def communicate(self) -> tuple[bytes, bytes]:
+            return b"Fix Safari Login Redirect\n", b""
+
+    def fake_resolve(*, model: str | None = None, auth: Any = None) -> None:
+        del auth
+        resolved_models.append(model)
+
+    async def create_subprocess_exec(command: str, *args: str, **kwargs: Any) -> FakeProcess:
+        del command, kwargs
+        captured_args.extend(args)
+        return FakeProcess()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", create_subprocess_exec)
+    monkeypatch.setattr(
+        "omnigent.harnesses.pi_native.main.resolve_pi_executable",
+        lambda: "pi",
+    )
+    monkeypatch.setattr(
+        "omnigent.harnesses.pi_native.credentials.resolve_pi_native_provider",
+        fake_resolve,
+    )
+    monkeypatch.setattr(
+        "omnigent.inference_config.load_runtime_inference_config",
+        lambda *args, **kwargs: {},
+    )
+
+    title = await pi_native_titles.generate_background_title(
+        BackgroundTitleContext(
+            prompt="fix the login redirect bug on safari",
+            harness="pi-native",
+            spawn_env={},
+            process_manager=None,
+            model_override="anthropic/claude-opus-4-6",
+            title_model="anthropic/claude-haiku-4-5",
+        )
+    )
+
+    assert title == "Fix Safari Login Redirect"
+    assert resolved_models == ["anthropic/claude-haiku-4-5"]
+    assert "--provider" not in captured_args
+    assert captured_args[captured_args.index("--model") + 1] == "anthropic/claude-haiku-4-5"
+
+
+@pytest.mark.asyncio
+async def test_pi_native_title_returns_none_on_missing_cli_or_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import click
+
+    monkeypatch.setattr(
+        "omnigent.harnesses.pi_native.main.resolve_pi_executable",
+        lambda: (_ for _ in ()).throw(click.ClickException("pi not found")),
+    )
+    assert await pi_native_titles.generate_background_title(_title_context("pi-native")) is None
+
+    class FailingProcess:
+        returncode = 1
+
+        async def communicate(self) -> tuple[bytes, bytes]:
+            return b"", b"model not found"
+
+    monkeypatch.setattr(
+        "omnigent.harnesses.pi_native.main.resolve_pi_executable",
+        lambda: "pi",
+    )
+    monkeypatch.setattr(
+        "omnigent.harnesses.pi_native.credentials.resolve_pi_native_provider",
+        lambda *, model=None, auth=None: None,
+    )
+    monkeypatch.setattr(
+        "omnigent.inference_config.load_runtime_inference_config",
+        lambda *args, **kwargs: {},
+    )
+    monkeypatch.setattr(
+        asyncio,
+        "create_subprocess_exec",
+        lambda *args, **kwargs: asyncio.sleep(0, result=FailingProcess()),
+    )
+
+    assert await pi_native_titles.generate_background_title(_title_context("pi-native")) is None
+
+
+@pytest.mark.asyncio
+async def test_pi_native_title_kills_process_when_cancelled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    communicate_started = asyncio.Event()
+    killed: list[Any] = []
+
+    class FakeProcess:
+        returncode: int | None = None
+        waited = False
+
+        async def communicate(self) -> tuple[bytes, bytes]:
+            communicate_started.set()
+            await asyncio.Event().wait()
+            raise AssertionError("unreachable")
+
+        async def wait(self) -> int:
+            self.waited = True
+            self.returncode = -9
+            return self.returncode
+
+    process = FakeProcess()
+
+    monkeypatch.setattr(
+        "omnigent.harnesses.pi_native.main.resolve_pi_executable",
+        lambda: "pi",
+    )
+    monkeypatch.setattr(
+        "omnigent.harnesses.pi_native.credentials.resolve_pi_native_provider",
+        lambda *, model=None, auth=None: None,
+    )
+    monkeypatch.setattr(
+        "omnigent.inference_config.load_runtime_inference_config",
+        lambda *args, **kwargs: {},
+    )
+    monkeypatch.setattr(
+        asyncio,
+        "create_subprocess_exec",
+        lambda *args, **kwargs: asyncio.sleep(0, result=process),
+    )
+    monkeypatch.setattr(
+        "omnigent.inner._proc.kill_tree",
+        lambda candidate: killed.append(candidate),
+    )
+
+    task = asyncio.create_task(
+        pi_native_titles.generate_background_title(_title_context("pi-native"))
+    )
+    await communicate_started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert killed == [process]
+    assert process.waited is True
