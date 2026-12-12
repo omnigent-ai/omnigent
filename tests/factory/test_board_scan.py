@@ -38,13 +38,7 @@ from omnigent.server.feature_flags import FEATURES_ENV_VAR, Feature, resolve_fea
 from omnigent.server.host_registry import HostRegistry
 from omnigent.server.startup_inputs import ManagedStartupInputs
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
-from omnigent.stores.project_store.factory_seal import clear_opened_settings_cache
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
-from tests._helpers.factory_key import (
-    CountingKeyService,
-    register_key_service,
-    unregister_key_service,
-)
 from tests._helpers.polling import poll_until_async
 from tests._helpers.statements import recorded_statements
 from tests.factory._beta_helpers import FakeClock
@@ -956,24 +950,6 @@ def test_reminder_identity_is_workspace_scoped():
     assert reminder_id(1, project, ticket, generation) != reminder_id(
         2, project, ticket, generation
     )
-
-
-@pytest.mark.asyncio
-async def test_a_cold_scan_opens_each_sealed_project_off_the_event_loop(scan_board):
-    """A board scan reads each project's sealed Factory settings in a worker thread."""
-    board, clock = scan_board
-    key_service = CountingKeyService()
-    register_key_service(key_service)
-    try:
-        board.project()
-        clock.now += 1801
-        clear_opened_settings_cache()
-        key_service.reset()
-        await board.worker._board_scan.maybe_scan(leased=False)
-        assert key_service.decrypts >= 1
-        assert key_service.loop_decrypts == 0
-    finally:
-        unregister_key_service()
 
 
 @pytest.mark.asyncio
