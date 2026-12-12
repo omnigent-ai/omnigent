@@ -18,6 +18,7 @@ from sqlalchemy import (
     ColumnElement,
     LargeBinary,
     Select,
+    Update,
     and_,
     asc,
     case,
@@ -217,6 +218,8 @@ _RECOVERY_LABEL_KEYS = tuple(
 _SESSION_TODOS_STATE_KEY = "_omnigent_native_plan_snapshot_v1"
 _RUNNER_BINDING_LIMIT = 200
 _RUNNER_HOST_LOOKUP_LIMIT = 10_000
+# Rows each runner-liveness write transaction may lock.
+_RUNNER_LIVENESS_CHUNK_SIZE = 500
 
 
 def _decode_session_state(
@@ -6491,19 +6494,15 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         Lives on ``omnigent_conversation_metadata``, so ``conversations.updated_at``
         (sidebar ordering) is untouched by construction. See the abstract method.
+        With bounded liveness writes on, each transaction clears at most one id chunk.
 
         :param runner_id: The disconnected runner's id.
         :param not_after: When given, skip a row whose stamp is newer —
             another replica already re-stamped it after the runner
             reconnected there.
         """
-        from sqlalchemy import update
 
-        def write(session: Session) -> None:
-            stmt = update(SqlConversationMetadata).where(
-                SqlConversationMetadata.workspace_id == current_workspace_id(),
-                SqlConversationMetadata.runner_id == runner_id,
-            )
+        def clearable(stmt: Update) -> Update:
             if not_after is not None:
                 stmt = stmt.where(
                     or_(
@@ -6511,9 +6510,74 @@ class SqlAlchemyConversationStore(ConversationStore):
                         SqlConversationMetadata.runner_last_seen <= not_after,
                     )
                 )
-            session.execute(stmt.values(runner_last_seen=None))
+            return stmt.values(runner_last_seen=None)
 
-        run_write_transaction(self._session_immediate, "clear_runner_liveness", write)
+        def clear_all(session: Session) -> None:
+            session.execute(clearable(self._runner_binding_update(runner_id)))
+
+        def clear_chunk(session: Session, after_id: str | None) -> str | None:
+            ids = self._runner_binding_id_chunk(session, runner_id, after_id)
+            if ids:
+                session.execute(clearable(self._runner_binding_update(runner_id, ids)))
+            return ids[-1] if len(ids) == _RUNNER_LIVENESS_CHUNK_SIZE else None
+
+        after_id: str | None = None
+        while self._bounded_runner_liveness_writes():
+            after_id = run_write_transaction(
+                self._session_immediate,
+                "clear_runner_liveness",
+                lambda session, after=after_id: clear_chunk(session, after),
+            )
+            if after_id is None:
+                return
+        # Off (or turned off between chunks): one statement clears every remaining row.
+        run_write_transaction(self._session_immediate, "clear_runner_liveness", clear_all)
+
+    def _bounded_runner_liveness_writes(self) -> bool:
+        """Read the bounded-liveness-writes gate at the point of use, failing closed."""
+        enabled = self.bounded_runner_liveness_writes_enabled
+        if enabled is None:
+            return False
+        try:
+            return bool(enabled())
+        except Exception:
+            _logger.warning("bounded runner liveness writes gate failed", exc_info=True)
+            return False
+
+    @staticmethod
+    def _runner_binding_id_chunk(
+        session: Session, runner_id: str, after_id: str | None
+    ) -> list[str]:
+        """Read the next keyset chunk of a runner's binding ids from the runner index."""
+        stmt = (
+            select(SqlConversationMetadata.id)
+            # MySQL may otherwise walk the primary key for ``id > :after`` and filter runners.
+            .with_hint(
+                SqlConversationMetadata,
+                "FORCE INDEX (ix_conversation_metadata_runner_id)",
+                dialect_name="mysql",
+            )
+            .where(
+                SqlConversationMetadata.workspace_id == current_workspace_id(),
+                SqlConversationMetadata.runner_id == runner_id,
+            )
+        )
+        if after_id is not None:
+            stmt = stmt.where(SqlConversationMetadata.id > after_id)
+        return list(
+            session.scalars(
+                stmt.order_by(SqlConversationMetadata.id).limit(_RUNNER_LIVENESS_CHUNK_SIZE)
+            )
+        )
+
+    @staticmethod
+    def _runner_binding_update(runner_id: str, ids: Sequence[str] | None = None) -> Update:
+        """Update the runner's bindings, or only *ids*; a row rebound meanwhile is skipped."""
+        stmt = update(SqlConversationMetadata).where(
+            SqlConversationMetadata.workspace_id == current_workspace_id(),
+            SqlConversationMetadata.runner_id == runner_id,
+        )
+        return stmt if ids is None else stmt.where(SqlConversationMetadata.id.in_(ids))
 
     def _clear_stuck_tool_call_labels(
         self, conversation_id: str, *, session: Session | None = None
@@ -7016,6 +7080,11 @@ class SqlAlchemyConversationStore(ConversationStore):
         return host_ids
 
     def touch_profile_runner_liveness(self, runner_id: str, now: int) -> None:
+        if self._bounded_runner_liveness_writes() and self._touch_profile_runner_liveness_chunked(
+            runner_id, now
+        ):
+            return
+
         def write(session: Session) -> None:
             ids = list(
                 session.scalars(
@@ -7045,6 +7114,42 @@ class SqlAlchemyConversationStore(ConversationStore):
                 )
 
         run_write_transaction(self._session_immediate, "admit_profile_runner", write)
+
+    def _touch_profile_runner_liveness_chunked(self, runner_id: str, now: int) -> bool:
+        """Stamp in id chunks; ``False`` when the gate turned off and the caller must finish.
+
+        Earlier chunks stay stamped if a later one fails; restamping is idempotent.
+        """
+        # Check the whole safety budget before stamping, so an overflowing runner stamps nothing.
+        chunks: list[list[str]] = []
+        with self._session("count_profile_runner_bindings") as session:
+            after_id: str | None = None
+            while True:
+                ids = self._runner_binding_id_chunk(session, runner_id, after_id)
+                if not ids:
+                    break
+                chunks.append(ids)
+                if sum(map(len, chunks)) > _RUNNER_HOST_LOOKUP_LIMIT:
+                    raise ValueError(
+                        "Runner host lookup exceeds the safety limit; launch a new runner"
+                    )
+                if len(ids) < _RUNNER_LIVENESS_CHUNK_SIZE:
+                    break
+                after_id = ids[-1]
+
+        # Stamping exact ids that are still bound keeps each write bounded; a concurrent
+        # rebind either commits first or sees the fresh stamp.
+        for ids in chunks:
+            if not self._bounded_runner_liveness_writes():
+                return False
+            run_write_transaction(
+                self._session_immediate,
+                "admit_profile_runner",
+                lambda session, chunk=ids: session.execute(
+                    self._runner_binding_update(runner_id, chunk).values(runner_last_seen=now)
+                ),
+            )
+        return True
 
     @staticmethod
     def _runner_binding_candidates(session: Session, runner_id: str | None) -> list[Any]:

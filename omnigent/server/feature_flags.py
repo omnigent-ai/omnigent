@@ -96,6 +96,7 @@ class Feature(StrEnum):
     HOST_SAVED_INPUT_SCAN = "host_saved_input_scan"
     SERVING_CAPACITY = "serving_capacity"
     SAVED_MESSAGE_DELIVERY = "saved_message_delivery"
+    BOUNDED_RUNNER_LIVENESS_WRITES = "bounded_runner_liveness_writes"
 
 
 class FeatureIntent(StrEnum):
@@ -148,6 +149,17 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         ),
         owner="server",
         review_by_release="0.32.0",
+        frontend_visible=False,
+        default_enabled=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.BOUNDED_RUNNER_LIVENESS_WRITES,
+        description=(
+            "Clear and stamp runner liveness in transactions of at most 500 sessions "
+            "instead of one statement over every session bound to the runner"
+        ),
+        owner="server",
+        review_by_release="0.33.0",
         frontend_visible=False,
         default_enabled=False,
     ),

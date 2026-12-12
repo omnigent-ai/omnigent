@@ -2693,6 +2693,14 @@ def create_app(
     trigger_poll_minutes = automation_trigger_poll_minutes(resolved_server_config)
     read_only_hosts = read_only_code_hosts(resolved_server_config)
     resolved_feature_flags = feature_flags or resolve_feature_flags()
+    if isinstance(conversation_store, ConversationStore):
+        # Read per call, so an embedder's live flag provider takes effect without a restart.
+        conversation_store.bounded_runner_liveness_writes_enabled = lambda: (
+            deployment_gate_enabled(
+                lambda: resolved_feature_flags.enabled(Feature.BOUNDED_RUNNER_LIVENESS_WRITES),
+                "bounded_runner_liveness_writes",
+            )
+        )
     if harness_install is None:
         app_harness_install: bool | Callable[[], bool] = resolved_feature_flags.enabled(
             Feature.HARNESS_INSTALL

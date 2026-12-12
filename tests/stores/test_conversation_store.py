@@ -4605,8 +4605,9 @@ def test_runner_host_lookup_is_bounded(
                 assert "TEMP B-TREE" not in plan, plan
 
 
+@pytest.mark.parametrize("bounded", [False, True])
 @pytest.mark.parametrize("row_count", [10_000, 10_001])
-def test_runner_host_lookup_fails_closed_at_safety_budget(conversation_store, row_count):
+def test_runner_host_lookup_fails_closed_at_safety_budget(conversation_store, row_count, bounded):
     from sqlalchemy import func, insert, select
 
     from omnigent.db.db_models import SqlConversationMetadata, current_workspace_id
@@ -4637,6 +4638,7 @@ def test_runner_host_lookup_fails_closed_at_safety_budget(conversation_store, ro
         if statement.lstrip().upper().startswith("UPDATE omnigent_conversation_metadata".upper()):
             writes.append(cursor.rowcount)
 
+    conversation_store.bounded_runner_liveness_writes_enabled = lambda: bounded
     event.listen(conversation_store._engine, "after_cursor_execute", capture)
     try:
         if row_count == 10_000:
@@ -4646,7 +4648,9 @@ def test_runner_host_lookup_fails_closed_at_safety_budget(conversation_store, ro
                 conversation_store.touch_profile_runner_liveness("runner-target", now=123)
     finally:
         event.remove(conversation_store._engine, "after_cursor_execute", capture)
-    assert writes == ([10_000] if row_count == 10_000 else [])
+    # Bounded admission writes at most one 500-row id chunk per transaction.
+    expected_writes = [500] * 20 if bounded else [10_000]
+    assert writes == (expected_writes if row_count == 10_000 else [])
     with conversation_store._session("check_bounded_admission_liveness") as session:
         stamped = session.scalar(
             select(func.count())
@@ -9401,6 +9405,225 @@ def test_clear_runner_liveness_without_not_after_still_clears_unconditionally(
 
     connectivity = conversation_store.get_session_connectivity([conv.id])
     assert connectivity[conv.id].runner_last_seen is None
+
+
+# Off is unchanged; on covers the exact chunk boundary and a short final chunk.
+@pytest.mark.parametrize(("row_count", "bounded"), [(1_201, False), (500, True), (1_201, True)])
+def test_clear_runner_liveness_is_chunked_with_identical_end_state(
+    conversation_store: SqlAlchemyConversationStore, row_count: int, bounded: bool
+) -> None:
+    """Bounded clears lock at most one id chunk per transaction; off keeps one statement."""
+    from sqlalchemy import insert, select
+
+    from omnigent.db.db_models import (
+        SqlConversationMetadata,
+        current_workspace_id,
+        workspace_scope,
+    )
+
+    def seed(runner_id: str, count: int, offset: int) -> None:
+        with conversation_store._session_immediate("seed_runner_liveness_rows") as session:
+            session.execute(
+                insert(SqlConversationMetadata),
+                [
+                    {
+                        "id": f"{offset + index:032x}",
+                        "runner_id": runner_id,
+                        # Every third row was re-stamped on another replica after the disconnect.
+                        "runner_last_seen": 2_000 if index % 3 == 0 else 1_000,
+                    }
+                    for index in range(count)
+                ],
+            )
+
+    seed("runner-target", row_count, offset=0)
+    seed("runner-other", 2, offset=row_count)
+    with workspace_scope(424242):
+        seed("runner-target", 2, offset=0)
+
+    queries: list[tuple[str, Any]] = []
+
+    def record(_conn, _cursor, statement, parameters, _context, _executemany):
+        queries.append((statement, parameters))
+
+    conversation_store.bounded_runner_liveness_writes_enabled = lambda: bounded
+    event.listen(conversation_store._engine, "before_cursor_execute", record)
+    writes, stop_counting = _update_rowcounts(conversation_store)
+    try:
+        conversation_store.clear_runner_liveness("runner-target", not_after=1_500)
+    finally:
+        stop_counting()
+        event.remove(conversation_store._engine, "before_cursor_execute", record)
+
+    newer = (row_count + 2) // 3
+    assert len(writes) == (-(-row_count // 500) if bounded else 1)
+    assert sum(writes) == row_count - newer
+    if bounded:
+        assert all(rows <= 500 for rows in writes)
+        assert not any(
+            statement.lstrip().upper().startswith("SELECT") and "FOR UPDATE" in statement.upper()
+            for statement, _ in queries
+        )
+    else:
+        assert not any(statement.lstrip().upper().startswith("SELECT") for statement, _ in queries)
+
+    def stamps() -> dict[str, int | None]:
+        with conversation_store._session("check_cleared_runner_liveness") as session:
+            return {
+                row.id: row.runner_last_seen
+                for row in session.execute(
+                    select(
+                        SqlConversationMetadata.id, SqlConversationMetadata.runner_last_seen
+                    ).where(SqlConversationMetadata.workspace_id == current_workspace_id())
+                )
+            }
+
+    cleared = stamps()
+    for index in range(row_count):
+        assert cleared[f"{index:032x}"] == (2_000 if index % 3 == 0 else None)
+    assert [cleared[f"{row_count + index:032x}"] for index in range(2)] == [2_000, 1_000]
+    with workspace_scope(424242):
+        assert stamps() == {f"{0:032x}": 2_000, f"{1:032x}": 1_000}
+
+    if conversation_store._engine.dialect.name == "sqlite":
+        with conversation_store._engine.connect() as connection:
+            for statement, parameters in queries:
+                if not statement.lstrip().upper().startswith(("SELECT", "UPDATE")):
+                    continue
+                plan = str(
+                    connection.exec_driver_sql("EXPLAIN QUERY PLAN " + statement, parameters).all()
+                )
+                assert "ix_conversation_metadata_runner_id" in plan, plan
+                assert "TEMP B-TREE" not in plan, plan
+
+
+def _seed_runner_bindings(
+    store: SqlAlchemyConversationStore, runner_id: str, ids: list[str], last_seen: int | None
+) -> None:
+    from sqlalchemy import insert
+
+    from omnigent.db.db_models import SqlConversationMetadata
+
+    with store._session_immediate("seed_runner_liveness_rows") as session:
+        session.execute(
+            insert(SqlConversationMetadata),
+            [
+                {"id": row_id, "runner_id": runner_id, "runner_last_seen": last_seen}
+                for row_id in ids
+            ],
+        )
+
+
+def _runner_stamps(store: SqlAlchemyConversationStore) -> dict[str, tuple[str | None, int | None]]:
+    from sqlalchemy import select
+
+    from omnigent.db.db_models import SqlConversationMetadata, current_workspace_id
+
+    with store._session("check_runner_liveness_stamps") as session:
+        return {
+            row.id: (row.runner_id, row.runner_last_seen)
+            for row in session.execute(
+                select(
+                    SqlConversationMetadata.id,
+                    SqlConversationMetadata.runner_id,
+                    SqlConversationMetadata.runner_last_seen,
+                ).where(SqlConversationMetadata.workspace_id == current_workspace_id())
+            )
+        }
+
+
+def _update_rowcounts(store: SqlAlchemyConversationStore) -> tuple[list[int], Callable[[], None]]:
+    writes: list[int] = []
+
+    def count_rows(_conn, cursor, statement, _params, _context, _executemany):
+        if statement.lstrip().upper().startswith("UPDATE OMNIGENT_CONVERSATION_METADATA"):
+            writes.append(cursor.rowcount)
+
+    event.listen(store._engine, "after_cursor_execute", count_rows)
+    return writes, lambda: event.remove(store._engine, "after_cursor_execute", count_rows)
+
+
+def test_clear_runner_liveness_turned_off_between_chunks_finishes_in_one_statement(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """Turning the gate off mid-clear stops chunking but still clears every binding."""
+    ids = [f"{index:032x}" for index in range(1_200)]
+    _seed_runner_bindings(conversation_store, "runner-target", ids, last_seen=1_000)
+    reads = iter([True, False])
+    conversation_store.bounded_runner_liveness_writes_enabled = lambda: next(reads)
+    writes, stop = _update_rowcounts(conversation_store)
+    try:
+        conversation_store.clear_runner_liveness("runner-target")
+    finally:
+        stop()
+    # The fallback is the unbounded statement, matching every binding of the runner.
+    assert writes == [500, 1_200]
+    assert {stamp for _, stamp in _runner_stamps(conversation_store).values()} == {None}
+
+
+def test_bounded_admission_stamps_only_preflight_ids_still_bound(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """Bindings added or moved between the budget check and stamping stay bounded and fenced."""
+    preflight_ids = [f"{2 * index:032x}" for index in range(1_000)]
+    _seed_runner_bindings(conversation_store, "runner-target", preflight_ids, last_seen=None)
+    late_ids = [f"{2 * index + 1:032x}" for index in range(1_000)]
+    moved_id = preflight_ids[700]
+    gate_reads = 0
+
+    def gate() -> bool:
+        # Read once before the budget check, then before each stamping transaction.
+        nonlocal gate_reads
+        gate_reads += 1
+        if gate_reads == 2:
+            _seed_runner_bindings(conversation_store, "runner-target", late_ids, last_seen=None)
+            with conversation_store._session_immediate("rebind_for_test") as session:
+                from sqlalchemy import update
+
+                from omnigent.db.db_models import SqlConversationMetadata, current_workspace_id
+
+                session.execute(
+                    update(SqlConversationMetadata)
+                    .where(
+                        SqlConversationMetadata.workspace_id == current_workspace_id(),
+                        SqlConversationMetadata.id == moved_id,
+                    )
+                    .values(runner_id="runner-replacement")
+                )
+        return True
+
+    conversation_store.bounded_runner_liveness_writes_enabled = gate
+    writes, stop = _update_rowcounts(conversation_store)
+    try:
+        conversation_store.touch_profile_runner_liveness("runner-target", now=123)
+    finally:
+        stop()
+
+    # The first write is this test's rebind; each stamp touches only its own preflight chunk.
+    assert writes == [1, 500, 499]
+    stamps = _runner_stamps(conversation_store)
+    assert all(stamps[row_id] == ("runner-target", None) for row_id in late_ids)
+    assert stamps[moved_id] == ("runner-replacement", None)
+    assert all(
+        stamps[row_id] == ("runner-target", 123) for row_id in preflight_ids if row_id != moved_id
+    )
+
+
+def test_bounded_admission_turned_off_between_chunks_stamps_every_binding(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """Turning the gate off mid-admission falls back to the single locked stamp."""
+    ids = [f"{index:032x}" for index in range(1_200)]
+    _seed_runner_bindings(conversation_store, "runner-target", ids, last_seen=None)
+    reads = iter([True, True, False])
+    conversation_store.bounded_runner_liveness_writes_enabled = lambda: next(reads)
+    writes, stop = _update_rowcounts(conversation_store)
+    try:
+        conversation_store.touch_profile_runner_liveness("runner-target", now=123)
+    finally:
+        stop()
+    assert writes == [500, 1_200]
+    assert {stamp for _, stamp in _runner_stamps(conversation_store).values()} == {123}
 
 
 def test_live_state_writes_via_chokepoint_land_in_scoped_workspace(

@@ -219,3 +219,29 @@ def test_profile_adoption_rechecks_binding_after_preflight(admission_app, monkey
     current = conversations.get_conversation(target.id)
     assert (current.host_id, current.runner_id) == (other_host_id, "ordinary-runner")
     assert catalog.get_session_snapshot(target.id) is None
+
+
+def test_app_wires_live_bounded_runner_liveness_gate(
+    runtime_init: None, db_uri: str, tmp_path: Path
+) -> None:
+    """The store reads the deployment's flag on each call, so a live provider toggles it."""
+    live = {Feature.BOUNDED_RUNNER_LIVENESS_WRITES: False}
+
+    class LiveFlags(FeatureFlags):
+        def enabled(self, feature: Feature) -> bool:
+            return live.get(feature, False)
+
+    artifacts = LocalArtifactStore(str(tmp_path / "artifacts"))
+    conversations = SqlAlchemyConversationStore(db_uri)
+    create_app(
+        feature_flags=LiveFlags(),
+        agent_store=SqlAlchemyAgentStore(db_uri),
+        file_store=SqlAlchemyFileStore(db_uri),
+        conversation_store=conversations,
+        artifact_store=artifacts,
+        agent_cache=AgentCache(artifact_store=artifacts, cache_dir=tmp_path / "cache"),
+    )
+    gate = conversations.bounded_runner_liveness_writes_enabled
+    assert gate is not None and gate() is False
+    live[Feature.BOUNDED_RUNNER_LIVENESS_WRITES] = True
+    assert gate() is True
