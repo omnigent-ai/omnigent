@@ -247,6 +247,8 @@ class FakeSystem:
         self.stop_fails: set[str] = set()
         # The daemon registry the host registered in; `host status` elsewhere can't see it.
         self.host_data_dir: str | None = None
+        # Hosts started by hand in other registries: data directory -> pid.
+        self.other_hosts: dict[str, int] = {}
         # Seconds a command takes on the clock; past its timeout it is killed instead.
         self.duration: Callable[[list[str]], float] | None = None
 
@@ -279,6 +281,17 @@ class FakeSystem:
                     "sessions": self.running_sessions,
                 }
             )
+        for data_dir, pid in self.other_hosts.items():
+            if env.get("OMNIGENT_DATA_DIR") == data_dir:
+                found.append(
+                    {
+                        "process": "online",
+                        "host_status": "online",
+                        "pid": pid,
+                        "server_url": self.config.server,
+                        "sessions": [],
+                    }
+                )
         if "--server" not in argv:
             # Another workspace's healthy host; only shown when status isn't scoped.
             found.append({"process": "online", "host_status": "online", "pid": 999})
@@ -683,15 +696,24 @@ def test_setup_refuses_a_host_unit_it_did_not_write_and_gives_the_manual_steps(
         assert all(argv[:3] == ["systemctl", "--user", "show"] for argv in system.commands)
 
 
-@pytest.mark.parametrize("case", ["no unit", "stopped dogfood unit", "status unavailable"])
+@pytest.mark.parametrize(
+    "case", ["no unit", "stopped dogfood unit", "status unavailable", "another registry"]
+)
 def test_setup_refuses_a_running_host_it_did_not_start(system, tmp_path, case) -> None:
-    dogfood_unit = case == "stopped dogfood unit"
+    dogfood_unit = case in {"stopped dogfood unit", "another registry"}
+    extra: dict[str, str] = {}
     if dogfood_unit:
-        # dogfood's own unit is installed but stopped; a host started by hand serves the server.
         install(system, tmp_path, "a")
+    if case == "another registry":
+        # dogfood's host runs in the default registry; one started by hand runs in the one
+        # this setup names, where `host enable --force` would replace it.
+        extra["OMNIGENT_DATA_DIR"] = str(tmp_path / "other-data")
+        system.other_hosts[extra["OMNIGENT_DATA_DIR"]] = 4242
+    else:
+        # A host started by hand serves the server; dogfood's own unit, if any, is stopped.
         system.service_pid = None
+        system.host_pid = 4242
     unit = system.unit.read_bytes() if dogfood_unit else None
-    system.host_pid = 4242
     system.commands.clear()
     expected = "pid 4242"
     if case == "status unavailable":
@@ -700,13 +722,13 @@ def test_setup_refuses_a_running_host_it_did_not_start(system, tmp_path, case) -
         expected = "couldn't check"
 
     with pytest.raises(dogfood.DogfoodError, match=expected):
-        install(system, tmp_path, "b")
+        install(system, tmp_path, "b", **extra)
 
     assert not system.ran("host", "enable")
-    assert not system.ran("restart")
+    assert not system.ran("restart") and not system.ran("stop")
     assert links(system.config) == (("a", None) if dogfood_unit else (None, None))
     assert (system.unit.read_bytes() if dogfood_unit else None) == unit
-    assert system.host_pid == 4242
+    assert 4242 in (system.host_pid, *system.other_hosts.values())
 
 
 def test_the_installed_copy_reinstalls_itself_without_error(tmp_path, monkeypatch) -> None:

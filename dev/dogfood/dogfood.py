@@ -293,6 +293,11 @@ def host_enable_environment(config: Config, environ: Mapping[str, str]) -> dict[
     return env
 
 
+def discovery(env: Mapping[str, str]) -> dict[str, str]:
+    """The variables that say where `host status` and `host enable` find hosts."""
+    return {name: env[name] for name in DISCOVERY_ENV_NAMES if name in env}
+
+
 def status_environment(config: Config, environ: Mapping[str, str]) -> dict[str, str]:
     """Look for the installed host where it registered, not where this caller would."""
     env = host_enable_environment(config, environ)
@@ -685,8 +690,12 @@ def host_status(
     release: Path | None = None,
     *,
     timeout: float = STATUS_TIMEOUT_S,
+    installed: bool = True,
 ) -> list[dict[str, object]]:
     """Return ``host status`` daemons serving this server's workspace (``[]`` for none).
+
+    :param installed: Look where the installed host registered; else where `host enable`
+        would register one now.
 
     Scoped with ``--server`` so another workspace's healthy host can't stand in for ours.
     ``host status --sessions`` makes several requests in a row, so the whole command gets
@@ -696,7 +705,7 @@ def host_status(
     args = ("host", "status", "--json", "--sessions", "--server", config.server)
     result = runner.run(
         omnigent_command(config, *args, release=release),
-        env=status_environment(config, environ),
+        env=(status_environment if installed else host_enable_environment)(config, environ),
         check=False,
         capture=True,
         timeout=timeout,
@@ -1220,16 +1229,28 @@ def refuse_foreign_daemon(
     """Stop before `host enable` would end another host's sessions for this server.
 
     A unit file isn't enough: the live host must be the dogfood service's own process.
+    It looks where the installed host registered and, if this setup names another data
+    or config directory, where `host enable --force` will look too.
     """
-    try:
-        daemons = host_status(config, runner, environ, release)
-    except StatusUnavailable as exc:
-        raise DogfoodError(
-            f"Setup couldn't check whether another host serves {config.server}: {exc}. "
-            "Run setup again once `omnigent host status` works."
-        ) from exc
-    pid = host_pid(daemons)
-    if pid is None or (existing_host(config, environ) and pid == service_main_pid(runner)):
+    contexts = [True]
+    if discovery(status_environment(config, environ)) != discovery(
+        host_enable_environment(config, environ)
+    ):
+        contexts.append(False)
+    for installed in contexts:
+        try:
+            daemons = host_status(config, runner, environ, release, installed=installed)
+        except StatusUnavailable as exc:
+            raise DogfoodError(
+                f"Setup couldn't check whether another host serves {config.server}: {exc}. "
+                "Run setup again once `omnigent host status` works."
+            ) from exc
+        pid = host_pid(daemons)
+        if pid is not None and not (
+            existing_host(config, environ) and pid == service_main_pid(runner)
+        ):
+            break
+    else:
         return
     raise DogfoodError(
         f"A host (pid {pid}) already serves {config.server}, and the dogfood service didn't "
