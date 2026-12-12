@@ -258,12 +258,11 @@ the store's cleanup, which reads the flag live, waits until the feature is
 on. Include `spaces` in `--features` for the apps that should serve them, as
 with `canvas` above.
 
-Known limitations of the interim store: removing a large record tree takes
-one Files API call per file (roughly 200 ms each) under its lock; a scope
-resurrected before its deletion finished draining still shows the old
-account's files until the drain reaches them; and a Postgres lock queue can
-stall readers behind a waiting writer on the same key for up to the 5 s
-lock wait.
+Known limitations of the interim store: cleanup of a deleted tree runs in
+bounded steps piggybacked on committed writes, so a large tree takes a while
+to disappear physically after it is already gone logically; each uncached
+store operation costs a Files API round trip (roughly 200 ms); and a writer
+can wait up to 5 s for a deletion's lock.
 
 ## Configuration reference
 

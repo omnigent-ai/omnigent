@@ -1,13 +1,4 @@
-"""DatabricksVolumeSpaceStore: the volume and coordination mechanics.
-
-The store's contract runs in ``test_space_store.py`` against this store too;
-these are the mechanics only it has: create-only uploads over the Files API
-(including the SDK's failing-logger collision), the deferred drain and its
-tombstone watermark, the tombstone a deleted user scope keeps, exclusive()
-timeouts and re-entrancy, one lock session per thread however deep the
-nesting, client-side sorting, races placed with the fake's call gates, and —
-when a real Postgres is reachable — the advisory locks themselves.
-"""
+"""DatabricksVolumeSpaceStore: volume and coordination mechanics."""
 
 from __future__ import annotations
 
@@ -148,16 +139,25 @@ def test_a_directory_in_the_way_matches_the_local_store() -> None:
 
 def test_listings_come_back_name_sorted() -> None:
     # The Files API lists files before directories, neither group by name.
-    store, _, _ = make_volume_space_store()
+    # The entries consumed per call equal the directory's physical entries:
+    # every provider entry is read to sort the answer, and the pointer
+    # probes are one per distinct entry name (not per historical deletion).
+    store, files, _ = make_volume_space_store(maintain=False)
     handle = store.space_files(store.create(ALICE, "Board").id)
     handle.mkdirs("data")
     handle.create_json("data/m.json", {})
     handle.create_json("data/a.json", {})
     handle.mkdirs("data/zdir")
     handle.create_json("data/b.json", {})
+    files.reset_calls()
     assert handle.list_paths("data") == ["a.json", "b.json", "m.json", "zdir"]
+    assert files.listed_entries == 4  # the physical entries, nothing hidden
+    files.reset_calls()
     page, more = handle.list_page("data", after="a.json", limit=2)
     assert page == ["b.json", "m.json"] and more
+    # A page reads the whole physical directory (the provider is unsorted),
+    # the same cost as list_paths; the pointer probes stay one per name.
+    assert files.listed_entries == 4
 
 
 # ── Races, placed with the fake's call gates ──────────────
@@ -322,6 +322,9 @@ def test_a_deleted_space_refuses_work_while_its_files_wait_to_drain() -> None:
 
 
 def test_a_delete_that_fails_keeps_the_space_and_drops_its_intent() -> None:
+    # A cleanup-note upload failure also fails the delete: the note is the
+    # durable intent the commit depends on, and without it the deleted files
+    # would be kept forever while the delete reported success.
     # The cleanup note (the intent) is recorded inside the lock, before the
     # metadata delete commits it; a Files API failure at the commit leaves the
     # space standing, and the drain drops the intent because the metadata
@@ -1166,11 +1169,33 @@ def test_a_concurrent_drain_keeps_an_in_flight_space_deletes_note() -> None:
     assert not [path for path in files.tree() if "/.trash/" in path]
 
 
+def test_an_accepted_pointer_leaf_path_never_poisons_an_ancestor() -> None:
+    # A logical path may name the pointer leaf's old spelling; the pointer
+    # file lives inside the reserved ``.p`` tree, so deleting such a path —
+    # or its ancestor, or the whole user scope — still works.
+    store, _, _ = make_volume_space_store(maintain=False)
+    handle = store.space_files(store.create(ALICE, "Board").id)
+    handle.mkdirs("a/@ptr")
+    handle.create_json("a/@ptr/x.json", {"n": 1})
+    handle.delete_tree("a/@ptr")
+    handle.delete_tree("a")
+    handle.mkdirs("a/@ptr")
+    assert handle.list_paths("a") == ["@ptr"]
+
+    user = store.user_files("other@example.com")
+    user.mkdirs("@ptr")
+    user.create_json("@ptr/x.json", {"n": 1})
+    user.delete_tree("@ptr")
+    store.delete_user_files("other@example.com")
+    user.mkdirs("shelf")
+    assert user.list_paths("shelf") == []
+
+
 def test_nested_deletes_then_recreation_keep_their_own_trees() -> None:
     # Deleting a child creates its pointer slot as a directory; the parent's
     # own pointer file sits beside it, so the ancestor's deletion still
     # commits, and each re-created directory lives in its own generation.
-    store, _, _ = make_volume_space_store(maintain=False)
+    store, files, _ = make_volume_space_store(maintain=False)
     handle = store.space_files(store.create(ALICE, "Board").id)
     handle.mkdirs("docs/x")
     handle.create_json("docs/x/a.json", {"n": 1})
@@ -1178,6 +1203,13 @@ def test_nested_deletes_then_recreation_keep_their_own_trees() -> None:
 
     handle.delete_tree("docs/x")
     assert handle.list_paths("docs") == ["other.json"]
+    # A read of the unchanged sibling after a delete in the scope downloads
+    # the file once: the optimistic result is reused when resolution picks
+    # the same physical path.
+    files.reset_calls()
+    assert handle.read_json("docs/other.json") == {"n": 2}
+    downloads = [call for call in files.calls if call.startswith("download:")]
+    assert len(downloads) == 1
     handle.delete_tree("docs")
     with pytest.raises(NotFound):
         handle.list_paths("docs")

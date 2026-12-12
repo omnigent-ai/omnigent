@@ -48,7 +48,7 @@ from tests.stores.fake_databricks_files import (
 )
 
 _POINTER_SEG = ".p"
-_POINTER_LEAF = "@ptr"
+_POINTER_LEAF = ".ptr"
 
 READ = SpacePermissions(read=True)
 DATA_EDIT = SpacePermissions(read=True, write_data=True)

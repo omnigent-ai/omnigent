@@ -205,8 +205,10 @@ _HEAD_FILE = "head.json"
 # The scope-root directory holding generation pointers, mirrored by logical path.
 _POINTER_TREE = ".p"
 # The pointer file inside a directory's slot of the mirror tree, so a
-# directory's pointer never collides with a child directory's slot.
-_POINTER_LEAF = "@ptr"
+# directory's pointer never collides with a child directory's slot. It lives
+# inside the reserved ``.p`` namespace, so an accepted logical path — which
+# cannot name it — can never poison a later ancestor's pointer slot.
+_POINTER_LEAF = ".ptr"
 # A live detached directory: <name>.g<generation>.
 _GEN_SUFFIX = re.compile(r"\.g[0-9]+$")
 
@@ -1132,18 +1134,17 @@ class DatabricksVolumeSpaceStore(SpaceStore):
     def _note_trash(self, plan: dict) -> None:
         """Record a note of a deletion's intent: its plan and doomed directory.
 
-        The note only describes cleanup of a deletion that is committing, so
-        a failure to record it costs the files, not any caller's answer. The
-        drain validates the plan under the deletion's own lock before it
-        removes anything (see :meth:`_drain_note`).
+        The note must persist before the deletion commits: cleanup discovers
+        its work only through notes, and nothing sweeps an orphaned doomed
+        tree. A note that fails to record therefore raises, the caller's
+        delete fails retryably, and the data stays visible until a retry
+        succeeds (see :meth:`_drain_note` for how the drain validates a
+        recorded plan before removing anything).
         """
-        try:
-            self._upload_create_only(
-                self._join(_TRASH_DIR, uuid.uuid4().hex),
-                json.dumps(plan).encode("utf-8"),
-            )
-        except Exception:  # noqa: BLE001 — the note only describes cleanup
-            _LOG.warning("A deleted directory's cleanup note could not be recorded", exc_info=True)
+        self._upload_create_only(
+            self._join(_TRASH_DIR, uuid.uuid4().hex),
+            json.dumps(plan).encode("utf-8"),
+        )
 
     def _drain_piggyback(self) -> None:
         """One small bounded drain step after a committed operation.
@@ -1417,7 +1418,7 @@ class _VolumeSpaceFiles(SpaceFiles):
         *,
         liveness: str | None = None,
         optimistic: Sequence[Callable[[], object]] = (),
-    ) -> tuple[dict[str, int | None], bool, list]:
+    ) -> tuple[dict[str, int | None], bool, list, bool]:
         """One wave: the pointer-tree sentinel, the scope's liveness, and the
         caller's optimistic calls against the logical path.
 
@@ -1425,12 +1426,14 @@ class _VolumeSpaceFiles(SpaceFiles):
         not exist, no deletion has ever advanced a pointer in the scope, so
         the logical path *is* the physical one — the optimistic results are
         valid and every pointer is absent, without probing each ancestor.
-        When it exists, the optimistic results are discarded (empty list) and
-        the caller falls back to a full resolution.
+        When it exists, the caller falls back to a full resolution, but the
+        optimistic results are still returned so it can reuse them when
+        resolution picks the same physical path.
 
-        :returns: ``(snapshot, alive, optimistic results)`` — the snapshot is
-            ``{}`` when no pointer tree exists, a full mapping when it does;
-            ``alive=False`` means the scope is deleted.
+        :returns: ``(snapshot, alive, optimistic results, fast)`` — the
+            snapshot is ``{}`` when no pointer tree exists, a full mapping
+            when it does; ``alive=False`` means the scope is deleted; *fast*
+            marks the optimistic results as valid as read.
         """
         calls: list[Callable[[], object]] = [
             lambda: self._store._directory_exists(self._pointer_root)
@@ -1443,16 +1446,16 @@ class _VolumeSpaceFiles(SpaceFiles):
         wave = self._store._together(calls)
         sentinel, live = wave[0], wave[1]
         if not live:
-            return {}, False, []
+            return {}, False, [], False
         if not sentinel:
-            return {}, True, wave[2:]
+            return {}, True, wave[2:], True
         paths: dict[str, str] = {}
         if self._user_key is not None:
             paths[""] = self._store._pointer_path(self._pointer_root, ())
         for target in targets:
             paths["/".join(target)] = self._store._pointer_path(self._pointer_root, target)
         snapshot, _ = self._store._probe_pointers(paths)
-        return snapshot, True, []
+        return snapshot, True, wave[2:], False
 
     def _resolve(
         self,
@@ -1475,7 +1478,7 @@ class _VolumeSpaceFiles(SpaceFiles):
         depth = len(chain) if include_self else max(0, len(chain) - 1)
         if snapshot is None:
             targets = [tuple(chain[: end + 1]) for end in range(depth)]
-            snapshot, live, _ = self._probe_scope(targets, liveness=self._alive_path())
+            snapshot, live, _, _ = self._probe_scope(targets, liveness=self._alive_path())
             if not live:
                 return None
         base = self._store._join(self._scope)
@@ -1562,9 +1565,12 @@ class _VolumeSpaceFiles(SpaceFiles):
         # linearizable without one (see the module docstring). The download
         # rides the probe wave optimistically against the logical path: with
         # no pointer tree in the scope the logical path is the physical one,
-        # so the common case costs one wave.
+        # so the common case costs one wave — and when a pointer tree exists
+        # but resolution still picks that same path (the common case after
+        # any unrelated delete in the scope), the optimistic result stands
+        # rather than downloading the file again.
         logical = f"{self._store._join(self._scope)}/{'/'.join(parts)}"
-        snapshot, alive, optimistic = self._probe_scope(
+        snapshot, alive, optimistic, fast = self._probe_scope(
             self._covering(parts, include_self=False),
             liveness=self._alive_path(),
             optimistic=[
@@ -1574,15 +1580,18 @@ class _VolumeSpaceFiles(SpaceFiles):
         )
         if not alive:
             raise NotFound("Space not found")
-        if optimistic:
+        if fast:
             raw, is_directory = optimistic
         else:
             resolved = self._resolve(parts, include_self=False, snapshot=snapshot)
             if resolved is None:
                 raise NotFound("Space not found")
             target = f"{resolved[0]}/{parts[-1]}"
-            raw = self._store._try_download(target)
-            is_directory = raw is None and self._store._directory_exists(target)
+            if target == logical:
+                raw, is_directory = optimistic  # resolution picked it already
+            else:
+                raw = self._store._try_download(target)
+                is_directory = raw is None and self._store._directory_exists(target)
         if raw is None and is_directory:
             raise CorruptData("Expected a space file, found a directory") from None
         if raw is None:
@@ -1612,8 +1621,9 @@ class _VolumeSpaceFiles(SpaceFiles):
         """
         logical = f"{self._store._join(self._scope)}/{'/'.join(parts)}"
         covering = self._covering(parts, include_self=True)
-        if snapshot is None:
-            snapshot, alive, optimistic = self._probe_scope(
+        fast = snapshot is None
+        if fast:
+            snapshot, alive, optimistic, fast = self._probe_scope(
                 covering,
                 liveness=self._alive_path(),
                 optimistic=[self._read_entries_at(logical)],
@@ -1623,9 +1633,10 @@ class _VolumeSpaceFiles(SpaceFiles):
             # its wave already proved the scope live and pointer-free or not.
             alive = True
             optimistic = [self._read_entries_at(logical)()] if snapshot == {} else []
+            fast = optimistic != []
         if not alive:
             raise NotFound("Space not found")
-        if optimistic:
+        if fast:
             entries = optimistic[0]
             if entries is None:
                 raise NotFound("Space directory not found") from None
@@ -1740,21 +1751,25 @@ class _VolumeSpaceFiles(SpaceFiles):
                 raise self._store._busy()
             chain = "/".join(parts[:-1])
             logical = f"{self._store._join(self._scope)}/{chain}" if chain else self._scope_root()
-            snapshot, alive, optimistic = self._probe_scope(
+            snapshot, alive, optimistic, fast = self._probe_scope(
                 self._covering(parts, include_self=False),
                 liveness=self._alive_path(),
                 optimistic=[lambda: self._store._directory_exists(logical)],
             )
             if not alive:
                 raise NotFound("Space not found")
-            if optimistic:
+            if fast:
                 parent, parent_exists = logical, optimistic[0]
             else:
                 resolved = self._resolve(parts, include_self=False, snapshot=snapshot)
                 if resolved is None:
                     raise NotFound("Space not found")
                 parent, _ = resolved
-                parent_exists = self._store._directory_exists(parent)
+                if parent == logical:
+                    # Resolution picked the path the optimistic check read.
+                    parent_exists = optimistic[0]
+                else:
+                    parent_exists = self._store._directory_exists(parent)
             if not parent_exists:
                 raise NotFound("Space directory not found")
             if not self._store._upload_create_only(f"{parent}/{parts[-1]}", encoded):
@@ -1772,7 +1787,7 @@ class _VolumeSpaceFiles(SpaceFiles):
         ) as held:
             if not held:
                 raise self._store._busy()
-            snapshot, alive, _ = self._probe_scope(
+            snapshot, alive, _, _ = self._probe_scope(
                 self._covering(parts, include_self=True), liveness=self._alive_path()
             )
             if not alive and not self._create_root:
@@ -1818,7 +1833,7 @@ class _VolumeSpaceFiles(SpaceFiles):
         ) as held:
             if not held:
                 raise self._store._busy()
-            resolved = self._resolve_or_none(parts)
+            resolved = self._resolve(parts, include_self=True)
             if resolved is None:
                 return  # Deleted by another request while this one waited.
             directory, snapshot = resolved
@@ -1841,13 +1856,6 @@ class _VolumeSpaceFiles(SpaceFiles):
                 str((current or 0) + 1).encode("utf-8"),
                 overwrite=True,
             )
-
-    def _resolve_or_none(self, parts: Sequence[str]) -> tuple[str, dict[str, int | None]] | None:
-        """Resolve a directory without the liveness gates; None only on error."""
-        resolved = self._resolve(parts, include_self=True)
-        if resolved is None:
-            return None
-        return resolved
 
     def _resolve_parent(self, parts: Sequence[str], snapshot: dict[str, int | None]) -> str:
         """The file target's parent from an existing snapshot."""
@@ -1901,7 +1909,7 @@ class _VolumeSpaceFiles(SpaceFiles):
             covering[index] = own
             targets.extend(own)
         liveness = self._alive_path()
-        batch_snapshot, alive, _ = self._probe_scope(targets, liveness=liveness)
+        batch_snapshot, alive, _, _ = self._probe_scope(targets, liveness=liveness)
         snapshot = batch_snapshot
 
         def read_at(parts: tuple[str, ...]) -> BatchResult:
@@ -1923,7 +1931,7 @@ class _VolumeSpaceFiles(SpaceFiles):
         # committed deletion moved underneath reads once more. With no pointer
         # tree in the scope (the common case), the re-probe is one sentinel
         # call plus the liveness probe, and nothing can have moved.
-        fresh, still_alive, _ = self._probe_scope(targets, liveness=self._alive_path())
+        fresh, still_alive, _, _ = self._probe_scope(targets, liveness=self._alive_path())
         moved_keys = {key for key, generation in fresh.items() if snapshot.get(key) != generation}
         if not still_alive:
             moved_keys.add("__space_gone__")
