@@ -330,6 +330,14 @@ verify-env run -- python -m pytest <test> --ui-skip-build --video=on \
   For Claude's OSC
   working/blocked status with an attached or closed viewer and the flag-off
   fallback, use the [native working-status recipe](./native-harnesses.md#driving-it-with-the-repro-environment).
+  Codex's startup "Hooks need review" screen posts a Chat notice, covered by
+  `tests/e2e_ui/chat/test_codex_hook_review_prompt_in_chat.py::test_chat_surfaces_codex_hook_review_prompt`
+  (real Codex CLI and tmux against the e2e mock model), the pane matrix in
+  `tests/harnesses/codex_native/test_codex_native_bridge.py` (`-k hooks_review`),
+  and delivery retries in `tests/runner/test_resource_registry.py`
+  (`-k hooks_review`). To verify, add a project hook in `.codex/hooks.json`,
+  relaunch Codex's TUI while Chat is selected, and check the notice before
+  opening Terminal to review, trust, or skip the hooks.
 - **`side-chat-view`:** no e2e coverage; component test
   `web/src/shell/WorkspacePanel.test.tsx` ("side chat view mode"). Manually, in
   a Claude native session in Terminal view, start a side chat and send a

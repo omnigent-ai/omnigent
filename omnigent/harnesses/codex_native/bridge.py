@@ -62,6 +62,12 @@ _CODEX_DISABLED_COMPOSER_TEXT = frozenset(
         "Respond to the MCP server request to continue.",
     }
 )
+_CODEX_HOOKS_REVIEW_TITLE = "Hooks need review"
+_CODEX_HOOKS_REVIEW_OPTIONS = (
+    "Review hooks",
+    "Trust all and continue",
+    "Continue without trusting",
+)
 
 _STATE_FILE = "state.json"
 _STATE_LOCK_FILE = "state.lock"
@@ -105,23 +111,49 @@ _BRIDGE_ROOT = native_bridge_common.native_bridge_data_dir() / "codex-native"
 _ORPHAN_RETENTION_SECONDS = 7 * 24 * 60 * 60
 
 
+def _codex_last_glyph_row(pane: str) -> str | None:
+    """Return the text after ``›`` on the last pane row that starts with it."""
+    for line in reversed(pane.splitlines()):
+        row = line.lstrip()
+        if row.startswith(_CODEX_COMPOSER_GLYPH):
+            return row[len(_CODEX_COMPOSER_GLYPH) :].strip()
+    return None
+
+
+def codex_hooks_review_visible(pane: str) -> bool:
+    """Return whether Codex's startup "Hooks need review" screen awaits a choice.
+
+    Codex shows this screen before its composer when hooks are new or changed,
+    and marks the selected option with ``›``. Requiring that option to be the
+    last ``›`` row keeps the same words quoted above a live composer from matching.
+
+    :param pane: ANSI-stripped tmux pane text, e.g. containing
+        ``"› 1. Review hooks"``.
+    :returns: ``True`` while the hooks review screen holds the terminal.
+    """
+    selected = _codex_last_glyph_row(pane)
+    if selected is None or _CODEX_HOOKS_REVIEW_TITLE not in pane:
+        return False
+    number, _, option = selected.partition(". ")
+    return number.isdigit() and option.startswith(_CODEX_HOOKS_REVIEW_OPTIONS)
+
+
 def _codex_composer_interactive(pane: str) -> bool:
     """Return whether Codex's message composer is accepting input.
 
     Codex renders its live composer as the last pane row whose trimmed text
-    starts with ``›``. The same glyph is dimmed while input is disabled, so
-    reject the disabled placeholder text that accompanies those states.
+    starts with ``›``. The same glyph is dimmed while input is disabled and
+    marks the selected option of the hooks review, so reject both.
 
     :param pane: ANSI-stripped tmux pane text.
     :returns: ``True`` when the Codex message composer is mounted and enabled.
     """
-    for line in reversed(pane.splitlines()):
-        row = line.lstrip()
-        if not row.startswith(_CODEX_COMPOSER_GLYPH):
-            continue
-        composer_text = row[len(_CODEX_COMPOSER_GLYPH) :].strip()
-        return composer_text not in _CODEX_DISABLED_COMPOSER_TEXT
-    return False
+    composer_text = _codex_last_glyph_row(pane)
+    return (
+        composer_text is not None
+        and composer_text not in _CODEX_DISABLED_COMPOSER_TEXT
+        and not codex_hooks_review_visible(pane)
+    )
 
 
 def codex_terminal_interactive(bridge_dir: Path, pane: str) -> bool:
