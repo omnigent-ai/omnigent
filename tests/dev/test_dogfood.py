@@ -237,6 +237,8 @@ class FakeSystem:
         self.unit = tmp_path / "xdg" / "systemd" / "user" / dogfood.HOST_SYSTEMD_UNIT
         self.latest = "b" * 40
         self.host_pid: int | None = None
+        # The host service's main process; differs from host_pid for a manually started host.
+        self.service_pid: int | None = None
         self.broken: set[str] = set()
         self.returncodes: dict[str, int] = {}
         self.launchd_loaded = 0
@@ -292,7 +294,7 @@ class FakeSystem:
                     environment=host_service._clean_environment(environment),
                 )
             )
-            self.host_pid = (self.host_pid or 100) + 1
+            self.host_pid = self.service_pid = (self.host_pid or 100) + 1
             return 0, ""
         if args[:2] == ["host", "disable"]:
             self.unit.unlink(missing_ok=True)
@@ -321,7 +323,9 @@ class FakeSystem:
         elif argv[0] == "systemctl" and "restart" in argv and dogfood.HOST_SYSTEMD_UNIT in argv:
             code = 1 if self.running_release() in self.restart_fails else 0
             if not code:
-                self.host_pid = (self.host_pid or 100) + 1
+                self.host_pid = self.service_pid = (self.host_pid or 100) + 1
+        elif argv[0] == "systemctl" and "--property=MainPID" in argv:
+            out = f"{self.service_pid or 0}\n"
         elif argv[0] == "launchctl" and argv[1] == "print":
             code = 0 if self.launchd_loaded else 113
             self.launchd_loaded = max(0, self.launchd_loaded - 1)
@@ -503,14 +507,23 @@ def test_setup_refuses_a_host_unit_it_did_not_write_and_gives_the_manual_steps(
     assert system.commands == []
 
 
-def test_setup_refuses_a_running_host_it_did_not_start(system, tmp_path) -> None:
+@pytest.mark.parametrize("dogfood_unit", [False, True])
+def test_setup_refuses_a_running_host_it_did_not_start(system, tmp_path, dogfood_unit) -> None:
+    if dogfood_unit:
+        # dogfood's own unit is installed but stopped; a host started by hand serves the server.
+        install(system, tmp_path, "a")
+        system.service_pid = None
+    unit = system.unit.read_bytes() if dogfood_unit else None
     system.host_pid = 4242
+    system.commands.clear()
 
     with pytest.raises(dogfood.DogfoodError, match="pid 4242"):
-        install(system, tmp_path, "a")
+        install(system, tmp_path, "b")
 
     assert not system.ran("host", "enable")
-    assert dogfood.resolve_link(system.config.current) is None
+    assert not system.ran("restart")
+    assert links(system.config) == (("a", None) if dogfood_unit else (None, None))
+    assert (system.unit.read_bytes() if dogfood_unit else None) == unit
     assert system.host_pid == 4242
 
 

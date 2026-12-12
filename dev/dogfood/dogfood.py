@@ -1013,19 +1013,33 @@ def setup_preflight(config: Config, environ: Mapping[str, str]) -> None:
         raise DogfoodError(manual_replace_steps(host))
 
 
+def service_main_pid(runner: Runner) -> int | None:
+    """The host service's running main process, or ``None`` when it isn't running."""
+    if platform.system() == "Darwin":
+        target = f"gui/{os.getuid()}/{HOST_LAUNCHD_LABEL}"
+        output = runner.run(["launchctl", "print", target], check=False, capture=True).stdout
+        found = re.search(r"^\s*pid = (\d+)$", output, re.MULTILINE)
+        return int(found.group(1)) if found else None
+    args = ["systemctl", "--user", "show", "--property=MainPID", "--value", HOST_SYSTEMD_UNIT]
+    output = runner.run(args, check=False, capture=True).stdout.strip()
+    return int(output) if output.isdigit() and int(output) > 0 else None
+
+
 def refuse_foreign_daemon(
     config: Config, runner: Runner, environ: Mapping[str, str], release: Path
 ) -> None:
-    """Stop before `host enable` would end another host's sessions for this server."""
-    if existing_host(config, environ) is not None:
-        return
+    """Stop before `host enable` would end another host's sessions for this server.
+
+    A unit file isn't enough: the live host must be the dogfood service's own process.
+    """
     pid = host_pid(host_status(config, runner, environ, release))
-    if pid is not None:
-        raise DogfoodError(
-            f"A host (pid {pid}) already serves {config.server} without a dogfood service. "
-            "Stop it yourself once its sessions are idle, e.g. "
-            f"`omnigent host stop --server {config.server}`, then run setup again."
-        )
+    if pid is None or (existing_host(config, environ) and pid == service_main_pid(runner)):
+        return
+    raise DogfoodError(
+        f"A host (pid {pid}) already serves {config.server}, and the dogfood service didn't "
+        "start it. Stop it yourself once its sessions are idle, e.g. "
+        f"`omnigent host stop --server {config.server}`, then run setup again."
+    )
 
 
 def do_setup(config: Config, runner: Runner, environ: Mapping[str, str]) -> int:

@@ -131,8 +131,9 @@ whatever the wrapper sets up before omnigent starts. To switch:
 2. Remove it the way you installed it, e.g. `omnigent host disable`.
 3. Run `just dogfood setup`.
 
-If a host for the same server runs without a service (for example `omnigent host` in a
-terminal), setup refuses too. Stop it once its sessions are idle, e.g.
+If a host for the same server runs that isn't the dogfood service's own process (for
+example `omnigent host` in a terminal, even while the dogfood unit is installed but
+stopped), setup refuses too. Stop it once its sessions are idle, e.g.
 `omnigent host stop --server <url>`, then run setup again.
 
 ### Removing it
