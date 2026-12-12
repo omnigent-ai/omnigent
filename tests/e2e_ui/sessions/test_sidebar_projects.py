@@ -27,8 +27,9 @@ import uuid
 
 import httpx
 import pytest
-from playwright.sync_api import Browser, Locator, Page, expect
+from playwright.sync_api import Browser, Locator, Page, Route, expect
 
+from tests._helpers.polling import poll_until
 from tests.e2e_ui.conftest import seed_committed_turn
 from tests.e2e_ui.sessions._sidebar_helpers import enable_grouping_ui
 
@@ -270,6 +271,52 @@ def test_remove_session_from_project(
     expect(_section(page, "Sessions").locator(f'a[href="/c/{session_id}"]')).to_be_visible()
     expect(page.get_by_role("button", name=project, exact=True)).to_have_count(1)
     expect(_section(page, project).locator(f'a[href="/c/{session_id}"]')).to_have_count(0)
+
+
+def test_new_project_icon_picker_shows_loading_until_emojis_render(
+    page: Page,
+    live_server: str,
+) -> None:
+    """The New project icon picker shows a loading state, not a blank panel, while
+    its emoji code and dataset are still downloading."""
+    page.goto(live_server)
+    page.get_by_test_id("new-project").click()
+    page.get_by_placeholder("Project name…").fill(f"Project {uuid.uuid4().hex[:6]}")
+
+    held: list[Route] = []
+    page.route("**/assets/*.js", lambda route: held.append(route))
+    page.get_by_role("button", name="Choose project icon").click()
+
+    popover = page.locator(".emoji-picker-popover")
+    emoji = popover.locator("button[aria-posinset]").first
+    loading = (
+        popover.get_by_role("status")
+        .or_(popover.get_by_role("progressbar"))
+        .or_(popover.get_by_text(re.compile("loading", re.IGNORECASE)))
+        .first
+    )
+
+    released_batches = 0
+
+    def rendered_after_releasing_held_scripts() -> bool:
+        nonlocal released_batches
+        if emoji.is_visible():
+            return True
+        if held:
+            expect(loading).to_be_visible(timeout=5_000)
+            released_batches += 1
+            while held:
+                held.pop().continue_()
+        return False
+
+    try:
+        poll_until(rendered_after_releasing_held_scripts, timeout_s=60, interval_s=0.25)
+    finally:
+        while held:
+            held.pop().continue_()
+        page.unroute("**/assets/*.js")
+    expect(emoji).to_be_visible()
+    assert released_batches, "the picker rendered without fetching any held script"
 
 
 # Below the 1181px breakpoint the shell uses the mobile layout. The phone

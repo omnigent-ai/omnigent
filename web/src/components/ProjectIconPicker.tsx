@@ -11,23 +11,36 @@ import { FolderIcon, Loader2Icon, PencilIcon, Trash2Icon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { useResolvedThemeMode } from "@/components/theme/useResolvedThemeMode";
 import { Popover, PopoverAnchor, PopoverContent } from "@/components/ui/popover";
+import { Spinner } from "@/components/ui/spinner";
 import { useUpdateProjectConfig } from "@/hooks/useConversations";
 import type { ProjectConfig } from "@/lib/projectsApi";
 import { cn } from "@/lib/utils";
 
-// Both the picker component and its dataset are dynamically imported so they
-// stay out of the initial bundle and off the static graph (tests that render a
-// closed picker never touch the emoji JSON, which Node refuses under vitest).
-const Picker = lazy(() => import("@emoji-mart/react"));
-const loadEmojiData = async () => (await import("@emoji-mart/data")).default;
+// The picker and its dataset load lazily and together: both stay off the static graph
+// (vitest refuses the emoji JSON), and Suspense covers the data because emoji-mart
+// renders nothing until it resolves.
+const Picker = lazy(async () => {
+  const [{ default: EmojiMartPicker }, { default: data }] = await Promise.all([
+    import("@emoji-mart/react"),
+    import("@emoji-mart/data"),
+  ]);
+  return {
+    default: (props: Record<string, unknown>) => <EmojiMartPicker {...props} data={data} />,
+  };
+});
 
 /** A themed emoji-mart picker. Calls `onSelect` with the chosen unicode glyph. */
 export function EmojiPicker({ onSelect }: { onSelect: (native: string) => void }) {
   const mode = useResolvedThemeMode();
   return (
-    <Suspense fallback={<div className="h-[420px] w-[352px]" aria-hidden />}>
+    <Suspense
+      fallback={
+        <div className="flex h-[420px] w-[352px] items-center justify-center rounded-lg bg-popover">
+          <Spinner className="size-5 text-muted-foreground" aria-label="Loading emojis" />
+        </div>
+      }
+    >
       <Picker
-        data={loadEmojiData}
         onEmojiSelect={(emoji: { native: string }) => onSelect(emoji.native)}
         theme={mode}
         navPosition="top"
