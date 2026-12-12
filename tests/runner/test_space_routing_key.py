@@ -7,6 +7,7 @@ import pytest
 
 from omnigent.cli_auth import OMNIGENT_SLICE_KEY_HEADER, open_server_client
 from omnigent.runner._entry import _RunnerDatabricksAuth
+from omnigent.runner.identity import RUNNER_SLICE_KEY_ENV_VAR
 from omnigent.runner.space_tools import _Server, _ToolError
 
 SERVER = "https://space-server.invalid/api/2.0/omnigent"
@@ -20,14 +21,15 @@ OTHER_KEY = "o" * 32
 def _slice_keys_on(monkeypatch: pytest.MonkeyPatch) -> None:
     # Routing headers are sent for non-workspace servers only when this opt-in is set.
     monkeypatch.setenv("OMNIGENT_HOST_SLICE_KEY_ENABLED", "1")
+    # The client's own routing key, pinned so the fallback can be asserted exactly.
+    monkeypatch.setenv(RUNNER_SLICE_KEY_ENV_VAR, HOST_KEY)
 
 
 def _client(handler) -> httpx.AsyncClient:
     return open_server_client(
         SERVER,
-        auth=_RunnerDatabricksAuth(lambda: "token"),
+        auth=_RunnerDatabricksAuth(lambda: "token", server_url=SERVER),
         transport=httpx.MockTransport(handler),
-        headers={OMNIGENT_SLICE_KEY_HEADER: HOST_KEY},
     )
 
 
@@ -70,7 +72,7 @@ async def test_a_space_without_a_learned_key_keeps_the_host_key() -> None:
         await server.call("GET", f"/{SPACE}")
         await server.call("GET", f"/{SPACE}/describe")
 
-    assert seen[0] == seen[1] and seen[0] != SPACE_KEY
+    assert seen == [HOST_KEY, HOST_KEY]
 
 
 async def test_a_wrong_replica_refusal_is_retried_once_with_the_key_it_names() -> None:
