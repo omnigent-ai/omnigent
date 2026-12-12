@@ -12078,6 +12078,8 @@ def test_claude_prompt_rendered_sees_prompt_under_pane_wide_label() -> None:
         "╭" + "─" * 10 + "╮",  # cornered rule
         "─" * 40 + " 01007290 ─",  # labelled with a session title
         "─" * 40 + " design doc work ─",  # label carrying spaces
+        "─── ↑ 3 more ───────────────── active session ─",
+        "─── ↑ 3 more ━━━━━━━━━━━━━━━━━ active session ━",
         # Claude Code right-aligns the label, so the leading run shrinks to a
         # single glyph once the title nears the pane width. Both of these come
         # off a real pane: a 75-char title at 80 columns, and an ordinary
@@ -12113,6 +12115,9 @@ def test_is_box_rule_accepts_rules(line: str) -> None:
         "│   │   │",  # deeper nesting, same shape
         "│   ├── src",  # a ``tree`` row
         "─" * 40 + " a │ b ─",  # a rule glyph inside the label
+        "─── ↑ 3 more │ a longer table cell ─",
+        "─── ↑ 3 more ───── a │ b ─",
+        "─── ↑ 3 more ───── ─",
         # Only a label padded from the first column may stand in for the run.
         "  " + "t" * 38 + "… ─",  # indented like a transcript or draft row
         "t" * 39 + "… ─",  # no padding space before the text
@@ -13801,6 +13806,7 @@ class _EditableComposer:
         visible_rows: int | None = None,
         pane_rows: int | None = None,
         box_rows: int | None = None,
+        box_title: str = "",
         unavailable_clear_captures: int = 0,
         swallowed_enters: int = 0,
     ) -> None:
@@ -13818,6 +13824,7 @@ class _EditableComposer:
         :param box_rows: When set, the box wraps the draft at 24 columns and
             caps its height at this many rows, as Claude Code 2.1.332 does: a
             taller draft keeps its end under a "↑ N more" opening rule.
+        :param box_title: Session title shown on the opening rule.
         :param unavailable_clear_captures: Captures that fail after clearing
             starts; readiness captures remain readable.
         :param swallowed_enters: Leading Enters ignored, leaving the draft in the box.
@@ -13827,6 +13834,7 @@ class _EditableComposer:
         self._visible_rows = visible_rows
         self._pane_rows = pane_rows
         self._box_rows = box_rows
+        self._box_title = box_title
         self._unavailable_clear_captures = unavailable_clear_captures
         self._swallowed_enters = swallowed_enters
         self._clearing_started = False
@@ -13888,6 +13896,8 @@ class _EditableComposer:
         if self._box_rows is not None and len(rows) > self._box_rows:
             hidden = len(rows) - self._box_rows
             opening, rows = f"─── ↑ {hidden} more {'─' * 16}", rows[hidden:]
+        if self._box_title:
+            opening += f" {self._box_title} ─"
         screen = ["⏺ done", opening, *rows, self._RULE, "  ? for shortcuts"]
         if self._pane_rows is not None:
             screen = screen[-self._pane_rows :]
@@ -14149,6 +14159,7 @@ def test_a_draft_taller_than_the_pane_is_cleared_before_delivery(
 
 
 @pytest.mark.parametrize("swallowed_enters", [0, 1], ids=["accepted", "first-enter-swallowed"])
+@pytest.mark.parametrize("box_title", ["", "active session"], ids=["plain", "titled"])
 @pytest.mark.parametrize("draft", ["", _TALL_DRAFT], ids=["empty-box", "leftover-draft"])
 @pytest.mark.parametrize(
     "content",
@@ -14165,6 +14176,7 @@ def test_a_message_overflowing_a_capped_input_box_is_delivered(
     draft: str,
     content: str,
     swallowed_enters: int,
+    box_title: str,
 ) -> None:
     """
     A message taller than the capped input box is submitted once its end shows.
@@ -14175,7 +14187,11 @@ def test_a_message_overflowing_a_capped_input_box_is_delivered(
     """
     bridge_dir = _picker_bridge_dir(tmp_path)
     composer = _EditableComposer(
-        draft, cursor=len(draft), box_rows=3, swallowed_enters=swallowed_enters
+        draft,
+        cursor=len(draft),
+        box_rows=3,
+        box_title=box_title,
+        swallowed_enters=swallowed_enters,
     )
     composer.install(monkeypatch)
     verified: list[bool] = []
