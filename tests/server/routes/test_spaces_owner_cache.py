@@ -1100,3 +1100,42 @@ def test_removing_a_group_grant_reconnects_its_member_who_then_loses_access(
         with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as owner:
             owner.send_json(_subscribe(space))
             assert owner.receive_json()["type"] == "snapshot"
+
+
+async def test_a_settings_repair_by_a_list_is_seen_by_the_next_rename(
+    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A rename whose settings write fails leaves the settings behind the metadata. A list
+    # request repairs them through an uncached service; the next rename must not reuse the
+    # stale settings head the owner cache still holds.
+    from omnigent.stores.space_store import local as local_module
+
+    original_create = local_module.LocalSpaceFiles.create_json
+    armed = {"on": False}
+
+    def fail_one_settings_write(self, path, value):  # type: ignore[no-untyped-def]
+        if armed["on"] and "settings" in path:
+            armed["on"] = False
+            raise OSError("settings write failed")
+        return original_create(self, path, value)
+
+    monkeypatch.setattr(local_module.LocalSpaceFiles, "create_json", fail_one_settings_write)
+    transport = httpx.ASGITransport(
+        app=_app(stores, tmp_path, features="spaces,space_owner_cache")
+    )
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        space = await _published(client)
+        base = f"/v1/spaces/{space['id']}"
+        assert (await client.get(base, headers=_as(ALICE))).status_code == 200
+
+        armed["on"] = True
+        with pytest.raises(OSError):
+            await client.patch(base, json={"name": "Beta"}, headers=_as(ALICE))
+        assert armed["on"] is False
+
+        listed = await client.get("/v1/spaces", headers=_as(ALICE))
+        assert listed.status_code == 200, listed.text
+
+        renamed = await client.patch(base, json={"name": "Gamma"}, headers=_as(ALICE))
+        assert renamed.status_code == 200, renamed.text
+        assert renamed.json()["name"] == "Gamma"

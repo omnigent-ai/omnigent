@@ -816,6 +816,7 @@ def create_spaces_router(
                     if pushing
                     else None
                 ),
+                on_repair=owner_cache.drop_space,
             )
             return operation(service)
 
