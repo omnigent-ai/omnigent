@@ -30,6 +30,8 @@ from typing import TYPE_CHECKING, Any, TextIO, TypeAlias, TypedDict, cast
 from urllib.parse import urlparse, urlunparse
 
 from omnigent._platform import IS_WINDOWS, WINDOWS_ENV_PASSTHROUGH
+from omnigent.inner.os_env_image import image_media_type, read_image
+from omnigent.inner.os_env_pdf import is_pdf_file, read_pdf_pages
 from omnigent.runner.identity import (
     EXECUTION_SOURCE_ENV_VAR,
     OMNIGENT_SESSION_ENV_VAR,
@@ -359,6 +361,8 @@ class OSEnvironment(ABC):
         max_bytes: int | None = None,
         *,
         regular_only: bool = False,
+        media: bool = False,
+        pages: str | None = None,
     ) -> OpResult:
         raise NotImplementedError
 
@@ -1378,6 +1382,8 @@ class CallerProcessOSEnvironment(OSEnvironment):
         max_bytes: int | None = None,
         *,
         regular_only: bool = False,
+        media: bool = False,
+        pages: str | None = None,
     ) -> OpResult:
         if offset < 1:
             return {"error": "offset must be >= 1"}
@@ -1392,6 +1398,8 @@ class CallerProcessOSEnvironment(OSEnvironment):
                 "limit": limit,
                 "max_bytes": max_bytes,
                 "regular_only": regular_only,
+                "media": media,
+                "pages": pages,
             },
         )
         return cast(OpResult, result)
@@ -1729,11 +1737,14 @@ def _handle_helper_request(
                 return {"content": content.decode("utf-8"), "encoding": "utf-8"}
             except (OSError, UnicodeError) as exc:
                 return {"error": str(exc)}
+        pages_raw = request.get("pages")
         return _read_impl(
             path,
             offset,
             request.get("limit"),
             max_bytes=max_bytes,
+            media=request.get("media") is True,
+            pages=pages_raw if isinstance(pages_raw, str) else None,
         )
 
     if op == "write":
@@ -2194,6 +2205,8 @@ def _read_impl(
     offset: int,
     limit: JsonValue,
     max_bytes: int | None = None,
+    media: bool = False,
+    pages: str | None = None,
 ) -> OpResult:
     """
     Read a file as UTF-8 text, or as base64-encoded bytes when it is binary.
@@ -2223,6 +2236,9 @@ def _read_impl(
         :data:`_DEFAULT_READ_LIMIT` explicitly.  Ignored for binary files.
     :param max_bytes: Byte cap applied before text line-windowing. ``None``
         leaves text uncapped and returns a descriptor only for binary files.
+    :param media: Render PDFs as page text plus images and return images
+        resized for the model; other callers get the binary descriptor.
+    :param pages: PDF page range; an error when *media* is set and the file is not a PDF.
     :returns: For text, an :class:`OpResult` with ``encoding="utf-8"``,
         ``content``, ``offset``, ``limit``, ``returned_lines``, and
         ``total_lines`` (unknown when byte-truncated), and ``truncated``.
@@ -2238,6 +2254,12 @@ def _read_impl(
     if max_bytes is not None and max_bytes < 1:
         return {"error": "max_bytes must be >= 1"}
 
+    if media and max_bytes is None and is_pdf_file(path):
+        return read_pdf_pages(path, pages)
+    if media and pages is not None:
+        return {"error": "pages applies only to PDF files"}
+    if media and max_bytes is None and (media_type := image_media_type(path)) is not None:
+        return read_image(path, media_type)
     if _is_binary_file(path):
         return _read_binary_impl(path, max_bytes)
 
