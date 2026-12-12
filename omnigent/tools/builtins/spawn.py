@@ -513,7 +513,9 @@ class SysSessionListTool(Tool):
       LLM uses these to decide which pairs already exist (so a follow-up
       ``sys_session_send`` continues rather than spawns) and to grab each
       child's ``conversation_id`` for ``sys_session_get_history`` /
-      ``sys_session_get_info`` / ``sys_session_close``.
+      ``sys_session_get_info`` / ``sys_session_close``. Each carries
+      ``task_summary``, the generated label the Subagents panel shows, so
+      the LLM can refer to a child by the name the user sees.
     - ``sessions`` — a **global** view of the caller's own sessions
       (``visibility="mine"``, the UI sidebar's default), each with its
       status and runner connectivity. ``visibility="shared"`` lists
@@ -540,8 +542,9 @@ class SysSessionListTool(Tool):
         return (
             "List sessions in two views. 'sub_agents': the named "
             "(agent, title) children under this conversation (and your "
-            "parent/siblings) — use their conversation_id to read "
-            "history, get info, or close. 'sessions': a global list of "
+            "parent/siblings), each with the task_summary label the "
+            "Subagents panel shows the user — use their conversation_id to "
+            "read history, get info, or close. 'sessions': a global list of "
             "the sessions you own (visibility 'mine', the default), each "
             "with status, runner connectivity, created_at and last_activity_at "
             "(Unix seconds), and created_by_session_id (creation origin for "
@@ -657,7 +660,8 @@ class SysSessionListTool(Tool):
             view).
         :param ctx: Server-side execution context.
         :returns: JSON ``{"sub_agents": [{"agent": ..., "title": ...,
-            "conversation_id": ...}, ...], "sessions": []}``.
+            "conversation_id": ..., "task_summary": ...}, ...],
+            "sessions": []}``.
         """
         del arguments
         from omnigent.runtime import get_conversation_store
@@ -672,7 +676,7 @@ class SysSessionListTool(Tool):
             # would lose track regardless.
             limit=100,
         )
-        result: list[dict[str, str]] = []
+        result: list[dict[str, str | None]] = []
         for child in children.data:
             # Title is "<agent>:<title>" — split into the LLM-
             # friendly fields. Skip rows whose title doesn't
@@ -691,6 +695,7 @@ class SysSessionListTool(Tool):
                     "agent": sa_agent,
                     "title": sa_title,
                     "conversation_id": child.id,
+                    "task_summary": child.task_summary,
                 }
             )
         # ``sessions`` (the global, permission-bounded view) is empty on
@@ -708,9 +713,10 @@ class SysSessionGetInfoTool(Tool):
     model), not just the caller's spawn subtree. Reports lifecycle
     status, archived state, title, agent binding (id + name), runner binding and live
     connectivity, host and its reported harness readiness, reasoning effort,
-    effective model, current permission mode, parent
-    linkage, workspace / git branch, project, persisted last-activity time, and
-    the count of outstanding approval prompts. Comparing
+    effective model, current permission mode, parent linkage and the
+    sub-agent's generated task summary (the label the Subagents panel
+    shows), workspace / git branch, project, persisted last-activity time,
+    and the count of outstanding approval prompts. Comparing
     ``last_activity_at`` across polls distinguishes a running session that
     is advancing from one whose persisted output has stalled. With
     ``include_usage`` it also reports cost and token usage so far, the same
@@ -744,7 +750,8 @@ class SysSessionGetInfoTool(Tool):
             "sys_session_create's permission_mode names it; a mode that skips "
             "approval shows only if the session launched in it; null when its "
             "harness has no permission modes or the mode is unknown), "
-            "parent session, workspace, project_id, project_name, "
+            "parent session, task_summary (the label the Subagents panel "
+            "shows a sub-agent under), workspace, project_id, project_name, "
             "persisted last-activity time, and outstanding approval "
             "prompts. pending_input_ids and failed_input_ids contain receipt IDs only "
             f"(null when unavailable), capped at {MAX_PENDING_INPUTS} each with "
