@@ -92,14 +92,17 @@ def open_daemon_client(
 ) -> httpx.AsyncClient:
     """Open an httpx client for the host-runner protocol, pinned to *host_id*.
 
-    Every request a caller makes on this client — the launch, runner-status
-    polls, and the session / terminal calls (including a resume-time reattach
-    check) — is scoped to one host, whose control and runner tunnels register
-    on a single server replica. Baking the host_id routing header into the
-    client's headers at construction pins all of them to that replica, ahead
-    of the first request regardless of the caller's call order. The builder
-    (:func:`~omnigent.cli_auth.databricks_request_headers`) emits the header
-    only on a host-sharded mount, so an unsharded server is unaffected.
+    The launch and runner-status polls are scoped to one host, whose control
+    and runner tunnels register on a single server replica. Baking the host_id
+    routing header into the client's headers at construction pins them to that
+    replica, ahead of the first request regardless of the caller's call order.
+    The builder (:func:`~omnigent.cli_auth.databricks_request_headers`) emits
+    the header only on a host-sharded mount, so an unsharded server is unaffected.
+
+    Session requests go through
+    :class:`~omnigent.session_host.SessionRoutingTransport`: a resumed session
+    may live on another host, so they follow its observed host and recover
+    once from a ``wrong_replica`` refusal.
 
     :param base_url: Omnigent server base URL, e.g. the workspace API mount.
     :param headers: Base HTTP headers (auth bearer, workspace routing); not
@@ -117,6 +120,7 @@ def open_daemon_client(
         UNKEYED_REQUEST_EXTENSION,
         databricks_request_headers,
     )
+    from omnigent.session_host import SessionRoutingTransport
 
     # httpx.Headers so a caller's lowercase header name replaces the builder's, not duplicates it.
     pinned = httpx.Headers(headers)
@@ -129,13 +133,15 @@ def open_daemon_client(
             request.headers[OMNIGENT_SLICE_KEY_HEADER] = key
 
     # A proxy cannot reach a loopback server, so local targets bypass it.
+    trust_env = not is_loopback_url(base_url)
     client = httpx.AsyncClient(
         base_url=base_url,
         headers=pinned,
         auth=auth,
         timeout=timeout,
-        trust_env=not is_loopback_url(base_url),
+        trust_env=trust_env,
         event_hooks={"request": [pin_request]},
+        transport=SessionRoutingTransport(trust_env=trust_env),
     )
     return client
 
@@ -311,6 +317,7 @@ async def launch_or_reuse_daemon_runner(
             set_session_host(session_id, owner_host)
             return existing
         # Offline recovery keeps the caller's requested destination and workspace.
+        set_session_host(session_id, None)
         client.headers.update(databricks_request_headers(str(client.base_url), host_id=host_id))
         # Stale binding (offline runner): clear it so the launch
         # endpoint's atomic ``UPDATE ... WHERE runner_id IS NULL`` can
