@@ -7,6 +7,7 @@ shape using minimal real-type stubs — no MagicMock.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import uuid
 from typing import Any
@@ -2398,6 +2399,37 @@ async def test_fork_managed_schedules_sandbox_launch(
     # No repository on either side, so the clone gets an empty sandbox.
     assert launch["repos"] == []
     assert conv_store.label_writes == []
+
+
+@pytest.mark.asyncio
+async def test_fork_managed_recovers_a_source_stuck_on_a_dead_sandbox(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A source still bound to a sandbox whose runner never connected forks onto a new one.
+
+    The web UI offers this fork when a sandbox launch failed or the runner is
+    gone, so the route must neither consult the source's host (the stub host
+    store raises on any lookup) nor rebind the source.
+    """
+    conv = dataclasses.replace(
+        _make_conversation(),
+        host_id="host_dead_sandbox",
+        runner_id="runner_never_connected",
+        workspace="/workspace/repo",
+    )
+    conv_store = _ConversationStore(conversations={conv.id: conv})
+    app = _build_app(conv_store)
+    launches = _arm_managed_app(app, monkeypatch)
+    client = TestClient(app)
+
+    resp = client.post(
+        f"/v1/sessions/{conv.id}/fork",
+        json={"host_type": "managed", "sandbox_provider": "modal"},
+    )
+
+    assert resp.status_code == 201, f"got {resp.status_code}: {resp.text}"
+    assert [launch["session_id"] for launch in launches] == [resp.json()["id"]]
+    assert conv_store.get_conversation(conv.id) == conv
 
 
 class _HostIdentityStore:

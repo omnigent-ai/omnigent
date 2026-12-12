@@ -967,6 +967,71 @@ describe("Codex compaction on the previous model", () => {
   });
 });
 
+describe("stuck host recovery", () => {
+  beforeEach(() => useChatStore.setState({ conversationId: "conv_parent" }));
+  afterEach(() => useChatStore.setState({ conversationId: null }));
+
+  const runnerGone =
+    "The runner for this session is not available — it may have failed to start. See the host logs.";
+
+  it("offers a fork beside Resume session when the runner failed to start", () => {
+    const onRetry = vi.fn(() => Promise.resolve());
+    const openForkDialog = vi.fn();
+    render(
+      <ForkDialogContextProvider value={{ canFork: true, openForkDialog }}>
+        <ErrorBanner
+          message={runnerGone}
+          source="execution"
+          code="runner_failed_to_start"
+          onRetry={onRetry}
+        />
+      </ForkDialogContextProvider>,
+    );
+
+    expect(screen.getByRole("button", { name: "Resume session" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Fork to another host…" }));
+    expect(openForkDialog).toHaveBeenCalledExactlyOnceWith({ sourceSessionId: "conv_parent" });
+    expect(onRetry).not.toHaveBeenCalled();
+  });
+
+  it("offers the fork when an unavailable runner is grouped under another error", () => {
+    const openForkDialog = vi.fn();
+    render(
+      <ForkDialogContextProvider value={{ canFork: true, openForkDialog }}>
+        <ErrorBanner
+          message="Runner disconnected."
+          source="execution"
+          code="runner_disconnected"
+          relatedErrors={[
+            {
+              itemId: "related-unavailable",
+              message: "No runner is available to recover this session.",
+              source: "execution",
+              code: "runner_unavailable",
+            },
+          ]}
+        />
+      </ForkDialogContextProvider>,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Fork to another host…" }));
+    expect(openForkDialog).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    { canFork: false, code: "runner_failed_to_start" },
+    { canFork: true, code: "runner_disconnected" },
+    { canFork: true, code: "workspace_missing" },
+  ])("does not offer the host fork for $code with canFork=$canFork", ({ canFork, code }) => {
+    render(
+      <ForkDialogContextProvider value={{ canFork, openForkDialog: vi.fn() }}>
+        <ErrorBanner message="Error details" source="execution" code={code} />
+      </ForkDialogContextProvider>,
+    );
+    expect(screen.queryByRole("button", { name: "Fork to another host…" })).not.toBeInTheDocument();
+  });
+});
+
 describe("missing workspace recovery", () => {
   beforeEach(() => useChatStore.setState({ conversationId: "conv_parent" }));
   afterEach(() => useChatStore.setState({ conversationId: null }));

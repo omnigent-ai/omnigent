@@ -83,7 +83,13 @@ export function SandboxFailedIndicator({ status }: { status: SandboxStatus }) {
       role="status"
       className={cn("mx-auto w-full", CHAT_COLUMN_WIDTH)}
     >
-      <ErrorBanner message={status.error ?? ""} source="" code="" title="Sandbox launch failed" />
+      <ErrorBanner
+        message={status.error ?? ""}
+        source=""
+        code=""
+        title="Sandbox launch failed"
+        hostRecovery
+      />
     </div>
   );
 }
