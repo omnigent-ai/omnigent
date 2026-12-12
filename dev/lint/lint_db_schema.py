@@ -8,7 +8,12 @@ and the guide section.
 Model rules run over ``OmnigentBase.metadata`` and ``ConversationBase.metadata``,
 with column types compiled for MySQL and PostgreSQL. Migration rules run over the
 ``upgrade()`` path of every migration not listed in the baseline, and of a listed
-migration that the branch edits, reporting only what the edit adds.
+migration that the branch edits, reporting only what the edit adds. Migrations are
+replayed in revision order; helper calls bind their parameters to the call's
+literals. A table or column the lint can't resolve identifies nothing: its drop is
+reported, and adding or renaming it authorizes no later drop. A drop is staged only
+when an earlier migration renamed that object to a deprecated name (one containing
+``deprecated``, such as ``body_deprecated``).
 
 Existing cases are grandfathered in ``db_schema_baseline.json``:
 
@@ -17,7 +22,8 @@ Existing cases are grandfathered in ``db_schema_baseline.json``:
 * ``existing_migrations``: migration files that predate this check. They are not
   scanned unless edited.
 * ``violations``: grandfathered ``<sub-rule> <table>.<column or index>`` model
-  findings. A fixed one must be removed.
+  findings; column-type findings end with the column's MySQL and PostgreSQL types,
+  so changing either reports the column again. A fixed one must be removed.
 
 The baseline may only shrink: an entry that the merge base's copy of the baseline
 lacks is reported. The merge base is with ``$DB_SCHEMA_BASE_REF`` (default
@@ -28,7 +34,8 @@ pre-commit job) makes that a failure.
 An intentional case carries ``# custom-lint: disable=<sub-rule> -- <reason>`` on
 the first line of the column or index definition, or of the migration statement
 the finding names (``db-schema`` disables every sub-rule there). A suppression
-without a ``-- <reason>`` is reported.
+whose comment gives no ``-- <reason>`` is reported; text outside that comment, such
+as a string literal on the same line, does not count.
 """
 
 from __future__ import annotations
@@ -41,8 +48,8 @@ import re
 import subprocess
 import sys
 from collections import Counter
-from collections.abc import Iterable, Iterator, Sequence
-from dataclasses import dataclass, replace
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -62,9 +69,6 @@ BASE_REF_ENV = "DB_SCHEMA_BASE_REF"
 REQUIRE_BASE_ENV = "DB_SCHEMA_REQUIRE_BASE"
 DEFAULT_BASE_REF = "origin/main"
 _BASELINE_SECTIONS = ("existing_tables", "existing_migrations", "violations")
-_SUPPRESSION_REASON = r"custom-lint:\s*disable{}=[a-z0-9,\s-]*?\s--\s*\S"
-_REASON_ON_LINE = re.compile(_SUPPRESSION_REASON.format(""))
-_REASON_ON_NEXT = re.compile(_SUPPRESSION_REASON.format("-next"))
 
 # Most bytes a new column value may take (guide: "Size and layout").
 MAX_VALUE_BYTES = 16_383
@@ -76,7 +80,19 @@ MYSQL_MAX_COLUMNS = 1_017
 # Bytes per character of the character sets a model may declare; utf8mb4 is the default.
 BYTES_PER_CHAR = {"utf8mb4": 4, "utf32": 4, "utf16": 4, "utf8": 3, "utf8mb3": 3, "ucs2": 2}
 
-_TYPE = re.compile(r"([A-Z]+(?: PRECISION)?)\s*(?:\(\s*(\d+)\s*(?:,\s*(\d+)\s*)?\))?")
+_TYPE = re.compile(
+    r"((?:NATIONAL\s+)?[A-Z]+(?:\s+(?:PRECISION|VARYING))?)\s*"
+    r"(?:\(\s*(\d+)\s*(?:,\s*(\d+)\s*)?\))?"
+)
+# Multiword and national string types, as their base type and, for MySQL's
+# NATIONAL types, the utf8mb3 character set they use.
+_TYPE_ALIASES = {
+    "NATIONAL VARCHAR": ("VARCHAR", "utf8mb3"),
+    "NATIONAL CHAR": ("CHAR", "utf8mb3"),
+    "NVARCHAR": ("VARCHAR", ""),
+    "NCHAR": ("CHAR", ""),
+    "CHARACTER VARYING": ("VARCHAR", ""),
+}
 _CHARSET = re.compile(r"CHARACTER SET (\w+)", re.IGNORECASE)
 _TEXT_TYPES = frozenset({"TINYTEXT", "TEXT", "MEDIUMTEXT", "LONGTEXT"})
 _BLOB_TYPES = frozenset({"TINYBLOB", "BLOB", "MEDIUMBLOB", "LONGBLOB"})
@@ -103,8 +119,9 @@ class Violation:
     :param message: Why it violates the guide and how to fix it.
     :param path: Source file, when known.
     :param line: 1-indexed line of the definition or call, when known.
-    :param detail: For a column-type finding, the column's MySQL type, so that a
-        grandfathered column whose type changes is reported again.
+    :param detail: For a column-type finding, the column's MySQL and PostgreSQL
+        types, so that a grandfathered column whose type changes on either engine is
+        reported again.
     """
 
     rule: str
@@ -157,10 +174,14 @@ def _compile_type(column: Any, dialect: Any) -> _SqlType | None:
     match = _TYPE.match(rendered.strip().upper())
     if match is None:
         return _SqlType(rendered.strip().upper(), None, None, "utf8mb4")
+    name = " ".join(match.group(1).split())
+    name, implied_charset = _TYPE_ALIASES.get(name, (name, ""))
     length = int(match.group(2)) if match.group(2) else None
     scale = int(match.group(3)) if match.group(3) else None
     charset = _CHARSET.search(rendered)
-    return _SqlType(match.group(1), length, scale, charset.group(1) if charset else "utf8mb4")
+    if charset:
+        return _SqlType(name, length, scale, charset.group(1))
+    return _SqlType(name, length, scale, implied_charset or "utf8mb4")
 
 
 def _dialects() -> tuple[Any, Any]:
@@ -415,6 +436,12 @@ def table_violations(table: Any, *, new_table: bool) -> list[Violation]:
     return found
 
 
+def _type_label(sql_type: _SqlType | None) -> str:
+    if sql_type is None:
+        return "?"
+    return sql_type.name if sql_type.length is None else f"{sql_type.name}({sql_type.length})"
+
+
 def _column_violations(
     table: Any, column: Any, mysql_dialect: Any, postgresql_dialect: Any
 ) -> Iterator[Violation]:
@@ -422,15 +449,11 @@ def _column_violations(
 
     on_mysql = _compile_type(column, mysql_dialect)
     on_postgresql = _compile_type(column, postgresql_dialect)
-    if on_mysql is None:
-        mysql_type = "?"
-    elif on_mysql.length is None:
-        mysql_type = on_mysql.name
-    else:
-        mysql_type = f"{on_mysql.name}({on_mysql.length})"
+    # Both renderings, so widening a grandfathered column on either engine reports it.
+    detail = f"mysql={_type_label(on_mysql)} postgresql={_type_label(on_postgresql)}"
 
     def violation(rule: str, message: str) -> Violation:
-        return Violation(rule, table.name, column.name, message, detail=mysql_type)
+        return Violation(rule, table.name, column.name, message, detail=detail)
 
     if column.computed is not None:
         yield violation(
@@ -714,8 +737,12 @@ def _module_strings(tree: ast.Module) -> dict[str, str]:
     return strings
 
 
-def _string(node: ast.AST | None, strings: dict[str, str]) -> str | None:
-    """A string literal, a module constant, ``op.f("...")``, or a ``+`` of those."""
+def _string(node: ast.AST | None, strings: Mapping[str, str | None]) -> str | None:
+    """A string literal, a module constant, ``op.f("...")``, or a ``+`` of those.
+
+    ``strings`` maps names to their values; a name mapped to None (a helper parameter
+    the call site doesn't bind to a literal) resolves to nothing.
+    """
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
         return node.value
     if isinstance(node, ast.Name):
@@ -725,6 +752,19 @@ def _string(node: ast.AST | None, strings: dict[str, str]) -> str | None:
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
         left, right = _string(node.left, strings), _string(node.right, strings)
         return None if left is None or right is None else left + right
+    if isinstance(node, ast.JoinedStr):  # f"{column}_int"
+        parts: list[str] = []
+        for value in node.values:
+            if isinstance(value, ast.Constant) and isinstance(value.value, str):
+                parts.append(value.value)
+                continue
+            if not isinstance(value, ast.FormattedValue) or value.format_spec is not None:
+                return None
+            part = _string(value.value, strings) if value.conversion == -1 else None
+            if part is None:
+                return None
+            parts.append(part)
+        return "".join(parts)
     return None
 
 
@@ -754,6 +794,9 @@ _TABLE_ARGUMENT = {
 # Calls whose first argument is SQL that runs.
 _SQL_CALLS = frozenset({"execute", "exec_driver_sql"})
 _SQL_NOISE = re.compile(r"'(?:[^']|'')*'|\"[^\"]*\"|--[^\n]*|/\*.*?\*/", re.DOTALL)
+# A table or column name the lint could not resolve. It never identifies an object:
+# operations on it record nothing, and a drop of it is reported.
+_UNRESOLVED = "?"
 
 
 @dataclass(frozen=True)
@@ -766,6 +809,8 @@ class _Op:
     :param batch: Whether it runs on a ``batch_alter_table`` receiver.
     :param line: First line of the statement that makes the call, where a
         suppression comment goes.
+    :param names: Module constants and the enclosing helpers' bound parameters, to
+        resolve the call's other arguments.
     """
 
     name: str
@@ -773,14 +818,17 @@ class _Op:
     table: str
     batch: bool
     line: int
+    names: Mapping[str, str | None] = field(default_factory=dict)
 
 
 def _operations(migration: _Migration) -> list[_Op]:
     """Every call that ``upgrade()`` makes, in source order.
 
     A call to a module-level function, or to a function defined in the calling
-    function, is followed into its body at the call site. A function that nothing
-    on the path calls, and ``downgrade()``, are not.
+    function, is followed into its body at the call site, with its parameters bound
+    to the call's literal arguments. A parameter the call doesn't bind to a literal
+    resolves to nothing, so its operations target ``"?"``. A function that nothing
+    on the path calls, and ``downgrade()``, are not followed.
     """
     strings = _module_strings(migration.tree)
     module_functions = {
@@ -790,19 +838,24 @@ def _operations(migration: _Migration) -> list[_Op]:
     }
     found: list[_Op] = []
 
-    def run(function: ast.FunctionDef | ast.AsyncFunctionDef, stack: tuple[str, ...]) -> None:
+    def run(
+        function: ast.FunctionDef | ast.AsyncFunctionDef,
+        stack: tuple[str, ...],
+        names: Mapping[str, str | None],
+    ) -> None:
         scope = dict(module_functions)
         batches: dict[str, str] = {}
-        body(function.body, scope, batches, stack)
+        body(function.body, scope, batches, stack, dict(names))
 
     def body(
         statements: list[ast.stmt],
         scope: dict[str, Any],
         batches: dict[str, str],
         stack: tuple[str, ...],
+        names: dict[str, str | None],
     ) -> None:
         for statement in statements:
-            visit(statement, statement, scope, batches, stack)
+            visit(statement, statement, scope, batches, stack, names)
 
     def visit(
         node: ast.AST,
@@ -810,6 +863,7 @@ def _operations(migration: _Migration) -> list[_Op]:
         scope: dict[str, Any],
         batches: dict[str, str],
         stack: tuple[str, ...],
+        names: dict[str, str | None],
     ) -> None:
         if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
             scope[node.name] = node  # Defined here; followed only when called.
@@ -818,21 +872,42 @@ def _operations(migration: _Migration) -> list[_Op]:
             return
         if isinstance(node, ast.With | ast.AsyncWith):
             for item in node.items:
-                visit(item.context_expr, node, scope, batches, stack)
+                visit(item.context_expr, node, scope, batches, stack, names)
                 call = item.context_expr
                 if (
                     isinstance(call, ast.Call)
                     and _call_name(call) == "batch_alter_table"
                     and isinstance(item.optional_vars, ast.Name)
                 ):
-                    table = _string(_argument(call, 0, "table_name"), strings)
-                    batches[item.optional_vars.id] = table or "?"
-            body(node.body, scope, batches, stack)
+                    table = _string(_argument(call, 0, "table_name"), names)
+                    batches[item.optional_vars.id] = table or _UNRESOLVED
+            body(node.body, scope, batches, stack, names)
             return
+        if isinstance(node, ast.For | ast.AsyncFor | ast.comprehension):
+            for target in ast.walk(node.target):
+                if isinstance(target, ast.Name):
+                    names[target.id] = None  # A loop variable has no single value.
         for child in ast.iter_child_nodes(node):
             visit(
-                child, child if isinstance(child, ast.stmt) else statement, scope, batches, stack
+                child,
+                child if isinstance(child, ast.stmt) else statement,
+                scope,
+                batches,
+                stack,
+                names,
             )
+        if isinstance(node, ast.Assign | ast.AnnAssign | ast.AugAssign):
+            # A local name that holds a literal (`tmp = f"{column}_int"`) resolves;
+            # any other assignment shadows what the name meant before.
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            plain = isinstance(node, ast.Assign | ast.AnnAssign) and len(targets) == 1
+            for target in targets:
+                for item in ast.walk(target):
+                    if isinstance(item, ast.Name):
+                        names[item.id] = (
+                            _string(node.value, names) if plain and item is target else None
+                        )
+            return
         if not isinstance(node, ast.Call):
             return
         name = _call_name(node)
@@ -841,20 +916,59 @@ def _operations(migration: _Migration) -> list[_Op]:
         receiver = node.func.value if isinstance(node.func, ast.Attribute) else None
         receiver_name = receiver.id if isinstance(receiver, ast.Name) else ""
         if receiver_name in batches:
-            found.append(_Op(name, node, batches[receiver_name], True, statement.lineno))
+            found.append(
+                _Op(name, node, batches[receiver_name], True, statement.lineno, dict(names))
+            )
         else:
             position, keyword = _TABLE_ARGUMENT.get(name, (0, "table_name"))
-            table = _string(_argument(node, position, keyword), strings) or "?"
-            found.append(_Op(name, node, table, False, statement.lineno))
+            table = _string(_argument(node, position, keyword), names) or _UNRESOLVED
+            found.append(_Op(name, node, table, False, statement.lineno, dict(names)))
         if isinstance(node.func, ast.Name) and name not in stack and name != "downgrade":
             callee = scope.get(name)
             if callee is not None:
-                run(callee, (*stack, name))
+                run(callee, (*stack, name), _bind(callee, node, names, strings))
 
     upgrade = module_functions.get("upgrade")
     if upgrade is not None:
-        run(upgrade, ("upgrade",))
+        run(upgrade, ("upgrade",), strings)
     return found
+
+
+def _bind(
+    callee: ast.FunctionDef | ast.AsyncFunctionDef,
+    call: ast.Call,
+    names: Mapping[str, str | None],
+    strings: Mapping[str, str],
+) -> dict[str, str | None]:
+    """The names inside ``callee`` when ``call`` runs it: each parameter's literal value.
+
+    A parameter the call passes a non-literal to, or leaves to a non-literal default, or
+    that a ``*args``/``**kwargs`` spread might fill, maps to None, shadowing any module
+    constant with the same name.
+    """
+    arguments = callee.args
+    positional = [*arguments.posonlyargs, *arguments.args]
+    values: dict[str, str | None] = {}
+    for parameter, default in zip(
+        positional[len(positional) - len(arguments.defaults) :], arguments.defaults, strict=True
+    ):
+        values[parameter.arg] = _string(default, strings)
+    for parameter, default in zip(arguments.kwonlyargs, arguments.kw_defaults, strict=True):
+        if default is not None:
+            values[parameter.arg] = _string(default, strings)
+    spread = any(isinstance(item, ast.Starred) for item in call.args) or any(
+        item.arg is None for item in call.keywords
+    )
+    for parameter, value in zip(positional, call.args, strict=False):
+        values[parameter.arg] = None if spread else _string(value, names)
+    for item in call.keywords:
+        if item.arg is not None:
+            values[item.arg] = _string(item.value, names)
+    every = [parameter.arg for parameter in (*positional, *arguments.kwonlyargs)]
+    every += [item.arg for item in (arguments.vararg, arguments.kwarg) if item is not None]
+    bound = {**names}
+    bound.update({parameter: None if spread else values.get(parameter) for parameter in every})
+    return bound
 
 
 def _sorted_migrations(migrations: list[_Migration]) -> list[_Migration]:
@@ -877,12 +991,18 @@ def _sorted_migrations(migrations: list[_Migration]) -> list[_Migration]:
     return ordered
 
 
+def _deprecated(name: str) -> bool:
+    """Whether a rename target marks the object as deprecated, such as ``body_deprecated``."""
+    return "deprecated" in name.lower()
+
+
 @dataclass(frozen=True)
 class _Lifetime:
     """When the table or column now under a name came to have it.
 
     :param created_in: The migration that created it, ``""`` if before the history.
-    :param renamed_in: The migration that last renamed it to this name, if any.
+    :param renamed_in: The migration that renamed it to this deprecated name, if any.
+        A rename to an ordinary name (``owner`` to ``user_id``) retires nothing.
     """
 
     created_in: str = ""
@@ -893,53 +1013,68 @@ class _Lifetime:
         return bool(self.renamed_in) and self.renamed_in != migration
 
 
-def _column_name(call: ast.Call, strings: dict[str, str]) -> str | None:
+def _column_name(call: ast.Call, names: Mapping[str, str | None]) -> str | None:
     """The name of an ``sa.Column("name", ...)`` call, if it is one."""
     if _call_name(call) != "Column" or not call.args:
         return None
-    return _string(call.args[0], strings)
+    return _string(call.args[0], names)
 
 
-def _added_column(op: _Op, strings: dict[str, str]) -> str | None:
+def _added_column(op: _Op) -> str | None:
+    """The column an ``add_column`` adds, ``"?"`` if unresolved, None if not a column."""
     column = _argument(op.call, 0 if op.batch else 1, "column")
     if not isinstance(column, ast.Call):
         return None
-    return _column_name(column, strings) or "?"
+    return _column_name(column, op.names) or _UNRESOLVED
 
 
-def _renamed_column(op: _Op, strings: dict[str, str]) -> tuple[str, str] | None:
+def _dropped_column(op: _Op) -> str:
+    column = _argument(op.call, 0 if op.batch else 1, "column_name")
+    return _string(column, op.names) or _UNRESOLVED
+
+
+def _renamed_column(op: _Op) -> tuple[str, str] | None:
     """``(old, new)`` for an ``alter_column`` that renames, else None."""
     new_node = next(
         (item.value for item in op.call.keywords if item.arg == "new_column_name"), None
     )
     if new_node is None:
         return None
-    old = _string(_argument(op.call, 0 if op.batch else 1, "column_name"), strings)
-    return old or "?", _string(new_node, strings) or "?"
+    old = _string(_argument(op.call, 0 if op.batch else 1, "column_name"), op.names)
+    return old or _UNRESOLVED, _string(new_node, op.names) or _UNRESOLVED
 
 
-def _swap_targets(operations: list[_Op], strings: dict[str, str]) -> set[tuple[str, str]]:
+def _resolved(*names: str) -> bool:
+    return _UNRESOLVED not in names
+
+
+def _swap_targets(operations: list[_Op]) -> set[tuple[str, str]]:
     """Columns that a copy added in this migration is renamed to: a type-change swap.
 
     ``add_column(tmp)``, copy, ``drop_column(col)``, then ``alter_column(tmp,
     new_column_name=col)`` keeps ``col``'s data, so that drop is not a destructive one.
-    A rename of a column the migration did not add does not make a drop safe.
+    A rename of a column the migration did not add does not make a drop safe, and
+    neither does an add or a rename whose names are unresolved.
     """
     added: set[tuple[str, str]] = set()
     targets: set[tuple[str, str]] = set()
     for op in operations:
         if op.name == "add_column":
-            column = _added_column(op, strings)
-            if column is not None:
+            column = _added_column(op)
+            if column is not None and _resolved(op.table, column):
                 added.add((op.table, column))
         elif op.name == "alter_column":
-            renamed = _renamed_column(op, strings)
-            if renamed is not None and (op.table, renamed[0]) in added:
+            renamed = _renamed_column(op)
+            if (
+                renamed is not None
+                and _resolved(op.table, *renamed)
+                and (op.table, renamed[0]) in added
+            ):
                 targets.add((op.table, renamed[1]))
     return targets
 
 
-def _sql_text(node: ast.AST | None, strings: dict[str, str]) -> str | None:
+def _sql_text(node: ast.AST | None, strings: Mapping[str, str | None]) -> str | None:
     """The SQL text a call runs: a string, a ``text("...")`` call, or an f-string."""
     if isinstance(node, ast.Call) and _call_name(node) == "text" and node.args:
         node = node.args[0]
@@ -984,10 +1119,13 @@ def _replay(
     columns: dict[tuple[str, str], _Lifetime],
     index_columns: dict[str, tuple[str, ...]],
 ) -> Iterator[Violation]:
-    """Apply one migration's operations to the history, yielding findings if ``report``."""
-    strings = _module_strings(migration.tree)
+    """Apply one migration's operations to the history, yielding findings if ``report``.
+
+    An operation whose table or column is unresolved records nothing: it does not
+    create, rename or authorize dropping any object, and a drop of it is reported.
+    """
     operations = _operations(migration)
-    swaps = _swap_targets(operations, strings)
+    swaps = _swap_targets(operations)
     dropped_indexes: set[str] = set()
     primary_key_tables: set[str] = set()
     here = migration.name
@@ -1007,42 +1145,67 @@ def _replay(
     for op in operations:
         table = op.table
         if op.name == "create_table":
+            if not _resolved(table):
+                continue
             move_columns(table, None)
             tables[table] = _Lifetime(created_in=here)
             for argument in op.call.args[1:]:
-                if isinstance(argument, ast.Call) and (name := _column_name(argument, strings)):
+                if isinstance(argument, ast.Call) and (name := _column_name(argument, op.names)):
                     columns[(table, name)] = _Lifetime(created_in=here)
         elif op.name == "rename_table":
-            new = _string(_argument(op.call, 1, "new_table_name"), strings) or "?"
-            lifetime = tables.pop(table, _Lifetime())
-            tables[new] = replace(lifetime, renamed_in=here)
-            move_columns(table, new)
+            new = _string(_argument(op.call, 1, "new_table_name"), op.names) or _UNRESOLVED
+            lifetime = tables.pop(table, _Lifetime()) if _resolved(table) else None
+            if not _resolved(new):
+                move_columns(table, None)
+                continue
+            # From an unresolved table, whatever now has the new name is unknown.
+            tables[new] = (
+                replace(lifetime, renamed_in=here if _deprecated(new) else "")
+                if lifetime is not None
+                else _Lifetime()
+            )
+            move_columns(new, None)
+            if lifetime is not None:
+                move_columns(table, new)
         elif op.name == "drop_table" and not op.batch:
             lifetime = tables.pop(table, _Lifetime())
             move_columns(table, None)
-            if report and lifetime.created_in != here and not lifetime.retired_before(here):
+            staged = _resolved(table) and (
+                lifetime.created_in == here or lifetime.retired_before(here)
+            )
+            if report and not staged:
                 yield violation(
                     "db-rename-before-drop",
                     op,
                     table,
                     "",
                     "drops a table that no earlier migration renamed to a deprecated name. "
-                    "Rename it first, observe the deployment, then drop it in a later "
+                    "Rename it first (to a name containing `deprecated`, such as "
+                    "`<name>_deprecated`), observe the deployment, then drop it in a later "
                     f"migration ({GUIDE} > Deployment practices).",
                 )
         elif op.name == "add_column":
-            column = _added_column(op, strings)
-            if column is not None:
+            column = _added_column(op)
+            if column is not None and _resolved(table, column):
                 columns[(table, column)] = _Lifetime(created_in=here)
         elif op.name == "alter_column":
-            renamed = _renamed_column(op, strings)
+            renamed = _renamed_column(op)
             if renamed is not None:
-                lifetime = columns.pop((table, renamed[0]), _Lifetime())
-                columns[(table, renamed[1])] = replace(lifetime, renamed_in=here)
+                old, new = renamed
+                lifetime = (
+                    columns.pop((table, old), _Lifetime()) if _resolved(table, old) else None
+                )
+                if _resolved(table, new):
+                    # From an unresolved column, whatever now has the new name is unknown.
+                    columns[(table, new)] = (
+                        replace(lifetime, renamed_in=here if _deprecated(new) else "")
+                        if lifetime is not None
+                        else _Lifetime()
+                    )
         elif op.name == "drop_column":
-            name = _string(_argument(op.call, 0 if op.batch else 1, "column_name"), strings) or "?"
+            name = _dropped_column(op)
             lifetime = columns.pop((table, name), _Lifetime())
-            staged = (
+            staged = _resolved(table, name) and (
                 created_here(table)
                 or lifetime.created_in == here
                 or lifetime.retired_before(here)
@@ -1055,17 +1218,18 @@ def _replay(
                     table,
                     name,
                     "drops a column that no earlier migration renamed to a deprecated name. "
-                    "Rename it first, observe the deployment, then drop it in a later "
+                    "Rename it first (to a name containing `deprecated`, such as "
+                    "`<name>_deprecated`), observe the deployment, then drop it in a later "
                     f"migration ({GUIDE} > Deployment practices).",
                 )
         elif op.name == "drop_index":
-            name = _string(_argument(op.call, 0, "index_name"), strings)
+            name = _string(_argument(op.call, 0, "index_name"), op.names)
             if name:
                 dropped_indexes.add(name)
         elif op.name == "create_index":
-            name = _string(_argument(op.call, 0, "index_name"), strings)
+            name = _string(_argument(op.call, 0, "index_name"), op.names)
             new_columns = _string_list(
-                _argument(op.call, 1 if op.batch else 2, "columns"), strings
+                _argument(op.call, 1 if op.batch else 2, "columns"), op.names
             )
             before = index_columns.get(name or "")
             if (
@@ -1118,7 +1282,7 @@ def _replay(
                 f"operations ({GUIDE} > Types and constraints).",
             )
         elif report and op.name in _SQL_CALLS:
-            sql = _sql_text(_argument(op.call, 0, "statement"), strings)
+            sql = _sql_text(_argument(op.call, 0, "statement"), op.names)
             match = _STORED_ROUTINE.search(_SQL_NOISE.sub(" ", sql)) if sql else None
             if match:
                 yield violation(
@@ -1142,7 +1306,9 @@ def _changes_primary_key(op: _Op) -> bool:
     )
 
 
-def _string_list(node: ast.AST | None, strings: dict[str, str]) -> tuple[str, ...] | None:
+def _string_list(
+    node: ast.AST | None, strings: Mapping[str, str | None]
+) -> tuple[str, ...] | None:
     if not isinstance(node, ast.List | ast.Tuple):
         return None
     values = [_string(element, strings) for element in node.elts]
@@ -1226,14 +1392,18 @@ def edited_migration_violations(
 def unexplained_suppressions(
     violations: Iterable[Violation], sources: dict[str, str]
 ) -> list[str]:
-    """Suppressed findings whose comment gives no ``-- <reason>``."""
+    """Suppressed findings whose suppression comment gives no ``-- <reason>``.
+
+    The reason must follow the marker in the same comment that suppresses the finding;
+    text elsewhere on the line, such as a string literal, does not count.
+    """
+    from dev.lint._framework import suppression_reasons_by_line
+
+    reasons = {path: suppression_reasons_by_line(source) for path, source in sources.items()}
     messages = []
     for violation in violations:
-        lines = sources.get(violation.path, "").splitlines()
-        line = violation.line
-        own = lines[line - 1] if 0 < line <= len(lines) else ""
-        previous = lines[line - 2] if 1 < line <= len(lines) + 1 else ""
-        if not (_REASON_ON_LINE.search(own) or _REASON_ON_NEXT.search(previous)):
+        rules = reasons.get(violation.path, {}).get(violation.line, {})
+        if not (rules.get(violation.rule) or rules.get(RULE_NAME)):
             messages.append(
                 f"{violation.path}:{violation.line}: [{violation.rule}] the suppression needs "
                 f"a reason: `# custom-lint: disable={violation.rule} -- <reason>`"
