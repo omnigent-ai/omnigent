@@ -687,9 +687,22 @@ def test_only_the_unit_dogfood_recorded_is_its_own(system, tmp_path) -> None:
     assert not dogfood.existing_host(config, environ).ours
 
 
-def test_update_and_setup_refuse_a_dogfood_unit_a_drop_in_overrides(system, tmp_path) -> None:
+@pytest.mark.parametrize(
+    "drop_in_dir",
+    [
+        "{config}/omnigent-host.service.d",
+        # systemd also reads user-level drop-ins from the data and runtime directories.
+        "/home/u/.local/share/systemd/user/service.d",
+        "/run/user/1000/systemd/user/service.d",
+        "/run/user/1000/systemd/transient/omnigent-host.service.d",
+    ],
+)
+def test_update_and_setup_refuse_a_dogfood_unit_a_drop_in_overrides(
+    system, tmp_path, drop_in_dir
+) -> None:
     install(system, tmp_path, "a")
-    override = str(system.unit.parent / f"{dogfood.HOST_SYSTEMD_UNIT}.d" / "override.conf")
+    directory = drop_in_dir.format(config=system.unit.parent)
+    override = f"{directory}/override.conf"
     system.drop_ins = [override]
     pid = system.host_pid
     system.events.clear()

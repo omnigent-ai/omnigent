@@ -32,6 +32,16 @@ from pathlib import Path
 from typing import TextIO
 
 HOST_SYSTEMD_UNIT = "omnigent-host.service"
+# Where the distro and the admin put units and drop-ins for every user's services.
+SYSTEM_WIDE_USER_UNIT_DIRS = frozenset(
+    {
+        "/etc/systemd/user",
+        "/run/systemd/user",
+        "/usr/local/lib/systemd/user",
+        "/usr/lib/systemd/user",
+        "/lib/systemd/user",
+    }
+)
 UPDATE_UNIT_PREFIX = "omnigent-dogfood-update"
 READY_MARKER = ".dogfood-ready"
 DEFAULT_REMOTE = "https://github.com/omnigent-ai/omnigent.git"
@@ -322,14 +332,15 @@ def classify_host_service(
     :param recorded: ``state.json``'s ``host_unit`` record of the unit dogfood last wrote.
     :param loaded: :func:`loaded_unit`'s properties for the host unit.
     """
-    # Drop-ins for this unit (its own and its `omnigent-` prefix's), and the user's own
-    # `service.d/`. Distro-wide `service.d/` ones elsewhere apply to every service.
+    # Drop-ins for this unit (its own and its `omnigent-` prefix's) always count. Of the
+    # `service.d/` ones that apply to every service, only the distro- and admin-wide ones
+    # don't: any user-level directory (config, data or runtime) can override ExecStart.
     unit_dirs = {f"{HOST_SYSTEMD_UNIT}.d", "omnigent-.service.d"}
 
     def counts(drop_in: Path) -> bool:
         if drop_in.parent.name in unit_dirs:
             return True
-        return drop_in.parent.name == "service.d" and drop_in.parent.parent == path.parent
+        return str(drop_in.parent.parent) not in SYSTEM_WIDE_USER_UNIT_DIRS
 
     drop_ins = loaded.get("DropInPaths", "").split()
     overrides = tuple(drop_in for drop_in in drop_ins if counts(Path(drop_in)))
