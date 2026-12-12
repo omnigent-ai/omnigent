@@ -8,13 +8,15 @@ import {
   useSyncExternalStore,
   type ReactNode,
 } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { BotIcon, CircleDashedIcon, HourglassIcon } from "lucide-react";
 import { AvatarStack } from "@/components/PresenceAvatars";
 import { RunningDot } from "@/components/RunningDot";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
+import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import {
+  commentOnTicket,
   factoryKeys,
   listTicketSessionNames,
   type NamedTicketSession,
@@ -22,11 +24,13 @@ import {
   type TicketCardStatus,
 } from "@/lib/factoryApi";
 import { getCurrentUserId, subscribeIdentity } from "@/lib/identity";
+import { relativeTime } from "@/lib/relativeTime";
 import { cn } from "@/lib/utils";
 import { FactoryAvatar } from "./FactoryAvatar";
 import { askAudience, askNeedsViewer, waitingOnText } from "./factoryTicketDecision";
 import { CARD_TOOLTIP_GUARDS } from "./FactoryTicketLabelControls";
-import { apiRoleId } from "./factoryTicketLabels";
+import { apiRoleId, defaultAssigneeRoleId } from "./factoryTicketLabels";
+import { useFactoryIdentities } from "./FactoryTicketRoles";
 
 const REFRESH_MS = 30_000;
 const EXPIRE_MS = 60_000;
@@ -35,6 +39,7 @@ const CardStatusContext = createContext({
   enabled: false,
   viewerId: null as string | null,
   projectId: "",
+  canEdit: false,
 });
 const CardStatusClock = createContext(0);
 export const useCardStatus = () => useContext(CardStatusContext);
@@ -44,11 +49,14 @@ export function CardStatusProvider({
   projectId,
   enabled,
   visible,
+  canEdit = false,
   children,
 }: {
   projectId: string;
   enabled: boolean;
   visible: boolean;
+  /** The viewer's board edit permission; a viewer who can't edit can't post a Wake comment. */
+  canEdit?: boolean;
   children: ReactNode;
 }) {
   const client = useQueryClient();
@@ -83,7 +91,10 @@ export function CardStatusProvider({
       document.removeEventListener("visibilitychange", tick);
     };
   }, [client, projectId, enabled, visible]);
-  const value = useMemo(() => ({ enabled, viewerId, projectId }), [enabled, viewerId, projectId]);
+  const value = useMemo(
+    () => ({ enabled, viewerId, projectId, canEdit }),
+    [enabled, viewerId, projectId, canEdit],
+  );
   return (
     <CardStatusContext.Provider value={value}>
       <CardStatusClock.Provider value={now}>{children}</CardStatusClock.Provider>
@@ -156,6 +167,145 @@ export function TicketCardStatusLine({
       <span data-testid="factory-card-status-text" className="min-w-0 flex-1 truncate" title={text}>
         {text}
       </span>
+    </span>
+  );
+}
+
+/** How long the card's stall clock has run, once it's past its limit with no linked agent running. */
+export function stalledFor(
+  status: TicketCardStatus | null | undefined,
+  now: number,
+): string | null {
+  const stall = status?.stall;
+  // The server withholds the clock while any linked session may still be working.
+  if (!status || !stall || isStale(status, now)) return null;
+  const serverNow = status.observed_at * 1000 + elapsedSinceReceipt(status, now);
+  if (serverNow / 1000 - stall.idle_since < stall.after_s) return null;
+  return relativeTime(stall.idle_since * 1000, serverNow);
+}
+
+/**
+ * Whether a router name can be @-mentioned: the ticket notification resolver blanks inline
+ * code, so a name with a backtick (or a line break) never resolves to its role.
+ */
+export function routerMentionable(name: string): boolean {
+  return !/[`\r\n]/.test(name);
+}
+
+/** The card's stall note and Wake the Lead; shown only while the card reads as stalled. */
+export function TicketCardStall({
+  ticketId,
+  status,
+}: {
+  ticketId: string;
+  status: TicketCardStatus | null | undefined;
+}) {
+  const { enabled, projectId, canEdit } = useCardStatus();
+  const now = useContext(CardStatusClock);
+  const idleFor = enabled ? stalledFor(status, now) : null;
+  if (idleFor === null) return null;
+  return (
+    <StalledNote projectId={projectId} ticketId={ticketId} idleFor={idleFor} canEdit={canEdit} />
+  );
+}
+
+function StalledNote({
+  projectId,
+  ticketId,
+  idleFor,
+  canEdit,
+}: {
+  projectId: string;
+  ticketId: string;
+  idleFor: string;
+  canEdit: boolean;
+}) {
+  const queryClient = useQueryClient();
+  const identities = useFactoryIdentities(projectId);
+  // Pending state arrives a tick late, so a second click in that gap reads this instead.
+  const sent = useRef(false);
+  const routerId = defaultAssigneeRoleId(identities.data?.router_identity_id);
+  // A comment @mentions the router by its role name, so Wake waits for that name to load.
+  const routerName =
+    identities.data?.data.find((identity) => identity.id === routerId)?.name ?? null;
+  const who = routerName === null ? "" : routerName === "Lead" ? "the Lead" : routerName;
+  const mentionable = routerName !== null && routerMentionable(routerName);
+  const wake = useMutation({
+    mutationFn: (name: string) =>
+      commentOnTicket(
+        projectId,
+        ticketId,
+        // The router's name stands alone on its line, so the mention can't run into prose.
+        `@${name}\nWake from the board: this ticket has had no one on it for ${idleFor}. ` +
+          "Please find out why and get it moving.",
+      ),
+    onSuccess: () => void queryClient.invalidateQueries({ queryKey: factoryKeys.board(projectId) }),
+    onError: () => {
+      sent.current = false;
+    },
+  });
+  return (
+    <span
+      data-testid="factory-card-stall"
+      className="flex min-w-0 flex-wrap items-center gap-2 text-xs"
+    >
+      <span className="min-w-0 flex-1 truncate font-medium text-amber-800 dark:text-amber-300">
+        {`Stalled · no one on this for ${idleFor}`}
+      </span>
+      {wake.isSuccess ? (
+        <span className="text-muted-foreground">{`Wake sent to ${who}`}</span>
+      ) : (
+        <Button
+          size="sm"
+          variant="outline"
+          disabled={!canEdit || !mentionable || wake.isPending}
+          title={
+            !canEdit
+              ? "You can view this board but not comment on it"
+              : routerName === null
+                ? "Loading the project's router"
+                : mentionable
+                  ? `Ask ${who} to find out why and get this moving`
+                  : "This router's name has a backtick, so a comment can't mention it"
+          }
+          onClick={(event) => {
+            // The card is a link; the button must not also open the ticket.
+            event.preventDefault();
+            event.stopPropagation();
+            if (!canEdit || sent.current || routerName === null || !mentionable) return;
+            sent.current = true;
+            wake.mutate(routerName);
+          }}
+        >
+          {mentionable ? `Wake ${who}` : "Wake"}
+        </Button>
+      )}
+      {identities.isError && (
+        <span role="alert" className="w-full text-destructive">
+          Couldn't load the project's router, so Wake is unavailable.{" "}
+          <Button
+            size="sm"
+            variant="ghost"
+            onClick={(event) => {
+              event.preventDefault();
+              event.stopPropagation();
+              void identities.refetch();
+            }}
+          >
+            Retry
+          </Button>
+        </span>
+      )}
+      {routerName !== null && !mentionable && (
+        <span className="w-full text-muted-foreground">
+          Wake is unavailable: a comment can't @-mention a router whose name has a backtick.
+        </span>
+      )}
+      {wake.isError && (
+        <span role="alert" className="w-full text-destructive">
+          {`Couldn't wake ${who}: ${wake.error.message}`}
+        </span>
+      )}
     </span>
   );
 }

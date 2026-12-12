@@ -742,6 +742,7 @@ function FactoryProjectHome({
           projectId={projectId}
           enabled={settings.data.beta_available === true}
           visible={!boardHidden}
+          canEdit={canEditBoard(level)}
         >
           <TicketCardRelationsProvider>
             <FactoryTicketBoard
