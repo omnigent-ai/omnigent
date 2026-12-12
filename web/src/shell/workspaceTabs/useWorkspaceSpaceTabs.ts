@@ -42,7 +42,7 @@ export interface WorkspaceSpaceTabsOptions {
   canFullScreen: boolean;
   maximized: boolean;
   onToggleMaximized: () => void;
-  /** Fills the window leaving the left sidebar as it is, for a space opened from the sidebar. */
+  /** Fills the window leaving the left sidebar as it is. */
   onMaximizeKeepingSidebar?: () => void;
   onReveal?: () => void;
 }
@@ -164,10 +164,10 @@ export function useWorkspaceSpaceTabs({
     onReveal,
     // A drawer or a grid cell can't fill the window, so its spaces always show docked.
     maximized: canFullScreen && maximized,
-    onMaximizedChange: (next, options) => {
+    onMaximizedChange: (next) => {
       if (!canFullScreen || next === maximized) return;
       if (!next) leaveFullScreen();
-      else if (options?.keepSidebar && onMaximizeKeepingSidebar) onMaximizeKeepingSidebar();
+      else if (onMaximizeKeepingSidebar) onMaximizeKeepingSidebar();
       else onToggleMaximized();
     },
     routed,

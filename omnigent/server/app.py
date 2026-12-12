@@ -211,7 +211,7 @@ from omnigent.server.runner_session_init import (
     is_session_agent_removed,
     runner_response_error_body,
 )
-from omnigent.server.scheduled import ScheduledTaskScheduler
+from omnigent.server.scheduled import ScheduledTaskScheduler, session_triggers
 from omnigent.server.scheduled.config import ScheduledTaskSchedulerConfig
 from omnigent.server.scheduled.dispatch_scheduler import (
     PersistentTaskScheduler,
@@ -541,6 +541,9 @@ class ServerInfoResponse(BaseModel):
     scheduled_task_projects: bool = False
     # Bounded latest-failure feed for the Inbox.
     scheduled_task_inbox: bool = False
+    # Scheduled tasks accept an ``omnigent`` ``trigger_config`` that runs them on
+    # Omnigent session/project events (``session_triggers``); older servers reject it.
+    scheduled_task_session_triggers: bool = False
     # Grants can be added through ``/v1/scheduled-tasks/{id}/permissions``: needs
     # ``automations_v2`` and a store that keeps them. Listing and removing need only the
     # store, through the API; the automation pages need the flag.
@@ -2717,6 +2720,15 @@ def create_app(
     )
     automations_enabled = resolved_feature_flags.enabled(Feature.AUTOMATIONS)
     automations_v2_enabled = resolved_feature_flags.enabled(Feature.AUTOMATIONS_V2)
+    # Only the database scheduler claims event runs. A server without this code runs an
+    # event-triggered task on its placeholder rule and can claim its event runs, so the
+    # flag goes on only once every server on the database has this code.
+    session_triggers_enabled = (
+        automations_enabled
+        and automations_v2_enabled
+        and scheduled_task_store is not None
+        and resolved_feature_flags.enabled(Feature.SESSION_TRIGGERS)
+    )
     # Without a store there are no automations, so neither mode starts a scheduler.
     if automations_enabled and automations_v2_enabled and scheduled_task_store is not None:
         if not isinstance(scheduled_task_store, ScheduledTaskDispatchStore):
@@ -3091,6 +3103,13 @@ def create_app(
         # The release flag selects one scheduler for the lifetime of this server.
         scheduler_start_retry: asyncio.Task[None] | None = None
         scheduled_task_scheduler: ScheduledTaskScheduler | PersistentTaskScheduler | None = None
+        session_triggers.configure(
+            scheduled_task_store if automations_enabled and automations_v2_enabled else None,
+            conversation_store,
+            permission_store,
+            factory_runtime=app_inst.state.factory,
+            is_enabled=lambda: app_inst.state.feature_flags.enabled(Feature.SESSION_TRIGGERS),
+        )
         if automations_enabled and scheduled_task_store is not None:
             from omnigent.server.scheduled.fire import (
                 ClaimedRunExecutor,
@@ -3327,6 +3346,8 @@ def create_app(
                 unregister_factory_tools()
             install_background_title_coordinator(None)
             session_pull_requests.install_refresher(None)
+            # Another app in this process must not record into this one's stores.
+            session_triggers.configure(None)
             await pull_request_refresher.aclose()
             if app.state.factory_retention_task is not None:
                 app.state.factory_retention_task.cancel()
@@ -3703,6 +3724,7 @@ def create_app(
         app.state.memory_available() and memory_store is not None and memory_store.supports_search
     )
     app.state.scheduled_task_dispatch_enabled = automations_v2_enabled
+    app.state.scheduled_task_session_triggers_enabled = session_triggers_enabled
     # Agent timers are scheduled tasks only the database scheduler fires. Creating them
     # waits for the release feature, until every server on the database reads them.
     app.state.session_timers_enabled = (
@@ -5052,6 +5074,12 @@ def create_app(
                 },
                 "scheduled_task_projects": automations_enabled and project_store is not None,
                 "scheduled_task_inbox": automations_enabled,
+                "scheduled_task_session_triggers": (
+                    automations_enabled
+                    and automations_v2_enabled
+                    and scheduled_task_store is not None
+                    and app.state.feature_flags.enabled(Feature.SESSION_TRIGGERS)
+                ),
                 "scheduled_task_one_time": automations_enabled
                 and bool(app.state.one_time_automations_enabled),
                 "scheduled_task_sharing": automation_sharing,

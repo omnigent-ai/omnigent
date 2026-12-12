@@ -678,10 +678,17 @@ the header menu), and each place is a separate entry point.
 - `spaces`: with the server's `spaces` feature on, a session's side panel
   shows the spaces linked to it as tabs, and **New → Space** adds one; with it
   off none of this appears. A tab can fill the screen, leaving only the space
-  and its **Open session** button. Opening a space from inside the app (the
-  Space page, its pin under **Spaces** in the sidebar, an in-app link) fills the
-  screen and leaves the sidebar as it was; loading a space's link fresh fills
-  the screen with the sidebar collapsed. A space action that needs a session
+  and its **Open session** button. Full screen never changes the left sidebar:
+  open or closed, it stays that way when a space fills the screen and when it
+  returns. Two remembered modes, kept in this browser, decide how a space opens.
+  A space opened from the Spaces page, its pin under **Spaces** in the sidebar,
+  or a space link (new tab or in-app) uses the mode last chosen for that space,
+  and fills the screen if none was chosen. A session whose panel shows the space
+  uses the mode last chosen for that space in that session, and opens it docked
+  if none was. Toggling full screen in a session's panel records the choice for
+  that space and that session; the Full screen button of a space beside New
+  session records it for the space. A `?space=` link (a reload or a shared
+  view) shows its full-screen view without recording a choice. A space action that needs a session
   keeps the space full screen: it goes to the linked session, or opens the
   **Create session** menu over a dimmed page, and the session created there is
   linked to the space and gets the action. On a phone, the session header's menu
@@ -2269,13 +2276,13 @@ its discoverability.
   drafts (Resume building, leave, reload, Discard) and the direct Build
   (`test_space_build_direct.py`: Build starts the session and opens it). `web/src/shell/AppShell.test.tsx`
   ("space full screen contract") renders the real shell: an in-app open keeps the
-  sidebar as it was, a fresh link collapses it. `web/src/spaces/host/spaceSession.test.ts`
+  sidebar as it was, and a fresh link leaves it as it was too. `web/src/spaces/host/spaceSession.test.ts`
   (same name) covers actions staying full screen and the Create session menu;
   `web/src/spaces/ui/SpaceRailTabs.test.tsx` covers the tabs, New → Space and
   full screen, and `web/src/spaces/ui/SpaceOpenSessionButton.test.tsx` the menu.
   By hand: start a local server with `OMNIGENT_FEATURES=spaces`, create a space
   from the Spaces page, open it from the sidebar pin (sidebar stays) and from its
-  copied link in a new tab (sidebar collapses). With
+  copied link in a new tab (sidebar stays as it was; the space opens in the mode last chosen for it). With
   `OMNIGENT_FEATURES=spaces,workspace_sidebar_v2` the same steps show the space as a
   tab of the tabs sidebar (`WorkspaceTabsPanel.spaces.test.tsx`,
   `tests/e2e_ui/spaces/test_space_tabs_sidebar.py`). The templates' own buttons send

@@ -1213,6 +1213,17 @@ class PersistentTaskScheduler:
                     next_run = await self._next_occurrence(task, now)
                     if self._stopped:
                         return
+                    if task.trigger_config is not None and next_run is not None:
+                        # An event-triggered task's rule is for servers that can't read its
+                        # trigger; this one runs it on events only.
+                        with workspace_scope(task.workspace_id):
+                            await asyncio.to_thread(
+                                self._store.skip_scheduled_occurrence,
+                                task,
+                                now=now,
+                                next_run_at=next_run,
+                            )
+                        continue
                     ready_at = self._stagger_ready_at(
                         task, next_run=next_run, stagger_seconds=stagger_seconds
                     )

@@ -277,6 +277,7 @@ from omnigent.server.routes._sessions.orchestration import (
 )
 from omnigent.server.routes.scheduled_task_permissions import request_from_agent
 from omnigent.server.sandbox_profile_launch import prepare_profile, record_profile
+from omnigent.server.scheduled import session_triggers
 from omnigent.server.schemas import (
     AutomaticSessionRenameRequest,
     AutomaticSessionRenameResponse,
@@ -2484,6 +2485,7 @@ def register_core_routes(
                 # create returns. Still pushed when the managed guard fails: the
                 # owned row stays visible either way (see the grant above).
                 _announce_session_added(user_id, resp.id)
+                session_triggers.notify("session.created", resp.id, occurrence="created")
 
         except IdentitySessionTaken as taken:
             await _accept_initial_input(
@@ -3028,6 +3030,7 @@ def register_core_routes(
                     request, result.session_id, parsed_metadata.initial_input, user_id
                 )
             _announce_session_added(user_id, result.session_id)
+            session_triggers.notify("session.created", result.session_id, occurrence="created")
             # Managed bundle create: provision a sandbox host for the
             # just-uploaded session-scoped agent (same background launch as
             # the JSON path). The managed runner fetches the uploaded bundle
@@ -4415,6 +4418,7 @@ def register_core_routes(
         )
         if updated is None:
             return AutomaticSessionRenameResponse(renamed=False, reason="title_changed")
+        session_triggers.notify("session.renamed", session_id, conversation=updated)
         return AutomaticSessionRenameResponse(renamed=True, title=updated.title)
 
     @router.post(
@@ -4479,6 +4483,7 @@ def register_core_routes(
         )
         if updated is None:
             return AutomaticSessionRenameResponse(renamed=False, reason="title_changed")
+        session_triggers.notify("session.renamed", session_id, conversation=updated)
         return AutomaticSessionRenameResponse(renamed=True, title=updated.title)
 
     @router.post(
@@ -4643,6 +4648,7 @@ def register_core_routes(
         await asyncio.to_thread(
             conversation_store.delete_label, session_id, pinned_label_key(user_id)
         )
+        session_triggers.notify("session.archived", session_id)
         return True
 
     if register_session_archive is not None:
@@ -5041,6 +5047,8 @@ def register_core_routes(
         conv = pre_write_conv
         if conv is None:
             raise _session_not_found()
+        # Compared after the update, to report renames and archive transitions.
+        title_before, archived_before = conv.title, conv.archived
         confirmation = request.scope.get("agent_runner_confirmation")
         if confirmation is not None:
             if confirmation != (session_id, conv.runner_id):
@@ -5533,6 +5541,8 @@ def register_core_routes(
         if update_result is None:
             raise _session_not_found()
         updated = update_result.conversation
+        if body.title is not None and updated.title != title_before:
+            session_triggers.notify("session.renamed", session_id, conversation=updated)
         effort_changed = update_result.reasoning_effort_changed
         saved = live_change.position() if live_change is not None else 0
         if body.silent:
@@ -5807,6 +5817,10 @@ def register_core_routes(
             await _set_session_archived(
                 request, session_id, body.archived, delete_worktree=body.delete_worktree
             )
+            if body.archived is True and not archived_before:
+                session_triggers.notify("session.archived", session_id)
+            elif body.archived is False and archived_before:
+                session_triggers.notify("session.unarchived", session_id)
         # Some labels are cleared by DELETE, not by upserting an empty value:
         # the project membership (empty = "remove from project") and the pinned
         # flag (empty = "unpin"). Split any empty-valued clear keys out before
@@ -6795,6 +6809,9 @@ def register_core_routes(
             # A continuation is announced once placed, with the source's sharing.
             if not body.side_chat and not continue_source:
                 _announce_session_added(user_id, new_conv.id)
+            # A side chat is still a session its owner's automations hear of.
+            if not continue_source:
+                session_triggers.notify("session.created", new_conv.id, occurrence="created")
         # Default-public grant only after the managed launch was accepted (see
         # the create paths). A side chat is a private scratch fork of the
         # caller's own view; a continuation takes its source's sharing instead.
@@ -7485,6 +7502,7 @@ def register_core_routes(
                 await _stop_superseded_loops(source.id, conversation_store)
                 # Placed and shared as the source is: now the owner's tabs list it.
                 _announce_session_added(user_id, fork.id)
+                session_triggers.notify("session.created", fork.id, occurrence="created")
 
                 # Best-effort, as for native supersession: the fork already holds the
                 # work, so a lost notice must not strand it unreturned.

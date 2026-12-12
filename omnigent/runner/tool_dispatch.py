@@ -5643,6 +5643,7 @@ _SCHEDULED_TASK_CREATE_FIELDS = (
     "name",
     "prompt",
     "rrule",
+    "trigger_config",
     "agent_id",
     "timezone",
     "model_override",
@@ -5666,6 +5667,7 @@ _SCHEDULED_TASK_UPDATE_FIELDS = (
     "name",
     "prompt",
     "rrule",
+    "trigger_config",
     "agent_id",
     "timezone",
     "model_override",
@@ -5718,6 +5720,11 @@ _SCHEDULED_TASK_GATED_FIELDS = (
         "scheduled_task_retries",
         "does not support max_retries; omit it: a new task then runs without automatic "
         "retries, and an update keeps the number the task has",
+    ),
+    (
+        ("trigger_config",),
+        "scheduled_task_session_triggers",
+        "does not support event triggers (trigger_config); use a schedule (rrule) instead",
     ),
 )
 
