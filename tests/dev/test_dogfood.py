@@ -645,6 +645,12 @@ def test_only_the_unit_dogfood_recorded_is_its_own(system, tmp_path) -> None:
     system.drop_ins = [override]
     host = dogfood.existing_host(config, environ)
     assert not host.ours and host.overrides == (override,)
+    # A distro-wide drop-in for every user service (Fedora ships one) doesn't count.
+    distro_wide = "/usr/lib/systemd/user/service.d/10-timeout-abort.conf"
+    system.drop_ins = [distro_wide]
+    assert dogfood.existing_host(config, environ).ours
+    system.drop_ins = [distro_wide, override]
+    assert dogfood.existing_host(config, environ).overrides == (override,)
     system.drop_ins = []
     system.fragment = "/etc/systemd/user/omnigent-host.service"
     assert not dogfood.existing_host(config, environ).ours
