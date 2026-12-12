@@ -334,6 +334,20 @@ describe("useWorkspaceChangedFiles gating", () => {
     expect(result.current.error?.message).toBe(BUNDLE_CONFLICT_ERROR.message);
   });
 
+  it("shows the reason the server relays for a failed runner scan", async () => {
+    onlineMock.mockReturnValue(true);
+    fetchMock
+      .mockResolvedValueOnce(environmentResponse())
+      .mockResolvedValueOnce(jsonResponse({ detail: "git status timed out after 5.0s" }, 502));
+
+    const { result } = renderHook(() => useWorkspaceChangedFiles("conv_slow_git"), {
+      wrapper: Wrap,
+    });
+
+    await waitFor(() => expect(result.current.isError).toBe(true));
+    expect(result.current.error?.message).toBe("git status timed out after 5.0s");
+  });
+
   it("does not fetch when the runner is offline and the host is also down", async () => {
     onlineMock.mockReturnValue(false);
     hostOnlineMock.mockReturnValue(false);
