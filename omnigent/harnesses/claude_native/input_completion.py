@@ -85,22 +85,26 @@ class ClaudeInputBoundaries:
             self._anchors.discard((path, anchor))
         return boundary
 
-    def receipt(self, path: str, offset: int) -> dict[str, object]:
+    def receipt(
+        self, path: str, offset: int, transcript_root: Path | None = None
+    ) -> dict[str, object]:
+        """Describe the candidates for *path*; ``transcript_root`` confines each read."""
         return {
             "path": path,
             "offset": offset,
             "boundaries": [
-                self._describe(old_path, anchor)
+                self._describe(old_path, anchor, transcript_root)
                 for old_path, anchor in self._anchors
                 if old_path == path
             ],
         }
 
-    def acknowledge(self, path: str, offset: int) -> None:
+    def acknowledge(self, path: str, offset: int, transcript_root: Path | None = None) -> None:
+        """Drop candidates the posted offset consumed; ``transcript_root`` confines each read."""
         self._posted[path] = max(offset, self._posted.get(path, -1))
         for candidate_path, anchor in list(self._anchors):
             if candidate_path != path:
                 continue
-            following = self._describe(path, anchor).get("next_input_offset")
+            following = self._describe(path, anchor, transcript_root).get("next_input_offset")
             if type(following) is int and following <= offset:
                 self._anchors.discard((path, anchor))

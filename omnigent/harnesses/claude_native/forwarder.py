@@ -6124,6 +6124,7 @@ async def _forward_available_items(
                 session_id=session_id,
                 item=item,
                 input_boundaries=dedupe.input_boundaries,
+                transcript_root=transcript_root,
             )
         except httpx.HTTPError as exc:
             decision = retry_tracker.record_failure(retry_key, exc, session_id=session_id)
@@ -6609,6 +6610,7 @@ async def _post_external_conversation_item(
     session_id: str,
     item: ClaudeTranscriptItem,
     input_boundaries: ClaudeInputBoundaries | None = None,
+    transcript_root: Path | None = None,
 ) -> None:
     """
     Post one mirrored transcript item to the Sessions API.
@@ -6616,6 +6618,8 @@ async def _post_external_conversation_item(
     :param client: Omnigent HTTP client.
     :param session_id: Omnigent session/conversation id.
     :param item: Transcript-derived conversation item.
+    :param transcript_root: The session's trusted transcript root when sandboxed; the
+        boundary reads confine to it, ``None`` when unsandboxed.
     :returns: None.
     :raises httpx.HTTPError: If the Omnigent request fails or is rejected.
     """
@@ -6633,7 +6637,10 @@ async def _post_external_conversation_item(
         and item.data.get("role") == "user"
     ):
         receipt = await asyncio.to_thread(
-            input_boundaries.receipt, item.transcript_path, item.transcript_offset
+            input_boundaries.receipt,
+            item.transcript_path,
+            item.transcript_offset,
+            transcript_root,
         )
         observe(session_id, "claude_receipt", {**receipt, "source_id": item.source_id})
     # The server caps output after body validation; cap the mirror before upload
@@ -6686,7 +6693,10 @@ async def _post_external_conversation_item(
         and item.transcript_offset is not None
     ):
         await asyncio.to_thread(
-            input_boundaries.acknowledge, item.transcript_path, item.transcript_offset
+            input_boundaries.acknowledge,
+            item.transcript_path,
+            item.transcript_offset,
+            transcript_root,
         )
 
 
