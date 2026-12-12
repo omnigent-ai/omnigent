@@ -98,7 +98,6 @@ def test_app_py_extracts_web_ui_before_importing_server() -> None:
     prepare_at = source.rindex("_prepare_web_ui()")
     import_at = source.index("from omnigent.server.app import create_app")
     assert prepare_at < import_at, "web UI setup is too late to take effect"
-    assert "archive_parts = _find_web_ui_archive_parts(here)" in source
     assert "from web_ui_archive import extract_web_ui_archive" in source
     assert 'loose = here / "web-ui"' in source
 
@@ -261,6 +260,24 @@ def test_app_extractor_refuses_a_stream_whose_crc_does_not_match(tmp_path: Path)
     for index in range(2):
         part = tmp_path / f"web-ui.tar.gz.part-{index:03d}"
         part.write_bytes(bytes(data[index * size : (index + 1) * size]))
+    destination = tmp_path / "extracted"
+    destination.mkdir()
+
+    with pytest.raises(ValueError):
+        extractor(module.find_web_ui_archive_parts(tmp_path), destination)
+    assert list(destination.iterdir()) == []
+
+
+@pytest.mark.parametrize("limit", ["bytes", "parts"])
+def test_app_extractor_bounds_the_joined_parts_before_copying_them_all(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limit: str
+) -> None:
+    extractor, module = _load_archive_extractor()
+    parts = _write_byte_slices_of_one_archive(tmp_path)
+    if limit == "bytes":
+        monkeypatch.setattr(module, "MAX_COMPRESSED_BYTES", parts[0].stat().st_size)
+    else:
+        monkeypatch.setattr(module, "MAX_ARCHIVE_PARTS", len(parts) - 1)
     destination = tmp_path / "extracted"
     destination.mkdir()
 

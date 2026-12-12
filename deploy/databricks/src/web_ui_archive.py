@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import gzip
-import shutil
 import tarfile
 import tempfile
 import zlib
@@ -21,6 +20,10 @@ MAX_EXTRACTED_BYTES = 100 * 1024 * 1024
 # The tar stream adds a 512-byte header plus up to 511 bytes of padding per
 # member, and end-of-archive blocks, on top of the members' own bytes.
 _MAX_TAR_STREAM_BYTES = MAX_EXTRACTED_BYTES + MAX_MEMBERS * 1024 + 64 * 1024
+# The joined compressed parts are copied to a temporary file before they are
+# checked; bound that copy too (gzip accepts trailing zero padding for free).
+MAX_ARCHIVE_PARTS = 64
+MAX_COMPRESSED_BYTES = MAX_EXTRACTED_BYTES
 _PART_PREFIX = f"{ARCHIVE_NAME}.part-"
 
 
@@ -40,10 +43,17 @@ def extract_web_ui_archive(parts: Sequence[Path], destination: Path) -> None:
         anything is written to ``destination``.
     """
     _check_parts_are_contiguous(parts)
+    if len(parts) > MAX_ARCHIVE_PARTS:
+        raise ValueError(f"archive has too many parts ({len(parts)})")
     with tempfile.TemporaryFile() as joined:
+        copied = 0
         for part in parts:
             with part.open("rb") as handle:
-                shutil.copyfileobj(handle, joined)
+                while chunk := handle.read(1024 * 1024):
+                    copied += len(chunk)
+                    if copied > MAX_COMPRESSED_BYTES:
+                        raise ValueError("archive parts exceed the compressed size limit")
+                    joined.write(chunk)
         joined.seek(0)
         try:
             # tarfile can stop at a damaged header without reading the gzip
