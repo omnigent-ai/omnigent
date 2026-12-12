@@ -70,7 +70,9 @@ Run setup from a terminal that isn't a session on the host it installs. When set
 runs again over its own host, it waits up to `OMNIGENT_DOGFOOD_DRAIN_TIMEOUT` for
 running turns, including the one that started setup, then replaces the host. If
 setup fails or you stop it (Ctrl-C) after switching `current`, it rolls back the
-same way an update does.
+same way an update does. If setup re-runs on the commit that's already current and
+`host enable` fails, there's nothing to roll back to: it starts the installed unit
+again with `systemctl --user start`.
 
 Setup passes `omnigent host enable` the environment you ran it in. `host enable`
 keeps the variables it allows in the host unit, as when you run it yourself. The

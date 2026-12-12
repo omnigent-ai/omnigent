@@ -808,6 +808,13 @@ def switch_to(
         runner.say(f"rolling back to {old.name} failed too; the host may be down")
         return "rollback failed"
 
+    def restart_same_release() -> None:
+        # Nothing to roll back to, but the switch stopped the host: start the installed
+        # unit again, without rerunning `host enable` or picking an older release.
+        if old_current is not None and host_service_path(environ).exists():
+            with contextlib.suppress(Exception):
+                host_service(runner, "start")
+
     can_roll_back = old_current is not None and old_current != release
     try:
         if try_switch(
@@ -820,9 +827,12 @@ def switch_to(
         outcome = "no rollback"
         if old_current and can_roll_back:
             outcome = roll_back(old_current, "interrupted; rolling back")
+        else:
+            restart_same_release()
         exc.dogfood_outcome = outcome  # type: ignore[attr-defined]
         raise
     if old_current is None or not can_roll_back:
+        restart_same_release()
         return False, "failed"
     return False, roll_back(old_current, "rolling back")
 

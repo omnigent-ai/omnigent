@@ -976,14 +976,18 @@ def test_setup_refuses_a_remote_url_with_credentials(system, tmp_path, monkeypat
     assert not (system.config.home / "repo").exists()
 
 
-def test_a_setup_rerun_whose_host_enable_fails_leaves_the_old_host_running(system, tmp_path):
+@pytest.mark.parametrize("target", ["b", "a"])
+def test_a_setup_rerun_whose_host_enable_fails_leaves_the_old_host_running(
+    system, tmp_path, target
+) -> None:
     install(system, tmp_path, "z")
     install(system, tmp_path, "a")
     # Not release-specific, e.g. an expired sign-in: the old release's enable fails too.
+    # With target "a", setup re-runs on the commit that is already current.
     system.returncodes["enable"] = 1
     system.events.clear()
 
-    assert install(system, tmp_path, "b") == 1
+    assert install(system, tmp_path, target) == 1
 
     assert links(system.config) == ("a", "z")
     assert system.host_pid is not None and system.host_release == "a" * 12
