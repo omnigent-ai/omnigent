@@ -5827,6 +5827,20 @@ def create_runner_app(
                         _history_message_from_body(body)
                     )
                 next_body = all_bodies[-1]
+                # A merged turn is credited to the last person who sent into it, even when
+                # a later system-driven body is the one that starts the turn.
+                # The last human-named input wins; sender-less inputs name the turn only alone.
+                merged_input_id = next(
+                    (
+                        body[field]
+                        for field in ("turn_input_id", "turn_input_unattributed_id")
+                        for body in reversed(all_bodies)
+                        if isinstance(body.get(field), str) and body[field]
+                    ),
+                    None,
+                )
+                if merged_input_id is not None:
+                    next_body["turn_input_id"] = merged_input_id
 
             with scheduled_run_scope(_shared_scheduled_run(all_bodies), session_id=session_id):
                 if _is_sdk_compact_body(next_body):
@@ -6567,6 +6581,26 @@ def create_runner_app(
             phase_scope(ErrorPhase.TURN),
         ):
             try:
+                # Pin the sender once per turn; forwards that arrive mid-turn don't change it.
+                # The server resolves this stored input's sender into the turn-actor label.
+                turn_input_id = msg_body.get("turn_input_id") or msg_body.get(
+                    "turn_input_unattributed_id"
+                )
+                if isinstance(turn_input_id, str) and turn_input_id:
+                    from omnigent.runner.tool_dispatch import (
+                        _TURN_ACTOR_LABEL,
+                        _patch_session_label,
+                    )
+
+                    turn_actor_failure = await _patch_session_label(
+                        server_client, conv, _TURN_ACTOR_LABEL, turn_input_id
+                    )
+                    if turn_actor_failure is not None:
+                        # Fail closed: a queued turn must not run under the previous sender,
+                        # whatever the refusal says.
+                        raise RuntimeError(
+                            f"turn actor could not be recorded: {turn_actor_failure}"
+                        )
                 await _run_turn_bg_setup_and_stream(msg_body, conv, handed_off)
             except _ContextWindowOverflow:
                 # Re-raise so the streaming-phase handler (which publishes the

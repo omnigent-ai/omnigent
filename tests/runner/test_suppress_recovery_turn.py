@@ -821,3 +821,77 @@ async def test_native_activity_during_initialization_distinguishes_turns_from_re
             assert "Continue the existing task" not in content
         assert (await client.post("/v1/sessions", json=payload)).status_code == 201
         assert len(harness.posted_bodies) == int(startup_repaint is not None)
+
+
+class _RecoveryServerClient(_HistoryServerClient):
+    """History with bob's last user input, and a recorder for label PATCHes."""
+
+    def __init__(self, patch_status: int, patch_text: str = "") -> None:
+        self.patches: list[dict[str, Any]] = []
+        self._patch_status = patch_status
+        self._patch_text = patch_text
+
+    async def get(self, url: str, **kwargs: Any) -> Any:
+        del kwargs
+        if url.rstrip("/").endswith("/items"):
+            page = {
+                "object": "list",
+                "data": [
+                    {**_PENDING_USER_MESSAGE, "id": "msg_bob", "created_by": "bob@example.com"}
+                ],
+                "has_more": False,
+            }
+            return self._Resp(page)
+        return self._Resp({})
+
+    async def patch(self, url: str, **kwargs: Any) -> Any:
+        self.patches.append({"url": url, "json": kwargs.get("json")})
+
+        class _Refused:
+            status_code = self._patch_status
+            text = self._patch_text
+            headers: dict[str, str] = {}
+
+            def json(self) -> dict[str, Any]:
+                return {}
+
+            def raise_for_status(self) -> None:
+                pass
+
+        return _Refused()
+
+
+_LEGACY_REFUSAL = (
+    '{"error":{"code":"invalid_input","message":"label \'omnigent.turn_actor\' '
+    'is server-internal and cannot be set by clients"}}'
+)
+
+
+async def _run_recovered_turn(server_client: _RecoveryServerClient) -> Any:
+    app, _pm, harness = _build_sdk_app(server_client)
+    async with _runner_client(app) as client:
+        init_resp = await client.post(
+            "/v1/sessions",
+            json=_session_init_payload(suppress_recovery_turn=False),
+        )
+        assert init_resp.status_code == 201, init_resp.text
+        await asyncio.sleep(0.2)
+    return harness
+
+
+@pytest.mark.asyncio
+async def test_a_recovered_turn_on_an_old_server_runs_without_a_pin() -> None:
+    """An old server refuses the label; a recovered turn makes no pin, so it runs as on main."""
+    server_client = _RecoveryServerClient(400, _LEGACY_REFUSAL)
+    harness = await _run_recovered_turn(server_client)
+    assert len(harness.posted_bodies) == 1
+    assert [p for p in server_client.patches if "omnigent.turn_actor" in str(p["json"])] == []
+
+
+@pytest.mark.asyncio
+async def test_a_recovered_turn_with_factory_off_runs_without_a_pin() -> None:
+    """With Factory off the server accepts no pin; a recovered turn makes none and runs."""
+    server_client = _RecoveryServerClient(200)
+    harness = await _run_recovered_turn(server_client)
+    assert len(harness.posted_bodies) == 1
+    assert [p for p in server_client.patches if "omnigent.turn_actor" in str(p["json"])] == []

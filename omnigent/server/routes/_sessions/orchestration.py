@@ -277,6 +277,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _session_turn_end_notifications,
     _unbound_managed_launch_tasks,
     get_caps,
+    get_server_factory_runtime,
     get_server_runner_router,
     session_stream,
     set_server_runner_router,
@@ -7629,13 +7630,16 @@ async def _ensure_runner_session_initialized(
     :returns: ``True`` when a current runner explicitly confirmed its native
         terminal is ready; ``False`` for legacy or non-native responses.
     """
+    suppress_recovery_turn_on_init = suppress_recovery_turn or await repin_recovered_turn_actor(
+        conv, conversation_store, suppress_recovery_turn=suppress_recovery_turn
+    )
     try:
         if initializer is not None:
             resp = await initializer.initialize(
                 conv,
                 runner_client,
                 timeout=_RUNNER_SESSION_INIT_TIMEOUT_S,
-                suppress_recovery_turn=suppress_recovery_turn,
+                suppress_recovery_turn=suppress_recovery_turn_on_init,
                 trigger=trigger,
             )
         else:
@@ -7648,7 +7652,7 @@ async def _ensure_runner_session_initialized(
                         build_runner_session_init_payload(
                             conv,
                             server_version=VERSION,
-                            suppress_recovery_turn=suppress_recovery_turn,
+                            suppress_recovery_turn=suppress_recovery_turn_on_init,
                         ),
                         conv,
                     ),
@@ -8913,6 +8917,100 @@ async def _record_turn_actor(
         )
 
 
+async def _pins_queued_turns(
+    conv: Conversation,
+    factory: FactoryRuntime | None,
+    runner_router: RunnerRouter | None,
+) -> bool:
+    """Whether a queued turn's sender is pinned by its runner rather than at forward time.
+
+    Checked in order, cheapest first: Factory must be possibly on for the deployment, the
+    session's runner must advertise the pin capability, and the session must belong to a
+    project. Only then is the project owner's flag asked, with the owner read off the event
+    loop, since a memo miss reads the database. Factory's flag can differ per owner, so the
+    owner's flag is the one that counts.
+    """
+    from omnigent.runner.transports.ws_tunnel.frames import TURN_INPUT_PIN_CAPABILITY
+
+    if (
+        factory is None
+        or not factory.may_be_enabled()
+        or runner_router is None
+        or conv.runner_id is None
+        or conv.project_id is None
+        or not runner_router.runner_has_capability(conv.runner_id, TURN_INPUT_PIN_CAPABILITY)
+    ):
+        return False
+    owner = await asyncio.to_thread(factory.project_owner, conv.project_id)
+    return owner is not None and factory.enabled_for(owner)
+
+
+# Newest items read to find the input a runner recovery turn re-runs.
+_RECOVERY_INPUT_PAGE_SIZE = 20
+# Item types the runner keeps when it rebuilds history; any other type is skipped.
+_RUNNER_HISTORY_ITEM_TYPES = frozenset(
+    {"message", "function_call", "function_call_output", "error"}
+)
+
+
+async def repin_recovered_turn_actor(
+    conv: Conversation,
+    conversation_store: ConversationStore,
+    *,
+    suppress_recovery_turn: bool,
+) -> bool:
+    """Point the turn actor at the input a runner recovery turn is about to re-run.
+
+    A runner that restarted mid-turn resumes from its history, and catch-up re-runs the
+    newest kept user message. Neither names the input, so the label would keep the
+    previous sender. Where the resumed input is unknown, the runner must not run a
+    recovery turn, so the caller suppresses it and no sender is written. Writes nothing
+    where the runner resumes its own tail.
+
+    :returns: ``True`` when the input is unresolved and the caller must set
+        ``suppress_recovery_turn`` on the init; ``False`` otherwise.
+    """
+    from omnigent.runner.session_history import CANCELLATION_MARKER_TEXT
+
+    # A running turn is still executing, so the runner resumes nothing and its actor stays.
+    if (
+        suppress_recovery_turn
+        or _session_status_from_cache(conv.id, conv.live_status) == "running"
+    ):
+        return False
+    factory = get_server_factory_runtime()
+    if not await _pins_queued_turns(conv, factory, get_server_runner_router()):
+        return False
+    page = await asyncio.to_thread(
+        conversation_store.list_items,
+        conv.id,
+        limit=_RECOVERY_INPUT_PAGE_SIZE,
+        order="desc",
+    )
+    newest_kept = None
+    for item in page.data:
+        # A compaction tail replays a summary, not the newest message.
+        if item.type == "compaction":
+            break
+        if item.type in _RUNNER_HISTORY_ITEM_TYPES:
+            newest_kept = item
+            break
+    if newest_kept is None:
+        # The resumed input is unknown here, so the runner must not run a recovery turn.
+        return True
+    if not isinstance(newest_kept.data, MessageData):
+        return False
+    message = newest_kept.data
+    if message.role != "user":
+        return False
+    if len(message.content) == 1 and message.content[0].get("text") == CANCELLATION_MARKER_TEXT:
+        return False
+    await asyncio.to_thread(
+        conversation_store.set_label_from_input, conv.id, _TURN_ACTOR_LABEL, newest_kept.id
+    )
+    return False
+
+
 async def _forward_event_to_runner(
     session_id: str,
     conv: Conversation,
@@ -8928,6 +9026,7 @@ async def _forward_event_to_runner(
     agent_revision: str | None = None,
     startup_input_id: str | None = None,
     sender_context: bool = False,
+    pin_turns: bool = False,
 ) -> str:
     """
     Persist a user event and forward it to the runner.
@@ -9089,18 +9188,23 @@ async def _forward_event_to_runner(
         caller_user_id = RESERVED_USER_LOCAL
     if caller_user_id is not None:
         runner_body["caller_user_id"] = caller_user_id
-    # Persist the turn-initiating actor so /policies/evaluate and MCP
-    # tools/call can read it back on any server replica.  Skip system-driven
-    # forwards (sub-agent results, parent-wake carry created_by=None) — they
-    # must not stomp the in-flight turn's actor.
-    # Known gap: a queued message from user B can overwrite this label while
-    # user A's turn is still executing tool calls on a shared session.  The
-    # runner's _active_turns guard prevents two turns from running on the same
-    # session concurrently, but the label is written at server-forward time
-    # (before the runner queues the message), not at runner-turn-start time.
-    # For the common case (sequential users or single-user sessions) this is
-    # correct; strictly concurrent shared-session use is an accepted gap.
-    await _record_turn_actor(conversation_store, session_id, created_by)
+    # Client data never sets the turn input id.
+    runner_body.pop("turn_input_id", None)
+    runner_body.pop("turn_input_unattributed_id", None)
+    turn_input_field: str | None = None
+    # Without a pinning runner, record the sender on every forward with one, as main does.
+    # With one, idle forwards also record or clear it at forward time.
+    if not pin_turns:
+        await _record_turn_actor(conversation_store, session_id, created_by)
+    elif _session_status_from_cache(conv.id, conv.live_status) != "running":
+        # A sender-less forward leaves the actor alone, as main does.
+        await _record_turn_actor(conversation_store, session_id, created_by)
+    if pin_turns:
+        # Every forward names its stored input, so the runner pins each turn to its own input
+        # when it starts. A sender-less input is named separately, so it clears only its own turn.
+        turn_input_field = (
+            "turn_input_id" if created_by is not None else "turn_input_unattributed_id"
+        )
     # Forward request-supplied client-side tool schemas so non-native
     # harnesses can emit (and tunnel) the caller's tools — the runner
     # merges these into the harness tool list (_merge_request_client_tools).
@@ -9423,6 +9527,8 @@ async def _forward_event_to_runner(
         persisted_items = await persist_input()
     # A cold runner replaces this stored, unresolved input with the resolved body by ID.
     runner_body["persisted_item_id"] = persisted_items[0].id
+    if turn_input_field is not None:
+        runner_body[turn_input_field] = persisted_items[0].id
 
     # The runner's sessions-native POST returns 202 immediately
     # and starts the turn as a background task. No streaming
@@ -10376,6 +10482,7 @@ async def _dispatch_session_event_to_runner_impl(
         agent_revision=agent_revision,
         startup_input_id=startup_input.input_id if startup_input is not None else None,
         sender_context=sender_context,
+        pin_turns=await _pins_queued_turns(conv, factory, runner_router),
     )
     return _SessionEventDispatchResult(item_id=item_id, pending_id=None)
 

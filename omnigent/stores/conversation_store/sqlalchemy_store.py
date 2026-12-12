@@ -198,6 +198,7 @@ from omnigent.stores.session_journal_store import (
     reserve_fork_journal,
 )
 from omnigent.util.session_lifecycle import title_without_closed_marker
+from omnigent.util.uuid import parse_uuid
 
 _logger = logging.getLogger(__name__)
 
@@ -764,6 +765,70 @@ def _upsert_prepared_labels(
         return
     for row in rows:
         session.merge(SqlConversationLabel(**row))
+
+
+def _label_from_input_statement(
+    dialect: str,
+    conversation_id: str,
+    label_key: str,
+    input_key: str,
+    stamp: int,
+) -> Any:
+    """
+    One UPSERT that copies an input's sender into a label.
+
+    The sender is read from the input row itself, which must belong to the
+    conversation and have a sender. Callers decide whether a sender was written
+    from the returned key on PostgreSQL and SQLite, and from the row count on MySQL,
+    where SQLAlchemy's drivers report matched rows (``CLIENT.FOUND_ROWS``).
+
+    :param dialect: SQLAlchemy dialect name, e.g. ``"sqlite"``, ``"postgresql"``
+        or ``"mysql"``.
+    :param conversation_id: The conversation that owns the input.
+    :param label_key: The label to set, e.g. ``"omnigent.turn_actor"``.
+    :param input_key: The input's bare hex id.
+    :param stamp: Timestamp written to the label row.
+    :returns: The statement, ready to execute.
+    """
+    workspace = current_workspace_id()
+    columns = ["workspace_id", "conversation_id", "key", "value", "updated_at"]
+    # Literals carry the label columns' types, so they bind the way the ORM writes them.
+    source = select(
+        literal(workspace, SqlConversationLabel.workspace_id.type).label("workspace_id"),
+        literal(conversation_id, SqlConversationLabel.conversation_id.type).label(
+            "conversation_id"
+        ),
+        literal(label_key, SqlConversationLabel.key.type).label("key"),
+        func.substr(SqlConversationItem.created_by, 1, LABEL_VALUE_MAX_LEN).label("value"),
+        literal(stamp, SqlConversationLabel.updated_at.type).label("updated_at"),
+    ).where(
+        SqlConversationItem.workspace_id == workspace,
+        SqlConversationItem.conversation_id == conversation_id,
+        SqlConversationItem.id == input_key,
+        SqlConversationItem.created_by.is_not(None),
+    )
+    stmt: Any
+    if dialect in ("mysql", "mariadb"):
+        from sqlalchemy.dialects.mysql import insert as mysql_insert
+
+        stmt = mysql_insert(SqlConversationLabel).from_select(columns, source)
+        return stmt.on_duplicate_key_update(
+            value=stmt.inserted.value, updated_at=stmt.inserted.updated_at
+        )
+    if dialect == "sqlite":
+        from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+
+        stmt = sqlite_insert(SqlConversationLabel).from_select(columns, source)
+    elif is_postgresql_family(dialect):
+        from sqlalchemy.dialects.postgresql import insert as pg_insert
+
+        stmt = pg_insert(SqlConversationLabel).from_select(columns, source)
+    else:
+        raise NotImplementedError(f"no label-from-input UPSERT for dialect {dialect!r}")
+    return stmt.on_conflict_do_update(
+        index_elements=["workspace_id", "conversation_id", "key"],
+        set_={"value": stmt.excluded.value, "updated_at": stmt.excluded.updated_at},
+    ).returning(SqlConversationLabel.key)
 
 
 def _label_upsert_statement(dialect: str, rows: list[dict[str, Any]]) -> Any | None:
@@ -2317,6 +2382,51 @@ class SqlAlchemyConversationStore(ConversationStore):
             _upsert_labels(session, conversation_id, stable_updates, stamp)
 
         run_write_transaction(self._conv_session_immediate, "set_labels", write)
+
+    def set_label_from_input(self, conversation_id: str, label_key: str, input_id: str) -> bool:
+        """
+        Set *label_key* to the sender of input *input_id* in one UPSERT, or delete it.
+
+        The sender is copied from the input row in the same statement, so the
+        forwarding path and the queued-turn start share one write. An input that is
+        not in this conversation, has no sender, or is malformed deletes the label.
+
+        :returns: ``True`` when a sender was written.
+        """
+        input_key = parse_uuid(input_id)
+        stamp = now_epoch()
+        written: list[bool] = []
+
+        def write(session: Session) -> None:
+            if input_key is not None:
+                dialect = session.bind.dialect.name if session.bind is not None else ""
+                result = cast(
+                    "CursorResult[Any]",
+                    session.execute(
+                        _label_from_input_statement(
+                            dialect, conversation_id, label_key, input_key, stamp
+                        )
+                    ),
+                )
+                # PostgreSQL and SQLite report the written key through RETURNING. MySQL has
+                # no RETURNING, so it counts matched rows, which SQLAlchemy's drivers do.
+                if dialect in ("mysql", "mariadb"):
+                    matched = (result.rowcount or 0) > 0
+                else:
+                    matched = result.first() is not None
+                if matched:
+                    written.append(True)
+                    return
+            session.execute(
+                delete(SqlConversationLabel).where(
+                    SqlConversationLabel.workspace_id == current_workspace_id(),
+                    SqlConversationLabel.conversation_id == conversation_id,
+                    SqlConversationLabel.key == label_key,
+                )
+            )
+
+        run_write_transaction(self._conv_session_immediate, "set_label_from_input", write)
+        return bool(written)
 
     def set_session_state(
         self,

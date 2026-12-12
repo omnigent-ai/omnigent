@@ -16,7 +16,7 @@ import weakref
 from collections import deque
 from dataclasses import dataclass
 from itertools import count
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import cachetools
 import httpx
@@ -64,6 +64,9 @@ from omnigent.stores.conversation_store import (
     CODEX_NATIVE_COLLABORATION_MODE_LABEL_KEY,
     RUNNER_LIVENESS_TTL_S,
 )
+
+if TYPE_CHECKING:
+    from omnigent.factory.runtime import FactoryRuntime
 
 # Pinned to the historical module path so log records keep landing on the
 # ``omnigent.server.routes.sessions`` logger after the split into this package.
@@ -1117,6 +1120,28 @@ def get_server_runner_router() -> RunnerRouter | None:
     return _server_runner_router
 
 
+# Factory runtime for session-init paths with no request in scope (scheduled fires, Codex
+# sessions), set once at app startup (see :func:`set_server_factory_runtime`).
+_server_factory_runtime: FactoryRuntime | None = None
+
+
+def set_server_factory_runtime(factory_runtime: FactoryRuntime | None) -> None:
+    """Stash the Factory runtime for background session-init paths.
+
+    Called once from ``create_app``; ``None`` in Factory-less setups and tests.
+
+    :param factory_runtime: The server's Factory runtime, or ``None``.
+    :returns: None.
+    """
+    global _server_factory_runtime
+    _server_factory_runtime = factory_runtime
+
+
+def get_server_factory_runtime() -> FactoryRuntime | None:
+    """Return the Factory runtime stashed by :func:`set_server_factory_runtime`."""
+    return _server_factory_runtime
+
+
 # Live host-tunnel registry, set once at app startup (see
 # :func:`set_server_host_registry`). Asleep claude-native sessions refill
 # their model catalog from the session's host (the new-session picker's
@@ -1372,10 +1397,12 @@ __all__ = [
     "_shutdown_cancelled_managed_launch_tasks",
     "_unbound_managed_launch_tasks",
     "deny_sentinel",
+    "get_server_factory_runtime",
     "get_server_host_registry",
     "get_server_runner_router",
     "host_interactive_shells_for_request",
     "running_session_ids",
+    "set_server_factory_runtime",
     "set_server_host_registry",
     "set_server_runner_router",
 ]

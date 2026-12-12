@@ -2,14 +2,17 @@
 
 import json
 from contextvars import ContextVar
+from typing import Any
 from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
+import httpx
 import pytest
 
 from omnigent._wrapper_labels import WRAPPER_LABEL_KEY
 from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
+from omnigent.runner.session_init_protocol import SESSION_INIT_PAYLOAD_KEY
 from omnigent.runner.tool_dispatch import execute_tool
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_OWNER, LEVEL_READ
 from omnigent.server.feature_flags import (
@@ -409,6 +412,816 @@ async def test_shared_factory_project_messages_keep_the_turn_author(
             assert store.get_conversation(target_id).labels[_TURN_ACTOR_LABEL] == actor
     finally:
         await session_inputs(app).shutdown()
+
+
+async def test_a_turn_stays_credited_to_its_sender_when_another_person_writes_mid_turn(
+    factory_client_for,  # noqa: F811
+    db_uri,
+    monkeypatch,
+) -> None:
+    """Board writes in A's turn keep A's credit after B's message is forwarded mid-turn."""
+    from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
+    from tests.server.routes.test_factory_identity_sessions import HEADERS, _message
+    from tests.server.test_factory_tools import _call, _with_tools
+
+    client, lead_id, role_id, lead_headers = await _factory_message_peers(
+        factory_client_for, db_uri, direction="lead-to-role", shared=True
+    )
+    app = client._transport.app
+    store = app.state.factory.conversation_store
+    _with_tools(client, db_uri)
+    store.set_labels(lead_id, {"omnigent.startup": "ready"})
+    captured = _stub_late_runner_bind(monkeypatch)
+    project_id = store.get_conversation(role_id).project_id
+    ticket = await client.post(
+        f"/v1/projects/{project_id}/tickets", headers=HEADERS, json={"title": "Check credit"}
+    )
+    assert ticket.status_code == 200, ticket.text
+    ticket_id = ticket.json()["id"]
+
+    async def credited_comment_author(text: str) -> str:
+        failed, output = await _call(
+            client, lead_headers, "ticket_comment", ticket_id=ticket_id, text=text
+        )
+        assert not failed, output
+        events = await client.get(
+            f"/v1/projects/{project_id}/tickets/{ticket_id}/events", headers=HEADERS
+        )
+        assert events.status_code == 200, events.text
+        comments = [event for event in events.json()["data"] if event["kind"] == "comment"]
+        # Events are listed oldest first; the newest comment is the last one.
+        return comments[-1]["user_id"]
+
+    person_a = "bob@example.com"
+    person_b = "alice@example.com"
+    first = await client.post(
+        f"/v1/sessions/{lead_id}/events",
+        headers={"X-Forwarded-Email": person_a},
+        json=_message("Open the ticket for this change"),
+    )
+    assert first.status_code == 202, first.text
+    # The runner reports A's turn as running; B's forward then lands mid-turn.
+    store.set_session_live_status(lead_id, "running")
+    assert await credited_comment_author("First write in A's turn") == person_a
+
+    second = await client.post(
+        f"/v1/sessions/{lead_id}/events",
+        headers={"X-Forwarded-Email": person_b},
+        json={
+            **_message("Also check the rollout notes"),
+            # A client cannot name the queued input through its own data.
+            "data": {
+                **_message("Also check the rollout notes")["data"],
+                "turn_input_id": "mallory-input",
+            },
+        },
+    )
+    assert second.status_code == 202, second.text
+    assert store.get_conversation(lead_id).labels[_TURN_ACTOR_LABEL] == person_a
+    assert await credited_comment_author("Second write, still in A's turn") == person_a
+    assert captured["body"]["turn_input_id"] == captured["body"]["persisted_item_id"]
+    # A's turn ends and the runner starts B's queued turn by naming B's stored input.
+    runner_headers = {
+        key: value for key, value in lead_headers.items() if key != ORCHESTRATION_SOURCE_HEADER
+    }
+    started = await client.patch(
+        f"/v1/sessions/{lead_id}",
+        headers=runner_headers,
+        json={"labels": {_TURN_ACTOR_LABEL: captured["body"]["turn_input_id"]}},
+    )
+    assert started.status_code == 200, started.text
+    assert await credited_comment_author("First write in B's turn") == person_b
+
+
+class _RestartedRunnerClient:
+    """The restarted runner's session-init endpoint, which accepts every init."""
+
+    def __init__(self) -> None:
+        self.posted_paths: list[str] = []
+        self.posted_bodies: list[dict[str, Any]] = []
+
+    async def post(self, url: str, **kwargs: Any) -> httpx.Response:
+        self.posted_paths.append(url)
+        self.posted_bodies.append(kwargs["json"])
+        return httpx.Response(200, json={}, request=httpx.Request("POST", url))
+
+
+async def _restart_runner_session_init(store, session_id: str) -> dict[str, Any]:
+    """Run the server's session-init handshake for a runner that just restarted.
+
+    Returns the init body the runner received.
+    """
+    from omnigent.server.routes import sessions as sessions_mod
+
+    runner = _RestartedRunnerClient()
+    await sessions_mod._ensure_runner_session_initialized(
+        session_id, store.get_conversation(session_id), runner, store
+    )
+    assert runner.posted_paths == ["/v1/sessions"]
+    return runner.posted_bodies[0]
+
+
+async def test_a_restarted_runner_recovers_a_queued_turn_as_its_sender(
+    factory_client_for,  # noqa: F811
+    db_uri,
+    monkeypatch,
+) -> None:
+    """A runner restart mid-turn re-runs B's queued input, so the recovered turn is B's."""
+    from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
+    from tests.server.routes.test_factory_identity_sessions import HEADERS, _message
+    from tests.server.test_factory_tools import _call, _with_tools
+
+    client, lead_id, role_id, lead_headers = await _factory_message_peers(
+        factory_client_for, db_uri, direction="lead-to-role", shared=True
+    )
+    store = client._transport.app.state.factory.conversation_store
+    _with_tools(client, db_uri)
+    store.set_labels(lead_id, {"omnigent.startup": "ready"})
+    _stub_late_runner_bind(monkeypatch)
+    project_id = store.get_conversation(role_id).project_id
+    ticket = await client.post(
+        f"/v1/projects/{project_id}/tickets", headers=HEADERS, json={"title": "Recovered credit"}
+    )
+    assert ticket.status_code == 200, ticket.text
+    ticket_id = ticket.json()["id"]
+    await client.post(
+        f"/v1/sessions/{lead_id}/events",
+        headers={"X-Forwarded-Email": "bob@example.com"},
+        json=_message("First write in A's turn"),
+    )
+    store.set_session_live_status(lead_id, "running")
+    await client.post(
+        f"/v1/sessions/{lead_id}/events",
+        headers={"X-Forwarded-Email": "alice@example.com"},
+        json=_message("Also check the rollout notes"),
+    )
+    # The runner dies before it pins B's input; its disconnect reports the session idle.
+    store.set_session_live_status(lead_id, "idle")
+    await _restart_runner_session_init(store, lead_id)
+    assert store.get_conversation(lead_id).labels[_TURN_ACTOR_LABEL] == "alice@example.com"
+    failed, output = await _call(
+        client, lead_headers, "ticket_comment", ticket_id=ticket_id, text="Recovered turn"
+    )
+    assert not failed, output
+    events = await client.get(
+        f"/v1/projects/{project_id}/tickets/{ticket_id}/events", headers=HEADERS
+    )
+    assert events.status_code == 200, events.text
+    comments = [event for event in events.json()["data"] if event["kind"] == "comment"]
+    assert comments[-1]["user_id"] == "alice@example.com"
+
+
+async def test_a_restart_with_factory_off_adds_no_item_reads_at_init(
+    factory_client_for,  # noqa: F811
+    db_uri,
+    monkeypatch,
+) -> None:
+    """With Factory off, session init reads no items and leaves the turn actor alone."""
+    from omnigent.server.feature_flags import FeatureFlags
+    from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
+    from tests._helpers.statements import recorded_statements
+    from tests.server.routes.test_factory_identity_sessions import _message
+
+    client, lead_id, _, _ = await _factory_message_peers(
+        factory_client_for, db_uri, direction="lead-to-role", shared=True
+    )
+    app = client._transport.app
+    store = app.state.factory.conversation_store
+    _stub_late_runner_bind(monkeypatch)
+    store.set_labels(lead_id, {"omnigent.startup": "ready"})
+    await client.post(
+        f"/v1/sessions/{lead_id}/events",
+        headers={"X-Forwarded-Email": "bob@example.com"},
+        json=_message("Queued while Factory is off"),
+    )
+    app.state.feature_flags = FeatureFlags()
+    store.set_session_live_status(lead_id, "idle")
+    with recorded_statements(db_uri) as statements:
+        await _restart_runner_session_init(store, lead_id)
+    assert not any("conversation_items" in str(statement) for statement in statements)
+    assert store.get_conversation(lead_id).labels[_TURN_ACTOR_LABEL] == "bob@example.com"
+
+
+@pytest.mark.parametrize("tail", ["compaction", "long-skipped-run"])
+async def test_a_restart_past_a_compaction_or_a_long_skipped_run_suppresses_recovery(
+    factory_client_for,  # noqa: F811
+    db_uri,
+    monkeypatch,
+    tail,
+) -> None:
+    """Where the resumed input is unknown, init suppresses recovery and writes no actor."""
+    from omnigent.entities.conversation import (
+        CompactionData,
+        NewConversationItem,
+        ReasoningData,
+    )
+    from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
+    from tests.server.routes.test_factory_identity_sessions import _message
+
+    client, lead_id, _, _ = await _factory_message_peers(
+        factory_client_for, db_uri, direction="lead-to-role", shared=True
+    )
+    store = client._transport.app.state.factory.conversation_store
+    _stub_late_runner_bind(monkeypatch)
+    store.set_labels(lead_id, {"omnigent.startup": "ready"})
+    await client.post(
+        f"/v1/sessions/{lead_id}/events",
+        headers={"X-Forwarded-Email": "bob@example.com"},
+        json=_message("First write in A's turn"),
+    )
+    store.set_session_live_status(lead_id, "running")
+    await client.post(
+        f"/v1/sessions/{lead_id}/events",
+        headers={"X-Forwarded-Email": "alice@example.com"},
+        json=_message("Queued behind A"),
+    )
+    if tail == "compaction":
+        tail_items = [
+            NewConversationItem(
+                type="compaction",
+                response_id="resp_compact",
+                data=CompactionData(summary="Earlier work", last_item_id="item-x", token_count=1),
+            )
+        ]
+    else:
+        tail_items = [
+            NewConversationItem(
+                type="reasoning",
+                response_id="resp_skipped",
+                data=ReasoningData(agent="model", summary=[]),
+            )
+            for _ in range(25)
+        ]
+    store.append(lead_id, tail_items)
+    store.set_session_live_status(lead_id, "idle")
+    init_body = await _restart_runner_session_init(store, lead_id)
+    # The stored input is not re-run here; the runner is told not to resume a turn.
+    assert init_body[SESSION_INIT_PAYLOAD_KEY]["suppress_recovery_turn"] is True
+    assert store.get_conversation(lead_id).labels[_TURN_ACTOR_LABEL] == "bob@example.com"
+
+
+async def test_a_scheduled_init_during_a_running_turn_keeps_its_actor(
+    factory_client_for,  # noqa: F811
+    db_uri,
+    monkeypatch,
+) -> None:
+    """While A's turn runs, an init re-pins nothing, so B's queued input stays unpinned."""
+    from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
+    from tests.server.routes.test_factory_identity_sessions import _message
+
+    client, lead_id, _, _ = await _factory_message_peers(
+        factory_client_for, db_uri, direction="lead-to-role", shared=True
+    )
+    store = client._transport.app.state.factory.conversation_store
+    _stub_late_runner_bind(monkeypatch)
+    store.set_labels(lead_id, {"omnigent.startup": "ready"})
+    await client.post(
+        f"/v1/sessions/{lead_id}/events",
+        headers={"X-Forwarded-Email": "bob@example.com"},
+        json=_message("First write in A's turn"),
+    )
+    store.set_session_live_status(lead_id, "running")
+    await client.post(
+        f"/v1/sessions/{lead_id}/events",
+        headers={"X-Forwarded-Email": "alice@example.com"},
+        json=_message("Queued behind A"),
+    )
+    # The runner is still executing A's turn, so the init resumes nothing.
+    await _restart_runner_session_init(store, lead_id)
+    assert store.get_conversation(lead_id).labels[_TURN_ACTOR_LABEL] == "bob@example.com"
+
+
+async def test_only_the_bound_runner_can_record_the_turn_actor(
+    factory_client_for,  # noqa: F811
+    db_uri,
+    monkeypatch,
+) -> None:
+    """The bound runner's label write takes the sender of a stored input, or clears the label."""
+    from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
+    from tests.server.routes.test_factory_identity_sessions import HEADERS, _message
+
+    client, lead_id, role_id, lead_headers = await _factory_message_peers(
+        factory_client_for, db_uri, direction="lead-to-role", shared=True
+    )
+    store = client._transport.app.state.factory.conversation_store
+    captured = _stub_late_runner_bind(monkeypatch)
+    store.set_labels(lead_id, {"omnigent.startup": "ready"})
+    store.set_labels(role_id, {"omnigent.startup": "ready"})
+    runner_headers = {
+        key: value for key, value in lead_headers.items() if key != ORCHESTRATION_SOURCE_HEADER
+    }
+
+    def label(value: str) -> dict[str, dict[str, str]]:
+        return {"labels": {_TURN_ACTOR_LABEL: value}}
+
+    bob_forward = await client.post(
+        f"/v1/sessions/{lead_id}/events",
+        headers={"X-Forwarded-Email": "bob@example.com"},
+        json=_message("Bob's question"),
+    )
+    assert bob_forward.status_code == 202, bob_forward.text
+    bob_input_id = captured["body"]["persisted_item_id"]
+    store.set_labels(lead_id, {_TURN_ACTOR_LABEL: "alice@example.com"})
+
+    refused = await client.patch(
+        f"/v1/sessions/{lead_id}", headers=HEADERS, json=label(bob_input_id)
+    )
+    assert refused.status_code == 400, refused.text
+    assert "set only by the session's own runner" in refused.text
+    assert store.get_conversation(lead_id).labels[_TURN_ACTOR_LABEL] == "alice@example.com"
+
+    accepted = await client.patch(
+        f"/v1/sessions/{lead_id}", headers=runner_headers, json=label(bob_input_id)
+    )
+    assert accepted.status_code == 200, accepted.text
+    assert store.get_conversation(lead_id).labels[_TURN_ACTOR_LABEL] == "bob@example.com"
+
+    store.set_labels(lead_id, {_TURN_ACTOR_LABEL: "alice@example.com"})
+    forged = await client.patch(
+        f"/v1/sessions/{lead_id}", headers=runner_headers, json=label("mallory@example.com")
+    )
+    assert forged.status_code == 200, forged.text
+    assert _TURN_ACTOR_LABEL not in store.get_conversation(lead_id).labels
+
+    role_forward = await client.post(
+        f"/v1/sessions/{role_id}/events",
+        headers={"X-Forwarded-Email": "bob@example.com"},
+        json=_message("Role note"),
+    )
+    assert role_forward.status_code == 202, role_forward.text
+    store.set_labels(lead_id, {_TURN_ACTOR_LABEL: "alice@example.com"})
+    other_session = await client.patch(
+        f"/v1/sessions/{lead_id}",
+        headers=runner_headers,
+        json=label(captured["body"]["persisted_item_id"]),
+    )
+    assert other_session.status_code == 200, other_session.text
+    assert _TURN_ACTOR_LABEL not in store.get_conversation(lead_id).labels
+    # A request refused for another label leaves the actor unchanged, valid id or malformed.
+    for named in (captured["body"]["persisted_item_id"], "mallory@example.com"):
+        store.set_labels(lead_id, {_TURN_ACTOR_LABEL: "alice@example.com"})
+        refused_mixed = await client.patch(
+            f"/v1/sessions/{lead_id}",
+            headers=runner_headers,
+            json={"labels": {_TURN_ACTOR_LABEL: named, "omnigent.stuck": "1"}},
+        )
+        assert refused_mixed.status_code == 400, refused_mixed.text
+        assert store.get_conversation(lead_id).labels[_TURN_ACTOR_LABEL] == "alice@example.com"
+    # An external-session conflict is refused after the other writes, so the actor stays put.
+    store.set_external_session_id(lead_id, "ext-original")
+    conflicting = await client.patch(
+        f"/v1/sessions/{lead_id}",
+        headers=runner_headers,
+        json={
+            "external_session_id": "ext-other",
+            "labels": {_TURN_ACTOR_LABEL: captured["body"]["persisted_item_id"]},
+        },
+    )
+    assert conflicting.status_code == 400, conflicting.text
+    assert store.get_conversation(lead_id).labels[_TURN_ACTOR_LABEL] == "alice@example.com"
+
+
+async def test_the_runner_pin_is_one_label_write(
+    factory_client_for,  # noqa: F811
+    db_uri,
+    monkeypatch,
+) -> None:
+    """Starting a queued turn costs the runner's pin one label write, no more."""
+    from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
+    from tests._helpers.statements import is_write_statement, recorded_statements
+    from tests.server.routes.test_factory_identity_sessions import _message
+
+    client, lead_id, _, lead_headers = await _factory_message_peers(
+        factory_client_for, db_uri, direction="lead-to-role", shared=True
+    )
+    store = client._transport.app.state.factory.conversation_store
+    captured = _stub_late_runner_bind(monkeypatch)
+    store.set_labels(lead_id, {"omnigent.startup": "ready"})
+    await client.post(
+        f"/v1/sessions/{lead_id}/events",
+        headers={"X-Forwarded-Email": "bob@example.com"},
+        json=_message("First"),
+    )
+    store.set_session_live_status(lead_id, "running")
+    await client.post(
+        f"/v1/sessions/{lead_id}/events",
+        headers={"X-Forwarded-Email": "alice@example.com"},
+        json=_message("Queued"),
+    )
+    runner_headers = {
+        key: value for key, value in lead_headers.items() if key != ORCHESTRATION_SOURCE_HEADER
+    }
+    with recorded_statements(db_uri) as statements:
+        started = await client.patch(
+            f"/v1/sessions/{lead_id}",
+            headers=runner_headers,
+            json={"labels": {_TURN_ACTOR_LABEL: captured["body"]["turn_input_id"]}},
+        )
+    assert started.status_code == 200, started.text
+    assert store.get_conversation(lead_id).labels[_TURN_ACTOR_LABEL] == "alice@example.com"
+    # Our statements are one runner-binding read and one upsert from the input; the
+    # request's own loads and each connection's pragmas are the rest of the total.
+    upserts = [x for x in statements if "INSERT INTO conversation_labels" in str(x)]
+    item_reads = [
+        x
+        for x in statements
+        if str(x).lstrip().startswith("SELECT") and "conversation_items" in str(x)
+    ]
+    assert len(upserts) == 1
+    assert item_reads == []
+    assert sum(is_write_statement(statement) for statement in statements) == 1
+    # SQLite on this harness: 13 request loads and 7 of ours, 2 of them data statements.
+    assert len(statements) == 20
+
+
+async def test_a_queued_input_without_a_sender_clears_the_turn_actor(
+    factory_client_for,  # noqa: F811
+    db_uri,
+) -> None:
+    """A queued input with no recorded sender clears the label, so its turn never runs as A."""
+    from omnigent.entities.conversation import MessageData, NewConversationItem
+    from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
+
+    client, lead_id, _, lead_headers = await _factory_message_peers(
+        factory_client_for, db_uri, direction="lead-to-role", shared=True
+    )
+    store = client._transport.app.state.factory.conversation_store
+    store.set_labels(lead_id, {_TURN_ACTOR_LABEL: "alice@example.com"})
+    [unattributed] = store.append(
+        lead_id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id="resp_automation",
+                data=MessageData(
+                    role="user", content=[{"type": "input_text", "text": "scheduled"}]
+                ),
+            )
+        ],
+    )
+    runner_headers = {
+        key: value for key, value in lead_headers.items() if key != ORCHESTRATION_SOURCE_HEADER
+    }
+    shapes = (
+        {"labels": {_TURN_ACTOR_LABEL: unattributed.id}},
+        {"labels": {_TURN_ACTOR_LABEL: unattributed.id}, "silent": True},
+        {"labels": {_TURN_ACTOR_LABEL: unattributed.id, "team": "ml"}},
+    )
+    for shape in shapes:
+        store.set_labels(lead_id, {_TURN_ACTOR_LABEL: "alice@example.com"})
+        started = await client.patch(f"/v1/sessions/{lead_id}", headers=runner_headers, json=shape)
+        assert started.status_code == 200, started.text
+        assert _TURN_ACTOR_LABEL not in store.get_conversation(lead_id).labels, shape
+
+
+async def test_an_old_runner_still_credits_the_queued_turn_to_its_sender(
+    factory_client_for,  # noqa: F811
+    db_uri,
+    monkeypatch,
+) -> None:
+    """A runner that never pins keeps main's forward-time write, so the queued turn is B's."""
+    from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
+    from tests.server.routes.test_factory_identity_sessions import _message
+
+    client, lead_id, _, _ = await _factory_message_peers(
+        factory_client_for, db_uri, direction="lead-to-role", shared=True, pinning_runner=False
+    )
+    store = client._transport.app.state.factory.conversation_store
+    captured = _stub_late_runner_bind(monkeypatch)
+    store.set_labels(lead_id, {"omnigent.startup": "ready"})
+    first = await client.post(
+        f"/v1/sessions/{lead_id}/events",
+        headers={"X-Forwarded-Email": "bob@example.com"},
+        json=_message("First"),
+    )
+    assert first.status_code == 202, first.text
+    store.set_session_live_status(lead_id, "running")
+    queued = await client.post(
+        f"/v1/sessions/{lead_id}/events",
+        headers={"X-Forwarded-Email": "alice@example.com"},
+        json=_message("Queued"),
+    )
+    assert queued.status_code == 202, queued.text
+    assert store.get_conversation(lead_id).labels[_TURN_ACTOR_LABEL] == "alice@example.com"
+    assert "turn_input_id" not in captured["body"]
+    assert "turn_input_unattributed_id" not in captured["body"]
+
+
+async def test_an_idle_sender_less_forward_leaves_the_turn_actor(
+    factory_client_for,  # noqa: F811
+    db_uri,
+    monkeypatch,
+) -> None:
+    """A sender-less forward leaves the turn actor as main does, with no clear."""
+    from omnigent.server.routes import sessions as sessions_mod
+    from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
+    from omnigent.server.schemas import SessionEventInput
+    from tests.server.routes.test_factory_identity_sessions import _message
+
+    client, lead_id, _, _ = await _factory_message_peers(
+        factory_client_for, db_uri, direction="lead-to-role", shared=True
+    )
+    app = client._transport.app
+    store = app.state.factory.conversation_store
+    store.set_labels(lead_id, {"omnigent.startup": "ready"})
+    store.set_labels(lead_id, {_TURN_ACTOR_LABEL: "alice@example.com"})
+    captured = _stub_late_runner_bind(monkeypatch)
+    runner = await sessions_mod._get_runner_client(lead_id, None)
+    await sessions_mod._dispatch_session_event_to_runner(
+        lead_id,
+        store.get_conversation(lead_id),
+        SessionEventInput(**_message("Scheduled check")),
+        store,
+        runner,
+        agent_name=None,
+        file_store=None,
+        artifact_store=None,
+        created_by=None,
+        native_terminal_ready=True,
+        factory=app.state.factory,
+        runner_router=app.state.runner_router,
+    )
+    assert "turn_input_id" not in captured["body"]
+    assert store.get_conversation(lead_id).labels[_TURN_ACTOR_LABEL] == "alice@example.com"
+
+
+async def test_a_sender_less_forward_in_the_start_window_keeps_the_pinned_actor(
+    factory_client_for,  # noqa: F811
+    db_uri,
+    monkeypatch,
+) -> None:
+    """A turn the runner pinned is still running while the cache says idle: its actor stays."""
+    from omnigent.server.routes import sessions as sessions_mod
+    from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
+    from omnigent.server.schemas import SessionEventInput
+    from tests.server.routes.test_factory_identity_sessions import _message
+
+    client, lead_id, _, lead_headers = await _factory_message_peers(
+        factory_client_for, db_uri, direction="lead-to-role", shared=True
+    )
+    app = client._transport.app
+    store = app.state.factory.conversation_store
+    store.set_labels(lead_id, {"omnigent.startup": "ready"})
+    captured = _stub_late_runner_bind(monkeypatch)
+    store.set_session_live_status(lead_id, "running")
+    await client.post(
+        f"/v1/sessions/{lead_id}/events",
+        headers={"X-Forwarded-Email": "alice@example.com"},
+        json=_message("Queued from Alice"),
+    )
+    # The runner pins Alice's input when its turn starts.
+    runner_headers = {
+        key: value for key, value in lead_headers.items() if key != ORCHESTRATION_SOURCE_HEADER
+    }
+    started = await client.patch(
+        f"/v1/sessions/{lead_id}",
+        headers=runner_headers,
+        json={"labels": {_TURN_ACTOR_LABEL: captured["body"]["turn_input_id"]}},
+    )
+    assert started.status_code == 200, started.text
+    # The runner's running report has not reached the server cache yet.
+    store.set_session_live_status(lead_id, "idle")
+    runner = await sessions_mod._get_runner_client(lead_id, None)
+    await sessions_mod._dispatch_session_event_to_runner(
+        lead_id,
+        store.get_conversation(lead_id),
+        SessionEventInput(**_message("Scheduled check")),
+        store,
+        runner,
+        agent_name=None,
+        file_store=None,
+        artifact_store=None,
+        created_by=None,
+        native_terminal_ready=True,
+        factory=app.state.factory,
+        runner_router=app.state.runner_router,
+    )
+    assert store.get_conversation(lead_id).labels[_TURN_ACTOR_LABEL] == "alice@example.com"
+
+
+async def test_a_forward_after_a_failed_turn_runs_as_its_own_sender_before_the_queued_pin_lands(
+    factory_client_for,  # noqa: F811
+    db_uri,
+    monkeypatch,
+) -> None:
+    """C forwarded after A failed, while B waits and before B's pin lands, is credited to C."""
+    from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
+    from tests.server.routes.test_factory_identity_sessions import HEADERS, _message
+    from tests.server.test_factory_tools import _call, _with_tools
+
+    client, lead_id, role_id, lead_headers = await _factory_message_peers(
+        factory_client_for, db_uri, direction="lead-to-role", shared=True
+    )
+    store = client._transport.app.state.factory.conversation_store
+    _with_tools(client, db_uri)
+    store.set_labels(lead_id, {"omnigent.startup": "ready"})
+    captured = _stub_late_runner_bind(monkeypatch)
+    project_id = store.get_conversation(role_id).project_id
+    ticket = await client.post(
+        f"/v1/projects/{project_id}/tickets", headers=HEADERS, json={"title": "Idle forward"}
+    )
+    assert ticket.status_code == 200, ticket.text
+    ticket_id = ticket.json()["id"]
+    runner_headers = {
+        key: value for key, value in lead_headers.items() if key != ORCHESTRATION_SOURCE_HEADER
+    }
+
+    async def forward(email: str, text: str) -> dict[str, Any]:
+        response = await client.post(
+            f"/v1/sessions/{lead_id}/events",
+            headers={"X-Forwarded-Email": email},
+            json=_message(text),
+        )
+        assert response.status_code == 202, response.text
+        return captured["body"]
+
+    await forward("bob@example.com", "A's turn")
+    store.set_session_live_status(lead_id, "running")
+    queued_b = await forward("alice@example.com", "B, queued behind A")
+    # A's turn fails with B buffered; C arrives before B's pin has landed.
+    store.set_session_live_status(lead_id, "failed")
+    forwarded_c = await forward("manager@example.com", "C, after A failed")
+    # B's turn starts and pins B, then C's turn starts and the runner pins the input it names.
+    started_b = await client.patch(
+        f"/v1/sessions/{lead_id}",
+        headers=runner_headers,
+        json={"labels": {_TURN_ACTOR_LABEL: queued_b["turn_input_id"]}},
+    )
+    assert started_b.status_code == 200, started_b.text
+    pinned_by_c = forwarded_c.get("turn_input_id")
+    if pinned_by_c is not None:
+        started_c = await client.patch(
+            f"/v1/sessions/{lead_id}",
+            headers=runner_headers,
+            json={"labels": {_TURN_ACTOR_LABEL: pinned_by_c}},
+        )
+        assert started_c.status_code == 200, started_c.text
+    failed, output = await _call(
+        client, lead_headers, "ticket_comment", ticket_id=ticket_id, text="C's turn"
+    )
+    assert not failed, output
+    events = await client.get(
+        f"/v1/projects/{project_id}/tickets/{ticket_id}/events", headers=HEADERS
+    )
+    assert events.status_code == 200, events.text
+    comments = [event for event in events.json()["data"] if event["kind"] == "comment"]
+    assert comments[-1]["user_id"] == "manager@example.com"
+
+
+class _FactoryForAllowlist(FeatureFlags):
+    """Per-owner flags: Factory is on only for the listed owners, as a per-user provider is."""
+
+    def __init__(self, allowed: frozenset[str]) -> None:
+        super().__init__()
+        object.__setattr__(self, "_allowed", allowed)
+
+    def enabled(self, feature: Feature) -> bool:
+        return False if feature is Feature.FACTORY else super().enabled(feature)
+
+    def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
+        if feature is Feature.FACTORY:
+            return user_id in self._allowed
+        return super().enabled_for(feature, user_id)
+
+
+async def test_a_queued_sender_is_credited_when_the_owner_has_factory(
+    factory_client_for,  # noqa: F811
+    db_uri,
+    monkeypatch,
+) -> None:
+    """Owner on, sender off: the owner's flag decides, so the runner still pins the sender."""
+    from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
+    from tests.server.routes.test_factory_identity_sessions import _message
+
+    client, lead_id, _, lead_headers = await _factory_message_peers(
+        factory_client_for, db_uri, direction="lead-to-role", shared=True
+    )
+    app = client._transport.app
+    store = app.state.factory.conversation_store
+    captured = _stub_late_runner_bind(monkeypatch)
+    store.set_labels(lead_id, {"omnigent.startup": "ready"})
+    app.state.feature_flags = _FactoryForAllowlist(frozenset({"alice@example.com"}))
+    owner = await client.post(
+        f"/v1/sessions/{lead_id}/events",
+        headers={"X-Forwarded-Email": "alice@example.com"},
+        json=_message("Owner"),
+    )
+    assert owner.status_code == 202, owner.text
+    store.set_session_live_status(lead_id, "running")
+    await client.post(
+        f"/v1/sessions/{lead_id}/events",
+        headers={"X-Forwarded-Email": "bob@example.com"},
+        json=_message("Queued"),
+    )
+    assert "turn_input_id" in captured["body"]
+    runner_headers = {k: v for k, v in lead_headers.items() if k != ORCHESTRATION_SOURCE_HEADER}
+    started = await client.patch(
+        f"/v1/sessions/{lead_id}",
+        headers=runner_headers,
+        json={"labels": {_TURN_ACTOR_LABEL: captured["body"]["turn_input_id"]}},
+    )
+    assert started.status_code == 200, started.text
+    assert store.get_conversation(lead_id).labels[_TURN_ACTOR_LABEL] == "bob@example.com"
+
+
+async def test_a_sender_with_factory_does_not_pin_when_the_owner_is_off(
+    factory_client_for,  # noqa: F811
+    db_uri,
+    monkeypatch,
+) -> None:
+    """Owner off, sender on: no pin for the owner's session, so main's write and nothing else.
+
+    The events route hides a session whose owner has Factory off, so this drives the
+    forwarder directly with the sender named.
+    """
+    from omnigent.server.routes import sessions as sessions_mod
+    from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
+    from omnigent.server.schemas import SessionEventInput
+    from tests._helpers.statements import recorded_statements
+    from tests.server.routes.test_factory_identity_sessions import _message
+
+    client, lead_id, _, _ = await _factory_message_peers(
+        factory_client_for, db_uri, direction="lead-to-role", shared=True
+    )
+    app = client._transport.app
+    store = app.state.factory.conversation_store
+    captured = _stub_late_runner_bind(monkeypatch)
+    store.set_labels(lead_id, {"omnigent.startup": "ready"})
+    app.state.feature_flags = _FactoryForAllowlist(frozenset({"bob@example.com"}))
+    store.set_labels(lead_id, {_TURN_ACTOR_LABEL: "alice@example.com"})
+    store.set_session_live_status(lead_id, "running")
+    runner = await sessions_mod._get_runner_client(lead_id, None)
+    with recorded_statements(db_uri) as statements:
+        await sessions_mod._dispatch_session_event_to_runner(
+            lead_id,
+            store.get_conversation(lead_id),
+            SessionEventInput(**_message("Queued")),
+            store,
+            runner,
+            agent_name=None,
+            file_store=None,
+            artifact_store=None,
+            created_by="bob@example.com",
+            native_terminal_ready=True,
+            factory=app.state.factory,
+            runner_router=app.state.runner_router,
+        )
+    assert store.get_conversation(lead_id).labels[_TURN_ACTOR_LABEL] == "bob@example.com"
+    assert "turn_input_id" not in captured["body"]
+    assert "turn_input_unattributed_id" not in captured["body"]
+    assert not any(
+        "INSERT INTO conversation_labels" in str(x) and "conversation_items" in str(x)
+        for x in statements
+    )
+    assert sum("INSERT INTO conversation_labels" in str(x) for x in statements) == 1
+
+
+async def test_deployment_factory_off_reads_no_project_for_the_pin(
+    factory_client_for,  # noqa: F811
+    db_uri,
+    monkeypatch,
+) -> None:
+    """Factory off for the deployment: a capable runner's project session reads no project."""
+    from omnigent.server.feature_flags import FeatureFlags
+    from omnigent.server.routes import sessions as sessions_mod
+    from omnigent.server.schemas import SessionEventInput
+    from tests.server.routes.test_factory_identity_sessions import _message
+
+    client, lead_id, _, _ = await _factory_message_peers(
+        factory_client_for, db_uri, direction="lead-to-role", shared=True
+    )
+    app = client._transport.app
+    store = app.state.factory.conversation_store
+    _stub_late_runner_bind(monkeypatch)
+    store.set_labels(lead_id, {"omnigent.startup": "ready"})
+    app.state.feature_flags = FeatureFlags()
+    factory = app.state.factory
+    # A cold owner memo: the setup above warmed it, and a warm memo would hide a read.
+    factory._gate_cache.clear()
+    project_reads: list[str] = []
+    real_project = factory.project
+
+    def counting_project(project_id: str, **kwargs: object) -> object:
+        project_reads.append(project_id)
+        return real_project(project_id, **kwargs)
+
+    monkeypatch.setattr(factory, "project", counting_project)
+    runner = await sessions_mod._get_runner_client(lead_id, None)
+    await sessions_mod._dispatch_session_event_to_runner(
+        lead_id,
+        store.get_conversation(lead_id),
+        SessionEventInput(**_message("Queued")),
+        store,
+        runner,
+        agent_name=None,
+        file_store=None,
+        artifact_store=None,
+        created_by="bob@example.com",
+        native_terminal_ready=True,
+        factory=factory,
+        runner_router=app.state.runner_router,
+    )
+    assert project_reads == []
 
 
 @pytest.mark.parametrize(
@@ -833,12 +1646,35 @@ async def test_shared_factory_project_messages_keep_private_boundaries(
     assert store.list_pending_inputs(target_id) == []
 
 
+class _RunnerSocket:
+    """Socket fake for a registered runner; the hello, not the socket, is what routing reads."""
+
+    async def send_text(self, _text: str) -> None:
+        return None
+
+
+def _register_runner(app, runner_id: str, capabilities: list[str]) -> None:
+    """Register a runner on the app's real tunnel registry with the given hello capabilities."""
+    from omnigent.runner.transports.ws_tunnel.frames import HelloFrame
+
+    app.state.tunnel_registry.register(
+        runner_id,
+        _RunnerSocket(),
+        HelloFrame(
+            runner_version="0.0.0",
+            frame_protocol_version=1,
+            capabilities=capabilities,
+        ),
+    )
+
+
 async def _factory_message_peers(
     factory_client_for,  # noqa: F811
     db_uri,
     *,
     direction="lead-to-role",
     shared=True,
+    pinning_runner: bool = True,
 ):
     from omnigent.factory.share_provider import SqlProjectShareProvider
     from tests.server.routes.test_factory_identity_sessions import (
@@ -888,6 +1724,16 @@ async def _factory_message_peers(
         **_bind_runner(db_uri, source_id),
         ORCHESTRATION_SOURCE_HEADER: source_id,
     }
+    if pinning_runner:
+        from omnigent.runner.identity import token_bound_runner_id
+        from omnigent.runner.transports.ws_tunnel.frames import TURN_INPUT_PIN_CAPABILITY
+        from tests.server.integration.test_sessions_attribution import _RUNNER_BINDING_TOKEN
+
+        _register_runner(
+            app,
+            token_bound_runner_id(_RUNNER_BINDING_TOKEN),
+            [TURN_INPUT_PIN_CAPABILITY],
+        )
     return client, source_id, target_id, headers
 
 

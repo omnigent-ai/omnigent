@@ -1816,6 +1816,26 @@ class ConversationStore(ABC):
         """
         raise NotImplementedError
 
+    def set_label_from_input(self, conversation_id: str, label_key: str, input_id: str) -> bool:
+        """
+        Set *label_key* to the sender of input *input_id*, or delete it.
+
+        The label is deleted when the input is not in this conversation or has no
+        sender, so a turn it starts never runs as the previous sender. Returns
+        ``True`` when a sender was written. Stores may do this in one statement;
+        this default reads the input, then writes or deletes.
+
+        :param conversation_id: The conversation that owns the input.
+        :param label_key: The label to set, e.g. ``"omnigent.turn_actor"``.
+        :param input_id: The stored input's id, e.g. ``"msg_abc123"``.
+        """
+        item = self.get_item(conversation_id, input_id)
+        if item is not None and item.created_by:
+            self.set_labels(conversation_id, {label_key: item.created_by})
+            return True
+        self.delete_label(conversation_id, label_key)
+        return False
+
     def clear_scheduled_run_label(
         self, conversation_id: str, run_id: str, *, pending_run_finished: bool = False
     ) -> bool:

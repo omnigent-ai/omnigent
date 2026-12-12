@@ -1814,25 +1814,25 @@ async def _session_turn_actor(
     return actor if isinstance(actor, str) and actor else None
 
 
-async def _patch_subagent_label(
-    server_client: httpx.AsyncClient, child_session_id: str, key: str, value: str
+async def _patch_session_label(
+    server_client: httpx.AsyncClient, session_id: str, key: str, value: str
 ) -> str | None:
     """
-    Write one runner-owned sub-agent label on a child session.
+    Write one runner-owned label on a session.
 
     :param server_client: HTTP client pointed at the Omnigent server.
-    :param child_session_id: Child session id, e.g. ``"conv_abc123"``.
+    :param session_id: Session id, e.g. ``"conv_abc123"``.
     :param key: Label key, e.g. ``"omnigent.subagent.dispatch_id"``.
     :param value: Label value, e.g. ``"subagent_a1b2c3d4e5f6"``.
     :returns: A short failure description, or ``None`` on success.
     """
     try:
         resp = await server_client.patch(
-            f"{_session_url(child_session_id)}",
+            f"{_session_url(session_id)}",
             json={"labels": {key: value}},
             timeout=30.0,
         )
-    except (httpx.HTTPError, ValueError) as exc:
+    except (httpx.HTTPError, RuntimeError, ValueError) as exc:
         return f"{type(exc).__name__}: {exc}"
     if resp.status_code >= 400:
         return f"{resp.status_code} {resp.text[:200]}"
@@ -1857,7 +1857,7 @@ async def _record_subagent_receipt(
     """
     from omnigent.runner import subagent_work as _subagent_work
 
-    error = await _patch_subagent_label(
+    error = await _patch_session_label(
         server_client, child_session_id, _subagent_work.SUBAGENT_DELIVERED_ID_LABEL_KEY, work_id
     )
     if error is not None:
@@ -2029,7 +2029,7 @@ async def _send_to_in_flight_child(
             # Best-effort dispatch-id stamp for restart recovery only; the
             # in-memory entry above already makes the completion deliverable, so
             # a stamp failure degrades recovery but never live delivery.
-            stamp_error = await _patch_subagent_label(
+            stamp_error = await _patch_session_label(
                 server_client,
                 child_session_id,
                 _subagent_work.SUBAGENT_DISPATCH_ID_LABEL_KEY,
@@ -3348,7 +3348,7 @@ async def _execute_subagent_tool(
         # A new child carries this turn's id in its create body; a continued
         # child keeps its session, so the id is written first. A missing
         # stamp would let the previous turn's receipt mask this turn's result.
-        stamp_error = await _patch_subagent_label(
+        stamp_error = await _patch_session_label(
             server_client, child_session_id, _subagent_work.SUBAGENT_DISPATCH_ID_LABEL_KEY, work_id
         )
         if stamp_error is not None:
@@ -3561,7 +3561,7 @@ async def _send_to_existing_session(
             created_by=created_by,
         )
     work_id = _subagent_work.new_subagent_work_id()
-    stamp_error = await _patch_subagent_label(
+    stamp_error = await _patch_session_label(
         server_client, target_session_id, _subagent_work.SUBAGENT_DISPATCH_ID_LABEL_KEY, work_id
     )
     if stamp_error is not None:

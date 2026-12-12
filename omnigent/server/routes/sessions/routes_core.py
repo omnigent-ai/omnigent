@@ -27,7 +27,7 @@ from fastapi import (
     WebSocketException,
     status,
 )
-from fastapi.responses import Response
+from fastapi.responses import JSONResponse, Response
 from pydantic import ValidationError
 from starlette.datastructures import UploadFile as StarletteUploadFile
 from starlette.requests import HTTPConnection
@@ -4513,6 +4513,35 @@ def register_core_routes(
         )
         return ResetSessionModelOverrideResponse(reset=reset)
 
+    async def _pin_queued_turn_sender(
+        request: Request, session_id: str, input_id: str
+    ) -> JSONResponse | None:
+        """Record a queued turn's sender from its stored input, for the session's runner.
+
+        :returns: ``None`` when the caller is not the session's bound runner, so the
+            generic PATCH refuses it; otherwise the response, with the label set only
+            when the input exists in this session and has a sender.
+        """
+        from omnigent.server.mcp_identity import runner_authorized_for_runner
+        from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
+
+        # One light read of the session's bound runner, not a full conversation load.
+        runner_ids = await asyncio.to_thread(conversation_store.get_runner_ids, [session_id])
+        if session_id not in runner_ids or not runner_authorized_for_runner(
+            request, runner_ids[session_id]
+        ):
+            return None
+        sender_written = await asyncio.to_thread(
+            conversation_store.set_label_from_input, session_id, _TURN_ACTOR_LABEL, input_id
+        )
+        if not sender_written:
+            # No sender on record: the turn runs with none rather than the previous sender.
+            _logger.info(
+                "Cleared turn actor for session=%s: queued input has no recorded sender",
+                session_id,
+            )
+        return JSONResponse({"id": session_id})
+
     @router.patch(
         "/sessions/{session_id}",
         response_model=None,
@@ -4523,7 +4552,7 @@ def register_core_routes(
         session_id: str,
         body: UpdateSessionRequest,
         include_usage: bool = Query(default=True),
-    ) -> SessionResponse:
+    ) -> SessionResponse | JSONResponse:
         """
         Update a session's mutable fields. When ``runner_id`` is
         provided, this is the mutable affinity primitive for the Alpha
@@ -4547,6 +4576,19 @@ def register_core_routes(
         :raises OmnigentError: 400 if the runner is not
             registered; 404 if no session exists.
         """
+        # The runner's queued-turn pin is a label-only write; serve it without the generic update.
+        from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
+
+        if (
+            body.model_fields_set == {"labels"}
+            and body.labels is not None
+            and set(body.labels) == {_TURN_ACTOR_LABEL}
+        ):
+            pinned = await _pin_queued_turn_sender(
+                request, session_id, body.labels[_TURN_ACTOR_LABEL]
+            )
+            if pinned is not None:
+                return pinned
         # A live effort/model change must read the settings its predecessor confirmed
         # or restored; otherwise a refusal can restore a value Codex never applied.
         if not body.silent and {"reasoning_effort", "model_override"} & body.model_fields_set:
@@ -4775,8 +4817,34 @@ def register_core_routes(
                     f"To fork this session instead, run: omnigent run --fork {session_id}",
                     code=ErrorCode.FORBIDDEN,
                 )
+        from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
+
+        # The session's own runner names the input that started a queued turn. The
+        # label takes that stored input's sender; any other value is dropped.
+        turn_actor_writer = False
+        # The named input's id, applied only after the whole request has been accepted.
+        pending_turn_actor_input: str | None = None
+        if body.labels and _TURN_ACTOR_LABEL in body.labels:
+            from omnigent.server.mcp_identity import runner_authorized
+
+            _conv_for_turn_actor = await asyncio.to_thread(
+                conversation_store.get_conversation, session_id
+            )
+            turn_actor_writer = _conv_for_turn_actor is not None and runner_authorized(
+                request, _conv_for_turn_actor
+            )
+            if turn_actor_writer:
+                pending_turn_actor_input = body.labels.pop(_TURN_ACTOR_LABEL)
+                if not body.labels:
+                    body.labels = None
         if body.labels:
-            _reject_server_reserved_label_seed(body.labels)
+            if _TURN_ACTOR_LABEL in body.labels and not turn_actor_writer:
+                # Worded apart from main's refusal, so a runner can tell this one from an old server.
+                raise OmnigentError(
+                    f"label {_TURN_ACTOR_LABEL!r} is set only by the session's own runner",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+            _reject_server_reserved_label_seed(body.labels, allow_turn_actor=turn_actor_writer)
             # Advisor-owned cost_control.* labels are written only by the
             # session's bound runner; gate them on runner proof BEFORE any
             # store mutation so a rejected request leaves the session untouched.
@@ -5868,6 +5936,14 @@ def register_core_routes(
                     str(exc),
                     code=ErrorCode.INVALID_INPUT,
                 ) from exc
+        if pending_turn_actor_input is not None:
+            # Last write-path refusal is above, so a refused request leaves the actor as it was.
+            await asyncio.to_thread(
+                conversation_store.set_label_from_input,
+                session_id,
+                _TURN_ACTOR_LABEL,
+                pending_turn_actor_input,
+            )
         access = await _require_access_and_level(
             user_id, session_id, LEVEL_READ, permission_store, conversation_store
         )
