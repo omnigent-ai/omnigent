@@ -345,8 +345,10 @@ from omnigent.server.routes._sessions.common import (
     _session_sandbox_status_cache as _session_sandbox_status_cache,
     _session_status_cache as _session_status_cache,
     _session_terminal_pending_cache as _session_terminal_pending_cache,
+    get_server_factory_runtime as get_server_factory_runtime,
     get_server_host_registry as get_server_host_registry,
     get_server_runner_router as get_server_runner_router,
+    set_server_factory_runtime as set_server_factory_runtime,
     set_server_host_registry as set_server_host_registry,
     set_server_runner_router as set_server_runner_router,
 )
@@ -640,6 +642,7 @@ from omnigent.server.routes._sessions.orchestration import (
     _ensure_runner_relay as _ensure_runner_relay,
     _ensure_runner_session_initialized as _ensure_runner_session_initialized,
     _evaluate_input_policy as _evaluate_input_policy,
+    repin_recovered_turn_actor as repin_recovered_turn_actor,
     _evaluate_tool_call_policy as _evaluate_tool_call_policy,
     _fetch_model_options as _fetch_model_options,
     _forward_event_to_runner as _forward_event_to_runner,

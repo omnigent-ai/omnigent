@@ -195,7 +195,9 @@ from omnigent.server.routes.sessions import (
     announce_hosts_changed,
     announce_projects_changed,
     create_sessions_router,
+    repin_recovered_turn_actor,
     set_relay_host_offline_probe,
+    set_server_factory_runtime,
     set_server_host_registry,
     set_server_runner_router,
 )
@@ -3995,6 +3997,8 @@ def create_app(
     # request/route closure) the runner router so it can reach the bound
     # runner.
     set_server_runner_router(runner_router)
+    # Session-init paths with no request (scheduled fires, Codex) read the Factory gate.
+    set_server_factory_runtime(app.state.factory)
     # Same pattern for the host registry: asleep claude-native sessions
     # refill their model catalog from the session's host, from background
     # tasks with no request in scope.
@@ -6463,6 +6467,20 @@ def create_app(
                             ),
                         )
                     if initialize_runtime:
+                        suppress_recovery_turn = bool(
+                            host_session_recoverer is not None
+                            and await asyncio.to_thread(
+                                host_session_recoverer.enabled, conv.host_id
+                            )
+                            and await asyncio.to_thread(
+                                conversation_store.get_session_recovery, conv.id
+                            )
+                            is not None
+                        )
+                        # A restarted runner resumes its history, so pin the input it re-runs.
+                        await repin_recovered_turn_actor(
+                            conv, conversation_store, suppress_recovery_turn=suppress_recovery_turn
+                        )
                         response = await runner_session_initializer.initialize(
                             conv,
                             client,
@@ -6470,16 +6488,7 @@ def create_app(
                             generation=connection.generation,
                             store_slots=store_slots,
                             trigger="runner_connect",
-                            suppress_recovery_turn=bool(
-                                host_session_recoverer is not None
-                                and await asyncio.to_thread(
-                                    host_session_recoverer.enabled, conv.host_id
-                                )
-                                and await asyncio.to_thread(
-                                    conversation_store.get_session_recovery, conv.id
-                                )
-                                is not None
-                            ),
+                            suppress_recovery_turn=suppress_recovery_turn,
                         )
                         # A removed agent was already logged as expected.
                         if is_session_agent_removed(response):

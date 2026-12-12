@@ -277,6 +277,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _session_turn_end_notifications,
     _unbound_managed_launch_tasks,
     get_caps,
+    get_server_factory_runtime,
     get_server_runner_router,
     session_stream,
     set_server_runner_router,
@@ -7626,6 +7627,9 @@ async def _ensure_runner_session_initialized(
     :returns: ``True`` when a current runner explicitly confirmed its native
         terminal is ready; ``False`` for legacy or non-native responses.
     """
+    await repin_recovered_turn_actor(
+        conv, conversation_store, suppress_recovery_turn=suppress_recovery_turn
+    )
     try:
         if initializer is not None:
             resp = await initializer.initialize(
@@ -8929,6 +8933,63 @@ async def _pins_queued_turns(
     return owner is not None and factory.enabled_for(owner)
 
 
+# Newest items read to find the input a runner recovery turn re-runs.
+_RECOVERY_INPUT_PAGE_SIZE = 20
+# Item types the runner keeps when it rebuilds history; any other type is skipped.
+_RUNNER_HISTORY_ITEM_TYPES = frozenset(
+    {"message", "function_call", "function_call_output", "error"}
+)
+
+
+async def repin_recovered_turn_actor(
+    conv: Conversation,
+    conversation_store: ConversationStore,
+    *,
+    suppress_recovery_turn: bool,
+) -> None:
+    """Point the turn actor at the input a runner recovery turn is about to re-run.
+
+    A runner that restarted mid-turn resumes from its history, and catch-up re-runs the
+    newest kept user message. Neither names the input, so the label would keep the
+    previous sender. Writes nothing where the runner would not re-run a user message.
+    """
+    from omnigent.runner.session_history import CANCELLATION_MARKER_TEXT
+
+    # A running turn is still executing, so the runner resumes nothing and its actor stays.
+    if (
+        suppress_recovery_turn
+        or _session_status_from_cache(conv.id, conv.live_status) == "running"
+    ):
+        return
+    factory = get_server_factory_runtime()
+    if not await _pins_queued_turns(conv, factory, get_server_runner_router()):
+        return
+    page = await asyncio.to_thread(
+        conversation_store.list_items,
+        conv.id,
+        limit=_RECOVERY_INPUT_PAGE_SIZE,
+        order="desc",
+    )
+    newest_kept = None
+    for item in page.data:
+        # A compaction tail replays a summary, not the newest message.
+        if item.type == "compaction":
+            return
+        if item.type in _RUNNER_HISTORY_ITEM_TYPES:
+            newest_kept = item
+            break
+    if newest_kept is None or not isinstance(newest_kept.data, MessageData):
+        return
+    message = newest_kept.data
+    if message.role != "user":
+        return
+    if len(message.content) == 1 and message.content[0].get("text") == CANCELLATION_MARKER_TEXT:
+        return
+    await asyncio.to_thread(
+        conversation_store.set_label_from_input, conv.id, _TURN_ACTOR_LABEL, newest_kept.id
+    )
+
+
 async def _forward_event_to_runner(
     session_id: str,
     conv: Conversation,
@@ -9116,11 +9177,8 @@ async def _forward_event_to_runner(
     if not pin_turns:
         await _record_turn_actor(conversation_store, session_id, created_by)
     elif _session_status_from_cache(conv.id, conv.live_status) != "running":
-        if created_by is not None:
-            await _record_turn_actor(conversation_store, session_id, created_by)
-        else:
-            # Idle sender-less turn: clear, so it doesn't run as the previous turn's sender.
-            await asyncio.to_thread(conversation_store.delete_label, session_id, _TURN_ACTOR_LABEL)
+        # A sender-less forward leaves the actor alone, as main does.
+        await _record_turn_actor(conversation_store, session_id, created_by)
     else:
         # Mid-turn: the runner queues it and names this input when its turn starts. A
         # sender-less input is named separately, so it clears only a turn of its own.
