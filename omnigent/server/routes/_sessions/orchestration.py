@@ -3723,6 +3723,7 @@ async def _persist_external_conversation_item(
     enabled: bool = True,
     on_direct_input: Callable[[], Awaitable[None]] | None = None,
     on_input_receipt: Callable[[str], Awaitable[None]] | None = None,
+    saved_echo_waits: bool = False,
 ) -> str:
     """
     Persist and broadcast a conversation item produced outside AP.
@@ -3749,6 +3750,7 @@ async def _persist_external_conversation_item(
             enabled=enabled,
             on_direct_input=on_direct_input,
             on_input_receipt=on_input_receipt,
+            saved_echo_waits=saved_echo_waits,
         )
     )
     try:
@@ -3788,6 +3790,7 @@ async def _persist_external_conversation_item_serialized(
     enabled: bool = True,
     on_direct_input: Callable[[], Awaitable[None]] | None = None,
     on_input_receipt: Callable[[str], Awaitable[None]] | None = None,
+    saved_echo_waits: bool = False,
 ) -> str:
     """
     Run :func:`_persist_external_conversation_item_unlocked` under the mirror lock.
@@ -3805,6 +3808,7 @@ async def _persist_external_conversation_item_serialized(
             enabled=enabled,
             on_direct_input=on_direct_input,
             on_input_receipt=on_input_receipt,
+            saved_echo_waits=saved_echo_waits,
         )
 
 
@@ -3818,6 +3822,7 @@ async def _persist_external_conversation_item_unlocked(
     enabled: bool = True,
     on_direct_input: Callable[[], Awaitable[None]] | None = None,
     on_input_receipt: Callable[[str], Awaitable[None]] | None = None,
+    saved_echo_waits: bool = False,
 ) -> str:
     """
     Persist and broadcast a conversation item produced outside AP.
@@ -3917,8 +3922,12 @@ async def _persist_external_conversation_item_unlocked(
             # pending match is evidence of a web submission; preserve others.
             held_older = [*matched.skipped, *matched.uncertain]
         elif item.stable_id is not None or _is_kiro_native_session(conv):
-            # A saved input still awaiting its own echo is not lost yet; it stays queued.
-            awaiting_echo, missing = _split_saved_echo_waits(saved_inputs, matched.skipped)
+            # With saved-message delivery, a saved input still awaiting its own echo stays queued.
+            awaiting_echo, missing = (
+                _split_saved_echo_waits(saved_inputs, matched.skipped)
+                if saved_echo_waits
+                else ([], matched.skipped)
+            )
             skipped_pending = [
                 pending_inputs.classify_missing_native_record(entry) for entry in missing
             ]

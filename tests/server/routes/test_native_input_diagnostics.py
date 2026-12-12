@@ -174,8 +174,9 @@ async def test_skipped_message_logs_committed_ids_once_and_keeps_enqueue_identit
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("saved_delivery", [True, False], ids=["saved_delivery", "flag_off"])
 async def test_follower_echo_classifies_held_inputs_from_the_rows_already_loaded(
-    db_uri: str,
+    db_uri: str, saved_delivery: bool
 ) -> None:
     store = SqlAlchemyConversationStore(db_uri)
     conv = store.create_conversation(
@@ -215,7 +216,9 @@ async def test_follower_echo_classifies_held_inputs_from_the_rows_already_loaded
     )
 
     with recorded_statements(db_uri) as statements:
-        assert await _persist_external_conversation_item(conv.id, conv, body, store)
+        assert await _persist_external_conversation_item(
+            conv.id, conv, body, store, saved_echo_waits=saved_delivery
+        )
 
     reads = statements[: statements.index("BEGIN IMMEDIATE")]
     item_reads = [sql for sql in reads if sql.lstrip().startswith("SELECT conversation_items.")]
@@ -225,7 +228,14 @@ async def test_follower_echo_classifies_held_inputs_from_the_rows_already_loaded
     items = store.list_items(conv.id).data
     echoed = [item for item in items if item.response_id == "resp_native"]
     assert [item.status for item in echoed] == ["completed"]
-    assert [item for item in items if item.type == "error"] == []
+    errors = [item for item in items if item.type == "error"]
+    if not saved_delivery:
+        # As before saved-message delivery: the jumped-over input is reported undelivered now.
+        assert len(errors) == 1
+        assert pending_inputs.snapshot_for(conv.id) == []
+        assert store.list_pending_inputs(conv.id) == []
+        return
+    assert errors == []
     # The input still awaiting its own echo stays queued.
     [awaiting] = pending_inputs.snapshot_for(conv.id)
     assert [item.id for item in store.list_pending_inputs(conv.id)] == [awaiting_id]
