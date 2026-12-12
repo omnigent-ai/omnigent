@@ -22,10 +22,10 @@ with the tools you have.
 Before creating anything, check whether this session already has an active
 `omnigent` trigger continuing it:
 
-1. Call `sys_session_get_info` to read this session's `id`, `agent_id`, and
-   placement (`host_id` / `workspace`).
+1. Call `sys_session_get_info` to read this session's `session_id`, `agent_id`,
+   `project_id`, and placement (`host_id` / `workspace`).
 2. Call `sys_scheduled_task_list` and look for an active task with
-   `session_mode == "continue"`, `session_id == <this session's id>`, and
+   `session_mode == "continue"`, `session_id == <this session's session_id>`, and
    `trigger_config.provider == "omnigent"`. If one already exists, reuse it
    (adjusting its filters with `sys_trigger_subscription_update` if the user
    asked for a narrower scope) rather than creating a second trigger.
@@ -34,7 +34,7 @@ Before creating anything, check whether this session already has an active
    - `name`: e.g. `"Orchestrator watcher"`
    - `agent_id`: this session's `agent_id`
    - `session_mode`: `"continue"`
-   - `session_id`: this session's `id`
+   - `session_id`: this session's `session_id`
    - `permission_mode`: `null` (continuing this session uses this session's own mode)
    - `trigger_config`:
      ```json
@@ -54,8 +54,11 @@ Before creating anything, check whether this session already has an active
        ]
      }
      ```
-     Narrow with `project_ids`, `agent_ids`, `labels`, or `title_contains` if
-     the user asked to watch only specific projects or sessions. Leave
+     When this session is filed in a project (`project_id` is set), add
+     `"project_ids": ["<that project_id>"]`: such a session hears only its own
+     project, and a project-scoped agent's trigger is refused without the filter.
+     Narrow further with `project_ids`, `agent_ids`, `labels`, or `title_contains`
+     if the user asked to watch only specific projects or sessions. Leave
      `include_own_sessions` off (`false`) so this session never wakes itself.
    - `prompt`: a short instruction to triage the incoming
      `<omnigent-trigger-events>` event using the `orchestrator` skill rules.
