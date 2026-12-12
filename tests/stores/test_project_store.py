@@ -8,10 +8,13 @@ from __future__ import annotations
 
 import re
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any
 
 import pytest
 import sqlalchemy as sa
+from sqlalchemy.dialects import mysql, sqlite
 from sqlalchemy.exc import IntegrityError
 
 import omnigent.factory.ticket_store as ticket_store_module
@@ -622,6 +625,135 @@ def test_list_empty(store: SqlAlchemyProjectStore) -> None:
     assert store.list(user_id="alice@example.com") == []
 
 
+@contextmanager
+def _project_reads(store: SqlAlchemyProjectStore) -> Iterator[list[tuple[str, Any]]]:
+    """Record each statement on the ``projects`` table with its parameters."""
+    reads: list[tuple[str, Any]] = []
+
+    def record(_conn: Any, _cursor: Any, statement: str, parameters: Any, *_args: Any) -> None:
+        if "FROM projects" in statement:
+            reads.append((statement, parameters))
+
+    sa.event.listen(store._engine, "before_cursor_execute", record)
+    try:
+        yield reads
+    finally:
+        sa.event.remove(store._engine, "before_cursor_execute", record)
+
+
+@contextmanager
+def _bound_project_ids(store: SqlAlchemyProjectStore) -> Iterator[list[set[str]]]:
+    """Collect the project ids bound into each ``projects`` read, before driver conversion."""
+    batches: list[set[str]] = []
+
+    def record(_conn: Any, clause: Any, *_args: Any) -> None:
+        compiled = clause.compile() if isinstance(clause, sa.sql.Select) else None
+        if compiled is None or "FROM projects" not in str(compiled):
+            return
+        values = [
+            item
+            for value in compiled.params.values()
+            for item in (value if isinstance(value, list | tuple) else [value])
+        ]
+        batches.append(
+            {
+                item
+                for item in values
+                if isinstance(item, str) and re.fullmatch("[0-9a-f]{32}", item)
+            }
+        )
+
+    sa.event.listen(store._engine, "before_execute", record)
+    try:
+        yield batches
+    finally:
+        sa.event.remove(store._engine, "before_execute", record)
+
+
+def test_list_page_walks_the_owner_index_with_a_keyset_cursor(
+    store: SqlAlchemyProjectStore,
+) -> None:
+    """Each page is one LIMITed seek after the previous page's ``(created_at, id)``."""
+    created = [
+        store.create(_uid(f"page-{index}"), f"Page {index}", "alice@example.com")
+        for index in range(5)
+    ]
+    store.create(_uid("page-bob"), "Bob", "bob@example.com")
+    expected = [p.id for p in sorted(created, key=lambda p: (p.created_at, p.id))]
+
+    seen: list[str] = []
+    after: str | None = None
+    with _project_reads(store) as reads:
+        while True:
+            page, has_more = store.list_page(user_id="alice@example.com", limit=2, after_id=after)
+            seen.extend(p.id for p in page)
+            if not has_more:
+                break
+            after = page[-1].id
+    assert seen == expected
+    pages = [(statement, parameters) for statement, parameters in reads if "LIMIT" in statement]
+    assert len(pages) == 3
+    if store._engine.dialect.name == "sqlite":
+        # Each page fetches limit + 1 rows to learn ``has_more``; SQLite adds ``OFFSET 0``.
+        assert all(tuple(parameters)[-2:] == (3, 0) for _, parameters in pages), pages
+        statement, parameters = pages[1]
+        with store._engine.connect() as connection:
+            plan = str(
+                connection.exec_driver_sql("EXPLAIN QUERY PLAN " + statement, parameters).all()
+            )
+        assert "ix_projects_user_id" in plan and "TEMP B-TREE" not in plan, plan
+
+
+def test_owner_page_cursor_is_scalar_ranges_on_mysql() -> None:
+    """MySQL gets a seekable ``created_at > c OR (created_at = c AND id > i)`` cursor."""
+    after = (1_700_000_000, _uid("cursor"))
+    compiled = {
+        name: str(
+            project_store_module.owner_page_statement(
+                name, user_id="alice", limit=3, after=after
+            ).compile(dialect=dialect)
+        )
+        for name, dialect in (("mysql", mysql.dialect()), ("sqlite", sqlite.dialect()))
+    }
+    assert (
+        "projects.created_at > %s OR projects.created_at = %s AND projects.id > %s"
+        in (compiled["mysql"])
+    )
+    assert "(projects.created_at, projects.id) > (?, ?)" in compiled["sqlite"]
+
+
+def test_get_many_reads_only_the_given_owned_ids_in_batches(
+    store: SqlAlchemyProjectStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``get_many`` skips other owners and unknown ids and returns ``list`` order."""
+    monkeypatch.setattr(project_store_module, "_ID_BATCH_SIZE", 2)
+    owned = [store.create(_uid(f"many-{seed}"), seed, "alice@example.com") for seed in "abc"]
+    theirs = store.create(_uid("many-bob"), "Bob", "bob@example.com")
+    requested = [owned[2].id, owned[0].id, theirs.id, _uid("many-missing"), owned[0].id]
+
+    with _project_reads(store) as reads, _bound_project_ids(store) as batches:
+        found = store.get_many(requested, user_id="alice@example.com")
+    assert [p.id for p in found] == [
+        p.id for p in sorted([owned[0], owned[2]], key=lambda p: (p.created_at, p.id))
+    ]
+    assert len(reads) == 2 and all(" IN " in statement for statement, _ in reads)
+    bound = set().union(*batches)
+    assert owned[1].id not in bound and owned[0].id in bound
+    assert store.get_many([], user_id="alice@example.com") == []
+
+
+def test_get_many_stays_in_the_active_workspace(store: SqlAlchemyProjectStore) -> None:
+    """The same id and owner in another workspace is not returned."""
+    from omnigent.db.db_models import workspace_scope
+
+    with workspace_scope(101):
+        here = store.create(_uid("many-workspace"), "Here", "alice")
+    with workspace_scope(102):
+        store.create(_uid("many-workspace"), "Elsewhere", "alice")
+    with workspace_scope(101):
+        assert store.get_many([here.id], user_id="alice") == [here]
+
+
 # ── single-user (None owner) vs multi-user isolation ────────────────────────
 
 
@@ -952,6 +1084,22 @@ def test_order_owner_isolation_and_last_write_wins(store: SqlAlchemyProjectStore
     assert store.get_order(user_id="alice") == [other.id]
 
 
+def test_order_validates_ownership_by_reading_only_the_submitted_ids(
+    store: SqlAlchemyProjectStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Saving an order reads the submitted ids in batches, not every owned project."""
+    monkeypatch.setattr(project_store_module, "_ID_BATCH_SIZE", 2)
+    ids = [store.create(_uid(f"ordered-{index}"), f"O{index}", None).id for index in range(3)]
+    unranked = store.create(_uid("ordered-unranked"), "Unranked", None)
+
+    with _project_reads(store) as reads, _bound_project_ids(store) as batches:
+        store.save_order(ids[::-1], user_id=None)
+    assert store.get_order(user_id=None) == ids[::-1]
+    assert len(reads) == 2 and all(" IN " in statement for statement, _ in reads)
+    bound = set().union(*batches)
+    assert bound == set(ids) and unranked.id not in bound
+
+
 def test_order_workspace_isolation(store: SqlAlchemyProjectStore) -> None:
     """An owner's saved IDs and write validation stay inside their workspace."""
     from omnigent.db.db_models import workspace_scope
@@ -1146,9 +1294,14 @@ def test_order_enforces_compressed_blob_capacity(store: SqlAlchemyProjectStore) 
         )
         session.commit()
     request = ProjectOrderRequest(ordered_project_ids=ids)
-    with pytest.raises(OmnigentError, match="too large") as exc:
+    with (
+        _bound_project_ids(store) as batches,
+        pytest.raises(OmnigentError, match="too large") as exc,
+    ):
         store.save_order(request.ordered_project_ids, user_id="large")
     assert exc.value.code == ErrorCode.INVALID_INPUT
+    # Ownership is checked in primary-key batches of at most 500 submitted ids.
+    assert len(batches) == 20 and max(len(batch) for batch in batches) == 500
     assert store.get_order(user_id="large") is None
 
     fitting_ids = ids[:3000]

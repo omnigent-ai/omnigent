@@ -16,11 +16,11 @@ from typing import Any
 import zstandard
 from sqlalchemy import (
     LargeBinary,
+    Select,
     asc,
     delete,
     select,
     text,
-    tuple_,
     type_coerce,
     update,
 )
@@ -37,6 +37,7 @@ from omnigent.db.db_models import (
     SqlProjectTicketCounter,
     current_workspace_id,
 )
+from omnigent.db.keyset import keyset_after
 from omnigent.db.preference_rows import upsert_preference_row
 from omnigent.db.query_context import query_name_scope
 from omnigent.db.utils import (
@@ -70,6 +71,8 @@ _TICKET_NUMBER_INDEX_COLUMNS = ["workspace_id", "project_id", "number"]
 _TICKET_COUNTER_COLUMNS = ["workspace_id", "project_id", "last_number"]
 _TICKET_COUNTER_PRIMARY_KEY = ["workspace_id", "project_id"]
 _TICKET_NUMBER_READINESS_RETRY_SECONDS = 60.0
+# Ownership checks read candidate ids by primary key in batches of this size.
+_ID_BATCH_SIZE = 500
 
 
 @dataclass
@@ -395,6 +398,31 @@ def _without_factory(config: dict[str, Any] | None) -> dict[str, Any] | None:
     return {key: value for key, value in config.items() if key != FACTORY_CONFIG_KEY}
 
 
+def owner_page_statement(
+    dialect_name: str,
+    *,
+    user_id: str | None,
+    limit: int | None,
+    after: tuple[int, str] | None,
+) -> Select[tuple[SqlProject]]:
+    """Select the owner's projects after ``(created_at, id)``, up to ``limit`` if given.
+
+    Seeks ``ix_projects_user_id`` on ``(workspace_id, user_id)`` and walks it in
+    ``created_at, id`` order, so a limited page examines ``O(limit)`` rows.
+    """
+    stmt = (
+        select(SqlProject)
+        .where(SqlProject.workspace_id == current_workspace_id())
+        .where(SqlProject.user_id == user_id)
+    )
+    if after is not None:
+        stmt = stmt.where(
+            keyset_after(dialect_name, (SqlProject.created_at, SqlProject.id), after)
+        )
+    stmt = stmt.order_by(asc(SqlProject.created_at), asc(SqlProject.id))
+    return stmt if limit is None else stmt.limit(limit)
+
+
 def project_entity(row: SqlProject) -> Project:
     """
     Convert a :class:`SqlProject` ORM row to a :class:`Project`.
@@ -652,6 +680,10 @@ class SqlAlchemyProjectStore(ProjectStore):
         check-then-write, it cannot close the concurrency window — two
         simultaneous creates or renames to the same name can both land.
 
+        Known limitation: ``name`` is not in ``ix_projects_user_id``, so a miss
+        still examines every one of the owner's projects; ``LIMIT 1`` only stops
+        a hit early. Only create and rename run this probe.
+
         :param session: The active SQLAlchemy session.
         :param user_id: The owner scope.
         :param name: The candidate name.
@@ -665,7 +697,7 @@ class SqlAlchemyProjectStore(ProjectStore):
         )
         if exclude_id is not None:
             stmt = stmt.where(SqlProject.id != exclude_id)
-        return session.execute(stmt).first() is not None
+        return session.execute(stmt.limit(1)).first() is not None
 
     def create(
         self,
@@ -726,17 +758,45 @@ class SqlAlchemyProjectStore(ProjectStore):
         with self._session("select_projects_for_access") as session:
             return {row.id: project_entity(row) for row in session.scalars(stmt)}
 
-    def list(self, *, user_id: str | None) -> list[Project]:
-        """List the owner's projects ordered by ``created_at ASC, id ASC``."""
+    def _select_page(
+        self,
+        session: Session,
+        *,
+        user_id: str | None,
+        limit: int | None,
+        after: tuple[int, str] | None,
+    ) -> builtins.list[SqlProject]:
+        """Read the owner's rows after ``(created_at, id)``, up to ``limit`` if given."""
+        stmt = owner_page_statement(
+            self._engine.dialect.name, user_id=user_id, limit=limit, after=after
+        )
+        return list(session.execute(stmt).scalars())
+
+    def list(self, *, user_id: str | None) -> builtins.list[Project]:
+        """List every owned project by ``created_at, id``; ``list_page`` is the bounded read."""
         with self._session("list_projects") as session:
-            stmt = (
-                select(SqlProject)
-                .where(SqlProject.workspace_id == current_workspace_id())
-                .where(SqlProject.user_id == user_id)
-                .order_by(asc(SqlProject.created_at), asc(SqlProject.id))
-            )
-            rows = session.execute(stmt).scalars().all()
-            return [project_entity(r) for r in rows]
+            rows = self._select_page(session, user_id=user_id, limit=None, after=None)
+            return [project_entity(row) for row in rows]
+
+    def get_many(
+        self, project_ids: Sequence[str], *, user_id: str | None
+    ) -> builtins.list[Project]:
+        """Owned projects among ``project_ids``, read by primary key in capped batches."""
+        unique_ids = list(dict.fromkeys(project_ids))
+        rows: builtins.list[SqlProject] = []
+        with self._session("select_owned_projects_by_id") as session:
+            for start in range(0, len(unique_ids), _ID_BATCH_SIZE):
+                rows.extend(
+                    session.scalars(
+                        select(SqlProject).where(
+                            SqlProject.workspace_id == current_workspace_id(),
+                            SqlProject.id.in_(unique_ids[start : start + _ID_BATCH_SIZE]),
+                            SqlProject.user_id == user_id,
+                        )
+                    )
+                )
+        rows.sort(key=lambda row: (row.created_at, row.id))
+        return [project_entity(row) for row in rows]
 
     def list_page(
         self, *, user_id: str | None, limit: int, after_id: str | None = None
@@ -745,20 +805,13 @@ class SqlAlchemyProjectStore(ProjectStore):
         if limit < 1:
             raise ValueError("limit must be positive")
         with self._session("list_projects_page") as session:
-            stmt = (
-                select(SqlProject)
-                .where(SqlProject.workspace_id == current_workspace_id())
-                .where(SqlProject.user_id == user_id)
-            )
+            after: tuple[int, str] | None = None
             if after_id is not None:
-                after = session.get(SqlProject, (current_workspace_id(), after_id))
-                if after is None or after.user_id != user_id:
+                row = session.get(SqlProject, (current_workspace_id(), after_id))
+                if row is None or row.user_id != user_id:
                     raise ValueError("after must be the id of one of your projects")
-                stmt = stmt.where(
-                    tuple_(SqlProject.created_at, SqlProject.id) > (after.created_at, after.id)
-                )
-            stmt = stmt.order_by(asc(SqlProject.created_at), asc(SqlProject.id)).limit(limit + 1)
-            rows = session.execute(stmt).scalars().all()
+                after = (row.created_at, row.id)
+            rows = self._select_page(session, user_id=user_id, limit=limit + 1, after=after)
             return [project_entity(row) for row in rows[:limit]], len(rows) > limit
 
     def update(
@@ -953,15 +1006,23 @@ class SqlAlchemyProjectStore(ProjectStore):
                     .values(value=_encode_order(preference))
                 )
                 return preference
-            owned = set(
-                session.scalars(
-                    select(SqlProject.id).where(
-                        SqlProject.workspace_id == workspace_id,
-                        SqlProject.user_id == user_id,
-                    )
+            if len(set(ids)) != len(ids) or any(
+                re.fullmatch("[0-9a-f]{32}", project_id) is None for project_id in ids
+            ):
+                raise OmnigentError("Invalid project order", code=ErrorCode.INVALID_INPUT)
+            # Primary-key reads of only the submitted ids, not the owner's whole set.
+            owned_count = 0
+            for start in range(0, len(ids), _ID_BATCH_SIZE):
+                owned_count += len(
+                    session.scalars(
+                        select(SqlProject.id).where(
+                            SqlProject.workspace_id == workspace_id,
+                            SqlProject.id.in_(ids[start : start + _ID_BATCH_SIZE]),
+                            SqlProject.user_id == user_id,
+                        )
+                    ).all()
                 )
-            )
-            if len(set(ids)) != len(ids) or not set(ids).issubset(owned):
+            if owned_count != len(ids):
                 raise OmnigentError("Invalid project order", code=ErrorCode.INVALID_INPUT)
             preference: ProjectOrderPreference = {
                 "sort_mode": "manual",

@@ -3128,15 +3128,17 @@ def register_core_routes(
                 if agent_scope_enabled(request)
                 else None
             )
-            project_ids = (
-                {project_id for _, project_id in source.sessions} if source is not None else None
-            )
             # First-class first so its id wins when a name exists in both.
             by_name: dict[str, SessionProjectSummary] = {}
             if project_store is not None:
-                for proj in project_store.list(user_id=user_id):
-                    if project_ids is not None and proj.id not in project_ids:
-                        continue
+                if source is None:
+                    projects = project_store.list(user_id=user_id)
+                else:
+                    projects = project_store.get_many(
+                        [project_id for _, project_id in source.sessions if project_id],
+                        user_id=user_id,
+                    )
+                for proj in projects:
                     icon = proj.config.get("icon")
                     by_name[proj.name] = SessionProjectSummary(
                         id=proj.id,
