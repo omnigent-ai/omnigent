@@ -498,11 +498,15 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
   }
   // A poll's call: sent now, or once the page shows again. One sent as the page left the screen
   // is turned away by Omnigent, which is no failure: it is asked again once the page shows.
-  function pollCall(method, params, options, watchRead) {
+  // onSend runs each time the read is actually sent, which a read held while the page is hidden does later.
+  function pollCall(method, params, options, watchRead, onSend) {
     if (!pageHidden()) {
+      if (onSend) {
+        onSend();
+      }
       return call(method, params, options, undefined, watchRead).then(null, function (error) {
         if (pageHidden() && error && error.code === 'UNAVAILABLE') {
-          return pollCall(method, params, options, watchRead);
+          return pollCall(method, params, options, watchRead, onSend);
         }
         throw error;
       });
@@ -533,7 +537,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
         signal.addEventListener('abort', cancelled);
       }
     }).then(function () {
-      return pollCall(method, params, options, watchRead);
+      return pollCall(method, params, options, watchRead, onSend);
     });
   }
 
@@ -1119,7 +1123,8 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
       }, 0);
       return afterOwnWrite(name)(result);
     }, function (error) {
-      if (error && error.beforeSend) {
+      // A queued write that was never sent, cancelled or refused, leaves the chain so its followers go on.
+      if (error && (error.beforeSend || error.notSent)) {
         detachQueued(write);
       }
       write.failed = true;
@@ -1436,9 +1441,11 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
           dirty = false;
           inFlight = true;
           controller = new AbortController();
-          var sentAt = ++operationSeq;
-          inFlightSent = sentAt;
-          pollCall('data.v1.list', { collection: name, limit: limit }, { signal: controller.signal }, true).then(
+          var sentAt = 0;
+          pollCall('data.v1.list', { collection: name, limit: limit }, { signal: controller.signal }, true, function () {
+            sentAt = ++operationSeq;
+            inFlightSent = sentAt;
+          }).then(
             function (page) {
               inFlight = false;
               if (!active) {

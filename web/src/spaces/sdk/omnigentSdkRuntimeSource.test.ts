@@ -2106,6 +2106,84 @@ describe("omnigent SDK runtime", () => {
       expect(snapshots.at(-1)?.status).toBe("loading");
       expect(snapshots.at(-1)?.pending?.map((entry) => entry.value)).toEqual([{ title: "New" }]);
     });
+    it("releases a follower when its predecessor is cancelled just after it is ready to send", async () => {
+      await pushEvent({ event: "space.push", live: true });
+      client.data.collection("cards").watch((snapshot) => snapshots.push(snapshot));
+      answerEveryList([]);
+      await vi.advanceTimersByTimeAsync(0);
+
+      const created = client.data.collection("cards").create({ title: "New" });
+      void created.catch(() => undefined);
+      const pendingId = snapshots.at(-1)?.pending?.[0]?.id ?? "";
+      const controller = new AbortController();
+      const first = client.data
+        .collection("cards")
+        .replace(pendingId, { title: "A" }, { ifVersion: "pending", signal: controller.signal });
+      void first.catch(() => undefined);
+      const second = client.data
+        .collection("cards")
+        .replace(pendingId, { title: "B" }, { ifVersion: "pending" });
+      const secondOutcome = second.then(
+        () => "ok",
+        (error: { code?: string }) => error.code,
+      );
+      created.then(() => undefined).then(() => controller.abort());
+      answerLast("data.v1.create", { ok: true, result: { id: "card-9", version: "1", value: {} } });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(lastRequest("data.v1.replace").params).toMatchObject({
+        id: "card-9",
+        ifVersion: "1",
+        value: { title: "B" },
+      });
+      answerLast("data.v1.replace", {
+        ok: true,
+        result: { id: "card-9", version: "2", value: { title: "B" } },
+      });
+      expect(await secondOutcome).toBe("ok");
+    });
+
+    it("does not let a read held while the page was hidden overwrite a newer answer with its older data", async () => {
+      await pushEvent({ event: "space.push", live: true });
+      client.data.collection("cards").watch((snapshot) => snapshots.push(snapshot));
+      answerEveryList([{ id: "a", value: {}, version: "1" }]);
+      await vi.advanceTimersByTimeAsync(0);
+
+      await pushEvent({
+        event: "space.changes",
+        changed: ["cards"],
+        resync: false,
+        entries: { cards: [{ id: "a", version: "1", deleted: false }] },
+      });
+      const held = listsOf("cards").at(-1);
+      await pushEvent({ event: "ui.visibility", hidden: true });
+      respond(hostPort, {
+        id: held?.id,
+        ok: false,
+        error: { code: "UNAVAILABLE", message: "down" },
+      });
+      await vi.advanceTimersByTimeAsync(0);
+
+      const replaced = client.data
+        .collection("cards")
+        .replace("a", { title: "B" }, { ifVersion: "1" });
+      answerLast("data.v1.replace", {
+        ok: true,
+        result: { id: "a", version: "2", value: { title: "B" } },
+      });
+      await replaced;
+      await vi.advanceTimersByTimeAsync(0);
+
+      // The held read is sent after the answer, and returns a newer peer version.
+      await pushEvent({ event: "ui.visibility", hidden: false });
+      const retried = listsOf("cards").at(-1);
+      respond(hostPort, {
+        id: retried?.id,
+        ok: true,
+        result: { items: [{ id: "a", value: { title: "peer" }, version: "3" }], nextCursor: null },
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(snapshots.at(-1)?.items.map((item) => [item.id, item.version])).toEqual([["a", "3"]]);
+    });
   });
 
   describe("watch", () => {
