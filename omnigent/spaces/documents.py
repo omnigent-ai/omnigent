@@ -387,6 +387,7 @@ class _Head:
 # The store defines a ``list`` method, which would shadow the builtin in class-level annotations.
 _IntList = list[int]
 _StrList = list[str]
+_AnyList = list[Any]
 
 # One record's head as file requests a driver answers (see
 # ImmutableDocumentStore._head_steps): each yielded (kind, path) is answered with
@@ -1320,22 +1321,25 @@ class ImmutableDocumentStore:
 
     def _drive_head(self, steps: _HeadSteps) -> _Head | None:
         """Answer one record's head steps one request at a time, as reading it alone does."""
-        sent: BatchResult | None = None
+        try:
+            kind, path = next(steps)  # a generator starts with send(None)
+        except StopIteration as finished:
+            return finished.value
         while True:
-            try:
-                kind, path = steps.send(sent)
-            except StopIteration as finished:
-                return finished.value
             if kind is _HEAD_READ:
                 try:
-                    sent = BatchResult(value=self._files.read_json(path))
+                    answer = BatchResult(value=self._files.read_json(path))
                 except Exception as error:  # noqa: BLE001 - reported to the steps
-                    sent = BatchResult(error=error)
+                    answer = BatchResult(error=error)
             else:
                 try:
-                    sent = BatchResult(value=self._files.list_paths(path))
+                    answer = BatchResult(value=self._files.list_paths(path))
                 except Exception as error:  # noqa: BLE001 - reported to the steps
-                    sent = BatchResult(error=error)
+                    answer = BatchResult(error=error)
+            try:
+                kind, path = steps.send(answer)
+            except StopIteration as finished:
+                return finished.value
 
     def _head_steps(self, ref: _Ref) -> _HeadSteps:
         """One record's head as a sequence of file requests a driver answers.
@@ -1484,7 +1488,7 @@ class ImmutableDocumentStore:
             return True
         return not names
 
-    def _load_heads(self, refs: Sequence[_Ref]) -> list[Any]:
+    def _load_heads(self, refs: Sequence[_Ref]) -> _AnyList:
         """Each record's head, or the error reading it raised, in *refs* order.
 
         Drives every record's :meth:`_head_steps` one step at a time and answers each
@@ -1496,32 +1500,46 @@ class ImmutableDocumentStore:
         one under the record's lock, as :meth:`_load_head` does.
         """
         steps: dict[int, _HeadSteps] = {}
-        sent: dict[int, BatchResult] = {}
-        outcomes: list[Any] = [None] * len(refs)
+        requests: dict[int, _HeadStep] = {}
+        outcomes: _AnyList = [None] * len(refs)
+
+        def answered(index: int, result: BatchResult) -> None:
+            # Hand one record's read outcome back to its steps, keeping its next
+            # request or its outcome; the errors reading it alone raises stay here.
+            try:
+                requests[index] = steps[index].send(result)
+            except StopIteration as finished:
+                outcomes[index] = finished.value
+                del steps[index]
+            except Exception as error:  # noqa: BLE001 - kept per record
+                outcomes[index] = error
+                del steps[index]
+
         for index, ref in enumerate(refs):
-            steps[index] = self._head_steps(ref)
+            record = self._head_steps(ref)  # a head asks for at least one read
+            steps[index] = record
+            try:
+                requests[index] = next(record)  # a generator starts with send(None)
+            except StopIteration as finished:
+                outcomes[index] = finished.value
+                del steps[index]
+            except Exception as error:  # noqa: BLE001 - kept per record
+                outcomes[index] = error
+                del steps[index]
         while steps:
             reads: list[tuple[int, str]] = []
             listings: list[tuple[int, str]] = []
             for index in sorted(steps):
-                try:
-                    kind, path = steps[index].send(sent.get(index))
-                except StopIteration as finished:
-                    outcomes[index] = finished.value
-                    del steps[index]
-                except Exception as error:  # noqa: BLE001 - kept per record
-                    outcomes[index] = error
-                    del steps[index]
-                else:
-                    (reads if kind is _HEAD_READ else listings).append((index, path))
+                kind, path = requests.pop(index)
+                (reads if kind is _HEAD_READ else listings).append((index, path))
             if reads:
                 results = self._files.read_json_batch([path for _, path in reads])
                 for (index, _), result in zip(reads, results, strict=True):
-                    sent[index] = result
+                    answered(index, result)
             if listings:
                 results = self._files.list_paths_batch([path for _, path in listings])
                 for (index, _), result in zip(listings, results, strict=True):
-                    sent[index] = result
+                    answered(index, result)
         return outcomes
 
     def _count_revisions(self, ref: _Ref) -> int:
