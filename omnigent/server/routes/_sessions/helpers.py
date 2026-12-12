@@ -3060,6 +3060,24 @@ def _is_acp_executor_harness(harness: str | None) -> bool:
     return canonical == "acp" or canonical in ACP_CLI_HARNESSES
 
 
+def _reported_effort_fields(raw: dict[str, Any]) -> dict[str, Any]:
+    """The well-formed reasoning-effort metadata of one reported model row."""
+    fields: dict[str, Any] = {}
+    efforts = [
+        {"reasoningEffort": entry["reasoningEffort"]}
+        for entry in raw.get("supportedReasoningEfforts") or []
+        if isinstance(entry, dict)
+        and isinstance(entry.get("reasoningEffort"), str)
+        and entry["reasoningEffort"]
+    ]
+    if efforts:
+        fields["supportedReasoningEfforts"] = efforts
+    default_effort = raw.get("defaultReasoningEffort")
+    if isinstance(default_effort, str) and default_effort:
+        fields["defaultReasoningEffort"] = default_effort
+    return fields
+
+
 def _persist_external_model_options(
     session_id: str,
     conv: Conversation,
@@ -3108,13 +3126,13 @@ def _persist_external_model_options(
             continue
         seen.add(model_id)
         display = raw.get("displayName") if isinstance(raw, dict) else None
-        options.append(
-            {
-                "id": model_id,
-                "displayName": display if isinstance(display, str) and display else model_id,
-                "isDefault": bool(raw.get("isDefault", False)) if isinstance(raw, dict) else False,
-            }
-        )
+        option: dict[str, Any] = {
+            "id": model_id,
+            "displayName": display if isinstance(display, str) and display else model_id,
+            "isDefault": bool(raw.get("isDefault", False)) if isinstance(raw, dict) else False,
+        }
+        option.update(_reported_effort_fields(raw))
+        options.append(option)
     if _pushed_model_options_cache.get(session_id) == options:
         return
     wrapper = conv.labels.get(_CLAUDE_NATIVE_WRAPPER_LABEL_KEY)

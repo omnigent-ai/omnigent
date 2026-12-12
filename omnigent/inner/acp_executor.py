@@ -370,6 +370,45 @@ def _select_option_values(options: object) -> list[tuple[str, str]]:
     return pairs
 
 
+# Wire spellings an ACP agent may use for a reasoning level, folded to Omnigent's
+# effort vocabulary (see ``omnigent.util.reasoning_effort``). Unknown spellings
+# are kept lower-cased.
+_EFFORT_WIRE_ALIASES: dict[str, str] = {
+    "off": "none",
+    "disabled": "none",
+    "min": "minimal",
+    "med": "medium",
+    "normal": "medium",
+    "extra_high": "xhigh",
+    "very_high": "xhigh",
+    "maximum": "max",
+}
+_EFFORT_OPTION_CATEGORY = "thought_level"
+_EFFORT_OPTION_ALIASES = frozenset(
+    {"reasoning_effort", "reasoning", "thinking_level", "thinking", "effort"}
+)
+
+
+def _canonical_effort(wire_value: str) -> str:
+    """Fold an agent's reasoning-level spelling into Omnigent's effort vocabulary."""
+    normalized = wire_value.strip().lower().replace(" ", "_").replace("-", "_")
+    return _EFFORT_WIRE_ALIASES.get(normalized, normalized)
+
+
+def _effort_option_rank(option: _AcpJsonObject) -> int | None:
+    """Rank a config option as the reasoning-effort selector (lower wins), else ``None``.
+
+    The standard ``thought_level`` category beats an option merely named like one.
+    """
+    category = option.get("category")
+    if category == _EFFORT_OPTION_CATEGORY:
+        return 0
+    option_id = option.get("id")
+    if category in _EFFORT_OPTION_ALIASES or option_id in _EFFORT_OPTION_ALIASES:
+        return 1
+    return None
+
+
 def _is_auth_required_error(error: object) -> bool:
     """True when a JSON-RPC error object says authentication is required.
 
@@ -526,6 +565,13 @@ class AcpExecutor(Executor):
         self._active_model: str | None = None
         self._model_config_option_id: str | None = None
         self._initial_model: str | None = None
+        # Reasoning-effort selector the agent advertises (``thought_level``): its
+        # config option id, the ``{canonical: wire value}`` ladder in the agent's
+        # order, the live level, and the level a reset returns to.
+        self._effort_option_id: str | None = None
+        self._effort_wire_by_level: dict[str, str] = {}
+        self._active_effort: str | None = None
+        self._initial_effort: str | None = None
         # Latches off once an agent proves it can't warm-switch, so we don't
         # retry a failing request on every turn.
         self._model_switch_supported: bool = True
@@ -1012,6 +1058,7 @@ class AcpExecutor(Executor):
             self._note_config_options(result.get("configOptions"))
             self._note_session_models(result.get("models"))
         self._initial_model = self._active_model
+        self._initial_effort = self._active_effort
         return self._session_id
 
     def _note_session_models(self, models: object) -> None:
@@ -1584,6 +1631,10 @@ class AcpExecutor(Executor):
         """Forget state that is only valid for the current ACP session."""
         self._session_id = None
         self._initial_model = None
+        self._effort_option_id = None
+        self._effort_wire_by_level = {}
+        self._active_effort = None
+        self._initial_effort = None
         self._system_prompt_sent = False
         self._advertised_models = None
         self._tool_names.clear()
@@ -1695,6 +1746,9 @@ class AcpExecutor(Executor):
         only trustworthy record of which model is live — an agent's own
         self-report is unreliable.
 
+        The reasoning-effort option (``thought_level``) is tracked the same way;
+        see :meth:`_note_effort_option`.
+
         :returns: The echoed ``model`` ``currentValue`` when the payload carried a
             model option, else ``None`` — lets a caller distinguish "the agent
             reported its model" from "no model option present".
@@ -1702,6 +1756,8 @@ class AcpExecutor(Executor):
         if not isinstance(options, list):
             return None
         model_option: _AcpJsonObject | None = None
+        effort_option: _AcpJsonObject | None = None
+        effort_rank: int | None = None
         for opt in options:
             if not isinstance(opt, dict):
                 continue
@@ -1715,6 +1771,11 @@ class AcpExecutor(Executor):
                 model_option is None and opt.get("category") == _CONFIG_OPTION_MODEL
             ):
                 model_option = opt
+            rank = _effort_option_rank(opt)
+            if rank is not None and (effort_rank is None or rank < effort_rank):
+                effort_option, effort_rank = opt, rank
+        if effort_option is not None:
+            self._note_effort_option(effort_option)
         if model_option is None:
             return None
         self._model_config_option_id = model_option["id"]
@@ -1725,6 +1786,66 @@ class AcpExecutor(Executor):
             return None
         self._active_model = current
         return current
+
+    def _note_effort_option(self, option: _AcpJsonObject) -> None:
+        """Record the agent's reasoning-effort ladder and current level.
+
+        An agent re-advertises the ladder when a model switch changes it, so the
+        latest payload always describes the live model.
+        """
+        self._effort_option_id = option["id"]
+        ladder: dict[str, str] = {}
+        for wire_value, _name in _select_option_values(option.get("options")):
+            ladder.setdefault(_canonical_effort(wire_value), wire_value)
+        if ladder:
+            self._effort_wire_by_level = ladder
+        current = option.get("currentValue")
+        if isinstance(current, str) and current:
+            self._active_effort = _canonical_effort(current)
+
+    async def _apply_effort_override(self, session_id: str, effort: str | None) -> None:
+        """Warm-switch the agent's reasoning effort via ``session/set_config_option``.
+
+        A level outside the agent's current ladder is skipped, leaving whatever
+        the agent clamped to; ``None`` restores the agent's starting level. A
+        rejection keeps the current level and never fails the turn.
+
+        :param session_id: The live ACP session to reconfigure.
+        :param effort: Requested effort in Omnigent's vocabulary, e.g. ``"high"``.
+        """
+        target = _canonical_effort(effort) if effort else self._initial_effort
+        if not target or self._effort_option_id is None or target == self._active_effort:
+            return
+        if self._effort_wire_by_level and target not in self._effort_wire_by_level:
+            logger.warning(
+                "acp[%s] effort %r is not offered by the agent (%s); leaving it as-is",
+                self._config.name,
+                target,
+                ", ".join(self._effort_wire_by_level),
+            )
+            return
+        wire_value = self._effort_wire_by_level.get(target, target)
+        response = await self._rpc(
+            _AGENT_METHOD_SET_CONFIG_OPTION,
+            {"sessionId": session_id, "configId": self._effort_option_id, "value": wire_value},
+        )
+        if "error" in response:
+            logger.warning(
+                "acp[%s] effort switch to %s rejected (%s); continuing on the current effort",
+                self._config.name,
+                target,
+                response["error"].get("message", response["error"]),
+            )
+            return
+        result = response.get("result")
+        if isinstance(result, dict):
+            self._note_config_options(result.get("configOptions"))
+        # An agent that does not echo its options still accepted the switch.
+        if self._active_effort != target and not (
+            isinstance(result, dict) and isinstance(result.get("configOptions"), list)
+        ):
+            self._active_effort = target
+        logger.info("acp[%s] effort set to %s", self._config.name, self._active_effort)
 
     async def _apply_model_override(self, session_id: str, model: str | None) -> None:
         """Warm-switch the agent's model via ACP ``session/set_config_option``.
@@ -1835,10 +1956,23 @@ class AcpExecutor(Executor):
     def _model_options(self) -> list[dict[str, object]]:
         """The agent's advertised models as picker rows, marking the reset target."""
         default_model = self._default_model()
-        return [
+        models = list(self._advertised_models or [])
+        if not models and self._effort_wire_by_level and self._active_model:
+            # An agent that only exposes a reasoning-effort selector still needs a
+            # row for the picker to hang the levels on.
+            models = [(self._active_model, self._active_model)]
+        rows: list[dict[str, object]] = [
             {"id": model_id, "displayName": name, "isDefault": model_id == default_model}
-            for model_id, name in self._advertised_models or []
+            for model_id, name in models
         ]
+        if self._effort_wire_by_level:
+            # The agent advertises one ladder, for the model it is on.
+            efforts = [{"reasoningEffort": level} for level in self._effort_wire_by_level]
+            for row in rows:
+                row["supportedReasoningEfforts"] = efforts
+                if self._initial_effort:
+                    row["defaultReasoningEffort"] = self._initial_effort
+        return rows
 
     async def _set_model_via_catalog(self, session_id: str, model: str) -> None:
         """Warm-switch the model with ``session/set_model``.
@@ -1953,6 +2087,7 @@ class AcpExecutor(Executor):
         if not self._system_prompt_sent:
             # The agent may report its live model just after session/new.
             self._initial_model = self._active_model
+            self._initial_effort = self._active_effort
         try:
             await self._apply_model_override(session_id, requested_model)
         except Exception as exc:  # noqa: BLE001
@@ -1975,6 +2110,14 @@ class AcpExecutor(Executor):
                 return
             self._model_switch_supported = False
             logger.warning("acp[%s] model switch failed: %s", self._config.name, exc)
+
+        requested_effort = config.extra.get("reasoning_effort") if config is not None else None
+        try:
+            await self._apply_effort_override(
+                session_id, requested_effort if isinstance(requested_effort, str) else None
+            )
+        except Exception as exc:  # noqa: BLE001 — a failed effort switch never fails the turn
+            logger.warning("acp[%s] effort switch failed: %s", self._config.name, exc)
 
         # A fresh ACP session holds no prior context. Captured before the latch
         # flips so we know whether to replay history into this turn.
@@ -2077,8 +2220,8 @@ class AcpExecutor(Executor):
                 result = response.get("result", {}) if isinstance(response, dict) else {}
                 usage = self._usage_with_active_model(result) if isinstance(result, dict) else None
                 # In-process every turn; the runner posts only a list the server lacks.
-                if self._advertised_models is not None:
-                    yield ModelOptionsReported(models=self._model_options())
+                if options := self._model_options():
+                    yield ModelOptionsReported(models=options)
                 yield TurnComplete(response="".join(accumulated_text), usage=usage)
                 return
 
