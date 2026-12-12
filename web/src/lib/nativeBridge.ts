@@ -408,18 +408,19 @@ export interface RightSidebarWindowBridge {
 /** Why the shell didn't open a path from the floating panel in a main window. */
 export type FloatingComposerOpenError = "not-composer" | "bad-path" | "window-loading";
 
-/** A panel launch's first message, handed to a main window that sends it. */
-export interface FloatingLaunchMessage {
+/** A panel launch's first message, shown in the main window it opens while the panel posts it. */
+export interface FloatingLaunchNote {
+  sessionId: string;
+  /** The id the panel posts the message under; the server's copy carries it. */
+  stableId: string;
   text: string;
-  skill: { name: string; args: string } | null;
   files: { name: string; type: string; bytes: Uint8Array<ArrayBuffer> }[];
 }
 
-/** A launch's first message the shell offers a main window to send itself. */
-export interface FloatingLaunchOffer {
-  offerId: number;
-  sessionId: string;
-}
+/** What the shell tells a main window about a launch's note: show it, or withdraw it. */
+export type FloatingLaunchNoteEvent =
+  | { kind: "show"; note: FloatingLaunchNote }
+  | { kind: "withdraw"; sessionId: string; stableId: string };
 
 /** The desktop shell's floating New Agent panel. */
 export interface FloatingComposerBridge {
@@ -427,27 +428,26 @@ export interface FloatingComposerBridge {
   announceSupport: (version: number) => void;
   /** From the panel: hide it, keeping its draft. */
   dismiss: () => void;
-  /** From the panel: show `/c/<id>` or an app page in a main window, then hide. */
+  /**
+   * From the panel: show `/c/<id>` or an app page in a main window, then hide. The second
+   * argument is always null; a shell that still reads it would offer the message to a window.
+   * A launch's `note` is shown in that window while the panel posts the message itself.
+   */
   openInMainWindow: (
     path: string,
-    message?: FloatingLaunchMessage | null,
-  ) => Promise<{ ok: true; delivery?: "page" } | { ok: false; error: FloatingComposerOpenError }>;
+    message?: null,
+    note?: FloatingLaunchNote | null,
+  ) => Promise<{ ok: true } | { ok: false; error: FloatingComposerOpenError }>;
   /** From the panel: its native file picker opened or closed. */
   filePicker: (state: "open" | "closed") => void;
   /** From the panel: its composer rendered, so the shell shows it without a loading state. Newer shells only. */
   ready?: () => void;
   /** To the panel: it came on screen or took the keyboard again. Returns an unsubscribe. Newer shells only. */
   onShown?: (callback: () => void) => () => void;
-  /** From the panel: whether a launch's message can go to a main window that sends it. Newer shells only. */
-  canHandOffLaunch?: () => Promise<boolean>;
-  /** From a main window: takes launches' first messages offered to it; returns an unsubscribe. Newer shells only. */
-  onLaunchOffer?: (callback: (offer: FloatingLaunchOffer) => void) => () => void;
-  /** From a main window: the offered message, once; null when it isn't ours. Newer shells only. */
-  takeLaunchOffer?: (offerId: number) => Promise<FloatingLaunchMessage | null>;
-  /** From a main window: whether the taken offer is still ours, so it may be sent. Newer shells only. */
-  confirmLaunchOffer?: (offerId: number) => Promise<boolean>;
-  /** From a main window: won't send the offer, so the panel delivers it now. Newer shells only. */
-  declineLaunchOffer?: (offerId: number) => Promise<boolean>;
+  /** From a main window: subscribes to launch notes and their withdrawals; returns an unsubscribe. Newer shells only. */
+  onLaunchNote?: (callback: (event: FloatingLaunchNoteEvent) => void) => () => void;
+  /** From the panel: the launch gave up on its message, so its note leaves the window. Newer shells only. */
+  withdrawLaunchNote?: (sessionId: string, stableId: string) => void;
 }
 
 /** Native menu commands the desktop shell hands to the page (see lib/desktopCommands). */

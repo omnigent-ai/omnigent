@@ -31,15 +31,15 @@ off by default.
 - `launch`: ⌘↵ (shown beside the send button; plain ↵ adds a line) or the send
   button creates the session on the chosen host and folder, or in a new
   sandbox. The session opens in an Omnigent window of the same
-  server, which comes forward, and the panel hides. A main window that has the
-  session's chat open and can send it takes the first message and sends it
-  through its own chat, so its bubble stays on screen while the agent starts;
-  otherwise the panel delivers it once. A successful launch clears the panel for
-  the next prompt.
+  server, which comes forward, and the panel hides. The panel posts the first
+  message itself, and the main window shows it as a note in the session's chat,
+  so the bubble and Working stay on screen while the agent starts. The
+  note leaves once the message is in the chat, or when the panel gives up on it.
+  A skill launch has no note. A successful launch clears the panel for the next
+  prompt.
 - `launch-failure`: when the first message can't be delivered (the server never
   stored it, or the runner refused it), the panel keeps the prompt and says why.
-  When the main window sent it, a failure shows in that session's chat instead,
-  as any failed send does; the panel has already cleared.
+  The note leaves the main window with it.
 - `locations`: the panel offers the same online hosts as the main window's
   composer, plus This Mac and a new sandbox; when it picks a host itself, This
   Mac comes first. Offline hosts other than This Mac are hidden, with a line

@@ -169,11 +169,11 @@ const {
   createFloatingComposerPreloader,
   fadeInFloatingComposer,
   floatingComposerAppPagePath,
-  floatingComposerLaunchMessage,
+  floatingComposerLaunchNote,
   floatingComposerSessionPath,
   floatingComposerWindowOptions,
 } = require("./floating_composer_window");
-const { createFloatingLaunchOffers } = require("./floating_launch_offers");
+const { createFloatingLaunchNotes } = require("./floating_launch_notes");
 const {
   createFloatingComposerSupport,
   floatingComposerTarget,
@@ -2032,7 +2032,7 @@ const rightSidebarWindow = createRightSidebarWindow({
 // Main-window documents that can render the floating New Agent panel (see registerIpc).
 const floatingComposerSupport = createFloatingComposerSupport();
 // Launch messages a routed main window may send itself (see the open-in-main-window handler).
-const floatingLaunchOffers = createFloatingLaunchOffers();
+const floatingLaunchNotes = createFloatingLaunchNotes();
 
 // "Show Omnigent from anywhere" (opt-in). macOS needs app-level activation to
 // come forward from another app. The floating panel's ⇧⌘Space is held only while a
@@ -5788,8 +5788,8 @@ function registerIpc() {
       contents.removeListener("render-process-gone", revoke);
       contents.removeListener("destroyed", revoke);
       floatingComposerSupport.revoke(contents.id);
-      // Offers to this document end now, so the panel delivers without waiting out the timeout.
-      floatingLaunchOffers.forgetTaker(contents);
+      // Notes stop reaching this document now; the ones queued for it wait for another page.
+      floatingLaunchNotes.forgetTaker(contents);
       // A panel built ahead goes once its server has had no supporting page for a while; a
       // reload announces again within moments, which calls the release off.
       if (!floatingComposerSupport.serves(serverUrl)) {
@@ -5834,11 +5834,11 @@ function registerIpc() {
     else floatingComposerController.filePickerClosed(panel);
   });
 
-  // From the panel: a session it launched, or an app page it links to, in a main window of
-  // its server. The panel then hides.
+  // From the panel: a session it launched, or an app page it links to, in a main window of its
+  // server. A launch's note shows its message there; the panel posts the message itself.
   ipcMain.handle(
     "omnigent:floating-composer:open-in-main-window",
-    (event, routePath, launchMessage) => {
+    (event, routePath, _retiredMessage, launchNote) => {
       const panel = BrowserWindow.fromWebContents(event.sender);
       if (!isPinnedOriginSender(event) || !floatingComposerController?.isPanel(panel)) {
         return { ok: false, error: "not-composer" };
@@ -5854,71 +5854,48 @@ function registerIpc() {
       if (target && connectionAttempts.get(target)?.pending === true) {
         return { ok: false, error: "window-loading" };
       }
+      const note =
+        sessionPath === null
+          ? null
+          : floatingComposerLaunchNote(launchNote, sessionPath.slice("/c/".length));
       // A launched session or a linked page comes forward, over the app the user was in.
-      let offer = null;
       if (target) {
+        // The note goes first on the same channel, so it is in place when the route opens.
+        if (note !== null) floatingLaunchNotes.deliver(target.webContents, note);
         sendOpenPath(target, openPath);
         focusAndRestore(target);
-        const message = sessionPath === null ? null : floatingComposerLaunchMessage(launchMessage);
-        if (message !== null && floatingLaunchOffers.isTaker(target.webContents)) {
-          offer = floatingLaunchOffers.offer(target.webContents, {
-            sessionId: sessionPath.slice("/c/".length),
-            message,
-          });
-        }
       } else {
-        createWindow(undefined, { serverUrl, path: openPath });
+        const win = createWindow(undefined, { serverUrl, path: openPath });
+        if (note !== null) floatingLaunchNotes.deliver(win.webContents, note);
       }
       // focusAndRestore already brought the app forward on macOS.
       if (!target || process.platform !== "darwin") app.focus({ steal: true });
       // After a launch the next open starts at the default placement again.
       floatingComposerController.hide(panel, { resetFrame: sessionPath !== null });
-      if (offer === null) return { ok: true };
-      // Only the offer's outcome is awaited, and no window is focused after it, so a reopened panel keeps focus.
-      return offer.then((confirmed) => (confirmed ? { ok: true, delivery: "page" } : { ok: true }));
+      return { ok: true };
     },
   );
 
-  // From the panel: whether a launch's first message would go to a window that can send it.
-  ipcMain.handle("omnigent:floating-composer:can-hand-off", (event) => {
-    const panel = BrowserWindow.fromWebContents(event.sender);
-    if (!isPinnedOriginSender(event) || !floatingComposerController?.isPanel(panel)) return false;
-    const target = appWindowOfServer(floatingComposerController.serverUrlFor(panel));
-    return (
-      target !== undefined &&
-      connectionAttempts.get(target)?.pending !== true &&
-      floatingLaunchOffers.isTaker(target.webContents)
-    );
-  });
-
-  // From a main window's top document: whether it sends the first messages of launches offered
-  // to it, for its server. Its unsubscribe sends false.
-  ipcMain.on("omnigent:floating-composer:launch-takers", (event, subscribed) => {
+  // From a main window's top document: whether it shows the launch notes sent to its server.
+  // Its unsubscribe sends false.
+  ipcMain.on("omnigent:floating-composer:launch-notes", (event, subscribed) => {
     const win = BrowserWindow.fromWebContents(event.sender);
     if (!isPinnedOriginSender(event) || !isMainWindow(win)) return;
     if (event.senderFrame !== event.sender.mainFrame) return;
-    if (subscribed !== true) floatingLaunchOffers.forgetTaker(event.sender);
+    if (subscribed !== true) floatingLaunchNotes.forgetTaker(event.sender);
     else if (floatingComposerSupport.supports(event.sender.id, windows.get(win).serverUrl)) {
-      floatingLaunchOffers.addTaker(event.sender);
+      floatingLaunchNotes.addTaker(event.sender);
     }
   });
 
-  // From a main window's top document: the message of a launch offered to it, once.
-  ipcMain.handle("omnigent:floating-composer:launch-take", (event, offerId) => {
-    if (!isPinnedOriginSender(event) || event.senderFrame !== event.sender.mainFrame) return null;
-    return floatingLaunchOffers.take(event.sender, offerId);
-  });
-
-  // From a main window's top document: it has rebuilt the offered message and will send it.
-  ipcMain.handle("omnigent:floating-composer:launch-confirm", (event, offerId) => {
-    if (!isPinnedOriginSender(event) || event.senderFrame !== event.sender.mainFrame) return false;
-    return floatingLaunchOffers.confirm(event.sender, offerId);
-  });
-
-  // From a main window's top document: it won't send the offered message, so the panel delivers.
-  ipcMain.handle("omnigent:floating-composer:launch-decline", (event, offerId) => {
-    if (!isPinnedOriginSender(event) || event.senderFrame !== event.sender.mainFrame) return false;
-    return floatingLaunchOffers.decline(event.sender, offerId);
+  // From the panel: its launch gave up on the message, so the note leaves the window holding it.
+  ipcMain.on("omnigent:floating-composer:launch-note-withdraw", (event, withdrawal) => {
+    const panel = BrowserWindow.fromWebContents(event.sender);
+    if (!isPinnedOriginSender(event) || !floatingComposerController?.isPanel(panel)) return;
+    const { sessionId, stableId } = withdrawal ?? {};
+    if (typeof sessionId === "string" && typeof stableId === "string") {
+      floatingLaunchNotes.withdraw(sessionId, stableId);
+    }
   });
 
   // Dock/taskbar badge. Each window's SPA reports ITS unread count; the

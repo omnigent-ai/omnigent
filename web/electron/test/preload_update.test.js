@@ -71,49 +71,64 @@ function loadPreload({ platform = "linux", fullScreen = false } = {}) {
   };
 }
 
-describe("floating panel launch offers", () => {
-  const OFFER = "omnigent:floating-composer:launch-offer";
-  const TAKERS = "omnigent:floating-composer:launch-takers";
+describe("floating panel launch notes", () => {
+  const NOTE = "omnigent:floating-composer:launch-note";
+  const NOTES = "omnigent:floating-composer:launch-notes";
+  const WITHDRAW = "omnigent:floating-composer:launch-note-withdraw";
   const takerSignals = (h) =>
-    h.sends.filter((send) => send.channel === TAKERS).map((send) => send.args);
+    h.sends.filter((send) => send.channel === NOTES).map((send) => send.args);
+  const show = {
+    kind: "show",
+    note: { sessionId: "conv_1", stableId: "a".repeat(32), text: "x", files: [] },
+  };
 
   it("tells the shell when the first subscriber comes and the last one goes, once each", () => {
     const h = loadPreload();
-    const first = h.desktop.floatingComposer.onLaunchOffer(() => {});
-    const second = h.desktop.floatingComposer.onLaunchOffer(() => {});
+    const first = h.desktop.floatingComposer.onLaunchNote(() => {});
+    const second = h.desktop.floatingComposer.onLaunchNote(() => {});
     assert.deepEqual(takerSignals(h), [true]);
     first();
     first();
     assert.deepEqual(takerSignals(h), [true], "a second unsubscribe changes nothing");
-    assert.equal(h.hasListener(OFFER), true, "the second subscriber still hears offers");
+    assert.equal(h.hasListener(NOTE), true, "the second subscriber still hears notes");
     second();
     second();
     assert.deepEqual(takerSignals(h), [true, false]);
-    assert.equal(h.hasListener(OFFER), false);
+    assert.equal(h.hasListener(NOTE), false);
   });
 
-  it("hands each offer to every live subscriber, and none to one that has left", () => {
+  it("hands each event to every live subscriber, and none to one that has left", () => {
     const h = loadPreload();
     const heard = [];
-    const stopFirst = h.desktop.floatingComposer.onLaunchOffer((offer) =>
-      heard.push(["first", offer]),
+    const stopFirst = h.desktop.floatingComposer.onLaunchNote((event) =>
+      heard.push(["first", event]),
     );
-    h.desktop.floatingComposer.onLaunchOffer((offer) => heard.push(["second", offer]));
-    h.emit(OFFER, { offerId: 1, sessionId: "conv_1" });
+    h.desktop.floatingComposer.onLaunchNote((event) => heard.push(["second", event]));
+    h.emit(NOTE, show);
     stopFirst();
-    h.emit(OFFER, { offerId: 2, sessionId: "conv_2" });
+    const withdrawn = { kind: "withdraw", sessionId: "conv_1", stableId: "a".repeat(32) };
+    h.emit(NOTE, withdrawn);
     assert.deepEqual(heard, [
-      ["first", { offerId: 1, sessionId: "conv_1" }],
-      ["second", { offerId: 1, sessionId: "conv_1" }],
-      ["second", { offerId: 2, sessionId: "conv_2" }],
+      ["first", show],
+      ["second", show],
+      ["second", withdrawn],
     ]);
   });
 
   it("subscribes nothing without a callback, and tells the shell nothing", () => {
     const h = loadPreload();
-    const stop = h.desktop.floatingComposer.onLaunchOffer(undefined);
+    const stop = h.desktop.floatingComposer.onLaunchNote(undefined);
     stop();
     assert.deepEqual(takerSignals(h), []);
+  });
+
+  it("sends the shell a launch's withdrawal with its session and note", () => {
+    const h = loadPreload();
+    h.desktop.floatingComposer.withdrawLaunchNote("conv_1", "a".repeat(32));
+    assert.deepEqual(
+      h.sends.filter((send) => send.channel === WITHDRAW).map((send) => ({ ...send.args })),
+      [{ sessionId: "conv_1", stableId: "a".repeat(32) }],
+    );
   });
 });
 

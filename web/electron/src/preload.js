@@ -86,25 +86,25 @@ const designTools =
       };
 
 /**
- * The floating panel's launch-offer subscriptions in a main window. The shell hears the first
+ * The floating panel's launch-note subscriptions in a main window. The shell hears the first
  * subscriber come and the last one go; each subscription's unsubscribe runs once.
  */
-function launchOfferSubscriber() {
+function launchNoteSubscriber() {
   const subscriptions = new Set();
   return (callback) => {
     if (typeof callback !== "function") return () => {};
     const subscription = {};
-    const listener = (_event, offer) => callback(offer);
-    ipcRenderer.on("omnigent:floating-composer:launch-offer", listener);
+    const listener = (_event, event) => callback(event);
+    ipcRenderer.on("omnigent:floating-composer:launch-note", listener);
     subscriptions.add(subscription);
     if (subscriptions.size === 1) {
-      ipcRenderer.send("omnigent:floating-composer:launch-takers", true);
+      ipcRenderer.send("omnigent:floating-composer:launch-notes", true);
     }
     return () => {
       if (!subscriptions.delete(subscription)) return;
-      ipcRenderer.removeListener("omnigent:floating-composer:launch-offer", listener);
+      ipcRenderer.removeListener("omnigent:floating-composer:launch-note", listener);
       if (subscriptions.size === 0) {
-        ipcRenderer.send("omnigent:floating-composer:launch-takers", false);
+        ipcRenderer.send("omnigent:floating-composer:launch-notes", false);
       }
     };
   };
@@ -391,32 +391,26 @@ contextBridge.exposeInMainWorld("omnigentDesktop", {
       return () => ipcRenderer.removeListener("omnigent:floating-composer:shown", listener);
     },
     /**
-     * From the panel: whether a launch's first message can go to a main window that sends it.
-     * Read the attachments only after this says yes.
-     */
-    canHandOffLaunch: () => ipcRenderer.invoke("omnigent:floating-composer:can-hand-off"),
-    /**
-     * From the panel: open `/c/<id>` or a page it links to in a main window of its server,
-     * then hide. A launch passes its first message as `message`, or null. Resolves
-     * `{ ok: true, delivery: "page" }` when that window sent the message, `{ ok: true }`, or
+     * From the panel: open `/c/<id>` or a page it links to in a main window of its server, then
+     * hide. The second argument is retired and always null; a launch's `note` is shown in the
+     * window while the panel posts the message. Resolves `{ ok: true }`, or
      * `{ ok: false, error: "not-composer" | "bad-path" | "window-loading" }`.
      */
-    openInMainWindow: (path, message) =>
-      ipcRenderer.invoke("omnigent:floating-composer:open-in-main-window", path, message ?? null),
+    openInMainWindow: (path, message, note) =>
+      ipcRenderer.invoke(
+        "omnigent:floating-composer:open-in-main-window",
+        path,
+        message ?? null,
+        note ?? null,
+      ),
     /**
-     * From a main window: this document takes launches' first messages, so main offers them
-     * here. Returns an unsubscribe function, which tells main it no longer takes them.
+     * From a main window: subscribes to the launch notes main sends it, each before the route it
+     * opens, and to their withdrawals. Returns an unsubscribe function.
      */
-    onLaunchOffer: launchOfferSubscriber(),
-    /** From a main window: take the message of a launch offered to this document, once. */
-    takeLaunchOffer: (offerId) =>
-      ipcRenderer.invoke("omnigent:floating-composer:launch-take", offerId),
-    /** From a main window: confirms the rebuilt offer; resolves whether it's still ours. */
-    confirmLaunchOffer: (offerId) =>
-      ipcRenderer.invoke("omnigent:floating-composer:launch-confirm", offerId),
-    /** From a main window: won't send the offered message, so the panel delivers it at once. */
-    declineLaunchOffer: (offerId) =>
-      ipcRenderer.invoke("omnigent:floating-composer:launch-decline", offerId),
+    onLaunchNote: launchNoteSubscriber(),
+    /** From the panel: the launch gave up on its message, so its note leaves the window. */
+    withdrawLaunchNote: (sessionId, stableId) =>
+      ipcRenderer.send("omnigent:floating-composer:launch-note-withdraw", { sessionId, stableId }),
     /** From the panel: its native file picker opened or closed. */
     filePicker: (state) =>
       ipcRenderer.send(

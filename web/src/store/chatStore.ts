@@ -719,6 +719,8 @@ export interface PendingUserMessage {
   origin?: string;
   /** Client submission identity, available before the POST response. */
   stableId?: string;
+  /** The floating panel posts this message itself; this window only shows it until the copy lands. */
+  sentByPanel?: boolean;
   content: MessageContentBlock[];
   /** Unsent draft awaiting session/model readiness, including unuploaded files. */
   initialDraft?: { text: string; files: File[] };
@@ -2540,8 +2542,6 @@ export interface PendingInitialPrompt {
    *  first message. Skill invocations don't carry files (same as the
    *  in-session composer's slash-command path). */
   files?: File[];
-  /** The bubble `showHandedOffPrompt` already shows for this prompt, which its send takes over. */
-  pendingTempId?: string;
 }
 
 // First-message handoff from NewChatDialog to ChatPage, keyed by the
@@ -2635,52 +2635,33 @@ export function returnPendingInitialPrompt(
 }
 
 /**
- * Show a first message handed to this page (a floating-panel launch) on its session at once, as
- * New Chat's optimistic bubble, with Working, and queue it for ChatPage to send under that bubble.
- * Only while the page's URL names the session.
+ * Show a floating-panel launch's message on its session while the panel posts it. The bubble holds
+ * Working until the message's committed copy lands, or the panel withdraws it. Nothing here sends it.
  */
-export function showHandedOffPrompt(conversationId: string, prompt: PendingInitialPrompt): void {
-  // Switch before the route commits so the page's first paint is this session.
-  void useChatStore.getState().switchTo(conversationId);
-  pendingSeq += 1;
-  const pendingTempId = `pend_${pendingSeq}`;
-  setterFor(conversationId)((s) => ({
+export function showLaunchNote(
+  sessionId: string,
+  note: { stableId: string; text: string; files: File[] },
+): void {
+  void useChatStore.getState().switchTo(sessionId);
+  setterFor(sessionId)((s) => ({
     pendingUserMessages: [
-      ...s.pendingUserMessages,
-      initialDraftBubble(pendingTempId, prompt.text, prompt.files),
+      ...s.pendingUserMessages.filter((p) => !(p.sentByPanel && p.stableId === note.stableId)),
+      {
+        ...initialDraftBubble(`note_${note.stableId}`, note.text, note.files),
+        stableId: note.stableId,
+        sentByPanel: true,
+      },
     ],
   }));
-  setPendingInitialPrompt(conversationId, { ...prompt, pendingTempId });
 }
 
-/**
- * Send a prompt `showHandedOffPrompt` showed under its bubble, as New Chat's hydrate does; nothing
- * once Stop has taken it back. A skill's bubble gives way to the one `sendSlashCommand` shows.
- */
-export function sendHandedOffPrompt(
-  conversationId: string,
-  prompt: PendingInitialPrompt,
-  agentId: string,
-): void {
-  const tempId = prompt.pendingTempId;
-  const shown = setterForState(conversationId)?.pendingUserMessages.some(
-    (p) => p.tempId === tempId && p.initialDraft,
-  );
-  if (!shown) return;
-  const store = useChatStore.getState();
-  if (prompt.skill) {
-    setterFor(conversationId)((s) => ({
-      pendingUserMessages: s.pendingUserMessages.filter((p) => p.tempId !== tempId),
-    }));
-    void store.sendSlashCommand(prompt.skill.name, prompt.skill.args, agentId, {
-      pinnedConversationId: conversationId,
-    });
-    return;
-  }
-  void store.send(prompt.text, agentId, prompt.files ?? [], {
-    pinnedConversationId: conversationId,
-    reusePendingTempId: tempId,
-  });
+/** Takes a launch note's bubble back, once the panel gives up on its message. */
+export function withdrawLaunchNote(sessionId: string, stableId: string): void {
+  setterFor(sessionId)((s) => ({
+    pendingUserMessages: s.pendingUserMessages.filter(
+      (p) => !(p.sentByPanel && p.stableId === stableId),
+    ),
+  }));
 }
 
 const HARNESS_CATALOG_QUERY = {
@@ -4275,7 +4256,9 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     const state = get();
     const sessionId = state.conversationId;
     if (!sessionId) return;
-    const initialDraft = state.pendingUserMessages.find((p) => p.initialDraft)?.initialDraft;
+    const initialDraft = state.pendingUserMessages.find(
+      (p) => p.initialDraft && !p.sentByPanel,
+    )?.initialDraft;
     if (initialDraft) {
       const draft = getSessionDraft(sessionId) ?? initialDraft;
       setSessionDraft(sessionId, draft);
@@ -5840,6 +5823,32 @@ function scheduleEntryFlush(id: string): void {
   });
 }
 conversationRegistry.subscribe(scheduleEntryFlush);
+// A launch note leaves once the committed copy of its message lands in the session: under the
+// note's stable id on a web session, or by its text on a harness that keeps its own item ids.
+conversationRegistry.subscribe((id) => {
+  const entry = conversationRegistry.peek(id);
+  const state = entry?.getState();
+  if (entry === undefined || state === undefined) return;
+  if (!state.pendingUserMessages.some((p) => p.sentByPanel)) return;
+  const pendingUserMessages = state.pendingUserMessages.filter(
+    (p) => !(p.sentByPanel && hasCommittedCopy(state.blocks, p)),
+  );
+  if (pendingUserMessages.length !== state.pendingUserMessages.length) {
+    entry.setState({ pendingUserMessages });
+  }
+});
+/**
+ * Whether `blocks` holds the committed copy of a pending message: its stable id, or its text. An
+ * image-only note's text is empty, which matches the image-only copy in its new session.
+ */
+function hasCommittedCopy(blocks: AnyBlock[], message: PendingUserMessage): boolean {
+  const text = messageContentText(message.content).trim();
+  return blocks.some(
+    (block) =>
+      block.type === "user_message" &&
+      (block.ctx.itemId === message.stableId || messageContentText(block.content).trim() === text),
+  );
+}
 // A moved total (live event, usage read or reconnect) means some agent's cost moved.
 useChatStore.subscribe((state, previous) => {
   if (
