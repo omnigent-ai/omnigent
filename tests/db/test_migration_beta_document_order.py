@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from typing import Any
 from unittest.mock import Mock
 
 import pytest
@@ -13,8 +14,10 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.exc import OperationalError
 
 from omnigent.db.beta_factory_models import SqlBetaFactoryDoc, SqlBetaFactoryEvent
-from omnigent.db.db_models import SqlProjectTicketSession
+from omnigent.db.db_models import SqlConversationItem, SqlProjectTicketSession
 from omnigent.db.utils import _get_current_db_revision
+from omnigent.stores.conversation_store import MAX_PENDING_INPUTS, PENDING_INPUT_RESPONSE_ID
+from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from tests.db.test_migration_beta_events_purge_index import _migrate
 from tests.db.test_migration_beta_events_purge_index import engine as engine
 
@@ -23,8 +26,29 @@ _REVISION = "c4e8a136d702"
 _INDEX = "ix_beta_factory_docs_oldest"
 
 
-@pytest.fixture(params=["documents", "ticket-sessions"])
+@pytest.fixture(params=["documents", "ticket-sessions", "pending-inputs"])
 def ordered_index(request):
+    if request.param == "pending-inputs":
+        return (
+            SqlConversationItem.__table__,
+            {
+                "workspace_id": 7,
+                "conversation_id": "a" * 32,
+                "id": "b" * 32,
+                "response_id": PENDING_INPUT_RESPONSE_ID,
+                "created_at": 42,
+                "status": 2,
+                "position": 0,
+                "type": 1,
+                "data": "{}",
+                "search_text": "",
+                "created_by": None,
+            },
+            "oe1a2b3c4d5f",
+            "5edec2531dd2",
+            "ix_conversation_items_response_position",
+            ["workspace_id", "conversation_id", "response_id", "position", "id", "created_at"],
+        )
     if request.param == "ticket-sessions":
         return (
             SqlProjectTicketSession.__table__,
@@ -121,11 +145,65 @@ def test_oldest_index_retries_unstamped_ddl_without_losing_documents(
         assert [dict(item._mapping) for item in connection.execute(sa.select(docs))] == [row]
 
 
-@pytest.mark.parametrize("workload", ["attention", "stream", "all-streams", "ticket-sessions"])
-def test_retention_and_eviction_plans_use_ordered_indexes(engine: Engine, workload: str) -> None:
+def _pending_page_statement(db_uri: str, conversation_id: str) -> tuple[str, Any]:
+    """Return the driver statement and parameters of a production pending-input page."""
+    store = SqlAlchemyConversationStore(db_uri)
+    executed: list[tuple[str, Any]] = []
+
+    def record(_conn: Any, _cursor: Any, statement: str, parameters: Any, *_args: Any) -> None:
+        executed.append((statement, parameters))
+
+    sa.event.listen(store._conv_engine, "before_cursor_execute", record)
+    try:
+        store.list_pending_inputs_page(conversation_id, after=0, limit=20)
+    finally:
+        sa.event.remove(store._conv_engine, "before_cursor_execute", record)
+    [page] = [entry for entry in executed if "conversation_items" in entry[0]]
+    return page
+
+
+@pytest.mark.parametrize(
+    "workload", ["attention", "stream", "all-streams", "ticket-sessions", "pending-inputs"]
+)
+def test_retention_and_eviction_plans_use_ordered_indexes(
+    db_uri: str, engine: Engine, workload: str
+) -> None:
     docs, events = SqlBetaFactoryDoc, SqlBetaFactoryEvent
+    conversation_id = "a" * 32
+    statement: tuple[str, Any] | None = None
+    if workload == "pending-inputs":
+        statement = _pending_page_statement(db_uri, conversation_id)
+        with engine.begin() as connection:
+            connection.execute(
+                sa.insert(SqlConversationItem),
+                [
+                    {
+                        "workspace_id": 0,
+                        "conversation_id": conversation_id,
+                        "id": f"{index + 1:032x}",
+                        # A long history must not be scanned to find the queued tail.
+                        "response_id": PENDING_INPUT_RESPONSE_ID
+                        if index >= 1000 - MAX_PENDING_INPUTS
+                        else "turn",
+                        "created_at": index,
+                        "status": 2,
+                        "position": index,
+                        "type": 1,
+                        "data": "{}",
+                        "search_text": "",
+                    }
+                    for index in range(1000)
+                ],
+            )
+        if engine.dialect.name == "cockroachdb":
+            # A full-row page needs fresh row counts; CockroachDB collects them outside
+            # an explicit transaction.
+            with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as connection:
+                connection.exec_driver_sql("ANALYZE conversation_items")
     with engine.begin() as connection:
-        if workload == "ticket-sessions":
+        if workload == "pending-inputs":
+            expected, table = "ix_conversation_items_response_position", "conversation_items"
+        elif workload == "ticket-sessions":
             links = SqlProjectTicketSession
             connection.execute(
                 sa.insert(links),
@@ -201,18 +279,20 @@ def test_retention_and_eviction_plans_use_ordered_indexes(engine: Engine, worklo
         dialect = engine.dialect.name
         if dialect == "postgresql":
             connection.execute(sa.text(f"ANALYZE {table}"))
-        compiled = query.compile(dialect=engine.dialect)
-        params = {
-            name: compiled._bind_processors.get(name, lambda value: value)(value)
-            for name, value in compiled.params.items()
-        }
-        parameters = (
-            tuple(params[name] for name in compiled.positiontup)
-            if compiled.positiontup
-            else params
-        )
+        if statement is None:
+            compiled = query.compile(dialect=engine.dialect)
+            params = {
+                name: compiled._bind_processors.get(name, lambda value: value)(value)
+                for name, value in compiled.params.items()
+            }
+            parameters = (
+                tuple(params[name] for name in compiled.positiontup)
+                if compiled.positiontup
+                else params
+            )
+            statement = (str(compiled), parameters)
         prefix = "EXPLAIN QUERY PLAN " if dialect == "sqlite" else "EXPLAIN "
-        rows = connection.exec_driver_sql(prefix + str(compiled), parameters).all()
+        rows = connection.exec_driver_sql(prefix + statement[0], statement[1]).all()
         plan = "\n".join(str(tuple(row)) for row in rows)
     if dialect == "sqlite":
         filters = {
@@ -220,6 +300,9 @@ def test_retention_and_eviction_plans_use_ordered_indexes(engine: Engine, worklo
             "ticket-sessions": "workspace_id=? AND project_id=? AND ticket_id=? AND created_at<?",
             "stream": "stream=? AND day<?",
             "all-streams": "day<?",
+            "pending-inputs": (
+                "workspace_id=? AND conversation_id=? AND response_id=? AND position>?"
+            ),
         }[workload]
         assert re.search(rf"\bSEARCH {table}\b", plan), plan
         assert f"({filters})" in plan, plan

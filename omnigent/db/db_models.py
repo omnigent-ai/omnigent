@@ -1631,6 +1631,17 @@ class SqlConversationItem(ConversationBase):
             "response_id",
             "id",
         ),
+        # The pending-input page filters on the pending response_id and orders
+        # by (position, id), so the index serves that order without a sort.
+        Index(
+            "ix_conversation_items_response_position",
+            "workspace_id",
+            "conversation_id",
+            "response_id",
+            "position",
+            "id",
+            "created_at",
+        ),
         # Latest-message previews scan one type per conversation ordered by
         # position DESC (list_latest_message_items_for_conversations). Ordering
         # type before position lets the scan seek to (workspace_id,
