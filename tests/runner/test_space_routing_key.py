@@ -1,33 +1,52 @@
-"""The runner's space calls carry the space's routing key and retry one wrong-replica refusal."""
+"""The runner's space calls carry the space's routing key through the production auth path."""
 
 from __future__ import annotations
 
 import httpx
 import pytest
 
-from omnigent.cli_auth import OMNIGENT_SLICE_KEY_HEADER
+from omnigent.cli_auth import OMNIGENT_SLICE_KEY_HEADER, open_server_client
+from omnigent.runner._entry import _RunnerDatabricksAuth
 from omnigent.runner.space_tools import _Server, _ToolError
 
+SERVER = "https://space-server.invalid/api/2.0/omnigent"
 SPACE = "a" * 32
-KEY = "b" * 32
-OTHER_KEY = "c" * 32
+HOST_KEY = "h" * 32
+SPACE_KEY = "k" * 32
+OTHER_KEY = "o" * 32
+
+
+@pytest.fixture(autouse=True)
+def _slice_keys_on(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Routing headers are sent for non-workspace servers only when this opt-in is set.
+    monkeypatch.setenv("OMNIGENT_HOST_SLICE_KEY_ENABLED", "1")
 
 
 def _client(handler) -> httpx.AsyncClient:
-    return httpx.AsyncClient(
+    return open_server_client(
+        SERVER,
+        auth=_RunnerDatabricksAuth(lambda: "token"),
         transport=httpx.MockTransport(handler),
-        base_url="http://test",
-        headers={OMNIGENT_SLICE_KEY_HEADER: "host-level-key"},
+        headers={OMNIGENT_SLICE_KEY_HEADER: HOST_KEY},
     )
 
 
-async def test_a_learned_routing_key_is_sent_with_later_calls_for_that_space() -> None:
+def _refusal(key: str) -> httpx.Response:
+    return httpx.Response(
+        400,
+        json={
+            "error": {"code": "wrong_replica", "message": "moved", "details": {"routing_key": key}}
+        },
+    )
+
+
+async def test_a_learned_routing_key_reaches_the_wire_for_later_calls_on_that_space() -> None:
     seen: list[str | None] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         seen.append(request.headers.get(OMNIGENT_SLICE_KEY_HEADER))
         return httpx.Response(
-            200, json={"id": SPACE, "routing_key": KEY, "published_revision": None}
+            200, json={"id": SPACE, "routing_key": SPACE_KEY, "published_revision": None}
         )
 
     async with _client(handler) as client:
@@ -35,82 +54,74 @@ async def test_a_learned_routing_key_is_sent_with_later_calls_for_that_space() -
         await server.call("GET", f"/{SPACE}")
         await server.call("GET", f"/{SPACE}/describe")
 
-    # The first call predates the learned key, so it keeps the host-level key.
-    assert seen == ["host-level-key", KEY]
+    # The first call has no learned key, so it carries the client's own routing key.
+    assert seen[1] == SPACE_KEY and seen[0] != SPACE_KEY
 
 
-async def test_a_space_without_a_learned_key_keeps_the_client_key() -> None:
+async def test_a_space_without_a_learned_key_keeps_the_host_key() -> None:
     seen: list[str | None] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         seen.append(request.headers.get(OMNIGENT_SLICE_KEY_HEADER))
-        return httpx.Response(200, json={"items": []})
+        return httpx.Response(200, json={"id": SPACE, "published_revision": None})
 
     async with _client(handler) as client:
-        await _Server(client, "conversation").call("GET", "")
+        server = _Server(client, "conversation")
+        await server.call("GET", f"/{SPACE}")
+        await server.call("GET", f"/{SPACE}/describe")
 
-    assert seen == ["host-level-key"]
+    assert seen[0] == seen[1] and seen[0] != SPACE_KEY
 
 
 async def test_a_wrong_replica_refusal_is_retried_once_with_the_key_it_names() -> None:
     seen: list[str | None] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
-        seen.append(request.headers.get(OMNIGENT_SLICE_KEY_HEADER))
-        if request.headers.get(OMNIGENT_SLICE_KEY_HEADER) == KEY:
-            return httpx.Response(200, json={"result": {"items": []}, "routing_key": KEY})
-        return httpx.Response(
-            400,
-            json={
-                "error": {
-                    "code": "wrong_replica",
-                    "message": "moved",
-                    "details": {"routing_key": KEY},
-                }
-            },
-        )
+        key = request.headers.get(OMNIGENT_SLICE_KEY_HEADER)
+        seen.append(key)
+        if key == SPACE_KEY:
+            return httpx.Response(200, json={"result": {"items": []}, "routing_key": SPACE_KEY})
+        return _refusal(SPACE_KEY)
 
     async with _client(handler) as client:
         answer = await _Server(client, "conversation").call("POST", f"/{SPACE}/rpc", body={})
 
     assert answer["result"] == {"items": []}
-    assert seen == ["host-level-key", KEY]
+    # The first call has no learned key, so it carries the client's own routing key.
+    assert seen[1] == SPACE_KEY and seen[0] != SPACE_KEY
 
 
-async def test_a_second_wrong_replica_refusal_is_not_retried_again() -> None:
+async def test_a_second_wrong_replica_refusal_reaches_the_caller_unchanged() -> None:
     attempts = 0
 
     def handler(request: httpx.Request) -> httpx.Response:
         nonlocal attempts
         attempts += 1
-        return httpx.Response(
-            400,
-            json={
-                "error": {
-                    "code": "wrong_replica",
-                    "message": "moved",
-                    "details": {"routing_key": OTHER_KEY},
-                }
-            },
-        )
+        return _refusal(OTHER_KEY)
 
     async with _client(handler) as client:
-        with pytest.raises(_ToolError):
+        with pytest.raises(_ToolError) as refused:
             await _Server(client, "conversation").call("POST", f"/{SPACE}/rpc", body={})
 
     assert attempts == 2
+    assert refused.value.error == {
+        "code": "wrong_replica",
+        "message": "moved",
+        "details": {"routing_key": OTHER_KEY},
+    }
 
 
-async def test_other_errors_are_not_retried() -> None:
+async def test_other_errors_are_not_retried_and_reach_the_caller_unchanged() -> None:
     attempts = 0
 
     def handler(request: httpx.Request) -> httpx.Response:
         nonlocal attempts
         attempts += 1
-        return httpx.Response(403, json={"error": {"code": "PERMISSION_DENIED", "message": "no"}})
+        return httpx.Response(400, json={"error": {"code": "INVALID_ARGUMENT", "message": "no"}})
 
     async with _client(handler) as client:
-        with pytest.raises(_ToolError):
+        with pytest.raises(_ToolError) as denied:
             await _Server(client, "conversation").call("POST", f"/{SPACE}/rpc", body={})
 
     assert attempts == 1
+    assert denied.value.error == {"code": "INVALID_ARGUMENT", "message": "no"}

@@ -18,8 +18,8 @@ from urllib.parse import quote
 
 import httpx
 
-from omnigent.cli_auth import OMNIGENT_SLICE_KEY_HEADER
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
+from omnigent.session_host import REQUEST_HOST_EXTENSION
 from omnigent.stores.space_store import is_space_id
 from omnigent.tools.builtins.spaces import SPACE_RECORD_OPS, SPACE_TOOL_NAMES
 
@@ -135,11 +135,10 @@ class _Server:
         """The route's JSON, or raise :class:`_ToolError` with the server's error."""
         space_id = _space_of(path)
         for attempt in range(2):
-            headers = dict(self._headers)
             key = self._routing_keys.get(space_id) if space_id is not None else None
-            if key is not None:
-                # Per-request headers take precedence over the client's own default.
-                headers[OMNIGENT_SLICE_KEY_HEADER] = key
+            # The key travels as the host-key request extension, which the client's auth flow
+            # reads when it writes the routing header. A header set here alone would be overwritten.
+            extensions = {REQUEST_HOST_EXTENSION: key} if key is not None else None
             try:
                 response = await self._client.request(
                     method,
@@ -149,7 +148,8 @@ class _Server:
                         key: value for key, value in (params or {}).items() if value is not None
                     }
                     or None,
-                    headers=headers,
+                    headers=self._headers,
+                    extensions=extensions,
                     timeout=_TIMEOUT,
                 )
             except httpx.HTTPError as exc:
