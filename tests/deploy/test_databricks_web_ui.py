@@ -14,6 +14,7 @@ server reads it at import time, so it is checked in a subprocess.
 
 from __future__ import annotations
 
+import gzip
 import importlib.util
 import io
 import os
@@ -110,27 +111,55 @@ def test_app_extractor_extracts_normal_archive(tmp_path: Path) -> None:
     assert (destination / "assets" / "index-abc123.js").is_file()
 
 
+def _write_parts_of_a_compressible_multi_member_archive(root: Path) -> list[Path]:
+    """Write three parts of a deterministic archive of many compressible files.
+
+    Each part is its own gzip member, so the joined parts still decompress
+    cleanly when a whole part is missing: only the tar stream has a gap, which
+    is the case tarfile can end quietly on instead of raising.
+    """
+    spa = root / "web-ui"
+    (spa / "assets").mkdir(parents=True)
+    (spa / "index.html").write_text("<!doctype html><title>omnigent</title>")
+    for index in range(16):
+        lines = "".join(
+            f"export const c{index}_{line} = {line * index};\n" for line in range(4_000)
+        )
+        (spa / "assets" / f"chunk-{index:02d}.js").write_text(lines)
+    stream = io.BytesIO()
+    with tarfile.open(fileobj=stream, mode="w") as tar:
+        for path in sorted(spa.rglob("*")):
+            tar.add(path, arcname=path.relative_to(spa))
+    shutil.rmtree(spa)
+    data = stream.getvalue()
+    size = len(data) // 3 + 1
+    parts = []
+    for index in range(3):
+        part = root / f"web-ui.tar.gz.part-{index:03d}"
+        part.write_bytes(gzip.compress(data[index * size : (index + 1) * size]))
+        parts.append(part)
+    return parts
+
+
 @pytest.mark.parametrize("damage", ["drop-middle", "drop-last", "shorten-last"])
 def test_app_extractor_reports_a_damaged_part_as_a_fallback_error(
     tmp_path: Path, damage: str
 ) -> None:
     """app.py falls back on these errors; anything else would crash startup."""
     extractor, module = _load_archive_extractor()
-    data = _make_spa_archive(tmp_path, asset=os.urandom(3 * 1024 * 1024)).read_bytes()
-    part_bytes = len(data) // 3 + 1
-    for index in range(3):
-        part = tmp_path / f"web-ui.tar.gz.part-{index:03d}"
-        part.write_bytes(data[index * part_bytes : (index + 1) * part_bytes])
-    parts = module.find_web_ui_archive_parts(tmp_path)
+    parts = _write_parts_of_a_compressible_multi_member_archive(tmp_path)
     if damage == "shorten-last":
-        parts[-1].write_bytes(parts[-1].read_bytes()[: part_bytes // 2])
+        parts[-1].write_bytes(parts[-1].read_bytes()[: len(parts[-1].read_bytes()) // 2])
     else:
-        del parts[1 if damage == "drop-middle" else 2]
+        parts[1 if damage == "drop-middle" else 2].unlink()
     destination = tmp_path / "extracted"
     destination.mkdir()
 
     with pytest.raises((OSError, ValueError, tarfile.TarError)):
-        extractor(parts, destination)
+        extractor(module.find_web_ui_archive_parts(tmp_path), destination)
+    if damage == "drop-middle":
+        # Refused before extraction, so no partial web UI is left to serve.
+        assert list(destination.iterdir()) == []
 
 
 def test_app_prefers_archive_parts_over_an_unsplit_archive(tmp_path: Path) -> None:
@@ -410,23 +439,6 @@ def test_build_wheels_mode_ignores_the_ambient_environment(
     assert "EXTERNALIZE_WEB_UI" not in captured
 
 
-def test_stage_web_ui_copies_archive(
-    deploy_mod: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    dist = tmp_path / "dist"
-    dist.mkdir()
-    archive = _make_spa_archive(dist)
-    src = tmp_path / "deploy" / "databricks" / "src"
-    src.mkdir(parents=True)
-    monkeypatch.setattr(deploy_mod, "_repo_root", lambda: tmp_path)
-    monkeypatch.setattr(deploy_mod, "_src_dir", lambda: src)
-
-    staged = deploy_mod._stage_web_ui(skip_web_ui=False)
-
-    assert staged == [src / "web-ui.tar.gz.part-000"]
-    assert staged[0].read_bytes() == archive.read_bytes()
-
-
 def test_stage_web_ui_replaces_a_stale_loose_copy(
     deploy_mod: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -443,8 +455,9 @@ def test_stage_web_ui_replaces_a_stale_loose_copy(
     monkeypatch.setattr(deploy_mod, "_repo_root", lambda: tmp_path)
     monkeypatch.setattr(deploy_mod, "_src_dir", lambda: src)
 
-    deploy_mod._stage_web_ui(skip_web_ui=False)
+    staged = deploy_mod._stage_web_ui(skip_web_ui=False)
 
+    assert staged == [src / "web-ui.tar.gz.part-000"]
     assert not (src / "web-ui").exists()
     assert sorted(path.name for path in src.iterdir()) == ["web-ui.tar.gz.part-000"]
     assert (src / "web-ui.tar.gz.part-000").read_bytes() == archive.read_bytes()
