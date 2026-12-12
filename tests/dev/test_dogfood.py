@@ -739,6 +739,8 @@ def test_logs_are_private_and_hide_credentials_in_urls(tmp_path) -> None:
     log = dogfood.open_log(config, "update", {})
     runner = dogfood.Runner(log)
     runner.say("$ uv sync --index-url https://user:hunter2@mirror.example.com/simple")
+    # A password may itself contain `@`: everything up to the host's last `@` goes.
+    runner.say("$ uv sync --index-url https://user:hunt@er5@mirror.example.com/simple")
     # A child's diagnostics, streamed and captured, go through the same redaction.
     child = (
         "import sys; print('fetch https://user:hunter3@mirror.example.com/a'); "
@@ -765,6 +767,17 @@ def test_logs_are_private_and_hide_credentials_in_urls(tmp_path) -> None:
     assert lines.count("warn https://***@mirror.example.com/b") == 2
     assert lines.count("fetch https://***@mirror.example.com/a") == 1
     assert lines.count("odd \ufffd out") == 1 and lines.count("odd \ufffd err") == 2
+    assert "er5" not in text and "hunt" not in text
+
+    # state.json can hold a redacted error message; it's private from creation on too.
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(dogfood.Path, "chmod", lambda path, mode: None)
+        old_umask = os.umask(0o022)
+        try:
+            dogfood.write_state(config, last_update={"result": "failed: …"})
+        finally:
+            os.umask(old_umask)
+    assert config.state_path.stat().st_mode & 0o777 == 0o600
 
 
 def test_a_rollback_that_fails_too_is_reported_as_such(system, tmp_path) -> None:

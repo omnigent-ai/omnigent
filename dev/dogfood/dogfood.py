@@ -187,16 +187,22 @@ def read_env_file(path: Path) -> dict[str, str]:
     return values
 
 
-def write_env_file(path: Path, values: Mapping[str, str]) -> None:
-    """Write a private ``KEY='value'`` file, one variable per line."""
+def write_private(path: Path, text: str) -> None:
+    """Replace *path* atomically with a file only the user can read, from creation on."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    text = "".join(f"{key}={shlex.quote(value)}\n" for key, value in sorted(values.items()))
     temp = path.with_name(f".{path.name}.tmp")
-    # Created 0600, so a credential in a URL setting is never readable by others.
     temp.unlink(missing_ok=True)
     with os.fdopen(os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as handle:
         handle.write(text)
     os.replace(temp, path)
+
+
+def write_env_file(path: Path, values: Mapping[str, str]) -> None:
+    """Write a private ``KEY='value'`` file, one variable per line."""
+    # Private, since a URL setting can carry a credential.
+    write_private(
+        path, "".join(f"{key}={shlex.quote(value)}\n" for key, value in sorted(values.items()))
+    )
 
 
 def resolved_settings(environ: Mapping[str, str]) -> dict[str, str]:
@@ -427,7 +433,8 @@ def releases_to_prune(
 # --- process helpers ------------------------------------------------------------------
 
 
-CREDENTIAL_IN_URL = re.compile(r"(://)[^/@\s]+@")
+# Through the authority's last `@`: a password may itself contain `@`.
+CREDENTIAL_IN_URL = re.compile(r"(://)[^/\s?#]*@")
 
 
 URL_USERINFO = re.compile(r"^(?P<scheme>[A-Za-z][A-Za-z0-9+.-]*)://(?P<userinfo>[^/@\s]+)@")
@@ -536,10 +543,8 @@ def read_state(config: Config) -> dict[str, object]:
 
 def write_state(config: Config, **changes: object) -> None:
     state = {**read_state(config), **changes}
-    config.home.mkdir(parents=True, exist_ok=True)
-    temp = config.state_path.with_name(".state.json.tmp")
-    temp.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n")
-    os.replace(temp, config.state_path)
+    # Private: it records error messages, which can quote commands and their URLs.
+    write_private(config.state_path, json.dumps(state, indent=2, sort_keys=True) + "\n")
 
 
 def now_iso() -> str:
