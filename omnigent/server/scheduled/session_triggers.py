@@ -652,10 +652,25 @@ def _effective_owner(task: ScheduledTask) -> str:
     return task.user_id or RESERVED_USER_LOCAL
 
 
-def _holds_grant(wiring: _Wiring, user_id: str, session_id: str) -> bool:
-    """Whether *user_id* has its own grant on the session: one indexed row."""
+def _holds_grant(
+    wiring: _Wiring,
+    user_id: str,
+    session_id: str,
+    cache: dict[tuple[str, str], bool] | None = None,
+) -> bool:
+    """Whether *user_id* has its own grant on the session: one indexed row.
+
+    :param cache: Answers already read while matching this one event, reused so
+        several tasks of one owner read the grant once.
+    """
     assert wiring.permission_store is not None
-    return wiring.permission_store.get(user_id, session_id) is not None
+    key = (user_id, session_id)
+    if cache is not None and key in cache:
+        return cache[key]
+    held = wiring.permission_store.get(user_id, session_id) is not None
+    if cache is not None:
+        cache[key] = held
+    return held
 
 
 def _submit(fn: Callable[..., None], *args: object) -> Future[None] | None:
@@ -819,13 +834,15 @@ def _record(event: SessionEvent, conversation: Conversation | None) -> None:
         listed, conv, root
     )
     now = int(time.time())
+    # Read once per event and reused across its tasks; a later event reads them again.
     projects: dict[str, str | None] = {}
+    grants: dict[tuple[str, str], bool] = {}
     for task, _config in matched:
         if not enabled():
             return
         try:
             _record_for_task(
-                wiring, task, event, conv, root, root_id, now, from_automation, projects
+                wiring, task, event, conv, root, root_id, now, from_automation, projects, grants
             )
         except Exception:
             # One task's failure (a store error, a bad row) must not cost later matches their run.
@@ -847,8 +864,10 @@ def _record_for_task(
     now: int,
     from_automation: bool = False,
     projects: dict[str, str | None] | None = None,
+    grants: dict[tuple[str, str], bool] | None = None,
 ) -> None:
     continued_projects: dict[str, str | None] = {} if projects is None else projects
+    held_grants: dict[tuple[str, str], bool] = {} if grants is None else grants
 
     def matches(task: ScheduledTask, config: SessionTriggerConfig) -> bool:
         if event.type not in config.events or not config.matches(event.type, conv, root):
@@ -863,7 +882,7 @@ def _record_for_task(
             return False
         # Without a permission store there are no grants: every session is the owner's.
         if wiring.permission_store is not None:
-            return _holds_grant(wiring, _effective_owner(task), root_id)
+            return _holds_grant(wiring, _effective_owner(task), root_id, held_grants)
         return True
 
     trigger_key = event.trigger_key
@@ -940,6 +959,8 @@ def _record_ticket(change: TicketActivityChange) -> None:
     )
 
     projects: dict[str, str | None] = {}
+    # Each owner's project access, read once for this event.
+    readers: dict[str | None, bool] = {}
 
     def matches(task: ScheduledTask, config: SessionTriggerConfig) -> bool:
         if not config.matches_ticket(event_type, ticket):
@@ -963,7 +984,11 @@ def _record_ticket(change: TicketActivityChange) -> None:
         ):
             return False
         # Check project read access for the task's owner.
-        return wiring.permission_store is None or _reads_project(factory, project, task.user_id)
+        if wiring.permission_store is None:
+            return True
+        if task.user_id not in readers:
+            readers[task.user_id] = _reads_project(factory, project, task.user_id)
+        return readers[task.user_id]
 
     for task, _config in matched:
         if not enabled():
