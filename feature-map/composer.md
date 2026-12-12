@@ -436,6 +436,12 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   desktop app, Ctrl+B toggles the sidebar again once focus leaves the message
   box, for example on Interrupt (`web/src/pages/ChatPage.composer.test.tsx`,
   `web/src/hooks/useSidebarToggleHotkeys.test.tsx`).
+- `run-in-background-button`: under the same conditions as the Ctrl+B
+  shortcut, the composer shows a **Run in background** button beside the
+  microphone, including in the compact phone composer, so touch screens can
+  background the task. One tap sends one request; the button is absent
+  otherwise (`web/src/pages/ChatPage.composer.test.tsx`,
+  `tests/e2e_ui/chat/test_native_claude_run_in_background.py`).
 - `new-session-hotkey`: ⌘+Shift+O on macOS or Ctrl+Shift+O on Windows/Linux
   opens and focuses the new-session composer in browsers. Native shells use
   ⌘/Ctrl+N. Embedded apps require focus inside the app. Where that chord is

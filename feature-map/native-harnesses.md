@@ -194,11 +194,12 @@ implements them separately, so a fix for one harness does not reach the others.
     task" with each one's command. Claude's list changes when a turn ends;
     Codex's changes within a few seconds of a terminal starting or stopping.
   - Claude: while a turn runs, Ctrl+B in the Chat composer (Control on macOS
-    too) or ⌘K "Run in background" moves the running shell command or agent to
-    the background, as Ctrl+B does in Claude's terminal; the turn then finishes
-    and the composer lists the task. Other harnesses, read-only viewers and
-    servers that don't advertise `run_in_background` don't offer it, and a
-    failure shows a "Couldn't run in background" toast.
+    too), ⌘K "Run in background", or the composer's Run in background button
+    (also shown in the collapsed phone composer) moves the running shell
+    command or agent to the background, as Ctrl+B does in Claude's terminal;
+    the turn then finishes and the composer lists the task. Other harnesses,
+    read-only viewers and servers that don't advertise `run_in_background`
+    don't offer it, and a failure shows a "Couldn't run in background" toast.
   - Answering a prompt in Chat or the Inbox clears "Needs response" from the
     row, its status group, the dock badge and the Inbox count at once. If the
     answer fails to send, the prompt shows again. A session the sidebar had not
@@ -337,8 +338,9 @@ the row stays working between turns and while the server runs, and goes idle
 once both end. While the server runs, the composer shows "1 background task"
 with its command, the same list Codex shows for `/ps` in its terminal.
 In a Claude session in Chat, ask for `sleep 120` in the foreground; while the
-turn is busy, press Ctrl+B in the composer, or, with the QuickPick palette
-preview on, run ⌘K "Run in background". The turn ends and the composer lists
+turn is busy, press Ctrl+B in the composer, tap the composer's Run in
+background button (on a phone too, with the keyboard down), or, with the
+QuickPick palette preview on, run ⌘K "Run in background". The turn ends and the composer lists
 "1 background task" with `sleep 120`.
 Answer an approval in Chat and another from the Inbox: "Needs response" clears
 at once. Block the answer request in the browser's developer tools and answer

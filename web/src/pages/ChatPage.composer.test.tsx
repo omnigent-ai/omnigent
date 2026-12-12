@@ -769,7 +769,7 @@ describe("Composer over a full screen space, with its Open session menu closed",
   });
 });
 
-describe("Composer Ctrl+B run in background", () => {
+describe("Composer run in background", () => {
   const advertised = { ...FALLBACK_SERVER_INFO, session_event_types: ["run_in_background"] };
   let renders = 0;
 
@@ -826,21 +826,45 @@ describe("Composer Ctrl+B run in background", () => {
     expect(runInBackground).toHaveBeenCalledTimes(2);
   });
 
+  it("backgrounds a running Claude Code task from the composer button, once per tap", async () => {
+    const { conversationId, runInBackground } = renderRunInBackgroundComposer();
+    let finish!: () => void;
+    runInBackground.mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = () => resolve({ queued: false });
+      }),
+    );
+    fireEvent.change(textarea(), { target: { value: "next idea" } });
+    const button = screen.getByRole("button", { name: "Run in background" });
+
+    fireEvent.click(button);
+    fireEvent.click(button);
+    expect(runInBackground).toHaveBeenCalledExactlyOnceWith(conversationId);
+    expect(button).toBeDisabled();
+    await act(async () => finish());
+    expect(button).toBeEnabled();
+    expect(textarea()).toHaveValue("next idea");
+
+    fireEvent.click(button);
+    expect(runInBackground).toHaveBeenCalledTimes(2);
+  });
+
   it.each([
     ["another harness", { harness: "codex-native" }],
     ["an idle session", { status: "idle" as const, isWorking: false }],
     ["a read-only viewer", { permissionLevel: 1 }],
     ["an older server", { info: FALLBACK_SERVER_INFO }],
-  ])("leaves Ctrl+B and ⌘K alone for %s", (_case, overrides) => {
+  ])("offers no button and leaves Ctrl+B and ⌘K alone for %s", (_case, overrides) => {
     const { runInBackground, paletteCommand } = renderRunInBackgroundComposer(overrides);
     const pressed = fireEvent.keyDown(textarea(), { key: "b", code: "KeyB", ctrlKey: true });
     expect(pressed).toBe(true);
     expect(runInBackground).not.toHaveBeenCalled();
     expect(textarea().closest("form")).not.toHaveAttribute("data-run-in-background");
     expect(paletteCommand()?.availability?.available).toBe(false);
+    expect(screen.queryByRole("button", { name: "Run in background" })).toBeNull();
   });
 
-  it("toasts the server's reason when the task can't be backgrounded", async () => {
+  it("toasts the server's reason when the task can't be backgrounded, then allows a retry", async () => {
     const error = vi.spyOn(toast, "error");
     onTestFinished(() => error.mockRestore());
     const { runInBackground } = renderRunInBackgroundComposer();
@@ -854,6 +878,17 @@ describe("Composer Ctrl+B run in background", () => {
         description: "Couldn't reach this session's runner.",
       }),
     );
+
+    // A rejected tap re-enables the button so the user can try again.
+    runInBackground.mockRejectedValueOnce(
+      new ApiError("Couldn't reach this session's runner.", 503, "runner_unavailable"),
+    );
+    const button = screen.getByRole("button", { name: "Run in background" });
+    fireEvent.click(button);
+    await waitFor(() => expect(error).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(button).toBeEnabled());
+    fireEvent.click(button);
+    expect(runInBackground).toHaveBeenCalledTimes(3);
   });
 });
 
