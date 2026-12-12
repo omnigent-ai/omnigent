@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.identities import router_identity
 from omnigent.factory.identity_store import IDENTITY_PAGE_MAX, ProjectIdentity
-from omnigent.factory.project_settings import factory_settings
+from omnigent.factory.project_settings import factory_enabled
 from omnigent.factory.session_messaging import (
     MANAGER_TARGET_LABEL,
     ForwardingDestination,
@@ -127,7 +127,7 @@ def forwarding_destination(
         project is None
         or not owns_scheduled_task(task, scheduled_task_owner_id(project.user_id))
         or not factory.enabled_for(project.user_id)
-        or factory_settings(project.config).get("enabled") is not True
+        or not factory_enabled(project.config)
     ):
         refuse()
     assert project is not None

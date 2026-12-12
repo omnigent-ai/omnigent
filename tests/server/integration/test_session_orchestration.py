@@ -51,6 +51,7 @@ from tests.server.routes.test_factory_identity_sessions import (
 )
 from tests.server.test_factory_lifecycle import FACTORY_TABLES
 
+ALICE_EMAIL = "alice@example.com"
 pytestmark = pytest.mark.asyncio
 
 
@@ -2727,20 +2728,43 @@ def creator_client(auth_client, monkeypatch):
     return auth_client
 
 
-async def _codex_creator(auth_client, auth_app, db_uri, monkeypatch, permission_mode):
+async def _codex_creator(
+    auth_client,
+    auth_app,
+    db_uri,
+    monkeypatch,
+    permission_mode,
+    *,
+    project_id=None,
+    owner="alice",
+):
     """Alice's runner-bound Codex session on her online host, running in *permission_mode*."""
     from tests._helpers.session import post_session_bundle
     from tests.server.helpers import build_agent_bundle
     from tests.server.integration.test_sessions_permissions import _register_online_host
 
     bundle = build_agent_bundle("codex-run", executor={"config": {"harness": "codex-native"}})
-    created = await post_session_bundle(auth_client.post, "/v1/sessions", bundle)
-    assert created.status_code == 201, created.text
-    creator = created.json()
+    if project_id is None:
+        created = await post_session_bundle(auth_client.post, "/v1/sessions", bundle)
+        assert created.status_code == 201, created.text
+        creator = created.json()
+    else:
+        # A session the server creates in the Factory project for Alice, on the native agent.
+        from omnigent.server.schemas import ProjectSessionCreateRequest
+        from tests.server.helpers import session_create_request
+
+        agent_id = await _upload_native_worker(auth_client)
+        body = ProjectSessionCreateRequest(
+            project_id=project_id, agent_id=agent_id, title="Creator"
+        )
+        session = await auth_app.state.session_create(
+            session_create_request(auth_app), ALICE_EMAIL, body, level_cap=None
+        )
+        creator = {"session_id": session.id, "agent_id": agent_id}
     host_id = uuid4().hex
-    _register_online_host(auth_app, host_id, "alice")
+    _register_online_host(auth_app, host_id, owner)
     # A distinct name keeps another host of Alice's from counting as this one reconnecting.
-    auth_app.state.host_store.upsert_on_connect(host_id, "workflow-run-host", "alice")
+    auth_app.state.host_store.upsert_on_connect(host_id, "workflow-run-host", owner)
     store = SqlAlchemyConversationStore(db_uri)
     store.set_host_id(creator["session_id"], host_id, workspace="/tmp")
     store.update_conversation(
@@ -2760,7 +2784,7 @@ async def _codex_creator(auth_client, auth_app, db_uri, monkeypatch, permission_
 @pytest.mark.parametrize(
     ("creator_mode", "placement", "requested_mode", "worker_config", "expected"),
     [
-        # A workflow run in Full Access hands a step to a nested agent on its host.
+        # Outside a Factory project a child on the creator's host keeps the creator's mode.
         pytest.param(
             "full-access",
             "same_host",
@@ -2864,6 +2888,64 @@ async def test_nested_agent_starts_in_its_creators_permission_mode(
     assert result.get("conversation_id"), result
     worker = SqlAlchemyConversationStore(db_uri).get_conversation(result["conversation_id"])
     assert worker.terminal_launch_args == expected
+
+
+@pytest.mark.parametrize("placement", ["same_host", "own-host"])
+async def test_nested_agent_in_a_factory_project_refuses_its_creators_skip_mode(
+    factory_client_for,  # noqa: F811
+    db_uri,
+    monkeypatch,
+    placement,
+):
+    """In a Factory project a child on the creator's host can't take its approval-skipping mode."""
+    from omnigent.server.routes.sessions import routes_core
+    from tests.server.routes.test_factory_identity_sessions import _project_with_identity
+
+    client = factory_client_for("factory")
+    app = client._transport.app
+    project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
+    assert app.state.factory.project_active(app.state.factory.project(project_id))
+    client.headers["X-Forwarded-Email"] = ALICE_EMAIL
+    _stub_late_runner_bind(monkeypatch)
+    creator = await _codex_creator(
+        client, app, db_uri, monkeypatch, "full-access", project_id=project_id, owner=ALICE_EMAIL
+    )
+    creator_row = SqlAlchemyConversationStore(db_uri).get_conversation(creator["session_id"])
+    assert creator_row is not None and creator_row.project_id == project_id
+
+    async def launch(**kwargs):
+        pass
+
+    monkeypatch.setattr(routes_core, "_run_managed_launch", launch)
+    arguments = {"agent_id": creator["agent_id"], "placement": placement}
+    if placement == "own-host":
+        app.state.feature_flags = resolve_feature_flags(
+            {FEATURES_ENV_VAR: "factory,scripted_sessions"}
+        )
+        arguments.update(placement="host", host_id=creator["host_id"], workspace="/tmp")
+    raw = await execute_tool(
+        tool_name="sys_session_create",
+        arguments=json.dumps(arguments),
+        server_client=client,
+        conversation_id=creator["session_id"],
+    )
+    assert "skips approval" in raw, raw
+    assert "conversation_id" not in raw
+
+
+async def test_a_persons_own_session_can_start_in_a_mode_that_skips_approval(
+    creator_client, db_uri
+):
+    """A person's top-level session keeps the approval-skipping mode the person chose."""
+    worker_agent_id = await _upload_native_worker(creator_client)
+    full_access = PERMISSION_LAUNCH_ARGS["codex-native"]["full-access"]
+    response = await creator_client.post(
+        "/v1/sessions",
+        json={"agent_id": worker_agent_id, "terminal_launch_args": full_access},
+    )
+    assert response.status_code == 201, response.text
+    created = SqlAlchemyConversationStore(db_uri).get_conversation(response.json()["id"])
+    assert created is not None and created.terminal_launch_args == full_access
 
 
 async def test_a_planted_reported_mode_does_not_skip_approval_for_nested_agents(
