@@ -6047,3 +6047,37 @@ async def test_a_fresh_codex_launch_links_the_framework_skills_the_server_enable
                 bundle_dir=bundle,
             )
     assert linked == [triggers_on]
+
+
+@pytest.mark.asyncio
+async def test_a_recreated_codex_tui_follows_the_servers_session_triggers(tmp_path: Path) -> None:
+    """The live-app-server path reconciles the persistent Codex home like a fresh launch."""
+    from omnigent.runner.native.orchestration import _link_codex_framework_skills
+    from omnigent.spec.types import ToolGroupsConfig
+
+    spec = AgentSpec(
+        spec_version=1,
+        tool_groups=ToolGroupsConfig(
+            journal=False, memory=False, spaces=False, scheduled_tasks=True
+        ),
+    )
+    bundle, codex_home = tmp_path / "bundle", tmp_path / "codex-home"
+
+    async def launch(triggers_on: bool) -> bool:
+        info = {"features": {"session_triggers": triggers_on}}
+        transport = httpx.MockTransport(lambda request: httpx.Response(200, json=info))
+        # A new client per launch: the runner keeps each client's answer for a minute.
+        async with httpx.AsyncClient(transport=transport, base_url="http://ap.example") as client:
+            await _link_codex_framework_skills(
+                uuid.uuid4().hex,
+                bundle_dir=bundle,
+                agent_spec=spec,
+                server_client=client,
+                codex_home=codex_home,
+                skills_filter="all",
+            )
+        return (codex_home / "skills" / "orchestrator" / "SKILL.md").is_file()
+
+    assert await launch(True)
+    assert not await launch(False)
+    assert await launch(True)

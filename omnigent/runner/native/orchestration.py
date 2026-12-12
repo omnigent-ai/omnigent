@@ -5515,6 +5515,77 @@ async def _relaunch_codex_native_tui_on_thread(
 _CODEX_MISSING_ROLLOUT_RETRY_DELAYS_S: tuple[float, ...] = (0.5, 1.0, 2.0)
 
 
+async def _link_codex_framework_skills(
+    session_id: str,
+    *,
+    bundle_dir: Path | None,
+    agent_spec: object,
+    server_client: httpx.AsyncClient | None,
+    codex_home: Path,
+    skills_filter: str | list[str],
+) -> None:
+    """Reconcile the bundle's and the per-bridge Codex home's skill links.
+
+    Runs on every terminal launch, a TUI recreated on a live app-server included,
+    so a framework skill the server turned on or off since the last one follows.
+    """
+    # Link the bundle's skills into the per-bridge CODEX_HOME before the
+    # app-server boots — Codex discovers ``$CODEX_HOME/skills/<name>/``
+    # at startup. This is the codex-native mirror of the wrapped codex
+    # executor's skill population; the native CLI otherwise sees zero
+    # bundled skills. Best-effort: a skill-link failure must not break
+    # the terminal launch.
+    from omnigent.inner.codex_executor import (
+        _codex_home_config_source_from_env,
+        populate_codex_skills_from_bundle,
+    )
+
+    if bundle_dir is not None:
+        from omnigent.runner.journal_tools import (
+            server_session_triggers_enabled,
+            server_workflows_enabled,
+        )
+
+        spec = _unwrap_resolved_spec(agent_spec)
+        try:
+            # Every fresh launch, a re-ensure after its pane exited included, links the
+            # framework skills the server enables now and removes the ones it turned off.
+            _ensure_orchestrator_skills_in_bundle(
+                bundle_dir,
+                agent_spec,
+                workflows_enabled=(
+                    isinstance(spec, AgentSpec)
+                    and spec.tool_groups.journal
+                    and await server_workflows_enabled(server_client)
+                ),
+                session_triggers_enabled=(
+                    isinstance(spec, AgentSpec)
+                    and spec.tool_groups.scheduled_tasks
+                    and await server_session_triggers_enabled(server_client)
+                ),
+            )
+        except OSError:
+            _logger.warning("Could not link framework skills for %s", session_id, exc_info=True)
+        # The per-bridge Codex home outlives a pane; population only adds links.
+        _drop_disabled_framework_skill_links(bundle_dir, codex_home / "skills")
+    try:
+        # Native Codex honors $CODEX_HOME; seed skills from that resolved home
+        # (not a hardcoded ~/.codex) so the terminal and the web menu list the
+        # same host skills.
+        populate_codex_skills_from_bundle(
+            codex_home,
+            bundle_dir,
+            skills_filter,
+            source_codex_home=_codex_home_config_source_from_env(),
+        )
+    except OSError:
+        _logger.warning(
+            "Could not populate codex skills for %s; native Codex will see no bundled skills",
+            session_id,
+            exc_info=True,
+        )
+
+
 async def _auto_create_codex_terminal(
     session_id: str,
     resource_registry: SessionResourceRegistry,
@@ -5631,7 +5702,16 @@ async def _auto_create_codex_terminal(
         and bridge_state.codex_home == str(app_server.codex_home)
     ):
         # The TUI is auxiliary: replacing it must not restart an active turn,
-        # reinitialize MCP, or cancel transcript forwarding.
+        # reinitialize MCP, or cancel transcript forwarding. The skill links still
+        # follow the server's flags, as on a fresh launch.
+        await _link_codex_framework_skills(
+            session_id,
+            bundle_dir=bundle_dir,
+            agent_spec=agent_spec,
+            server_client=server_client,
+            codex_home=codex_home,
+            skills_filter=skills_filter,
+        )
         _logger.info(
             "Recreating Codex terminal on existing app-server for session=%s",
             session_id,
@@ -6027,61 +6107,14 @@ async def _auto_create_codex_terminal(
             codex_path=_codex_cli_path,
             terminal_launch_args=launch_config.terminal_launch_args,
         )
-    # Link the bundle's skills into the per-bridge CODEX_HOME before the
-    # app-server boots — Codex discovers ``$CODEX_HOME/skills/<name>/``
-    # at startup. This is the codex-native mirror of the wrapped codex
-    # executor's skill population; the native CLI otherwise sees zero
-    # bundled skills. Best-effort: a skill-link failure must not break
-    # the terminal launch.
-    from omnigent.inner.codex_executor import (
-        _codex_home_config_source_from_env,
-        populate_codex_skills_from_bundle,
+    await _link_codex_framework_skills(
+        session_id,
+        bundle_dir=bundle_dir,
+        agent_spec=agent_spec,
+        server_client=server_client,
+        codex_home=codex_home,
+        skills_filter=skills_filter,
     )
-
-    if bundle_dir is not None:
-        from omnigent.runner.journal_tools import (
-            server_session_triggers_enabled,
-            server_workflows_enabled,
-        )
-
-        spec = _unwrap_resolved_spec(agent_spec)
-        try:
-            # Every fresh launch, a re-ensure after its pane exited included, links the
-            # framework skills the server enables now and removes the ones it turned off.
-            _ensure_orchestrator_skills_in_bundle(
-                bundle_dir,
-                agent_spec,
-                workflows_enabled=(
-                    isinstance(spec, AgentSpec)
-                    and spec.tool_groups.journal
-                    and await server_workflows_enabled(server_client)
-                ),
-                session_triggers_enabled=(
-                    isinstance(spec, AgentSpec)
-                    and spec.tool_groups.scheduled_tasks
-                    and await server_session_triggers_enabled(server_client)
-                ),
-            )
-        except OSError:
-            _logger.warning("Could not link framework skills for %s", session_id, exc_info=True)
-        # The per-bridge Codex home outlives a pane; population only adds links.
-        _drop_disabled_framework_skill_links(bundle_dir, codex_home / "skills")
-    try:
-        # Native Codex honors $CODEX_HOME; seed skills from that resolved home
-        # (not a hardcoded ~/.codex) so the terminal and the web menu list the
-        # same host skills.
-        populate_codex_skills_from_bundle(
-            codex_home,
-            bundle_dir,
-            skills_filter,
-            source_codex_home=_codex_home_config_source_from_env(),
-        )
-    except OSError:
-        _logger.warning(
-            "Could not populate codex skills for %s; native Codex will see no bundled skills",
-            session_id,
-            exc_info=True,
-        )
 
     with _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
