@@ -41,7 +41,6 @@ exclude-newer-span = "P7D"
 [options.exclude-newer-package]
 cwsandbox = "2026-06-12T00:00:00Z"
 google-antigravity = "2026-06-12T00:00:00Z"
-nimble-python = "2026-07-29T00:00:00Z"
 
 [manifest]
 members = [
@@ -3199,7 +3198,7 @@ wheels = [
 
 [[package]]
 name = "nimble-python"
-version = "1.2.0"
+version = "1.6.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "anyio" },
@@ -3209,9 +3208,9 @@ dependencies = [
     { name = "sniffio" },
     { name = "typing-extensions" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/6b/bd/0aab3fe4693997625d88184a468e1a2d84c702c263c987c743fdaad0b96d/nimble_python-1.2.0.tar.gz", hash = "sha256:c79a543399629400bc0acfdee4b8951d03393aef2c6bc8879a3bdca95db84c18", size = 323954, upload-time = "2026-07-28T09:22:11.952Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/c4/91/988c3173670bb1f1682ba497f5aeecf58ebfd9072253b3ef3f126d46e77f/nimble_python-1.6.0.tar.gz", hash = "sha256:f746b55244034e2ec427ed04c8fe0a5ff8f05d78e4a0e94ffa6870493b90734f", size = 325482, upload-time = "2026-09-07T13:54:48.917Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/38/df/2045d4c3c58a064eabf9870dd80af8cc40f77f4c95fec14b7b7c1d676685/nimble_python-1.2.0-py3-none-any.whl", hash = "sha256:d1e9bf33f73babc0906fc37ad2be14b167d91fc8ebc880e29c18f01ec61883e3", size = 262469, upload-time = "2026-07-28T09:22:13.299Z" },
+    { url = "https://files.pythonhosted.org/packages/af/2d/e95228afc8b64bfa0a5327978a44ae9d57b16f633caef16b7f7aa49a3260/nimble_python-1.6.0-py3-none-any.whl", hash = "sha256:b0f0700232e19d45e59dd24fd748c5b0f9bd796520aa878e3a2ef2c7ef82a2d1", size = 265483, upload-time = "2026-09-07T13:54:49.907Z" },
 ]
 
 [[package]]
@@ -3512,6 +3511,9 @@ vault = [
 vertex = [
     { name = "google-auth" },
 ]
+webrouter = [
+    { name = "webrouter" },
+]
 workspace-api = [
     { name = "connectrpc" },
 ]
@@ -3541,6 +3543,7 @@ dev = [
     { name = "respx" },
     { name = "ruff" },
     { name = "sqlalchemy-cloudflare-d1" },
+    { name = "webrouter" },
 ]
 lint = [
     { name = "grpcio-tools" },
@@ -3568,6 +3571,7 @@ test = [
     { name = "pytest-xdist" },
     { name = "respx" },
     { name = "sqlalchemy-cloudflare-d1" },
+    { name = "webrouter" },
 ]
 
 [package.metadata]
@@ -3671,10 +3675,11 @@ requires-dist = [
     { name = "tomlkit", specifier = ">=0.12,<1" },
     { name = "tzdata", marker = "sys_platform == 'win32'", specifier = ">=2024.1" },
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.30,<1" },
+    { name = "webrouter", marker = "extra == 'webrouter'", specifier = ">=0.17,<1" },
     { name = "websockets", specifier = ">=10.4,<15" },
     { name = "zstandard", specifier = ">=0.22,<1" },
 ]
-provides-extras = ["claude-sdk", "openai-agents", "cockroachdb", "all", "bedrock", "kms", "s3", "vertex", "modal", "daytona", "blaxel", "boxlite", "microsandbox", "cwsandbox", "e2b", "islo", "openshell", "workspace-api", "kubernetes", "lambda-microvm", "vault", "tracing", "agents-sdk", "antigravity", "copilot", "dictation", "cursor", "hindsight", "nimble", "slack", "postgres", "databricks", "loadtest"]
+provides-extras = ["claude-sdk", "openai-agents", "cockroachdb", "all", "bedrock", "kms", "s3", "vertex", "modal", "daytona", "blaxel", "boxlite", "microsandbox", "cwsandbox", "e2b", "islo", "openshell", "workspace-api", "kubernetes", "lambda-microvm", "vault", "tracing", "agents-sdk", "antigravity", "copilot", "dictation", "cursor", "hindsight", "nimble", "webrouter", "slack", "postgres", "databricks", "loadtest"]
 
 [package.metadata.requires-dev]
 dev = [
@@ -3701,6 +3706,7 @@ dev = [
     { name = "respx", specifier = ">=0.21,<1" },
     { name = "ruff", specifier = ">=0.6" },
     { name = "sqlalchemy-cloudflare-d1", specifier = "==0.3.10" },
+    { name = "webrouter", specifier = ">=0.17,<1" },
 ]
 lint = [
     { name = "grpcio-tools", specifier = ">=1.68,<=1.81.1" },
@@ -3728,6 +3734,7 @@ test = [
     { name = "pytest-xdist", specifier = ">=3.6" },
     { name = "respx", specifier = ">=0.21,<1" },
     { name = "sqlalchemy-cloudflare-d1", specifier = "==0.3.10" },
+    { name = "webrouter", specifier = ">=0.17,<1" },
 ]
 
 [[package]]
@@ -6233,6 +6240,20 @@ wheels = [
 ]
 
 [[package]]
+name = "tavily-python"
+version = "0.8.5"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "httpx" },
+    { name = "requests" },
+    { name = "tiktoken" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/2f/39/3aff85cb3b45cab3ef9578560364b893baa34e79744e99567a825dbadf57/tavily_python-0.8.5.tar.gz", hash = "sha256:1795965c3ffe5654856244d637daa816a4ee947aca57d0588b731c69e75e71fe", size = 35634, upload-time = "2026-10-06T15:11:34.827Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/2f/c5/fc13567e2a1d3671f51252d44f580bf3ab3c0a6ec90a6553f5c67ba87208/tavily_python-0.8.5-py3-none-any.whl", hash = "sha256:f8d2880f5aa67cf3ee2eb1f7c9336ea50dc331eb1e406688391badb0140599a7", size = 24629, upload-time = "2026-10-06T15:11:33.854Z" },
+]
+
+[[package]]
 name = "tenacity"
 version = "9.1.4"
 source = { registry = "https://pypi.org/simple" }
@@ -6643,6 +6664,22 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/49/b4/51fe890511f0f242d07cb1ebe6a5b6db417262b9d2568b460347c57d95cc/wcwidth-0.8.1.tar.gz", hash = "sha256:faf5b4a5366a72dc49cad48cdf21f52bdf63bdda995178e483ba247ff79089b9", size = 1466072, upload-time = "2026-06-08T05:57:23.146Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/bd/6e/95b0e537de1f4d4301f76f944642c6da50d1511cc7b3d64dc418a66c7509/wcwidth-0.8.1-py3-none-any.whl", hash = "sha256:f453740b1e4a4f3291faa37944c555d71056c4da08d59809b307ef4feba695c8", size = 323092, upload-time = "2026-06-08T05:57:21.413Z" },
+]
+
+[[package]]
+name = "webrouter"
+version = "0.17.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "httpx" },
+    { name = "nimble-python" },
+    { name = "pydantic" },
+    { name = "tavily-python" },
+    { name = "typing-extensions" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/76/53/def956058d97865d82d63995e06601709fc8d1ef92d3fee765265cf1a592/webrouter-0.17.0.tar.gz", hash = "sha256:019e78759eb39cc8283574b0f75e1309ca5cd0740a730dba3f0949fe8220c276", size = 2644791, upload-time = "2026-11-29T15:04:26.562Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/94/6a/a97927fe36a566fd3c6ede5afcaab50f9fc09b452d136792885387128813/webrouter-0.17.0-py3-none-any.whl", hash = "sha256:01e6465642c0ad24303424720e135692cabf152799b32e1761bea98fdcd54eb9", size = 2194405, upload-time = "2026-11-29T15:04:24.931Z" },
 ]
 
 [[package]]
