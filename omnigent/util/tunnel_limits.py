@@ -99,12 +99,9 @@ def uvicorn_tunnel_kwargs(*, ws_per_message_deflate: bool = True) -> UvicornTunn
     only through its own click CLI, which these launchers bypass), so passing
     them in code is the only way to apply the budget.
 
-    ``ws_per_message_deflate`` defaults to uvicorn's own default (on). Turning it off
-    is a CPU lever: per-message DEFLATE cost ~40% of a saturated server process's CPU
-    under tunnel-heavy load (measured with a load test; py-spy showed 0% after the
-    switch). It trades tunnel bandwidth for server CPU, and uvicorn applies it to every
-    WebSocket route, not only the tunnels, so launchers should pass ``False`` only from
-    an explicit operator setting.
+    ``ws_per_message_deflate`` defaults to uvicorn's own default (on). Disabling
+    compression trades bandwidth for CPU across every WebSocket route, not only
+    tunnels, so pass ``False`` only from an explicit operator setting.
 
     :returns: Keyword arguments for ``uvicorn.run`` / ``uvicorn.Config``, e.g.
         ``{"ws_max_size": 104857600, "ws_ping_interval": 30.0,

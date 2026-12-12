@@ -117,12 +117,11 @@ def test_uvicorn_tunnel_kwargs_name_real_uvicorn_options() -> None:
     # Equal idle deadlines can close a pooled connection while its next request starts.
     assert config.timeout_keep_alive > httpx.Limits().keepalive_expiry
 
-
-def test_uvicorn_tunnel_kwargs_can_turn_permessage_deflate_off() -> None:
-    """An embedder trading tunnel bandwidth for server CPU gets a config with deflate off."""
-    kwargs = uvicorn_tunnel_kwargs(ws_per_message_deflate=False)
-    config = uvicorn.Config("omnigent.server.app:create_app", factory=True, **kwargs)
-    assert config.ws_per_message_deflate is False
+    # An embedder that opts out of permessage-deflate gets it off on the real Config.
+    opted_out = uvicorn_tunnel_kwargs(ws_per_message_deflate=False)
+    assert opted_out["ws_per_message_deflate"] is False
+    opted_out_config = uvicorn.Config("omnigent.server.app:create_app", factory=True, **opted_out)
+    assert opted_out_config.ws_per_message_deflate is False
 
 
 def test_deprecated_runner_path_reexports_the_same_objects() -> None:
