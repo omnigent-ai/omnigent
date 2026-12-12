@@ -100,7 +100,9 @@ command finishes. Each update:
    `OMNIGENT_DOGFOOD_SERVER`; hosts for other servers don't count. If none
    appears, or any step after switching `current` fails (file and process errors
    included), it stops the host, puts `current` and `previous` back and starts the
-   old release. If that fails too, `status` shows `rollback failed`: the host may be down.
+   old release. `status` shows `rolling back` while it does, and a stop signal then
+   waits for it to finish. If that fails too, `status` shows `rollback failed`: the
+   host may be down.
    Ctrl-C or stopping the update's unit (`systemctl --user stop`, or logging out
    without linger) mid-switch rolls back too, links and host. `status` shows
    `interrupted; rolling back` while it runs and `interrupted; rolled back` after.

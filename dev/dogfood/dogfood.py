@@ -663,11 +663,12 @@ def switch_to(
     environ: Mapping[str, str],
     *,
     regenerate: bool = False,
-    on_interrupt: Callable[[], None] = lambda: None,
+    on_rollback: Callable[[str], None] = lambda _result: None,
 ) -> tuple[bool, str | None]:
     """Make *release* current; on any failure put both links back and restart the old one.
 
-    :param on_interrupt: Called before the rollback an interrupt starts.
+    :param on_rollback: Called with the result to record (``"rolling back"`` or
+        ``"interrupted; rolling back"``) before a rollback's first step.
     :returns: ``(healthy, outcome)``, where *outcome* is ``None`` on success, else
         ``"failed"`` (nothing to go back to), ``"rolled back"`` or ``"rollback failed"``.
     """
@@ -678,15 +679,25 @@ def switch_to(
     new_previous = old_current if old_current not in (None, release) else old_previous
     options = {"regenerate": regenerate}
 
-    def roll_back(old: Path) -> str:
+    def roll_back(old: Path, recorded: str) -> str:
+        # Recorded first, and stop signals are held off, before the rollback's first step.
+        on_rollback(recorded)
         runner.say(f"rolling back to {old.name}")
         try:
-            # Probe with the old release: the failed one's interpreter may be what broke.
-            failed_pid = host_pid(host_status(config, runner, environ, old))
-        except SWITCH_ERRORS:
-            failed_pid = None
-        if try_switch(config, runner, environ, (old, old_previous), old_pid=failed_pid, **options):
-            return "rolled back"
+            try:
+                # Probe with the old release: the failed one's interpreter may be what broke.
+                failed_pid = host_pid(host_status(config, runner, environ, old))
+            except SWITCH_ERRORS:
+                failed_pid = None
+            back = (old, old_previous)
+            if try_switch(config, runner, environ, back, old_pid=failed_pid, **options):
+                return "rolled back"
+        except BaseException as exc:
+            # A second Ctrl-C: at least leave the links on the release that was running.
+            with contextlib.suppress(OSError):
+                switch_links(config, old, old_previous)
+            exc.dogfood_outcome = "rollback interrupted; the host may be down"  # type: ignore[attr-defined]
+            raise
         runner.say(f"rolling back to {old.name} failed too; the host may be down")
         return "rollback failed"
 
@@ -701,25 +712,24 @@ def switch_to(
         runner.say("interrupted")
         outcome = "no rollback"
         if old_current and can_roll_back:
-            on_interrupt()
-            outcome = roll_back(old_current)
+            outcome = roll_back(old_current, "interrupted; rolling back")
         exc.dogfood_outcome = outcome  # type: ignore[attr-defined]
         raise
     if old_current is None or not can_roll_back:
         return False, "failed"
-    return False, roll_back(old_current)
+    return False, roll_back(old_current, "rolling back")
 
 
 @contextlib.contextmanager
 def record_interruption(config: Config, key: str) -> Iterator[Callable[[], None]]:
     """Leave a final result in ``state.json`` when Ctrl-C or a stop signal ends a run.
 
-    Yields the callback to run before an interrupt's rollback starts.
+    Yields the callback to run before any rollback starts.
     """
 
-    def rolling_back() -> None:
+    def rolling_back(result: str) -> None:
         # If the rollback is killed too, status still says what was going on.
-        write_state(config, **{key: {"since": now_iso(), "result": "interrupted; rolling back"}})
+        write_state(config, **{key: {"since": now_iso(), "result": result}})
         # systemd sends SIGTERM to the whole unit again; finish the rollback it started.
         # The unit's TimeoutStopSec bounds it.
         if signal.getsignal(signal.SIGTERM) is raise_on_sigterm:
@@ -749,7 +759,7 @@ def do_update(config: Config, runner: Runner, environ: Mapping[str, str], *, for
             release = build_release(config, sha, runner, environ)
             timed_out = drain(config, runner, environ)
             healthy, outcome = switch_to(
-                config, release, runner, environ, on_interrupt=rolling_back
+                config, release, runner, environ, on_rollback=rolling_back
             )
         except SWITCH_ERRORS as exc:
             runner.say(f"update failed: {exc}")
@@ -785,7 +795,7 @@ def do_rollback(config: Config, runner: Runner, environ: Mapping[str, str]) -> i
         target = resolve_link(config.previous)
         if target is None or not target.exists():
             raise DogfoodError("There is no previous release to roll back to.")
-        healthy, outcome = switch_to(config, target, runner, environ, on_interrupt=rolling_back)
+        healthy, outcome = switch_to(config, target, runner, environ, on_rollback=rolling_back)
         current = resolve_link(config.current)
         write_state(
             config,
@@ -934,7 +944,7 @@ def do_setup(config: Config, runner: Runner, environ: Mapping[str, str]) -> int:
         if host is not None and host.ours:
             drain(config, runner, environ, release)
         healthy, _ = switch_to(
-            config, release, runner, environ, regenerate=True, on_interrupt=rolling_back
+            config, release, runner, environ, regenerate=True, on_rollback=rolling_back
         )
         current = resolve_link(config.current)
         write_state(

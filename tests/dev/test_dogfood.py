@@ -842,3 +842,28 @@ def test_a_stop_signal_during_the_drain_ends_the_update_at_once(system, tmp_path
     assert system.host_pid == pid and not system.ran("restart")
     result = dogfood.read_state(system.config)["last_update"]["result"]
     assert result == "interrupted; links unchanged"
+
+
+def test_a_stop_signal_during_an_automatic_rollback_lets_it_finish(system, tmp_path, monkeypatch):
+    install(system, tmp_path, "z")
+    install(system, tmp_path, "a")
+    use_environ(monkeypatch, system, tmp_path)
+    system.latest = "b" * 40
+    system.restart_fails.add("b" * 12)
+    seen: list[str] = []
+
+    def stop_once_the_rollback_runs() -> None:
+        # The new release failed to start, so this probe belongs to the rollback.
+        if system.events[-1:] == [("start", "b" * 12)]:
+            system.on_status = None
+            seen.append(dogfood.read_state(system.config)["last_update"]["result"])
+            os.kill(os.getpid(), signal.SIGTERM)
+
+    system.on_status = stop_once_the_rollback_runs
+
+    assert dogfood.main(["update", "--foreground"]) == 1
+
+    assert seen == ["rolling back"]
+    assert links(system.config) == ("a", "z")
+    assert system.host_release == "a" * 12
+    assert dogfood.read_state(system.config)["last_update"]["result"] == "rolled back"
