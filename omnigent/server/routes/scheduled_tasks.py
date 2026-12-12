@@ -3278,13 +3278,20 @@ def create_scheduled_tasks_router(
 
             try:
                 async with _task_lock(scheduled_task_id):
-                    updated = await asyncio.to_thread(
-                        store.update,
-                        scheduled_task_id,
-                        expected_schedule=current,
-                        guard=guard,
-                        trigger_config=next_trigger,
-                    )
+                    try:
+                        # Joined, so a cancelled request still holds the lock until the
+                        # write settles, and the cache is forgotten even then.
+                        updated = await await_joined(
+                            asyncio.to_thread(
+                                store.update,
+                                scheduled_task_id,
+                                expected_schedule=current,
+                                guard=guard,
+                                trigger_config=next_trigger,
+                            )
+                        )
+                    finally:
+                        session_triggers.invalidate_tasks()
             except OmnigentError as exc:
                 if exc.code != ErrorCode.CONFLICT or attempt + 1 == _SUBSCRIPTION_UPDATE_ATTEMPTS:
                     raise
@@ -3292,7 +3299,6 @@ def create_scheduled_tasks_router(
             break
         if updated is None:
             raise OmnigentError("Scheduled task not found", code=ErrorCode.NOT_FOUND)
-        session_triggers.invalidate_tasks()
         return {
             "id": updated.id,
             "trigger_config": updated.trigger_config,
