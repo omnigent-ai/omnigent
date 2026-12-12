@@ -1367,6 +1367,90 @@ def test_queued_command_recorded_after_a_plain_follow_up_is_not_lost(command: st
 
 
 @pytest.mark.parametrize(
+    ("queued_ahead", "claude_commands", "expected_lost", "expected_uncertain"),
+    [
+        ([], True, ["/probe-cmd"], []),
+        # Earlier entries Claude never recorded started no turn to hold the command behind.
+        (["/first-cmd", "/second-cmd"], True, ["/first-cmd", "/second-cmd", "/probe-cmd"], []),
+        (["earlier prompt"], True, ["earlier prompt", "/probe-cmd"], []),
+        ([], False, [], ["/probe-cmd"]),
+    ],
+    ids=["idle", "behind-unrecorded-commands", "behind-unrecorded-prompt", "other-harness"],
+)
+def test_slash_command_sent_while_claude_was_idle_is_lost_when_jumped_over(
+    queued_ahead: list[str],
+    claude_commands: bool,
+    expected_lost: list[str],
+    expected_uncertain: list[str],
+) -> None:
+    """
+    An idle Claude runs a "/" command at once, so a later prompt recorded first shows it was lost.
+
+    A command that opened a terminal-only prompt is never recorded at all.
+    """
+    for queued in [*queued_ahead, "/probe-cmd", "plain follow-up"]:
+        pending_inputs.record("conv", [_text_block(queued)], agent_idle=True)
+
+    match = pending_inputs.resolve_matching_text(
+        "conv", "plain follow-up", claude_commands=claude_commands
+    )
+
+    assert match.matched is not None
+    assert [entry.content for entry in match.skipped] == [
+        [_text_block(lost)] for lost in expected_lost
+    ]
+    assert [entry.content for entry in match.uncertain] == [
+        [_text_block(uncertain)] for uncertain in expected_uncertain
+    ]
+
+
+@pytest.mark.parametrize("earlier", ["/skill-cmd", "earlier prompt"])
+@pytest.mark.parametrize("settled", [True, False], ids=["released", "held"])
+def test_slash_command_behind_an_entry_claude_recorded_is_not_lost(
+    earlier: str, settled: bool
+) -> None:
+    """
+    An earlier entry Claude recorded may have started a turn before the idle status caught up.
+
+    Claude holds a "/" command sent behind that turn, so a later prompt folded
+    into the turn can be recorded ahead of it.
+    """
+    pending_inputs.record("conv", [_text_block(earlier)], agent_idle=True)
+    pending_inputs.record("conv", [_text_block("/probe-cmd")], agent_idle=True)
+    recorded = pending_inputs.resolve_matching_text(
+        "conv", earlier, claude_commands=True, hold=True
+    )
+    assert recorded.matched is not None
+    if settled:
+        pending_inputs.release("conv", recorded.matched)
+    pending_inputs.record("conv", [_text_block("plain follow-up")])
+
+    match = pending_inputs.resolve_matching_text("conv", "plain follow-up", claude_commands=True)
+
+    assert match.matched is not None
+    assert match.skipped == []
+    assert [entry.content for entry in match.uncertain] == [[_text_block("/probe-cmd")]]
+
+
+def test_restored_slash_command_keeps_whether_it_was_sent_while_idle() -> None:
+    """A rolled-back drain restores an idle-time command and what was queued ahead of it."""
+    for queued in ["/first-cmd", "/probe-cmd", "plain follow-up"]:
+        pending_inputs.record("conv", [_text_block(queued)], agent_idle=True)
+    first = pending_inputs.resolve_matching_text("conv", "plain follow-up", claude_commands=True)
+    assert first.matched is not None
+    for drained in [first.matched, *reversed(first.skipped)]:
+        pending_inputs.restore("conv", drained)
+
+    again = pending_inputs.resolve_matching_text("conv", "plain follow-up", claude_commands=True)
+
+    assert [entry.content for entry in again.skipped] == [
+        [_text_block("/first-cmd")],
+        [_text_block("/probe-cmd")],
+    ]
+    assert again.uncertain == []
+
+
+@pytest.mark.parametrize(
     ("older", "claude_commands"),
     [
         ("first plain", True),
