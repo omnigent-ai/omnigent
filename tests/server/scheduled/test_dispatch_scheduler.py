@@ -3381,3 +3381,57 @@ async def test_an_event_task_skips_its_rule_and_runs_its_event_runs(store) -> No
     await _drain(scheduler)
     [(_, lease)] = [call.args for call in fire.await_args_list]
     assert lease.run.trigger_key == key
+
+
+async def test_a_factory_manager_records_no_runs_while_factory_is_off(store, db_uri) -> None:
+    from types import SimpleNamespace
+
+    from omnigent.factory.beta.slack_manager import manager_configuration
+    from omnigent.server.scheduled.fire import build_busy_until
+    from tests._helpers.statements import is_write_statement, recorded_statements
+
+    prompt = manager_configuration(uuid.uuid4().hex, uuid.uuid4().hex, "C0EXAMPLE")["prompt"]
+    task = _task(
+        store,
+        rrule="FREQ=HOURLY",
+        prompt=prompt,
+        session_mode="continue",
+        session_id=uuid.uuid4().hex,
+    )
+    factory_on = False
+    factory = SimpleNamespace(
+        may_be_enabled=lambda: factory_on, enabled_for=lambda _owner: factory_on
+    )
+    deps = SimpleNamespace(
+        app_state=SimpleNamespace(factory=factory),
+        conversation_store=Mock(get_session_activity=Mock(return_value={})),
+        scheduled_task_store=store,
+    )
+    clock = FakeClock(task.next_run_at)
+    fire = AsyncMock()
+    scheduler = PersistentTaskScheduler(
+        store,
+        fire,
+        AsyncMock(return_value=None),
+        now=clock.now,
+        busy_until=build_busy_until(deps),  # type: ignore[arg-type]
+    )
+    polls = 5
+    with recorded_statements(db_uri) as statements:
+        for _ in range(polls):
+            await scheduler.poll_once()
+            await _drain(scheduler)
+            clock.advance(TRIGGER_POLL_SECONDS)
+    fire.assert_not_awaited()
+    assert store.list_runs(task.id)[0] == []
+    writes = [sql for sql in statements if is_write_statement(sql)]
+    # Each poll only moves the task's next poll on; no run is recorded.
+    assert [sql for sql in writes if "scheduled_task_runs" in sql] == []
+    assert len(writes) == polls
+
+    # Turned back on, the next poll fires as usual.
+    factory_on = True
+    await scheduler.poll_once()
+    await _drain(scheduler)
+    fire.assert_awaited_once()
+    assert len(store.list_runs(task.id)[0]) == 1
