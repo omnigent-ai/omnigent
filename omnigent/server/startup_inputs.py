@@ -1112,11 +1112,26 @@ class ManagedStartupInputs:
                     if failed_sessions:
                         # A transient read fault gets one more try after the rest of the page.
                         await asyncio.sleep(5)
-                        for conv in failed_sessions:
+                        # A failed read may come after a catch-up note committed, so re-read these.
+                        failed_ids = [conv.id for conv in failed_sessions]
+                        pending = set(
+                            await asyncio.to_thread(
+                                self.conversations.sessions_with_pending_inputs, failed_ids
+                            )
+                        )
+                        fresh_conversations = await asyncio.to_thread(
+                            self.conversations.get_conversations,
+                            failed_ids,
+                            label_keys=(STARTUP_LABEL, EXPIRED_AUTOMATIC_LABEL),
+                        )
+                        for failed_id in failed_ids:
                             if tunnels.get(runner_id) is not connection or not _feature_enabled(
                                 app, Feature.SAVED_MESSAGE_DELIVERY
                             ):
                                 return
+                            conv = fresh_conversations.get(failed_id)
+                            if conv is None:
+                                continue
                             try:
                                 await self._deliver_recovered_session(app, conv, pending)
                             except Exception:

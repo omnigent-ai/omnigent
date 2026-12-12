@@ -345,12 +345,22 @@ async def test_patch_bind_wakes_saved_input(
         )
         await asyncio.wrap_future(session_live_state.submit("late bind barrier", lambda: None))
         assert await env.requests() == []
-        with recorded_statements(engines=[env.store._engine, env.store._conv_engine]) as sql:
+        from tests.server.test_runner_query_budget import (
+            _RECOVERY_PASS_QUERY_NAMES,
+            _recovery_queries,
+        )
+
+        with (
+            recorded_statements(engines=[env.store._engine, env.store._conv_engine]) as sql,
+            _recovery_queries(env.store, _RECOVERY_PASS_QUERY_NAMES) as recovery_queries,
+        ):
             response = await env.client.patch(
                 f"/v1/sessions/{conv.id}", json={"runner_id": env.runner_id}
             )
             assert response.status_code == 200, response.text
         if not features:
+            # With the gate off, the bind must not start the connect recovery pass's reads.
+            assert recovery_queries == []
             result = {"case": "patch_bind_off", "statements": _counts(sql), "sql": sql}
             if output := os.environ.get("SAVED_RECOVERY_MEASUREMENTS"):
                 with Path(output).open("a") as stream:

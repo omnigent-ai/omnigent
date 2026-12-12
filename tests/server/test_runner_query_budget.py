@@ -981,6 +981,68 @@ async def test_runner_recovery_retries_a_failed_catch_up_read(
 
 @pytest.mark.asyncio
 @pytest.mark.timeout(60)
+@pytest.mark.parametrize("features", [""])
+async def test_runner_recovery_delivers_a_catch_up_note_saved_before_its_read_failed(
+    budget_app: FastAPI,
+    db_uri: str,
+    tmp_path: Path,
+    mock_llm_server_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # A read that fails after the note commits must not strand it until the next connect.
+    from tests.server.integration.test_saved_message_recovery_grid import _recovery_stack
+
+    caplog.set_level(logging.INFO, logger="omnigent.server.routes.runner_tunnel")
+    async with _recovery_stack(
+        budget_app, db_uri, tmp_path, mock_llm_server_url, monkeypatch
+    ) as env:
+        conv = env.session()
+        record_expired_automatic(env.store, conv.id, trigger=conv.id, since=int(time.time()) - 60)
+        await env.connect()
+        await poll_until_async(
+            lambda: any(
+                getattr(row, "event_name", None) == "runner_recovery"
+                and row.attributes.get("outcome") == "completed"
+                for row in caplog.records
+            ),
+            timeout_s=10,
+        )
+        env.app.state.feature_flags = FeatureFlags(frozenset({Feature.SAVED_MESSAGE_DELIVERY}))
+        inputs = env.app.state.session_inputs
+        store = inputs.conversations
+        appended: list[bool] = []
+        failures: list[str] = []
+        real_append = store.append
+        real_get_conversation = store.get_conversation
+
+        def append_and_mark(*args, **kwargs):
+            saved = real_append(*args, **kwargs)
+            appended.append(True)
+            return saved
+
+        def fail_first_read_after_append(*args, **kwargs):
+            # enqueue's post-save read is the first read after the catch-up note commits.
+            if appended and not failures:
+                failures.append("injected")
+                raise RuntimeError("Injected read failure after the catch-up note committed")
+            return real_get_conversation(*args, **kwargs)
+
+        monkeypatch.setattr(store, "append", append_and_mark)
+        monkeypatch.setattr(store, "get_conversation", fail_first_read_after_append)
+        inputs.runner_changed(env.app, env.runner_id)
+        worker = next(iter(inputs._runner_workers.values()))[1]
+        await asyncio.wait_for(asyncio.shield(worker), timeout=20)
+        assert failures == ["injected"], failures
+        async with asyncio.timeout(15):
+            while not any("Catch-up:" in json.dumps(row) for row in await env.requests()):
+                await asyncio.sleep(0.05)
+        await poll_until_async(lambda: not store.list_pending_inputs(conv.id), timeout_s=10)
+        assert sum("Catch-up:" in json.dumps(row) for row in await env.requests()) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(60)
 @pytest.mark.parametrize("features", ["saved_message_delivery"])
 async def test_runner_recovery_keeps_going_past_an_unreadable_session(
     budget_app: FastAPI,
