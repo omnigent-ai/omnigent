@@ -270,6 +270,8 @@ class ExistingHost:
     path: Path
     command: tuple[str, ...]
     ours: bool
+    # Drop-ins systemd applies on top of the unit file; they can replace ExecStart.
+    overrides: tuple[str, ...] = ()
 
 
 def host_service_path(environ: Mapping[str, str]) -> Path:
@@ -285,24 +287,53 @@ def service_command(content: bytes) -> tuple[str, ...]:
     return ()
 
 
-def classify_host_service(path: Path, content: bytes, recorded: object = None) -> ExistingHost:
+def loaded_unit() -> dict[str, str]:
+    """What systemd has loaded for the host unit: its file, drop-ins and reload state."""
+    properties = [
+        f"--property={name}" for name in ("FragmentPath", "DropInPaths", "NeedDaemonReload")
+    ]
+    result = subprocess.run(
+        ["systemctl", "--user", "show", *properties, HOST_SYSTEMD_UNIT],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    pairs = (line.partition("=") for line in result.stdout.splitlines())
+    return {key: value.strip() for key, _, value in pairs}
+
+
+def classify_host_service(
+    path: Path, content: bytes, recorded: object, loaded: Mapping[str, str]
+) -> ExistingHost:
     """Tell a dogfood host from a user's own one: only the exact unit setup wrote is dogfood's.
 
+    The file must match what setup recorded, and systemd must run that file as is: no
+    drop-ins, no other fragment, and nothing pending a daemon-reload.
+
     :param recorded: ``state.json``'s ``host_unit`` record of the unit dogfood last wrote.
+    :param loaded: :func:`loaded_unit`'s properties for the host unit.
     """
+    overrides = tuple(loaded.get("DropInPaths", "").split())
+    fragment = loaded.get("FragmentPath", "")
     ours = (
         isinstance(recorded, dict)
         and recorded.get("path") == str(path)
         and recorded.get("sha256") == hashlib.sha256(content).hexdigest()
+        and bool(fragment)
+        and os.path.realpath(fragment) == os.path.realpath(path)
+        and not overrides
+        and loaded.get("NeedDaemonReload") != "yes"
     )
-    return ExistingHost(path=path, command=service_command(content), ours=ours)
+    command = service_command(content)
+    return ExistingHost(path=path, command=command, ours=ours, overrides=overrides)
 
 
 def existing_host(config: Config, environ: Mapping[str, str]) -> ExistingHost | None:
     path = host_service_path(environ)
     if not path.exists():
         return None
-    return classify_host_service(path, path.read_bytes(), read_state(config).get("host_unit"))
+    recorded = read_state(config).get("host_unit")
+    return classify_host_service(path, path.read_bytes(), recorded, loaded_unit())
 
 
 def record_host_unit(config: Config, environ: Mapping[str, str]) -> None:
@@ -786,7 +817,10 @@ def require_own_host(config: Config, environ: Mapping[str, str]) -> None:
     """Update and rollback only restart the host unit setup wrote, never a user's own."""
     host = existing_host(config, environ)
     if host is None or not host.ours:
-        raise DogfoodError("The host service isn't the one setup installed; run setup.")
+        overridden = f" (drop-ins override it: {', '.join(host.overrides)})" if host else ""
+        raise DogfoodError(
+            f"The host service isn't the one setup installed{overridden}; run setup."
+        )
 
 
 def do_rollback(config: Config, runner: Runner, environ: Mapping[str, str]) -> int:
@@ -886,12 +920,16 @@ def check_saved_server(config: Config) -> None:
 
 def manual_replace_steps(host: ExistingHost) -> str:
     """What the user does by hand to switch from their own host service to dogfood."""
+    overrides = "".join(f"  overridden by: {path}\n" for path in host.overrides)
+    drop_ins = "  Also remove those drop-ins, then `systemctl --user daemon-reload`.\n"
     return (
-        f"A host service dogfood didn't install exists: {host.path}\n"
+        f"A host service that isn't exactly the one dogfood installed exists: {host.path}\n"
         f"  runs: {shlex.join(host.command)}\n"
+        f"{overrides}"
         "dogfood never replaces a host service it didn't write. To switch to dogfood:\n"
         f"  1. Keep a copy of {host.path} to go back to later.\n"
         "  2. Remove it the way you installed it, e.g. `omnigent host disable`.\n"
+        f"{drop_ins if host.overrides else ''}"
         "  3. Run setup again.\n"
         "See 'Switching from your own host' in dev/dogfood/README.md."
     )

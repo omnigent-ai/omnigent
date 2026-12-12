@@ -218,6 +218,10 @@ class FakeSystem:
         self.envs: list[Mapping[str, str] | None] = []
         self.restart_fails: set[str] = set()
         self.running_sessions: list[dict[str, object]] = []
+        # What systemd has loaded: drop-ins that override the unit file, and whether its
+        # loaded copy is stale.
+        self.drop_ins: list[str] = []
+        self.fragment: str | None = None
         self.on_enable: Callable[[], None] | None = None
         # Host lifecycle steps in order, with the release `current` named at each.
         self.events: list[tuple[str, str | None]] = []
@@ -328,6 +332,12 @@ class FakeSystem:
                 self.host_release = self.running_release()
         elif argv[0] == "systemctl" and "--property=MainPID" in argv:
             out = f"{self.service_pid or 0}\n"
+        elif argv[0] == "systemctl" and "--property=FragmentPath" in argv:
+            fragment = self.fragment if self.fragment is not None else str(self.unit)
+            out = (
+                f"FragmentPath={fragment if self.unit.exists() else ''}\n"
+                f"DropInPaths={' '.join(self.drop_ins)}\nNeedDaemonReload=no\n"
+            )
         return dogfood.subprocess.CompletedProcess(argv, code, out, "")
 
     def ran(self, *words: str) -> bool:
@@ -554,7 +564,8 @@ def test_setup_refuses_a_host_unit_it_did_not_write_and_gives_the_manual_steps(
     assert "omnigent host disable" in message and "Keep a copy of" in message
     assert shlex.join(dogfood.service_command(unit)) in message
     assert system.unit.read_bytes() == unit
-    assert system.commands == []
+    # Only read-only probes of what systemd has loaded ran.
+    assert all(argv[:3] == ["systemctl", "--user", "show"] for argv in system.commands)
 
 
 @pytest.mark.parametrize("dogfood_unit", [False, True])
@@ -607,8 +618,33 @@ def test_only_the_unit_dogfood_recorded_is_its_own(system, tmp_path) -> None:
     dogfood.record_host_unit(config, environ)
 
     assert dogfood.existing_host(config, environ).ours
+    # An unchanged file isn't enough either: systemd may run another command or file.
+    override = str(system.unit.parent / f"{dogfood.HOST_SYSTEMD_UNIT}.d" / "override.conf")
+    system.drop_ins = [override]
+    host = dogfood.existing_host(config, environ)
+    assert not host.ours and host.overrides == (override,)
+    system.drop_ins = []
+    system.fragment = "/etc/systemd/user/omnigent-host.service"
+    assert not dogfood.existing_host(config, environ).ours
+    system.fragment = None
     system.unit.write_bytes(SYSTEMD_WRAPPED + b"# edited by the user\n")
     assert not dogfood.existing_host(config, environ).ours
+
+
+def test_update_and_setup_refuse_a_dogfood_unit_a_drop_in_overrides(system, tmp_path) -> None:
+    install(system, tmp_path, "a")
+    override = str(system.unit.parent / f"{dogfood.HOST_SYSTEMD_UNIT}.d" / "override.conf")
+    system.drop_ins = [override]
+    pid = system.host_pid
+    system.events.clear()
+
+    assert update(system, tmp_path, "b") == 1
+    with pytest.raises(dogfood.DogfoodError) as refused:
+        install(system, tmp_path, "b")
+
+    assert override in str(refused.value)
+    assert links(system.config) == ("a", None)
+    assert system.host_pid == pid and system.events == []
 
 
 def test_logs_are_private_and_hide_credentials_in_urls(tmp_path) -> None:
