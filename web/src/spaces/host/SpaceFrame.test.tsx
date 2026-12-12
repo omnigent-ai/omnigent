@@ -1933,7 +1933,8 @@ describe("SpaceFrame", () => {
       const mount = mountOf(frame);
       greet(frameWindow, { type: SPACE_HELLO_MESSAGE_TYPE, ...mount });
       const port = FakeMessageChannel.created[0].port1;
-      const sent = () => port.postMessage.mock.calls.map(([message]) => message as Record<string, unknown>);
+      const sent = () =>
+        port.postMessage.mock.calls.map(([message]) => message as Record<string, unknown>);
       const visibility = () =>
         sent()
           .filter((message) => message.event === "ui.visibility")
