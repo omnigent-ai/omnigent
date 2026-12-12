@@ -167,6 +167,48 @@ def test_a_token_check_failing_otherwise_is_a_failing_sign_in(
     assert "rate_limited" not in info
 
 
+_OTHER_HOST = "limited.example.com"
+_OTHER_PR = PullRequestRef.from_url(f"https://{_OTHER_HOST}/example/app/pull/3")
+
+
+def _listing(**errors: str | None) -> str:
+    """One account per host: ``_HOST`` and ``_OTHER_HOST``'s check errors, None for a pass."""
+    hosts = {}
+    for host, error in ((_HOST, errors.get("host")), (_OTHER_HOST, errors.get("other"))):
+        account = {"login": "octo", "active": True, "host": host}
+        account.update({"state": "error", "error": error} if error else {"state": "success"})
+        hosts[host] = [account]
+    return json.dumps({"hosts": hosts})
+
+
+@pytest.mark.parametrize("cached", [False, True], ids=["no-last-good", "last-good"])
+def test_a_rate_limit_on_one_host_keeps_another_hosts_failing_sign_in(
+    answers: list[tuple[int | None, str, str]], monkeypatch: pytest.MonkeyPatch, cached: bool
+) -> None:
+    monkeypatch.setattr(github_resource.shutil, "which", lambda _: "/bin/gh")
+    monkeypatch.setattr(github_resource, "_known_github_host", lambda _host: True)
+    monkeypatch.setattr(github_resource._config, "github_account_preference", lambda _k: None)
+    clock = [0.0]
+    monkeypatch.setattr(github_resource, "_accounts_clock", lambda: clock[0])
+    if cached:
+        answers.extend([(0, _listing(), ""), _UNAUTHORIZED])
+        github_resource._reference_info("/root", _PR)
+        clock[0] += github_resource._ACCOUNTS_FRESH_SECONDS + 1
+    # The other host's check ran into a limit; this host's answered that its token is bad.
+    mixed = _listing(host="HTTP 401: Bad credentials", other="API rate limit exceeded for user.")
+    answers.extend([(1, mixed, ""), _UNAUTHORIZED, _UNAUTHORIZED])
+
+    here = github_resource._reference_info("/root", _PR)
+    there = github_resource._reference_info("/root", _OTHER_PR)
+
+    # This host's answered failure stands, unmarked, so the page asks for a sign-in.
+    assert [account["state"] for account in here["accounts"]] == ["error"]
+    assert "accounts_check" not in here
+    # Only the rate-limited host's check is no answer: its last good account, or none.
+    assert [account["state"] for account in there["accounts"]] == (["success"] if cached else [])
+    assert there["accounts_check"] == "failed"
+
+
 def test_a_failure_reports_only_its_own_answers_limit(
     answers: list[tuple[int | None, str, str]], monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -471,6 +471,8 @@ class _AccountsAnswer(NamedTuple):
     unanswered: bool = False
     # When the accounts were listed, in seconds since the epoch; None when none were.
     listed_at: float | None = None
+    # Hosts whose own check gave no answer, so their accounts are the last good ones, or none.
+    unanswered_hosts: frozenset[str] = frozenset()
 
 
 _NO_ACCOUNTS = _AccountsAnswer(False, [], unanswered=True)
@@ -490,16 +492,23 @@ class AccountsCheck:
 
     unanswered: bool = False
     listed_at: float | None = None
+    unanswered_hosts: set[str] = field(default_factory=set)
 
     def report(self, info: dict[str, Any]) -> dict[str, Any]:
         """Add ``accounts_check`` and ``accounts_checked_at`` to *info*, and return it.
 
         ``accounts_check`` is ``"failed"`` only when a check gave no answer, so the page can
-        tell a check it couldn't make from a real sign-out.
+        tell a check it couldn't make from a real sign-out. One host's unanswered check marks
+        only a read of that host, or one that names no host.
         """
         if self.listed_at is not None:
             info["accounts_checked_at"] = self.listed_at
-        if self.unanswered:
+        repo = info.get("repo")
+        host = repo.get("host") if isinstance(repo, dict) else None
+        if self.unanswered or (
+            self.unanswered_hosts
+            and (not isinstance(host, str) or host.lower() in self.unanswered_hosts)
+        ):
             info["accounts_check"] = "failed"
         return info
 
@@ -518,10 +527,16 @@ def accounts_check_scope() -> Iterator[AccountsCheck]:
         _accounts_check.reset(token)
 
 
-def _note_accounts_check(*, unanswered: bool = False, listed_at: float | None = None) -> None:
+def _note_accounts_check(
+    *,
+    unanswered: bool = False,
+    listed_at: float | None = None,
+    unanswered_hosts: frozenset[str] = frozenset(),
+) -> None:
     if (check := _accounts_check.get()) is None:
         return
     check.unanswered = check.unanswered or unanswered
+    check.unanswered_hosts.update(unanswered_hosts)
     if listed_at is not None:
         check.listed_at = listed_at
 
@@ -570,7 +585,11 @@ def _list_accounts(root: str) -> tuple[bool, list[dict[str, Any]]]:
     which of these it was.
     """
     answer = _shared_accounts(root)
-    _note_accounts_check(unanswered=answer.unanswered, listed_at=answer.listed_at)
+    _note_accounts_check(
+        unanswered=answer.unanswered,
+        listed_at=answer.listed_at,
+        unanswered_hosts=answer.unanswered_hosts,
+    )
     return answer.authenticated, [dict(a) for a in answer.accounts]
 
 
@@ -675,9 +694,7 @@ def _read_accounts(root: str) -> _AccountsAnswer:
     global _accounts_listed
     accounts = _listed_accounts(root)
     if accounts is not None and any(_rate_limited_check(account) for account in accounts):
-        # A rate-limited token check reads as a failing one; it says nothing about the sign-in,
-        # and neither would the plain check below.
-        return _last_good_unanswered() or _NO_ACCOUNTS
+        return _partly_answered(accounts)
     if accounts is not None:
         accounts = [{k: v for k, v in a.items() if k != "_error"} for a in accounts]
     if accounts is not None:
@@ -706,6 +723,38 @@ def _read_accounts(root: str) -> _AccountsAnswer:
 # sysexits' "temporary failure, try again": how a rate-limiting gh wrapper refuses a call.
 # gh itself never exits with it.
 _EX_TEMPFAIL = 75
+
+
+def _partly_answered(accounts: list[dict[str, Any]]) -> _AccountsAnswer:
+    """A listing where some hosts' checks were rate limited.
+
+    A rate-limited check reads as a failing one, but says nothing about the sign-in, and
+    neither would the plain check. Those hosts keep their last good accounts, or none, and
+    every other host's answer stands, failing sign-ins included.
+    """
+    limited = frozenset(
+        str(account.get("host")).lower() for account in accounts if _rate_limited_check(account)
+    )
+    answered = [
+        {k: v for k, v in account.items() if k != "_error"}
+        for account in accounts
+        if str(account.get("host")).lower() not in limited
+    ]
+    if not answered:
+        return _last_good_unanswered() or _NO_ACCOUNTS
+    last_good = _cached_accounts(_ACCOUNTS_LAST_GOOD_SECONDS)
+    kept = [
+        account
+        for account in (last_good.accounts if last_good else [])
+        if str(account.get("host")).lower() in limited
+    ]
+    listed = answered + kept
+    return _AccountsAnswer(
+        authenticated=any(account.get("state") == "success" for account in listed),
+        accounts=listed,
+        listed_at=last_good.listed_at if last_good and kept else time.time(),
+        unanswered_hosts=limited,
+    )
 
 
 def _last_good_unanswered() -> _AccountsAnswer | None:
