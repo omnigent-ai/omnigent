@@ -1033,7 +1033,9 @@ def detach_command(
         "--quiet",
         f"--property=TimeoutStopSec={stop_timeout}",
         *(f"--setenv={name}" for name in sorted(names)),
+        # -I: the user manager's PYTHONPATH or PYTHONHOME can't affect the updater's startup.
         sys.executable,
+        "-I",
         str(script),
         *args,
         "--foreground",
@@ -1045,13 +1047,28 @@ def rollback_stop_timeout(config: Config) -> int:
     return int(config.health_timeout) + ROLLBACK_RESTART_ALLOWANCE_S
 
 
+# Set in the transient unit, where the updater trims its own environment on start.
+DETACHED_MARKER = "OMNIGENT_DOGFOOD_DETACHED"
+
+
+def keep_only_detached_environment() -> None:
+    """Drop what the user manager adds: a transient unit inherits its variables too."""
+    keep = detach_environment(load_config(os.environ), os.environ)
+    os.environ.clear()
+    os.environ.update(keep)
+
+
 def detach(config: Config, environ: Mapping[str, str], args: Sequence[str]) -> int:
     """Start an update or rollback in the background, outside the host service."""
     script = install_self(config)
     stamp = datetime.datetime.now(datetime.UTC).strftime("%Y%m%dT%H%M%SZ")
     run_id = f"{stamp}-{secrets.token_hex(3)}"
     log_path = config.logs / f"{args[0]}-{run_id}.log"
-    env = {**detach_environment(config, environ), "OMNIGENT_DOGFOOD_LOG": str(log_path)}
+    env = {
+        **detach_environment(config, environ),
+        "OMNIGENT_DOGFOOD_LOG": str(log_path),
+        DETACHED_MARKER: "1",
+    }
     unit = f"{UPDATE_UNIT_PREFIX}-{run_id}"
     started = subprocess.run(
         detach_command(script, unit, list(env), args, rollback_stop_timeout(config)),
@@ -1179,8 +1196,10 @@ DETACHED_COMMANDS = frozenset({"update", "rollback"})
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = parser().parse_args(argv)
-    environ = dict(os.environ)
     try:
+        if os.environ.get(DETACHED_MARKER) == "1":
+            keep_only_detached_environment()
+        environ = dict(os.environ)
         config = load_config(environ)
         if args.command in {"setup", "update", "rollback"}:
             check_wrapper_policy(config, environ)

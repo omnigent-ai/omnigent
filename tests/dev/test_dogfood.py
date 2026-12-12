@@ -154,6 +154,10 @@ def test_detached_update_passes_only_allowlisted_names_and_never_writes_tokens(
     assert env["MULTILINE"] == "first\nsecond" and "--setenv=MULTILINE" in argv
     assert not any("tok-secret" in part for part in argv)
     assert argv[-2:] == ["update", "--foreground"]
+    # The updater's interpreter ignores PYTHONPATH/PYTHONHOME from the user manager.
+    script = argv.index(str(system_script(config)))
+    assert argv[script - 2 : script] == [sys.executable, "-I"]
+    assert env["OMNIGENT_DOGFOOD_DETACHED"] == "1"
     # A stop's SIGTERM ends the drain at once, but the rollback it starts needs the host's
     # own stop (systemd's default 90 s) and the health wait before systemd may SIGKILL it.
     (stop_timeout,) = [a for a in argv if a.startswith("--property=TimeoutStopSec=")]
@@ -163,6 +167,10 @@ def test_detached_update_passes_only_allowlisted_names_and_never_writes_tokens(
     for path in tmp_path.rglob("*"):
         if path.is_file():
             assert b"tok-secret" not in path.read_bytes(), path
+
+
+def system_script(config: "dogfood.Config") -> Path:
+    return config.home / "bin" / "dogfood.py"
 
 
 def test_update_lock_allows_one_update_at_a_time(tmp_path: Path) -> None:
@@ -216,6 +224,8 @@ class FakeSystem:
         self.now = 0.0
         self.started_at: list[float] = []
         self.envs: list[Mapping[str, str] | None] = []
+        # The environment each command really got: its own, or the process's inherited one.
+        self.effective_envs: list[dict[str, str]] = []
         self.restart_fails: set[str] = set()
         self.running_sessions: list[dict[str, object]] = []
         # What systemd has loaded: drop-ins that override the unit file, and whether its
@@ -297,6 +307,7 @@ class FakeSystem:
         argv = [str(part) for part in argv]
         self.commands.append(argv)
         self.envs.append(env)
+        self.effective_envs.append(dict(env if env is not None else os.environ))
         self.started_at.append(self.now)
         launched = str(Path(argv[0]).resolve())
         if "status" in argv and any(name in launched for name in self.missing_python):
@@ -903,3 +914,28 @@ def test_a_stop_signal_during_an_automatic_rollback_lets_it_finish(system, tmp_p
     assert links(system.config) == ("a", "z")
     assert system.host_release == "a" * 12
     assert dogfood.read_state(system.config)["last_update"]["result"] == "rolled back"
+
+
+def test_the_detached_updater_keeps_only_the_allowlist_from_the_user_manager(
+    system, tmp_path, monkeypatch
+) -> None:
+    install(system, tmp_path, "a")
+    # The transient unit inherits the user manager's variables; --setenv only adds names.
+    monkeypatch.setattr(os, "environ", os.environ.copy())
+    use_environ(
+        monkeypatch,
+        system,
+        tmp_path,
+        OMNIGENT_DOGFOOD_DETACHED="1",
+        MANAGER_SECRET="tok-manager",
+        PYTHONPATH=str(tmp_path / "shadow"),
+    )
+    system.commands.clear()
+    system.effective_envs.clear()
+
+    assert dogfood.main(["update", "--foreground"]) == 0
+
+    assert system.effective_envs
+    leaked = [{"MANAGER_SECRET", "PYTHONPATH"} & set(env) for env in system.effective_envs]
+    assert not any(leaked), leaked
+    assert "MANAGER_SECRET" not in os.environ

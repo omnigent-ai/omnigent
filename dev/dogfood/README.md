@@ -85,7 +85,9 @@ terminal on that host, and the agent's turn can end instead of holding up the
 drain. They inherit only an allowlist of variable names (paths, locale, proxies, CA
 bundles, package indexes, `OMNIGENT_DOGFOOD_*` and the Databricks profile name),
 passed with `--setenv=NAME`, never tokens. Add other names with
-`OMNIGENT_DOGFOOD_PASS_ENV`. Logs hide `user:password@` in URLs, in the script's own
+`OMNIGENT_DOGFOOD_PASS_ENV`. A transient unit also inherits the systemd user
+manager's own variables, so the updater starts with `python -I` and drops every
+variable outside that allowlist before it runs anything. Logs hide `user:password@` in URLs, in the script's own
 messages and in the output of the commands it runs, which is written once each
 command finishes. Each update:
 
