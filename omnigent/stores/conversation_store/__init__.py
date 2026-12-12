@@ -28,6 +28,20 @@ _logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
+class DailyCostDelta:
+    """One cost increment for a user's daily rollup (see :meth:`ConversationStore.add_daily_cost`).
+
+    :param user_id: The user the cost is attributed to, e.g. ``"alice@example.com"``.
+    :param day_utc: UTC day as ``"YYYY-MM-DD"``, e.g. ``"2026-06-05"``.
+    :param delta_usd: USD amount to add; must be positive.
+    """
+
+    user_id: str
+    day_utc: str
+    delta_usd: float
+
+
+@dataclass(frozen=True)
 class DeliveryClaim:
     """Complete a pinned receipt atomically with its destination input."""
 
@@ -1869,6 +1883,8 @@ class ConversationStore(ABC):
         self,
         conversation_id: str,
         usage: dict[str, Any],
+        *,
+        daily_cost: DailyCostDelta | None = None,
     ) -> None:
         """
         Persist the cumulative LLM token usage for a conversation.
@@ -1884,6 +1900,9 @@ class ConversationStore(ABC):
             ``{"input_tokens": 1500, "output_tokens": 350,
             "total_tokens": 1850}``. May carry a nested ``"by_model"``
             sub-dict (per-model token/cost buckets), hence ``Any``.
+        :param daily_cost: When set, also adds this increment to the
+            user's daily rollup, as :meth:`add_daily_cost` would, in the
+            same transaction: both land or neither does, with one commit.
         """
         ...
 

@@ -7,7 +7,9 @@ routes on a FastAPI app with OIDC auth enabled. Only the external IdP
 
 from __future__ import annotations
 
+import asyncio
 import tempfile
+import threading
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 from urllib.parse import parse_qs, urlencode, urlparse
@@ -18,6 +20,7 @@ import pytest
 
 from omnigent.server.admin_list import AdminList
 from omnigent.server.auth import UnifiedAuthProvider
+from omnigent.server.device_grant_store import DeviceGrantStore, hash_secret
 from omnigent.server.oidc import OIDCConfig, derive_code_challenge
 from omnigent.server.routes import auth as auth_routes
 from omnigent.server.routes.auth import create_auth_router
@@ -149,20 +152,35 @@ def _client(transport: httpx.ASGITransport) -> httpx.AsyncClient:
     return httpx.AsyncClient(transport=transport, base_url="http://test", follow_redirects=False)
 
 
-async def test_native_sign_in_delivers_code_and_exchanges_for_session() -> None:
-    """The full loopback flow ends with a session token, and the browser gets none."""
-    grant_store = MagicMock()
-    with patch.object(auth_routes, "issue_login_grant", return_value="refresh-abc") as issue:
-        async with _client(_transport(device_grant_store=grant_store)) as client:
-            idp_state, state_cookie = await _start(client)
-            callback = await _callback(client, idp_state, state_cookie)
-            query = _loopback_query(callback)
-            assert query["state"] == _NATIVE_STATE
-            assert "ap_session" not in callback.cookies
+async def test_native_sign_in_delivers_code_and_exchanges_for_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The full loopback flow ends with a session token, and issues the grant off-loop."""
+    grant_store = DeviceGrantStore(f"sqlite:///{tmp_path}/grants.db")
+    loop_thread = threading.get_ident()
+    grant_calls: list[tuple[int, bool]] = []
+    original_create = grant_store.create_redeemed_grant
 
-            resp = await _exchange(
-                client, code=query["code"], code_verifier=_VERIFIER, redirect_uri=_REDIRECT
-            )
+    def _recording_create(*args: object, **kwargs: object) -> object:
+        try:
+            asyncio.get_running_loop()
+            on_loop = True
+        except RuntimeError:
+            on_loop = False
+        grant_calls.append((threading.get_ident(), on_loop))
+        return original_create(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(grant_store, "create_redeemed_grant", _recording_create)
+    async with _client(_transport(device_grant_store=grant_store)) as client:
+        idp_state, state_cookie = await _start(client)
+        callback = await _callback(client, idp_state, state_cookie)
+        query = _loopback_query(callback)
+        assert query["state"] == _NATIVE_STATE
+        assert "ap_session" not in callback.cookies
+
+        resp = await _exchange(
+            client, code=query["code"], code_verifier=_VERIFIER, redirect_uri=_REDIRECT
+        )
 
     assert resp.status_code == 200
     assert resp.headers["cache-control"] == "no-store"
@@ -172,9 +190,13 @@ async def test_native_sign_in_delivers_code_and_exchanges_for_session() -> None:
     )
     assert body["user_id"] == "alice@example.com"
     assert body["expires_in"] == 8 * 3600
-    assert body["refresh_token"] == "refresh-abc"
-    issue.assert_called_once()
-    assert issue.call_args.kwargs["user_id"] == "alice@example.com"
+    assert body["refresh_token"]
+    persisted = grant_store.get_by_refresh_hash(hash_secret(body["refresh_token"], _TEST_SECRET))
+    assert persisted is not None
+    assert persisted.user_id == "alice@example.com"
+    assert len(grant_calls) == 1
+    assert grant_calls[0][0] != loop_thread
+    assert grant_calls[0][1] is False
 
 
 async def test_native_token_omits_refresh_without_grant_store() -> None:

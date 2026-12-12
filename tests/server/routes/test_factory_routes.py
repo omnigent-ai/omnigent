@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import json
+import os
 import re
+import threading
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -13,7 +16,11 @@ import pytest
 import pytest_asyncio
 from fastapi import FastAPI
 from fastapi.routing import APIRoute
+from sqlalchemy.orm import Session
 
+from omnigent.db.db_models import SqlProject
+from omnigent.db.envelope import FACTORY_ENVELOPE_DOMAIN, set_envelope_cipher
+from omnigent.db.utils import get_or_create_engine
 from omnigent.factory import project_settings
 from omnigent.factory import runtime as runtime_module
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, SqlAlchemyProjectIdentityStore
@@ -29,7 +36,15 @@ from omnigent.runner.identity import (
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
 from omnigent.server.feature_flags import FeatureFlags
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
-from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from omnigent.stores.project_store.factory_seal import (
+    SEALED_SETTINGS_KEY,
+    clear_opened_settings_cache,
+)
+from omnigent.stores.project_store.sqlalchemy_store import (
+    _CONFIG_MAX_SERIALIZED_LEN,
+    SqlAlchemyProjectStore,
+    decode_config,
+)
 from tests._helpers.statements import recorded_statements
 from tests.server.test_factory_access import _app, _RecordingShares
 from tests.server.test_factory_lifecycle import FACTORY_TABLES, _PilotOnlyFlags
@@ -947,3 +962,466 @@ async def test_work_rules_settings_keep_authority_and_profile_history(
     repaired = await client.patch(url, json={"work_rules": rules}, headers=AS_ALICE)
     assert repaired.status_code == 200, repaired.text
     assert repaired.json()["work_rules"] == rules
+
+
+class _CountingKeyService:
+    """An outside key service stand-in: counts its calls and gives each ciphertext a new nonce."""
+
+    def __init__(self) -> None:
+        self.fail_decrypt = False
+        self.threads: list[int] = []
+        self.reset()
+
+    def reset(self) -> None:
+        self.encrypts = 0
+        self.decrypts = 0
+
+    def encrypt(self, plaintext: bytes) -> tuple[dict[str, str], bytes]:
+        self.encrypts += 1
+        nonce = os.urandom(16)
+        return {"algorithm": "test-xor", "nonce": nonce.hex()}, _xor(plaintext, nonce)
+
+    def decrypt(self, metadata: dict[str, str], ciphertext: bytes) -> bytes:
+        self.decrypts += 1
+        self.threads.append(threading.get_ident())
+        if self.fail_decrypt:
+            raise RuntimeError("key service offline")
+        return _xor(ciphertext, bytes.fromhex(metadata["nonce"]))
+
+
+def _xor(data: bytes, key: bytes) -> bytes:
+    return bytes(byte ^ key[index % len(key)] for index, byte in enumerate(data))
+
+
+@pytest.fixture
+def key_service() -> Iterator[_CountingKeyService]:
+    service = _CountingKeyService()
+    set_envelope_cipher(service, domain=FACTORY_ENVELOPE_DOMAIN)
+    clear_opened_settings_cache()
+    yield service
+    set_envelope_cipher(None, domain=FACTORY_ENVELOPE_DOMAIN)
+    clear_opened_settings_cache()
+
+
+async def _set_mandate(client: httpx.AsyncClient, project_id: str, mandate: str) -> None:
+    saved = await client.patch(
+        f"/v1/projects/{project_id}/factory/settings", json={"mandate": mandate}, headers=AS_ALICE
+    )
+    assert saved.status_code == 200, saved.text
+
+
+async def _view(client: httpx.AsyncClient, project_id: str) -> dict[str, Any]:
+    response = await client.get(f"/v1/projects/{project_id}/factory", headers=AS_ALICE)
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def _stored_text(db_uri: str, project_id: str) -> str | None:
+    with Session(get_or_create_engine(db_uri)) as session:
+        row = session.get(SqlProject, (0, project_id))
+        assert row is not None
+        return row.config
+
+
+def _stored_config(db_uri: str, project_id: str) -> dict[str, Any]:
+    """The project's config as the row holds it, before any cipher opens its Factory part."""
+    with Session(get_or_create_engine(db_uri)) as session:
+        row = session.get(SqlProject, (0, project_id))
+        assert row is not None
+        return decode_config(row.config)
+
+
+@pytest.mark.asyncio
+async def test_saved_factory_settings_are_sealed_with_enabled_in_plain_text(
+    server: Any, db_uri: str, key_service: _CountingKeyService
+) -> None:
+    """The row holds no plain mandate, and enabled stays readable for gates that need no key."""
+    client, _provider, _ = await server("factory")
+    project_id = await _project(client, db_uri)
+    await _set_mandate(client, project_id, "The launch plan stays private.")
+    stored = _stored_config(db_uri, project_id)["factory"]
+    assert stored["enabled"] is True
+    assert set(stored) == {"enabled", SEALED_SETTINGS_KEY, "sealed_length"}
+    assert "launch plan" not in json.dumps(stored)
+    assert (await _view(client, project_id))["mandate"] == "The launch plan stays private."
+
+
+@pytest.mark.asyncio
+async def test_a_warm_factory_read_makes_no_key_call(
+    server: Any, db_uri: str, key_service: _CountingKeyService
+) -> None:
+    """A cold cache opens the settings once; the next read of the same ciphertext makes no call."""
+    client, _provider, _ = await server("factory")
+    project_id = await _project(client, db_uri)
+    await _set_mandate(client, project_id, "Ship weekly.")
+    clear_opened_settings_cache()
+    key_service.reset()
+    cold = await _view(client, project_id)
+    assert key_service.decrypts == 1
+    key_service.reset()
+    warm = await _view(client, project_id)
+    assert warm == cold
+    assert key_service.decrypts == 0 and key_service.encrypts == 0
+
+
+@pytest.mark.asyncio
+async def test_an_edit_on_one_replica_is_read_by_another(
+    server: Any, db_uri: str, key_service: _CountingKeyService
+) -> None:
+    """A second replica that read the old settings sees the edit, with one key call."""
+    first, _provider, _ = await server("factory")
+    second, _other_provider, _ = await server("factory")
+    project_id = await _project(first, db_uri)
+    await _set_mandate(first, project_id, "First version.")
+    assert (await _view(second, project_id))["mandate"] == "First version."
+    await _set_mandate(first, project_id, "Second version.")
+    # Both apps share this process's cache. Clearing it leaves the second app with no
+    # entry for the new ciphertext, as a separate replica would have.
+    clear_opened_settings_cache()
+    key_service.reset()
+    assert (await _view(second, project_id))["mandate"] == "Second version."
+    assert key_service.decrypts == 1
+
+
+@pytest.mark.asyncio
+async def test_without_a_cipher_factory_settings_are_stored_in_plain_text(
+    server: Any, db_uri: str
+) -> None:
+    """With no cipher, the stored Factory settings are exactly the plain settings, as before."""
+    client, _provider, _ = await server("factory")
+    project_id = await _project(client, db_uri)
+    await _set_mandate(client, project_id, "Plain mandate.")
+    assert _stored_config(db_uri, project_id)["factory"] == {
+        "enabled": True,
+        "mandate": "Plain mandate.",
+    }
+
+
+@pytest.mark.asyncio
+async def test_plain_settings_written_before_encryption_read_back_and_seal_on_the_next_write(
+    server: Any, db_uri: str, key_service: _CountingKeyService
+) -> None:
+    """Rows written before a cipher existed still read, and the next write seals them."""
+    set_envelope_cipher(None, domain=FACTORY_ENVELOPE_DOMAIN)
+    client, _provider, _ = await server("factory")
+    project_id = await _project(client, db_uri)
+    await _set_mandate(client, project_id, "Written before encryption.")
+    set_envelope_cipher(key_service, domain=FACTORY_ENVELOPE_DOMAIN)
+    clear_opened_settings_cache()
+    assert (await _view(client, project_id))["mandate"] == "Written before encryption."
+    assert SEALED_SETTINGS_KEY not in _stored_config(db_uri, project_id)["factory"]
+    await _set_mandate(client, project_id, "Sealed on the next write.")
+    stored = _stored_config(db_uri, project_id)["factory"]
+    assert set(stored) == {"enabled", SEALED_SETTINGS_KEY, "sealed_length"}
+    assert (await _view(client, project_id))["mandate"] == "Sealed on the next write."
+
+
+@pytest.mark.asyncio
+async def test_a_project_config_write_is_measured_as_plain_text_beside_a_sealed_mandate(
+    server: Any, db_uri: str, key_service: _CountingKeyService
+) -> None:
+    """A default-settings write is refused when its plain config is over the limit."""
+    client, _provider, _ = await server("factory")
+    project_id = await _project(client, db_uri)
+    # Compressible, so the sealed form stays small while the plain form is large.
+    await _set_mandate(client, project_id, "a" * 30_000)
+    refused = await client.patch(
+        f"/v1/projects/{project_id}",
+        json={"config": {"host_type": "managed", "model": "x" * 40_000}},
+        headers=AS_ALICE,
+    )
+    assert refused.status_code == 400, refused.text
+    assert "project config too large" in refused.text
+
+
+@pytest.mark.asyncio
+async def test_reopening_factory_settings_with_no_change_writes_nothing(
+    server: Any, db_uri: str, key_service: _CountingKeyService
+) -> None:
+    """A repeated opt-in leaves the stored config, its ciphertext and its timestamp alone."""
+    client, _provider, _ = await server("factory")
+    project_id = await _project(client, db_uri)
+    await _set_mandate(client, project_id, "Steady.")
+    before = _stored_text(db_uri, project_id)
+    key_service.reset()
+    again = await client.put(
+        f"/v1/projects/{project_id}/factory", json={"enabled": True}, headers=AS_ALICE
+    )
+    assert again.status_code == 200, again.text
+    assert _stored_text(db_uri, project_id) == before
+    assert key_service.encrypts == 0
+
+
+@pytest.mark.asyncio
+async def test_an_access_check_on_a_cold_cache_needs_no_key_call(
+    server: Any, db_uri: str, key_service: _CountingKeyService
+) -> None:
+    """Sharing is decided from the plain flag and the Lead, so a key outage does not affect it."""
+    client, _provider, _ = await server("factory")
+    project_id = await _project(client, db_uri)
+    await _set_mandate(client, project_id, "Gate check.")
+    _share(db_uri, project_id, LEVEL_READ)
+    project = SqlAlchemyProjectStore(db_uri).get(project_id, user_id=ALICE)
+    assert project is not None
+    clear_opened_settings_cache()
+    key_service.fail_decrypt = True
+    try:
+        assert SqlProjectShareProvider(db_uri).level(project, BOB) == LEVEL_READ
+    finally:
+        key_service.fail_decrypt = False
+
+
+@pytest.mark.asyncio
+async def test_a_shared_project_in_the_list_opens_no_factory_settings(
+    server: Any, db_uri: str, key_service: _CountingKeyService
+) -> None:
+    """A shared project is listed without its config, so the listing needs no key call."""
+    client, _provider, _ = await server("factory")
+    project_id = await _project(client, db_uri)
+    await _set_mandate(client, project_id, "Listed without config.")
+    _share(db_uri, project_id, LEVEL_READ)
+    clear_opened_settings_cache()
+    key_service.fail_decrypt = True
+    try:
+        listed = await client.get("/v1/projects", headers=AS_BOB)
+    finally:
+        key_service.fail_decrypt = False
+    assert listed.status_code == 200, listed.text
+    shared = [item for item in listed.json()["shared_projects"] if item["id"] == project_id]
+    assert shared and shared[0]["config"] == {}
+
+
+@pytest.mark.asyncio
+async def test_turn_end_gate_and_usage_record_need_no_key_call(
+    server: Any, db_uri: str, key_service: _CountingKeyService
+) -> None:
+    """Turn-end and usage work runs with no principal, so it reads only plain flags."""
+    client, _provider, app = await server("factory")
+    project_id = await _project(client, db_uri)
+    await _set_mandate(client, project_id, "Background gate check.")
+    runtime = app.state.factory
+    clear_opened_settings_cache()
+    key_service.fail_decrypt = True
+    key_service.reset()
+    try:
+        assert runtime.beta_open(project_id) is True
+        runtime.record_usage(
+            "turn.ended", project_id=project_id, user_id=ALICE, props={"status": "completed"}
+        )
+    finally:
+        key_service.fail_decrypt = False
+    assert key_service.decrypts == 0
+
+
+def _write_stored_config(db_uri: str, project_id: str, config: dict[str, Any]) -> None:
+    with Session(get_or_create_engine(db_uri)) as session:
+        row = session.get(SqlProject, (0, project_id))
+        assert row is not None
+        row.config = json.dumps(config, separators=(",", ":"))
+        session.commit()
+
+
+@pytest.mark.asyncio
+async def test_an_owner_with_factory_off_lists_without_opening_sealed_settings(
+    server: Any, db_uri: str, key_service: _CountingKeyService
+) -> None:
+    """With Factory off for the owner, the list makes no key call and still answers."""
+    client, _provider, app = await server("factory")
+    project_id = await _project(client, db_uri)
+    await _set_mandate(client, project_id, "Retained while off.")
+    app.state.factory_enabled_for = lambda _user_id: False
+    clear_opened_settings_cache()
+    key_service.reset()
+    key_service.fail_decrypt = True
+    try:
+        listed = await client.get("/v1/projects", headers=AS_ALICE)
+    finally:
+        key_service.fail_decrypt = False
+    assert listed.status_code == 200, listed.text
+    item = next(entry for entry in listed.json()["data"] if entry["id"] == project_id)
+    assert "mandate" not in item["config"]["factory"]
+    assert key_service.decrypts == 0
+
+
+@pytest.mark.asyncio
+async def test_a_list_survives_one_sealed_projects_key_failure(
+    server: Any, db_uri: str, key_service: _CountingKeyService
+) -> None:
+    """A key failure on one sealed project lists that project without its Factory settings;
+    a plain project and a healthy Factory project still list in full."""
+    client, _provider, _app = await server("factory")
+    plain = await client.post("/v1/projects", json={"name": "Plain list"}, headers=AS_ALICE)
+    assert plain.status_code == 200, plain.text
+    broken_id = await _project(client, db_uri)
+    await _set_mandate(client, broken_id, "Broken.")
+    healthy_id = await _project(client, db_uri)
+    await _set_mandate(client, healthy_id, "Healthy.")
+    clear_opened_settings_cache()
+    # Warm only the healthy project, so the broken one misses when the key service fails.
+    await _view(client, healthy_id)
+    key_service.reset()
+    key_service.fail_decrypt = True
+    try:
+        listed = await client.get("/v1/projects", headers=AS_ALICE)
+    finally:
+        key_service.fail_decrypt = False
+    assert listed.status_code == 200, listed.text
+    entries = {entry["id"]: entry for entry in listed.json()["data"]}
+    assert "factory" not in entries[plain.json()["id"]]["config"]
+    assert entries[broken_id]["config"]["factory"] == {"enabled": True}
+    assert entries[healthy_id]["config"]["factory"]["mandate"] == "Healthy."
+    assert key_service.decrypts == 1
+
+
+@pytest.mark.asyncio
+async def test_a_rename_of_a_sealed_project_survives_a_key_outage(
+    server: Any, db_uri: str, key_service: _CountingKeyService
+) -> None:
+    """A rename, and then opening the project, return 200 even when the sealed Factory settings
+    cannot be opened, since the responses then show only the plain Factory flags."""
+    client, _provider, _app = await server("factory")
+    project_id = await _project(client, db_uri)
+    await _set_mandate(client, project_id, "Kept through rename.")
+    clear_opened_settings_cache()
+    key_service.reset()
+    key_service.fail_decrypt = True
+    try:
+        renamed = await client.patch(
+            f"/v1/projects/{project_id}", json={"name": "Renamed project"}, headers=AS_ALICE
+        )
+        clear_opened_settings_cache()
+        opened = await client.get(f"/v1/projects/{project_id}", headers=AS_ALICE)
+    finally:
+        key_service.fail_decrypt = False
+    assert renamed.status_code == 200, renamed.text
+    assert renamed.json()["name"] == "Renamed project"
+    assert renamed.json()["config"]["factory"] == {"enabled": True}
+    assert opened.status_code == 200, opened.text
+    assert opened.json()["name"] == "Renamed project"
+    assert opened.json()["config"]["factory"] == {"enabled": True}
+    with Session(get_or_create_engine(db_uri)) as session:
+        row = session.get(SqlProject, (0, project_id))
+        assert row is not None
+        assert row.name == "Renamed project"
+
+
+@pytest.mark.asyncio
+async def test_a_factory_settings_edit_still_fails_closed_during_a_key_outage(
+    server: Any, db_uri: str, key_service: _CountingKeyService
+) -> None:
+    """A Factory settings edit cannot open the sealed settings, so it is refused and the stored
+    settings stay as they were."""
+    client, _provider, _app = await server("factory")
+    project_id = await _project(client, db_uri)
+    await _set_mandate(client, project_id, "Before outage.")
+    before = _stored_text(db_uri, project_id)
+    clear_opened_settings_cache()
+    key_service.reset()
+    key_service.fail_decrypt = True
+    try:
+        edited = await client.patch(
+            f"/v1/projects/{project_id}/factory/settings",
+            json={"mandate": "During outage."},
+            headers=AS_ALICE,
+        )
+    finally:
+        key_service.fail_decrypt = False
+    assert edited.status_code == 503, edited.text
+    assert _stored_text(db_uri, project_id) == before
+
+
+@pytest.mark.asyncio
+async def test_a_config_write_with_factory_off_keeps_sealed_settings_without_a_key_call(
+    server: Any, db_uri: str, key_service: _CountingKeyService
+) -> None:
+    """With Factory off, a defaults write keeps the sealed settings and calls no cipher."""
+    client, _provider, app = await server("factory")
+    project_id = await _project(client, db_uri)
+    await _set_mandate(client, project_id, "Kept while off.")
+    before = _stored_text(db_uri, project_id)
+    app.state.factory_enabled_for = lambda _user_id: False
+    clear_opened_settings_cache()
+    key_service.reset()
+    key_service.fail_decrypt = True
+    try:
+        updated = await client.patch(
+            f"/v1/projects/{project_id}",
+            json={"config": {"host_type": "managed", "model": "example-model"}},
+            headers=AS_ALICE,
+        )
+    finally:
+        key_service.fail_decrypt = False
+    assert updated.status_code == 200, updated.text
+    assert key_service.encrypts == 0 and key_service.decrypts == 0
+    stored = _stored_config(db_uri, project_id)
+    assert stored["model"] == "example-model"
+    assert stored["factory"] == json.loads(before)["factory"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("read", ["get", "empty_patch"])
+async def test_a_cold_factory_settings_read_opens_the_seal_off_the_event_loop(
+    server: Any, db_uri: str, key_service: _CountingKeyService, read: str
+) -> None:
+    """A cold settings read, from GET or an empty PATCH, decrypts in a worker thread, not on
+    the request's event loop."""
+    client, _provider, _app = await server("factory")
+    project_id = await _project(client, db_uri)
+    await _set_mandate(client, project_id, "Cold read.")
+    clear_opened_settings_cache()
+    key_service.reset()
+    key_service.threads.clear()
+    loop_thread = threading.get_ident()
+    url = f"/v1/projects/{project_id}/factory"
+    if read == "get":
+        response = await client.get(url, headers=AS_ALICE)
+    else:
+        response = await client.patch(f"{url}/settings", json={}, headers=AS_ALICE)
+    assert response.status_code == 200, response.text
+    assert key_service.threads and loop_thread not in key_service.threads
+
+
+@pytest.mark.asyncio
+async def test_a_plain_edit_beside_a_seal_is_refused_not_dropped(
+    server: Any, db_uri: str, key_service: _CountingKeyService
+) -> None:
+    """An older server's plain edit beside a seal fails the read, rather than being dropped."""
+    client, _provider, _app = await server("factory")
+    project_id = await _project(client, db_uri)
+    await _set_mandate(client, project_id, "Sealed mandate.")
+    stored = _stored_config(db_uri, project_id)
+    stored["factory"]["mandate"] = "Older server edit."
+    _write_stored_config(db_uri, project_id, stored)
+    clear_opened_settings_cache()
+    response = await client.get(f"/v1/projects/{project_id}/factory", headers=AS_ALICE)
+    assert response.status_code != 200
+    assert "Older server edit." not in response.text
+    assert "Sealed mandate." not in response.text
+
+
+@pytest.mark.asyncio
+async def test_a_project_at_the_plain_cap_still_cleans_up(
+    server: Any, db_uri: str, key_service: _CountingKeyService
+) -> None:
+    """Ticket cleanup works at the plain limit, since it only flips the Factory flag."""
+    client, _provider, app = await server("factory")
+    project_id = await _project(client, db_uri)
+    url = f"/v1/projects/{project_id}"
+    await _set_mandate(client, project_id, "a" * 30_000)
+
+    async def opened_length() -> int:
+        config = (await client.get(url, headers=AS_ALICE)).json()["config"]
+        return len(json.dumps(config, separators=(",", ":")))
+
+    await client.patch(
+        url, json={"config": {"host_type": "managed", "model": "m"}}, headers=AS_ALICE
+    )
+    base = await opened_length()
+    model = "m" * (_CONFIG_MAX_SERIALIZED_LEN - base + 1)
+    filled = await client.patch(
+        url, json={"config": {"host_type": "managed", "model": model}}, headers=AS_ALICE
+    )
+    assert filled.status_code == 200, filled.text
+    assert await opened_length() == _CONFIG_MAX_SERIALIZED_LEN
+    assert app.state.factory.settings.disable_for_cleanup(project_id, actor_user_id=ALICE)
+    assert await opened_length() == _CONFIG_MAX_SERIALIZED_LEN + 1
