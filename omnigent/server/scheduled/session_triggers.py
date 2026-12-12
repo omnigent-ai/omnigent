@@ -799,7 +799,9 @@ def _record_for_task(
 ) -> None:
     continued_projects: dict[str, str | None] = {} if projects is None else projects
     held_grants: dict[tuple[str, str], bool] = {} if grants is None else grants
-    seen = {conv.id: conv, root.id: root} if conversations is None else conversations
+    seen: dict[str, Conversation | None] = (
+        {conv.id: conv, root.id: root} if conversations is None else conversations
+    )
 
     def matches(task: ScheduledTask, config: SessionTriggerConfig) -> bool:
         if event.type not in config.events or not config.matches(event.type, conv, root):
