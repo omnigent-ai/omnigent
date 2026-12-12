@@ -137,6 +137,12 @@ class AutomationIdleArchiver:
         the gate together; a still-running sweep holds the next one.
         """
         if not self._enabled():
+            # A closed gate also hides saves from the marker writes, so a task
+            # saved while it was closed carries no marker. The next open must
+            # backfill again before any sweep: reset the done state, and the
+            # re-run's idempotent marks cover everything the table holds.
+            self._backfill_done = False
+            self._backfill_cursor = None
             return
         # No session is archived until every continue target saved before this
         # process ran carries the marker: the backfill marks them first, page

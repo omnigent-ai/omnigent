@@ -417,6 +417,94 @@ async def test_an_existing_target_at_enablement_is_kept_after_the_backfill(
     assert _is_archived(conversations, untargeted)
 
 
+async def test_a_task_saved_while_the_gate_was_closed_is_marked_on_reenable(
+    conversations: SqlAlchemyConversationStore,
+    tasks: SqlAlchemyScheduledTaskStore,
+) -> None:
+    """A save during a closed-gate window is caught by the next enablement backfill.
+
+    The backfill's done state is process-local and the save skipped marking,
+    so observing the closed gate resets it: off → on → off → on re-backfills
+    before any sweep, and the target saved in the second off window is kept.
+    """
+    from omnigent.db.db_models import SqlConversation
+
+    def backdate(conv: Conversation) -> None:
+        with conversations._conv_session("test_setup") as setup:
+            row = setup.get(SqlConversation, (0, conv.id))
+            assert row is not None
+            row.updated_at = 1
+
+    gate = {"open": False}
+    # One store gate drives both the archiver and the save-path coordination,
+    # as the server's single feature flag does.
+    conversations.idle_archive_gate = lambda: gate["open"]
+    clock = {"now": _SWEEP_AT}
+    archiver = AutomationIdleArchiver(
+        conversations=conversations,
+        scheduled_tasks=tasks,
+        idle_seconds=_WINDOW,
+        sweep_interval_s=30,
+        enabled=lambda: gate["open"],
+        clock=lambda: clock["now"],
+    )
+
+    # Enable: backfill, arm, sweep. Nothing to protect yet.
+    gate["open"] = True
+    await archiver.poll_due()
+    await asyncio.wait_for(archiver._backfill_task, 10)
+    await archiver.poll_due()
+    clock["now"] += 31
+    await archiver.poll_due()
+    await asyncio.wait_for(archiver._sweep_task, 10)
+
+    # Disable: the next poll observes the closed gate and resets the backfill.
+    gate["open"] = False
+    await archiver.poll_due()
+    assert archiver._backfill_done is False
+    assert archiver._backfill_cursor is None
+
+    # A continue task saved while the gate is closed: no marker is written.
+    saved_while_closed = _automation_session(conversations, "task-1")
+    backdate(saved_while_closed)
+    tasks.create(
+        scheduled_task_id=_uid("closed-window"),
+        name="continue the run",
+        prompt="p",
+        rrule="FREQ=DAILY",
+        user_id=None,
+        agent_id=_uid("agent"),
+        timezone="UTC",
+        session_mode="continue",
+        session_id=saved_while_closed.id,
+    )
+    assert (
+        CONTINUED_BY_AUTOMATION_LABEL_KEY
+        not in conversations.get_conversation(saved_while_closed.id).labels
+    )
+
+    # Enable again: the backfill re-runs before any sweep and marks it.
+    gate["open"] = True
+    await archiver.poll_due()
+    assert archiver._backfill_task is not None
+    await asyncio.wait_for(archiver._backfill_task, 10)
+    assert (
+        CONTINUED_BY_AUTOMATION_LABEL_KEY
+        in conversations.get_conversation(saved_while_closed.id).labels
+    )
+
+    # The sweep that follows keeps the target; an untargeted idle peer goes.
+    untargeted = _automation_session(conversations, "task-2")
+    backdate(untargeted)
+    await archiver.poll_due()
+    clock["now"] += 31
+    await archiver.poll_due()
+    await asyncio.wait_for(archiver._sweep_task, 10)
+
+    assert not _is_archived(conversations, saved_while_closed)
+    assert _is_archived(conversations, untargeted)
+
+
 async def test_a_first_adopted_session_is_kept(
     conversations: SqlAlchemyConversationStore,
     tasks: SqlAlchemyScheduledTaskStore,
