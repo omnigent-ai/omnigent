@@ -18,6 +18,7 @@ import asyncio
 import contextlib
 import itertools
 import json
+import threading
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -458,11 +459,14 @@ def create_spaces_router(
     # A generation per acquisition: a catch-up clears only the acquisition it was started for.
     acquired_at: dict[str, tuple[int, float]] = {}
     generations = itertools.count(1)
+    # Ownership notifications and catch-ups run on different threads; they change these together.
+    acquisition_lock = threading.Lock()
     clock = time.monotonic
     catching_up: dict[str, int] = {}
 
     def _forget_acquisition(space_id: str) -> None:
-        acquired_at.pop(space_id, None)
+        with acquisition_lock:
+            acquired_at.pop(space_id, None)
 
     ownership.on_lost(_forget_acquisition)
     ownership.on_lost(owner_cache.drop_space)
@@ -542,14 +546,16 @@ def create_spaces_router(
         finally:
             if catching_up.get(space_id) == generation:
                 del catching_up[space_id]
-        current = acquired_at.get(space_id)
-        if current is None or current[0] != generation:
-            return False
-        del acquired_at[space_id]
-        return True
+        with acquisition_lock:
+            current = acquired_at.get(space_id)
+            if current is None or current[0] != generation:
+                return False
+            del acquired_at[space_id]
+            return True
 
     def _on_acquired(space_id: str) -> None:
-        acquired_at[space_id] = (next(generations), clock())
+        with acquisition_lock:
+            acquired_at[space_id] = (next(generations), clock())
         owner_cache.drop_space(space_id)
 
     ownership.on_acquired(_on_acquired)
