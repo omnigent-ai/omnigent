@@ -1329,6 +1329,30 @@ async def test_a_key_outage_on_a_cold_list_page_costs_one_key_call(
     assert key_service.batch_calls + key_service.decrypts == 1
 
 
+@pytest.mark.asyncio
+async def test_an_unpaged_list_opens_a_large_cold_set_in_page_sized_chunks(
+    server: Any, db_uri: str, key_service: CountingKeyService
+) -> None:
+    """The unpaged list opens every sealed project, one key call per page-sized chunk."""
+    client, _provider, _ = await server("factory")
+    mandates: dict[str, str] = {}
+    for number in range(201):
+        project_id = await _project(client, db_uri)
+        mandates[project_id] = f"Unpaged mandate {number}."
+        await _set_mandate(client, project_id, mandates[project_id])
+    clear_opened_settings_cache()
+    key_service.reset()
+    listed = await client.get("/v1/projects", headers=AS_ALICE)
+    assert listed.status_code == 200, listed.text
+    assert key_service.batch_sizes == [200, 1] and key_service.decrypts == 0
+    opened = {
+        item["id"]: item["config"]["factory"]["mandate"]
+        for item in listed.json()["data"]
+        if item["id"] in mandates
+    }
+    assert opened == mandates
+
+
 class _ToolCallBody:
     """The request a gateway hands the Factory preflight: a JSON-RPC ``tools/call``."""
 

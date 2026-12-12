@@ -51,6 +51,9 @@ OPENED_CACHE_MAX_BYTES = 64 * 1024 * 1024
 OPENED_CACHE_TTL_SECONDS = 600.0
 #: Stored-size bound for a batch open. The decoded JSON is bounded the same way as a single open.
 _OPENED_ENVELOPE_MAX_STORED_BYTES = 4 * 1024 * 1024
+#: Cold entries opened per key call. Equal to the project list's page bound, so a paged list
+#: makes one call and the unpaged list makes one call per page-sized chunk.
+OPEN_BATCH_MAX_ENTRIES = 200
 
 
 class _OpenedSettingsCache:
@@ -225,12 +228,12 @@ def open_factory_settings(stored: Mapping[str, Any]) -> dict[str, Any]:
 def open_factory_settings_batch(
     stored_values: Sequence[Any],
 ) -> dict[int, dict[str, Any] | Exception]:
-    """Open the sealed settings among *stored_values* with at most one key call, and cache them.
+    """Open the sealed settings among *stored_values*, one key call per chunk, and cache them.
 
     Returns each sealed entry's plain settings by its index, or the error that kept it from
     opening. Entries that are not sealed are absent. Warm entries make no call. A cipher
-    failure fails every cold entry on this single call, so no entry on the page is retried;
-    a damaged entry fails alone.
+    failure fails every remaining cold entry without another call, so an outage costs one
+    failing call; a damaged entry fails alone.
 
     :raises EnvelopeWorkspaceError: If the current workspace scope is refused.
     """
@@ -255,21 +258,25 @@ def open_factory_settings_batch(
     if not cold:
         return results
     column = EnvelopedJSON(_OPENED_ENVELOPE_MAX_STORED_BYTES, domain=FACTORY_ENVELOPE_DOMAIN)
-    try:
-        opened = open_envelope_values(
-            current_workspace_id(), [(sealed, column) for _, _, sealed, _ in cold]
-        )
-    except EnvelopeCipherUnavailableError as exc:
-        for index, _, _, _ in cold:
-            results[index] = exc
-        return results
-    for (index, stored, _, key), value in zip(cold, opened, strict=True):
-        if isinstance(value, EnvelopeDecodeError):
-            results[index] = value
-        elif not isinstance(value, dict):
-            results[index] = EnvelopeDecodeError("sealed Factory settings are not an object")
-        else:
-            text = json.dumps(value, separators=(",", ":"), ensure_ascii=False)
-            _opened_settings.put(key, text)
-            results[index] = _plain_settings(text, stored)
+    workspace_id = current_workspace_id()
+    for start in range(0, len(cold), OPEN_BATCH_MAX_ENTRIES):
+        chunk = cold[start : start + OPEN_BATCH_MAX_ENTRIES]
+        # The managed cipher's client splits a chunk further on its own byte budget.
+        try:
+            opened = open_envelope_values(
+                workspace_id, [(sealed, column) for _, _, sealed, _ in chunk]
+            )
+        except EnvelopeCipherUnavailableError as exc:
+            for index, _, _, _ in cold[start:]:
+                results[index] = exc
+            break
+        for (index, stored, _, key), value in zip(chunk, opened, strict=True):
+            if isinstance(value, EnvelopeDecodeError):
+                results[index] = value
+            elif not isinstance(value, dict):
+                results[index] = EnvelopeDecodeError("sealed Factory settings are not an object")
+            else:
+                text = json.dumps(value, separators=(",", ":"), ensure_ascii=False)
+                _opened_settings.put(key, text)
+                results[index] = _plain_settings(text, stored)
     return results

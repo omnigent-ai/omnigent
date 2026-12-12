@@ -96,9 +96,9 @@ def _to_response_or_plain(project: Project, open_settings: bool) -> dict[str, An
 def _to_responses(projects: list[Project], open_settings: bool) -> list[dict[str, Any]]:
     """Convert several projects; run in a thread, since opening a seal may call a key service.
 
-    The page's sealed settings open with at most one key call, and each project renders from
-    its own result. A project whose settings could not be opened is listed with its plain
-    Factory flags, so the list still returns.
+    The sealed settings open in chunks of at most ``OPEN_BATCH_MAX_ENTRIES`` per key call, and
+    each project renders from its own result. A project whose settings could not be opened is
+    listed with its plain Factory flags, so the list still returns.
     """
     if not open_settings:
         return [_to_response(project, open_settings=False) for project in projects]
