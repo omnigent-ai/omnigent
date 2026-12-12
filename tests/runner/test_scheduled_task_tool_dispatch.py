@@ -1629,3 +1629,44 @@ async def test_a_failed_lookup_before_creating_makes_no_such_warning() -> None:
     )
     assert out["error"].startswith("sys_reminder_set failed:")
     assert "may still have been created" not in out["error"]
+
+
+@pytest.mark.parametrize(
+    "trigger",
+    [{"provider": "omnigent", "events": ["turn.failed"]}, None],
+    ids=["replace-trigger", "back-to-schedule"],
+)
+async def test_update_forwards_trigger_config_and_its_removal(
+    trigger: dict[str, object] | None,
+) -> None:
+    from omnigent.tools.builtins.scheduled_tasks import SysScheduledTaskUpdateTool
+
+    task_id = "0123456789abcdef0123456789abcdef"
+    arguments = {**_REVIEW_FIELDS, "scheduled_task_id": task_id, "trigger_config": trigger}
+    if trigger is None:
+        arguments["rrule"] = "FREQ=DAILY"
+    jsonschema.validate(
+        arguments, SysScheduledTaskUpdateTool().get_schema()["function"]["parameters"]
+    )
+    client = _RecordingClient(
+        _Resp(body={"id": task_id, "trigger_config": trigger}),
+        info=_Resp(body={"scheduled_task_session_triggers": True}),
+    )
+    out = json.loads(
+        await _execute_scheduled_task_tool(
+            "sys_scheduled_task_update", json.dumps(arguments), server_client=client
+        )
+    )
+    assert out["trigger_config"] == trigger
+    verb, url, body = client.calls[-1]
+    assert (verb, url) == ("PATCH", f"/v1/scheduled-tasks/{task_id}")
+    assert "trigger_config" in body and body["trigger_config"] == trigger
+    # A server without event triggers refuses it before anything is sent.
+    older = _RecordingClient(info=_Resp(body={"scheduled_task_session_triggers": False}))
+    err = json.loads(
+        await _execute_scheduled_task_tool(
+            "sys_scheduled_task_update", json.dumps(arguments), server_client=older
+        )
+    )
+    assert "trigger_config" in err["error"]
+    assert not [call for call in older.calls if call[0] == "PATCH"]
