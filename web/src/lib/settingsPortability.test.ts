@@ -25,6 +25,10 @@ import {
 } from "./sessionRowQuickActionsPreferences";
 import { applyImportedSettings, collectSettings } from "./settingsPortability";
 import {
+  NESTED_AGENTS_PLACEMENT_STORAGE_KEY,
+  useNestedAgentsPlacement,
+} from "./nestedAgentsPlacementPreferences";
+import {
   type SessionWorkspaceState,
   readSessionWorkspaceState,
   writeSessionWorkspaceState,
@@ -210,19 +214,39 @@ it("carries project folder pagination through export and import and updates moun
   expect(result.current).toEqual([false, 3]);
 });
 
-it("carries hidden session-row quick actions through export and import to a mounted sidebar", () => {
-  localStorage.setItem(SESSION_ROW_QUICK_ACTIONS_STORAGE_KEY, "false");
-  const exported = collectSettings()!;
-  expect(exported.settings[SESSION_ROW_QUICK_ACTIONS_STORAGE_KEY]).toBe("false");
-  const { result } = renderHook(() => useSessionRowQuickActions());
-  expect(result.current).toBe(false);
+it.each([
+  [
+    "session-row quick actions",
+    SESSION_ROW_QUICK_ACTIONS_STORAGE_KEY,
+    "false",
+    useSessionRowQuickActions,
+    false,
+    true,
+  ],
+  [
+    "nested agents placement",
+    NESTED_AGENTS_PLACEMENT_STORAGE_KEY,
+    "title",
+    useNestedAgentsPlacement,
+    "title",
+    "sidebar",
+  ],
+] as const)(
+  "carries %s through export and import to a mounted reader",
+  (_label, key, storedValue, usePreference, selected, fallback) => {
+    localStorage.setItem(key, storedValue);
+    const exported = collectSettings()!;
+    expect(exported.settings[key]).toBe(storedValue);
+    const { result } = renderHook(() => usePreference());
+    expect(result.current).toBe(selected);
 
-  act(() => {
-    applyImportedSettings({ version: 1, settings: {} });
-  });
-  expect(result.current).toBe(true);
-  act(() => {
-    applyImportedSettings(exported);
-  });
-  expect(result.current).toBe(false);
-});
+    act(() => {
+      applyImportedSettings({ version: 1, settings: {} });
+    });
+    expect(result.current).toBe(fallback);
+    act(() => {
+      applyImportedSettings(exported);
+    });
+    expect(result.current).toBe(selected);
+  },
+);

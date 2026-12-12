@@ -10,6 +10,7 @@ import { SidebarDataProvider } from "@/hooks/useSidebarData";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { LEVEL_OWNER } from "@/lib/permissionsApi";
+import { writeNestedAgentsPlacement } from "@/lib/nestedAgentsPlacementPreferences";
 import { Sidebar } from "./Sidebar";
 import { COLLAPSED_SESSION_FAMILIES_STORAGE_KEY } from "./sidebarNav";
 
@@ -73,7 +74,7 @@ function setViewport(mobile: boolean) {
   }));
 }
 
-async function openAt(sessionId: string) {
+async function openAt(sessionId: string, listedSessionId = sessionId) {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const sidebar = <Sidebar open onClose={vi.fn()} />;
   render(
@@ -93,7 +94,7 @@ async function openAt(sessionId: string) {
   );
   await screen.findByRole("button", { name: /^Oncall/ });
   // The open session's row arrives with the rest of its family in one list page.
-  await waitFor(() => expect(listedIds()).toContain(sessionId));
+  await waitFor(() => expect(listedIds()).toContain(listedSessionId));
 }
 
 function folder() {
@@ -119,6 +120,26 @@ afterEach(() => {
 });
 
 describe("a collapsed project folder", () => {
+  it.each([true, false])(
+    "keeps an open nested agent reachable with title placement (mobile=%s)",
+    async (mobile) => {
+      setViewport(mobile);
+      writeNestedAgentsPlacement("title");
+      await openAt("conv_nested_a", mobile ? "conv_nested_a" : "conv_coordinator");
+
+      expect(listedIds()).toEqual(
+        mobile ? ["conv_coordinator", "conv_nested_a", "conv_nested_b"] : ["conv_coordinator"],
+      );
+      const activeId = mobile ? "conv_nested_a" : "conv_coordinator";
+      expect(within(folder()).getByRole("link", { name: new RegExp(activeId) })).toHaveClass(
+        "bg-[var(--sidebar-active)]",
+      );
+      const count = within(folder()).queryByTestId("session-row-family-count");
+      if (mobile) expect(count).toBeNull();
+      else expect(count).toHaveTextContent("+2");
+    },
+  );
+
   it.each([
     ["phone", true],
     ["desktop", false],

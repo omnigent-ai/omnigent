@@ -1,3 +1,5 @@
+// Unknown placement values must keep nested agents reachable in the sidebar.
+// Covers the key and choices; storedChoicePreference.test.ts covers shared storage.
 import { afterEach, expect, it } from "vitest";
 import {
   NESTED_AGENTS_PLACEMENT_STORAGE_KEY,
@@ -5,7 +7,6 @@ import {
   writeNestedAgentsPlacement,
 } from "./nestedAgentsPlacementPreferences";
 
-// Covers the key and choices; storedChoicePreference.test.ts covers shared storage.
 afterEach(() => {
   localStorage.clear();
 });
