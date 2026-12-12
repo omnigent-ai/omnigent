@@ -8951,7 +8951,8 @@ async def repin_recovered_turn_actor(
 
     A runner that restarted mid-turn resumes from its history, and catch-up re-runs the
     newest kept user message. Neither names the input, so the label would keep the
-    previous sender. Writes nothing where the runner would not re-run a user message.
+    previous sender. Where the resumed input is unknown the label is cleared, so the turn
+    never runs as the previous sender. Writes nothing where the runner resumes its own tail.
     """
     from omnigent.runner.session_history import CANCELLATION_MARKER_TEXT
 
@@ -8974,11 +8975,15 @@ async def repin_recovered_turn_actor(
     for item in page.data:
         # A compaction tail replays a summary, not the newest message.
         if item.type == "compaction":
-            return
+            break
         if item.type in _RUNNER_HISTORY_ITEM_TYPES:
             newest_kept = item
             break
-    if newest_kept is None or not isinstance(newest_kept.data, MessageData):
+    if newest_kept is None:
+        # The resumed input is unknown here, so no previous sender may run it.
+        await asyncio.to_thread(conversation_store.delete_label, conv.id, _TURN_ACTOR_LABEL)
+        return
+    if not isinstance(newest_kept.data, MessageData):
         return
     message = newest_kept.data
     if message.role != "user":
@@ -9170,19 +9175,18 @@ async def _forward_event_to_runner(
     # Client data never sets the turn input id.
     runner_body.pop("turn_input_id", None)
     runner_body.pop("turn_input_unattributed_id", None)
-    queued_input_field: str | None = None
+    turn_input_field: str | None = None
     # Without a pinning runner, record the sender on every forward with one, as main does.
-    # With one, idle forwards record or clear it, and mid-turn forwards name their stored
-    # input so the runner pins it when its turn starts.
+    # With one, idle forwards also record or clear it at forward time.
     if not pin_turns:
         await _record_turn_actor(conversation_store, session_id, created_by)
     elif _session_status_from_cache(conv.id, conv.live_status) != "running":
         # A sender-less forward leaves the actor alone, as main does.
         await _record_turn_actor(conversation_store, session_id, created_by)
-    else:
-        # Mid-turn: the runner queues it and names this input when its turn starts. A
-        # sender-less input is named separately, so it clears only a turn of its own.
-        queued_input_field = (
+    if pin_turns:
+        # Every forward names its stored input, so the runner pins each turn to its own input
+        # when it starts. A sender-less input is named separately, so it clears only its own turn.
+        turn_input_field = (
             "turn_input_id" if created_by is not None else "turn_input_unattributed_id"
         )
     # Forward request-supplied client-side tool schemas so non-native
@@ -9507,8 +9511,8 @@ async def _forward_event_to_runner(
         persisted_items = await persist_input()
     # A cold runner replaces this stored, unresolved input with the resolved body by ID.
     runner_body["persisted_item_id"] = persisted_items[0].id
-    if queued_input_field is not None:
-        runner_body[queued_input_field] = persisted_items[0].id
+    if turn_input_field is not None:
+        runner_body[turn_input_field] = persisted_items[0].id
 
     # The runner's sessions-native POST returns 202 immediately
     # and starts the turn as a background task. No streaming

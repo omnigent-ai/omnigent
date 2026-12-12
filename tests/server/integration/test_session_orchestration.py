@@ -596,13 +596,13 @@ async def test_a_restart_with_factory_off_adds_no_item_reads_at_init(
 
 
 @pytest.mark.parametrize("tail", ["compaction", "long-skipped-run"])
-async def test_a_restart_past_a_compaction_or_a_long_skipped_run_keeps_the_turn_actor(
+async def test_a_restart_past_a_compaction_or_a_long_skipped_run_clears_the_turn_actor(
     factory_client_for,  # noqa: F811
     db_uri,
     monkeypatch,
     tail,
 ) -> None:
-    """Where the runner's resume point is not a user message, init writes no sender."""
+    """Where the resumed input is unknown, init clears the sender so no previous one runs it."""
     from omnigent.entities.conversation import (
         CompactionData,
         NewConversationItem,
@@ -648,7 +648,7 @@ async def test_a_restart_past_a_compaction_or_a_long_skipped_run_keeps_the_turn_
     store.append(lead_id, tail_items)
     store.set_session_live_status(lead_id, "idle")
     await _restart_runner_session_init(store, lead_id)
-    assert store.get_conversation(lead_id).labels[_TURN_ACTOR_LABEL] == "bob@example.com"
+    assert _TURN_ACTOR_LABEL not in store.get_conversation(lead_id).labels
 
 
 async def test_a_scheduled_init_during_a_running_turn_keeps_its_actor(
@@ -988,6 +988,75 @@ async def test_a_sender_less_forward_in_the_start_window_keeps_the_pinned_actor(
         runner_router=app.state.runner_router,
     )
     assert store.get_conversation(lead_id).labels[_TURN_ACTOR_LABEL] == "alice@example.com"
+
+
+async def test_a_forward_after_a_failed_turn_runs_as_its_own_sender_before_the_queued_pin_lands(
+    factory_client_for,  # noqa: F811
+    db_uri,
+    monkeypatch,
+) -> None:
+    """C forwarded after A failed, while B waits and before B's pin lands, is credited to C."""
+    from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
+    from tests.server.routes.test_factory_identity_sessions import HEADERS, _message
+    from tests.server.test_factory_tools import _call, _with_tools
+
+    client, lead_id, role_id, lead_headers = await _factory_message_peers(
+        factory_client_for, db_uri, direction="lead-to-role", shared=True
+    )
+    store = client._transport.app.state.factory.conversation_store
+    _with_tools(client, db_uri)
+    store.set_labels(lead_id, {"omnigent.startup": "ready"})
+    captured = _stub_late_runner_bind(monkeypatch)
+    project_id = store.get_conversation(role_id).project_id
+    ticket = await client.post(
+        f"/v1/projects/{project_id}/tickets", headers=HEADERS, json={"title": "Idle forward"}
+    )
+    assert ticket.status_code == 200, ticket.text
+    ticket_id = ticket.json()["id"]
+    runner_headers = {
+        key: value for key, value in lead_headers.items() if key != ORCHESTRATION_SOURCE_HEADER
+    }
+
+    async def forward(email: str, text: str) -> dict[str, Any]:
+        response = await client.post(
+            f"/v1/sessions/{lead_id}/events",
+            headers={"X-Forwarded-Email": email},
+            json=_message(text),
+        )
+        assert response.status_code == 202, response.text
+        return captured["body"]
+
+    await forward("bob@example.com", "A's turn")
+    store.set_session_live_status(lead_id, "running")
+    queued_b = await forward("alice@example.com", "B, queued behind A")
+    # A's turn fails with B buffered; C arrives before B's pin has landed.
+    store.set_session_live_status(lead_id, "failed")
+    forwarded_c = await forward("manager@example.com", "C, after A failed")
+    # B's turn starts and pins B, then C's turn starts and the runner pins the input it names.
+    started_b = await client.patch(
+        f"/v1/sessions/{lead_id}",
+        headers=runner_headers,
+        json={"labels": {_TURN_ACTOR_LABEL: queued_b["turn_input_id"]}},
+    )
+    assert started_b.status_code == 200, started_b.text
+    pinned_by_c = forwarded_c.get("turn_input_id")
+    if pinned_by_c is not None:
+        started_c = await client.patch(
+            f"/v1/sessions/{lead_id}",
+            headers=runner_headers,
+            json={"labels": {_TURN_ACTOR_LABEL: pinned_by_c}},
+        )
+        assert started_c.status_code == 200, started_c.text
+    failed, output = await _call(
+        client, lead_headers, "ticket_comment", ticket_id=ticket_id, text="C's turn"
+    )
+    assert not failed, output
+    events = await client.get(
+        f"/v1/projects/{project_id}/tickets/{ticket_id}/events", headers=HEADERS
+    )
+    assert events.status_code == 200, events.text
+    comments = [event for event in events.json()["data"] if event["kind"] == "comment"]
+    assert comments[-1]["user_id"] == "manager@example.com"
 
 
 class _FactoryForAllowlist(FeatureFlags):
