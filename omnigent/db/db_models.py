@@ -831,6 +831,11 @@ class SqlMemory(OmnigentBase):
     )
 
 
+# Largest stored (compressed) context-breakdown document; the runner's two
+# reports are a few hundred bytes of JSON.
+CONTEXT_BREAKDOWN_MAX_STORED_BYTES = 4_096
+
+
 class SqlConversationMetadata(OmnigentBase):
     """
     SQLAlchemy model for the ``omnigent_conversation_metadata`` table.
@@ -898,6 +903,14 @@ class SqlConversationMetadata(OmnigentBase):
     # kept under 16,384 stored bytes by SessionPullRequestStore; NULL = none
     # reported. Deferred so whole-row reads (e.g. the session list) skip it.
     pull_requests: Mapped[str | None] = mapped_column(CompressedText, nullable=True, deferred=True)
+    # JSON document of the runner's context breakdown for the last turn and for
+    # a later request rejected as too long; NULL = none reported. Deferred so
+    # whole-row reads skip it.
+    context_breakdown: Mapped[str | None] = mapped_column(
+        CompressedText(max_stored_bytes=CONTEXT_BREAKDOWN_MAX_STORED_BYTES, bounded_binary=True),
+        nullable=True,
+        deferred=True,
+    )
     # The session whose Workspace rail lists this side chat; NULL = not a side chat.
     # No DB FK (Rule R032).
     side_chat_parent_id: Mapped[str | None] = mapped_column(Uuid16(), nullable=True)
