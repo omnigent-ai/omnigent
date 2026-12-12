@@ -3355,6 +3355,111 @@ async def test_on_runner_connect_attaches_sessions_when_child_scan_fails(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ("feature_on", "moved_on", "stopped"),
+    [(False, False, False), (True, False, True), (True, True, False)],
+    ids=["off", "due", "stale"],
+)
+async def test_on_runner_connect_finishes_only_a_due_offline_host_stop(
+    db_uri: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    feature_on: bool,
+    moved_on: bool,
+    stopped: bool,
+) -> None:
+    """A runner back from a Stop recorded while its host was offline is stopped, not re-attached.
+
+    Off, it re-attaches as before and the stop waits for a server with the feature. A stop
+    recorded before the session moved on is dropped, so later work is never stopped.
+    """
+    from omnigent.entities import MessageData, NewConversationItem
+    from omnigent.runner.routing import RoutedRunner
+    from omnigent.server.feature_flags import resolve_feature_flags
+    from omnigent.server.routes import sessions as sessions_routes
+    from omnigent.server.routes._sessions import orchestration
+    from omnigent.stores.conversation_store import RUNNER_STOP_PENDING_LABEL_KEY
+    from tests._helpers.statements import is_write_statement
+
+    monkeypatch.setattr(orchestration, "_PENDING_RUNNER_STOP_HOST_WAIT_S", 0.0)
+    app, captured = _build_minimal_app(db_uri, tmp_path, monkeypatch)
+    app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "offline_host_stop" if feature_on else ""}
+    )
+    runner_id = "runner_offline_host_stop_test"
+    (session_id,) = _bind_sessions(db_uri, runner_id)
+    store = SqlAlchemyConversationStore(db_uri)
+    store.set_host_id(session_id, "c2d81b1a6812ae1cf32221c5a2a70ba2", "/workspace")
+    store.set_session_live_status(session_id, "idle")
+    position = store.get_conversation(session_id).next_position
+    store.set_labels(session_id, {RUNNER_STOP_PENDING_LABEL_KEY: f"{runner_id}:{position}"})
+    if moved_on:
+        store.append(
+            session_id,
+            [
+                NewConversationItem(
+                    type="message",
+                    response_id="later-turn",
+                    data=MessageData(
+                        role="assistant",
+                        agent="test",
+                        content=[{"type": "output_text", "text": "A later turn"}],
+                    ),
+                )
+            ],
+        )
+    connection = _attach_live_connection(app, monkeypatch, runner_id)
+    attached: list[str] = []
+    routed = RoutedRunner(runner_id=runner_id, client=object())  # type: ignore[arg-type]
+
+    def _resources(conv_id: str, **_kwargs: object) -> RoutedRunner:
+        attached.append(conv_id)
+        return routed
+
+    app.state.runner_router.client_for_session_resources = _resources  # type: ignore[assignment]
+    runner_requests: list[str] = []
+
+    def _runner(request: httpx.Request) -> httpx.Response:
+        runner_requests.append(f"{request.method} {request.url.path}")
+        return httpx.Response(204)
+
+    control = httpx.AsyncClient(
+        base_url="http://runner.test", transport=httpx.MockTransport(_runner)
+    )
+
+    async def _control_client(*_a: object, **_k: object) -> httpx.AsyncClient:
+        return control
+
+    async def _initialize(*_a: object, **_k: object) -> httpx.Response:
+        return httpx.Response(
+            201,
+            json={"session_init_protocol_version": 2, "terminal_ready": True},
+            request=httpx.Request("POST", "http://runner/v1/sessions"),
+        )
+
+    async def _noop_async(*_a: object, **_k: object) -> None:
+        return None
+
+    monkeypatch.setattr(sessions_routes, "_get_runner_client", _control_client)
+    monkeypatch.setattr(app.state.runner_session_initializer, "initialize", _initialize)
+    monkeypatch.setattr(sessions_routes, "_ensure_runner_relay_ready", _noop_async)
+
+    with recorded_statements(db_uri) as statements:
+        await captured["callback"](runner_id, connection)  # type: ignore[operator]
+        task = orchestration._pending_runner_stops.get(session_id)
+        if task is not None:
+            await asyncio.wait_for(task, timeout=10)
+
+    assert (task is not None) is stopped
+    assert attached == ([] if stopped else [session_id])
+    assert runner_requests == ([f"POST /v1/sessions/{session_id}/events"] if stopped else [])
+    labels = store.get_conversation(session_id).labels
+    assert (RUNNER_STOP_PENDING_LABEL_KEY in labels) is not feature_on
+    if not feature_on:
+        assert not [s for s in statements if is_write_statement(s) and "label" in s.lower()]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     "error",
     [ConnectionError("tunnel closed"), httpx.ConnectError("tunnel closed")],
 )

@@ -312,11 +312,13 @@ class LabConfig:
     :param front: How the server looks while it is down; see :data:`LabFront`.
     :param root: Directory for logs, databases and workspaces. Defaults to a new
         short directory under ``/tmp`` (tmux socket paths must stay short).
+    :param server_features: Server features to enable, as ``OMNIGENT_FEATURES`` names.
     """
 
     mode: LabMode = "host"
     front: LabFront = "ingress"
     root: Path | None = None
+    server_features: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1073,6 +1075,8 @@ class Lab:
         )
         env = self._base_env()
         env["OMNIGENT_CONFIG_HOME"] = str(config_home)
+        if self.config.server_features:
+            env["OMNIGENT_FEATURES"] = ",".join(self.config.server_features)
         if self.config.mode == "runner":
             env["OMNIGENT_RUNNER_TUNNEL_TOKEN"] = self._tunnel_token
         if (_WEB_UI_DIST / "index.html").is_file():

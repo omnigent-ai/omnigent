@@ -313,6 +313,7 @@ from omnigent.server.routes._sessions.orchestration import (
     _persist_external_session_usage,
     _persist_host_launch_failure_turn,
     _persist_native_terminal_failure,
+    _record_pending_runner_stop,
     _recover_side_chat_runner_via_source,
     _resolve_elicitation,
     _runner_live_on_another_replica_from_conversations,
@@ -2793,19 +2794,53 @@ def register_events_routes(
                         if stop_host_registry is not None
                         else None
                     )
-                    runner_status = (
-                        await _query_host_runner_status(
-                            host_conn, stop_host_registry, stop_conv.runner_id
+
+                    def offline_host_stop_enabled() -> bool:
+                        return request.app.state.feature_flags.enabled(Feature.OFFLINE_HOST_STOP)
+
+                    def runner_tunnel_connected(runner_id: str) -> bool:
+                        tunnels = getattr(request.app.state, "tunnel_registry", None)
+                        return tunnels is not None and tunnels.get(runner_id) is not None
+
+                    # No retry can reach an asleep or offline host. A plain Stop succeeds
+                    # once the runner stopped the work, or records the stop for the
+                    # runner's reconnect; a replacement still needs the runner's exit.
+                    offline_stop_accepted = (
+                        host_conn is None
+                        and stop_host_registry is not None
+                        and not require_confirmed_stop
+                        and offline_host_stop_enabled()
+                        and (
+                            stop_delivered
+                            or await _record_pending_runner_stop(
+                                session_id,
+                                stop_conv.host_id,
+                                stop_conv.runner_id,
+                                runner_router,
+                                stop_host_registry,
+                                conversation_store,
+                                enabled=offline_host_stop_enabled,
+                                runner_connected=runner_tunnel_connected,
+                                host_session_recoverer=getattr(
+                                    request.app.state, "host_session_recoverer", None
+                                ),
+                            )
                         )
-                        if host_conn is not None and stop_host_registry is not None
-                        else None
                     )
-                    if runner_status not in {"dead", "unknown"}:
-                        raise OmnigentError(
-                            "Couldn't confirm the session's runner stopped. Please try again.",
-                            code=ErrorCode.RUNNER_UNAVAILABLE,
+                    if not offline_stop_accepted:
+                        runner_status = (
+                            await _query_host_runner_status(
+                                host_conn, stop_host_registry, stop_conv.runner_id
+                            )
+                            if host_conn is not None and stop_host_registry is not None
+                            else None
                         )
-                    stop_confirmed = stop_delivered or runner_status == "dead"
+                        if runner_status not in {"dead", "unknown"}:
+                            raise OmnigentError(
+                                "Couldn't confirm the session's runner stopped. Please try again.",
+                                code=ErrorCode.RUNNER_UNAVAILABLE,
+                            )
+                        stop_confirmed = stop_delivered or runner_status == "dead"
             if require_confirmed_stop and conv.runner_id is not None and not stop_confirmed:
                 raise OmnigentError(
                     "Couldn't confirm the session's runner stopped; no replacement was created.",

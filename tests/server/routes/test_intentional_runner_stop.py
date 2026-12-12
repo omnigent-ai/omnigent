@@ -5,20 +5,30 @@ from __future__ import annotations
 import asyncio
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 
-from omnigent.host.frames import HostHelloFrame, HostStopRunnerFrame, decode_host_frame
+from omnigent.entities import MessageData, NewConversationItem
+from omnigent.host.frames import (
+    HostHelloFrame,
+    HostRunnerStatusFrame,
+    HostStopRunnerFrame,
+    decode_host_frame,
+)
 from omnigent.runtime import session_stream
 from omnigent.server import session_live_state
-from omnigent.server.host_registry import HostRegistry, WebSocketLike
+from omnigent.server.host_registry import HostConnection, HostRegistry, WebSocketLike
 from omnigent.server.routes import sessions
 from omnigent.server.routes._sessions import common, helpers, orchestration
 from omnigent.server.schemas import ErrorDetail
-from omnigent.stores.conversation_store import RUNNER_LIVENESS_TTL_S
+from omnigent.stores.conversation_store import (
+    RUNNER_LIVENESS_TTL_S,
+    RUNNER_STOP_PENDING_LABEL_KEY,
+)
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 
 _RUNNER = "runner-stopped"
@@ -1079,3 +1089,251 @@ async def test_overlapping_stop_failure_preserves_successful_stop(
         first.cancel()
         second.cancel()
         await asyncio.gather(first, second, return_exceptions=True)
+
+
+_HOST = "c2d81b1a6812ae1cf32221c5a2a70ba1"
+
+
+def _host_session(store: SqlAlchemyConversationStore, **create: object) -> str:
+    conv = store.create_conversation(**create)  # type: ignore[arg-type]
+    store.set_host_id(conv.id, _HOST, "/workspace")
+    store.set_runner_id(conv.id, _RUNNER)
+    return conv.id
+
+
+def _record_stop(store: SqlAlchemyConversationStore, session_id: str) -> str:
+    position = store.get_conversation(session_id).next_position
+    assert position is not None
+    value = orchestration._pending_runner_stop_value(_RUNNER, position)
+    store.set_labels(session_id, {RUNNER_STOP_PENDING_LABEL_KEY: value})
+    return value
+
+
+def _runner_answering(monkeypatch: pytest.MonkeyPatch, status_code: int) -> list[str]:
+    """Send the session's runner requests to a transport answering *status_code*."""
+    requests: list[str] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        requests.append(f"{request.method} {request.url.path} {request.content.decode()}")
+        return httpx.Response(status_code)
+
+    client = httpx.AsyncClient(
+        base_url="http://runner.test", transport=httpx.MockTransport(handle)
+    )
+
+    async def runner_client(*_args: object, **_kwargs: object) -> httpx.AsyncClient:
+        return client
+
+    monkeypatch.setattr(sessions, "_get_runner_client", runner_client)
+    return requests
+
+
+def _connect_host(registry: HostRegistry) -> HostConnection:
+    return registry.register(
+        _HOST,
+        AsyncMock(spec=WebSocketLike),
+        HostHelloFrame(version="0.1.0", frame_protocol_version=1, name=_HOST),
+        owner=None,
+    )
+
+
+async def _next_frame(conn: HostConnection) -> object:
+    encoded = await asyncio.wait_for(conn.outbound_queue.get(), timeout=10)
+    assert encoded is not None
+    return decode_host_frame(encoded.data)
+
+
+async def _finish(
+    store: SqlAlchemyConversationStore,
+    session_id: str,
+    value: str,
+    registry: HostRegistry,
+    enabled: Callable[[], bool] = lambda: True,
+) -> bool:
+    return await orchestration._finish_pending_runner_stop(
+        session_id, _HOST, _RUNNER, None, registry, store, label_value=value, enabled=enabled
+    )
+
+
+def _pending(store: SqlAlchemyConversationStore, session_id: str) -> str | None:
+    return store.get_conversation(session_id).labels.get(RUNNER_STOP_PENDING_LABEL_KEY)
+
+
+async def test_a_pending_stop_finishes_through_the_runner_then_its_host(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = SqlAlchemyConversationStore(db_uri)
+    session_id = _host_session(store)
+    value = _record_stop(store, session_id)
+    runner_requests = _runner_answering(monkeypatch, 204)
+    registry = HostRegistry()
+    conn = _connect_host(registry)
+    finish = asyncio.create_task(_finish(store, session_id, value, registry))
+    try:
+        frame = await _next_frame(conn)
+        assert isinstance(frame, HostStopRunnerFrame)
+        assert frame.runner_id == _RUNNER
+        # The stopped turn ended, so a later turn on this runner can't be stopped.
+        assert _pending(store, session_id) is None
+        conn.pending_stops.pop(frame.request_id).set_result({"status": "stopped"})
+        assert await asyncio.wait_for(finish, timeout=10)
+    finally:
+        finish.cancel()
+        await asyncio.gather(finish, return_exceptions=True)
+        registry.deregister(_HOST)
+        sessions._intentional_stop_sessions.pop(session_id, None)
+    assert runner_requests == [f'POST /v1/sessions/{session_id}/events {{"type":"stop_session"}}']
+
+
+async def test_a_pending_stop_waits_for_the_host_only_while_the_feature_is_on(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(orchestration, "_PENDING_RUNNER_STOP_POLL_S", 0.01)
+    store = SqlAlchemyConversationStore(db_uri)
+    session_id = _host_session(store)
+    value = _record_stop(store, session_id)
+    _runner_answering(monkeypatch, 503)
+    checks = iter([True, True, False])
+
+    # The host never reconnects; turning the feature off ends the wait well before 60 s.
+    assert not await asyncio.wait_for(
+        _finish(store, session_id, value, HostRegistry(), enabled=lambda: next(checks)),
+        timeout=10,
+    )
+    # Nothing confirmed the stop, so the runner's next reconnect retries it.
+    assert _pending(store, session_id) == value
+
+
+@pytest.mark.parametrize(
+    ("status", "stopped"), [("dead", True), ("unknown", True), ("alive", False)]
+)
+async def test_a_rejected_host_stop_is_settled_by_the_runner_status(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, status: str, stopped: bool
+) -> None:
+    store = SqlAlchemyConversationStore(db_uri)
+    session_id = _host_session(store)
+    value = _record_stop(store, session_id)
+    _runner_answering(monkeypatch, 503)
+    registry = HostRegistry()
+    conn = _connect_host(registry)
+    finish = asyncio.create_task(_finish(store, session_id, value, registry))
+    try:
+        stop_frame = await _next_frame(conn)
+        assert isinstance(stop_frame, HostStopRunnerFrame)
+        conn.pending_stops.pop(stop_frame.request_id).set_result({"status": "failed"})
+        status_frame = await _next_frame(conn)
+        assert isinstance(status_frame, HostRunnerStatusFrame)
+        assert status_frame.runner_id == _RUNNER
+        conn.pending_runner_status.pop(status_frame.request_id).set_result({"status": status})
+        assert await asyncio.wait_for(finish, timeout=10) is stopped
+        # A definitive rejection is not retried.
+        assert conn.outbound_queue.empty()
+    finally:
+        finish.cancel()
+        await asyncio.gather(finish, return_exceptions=True)
+        registry.deregister(_HOST)
+        sessions._intentional_stop_sessions.pop(session_id, None)
+    assert _pending(store, session_id) == (None if stopped else value)
+
+
+async def test_a_pending_stop_is_finished_once(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(orchestration, "_PENDING_RUNNER_STOP_HOST_WAIT_S", 0.0)
+    store = SqlAlchemyConversationStore(db_uri)
+    session_id = _host_session(store)
+    value = _record_stop(store, session_id)
+    runner_requests = _runner_answering(monkeypatch, 204)
+
+    for _ in range(2):
+        assert await _finish(store, session_id, value, HostRegistry())
+    # The second run finds the label gone and stops nothing.
+    assert len(runner_requests) == 1
+
+
+async def test_a_pending_stop_leaves_a_runner_shared_with_its_parent(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = SqlAlchemyConversationStore(db_uri)
+    parent_id = _host_session(store)
+    child_id = _host_session(store, kind="sub_agent", parent_conversation_id=parent_id)
+    value = _record_stop(store, child_id)
+    runner_requests = _runner_answering(monkeypatch, 503)
+    registry = HostRegistry()
+    conn = _connect_host(registry)
+    try:
+        assert not await _finish(store, child_id, value, registry)
+        # The runner serves the parent too, so its host isn't asked to stop it.
+        assert conn.outbound_queue.empty()
+    finally:
+        registry.deregister(_HOST)
+    assert len(runner_requests) == 1
+
+
+@pytest.mark.parametrize("runner", ["away", "back", "replaced"])
+async def test_recording_a_stop_finishes_it_at_once_for_a_runner_already_back(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, runner: str
+) -> None:
+    monkeypatch.setattr(orchestration, "_PENDING_RUNNER_STOP_HOST_WAIT_S", 0.0)
+    store = SqlAlchemyConversationStore(db_uri)
+    session_id = _host_session(store)
+    if runner == "replaced":
+        store.replace_runner_id(session_id, "runner-new")
+    position = store.get_conversation(session_id).next_position
+    runner_requests = _runner_answering(monkeypatch, 204)
+
+    recorded = await orchestration._record_pending_runner_stop(
+        session_id,
+        _HOST,
+        _RUNNER,
+        None,
+        HostRegistry(),
+        store,
+        enabled=lambda: True,
+        runner_connected=lambda runner_id: runner == "back" and runner_id == _RUNNER,
+    )
+
+    assert recorded is (runner != "replaced")
+    task = orchestration._pending_runner_stops.get(session_id)
+    if runner == "back":
+        # It reconnected before the label committed, so its reconnect missed the label.
+        assert task is not None
+        await asyncio.wait_for(task, timeout=10)
+        assert len(runner_requests) == 1
+        assert _pending(store, session_id) is None
+    else:
+        assert task is None
+        assert not runner_requests
+        assert _pending(store, session_id) == (
+            None if runner == "replaced" else f"{_RUNNER}:{position}"
+        )
+
+
+def test_a_pending_stop_goes_stale_once_the_session_moves_on(db_uri: str) -> None:
+    store = SqlAlchemyConversationStore(db_uri)
+    session_id = _host_session(store)
+    assert (
+        orchestration._pending_runner_stop_due(store.get_conversation(session_id), _RUNNER) is None
+    )
+    _record_stop(store, session_id)
+    assert orchestration._pending_runner_stop_due(store.get_conversation(session_id), _RUNNER)
+    # Another runner serves the session now.
+    assert not orchestration._pending_runner_stop_due(
+        store.get_conversation(session_id), "runner-new"
+    )
+    store.append(
+        session_id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id="later-turn",
+                data=MessageData(
+                    role="assistant",
+                    agent="test",
+                    content=[{"type": "output_text", "text": "A later turn"}],
+                ),
+            )
+        ],
+    )
+    # The turn went on, for example on a server without the feature.
+    assert not orchestration._pending_runner_stop_due(store.get_conversation(session_id), _RUNNER)

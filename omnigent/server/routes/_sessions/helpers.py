@@ -12416,6 +12416,15 @@ def _reject_server_reserved_label_seed(
                     code=ErrorCode.INVALID_INPUT,
                 )
             del labels[key]
+    from omnigent.stores.conversation_store import RUNNER_STOP_PENDING_LABEL_KEY
+
+    # The reconnect stops the runner this label names, which only its owner may do.
+    if RUNNER_STOP_PENDING_LABEL_KEY in labels:
+        if not at_creation:
+            raise OmnigentError(
+                "Pending runner stops are server-owned", code=ErrorCode.INVALID_INPUT
+            )
+        del labels[RUNNER_STOP_PENDING_LABEL_KEY]
     if any(
         key in labels
         for key in (

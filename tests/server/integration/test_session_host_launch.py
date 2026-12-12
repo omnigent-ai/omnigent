@@ -68,6 +68,7 @@ from omnigent.server.routes._host_launch import (
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.comment_store.sqlalchemy_store import SqlAlchemyCommentStore
+from omnigent.stores.conversation_store import RUNNER_STOP_PENDING_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
@@ -1878,6 +1879,118 @@ async def test_stop_session_requires_confirmed_host_runner_exit(
         assert host_stop.await_count == (2 if stopped else 1)
     finally:
         routes_events._interrupt_fenced_sessions.discard(session_id)
+
+
+@pytest.mark.parametrize("runner", ["missed", "took"])
+async def test_offline_host_stop_succeeds_and_records_only_a_missed_stop(
+    client: httpx.AsyncClient,
+    app: FastAPI,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    runner: str,
+) -> None:
+    """With ``offline_host_stop`` on, Stop on a session whose host is offline succeeds.
+
+    The stop is recorded for the runner's reconnect only when the runner missed it too, so
+    work it already stopped can't be stopped again later.
+    """
+    from omnigent.server.feature_flags import resolve_feature_flags
+    from omnigent.server.routes import sessions
+    from omnigent.server.routes.sessions import routes_events
+
+    monkeypatch.setattr(
+        app.state,
+        "feature_flags",
+        resolve_feature_flags({"OMNIGENT_FEATURES": "offline_host_stop"}),
+    )
+    comm = await _connect_host(app)
+    session = await _inline_launch_session(client, comm)
+    session_id = session["id"]
+    await comm.send_input({"type": "websocket.disconnect", "code": 1001})
+    await comm.wait(timeout=budget(5.0))
+    if runner == "took":
+        monkeypatch.setattr(sessions, "_stop_session_via_runner", AsyncMock(return_value=True))
+    status_query = AsyncMock(return_value="alive")
+    monkeypatch.setattr(routes_events, "_query_host_runner_status", status_query)
+    position = SqlAlchemyConversationStore(db_uri).get_conversation(session_id).next_position
+    try:
+        response = await client.post(
+            f"/v1/sessions/{session_id}/events", json={"type": "stop_session"}
+        )
+        assert response.status_code == 202, response.text
+        # No host is connected to ask about the runner.
+        status_query.assert_not_awaited()
+        labels = (await client.get(f"/v1/sessions/{session_id}")).json()["labels"]
+        assert labels.get(RUNNER_STOP_PENDING_LABEL_KEY) == (
+            f"{session['runner_id']}:{position}" if runner == "missed" else None
+        ), labels
+    finally:
+        routes_events._interrupt_fenced_sessions.discard(session_id)
+
+
+async def test_offline_host_stop_keeps_503_for_a_stop_that_must_be_confirmed(
+    client: httpx.AsyncClient,
+    app: FastAPI,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A replacement flow needs the old runner's exit, which an offline host can't confirm."""
+    from starlette.requests import Request
+
+    from omnigent.errors import ErrorCode, OmnigentError
+    from omnigent.server.feature_flags import resolve_feature_flags
+    from omnigent.server.routes import sessions
+    from omnigent.server.routes.sessions import routes_events
+
+    monkeypatch.setattr(
+        app.state,
+        "feature_flags",
+        resolve_feature_flags({"OMNIGENT_FEATURES": "offline_host_stop"}),
+    )
+    comm = await _connect_host(app)
+    session = await _inline_launch_session(client, comm)
+    session_id = session["id"]
+    await comm.send_input({"type": "websocket.disconnect", "code": 1001})
+    await comm.wait(timeout=budget(5.0))
+    # The runner took the stop; only the host could confirm the runner exited.
+    monkeypatch.setattr(sessions, "_stop_session_via_runner", AsyncMock(return_value=True))
+    request = Request(
+        {
+            "type": "http",
+            "app": app,
+            "method": "POST",
+            "path": f"/v1/sessions/{session_id}/events",
+            "headers": [],
+            "query_string": b"",
+        }
+    )
+    try:
+        with pytest.raises(OmnigentError) as raised:
+            await app.state.role_session_stop(request, session_id, "local-user")
+        assert raised.value.code == ErrorCode.RUNNER_UNAVAILABLE
+        labels = (await client.get(f"/v1/sessions/{session_id}")).json()["labels"]
+        assert RUNNER_STOP_PENDING_LABEL_KEY not in labels, labels
+    finally:
+        routes_events._interrupt_fenced_sessions.discard(session_id)
+
+
+async def test_clients_cannot_set_a_pending_runner_stop(client: httpx.AsyncClient) -> None:
+    """The reconnect stops the runner a pending-stop label names, so only the server sets it."""
+    agent = await create_test_agent(client)
+    created = await client.post(
+        "/v1/sessions",
+        json={"agent_id": agent["id"], "labels": {RUNNER_STOP_PENDING_LABEL_KEY: "runner-x:0"}},
+    )
+    assert created.status_code == 201, created.text
+    session_id = created.json()["id"]
+    # A label copied into a new session is dropped.
+    assert RUNNER_STOP_PENDING_LABEL_KEY not in created.json()["labels"]
+    for value in ("runner-x:0", ""):
+        updated = await client.patch(
+            f"/v1/sessions/{session_id}", json={"labels": {RUNNER_STOP_PENDING_LABEL_KEY: value}}
+        )
+        assert updated.status_code == 400, updated.text
+    labels = (await client.get(f"/v1/sessions/{session_id}")).json()["labels"]
+    assert RUNNER_STOP_PENDING_LABEL_KEY not in labels
 
 
 async def test_stopped_host_session_writes_no_label_and_host_stays_online(

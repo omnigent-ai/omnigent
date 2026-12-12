@@ -275,6 +275,10 @@ SCHEDULED_TASK_LAUNCH_LABEL_KEY = "omnigent.scheduled_task_launch"
 # reconnect so the Inbox can ask the user to resume a turn that never did.
 RUN_INTERRUPTED_AT_LABEL_KEY = "omnigent.run_interrupted_at"
 
+# Server-owned: the runner a Stop couldn't reach because its host was offline.
+# The runner is stopped when it reconnects, and the label is removed once its host confirms.
+RUNNER_STOP_PENDING_LABEL_KEY = "omnigent.runner_stop_pending"
+
 # Server-owned monitoring state. Readers must use stuck_tool_call_labels_are_valid;
 # labels describe a stuck call only while the stored session is running.
 STUCK_LABEL_KEY = "omnigent.stuck"
