@@ -279,6 +279,27 @@ def _child(config: dict, control: socket.socket) -> None:
     _builder(config, control)
 
 
+def _connect_when_listening(endpoint: Path, exit_pidfd: int) -> socket.socket:
+    """Connect once the daemon listens; a bound but not yet listening socket refuses."""
+    deadline = time.monotonic() + 30
+    while True:
+        connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        connection.settimeout(30)
+        try:
+            connection.connect(str(endpoint))
+        except (ConnectionRefusedError, FileNotFoundError):
+            connection.close()
+        except BaseException:
+            connection.close()
+            raise
+        else:
+            return connection
+        if time.monotonic() >= deadline:
+            raise TimeoutError("Build engine did not start listening on its socket")
+        if select.select([exit_pidfd], [], [], 0.05)[0]:
+            raise RuntimeError("Build engine exited during startup")
+
+
 def _supervise(config: dict, owner: socket.socket) -> None:
     root = Path(config["root"])
     owner.settimeout(30)
@@ -316,9 +337,7 @@ def _supervise(config: dict, owner: socket.socket) -> None:
         parent.send(b"admit")
         if parent.recv(16) != b"ready":
             raise RuntimeError("Build engine did not become ready")
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
-            connection.settimeout(30)
-            connection.connect(str(root / "ipc" / "buildkitd.sock"))
+        with _connect_when_listening(root / "ipc" / "buildkitd.sock", builder_pidfd) as connection:
             connection.setblocking(True)
             _call("prctl", 4, 0, 0, 0, 0)  # PR_SET_DUMPABLE
             _restrict_capabilities({5})  # CAP_KILL only, for the owned builder.

@@ -352,7 +352,7 @@ def prepare_builder(
         raise ValueError("Build engine requires an active Linux Bubblewrap sandbox")
     grants = (*policy.write_roots, *policy.write_files)
     environment = proxy_environment(egress_environment)
-    interpreter = trusted_path(Path(sys.executable), grants)
+    # Grant refusals run first so they are the reason reported; trusted_path checks ancestry.
     locations = interpreter_locations()
     for location in locations:
         refuse_write_grants(Path(location), grants)
@@ -360,6 +360,7 @@ def prepare_builder(
     _validate_trusted_hardlink_aliases(
         policy, _interpreter_files(), {Path(location) for location in locations}
     )
+    interpreter = trusted_path(Path(sys.executable), grants)
     bwrap = trusted_path(
         Path(shutil.which("bwrap", path=_SYSTEM_PATH) or "/missing-bwrap"), grants
     )

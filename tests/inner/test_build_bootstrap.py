@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import json
 import os
 import shutil
@@ -11,6 +12,8 @@ import subprocess
 import sys
 import sysconfig
 import tempfile
+import threading
+import time
 import tomllib
 from collections.abc import Iterator
 from pathlib import Path
@@ -21,6 +24,7 @@ from omnigent.inner.sandbox import SandboxPolicy
 from omnigent.sandbox import build_launch
 from omnigent.sandbox.build_bootstrap import (
     _configuration,
+    _connect_when_listening,
     builder_mapping,
     mapping_count,
     publish_endpoint,
@@ -262,7 +266,9 @@ def copied_interpreter(monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
     root = Path(tempfile.mkdtemp(prefix="builder-interpreter-", dir="/tmp"))
     try:
         executable = root / "venv" / "bin" / "python"
-        executable.parent.mkdir(parents=True)
+        # Explicit 0700 keeps the ancestry trusted under any umask, such as CI's 002.
+        (root / "venv").mkdir(mode=0o700)
+        executable.parent.mkdir(mode=0o700)
         shutil.copy2(sys.executable, executable)
         (root / "venv" / "pyvenv.cfg").write_text("home = /usr/bin\n")
         monkeypatch.setattr(sys, "executable", str(executable))
@@ -329,6 +335,53 @@ def test_preparation_refuses_runtime_inputs(
             snapshotter="native",
         )
     assert not (tmp_path / "cache").exists()
+
+
+def _pidfd_open(pid: int) -> int:
+    """Open a pidfd, calling the syscall directly where this interpreter lacks the wrapper."""
+    if hasattr(os, "pidfd_open"):
+        return os.pidfd_open(pid)
+    result = ctypes.CDLL(None, use_errno=True).syscall(434, pid, 0)  # SYS_pidfd_open
+    if result < 0:
+        raise OSError(ctypes.get_errno(), "pidfd_open failed")
+    return result
+
+
+# The socket path exists after bind() but refuses connections until listen(); startup must wait.
+@pytest.mark.parametrize("case", ["listens-late", "daemon-exits"])
+def test_supervisor_connects_once_daemon_listens(case: str, tmp_path: Path) -> None:
+    endpoint = tmp_path / "buildkitd.sock"
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    listener.bind(str(endpoint))
+    if case == "listens-late":
+        process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        timer = threading.Timer(0.3, listener.listen, args=(4,))
+        timer.start()
+        try:
+            pidfd = _pidfd_open(process.pid)
+            try:
+                connection = _connect_when_listening(endpoint, pidfd)
+                connection.close()
+            finally:
+                os.close(pidfd)
+        finally:
+            timer.join()
+            process.kill()
+            process.wait()
+            listener.close()
+    else:
+        process = subprocess.Popen([sys.executable, "-c", "pass"])
+        time.sleep(0.5)  # Exit before connecting, but leave the zombie for pidfd_open.
+        pidfd = _pidfd_open(process.pid)
+        started = time.monotonic()
+        try:
+            with pytest.raises(RuntimeError, match="exited during startup"):
+                _connect_when_listening(endpoint, pidfd)
+            assert time.monotonic() - started < 5
+        finally:
+            os.close(pidfd)
+            process.wait()
+            listener.close()
 
 
 # Refuse redirected or writable runner configuration before parsing any of its contents.
