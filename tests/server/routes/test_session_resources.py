@@ -61,7 +61,11 @@ from omnigent.stores.host_store import HostStore
 from tests._helpers.polling import poll_until_async
 from tests.budgets import budget
 from tests.debug_log_helpers import capture_debug_rows
-from tests.server.helpers import SessionStreamCollector, start_session_stream_collector
+from tests.server.helpers import (
+    SessionStreamCollector,
+    record_calling_threads,
+    start_session_stream_collector,
+)
 from tests.server.routes.test_shell_permission_gate import _StubPermissionStore
 
 
@@ -2578,6 +2582,8 @@ async def file_client(
 @pytest.mark.asyncio
 async def test_upload_and_list_session_files(
     file_client: httpx.AsyncClient,
+    file_store: Any,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """POST + GET /resources/files round-trips through server."""
     resp = await file_client.post(
@@ -2592,24 +2598,42 @@ async def test_upload_and_list_session_files(
     assert body["name"] == "report.txt"
     file_id = body["id"]
 
-    list_resp = await file_client.get(
-        "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/files",
-    )
+    with monkeypatch.context() as mp:
+        calling_threads = record_calling_threads(mp, file_store, "list")
+        list_resp = await file_client.get(
+            "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/files",
+        )
     assert list_resp.status_code == 200
     ids = [f["id"] for f in list_resp.json()["data"]]
     assert file_id in ids
+    assert calling_threads
+    assert threading.get_ident() not in calling_threads
 
 
 @pytest.mark.asyncio
 async def test_get_session_file_validates_ownership(
     file_client: httpx.AsyncClient,
+    file_store: Any,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """GET /resources/files/{id} 404s for wrong session."""
+    """GET /resources/files/{id} returns metadata for the owner and 404s for another session."""
     upload = await file_client.post(
         "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/files",
         files={"file": ("owned.txt", b"data", "text/plain")},
     )
     file_id = upload.json()["id"]
+
+    with monkeypatch.context() as mp:
+        calling_threads = record_calling_threads(mp, file_store, "get")
+        owner_resp = await file_client.get(
+            f"/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/files/{file_id}",
+        )
+    assert owner_resp.status_code == 200, owner_resp.text
+    owner_body = owner_resp.json()
+    assert owner_body["id"] == file_id
+    assert owner_body["name"] == "owned.txt"
+    assert calling_threads
+    assert threading.get_ident() not in calling_threads
 
     resp = await file_client.get(
         f"/v1/sessions/5d29bee4350489d66feafecfebd94a97/resources/files/{file_id}",
@@ -2796,17 +2820,29 @@ def test_ancestor_session_ids_stops_on_parent_cycle(
 async def test_copy_files_from_direct_parent(
     file_client: httpx.AsyncClient,
     file_store: Any,
+    artifact_store: _InMemoryArtifactStore,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A child copies one parent-owned file into its own namespace."""
     parent_file = await _upload_file(
         file_client, "b460374fc8e697b296708f52dc9d8179", "doc.txt", b"parent bytes"
     )
 
-    resp = await file_client.post(
-        "/v1/sessions/405bfe154d5c0e795a2b87021bc897bf/resources/files:copy",
-        json={"source_session_id": "b460374fc8e697b296708f52dc9d8179", "file_ids": [parent_file]},
-    )
+    with monkeypatch.context() as mp:
+        file_store_threads = record_calling_threads(mp, file_store, "get", "create")
+        artifact_store_threads = record_calling_threads(mp, artifact_store, "exists", "get", "put")
+        resp = await file_client.post(
+            "/v1/sessions/405bfe154d5c0e795a2b87021bc897bf/resources/files:copy",
+            json={
+                "source_session_id": "b460374fc8e697b296708f52dc9d8179",
+                "file_ids": [parent_file],
+            },
+        )
     assert resp.status_code == 200, resp.text
+    loop_thread = threading.get_ident()
+    for calling_threads in (file_store_threads, artifact_store_threads):
+        assert calling_threads
+        assert loop_thread not in calling_threads
     body = resp.json()
     assert body["object"] == "session.files.copied"
     assert body["session_id"] == "405bfe154d5c0e795a2b87021bc897bf"
@@ -3271,6 +3307,91 @@ async def test_copy_files_midbatch_write_failure_persists_no_resource_events(
     # No phantom resource event persisted for the rolled-back first file.
     events = [i for i in file_conv_store.appended_items if i.type == "resource_event"]
     assert events == [], f"rolled-back copy must persist no resource events, got {events}"
+
+
+@pytest.mark.asyncio
+async def test_copy_files_cancelled_mid_write_still_publishes_and_persists_events(
+    file_client: httpx.AsyncClient,
+    file_store: Any,
+    artifact_store: _InMemoryArtifactStore,
+    file_conv_store: _ConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A copy cancelled mid-write still finishes its blobs and emits/persists resource events."""
+    from omnigent.entities.conversation import ResourceEventData
+    from omnigent.runtime import session_stream
+
+    parent_id = "b460374fc8e697b296708f52dc9d8179"
+    child_id = "405bfe154d5c0e795a2b87021bc897bf"
+    f1 = await _upload_file(file_client, parent_id, "a.txt", b"aa")
+    f2 = await _upload_file(file_client, parent_id, "b.txt", b"bb")
+    file_conv_store.appended_items.clear()
+
+    writing, release = threading.Event(), threading.Event()
+    published: list[dict[str, Any]] = []
+    real_publish = session_stream.publish
+
+    def recording_publish(session: str, payload: dict[str, Any]) -> None:
+        if session == child_id:
+            published.append(payload)
+        real_publish(session, payload)
+
+    monkeypatch.setattr(session_stream, "publish", recording_publish)
+
+    real_put = artifact_store.put
+    blocked_once = False
+
+    def blocked_put(key: str, data: bytes) -> None:
+        nonlocal blocked_once
+        if not blocked_once:
+            blocked_once = True
+            writing.set()
+            assert release.wait(10), "test never released the destination blob write"
+        real_put(key, data)
+
+    monkeypatch.setattr(artifact_store, "put", blocked_put)
+
+    try:
+        copy_task = asyncio.create_task(
+            file_client.post(
+                f"/v1/sessions/{child_id}/resources/files:copy",
+                json={"source_session_id": parent_id, "file_ids": [f1, f2]},
+            )
+        )
+        assert await asyncio.to_thread(writing.wait, 10)
+        copy_task.cancel()
+        await asyncio.sleep(0.05)
+        # Joined cancellation waits for the copy and its event publication.
+        assert not copy_task.done()
+    finally:
+        release.set()
+
+    with pytest.raises(asyncio.CancelledError):
+        await copy_task
+
+    copied = file_store.list(session_id=child_id).data
+    assert {f.filename for f in copied} == {"a.txt", "b.txt"}
+    copied_ids = {f.id for f in copied}
+    for file_id in copied_ids:
+        assert artifact_store.exists(file_id)
+
+    published_ids = {
+        event["resource"]["id"]
+        for event in published
+        if event.get("type") == "session.resource.created"
+    }
+    assert published_ids == copied_ids
+
+    persisted_events = [
+        item.data
+        for item in file_conv_store.appended_items
+        if item.type == "resource_event" and isinstance(item.data, ResourceEventData)
+    ]
+    assert {
+        event.resource_id
+        for event in persisted_events
+        if event.event_type == "session.resource.created"
+    } == copied_ids
 
 
 @pytest.mark.asyncio

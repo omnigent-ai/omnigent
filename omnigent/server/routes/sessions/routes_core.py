@@ -5252,9 +5252,7 @@ def register_core_routes(
                 # resolve the spec and cache it before the first turn.
                 # This is the design doc's "Server POST /v1/sessions
                 # (to runner)" step from §7 Flow: session creation.
-                conv = conversation_store.get_conversation(
-                    session_id,
-                )
+                conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
                 parent_initialized = False
                 if _runner_client is not None and conv is not None and conv.agent_id is not None:
                     # The versioned snapshot keeps harness_override on rebind.

@@ -11083,7 +11083,7 @@ async def _persist_policy_deny_sentinel(
     import uuid
 
     sentinel = deny_sentinel(reason)
-    agent = agent_store.get(conv.agent_id) if conv.agent_id else None
+    agent = await asyncio.to_thread(agent_store.get, conv.agent_id) if conv.agent_id else None
     agent_name = agent.name if agent is not None else conv.agent_id or "policy"
     item = NewConversationItem(
         type="message",
