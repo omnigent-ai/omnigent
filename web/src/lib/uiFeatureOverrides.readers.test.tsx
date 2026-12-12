@@ -75,7 +75,7 @@ describe("UI flag overrides where the flags are read", () => {
     const served = { workspace_sidebar_v2: true, floating_panes: true, pull_requests_v2: true };
     expect(readers(served)).toMatchObject({
       tabsSidebar: false,
-      // Floating panes are the deployment's own choice now, not the sidebar's.
+      // The server's floating_panes holds even with the sidebar overridden off.
       paneCorners: { available: true, policyFloating: true, floating: true },
       pullRequestsV2: false,
     });

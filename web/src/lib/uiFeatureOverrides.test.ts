@@ -174,7 +174,7 @@ describe("UI feature overrides", () => {
   });
 
   it("keeps sharp corners when a browser turns on Workspace sidebar v2", () => {
-    // Floating panes no longer follow the sidebar: the server's own value stands.
+    // The server's floating_panes stands whatever the sidebar override is.
     const reported = info({
       quick_pick_palette: true,
       workspace_sidebar_v2: false,

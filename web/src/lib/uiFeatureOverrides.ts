@@ -68,8 +68,7 @@ export const OVERRIDABLE_UI_FEATURES: readonly OverridableUiFeature[] = [
   {
     feature: "workspace_sidebar_v2",
     label: "Workspace sidebar v2",
-    description:
-      "Show the workspace sidebar as tabs, with sharp pane corners. Pane corners can float the panes as cards.",
+    description: "Show the workspace sidebar as tabs.",
   },
   {
     feature: "pull_requests_v2",
