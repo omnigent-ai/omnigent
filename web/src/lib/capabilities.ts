@@ -99,7 +99,8 @@ export type FeatureKey =
   | "factory"
   | "terminal_theme_colors"
   | "terminal_file_upload"
-  | "comparison_patch_diffs";
+  | "comparison_patch_diffs"
+  | "main_session";
 
 /** Deployment-wide release-feature values advertised by the server. */
 export type FeatureValues = Record<string, boolean>;

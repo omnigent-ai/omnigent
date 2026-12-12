@@ -11,6 +11,7 @@ from omnigent.db.db_models import workspace_scope
 from omnigent.db.utils import get_or_create_engine
 from omnigent.server.server_config import SESSION_TITLE_INSTRUCTIONS_MAX_CHARS
 from omnigent.stores.user_settings_store import (
+    MAIN_SESSION_ID_KEY,
     SESSION_TITLE_INSTRUCTIONS_PREFERENCE_KEY,
     UserSettingsStore,
     open_user_settings_store,
@@ -26,7 +27,12 @@ def store(db_uri: str) -> UserSettingsStore:
     return UserSettingsStore(db_uri)
 
 
-def _write_raw_value(db_uri: str, user_id: str, value: bytes) -> None:
+def _write_raw_value(
+    db_uri: str,
+    user_id: str,
+    value: bytes,
+    key: str = SESSION_TITLE_INSTRUCTIONS_PREFERENCE_KEY,
+) -> None:
     with get_or_create_engine(db_uri).begin() as connection:
         # Untyped columns skip the value codec while letting each dialect quote ``key``.
         raw_preferences = table(
@@ -40,7 +46,7 @@ def _write_raw_value(db_uri: str, user_id: str, value: bytes) -> None:
             insert(raw_preferences).values(
                 workspace_id=0,
                 user_id=user_id,
-                key=SESSION_TITLE_INSTRUCTIONS_PREFERENCE_KEY,
+                key=key,
                 value=value,
             )
         )
@@ -161,3 +167,30 @@ def test_single_user_resolver_reads_local_user(store: UserSettingsStore) -> None
     )
 
     assert resolve("conv_any") == "Local rule."
+
+
+def test_main_session_is_replaced_only_while_it_is_still_the_expected_one(
+    store: UserSettingsStore,
+) -> None:
+    assert store.read_main_session(user_id=ALICE) is None
+
+    assert store.replace_main_session("conv_first", expected=None, user_id=ALICE) is None
+    # A request that read the old value loses to the one that already moved it.
+    assert store.replace_main_session("conv_second", expected=None, user_id=ALICE) == (
+        "conv_first"
+    )
+    assert store.replace_main_session("conv_second", expected="conv_first", user_id=ALICE) is None
+    assert store.read_main_session(user_id=ALICE) == "conv_second"
+    assert store.read_main_session(user_id=BOB) is None
+
+
+@pytest.mark.parametrize("value", [b"not json", b"42", b'""'])
+def test_an_unreadable_main_session_id_reads_as_none(
+    store: UserSettingsStore, db_uri: str, value: bytes
+) -> None:
+    _write_raw_value(db_uri, ALICE, value, key=MAIN_SESSION_ID_KEY)
+
+    assert store.read_main_session(user_id=ALICE) is None
+    # It can be replaced from there.
+    assert store.replace_main_session("conv_new", expected=None, user_id=ALICE) is None
+    assert store.read_main_session(user_id=ALICE) == "conv_new"

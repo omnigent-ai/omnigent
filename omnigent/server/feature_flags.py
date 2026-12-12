@@ -69,6 +69,7 @@ class Feature(StrEnum):
     WORKSPACE_DIRECT_ACCESS = "workspace_direct_access"
     WORKSPACE_API_SERVER_ACCESS = "workspace_api_server_access"
     PROACTIVE_AGENT = "proactive_agent"
+    MAIN_SESSION = "main_session"
     USER_INBOX = "user_inbox"
     PI_CLAUDE_PLUGINS = "pi_claude_plugins"
     MEMORY = "memory"
@@ -516,6 +517,14 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         # Clients probe proactive_agent_available in GET /v1/info; the settings
         # decide whether it is enabled. It needs user_inbox to post.
         frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.MAIN_SESSION,
+        description="A Main session per user, pinned in the sidebar and created from a setup page",
+        owner="server",
+        review_by_release="0.30.0",
+        # GET /v1/info reports the deployment's gate under this name.
+        frontend_visible=True,
     ),
     FeatureDefinition(
         feature=Feature.USER_INBOX,

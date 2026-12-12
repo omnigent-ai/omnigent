@@ -378,6 +378,7 @@ import {
   type SidebarViewPreferences,
 } from "@/lib/sidebarViewPreferences";
 import { ExtensionPrimaryNavigation } from "@/extensions/ExtensionPrimaryNavigation";
+import { MainSessionNavLink } from "@/shell/MainSessionNavLink";
 import { PrimaryNavLink } from "@/shell/PrimaryNavLink";
 import { SpaceSidebarNav, useFullScreenSpaceId } from "@/spaces/ui/SpaceSidebarNav";
 import { useExtensions } from "@/extensions/ExtensionProvider";
@@ -1861,6 +1862,7 @@ function SidebarImpl({
               )}
               data-testid="sidebar-primary-nav"
             >
+              <MainSessionNavLink onNavigate={onNavClick} />
               {/* "New session" routes to the home composer ("/"), which now owns
             session creation end-to-end (host/workspace/worktree chips +
             send). Rendered as a Link so cmd/middle-click opens it in a new

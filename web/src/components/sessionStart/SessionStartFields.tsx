@@ -191,11 +191,19 @@ export interface SessionStartRequest {
   sendsTextOnOpen: boolean;
 }
 
+/** What a scope starts with before it has a choice of its own. */
+export interface SessionStartDefaults {
+  /** The agent to offer first, by name, instead of the new-session page's last one. */
+  agentName: string;
+  /** That agent's model, effort and permission settings. */
+  settings?: ForkRunConfigValue;
+}
+
 /**
  * The choices behind `SessionStartFields`, starting from the ones `scope` last used, and
  * `create`, which starts a session with them. `ready` says whether they are complete.
  */
-export function useSessionStart(scope: string) {
+export function useSessionStart(scope: string, defaults?: SessionStartDefaults) {
   const queryClient = useQueryClient();
   const info = useServerInfo();
 
@@ -306,7 +314,8 @@ export function useSessionStart(scope: string) {
     rememberedProfileId,
   );
 
-  const [lastAgentId] = useState(readLastAgentId);
+  // A scope with defaults starts from them, not from the new-session page's last agent.
+  const [lastAgentId] = useState(() => (defaults === undefined ? readLastAgentId() : null));
   // Remembered agents missing from the loaded lists are looked up by id, so a readable
   // one doesn't wait for the session list and a different agent doesn't run in its place.
   const { data: agents, pinnedAgentStatus } = useAvailableAgents({
@@ -353,13 +362,21 @@ export function useSessionStart(scope: string) {
     remembered.agent ??
     (remembered.pending || remembered.unavailable
       ? undefined
-      : (agentList.find((a) => a.name === curation.defaultAgentName) ?? agentList[0]));
+      : (agentList.find((a) => a.name === defaults?.agentName) ??
+        agentList.find((a) => a.name === curation.defaultAgentName) ??
+        agentList[0]));
   const agentUnavailable = agent === undefined && remembered.unavailable;
   const [runConfig, setRunConfig] = useState<ForkRunConfigValue>({});
   // The agent's model, effort and permission settings from this scope's last session.
+  const defaultSettings = defaults?.settings;
+  const defaultAgentName = defaults?.agentName;
   const rememberedSettings = useMemo(
-    () => (agent ? (choices.settings[agent.id] ?? {}) : {}),
-    [agent, choices],
+    () =>
+      agent
+        ? (choices.settings[agent.id] ??
+          (agent.name === defaultAgentName ? (defaultSettings ?? {}) : {}))
+        : {},
+    [agent, choices, defaultAgentName, defaultSettings],
   );
 
   // A sandbox's models come from its provider; a host lists its own.
