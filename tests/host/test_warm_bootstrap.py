@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
 import os
 import signal
@@ -287,8 +288,10 @@ def test_preparation_failure_never_starts_host(
 def test_host_waits_then_execs_existing_host_command_with_assigned_environment(
     activation_dir: Path,
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
     processes: Callable[..., subprocess.Popen[str]],
 ) -> None:
+    monkeypatch.setenv(bootstrap.HOST_STANDBY_ENV_VAR, "0")
     marker = tmp_path / "host.json"
     executable = tmp_path / "host.py"
     executable.write_text(
@@ -362,6 +365,137 @@ def test_termination_forwards_to_preparation_and_allows_restart(
 
     processes("prepare")
     _wait_for(lambda: bootstrap.status()["stage"] == "prepared")
+
+
+def _standby_host_code(marker: Path, *, preload: str, host_body: str) -> str:
+    """Return a ``host`` mode program whose standby runs a stand-in CLI.
+
+    :param marker: File the stand-in CLI writes what it was started with to.
+    :param preload: Statement the standby runs in place of the real preload.
+    :param host_body: Statement the stand-in CLI ends with, e.g. ``"raise SystemExit(7)"``.
+    """
+    return (
+        "import hashlib, json, os, pathlib, sys, types\n"
+        "from omnigent.host import warm_bootstrap as bootstrap\n"
+        "from omnigent.onboarding.sandboxes import kubernetes\n"
+        "bootstrap_pid = os.getpid()\n"
+        "def cli_main():\n"
+        f"    pathlib.Path({str(marker)!r}).write_text(json.dumps({{\n"
+        "        'argv': sys.argv,\n"
+        f"        'host_id': os.environ[{HOST_ID_ENV_VAR!r}],\n"
+        f"        'host_name': os.environ[{HOST_NAME_ENV_VAR!r}],\n"
+        f"        'digest': hashlib.sha256(os.environ[{HOST_TOKEN_ENV_VAR!r}].encode())"
+        ".hexdigest(),\n"
+        "        'child_of_bootstrap': os.getppid() == bootstrap_pid,\n"
+        "    }))\n"
+        f"    {host_body}\n"
+        "def preload():\n"
+        "    sys.modules['omnigent.cli'] = types.SimpleNamespace(main=cli_main)\n"
+        f"    {preload}\n"
+        "bootstrap._preload_host = preload\n"
+        "bootstrap._adopt_login_environment = lambda: None\n"
+        "cold = 'import pathlib, sys; pathlib.Path(sys.argv[1]).write_text(\"cold\")'\n"
+        "kubernetes._render_host_command = lambda url: "
+        f"[sys.executable, '-c', cold, {str(marker)!r}]\n"
+        "sys.exit(bootstrap.main(['host']))\n"
+    )
+
+
+def test_standby_becomes_the_assigned_host_and_its_exit_code_is_reported(
+    activation_dir: Path,
+    tmp_path: Path,
+    processes: Callable[..., subprocess.Popen[str]],
+) -> None:
+    marker = tmp_path / "host.json"
+    payload = _payload()
+    worker = processes(
+        "host",
+        code=_standby_host_code(marker, preload="pass", host_body="raise SystemExit(7)"),
+    )
+    time.sleep(0.3)
+    assert not marker.exists()
+    assert worker.poll() is None
+
+    bootstrap.activate(payload)
+    bootstrap._set_stage(activation_dir, bootstrap.Activation.parse(payload), "prepared")
+    stdout, stderr = worker.communicate(timeout=10)
+
+    assert worker.returncode == 7
+    assert stdout == stderr == ""
+    assert json.loads(marker.read_text()) == {
+        "argv": ["omnigent", "host", "--server", payload["server_url"]],
+        "host_id": payload["host_id"],
+        "host_name": payload["host_name"],
+        "digest": hashlib.sha256(_TOKEN.encode()).hexdigest(),
+        "child_of_bootstrap": True,
+    }
+
+
+def test_termination_is_forwarded_to_the_standby_host(
+    activation_dir: Path,
+    tmp_path: Path,
+    processes: Callable[..., subprocess.Popen[str]],
+) -> None:
+    marker = tmp_path / "host.json"
+    payload = _payload()
+    bootstrap.activate(payload)
+    bootstrap._set_stage(activation_dir, bootstrap.Activation.parse(payload), "prepared")
+    worker = processes(
+        "host",
+        code=_standby_host_code(marker, preload="pass", host_body="import time; time.sleep(60)"),
+    )
+    _wait_for(marker.exists)
+
+    worker.terminate()
+    worker.communicate(timeout=5)
+
+    assert worker.returncode == 128 + signal.SIGTERM
+
+
+def test_standby_that_fails_to_load_leaves_the_host_to_start_cold(
+    activation_dir: Path,
+    tmp_path: Path,
+    processes: Callable[..., subprocess.Popen[str]],
+) -> None:
+    marker = tmp_path / "host.json"
+    payload = _payload()
+    bootstrap.activate(payload)
+    bootstrap._set_stage(activation_dir, bootstrap.Activation.parse(payload), "prepared")
+    worker = processes(
+        "host",
+        code=_standby_host_code(marker, preload="raise SystemExit(3)", host_body="pass"),
+    )
+
+    worker.communicate(timeout=10)
+
+    assert worker.returncode == 0
+    assert marker.read_text() == "cold"
+
+
+def test_standby_takes_the_login_shell_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The banner stands for anything a profile script prints to stdout.
+    (tmp_path / ".bash_profile").write_text(
+        "echo Welcome\nexport OMNIGENT_TEST_LOGIN_ONLY='from profile'\n"
+    )
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("OMNIGENT_TEST_INHERITED", "kept")
+    # monkeypatch restores the variables that the call below replaces.
+    monkeypatch.setattr(os, "environ", os.environ.copy())
+
+    bootstrap._adopt_login_environment()
+
+    assert os.environ["OMNIGENT_TEST_LOGIN_ONLY"] == "from profile"
+    assert os.environ["OMNIGENT_TEST_INHERITED"] == "kept"
+    assert not any("Welcome" in name for name in os.environ)
+
+
+def test_standby_preload_names_importable_modules() -> None:
+    missing = [
+        name for name in bootstrap._HOST_PRELOAD_MODULES if importlib.util.find_spec(name) is None
+    ]
+    assert missing == []
 
 
 @pytest.mark.parametrize("mode", ["prepare", "host"])
