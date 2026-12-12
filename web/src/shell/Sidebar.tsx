@@ -5820,6 +5820,8 @@ function ConversationSection({
     : undefined;
   // Counts every loaded nested session, including those a collapsed folder doesn't list.
   const fullFamilies = headsOnly ? sessionFamilyGroups(familyConversations) : families;
+  const activeFamilyHeadId =
+    activeFamilyId === undefined ? undefined : fullFamilies.get(activeFamilyId)?.[0]?.id;
   const familyMenuCount = (row: Conversation) => {
     if (!headsOnly || !row.family) return undefined;
     const members = fullFamilies.get(row.family.id);
@@ -5967,7 +5969,9 @@ function ConversationSection({
                     conv.id === activeConversationId ||
                     conv.nested_draft_source_id === activeDraftSourceId ||
                     conv.project_draft_name !== undefined ||
-                    (activeFamilyId !== undefined && conv.family?.id === activeFamilyId)
+                    (conv.id === activeFamilyHeadId &&
+                      !conv.provisional &&
+                      conv.nested_draft_source_id === undefined)
                   }
                   inActiveGrid={gridMembers.has(conv.id)}
                   gridSelected={conv.id === grids?.selectedSessionId}

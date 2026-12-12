@@ -2,8 +2,8 @@
 // project folders. Drives the real Sidebar and its data hooks against a fetch stub.
 
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { SidebarDataProvider } from "@/hooks/useSidebarData";
@@ -11,6 +11,8 @@ import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { LEVEL_OWNER } from "@/lib/permissionsApi";
 import { writeNestedAgentsPlacement } from "@/lib/nestedAgentsPlacementPreferences";
+import { addNestedSessionDraft } from "@/lib/nestedSessionDrafts";
+import type { Session } from "@/lib/types";
 import { writeProjectFolderPageSize } from "@/lib/projectFolderPaginationPreferences";
 import { sidebarConfig, type SidebarConfig } from "@/lib/sidebarConfig";
 import { Sidebar } from "./Sidebar";
@@ -76,6 +78,16 @@ function setViewport(mobile: boolean) {
   }));
 }
 
+function CurrentLocation() {
+  const location = useLocation();
+  return (
+    <output data-testid="location">
+      {location.pathname}
+      {location.search}
+    </output>
+  );
+}
+
 async function openAt(
   sessionId: string,
   listedSessionId = sessionId,
@@ -92,6 +104,7 @@ async function openAt(
               <Routes>
                 <Route path="/c/:conversationId" element={sidebar} />
               </Routes>
+              <CurrentLocation />
             </MemoryRouter>
           </TooltipProvider>
         </SidebarDataProvider>
@@ -104,6 +117,7 @@ async function openAt(
       document.querySelector(`li[data-sidebar-session-id="${listedSessionId}"]`),
     ).not.toBeNull(),
   );
+  return queryClient;
 }
 
 function folder() {
@@ -150,7 +164,10 @@ describe("sidebar family navigation", () => {
       setViewport(mobile);
       writeNestedAgentsPlacement("title");
       writeProjectFolderPageSize(1);
-      await openAt("conv_nested_a", mobile ? "conv_nested_a" : "conv_coordinator");
+      const queryClient = await openAt(
+        "conv_nested_a",
+        mobile ? "conv_nested_a" : "conv_coordinator",
+      );
 
       expect(listedIds()).toEqual(
         mobile ? ["conv_coordinator", "conv_nested_a", "conv_nested_b"] : ["conv_coordinator"],
@@ -162,6 +179,23 @@ describe("sidebar family navigation", () => {
       const count = within(folder()).queryByTestId("session-row-family-count");
       if (mobile) expect(count).toBeNull();
       else expect(count).toHaveTextContent("+2");
+
+      act(() => {
+        addNestedSessionDraft(queryClient, "temp:parked", {
+          id: "conv_coordinator",
+          title: "conv_coordinator",
+          createdAt: 300,
+          labels: {},
+          projectId: PROJECT.id,
+          permissionLevel: LEVEL_OWNER,
+        } as Session);
+      });
+      const draft = await screen.findByRole("link", { name: "New nested agent" });
+      expect.soft(draft).not.toHaveClass("bg-[var(--sidebar-active)]");
+      fireEvent.contextMenu(draft);
+      fireEvent.click(await screen.findByRole("menuitem", { name: "Delete draft" }));
+      await waitFor(() => expect(draft).not.toBeInTheDocument());
+      expect(screen.getByTestId("location")).toHaveTextContent(/^\/c\/conv_nested_a$/);
     },
   );
 
