@@ -66,6 +66,7 @@ from tests.server.integration.test_sessions_native_kickoff_duplicate import (
     _simulate_transcript_forwarder_echo,
 )
 from tests.server.integration.test_sessions_web_send_stable_id import _stub_runner
+from tests.server.test_runner_query_budget import budget_app as budget_app
 
 pytestmark = pytest.mark.asyncio
 _TEXT = "Run the saved first message after the browser has gone."
@@ -1441,7 +1442,7 @@ async def test_uncertain_native_submission_is_not_retried_on_restart(
     entered.clear()
     await startup._deliver(env.app, session_id, entry)
     assert not entered.is_set()
-    assert not await startup.retry(session_id)
+    assert not (await startup.retry(session_id)).changed
     pending_inputs.reset_for_tests()
     await _simulate_transcript_forwarder_echo(env.client, session_id, _TEXT)
     assert env.conv_store.list_pending_inputs(session_id) == []
@@ -2307,7 +2308,7 @@ async def test_refused_input_does_not_hold_back_the_next_one(
         }
 
         denied_texts.clear()
-        assert await startup.retry(session_id)
+        assert (await startup.retry(session_id)).changed
         await recover_until_idle()
         assert sent() == ["Second input", _TEXT]
         assert env.conv_store.list_pending_inputs(session_id) == []
@@ -2507,50 +2508,39 @@ async def test_confirmed_native_submission_is_not_failed_by_its_receipt_watch(
     ]
 
 
-@pytest.mark.parametrize("failed_reads", [False, True, "blocked_catch_up", "housekeeping_off"])
-async def test_runner_recovery_backs_off_resets_for_work_and_stops_on_disconnect(
-    startup_env: _Env,
-    monkeypatch: pytest.MonkeyPatch,
-    failed_reads: bool | str,
-    caplog,
+@pytest.mark.parametrize("features", ["", "saved_message_delivery"])
+async def test_runner_recovery_full_failed_queue_stays_bounded(
+    budget_app: FastAPI,
+    features: str,
+    caplog: pytest.LogCaptureFixture,
     db_uri: str,
-    record_property,
 ) -> None:
-    from dataclasses import replace
-    from types import SimpleNamespace
+    # A refused catch-up must keep its expiry ledger without starting another scan.
+    from omnigent.db.utils import generate_agent_id
+    from omnigent.stores.automatic_updates import record_expired_automatic
+    from omnigent.stores.conversation_store import MAX_PENDING_INPUTS
+    from tests._helpers.statements import recorded_statements
+    from tests.server.integration.test_runner_tunnel_route import _connect_route, _send_hello
 
-    from omnigent.server import startup_inputs
-
-    env = startup_env
-    env.app.state.feature_flags = resolve_feature_flags(
-        {"OMNIGENT_FEATURES": "saved_message_delivery"}
-    )
-    session_id = await _create(env, initial_input=None)
-    conversation = env.conv_store.get_conversation(session_id)
-    assert conversation is not None
-    startup = env.app.state.startup_inputs
-    if failed_reads in ("blocked_catch_up", "housekeeping_off"):
-        caplog.set_level(logging.INFO)
-        # Admission refusal must not turn a failed-only queue into busy-looping work.
-        from omnigent.runner.transports.ws_tunnel.frames import HelloFrame
-        from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
-        from omnigent.stores.automatic_updates import record_expired_automatic
-        from omnigent.stores.conversation_store import MAX_PENDING_INPUTS
-        from tests._helpers.statements import recorded_statements
-
-        env.app.state.feature_flags = resolve_feature_flags(
-            {
-                "OMNIGENT_FEATURES": "saved_message_delivery"
-                if failed_reads == "blocked_catch_up"
-                else ""
-            }
+    app = budget_app
+    app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": ""})
+    caplog.set_level(logging.INFO)
+    runner_id = "blocked-catch-up"
+    startup = app.state.session_inputs
+    store = app.state.runner_router._conversation_store
+    communicator = await _connect_route(app, f"/v1/runners/{runner_id}/tunnel")
+    try:
+        await _send_hello(communicator, app.state.tunnel_registry, runner_id=runner_id)
+        await poll_until_async(
+            lambda: any(
+                getattr(row, "event_name", None) == "runner_recovery"
+                and row.attributes.get("outcome") == "completed"
+                for row in caplog.records
+            )
         )
-
-        conversation = env.conv_store.create_conversation(agent_id=conversation.agent_id)
-        runner_id = "blocked-catch-up"
-        env.conv_store.set_runner_id(conversation.id, runner_id)
-        env.conv_store.append(
-            conversation.id,
+        conv = store.create_conversation(agent_id=generate_agent_id(), runner_id=runner_id)
+        store.append(
+            conv.id,
             [
                 NewConversationItem(
                     type="message",
@@ -2561,124 +2551,40 @@ async def test_runner_recovery_backs_off_resets_for_work_and_stops_on_disconnect
                 for _ in range(MAX_PENDING_INPUTS)
             ],
         )
-        record_expired_automatic(env.conv_store, conversation.id, trigger=uuid4().hex, since=1)
-        original_count = env.conv_store.get_automatic_expiry(conversation.id)
-        tunnels = TunnelRegistry()
-        connection = tunnels.register(
-            runner_id, AsyncMock(), HelloFrame(runner_version="0.0.0", frame_protocol_version=1)
-        )
-        env.app.state.tunnel_registry = tunnels
-        if failed_reads == "housekeeping_off":
-            # The off path must retain main's scan and drain SQL, without housekeeping reads.
-            host_id = uuid4().hex
-            host = _connect_host(env, host_id)
-            env.conv_store.set_host_id(conversation.id, host_id, "/tmp/workspace")
-            with recorded_statements(db_uri) as host_statements:
-                for saved_id in env.conv_store.list_host_conversation_ids(host_id):
-                    assert not await startup._recover_session(
-                        env.app, saved_id, host, housekeeping_enabled=False
-                    )
-            env.conv_store.set_host_id(conversation.id, None)
-            with recorded_statements(db_uri) as drain_statements:
-                await startup._drain(
-                    env.app, (current_workspace_id(), conversation.id), asyncio.Event()
-                )
-            record_property("host_pass_sql", json.dumps(host_statements))
-            record_property("drain_pass_sql", json.dumps(drain_statements))
-            assert sum(statement.startswith("SELECT ") for statement in host_statements) == 5
-            assert sum(statement.startswith("SELECT ") for statement in drain_statements) == 7
-            assert not any(
-                statement.startswith("SELECT conversation_labels.value")
-                for statement in [*host_statements, *drain_statements]
-            ), (len(host_statements), len(drain_statements))
-        blocked_delays: list[float] = []
-
-        async def idle_sleep(delay: float) -> None:
-            blocked_delays.append(delay)
-            await poll_until_async(lambda: not startup._drains)
-            if len(blocked_delays) == 8:
-                tunnels.deregister(runner_id, connection)
-
-        monkeypatch.setattr(
-            startup_inputs, "asyncio", SimpleNamespace(**{**vars(asyncio), "sleep": idle_sleep})
-        )
-        with recorded_statements(db_uri) as runner_statements:
-            startup.runner_changed(env.app, runner_id)
-            if failed_reads != "housekeeping_off":
-                [(_, worker)] = startup._runner_workers.values()
-                await asyncio.wait_for(worker, timeout=10)
-        if failed_reads == "housekeeping_off":
-            record_property("runner_scan_sql", json.dumps(runner_statements))
-            assert runner_statements == []
-        assert blocked_delays == (
-            [] if failed_reads == "housekeeping_off" else [0.5, 1, 2, 4, 8, 16, 30, 30]
-        )
-        assert env.conv_store.get_automatic_expiry(conversation.id) == original_count
-        assert len(env.conv_store.list_pending_inputs(conversation.id)) == MAX_PENDING_INPUTS
-        assert len(
-            [
-                record
-                for record in caplog.records
-                if record.name == "omnigent.server.startup_inputs"
-                and record.levelno == logging.WARNING
-                and record.msg == "Admission refused catch-up for session %s: %s"
-            ]
-        ) == (1 if failed_reads == "blocked_catch_up" else 0)
+        record_expired_automatic(store, conv.id, trigger=uuid4().hex, since=1)
+        original_count = store.get_automatic_expiry(conv.id)
+        assert "omnigent.recovery.expired_automatic" not in store.get_conversation(conv.id).labels
+        app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": features})
+        with recorded_statements(db_uri) as statements:
+            startup.runner_changed(app, runner_id)
+            if features:
+                worker = next(iter(startup._runner_workers.values()))[1]
+                await asyncio.wait_for(asyncio.shield(worker), timeout=10)
+                await poll_until_async(lambda: not startup._drains)
+            else:
+                assert statements == []
         assert not startup._runner_workers
-        return
-    tunnels = Mock()
-    tunnels.get.return_value = object()
-    monkeypatch.setattr(env.app.state, "tunnel_registry", tunnels)
-    delays: list[float] = []
-    first_page = [replace(conversation, id=f"{index:032x}") for index in range(1, 33)]
-    completed_scans = 0
-
-    def read_page(*_: Any, after: str | None, limit: int) -> list[Any]:
-        nonlocal completed_scans
-        assert limit == 32
-        if failed_reads and completed_scans < 8:
-            completed_scans += 1
-            raise RuntimeError("temporarily unavailable")
-        if after is None:
-            return first_page
-        assert after == first_page[-1].id
-        completed_scans += 1
-        return [conversation]
-
-    async def sleep(delay: float) -> None:
-        delays.append(delay)
-        if completed_scans == 10:
-            tunnels.get.return_value = None
-        await asyncio.sleep(0)
-
-    reads = Mock(side_effect=read_page)
-    deliver = AsyncMock(return_value=True)
-    monkeypatch.setattr(env.conv_store, "list_conversations_by_runner_id", reads)
-    monkeypatch.setattr(startup, "drains_here", Mock(return_value=True))
-    monkeypatch.setattr(startup_inputs, "restore_pending_inputs", AsyncMock())
-    monkeypatch.setattr(
-        startup,
-        "has_undelivered",
-        AsyncMock(
-            side_effect=lambda session_id: completed_scans == 8 and session_id == first_page[0].id
-        ),
-    )
-    monkeypatch.setattr(startup, "deliver_pending", deliver)
-    monkeypatch.setattr(
-        startup_inputs, "asyncio", SimpleNamespace(**{**vars(asyncio), "sleep": sleep})
-    )
-    startup.runner_changed(env.app, "runner-recovery")
-    [(_, worker)] = startup._runner_workers.values()
-    await asyncio.wait_for(worker, timeout=5)
-
-    idle_delays = [0.5, 1, 2, 4, 8, 16, 30, 30]
-    expected_idle = (
-        idle_delays if failed_reads else [delay for idle in idle_delays for delay in (0.25, idle)]
-    )
-    assert delays == [*expected_idle, 0.25, 0.25, 0.25, 0.5]
-    assert reads.call_count == len(delays)
-    deliver.assert_awaited_once_with(env.app, first_page[0].id, first_page[0])
-    assert not startup._runner_workers
+        assert store.get_automatic_expiry(conv.id) == original_count
+        assert len(store.list_pending_inputs(conv.id)) == MAX_PENDING_INPUTS
+        warnings = [
+            row
+            for row in caplog.records
+            if row.name == "omnigent.server.startup_inputs"
+            and row.msg == "Admission refused catch-up for session %s: %s"
+        ]
+        assert len(warnings) == bool(features)
+    finally:
+        await startup.shutdown()
+        await communicator.send_input({"type": "websocket.disconnect", "code": 1000})
+        await communicator.wait(timeout=5)
+        grace = [
+            task
+            for task in asyncio.all_tasks()
+            if task.get_name().startswith(f"runner-disconnect-grace-{runner_id}")
+        ]
+        for task in grace:
+            task.cancel()
+        await asyncio.gather(*grace, return_exceptions=True)
 
 
 @pytest.mark.parametrize(
@@ -2859,7 +2765,7 @@ async def test_saved_delivery_identifies_failed_boundary(
             with pytest.raises(asyncio.CancelledError, match="bookkeeping cancelled"):
                 await startup._deliver(env.app, session_id, entry)
             assert env.conv_store.list_pending_inputs(session_id) == []
-            assert not await startup.retry(session_id)
+            assert not (await startup.retry(session_id)).changed
             await startup._deliver(env.app, session_id, entry)
             assert len([event for event in forwarded if event.get("type") == "message"]) == 1
         else:

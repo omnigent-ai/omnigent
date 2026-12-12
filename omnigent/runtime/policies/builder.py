@@ -52,6 +52,7 @@ from omnigent.spec.types import (
     LabelDef,
     LLMConfig,
     Phase,
+    PhaseSelector,
     PolicySpec,
 )
 from omnigent.stores.conversation_store import (
@@ -87,7 +88,8 @@ _SUBAGENT_COST_POLICY_PATH = "omnigent.policies.builtins.cost.subagent_cost_budg
 # policies without user approval.
 _ASK_ON_ADD_POLICY_SPEC = FunctionPolicySpec(
     name="__ask_on_add_policy",
-    on=None,
+    # Its callable allows every event but a tool call.
+    on=[PhaseSelector(Phase.TOOL_CALL)],
     function=FunctionRef(
         path="omnigent.policies.builtins.safety.ask_on_add_policy",
         arguments=None,
@@ -99,7 +101,8 @@ _ASK_ON_ADD_POLICY_SPEC = FunctionPolicySpec(
 # Listing and deleting tasks stay ungated.
 _ASK_ON_SCHEDULED_TASK_CHANGE_SPEC = FunctionPolicySpec(
     name="__ask_on_scheduled_task_change",
-    on=None,
+    # Its callable allows every event but a tool call.
+    on=[PhaseSelector(Phase.TOOL_CALL)],
     function=FunctionRef(
         path="omnigent.policies.builtins.safety.ask_on_scheduled_task_change",
         arguments=None,
@@ -110,7 +113,8 @@ _ASK_ON_SCHEDULED_TASK_CHANGE_SPEC = FunctionPolicySpec(
 # are refused, and most valid ones run without the review.
 _CHECK_SCHEDULED_TASK_CHANGE_SPEC = FunctionPolicySpec(
     name="__check_scheduled_task_change",
-    on=None,
+    # Its callable allows every event but a tool call.
+    on=[PhaseSelector(Phase.TOOL_CALL)],
     function=FunctionRef(
         path="omnigent.policies.builtins.safety.check_scheduled_task_change",
         arguments=None,

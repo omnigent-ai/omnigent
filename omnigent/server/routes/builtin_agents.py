@@ -478,7 +478,9 @@ def create_builtin_agents_router(
         """
         user_id = _require_user(request, auth_provider)
         if scope != "user":
-            page = agent_store.list(limit=limit, after=after, before=before, order=order)
+            page = await asyncio.to_thread(
+                agent_store.list, limit=limit, after=after, before=before, order=order
+            )
             # Written at lifespan startup; absent when the app never seeded.
             suppressed: frozenset[str] = getattr(
                 request.app.state, "suppressed_agent_names", frozenset()
