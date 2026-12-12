@@ -3534,6 +3534,7 @@ def _make_managed_sandbox_start(deps: FireDeps) -> ManagedLaunchStart:
         )
 
         async def _launch() -> None:
+            existing = None
             try:
                 # A continue task's sandbox host outlives a session reset; a new
                 # sandbox generation replaces it rather than a second host row.
@@ -3571,6 +3572,7 @@ def _make_managed_sandbox_start(deps: FireDeps) -> ManagedLaunchStart:
                     conv.id,
                     f"managed sandbox failed to launch: {exc}",
                     _launch_error_code(tracker, conv.id, begun, error_codes),
+                    before=existing,
                 )
                 raise
             if begun is not None and begun.error is not None:
@@ -3580,6 +3582,7 @@ def _make_managed_sandbox_start(deps: FireDeps) -> ManagedLaunchStart:
                     conv.id,
                     f"managed sandbox launch failed: {begun.error}",
                     _launch_error_code(tracker, conv.id, begun, error_codes),
+                    before=existing,
                 )
             elif await _manager_removed(deps, task):
                 # Unlink removed the watcher before this sandbox registered; stop it here.
@@ -3614,17 +3617,39 @@ async def _manager_removed(deps: FireDeps, task: ScheduledTask) -> bool:
 
 
 async def _end_failed_first_start(
-    deps: FireDeps, task: ScheduledTask, session_id: str, error: str, error_code: str
+    deps: FireDeps,
+    task: ScheduledTask,
+    session_id: str,
+    error: str,
+    error_code: str,
+    *,
+    before: Any = None,
 ) -> None:
-    """Fail a launch's run; a marked first start tears its sandbox down before that write."""
+    """Fail a launch's run; a marked first start stops a sandbox new since *before*."""
     marked = await initializing_first_start_retry(deps.app_state, task)
-    if marked:
-        await _terminate_run_sandbox(
-            deps, continued_sandbox_host_id(task.id, task.workspace_id), session_id
-        )
+    host_id = continued_sandbox_host_id(task.id, task.workspace_id) if marked else None
+    hosts = deps.host_store
+    host = await asyncio.to_thread(hosts.get_host, host_id) if host_id and hosts else None
+    changed = host is not None and host.sandbox_id != getattr(before, "sandbox_id", None)
+    # The host id is the task's: a later attempt's sandbox under it is that attempt's to stop.
+    if changed and not await asyncio.to_thread(_another_attempt_in_flight, deps, task, session_id):
+        # Stopped only as read here: a host that registered again since is refused.
+        await _terminate_run_sandbox(deps, host_id, session_id, host=host)
     await _fail_running_run(deps, session_id, error, error_code)
     if marked:
         await _give_up_first_start(deps, task, marked=True)
+
+
+def _another_attempt_in_flight(deps: FireDeps, task: ScheduledTask, session_id: str) -> bool:
+    """Whether a newer start of *task* is running; its run exists before its sandbox does."""
+    since = int(time.time()) - STALE_RUN_MAX_AGE_SECONDS
+    runs, _cursor = deps.scheduled_task_store.list_runs(task.id, limit=20)
+    return any(
+        run.status in ("starting", "running")
+        and run.conversation_id != session_id
+        and (run.fired_at or run.scheduled_at) > since
+        for run in runs
+    )
 
 
 async def _give_up_first_start(
@@ -4432,14 +4457,15 @@ class ClaimedRunExecutor:
 
 
 async def _terminate_run_sandbox(
-    deps: FireDeps, host_id: str | None, conversation_id: str | None
+    deps: FireDeps, host_id: str | None, conversation_id: str | None, *, host: Any = None
 ) -> None:
-    """Tear down the sandbox registered under a run's host ID, if one exists."""
+    """Tear down the sandbox under a run's host ID, or only the given *host* generation."""
     from omnigent.server.managed_hosts import terminate_managed_host
 
     if host_id is None or deps.host_store is None:
         return
-    host = await asyncio.to_thread(deps.host_store.get_host, host_id)
+    if host is None:
+        host = await asyncio.to_thread(deps.host_store.get_host, host_id)
     # Only a server-managed sandbox is torn down, never a user's own host.
     if host is None or host.sandbox_provider is None:
         return

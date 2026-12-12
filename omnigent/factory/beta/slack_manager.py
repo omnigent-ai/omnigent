@@ -1544,6 +1544,16 @@ def stop_deleted_project_managers(factory: FactoryRuntime, project_id: str) -> N
             if doc.payload.get("manager_task_id"):
                 if tasks is None:
                     raise OmnigentError("Automations are unavailable", code=ErrorCode.CONFLICT)
+                snapshot = tasks.get(doc.payload["manager_task_id"])
+                # A retried pass finds the watcher already retired, its teardown already run.
+                if snapshot is not None and snapshot.state != "deleted":
+                    try:
+                        teardown_link_sandbox(
+                            factory, snapshot, doc.payload, (project_id, doc.key)
+                        )
+                    except OmnigentError:
+                        # The watcher is still retired; a failed stop is not retried.
+                        _logger.warning("Could not stop Slack link %s's sandbox", doc.key)
                 action = stop_manager(
                     tasks,
                     project_id,
@@ -1551,7 +1561,7 @@ def stop_deleted_project_managers(factory: FactoryRuntime, project_id: str) -> N
                     actor=doc.payload.get("linked_by"),
                     bounded=True,
                     permissions=factory.slack_manager_permissions,
-                    snapshot=tasks.get(doc.payload["manager_task_id"]),
+                    snapshot=snapshot,
                     target=(project_id, doc.key),
                 )
                 record(

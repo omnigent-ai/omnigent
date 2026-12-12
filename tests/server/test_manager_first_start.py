@@ -1068,3 +1068,85 @@ async def test_only_a_failed_launchs_own_notices_leave_a_session_never_started(
     )
     await _fire(app, tasks.get(task.id))
     assert (tasks.get(task.id).session_id != failed_session) is retried
+
+
+@pytest.mark.asyncio
+async def test_deleting_a_project_stops_its_sandbox_managers_sandbox(
+    make: Any,  # noqa: F811
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Retention stops the watcher's own sandbox before retiring it; the Lead's is untouched."""
+    from omnigent.errors import OmnigentError
+    from omnigent.factory.beta.slack_manager import stop_deleted_project_managers
+    from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+    from tests.server.test_factory_beta import ALICE
+
+    fake = _fake_launcher()
+    app, client, project = await _sandbox_lead(make, fake)
+    binding, watcher = await _started_watcher(app, client, project, fake, monkeypatch)
+    sandbox = _sandbox_id_under(app, watcher)
+    assert sandbox is not None
+    tasks = app.state.scheduled_task_store
+    for run in tasks.list_runs(watcher.id)[0]:
+        if run.status in ("starting", "running"):
+            tasks.update_run(run.id, status="succeeded", finished_at=int(time.time()))
+    assert SqlAlchemyProjectStore(db_uri).delete(project, user_id=ALICE)
+    # Retention runs the bounded cleanup on a worker thread, again until it completes.
+    for _ in range(5):
+        try:
+            await asyncio.to_thread(stop_deleted_project_managers, app.state.factory, project)
+            break
+        except OmnigentError as pending:
+            assert "pending" in pending.message
+    else:
+        raise AssertionError("the deleted project's cleanup never completed")
+    assert sandbox in fake.terminated and "sb-lead" not in fake.terminated
+    assert app.state.scheduled_task_store.get(watcher.id) is None
+    session = app.state.factory.conversation_store.get_conversation(watcher.session_id)
+    assert session is None or session.host_id is None
+    assert _binding_payload(app, project, binding["id"])["manager_task_id"] == watcher.id
+
+
+@pytest.mark.asyncio
+async def test_a_failed_attempts_late_cleanup_leaves_the_retrys_sandbox_running(
+    make: Any,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A fails before creating a sandbox, B registers under the same host, then A cleans up."""
+    from omnigent.server.routes import sessions
+    from omnigent.server.scheduled import fire as fire_module
+
+    fake = _fake_launcher()
+    app, _project, task, _binding_id = await _sandbox_first_start_watcher(make)
+    tasks = app.state.scheduled_task_store
+
+    async def fails_before_creating(**_kwargs: Any) -> None:
+        raise RuntimeError("the sandbox profile could not be loaded")
+
+    monkeypatch.setattr(sessions, "_run_managed_launch", fails_before_creating)
+    await _fire_on_sandbox(app, task, fake=fake, startup=FakeStartupInputs())
+    attempt_a = tasks.get(task.id)
+    reached, release = asyncio.Event(), asyncio.Event()
+    monkeypatch.setattr(
+        sessions, "_run_managed_launch", _Launches(app, fake, before_bind=(reached, release))
+    )
+    startup = FakeStartupInputs()
+    await _poll_sandbox(app, attempt_a, fake=fake, startup=startup)
+    await asyncio.wait_for(reached.wait(), 30)
+    attempt_b = tasks.get(task.id)
+    assert attempt_b.session_id != attempt_a.session_id
+    # A's delayed cleanup lands now, after B registered and before B binds.
+    deps = _deps_for_app(app, fake=fake, startup=startup)
+    await fire_module._end_failed_first_start(
+        deps, attempt_a, attempt_a.session_id, "late cleanup", "launch_failed"
+    )
+    release.set()
+    await _drain_managed_launches()
+    sandbox_b = _sandbox_id_under(app, attempt_b)
+    assert sandbox_b is not None and sandbox_b not in fake.terminated
+    bound = app.state.factory.conversation_store.get_conversation(attempt_b.session_id)
+    assert bound.host_id is not None
+    runs = [run for run in tasks.list_runs(task.id)[0] if run.conversation_id == bound.id]
+    assert runs and all(run.status != "failed" for run in runs)
+    assert [item["session_id"] for item in startup.enqueued] == [attempt_b.session_id]
