@@ -1858,6 +1858,87 @@ describe("omnigent SDK runtime", () => {
       expect(await outcome).toBe("DEADLINE_EXCEEDED");
       expect(requestsWithMethod(hostPort, "data.v1.replace")).toHaveLength(0);
     });
+    it("keeps a newer record a read returned before a delayed create answer", async () => {
+      await pushEvent({ event: "space.push", live: true });
+      client.data.collection("cards").watch((snapshot) => snapshots.push(snapshot));
+      answerEveryList([]);
+      await vi.advanceTimersByTimeAsync(0);
+
+      void client.data
+        .collection("cards")
+        .create({ title: "mine" }, { id: "a" })
+        .catch(() => undefined);
+      await pushEvent({
+        event: "space.changes",
+        changed: ["cards"],
+        resync: false,
+        entries: { cards: [{ id: "a", version: "2", deleted: false }] },
+      });
+      const read = listsOf("cards").at(-1);
+      respond(hostPort, {
+        id: read?.id,
+        ok: true,
+        result: { items: [{ id: "a", value: { title: "peer" }, version: "2" }], nextCursor: null },
+      });
+      await vi.advanceTimersByTimeAsync(0);
+
+      // The create's answer, which predates that read's record, arrives last and must not regress it.
+      answerLast("data.v1.create", {
+        ok: true,
+        result: { id: "a", version: "1", value: { title: "mine" } },
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(snapshots.at(-1)?.items.map((item) => [item.id, item.version])).toEqual([["a", "2"]]);
+    });
+
+    it("sends an edit to a settled record at once, even while a create with the same ID is unanswered", async () => {
+      await pushEvent({ event: "space.push", live: true });
+      client.data.collection("cards").watch((snapshot) => snapshots.push(snapshot));
+      answerEveryList([{ id: "a", value: { title: "A" }, version: "1" }]);
+      await vi.advanceTimersByTimeAsync(0);
+
+      void client.data
+        .collection("cards")
+        .create({ title: "dup" }, { id: "a" })
+        .catch(() => undefined);
+      const edited = client.data
+        .collection("cards")
+        .replace("a", { title: "B" }, { ifVersion: "1" });
+      const outcome = edited.then(
+        () => "ok",
+        (error: { code?: string }) => error.code,
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      expect(lastRequest("data.v1.replace").params).toMatchObject({ id: "a", ifVersion: "1" });
+      expect(snapshots.at(-1)?.items.map((item) => item.value)).toEqual([{ title: "B" }]);
+      answerLast("data.v1.replace", {
+        ok: true,
+        result: { id: "a", version: "2", value: { title: "B" } },
+      });
+      expect(await outcome).toBe("ok");
+    });
+
+    it("rejects an edit waiting for a pending create at the default deadline when the caller sets none", async () => {
+      await pushEvent({ event: "space.push", live: true });
+      client.data.collection("cards").watch((snapshot) => snapshots.push(snapshot));
+      answerEveryList([]);
+      await vi.advanceTimersByTimeAsync(0);
+
+      void client.data
+        .collection("cards")
+        .create({ title: "New" }, { timeoutMs: 60_000 })
+        .catch(() => undefined);
+      const pendingId = snapshots.at(-1)?.pending?.[0]?.id ?? "";
+      const edited = client.data
+        .collection("cards")
+        .replace(pendingId, { title: "Edited" }, { ifVersion: "ignored" });
+      const outcome = edited.then(
+        () => "ok",
+        (error: { code?: string }) => error.code,
+      );
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(await outcome).toBe("DEADLINE_EXCEEDED");
+    });
   });
 
   describe("watch", () => {

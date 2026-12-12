@@ -950,10 +950,11 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
       });
     }
     if (write.kind === 'create') {
-      // The server lists records oldest first, so a new record goes last.
-      return items.filter(function (item) {
-        return item.id !== write.item.id;
-      }).concat([write.item]);
+      // A record already held is at least as new as this answer, so it stays; otherwise the new record goes last.
+      if (items.some(function (item) { return item.id === write.item.id; })) {
+        return items;
+      }
+      return items.concat([write.item]);
     }
     // A settled replace is the server's record. A pending one keeps the record's version and metadata.
     return items.map(function (item) {
@@ -968,7 +969,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
   function awaitCreate(creating, options, operationId) {
     return new Promise(function (resolve, reject) {
       var signal = options && options.signal;
-      var deadline = options && options.timeoutMs !== undefined ? clamp(options.timeoutMs, LIMITS.defaultDeadlineMs, LIMITS.minDeadlineMs, LIMITS.maxDeadlineMs) : null;
+      var deadline = clamp(options && options.timeoutMs, LIMITS.defaultDeadlineMs, LIMITS.minDeadlineMs, LIMITS.maxDeadlineMs);
       var startedAt = Date.now();
       var timer = null;
       function finish(settle, value) {
@@ -984,13 +985,13 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
         return;
       }
       if (signal) signal.addEventListener('abort', onAbort);
-      if (deadline !== null) {
+      {
         timer = setTimeout(function () {
           finish(reject, new OmnigentError('DEADLINE_EXCEEDED', 'The call did not finish within ' + deadline + ' ms.', true, operationId));
         }, deadline);
       }
       creating.done.promise.then(function (created) {
-        var left = deadline === null ? options : Object.assign({}, options, { timeoutMs: Math.max(LIMITS.minDeadlineMs, deadline - (Date.now() - startedAt)) });
+        var left = Object.assign({}, options, { timeoutMs: Math.max(LIMITS.minDeadlineMs, deadline - (Date.now() - startedAt)) });
         finish(resolve, { created: created, options: left });
       }, function (error) {
         finish(reject, error);
@@ -1168,7 +1169,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
           var operationId = operationIdFrom(options);
           var targetId = requireString(id, 'id');
           var creating = pendingCreates.get(chainKey(name, targetId));
-          if (creating !== undefined) {
+          if (creating !== undefined && !watchesOf(name).some(function (record) { return record.holds(targetId); })) {
             // The record's create is unanswered: send once it is, with the server's ID and version.
             return awaitCreate(creating, options, operationId).then(function (waited) {
               return call('data.v1.replace', {
@@ -1197,7 +1198,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
           var operationId = operationIdFrom(options);
           var targetId = requireString(id, 'id');
           var creating = pendingCreates.get(chainKey(name, targetId));
-          if (creating !== undefined) {
+          if (creating !== undefined && !watchesOf(name).some(function (record) { return record.holds(targetId); })) {
             return awaitCreate(creating, options, operationId).then(function (waited) {
               return call('data.v1.delete', {
                 collection: name,
@@ -1465,6 +1466,12 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
                 return item.id === entry.id;
               });
               return entry.deleted ? held !== undefined : held === undefined || held.version !== entry.version;
+            });
+          },
+          // Whether this watch's held page has the record.
+          holds: function (id) {
+            return baseItems.some(function (item) {
+              return item.id === id;
             });
           },
           // Push is live: periodic reads stop. A read already retrying keeps its backoff.
