@@ -96,7 +96,7 @@ dev *args: _ensure-omnidev
 dev-mobile: _ensure-omnidev
     omnidev --vite-host 0.0.0.0 --trust-lan-origins
 
-# Host and web UI from the latest main, kept current; see dev/dogfood/README.md.
+# Host from the latest main, kept current (Linux systemd); see dev/dogfood/README.md.
 [group('dev')]
 [positional-arguments]
 dogfood *args:

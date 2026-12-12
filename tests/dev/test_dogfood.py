@@ -1,9 +1,8 @@
-"""The dogfood script keeps a host and UI on the latest main without touching other checkouts."""
+"""The dogfood script keeps a host on the latest main without touching other checkouts."""
 
 import importlib.util
 import json
 import os
-import plistlib
 import shlex
 import signal
 import sys
@@ -36,7 +35,7 @@ def test_environment_overrides_saved_settings_and_defaults_apply(tmp_path: Path)
     home = tmp_path / "home"
     saved = {
         "OMNIGENT_DOGFOOD_SERVER": "https://saved.example.com",
-        "OMNIGENT_DOGFOOD_UI_PORT": "7001",
+        "OMNIGENT_DOGFOOD_KEEP": "3",
         "OMNIGENT_DOGFOOD_UV_SYNC_ARGS": "--extra all --index-url https://mirror.example.com/simple",
         "Q": "it's",
     }
@@ -49,9 +48,8 @@ def test_environment_overrides_saved_settings_and_defaults_apply(tmp_path: Path)
     )
 
     assert config.server == "https://env.example.com"
-    assert config.ui_port == 7001
+    assert config.keep == 3
     assert config.ref == "main"
-    assert config.keep == 2
     assert config.uv_sync_args == (
         "--extra",
         "all",
@@ -62,7 +60,7 @@ def test_environment_overrides_saved_settings_and_defaults_apply(tmp_path: Path)
     assert config.current == home / "current"
     assert make_config(tmp_path, OMNIGENT_DOGFOOD_KEEP="1").keep == 2
     with pytest.raises(dogfood.DogfoodError, match="numeric"):
-        make_config(tmp_path, OMNIGENT_DOGFOOD_UI_PORT="soon")
+        make_config(tmp_path, OMNIGENT_DOGFOOD_HEALTH_TIMEOUT="soon")
 
 
 def test_omnigent_commands_never_inherit_a_wrapper_or_the_calling_session(tmp_path: Path) -> None:
@@ -114,36 +112,6 @@ def test_prune_keeps_current_previous_and_newest(tmp_path: Path) -> None:
     )
 
     assert sorted(path.name for path in pruned) == ["r2", "r3"]
-
-
-def test_ui_unit_serves_the_current_release_against_the_server(tmp_path: Path) -> None:
-    config = make_config(
-        tmp_path, OMNIGENT_DOGFOOD_DATABRICKS_PROFILE="dev", OMNIGENT_DOGFOOD_UI_PORT="7002"
-    )
-
-    unit = dogfood.ui_systemd_unit(config, {"PATH": "/bin:$HOME/bin", "HOME": "/home/u"})
-
-    assert 'Environment="OMNIGENT_URL=https://omnigent.example.com"' in unit
-    assert 'Environment="OMNIGENT_DATABRICKS_PROFILE=dev"' in unit
-    # Environment= values are literal in systemd; only ExecStart arguments expand `$`.
-    assert 'Environment="PATH=/bin:$HOME/bin"' in unit
-    assert f"WorkingDirectory={config.current / 'web'}" in unit.splitlines()
-    exec_start = next(line for line in unit.splitlines() if line.startswith("ExecStart="))
-    argv = shlex.split(exec_start.removeprefix("ExecStart="))
-    assert argv[0] == str(config.current / "web/node_modules/.bin/vite")
-    assert argv[1:] == [
-        "preview",
-        "--outDir",
-        str(config.current / "web-dist"),
-        "--host",
-        "127.0.0.1",
-        "--port",
-        "7002",
-        "--strictPort",
-    ]
-    plist = plistlib.loads(dogfood.ui_launchd_plist(config, {"PATH": "/bin"}))
-    assert plist["ProgramArguments"] == argv
-    assert plist["EnvironmentVariables"]["OMNIGENT_URL"] == "https://omnigent.example.com"
 
 
 def test_detached_update_passes_only_allowlisted_names_and_never_writes_tokens(
@@ -229,7 +197,8 @@ class FakeSystem:
         self.missing_python: set[str] = set()
         self.broken: set[str] = set()
         self.returncodes: dict[str, int] = {}
-        self.launchd_loaded = 0
+        # Restarting the host can't even launch systemctl for these releases.
+        self.restart_raises: set[str] = set()
         self.commands: list[list[str]] = []
         # A controlled clock: sleeping advances it, and each command records when it ran.
         self.now = 0.0
@@ -322,15 +291,14 @@ class FakeSystem:
         elif "-m" in argv and "omnigent" in argv:
             code, out = self.omnigent(argv[argv.index("omnigent") + 1 :], dict(env or {}))
         elif argv[0] == "systemctl" and "restart" in argv and dogfood.HOST_SYSTEMD_UNIT in argv:
+            if self.running_release() in self.restart_raises:
+                raise OSError("systemctl: Exec format error")
             code = 1 if self.running_release() in self.restart_fails else 0
             if not code:
                 self.host_pid = self.service_pid = (self.host_pid or 100) + 1
                 self.host_release = self.running_release()
         elif argv[0] == "systemctl" and "--property=MainPID" in argv:
             out = f"{self.service_pid or 0}\n"
-        elif argv[0] == "launchctl" and argv[1] == "print":
-            code = 0 if self.launchd_loaded else 113
-            self.launchd_loaded = max(0, self.launchd_loaded - 1)
         return dogfood.subprocess.CompletedProcess(argv, code, out, "")
 
     def ran(self, *words: str) -> bool:
@@ -341,7 +309,6 @@ class FakeSystem:
 def system(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeSystem:
     config = make_config(
         tmp_path,
-        OMNIGENT_DOGFOOD_UI="0",
         OMNIGENT_DOGFOOD_HEALTH_TIMEOUT="0.2",
         OMNIGENT_DOGFOOD_DRAIN_TIMEOUT="0.2",
     )
@@ -425,7 +392,7 @@ def test_an_unrelated_healthy_host_does_not_hide_a_failed_update(system, tmp_pat
     [
         ("restart", "rolled back"),
         ("restart, then no interpreter", "rolled back"),
-        ("unit-dir", "rollback failed"),
+        ("launch error", "rollback failed"),
     ],
 )
 def test_any_failure_after_the_switch_rolls_both_links_back(
@@ -438,9 +405,8 @@ def test_any_failure_after_the_switch_rolls_both_links_back(
         if failure.endswith("no interpreter"):
             system.missing_python.add("b" * 12)
     else:
-        # The UI unit path can't be written: an OSError, and the rollback hits it too.
-        object.__setattr__(system.config, "ui", True)
-        dogfood.ui_service_path(environ_for(tmp_path)).mkdir(parents=True)
+        # An OSError launching systemctl, and the rollback hits it too.
+        system.restart_raises.update({"a" * 12, "b" * 12})
 
     assert update(system, tmp_path, "b") == 1
 
@@ -540,7 +506,7 @@ def test_setup_refuses_a_host_unit_it_did_not_write_and_gives_the_manual_steps(
     message = str(refused.value)
     assert "never replaces a host service it didn't write" in message
     assert "omnigent host disable" in message and "Keep a copy of" in message
-    assert shlex.join(dogfood.service_command(unit, "Linux")) in message
+    assert shlex.join(dogfood.service_command(unit)) in message
     assert system.unit.read_bytes() == unit
     assert system.commands == []
 
@@ -587,8 +553,6 @@ def test_only_the_unit_dogfood_recorded_is_its_own(system, tmp_path) -> None:
     system.unit.write_text(f'[Service]\nExecStart="{python}" "-P" "-m" "omnigent"\n')
     # Running from the dogfood home isn't enough without the record.
     assert not dogfood.existing_host(config, environ).ours
-    plist = plistlib.dumps({"ProgramArguments": [str(python), "-m", "omnigent"]})
-    assert not dogfood.classify_host_service(Path("p"), plist, "Darwin").ours
     system.unit.write_bytes(SYSTEMD_WRAPPED)
     host = dogfood.existing_host(config, environ)
     assert not host.ours
@@ -599,24 +563,6 @@ def test_only_the_unit_dogfood_recorded_is_its_own(system, tmp_path) -> None:
     assert dogfood.existing_host(config, environ).ours
     system.unit.write_bytes(SYSTEMD_WRAPPED + b"# edited by the user\n")
     assert not dogfood.existing_host(config, environ).ours
-
-
-def test_launchd_ui_install_waits_for_the_old_job_to_unload(system, tmp_path, monkeypatch) -> None:
-    monkeypatch.setattr(dogfood.platform, "system", lambda: "Darwin")
-    monkeypatch.setattr(dogfood.Path, "home", lambda: tmp_path)
-    plist = tmp_path / "Library" / "LaunchAgents" / f"{dogfood.UI_LAUNCHD_LABEL}.plist"
-    system.launchd_loaded = 3
-
-    dogfood.install_ui(system.config, runner(), {})
-    assert plist.exists() and system.ran("launchctl", "bootstrap")
-
-    plist.unlink()
-    system.commands.clear()
-    system.launchd_loaded = 10_000
-    with pytest.raises(dogfood.DogfoodError, match="did not unload"):
-        dogfood.install_ui(system.config, runner(), {})
-    assert not plist.exists()
-    assert not system.ran("launchctl", "bootstrap")
 
 
 def test_logs_are_private_and_hide_credentials_in_urls(tmp_path) -> None:
@@ -707,19 +653,24 @@ def test_setup_rerun_drains_for_a_bounded_time_then_replaces_the_host(system, tm
     assert links(system.config) == ("b", "a")
 
 
-def test_a_stop_signal_mid_switch_puts_both_links_back(system, tmp_path, monkeypatch) -> None:
-    install(system, tmp_path, "z")
-    install(system, tmp_path, "a")
+def use_environ(monkeypatch: pytest.MonkeyPatch, system: FakeSystem, tmp_path: Path, **extra: str):
+    """Point `main` at the fixture's home and fake services through the real environment."""
     monkeypatch.delenv("OMNIGENT_REQUIRE_WRAPPER", raising=False)
     for name, value in {
         **environ_for(tmp_path),
         "OMNIGENT_DOGFOOD_HOME": str(system.config.home),
         "OMNIGENT_DOGFOOD_SERVER": system.config.server,
-        "OMNIGENT_DOGFOOD_UI": "0",
         "OMNIGENT_DOGFOOD_HEALTH_TIMEOUT": "0.2",
-        "OMNIGENT_DOGFOOD_LOG": str(tmp_path / "setup.log"),
+        "OMNIGENT_DOGFOOD_LOG": str(tmp_path / "run.log"),
+        **extra,
     }.items():
         monkeypatch.setenv(name, value)
+
+
+def test_a_stop_signal_mid_switch_puts_both_links_back(system, tmp_path, monkeypatch) -> None:
+    install(system, tmp_path, "z")
+    install(system, tmp_path, "a")
+    use_environ(monkeypatch, system, tmp_path)
     system.latest = "b" * 40
     system.on_enable = lambda: os.kill(os.getpid(), signal.SIGTERM)
     handler = signal.getsignal(signal.SIGTERM)
@@ -766,7 +717,7 @@ def test_a_shadow_checkout_on_pythonpath_never_stands_in_for_the_release(
 
     for env in (
         dogfood.host_enable_environment(system.config, caller),
-        dogfood.build_environment(system.config, caller),
+        dogfood.build_environment(caller),
         dogfood.detach_environment(system.config, caller),
     ):
         assert not {"PYTHONPATH", "PYTHONHOME"} & set(env)
@@ -782,3 +733,42 @@ def test_a_shadow_checkout_on_pythonpath_never_stands_in_for_the_release(
         origin, errors = process.communicate()
     assert process.returncode == 0, errors
     assert not origin.startswith(str(shadow))
+
+
+@pytest.mark.parametrize("case", ["macOS", "no systemd-run"])
+def test_every_host_command_refuses_where_dogfood_cannot_run(
+    system, tmp_path, monkeypatch, capsys, case
+) -> None:
+    use_environ(monkeypatch, system, tmp_path)
+    if case == "macOS":
+        monkeypatch.setattr(dogfood.platform, "system", lambda: "Darwin")
+        alternative = "omnigent host enable"
+    else:
+        monkeypatch.setattr(
+            dogfood.shutil, "which", lambda name: None if name == "systemd-run" else name
+        )
+        alternative = "systemd-run"
+
+    for command in (["setup"], ["update"], ["rollback"], ["update", "--foreground"]):
+        assert dogfood.main(command) == 1
+        message = capsys.readouterr().err
+        assert "Linux with systemd user services" in message and alternative in message
+
+    assert system.commands == []
+    assert not system.config.home.exists()
+
+
+def test_a_server_other_than_the_saved_one_is_refused(system, tmp_path, monkeypatch, capsys):
+    dogfood.write_env_file(
+        system.config.home / "config.env", {"OMNIGENT_DOGFOOD_SERVER": system.config.server}
+    )
+    use_environ(monkeypatch, system, tmp_path, OMNIGENT_DOGFOOD_SERVER="https://other.example.com")
+
+    for command in (["setup"], ["update"], ["rollback"]):
+        assert dogfood.main(command) == 1
+        message = capsys.readouterr().err
+        assert f"set up for {system.config.server}" in message and "Removing it" in message
+
+    assert system.commands == []
+    saved = dogfood.read_env_file(system.config.home / "config.env")
+    assert saved["OMNIGENT_DOGFOOD_SERVER"] == system.config.server

@@ -1,6 +1,7 @@
 # Dogfood environment
 
-Run your Omnigent host and the web UI from the latest `main`, and keep them current.
+Run your Omnigent host from the latest `main`, and keep it current. Linux with
+systemd user services only, for now (see [Not covered yet](#not-covered-yet)).
 
 `dev/dogfood/dogfood.py` (also `just dogfood …`) uses only the Python standard library.
 It keeps its own clone and builds under `~/.omnigent/dogfood`, so your working
@@ -10,8 +11,8 @@ code under a running host.
 ```
 ~/.omnigent/dogfood/
   repo/                 dedicated clone of OMNIGENT_DOGFOOD_REMOTE
-  releases/<sha12>/     one worktree per commit, with its own .venv and web-dist/
-  current -> releases/… what the host and UI services run
+  releases/<sha12>/     one worktree per commit, with its own .venv
+  current -> releases/… what the host service runs
   previous -> releases/… the rollback target
   config.env            settings saved by setup; the environment overrides them
   state.json            current release, the host unit setup wrote, last update
@@ -19,14 +20,21 @@ code under a running host.
   bin/dogfood.py        the copy detached updates run from
 ```
 
-## Services
+## The host and the web UI
 
-- **Host**: the stock per-user service from `omnigent host enable` (systemd
-  `omnigent-host.service` or launchd `ai.omnigent.host`). It runs
-  `~/.omnigent/dogfood/current/.venv/bin/python -m omnigent.host.service_entry`.
-- **Web UI**: `omnigent-dogfood-ui.service` (launchd `ai.omnigent.dogfood-ui`)
-  runs `vite preview` on the current release's production build. This is the same
-  build and proxy `just dev ui --prod --server <url>` uses.
+The host is the stock per-user service from `omnigent host enable`, systemd's
+`omnigent-host.service`. It runs
+`~/.omnigent/dogfood/current/.venv/bin/python -m omnigent.host.service_entry`.
+
+dogfood doesn't run the web UI as a service. To use the current release's UI,
+run its production build against your server from `current`:
+
+```
+cd ~/.omnigent/dogfood/current && just dev ui --prod --server <url>
+```
+
+It installs the web dependencies when they're missing. `current` moves on each
+update, so restart it after one.
 
 There is one host service per user. Setup never replaces a host service or a
 running host it didn't start: it stops and prints the manual steps (see
@@ -46,7 +54,7 @@ or writes it to the unit.
 
 | Command | What it does |
 |---|---|
-| `setup` | Clone, build the latest commit, then install and start the host and UI. Runs in the foreground. |
+| `setup` | Clone, build the latest commit, then install and start the host. Runs in the foreground. |
 | `update [--force]` | Move to the latest commit (detached; returns at once). `--force` re-activates the latest release even if it is current. |
 | `rollback` | Go back to the previous release (detached). |
 | `status` | Releases, service states, last update and rollback. |
@@ -67,8 +75,8 @@ Updates and rollbacks don't rewrite the unit: its ExecStart goes through `curren
 so they only restart it, and the environment setup installed stays. Run setup again
 to change it.
 
-`update` and `rollback` start themselves in a transient `systemd-run --user` unit
-(macOS: a new session). Restarting the host can't kill them, or an agent or
+`update` and `rollback` start themselves in a transient `systemd-run --user` unit,
+outside the host's cgroup. Restarting the host can't kill them, or an agent or
 terminal on that host, and the agent's turn can end instead of holding up the
 drain. They inherit only an allowlist of variable names (paths, locale, proxies, CA
 bundles, package indexes, `OMNIGENT_DOGFOOD_*` and the Databricks profile name),
@@ -78,12 +86,12 @@ messages and in the output of the commands it runs, which is written once each
 command finishes. Each update:
 
 1. Fetches, and stops if the commit is already current.
-2. Builds `releases/<sha>`: `uv sync`, then `pnpm install` and `vite build` for the UI.
-   It checks that the new venv imports the host entry point. A failed build leaves
+2. Builds `releases/<sha>` with `uv sync`, and checks that the new venv imports
+   the host entry point. A failed build leaves
    the running release alone.
 3. Waits up to `OMNIGENT_DOGFOOD_DRAIN_TIMEOUT` for running turns to finish.
 4. Points `current` at the new release and `previous` at the old one, then
-   restarts the host and the UI.
+   restarts the host.
 5. Waits for a new host process that the server reports online for
    `OMNIGENT_DOGFOOD_SERVER`; hosts for other servers don't count. If none
    appears, or any step after switching `current` fails (file and process errors
@@ -131,7 +139,6 @@ whatever the wrapper sets up before omnigent starts. To switch:
 
 1. Keep a copy of the unit setup printed, e.g.
    `cp ~/.config/systemd/user/omnigent-host.service ~/omnigent-host.service.mine`
-   (macOS: `~/Library/LaunchAgents/ai.omnigent.host.plist`).
 2. Remove it the way you installed it, e.g. `omnigent host disable`.
 3. Run `just dogfood setup`.
 
@@ -146,39 +153,39 @@ stopped), setup refuses too. Stop it once its sessions are idle, e.g.
    running (`~/.omnigent/dogfood/current/.venv/bin/python -m omnigent host status
    --sessions --server <url>`, or the web UI). Then run
    `~/.omnigent/dogfood/current/.venv/bin/python -m omnigent host disable`.
-2. Remove the UI service. On Linux:
-   `systemctl --user disable --now omnigent-dogfood-ui.service`, then
-   `rm ~/.config/systemd/user/omnigent-dogfood-ui.service` and
-   `systemctl --user daemon-reload`. On macOS:
-   `launchctl bootout gui/$(id -u)/ai.omnigent.dogfood-ui`, then
-   `rm ~/Library/LaunchAgents/ai.omnigent.dogfood-ui.plist`.
-3. If you added `recover_interrupted_sessions` to your omnigent `config.yaml`,
+2. If you added `recover_interrupted_sessions` to your omnigent `config.yaml`,
    remove it unless you want it for your own host.
-4. Put your own host back, or run your usual `omnigent host enable`. On Linux,
-   copy your saved unit back and run
+3. Put your own host back, or run your usual `omnigent host enable`: copy your
+   saved unit back and run
    `systemctl --user daemon-reload && systemctl --user enable --now omnigent-host`.
-   On macOS, copy your saved plist back to
-   `~/Library/LaunchAgents/ai.omnigent.host.plist` and run
-   `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/ai.omnigent.host.plist`.
-5. Delete the builds: `rm -rf ~/.omnigent/dogfood`. Check the path first if you
+4. Delete the builds: `rm -rf ~/.omnigent/dogfood`. Check the path first if you
    set `OMNIGENT_DOGFOOD_HOME`.
 
 ## Settings
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `OMNIGENT_DOGFOOD_SERVER` | (required) | Server URL, e.g. `https://omnigent.example.com`. |
+| `OMNIGENT_DOGFOOD_SERVER` | (required) | Server URL, e.g. `https://omnigent.example.com`. Fixed once setup has saved it. |
 | `OMNIGENT_DOGFOOD_HOME` | `~/.omnigent/dogfood` | State root. |
 | `OMNIGENT_DOGFOOD_REMOTE` | `https://github.com/omnigent-ai/omnigent.git` | Git remote to clone. |
 | `OMNIGENT_DOGFOOD_REF` | `main` | Branch to track. |
 | `OMNIGENT_DOGFOOD_KEEP` | `2` | Releases kept on disk (at least 2). |
-| `OMNIGENT_DOGFOOD_UI` | `1` | Build and serve the web UI. |
-| `OMNIGENT_DOGFOOD_UI_HOST` / `_UI_PORT` | `127.0.0.1` / `6790` | Where the UI listens. |
-| `OMNIGENT_DOGFOOD_DATABRICKS_PROFILE` | unset | Databricks CLI profile the UI proxy mints tokens from. |
 | `OMNIGENT_DOGFOOD_UV_SYNC_ARGS` | `--frozen --extra all` | `uv sync` arguments. With a package mirror, drop `--frozen` and set `UV_INDEX_URL`. |
 | `OMNIGENT_DOGFOOD_DRAIN_TIMEOUT` | `900` | Seconds to wait for running turns before restarting. |
 | `OMNIGENT_DOGFOOD_HEALTH_TIMEOUT` | `120` | Seconds for the new host to come online before rolling back. |
 | `OMNIGENT_DOGFOOD_PASS_ENV` | unset | Extra variable names (comma-separated) a detached update inherits. |
 | `OMNIGENT_DOGFOOD_ALLOW_UNWRAPPED` | `0` | Run the host from source where `OMNIGENT_REQUIRE_WRAPPER` is set. |
 
-On Linux, run `loginctl enable-linger` so the services keep running after you log out.
+Run `loginctl enable-linger` so the host keeps running after you log out.
+
+## Not covered yet
+
+Each of these refuses with a message that names the manual way:
+
+- **macOS, or Linux without `systemd-run`.** Run your host from a checkout you keep
+  current yourself: `uv sync` there, then `omnigent host enable --server <url>`.
+- **Switching servers.** A dogfood home serves the server setup saved. To switch,
+  follow [Removing it](#removing-it), then run setup with the new
+  `OMNIGENT_DOGFOOD_SERVER`.
+- **The web UI as a service.** Run `just dev ui --prod --server <url>` from
+  `current` (see [The host and the web UI](#the-host-and-the-web-ui)).

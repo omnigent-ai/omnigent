@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Run an Omnigent host and web UI from the latest main, and keep them current.
+"""Run an Omnigent host from the latest main on Linux with systemd, and keep it current.
 
 Each commit gets its own worktree and venv under ``$OMNIGENT_DOGFOOD_HOME/releases``.
 ``current`` and ``previous`` symlinks pick the running and the rollback release.
 The host is the stock per-user service from ``omnigent host enable``; updates and
-rollbacks run detached from the host so restarting it can't kill them.
+rollbacks run in a transient systemd unit so restarting the host can't kill them.
 See ``dev/dogfood/README.md``.
 """
 
@@ -18,7 +18,6 @@ import hashlib
 import json
 import os
 import platform
-import plistlib
 import re
 import secrets
 import shlex
@@ -33,9 +32,6 @@ from pathlib import Path
 from typing import TextIO
 
 HOST_SYSTEMD_UNIT = "omnigent-host.service"
-HOST_LAUNCHD_LABEL = "ai.omnigent.host"
-UI_SYSTEMD_UNIT = "omnigent-dogfood-ui.service"
-UI_LAUNCHD_LABEL = "ai.omnigent.dogfood-ui"
 UPDATE_UNIT_PREFIX = "omnigent-dogfood-update"
 READY_MARKER = ".dogfood-ready"
 DEFAULT_REMOTE = "https://github.com/omnigent-ai/omnigent.git"
@@ -75,18 +71,13 @@ DETACH_ENV_NAMES = frozenset(
         "SSL_CERT_DIR",
         "REQUESTS_CA_BUNDLE",
         "CURL_CA_BUNDLE",
-        "NODE_EXTRA_CA_CERTS",
-        "NODE_OPTIONS",
         "UV_INDEX_URL",
         "UV_DEFAULT_INDEX",
         "UV_EXTRA_INDEX_URL",
         "PIP_INDEX_URL",
-        "NPM_CONFIG_REGISTRY",
-        "npm_config_registry",
     }
 )
 DETACH_ENV_PREFIXES = ("XDG_", "LC_", "OMNIGENT_DOGFOOD_")
-LAUNCHD_UNLOAD_TIMEOUT_S = 10.0
 
 
 class DogfoodError(RuntimeError):
@@ -102,10 +93,6 @@ class Config:
     remote: str
     ref: str
     keep: int
-    ui: bool
-    ui_host: str
-    ui_port: int
-    databricks_profile: str
     uv_sync_args: tuple[str, ...]
     drain_timeout: float
     health_timeout: float
@@ -136,10 +123,6 @@ class Config:
     def logs(self) -> Path:
         return self.home / "logs"
 
-    @property
-    def ui_url(self) -> str:
-        return f"http://{self.ui_host}:{self.ui_port}/"
-
 
 # name -> default; the README's Settings table describes each one.
 SETTINGS: dict[str, str] = {
@@ -148,10 +131,6 @@ SETTINGS: dict[str, str] = {
     "OMNIGENT_DOGFOOD_REMOTE": DEFAULT_REMOTE,
     "OMNIGENT_DOGFOOD_REF": "main",
     "OMNIGENT_DOGFOOD_KEEP": "2",
-    "OMNIGENT_DOGFOOD_UI": "1",
-    "OMNIGENT_DOGFOOD_UI_HOST": "127.0.0.1",
-    "OMNIGENT_DOGFOOD_UI_PORT": "6790",
-    "OMNIGENT_DOGFOOD_DATABRICKS_PROFILE": "",
     "OMNIGENT_DOGFOOD_UV_SYNC_ARGS": "--frozen --extra all",
     "OMNIGENT_DOGFOOD_DRAIN_TIMEOUT": "900",
     "OMNIGENT_DOGFOOD_HEALTH_TIMEOUT": "120",
@@ -212,7 +191,6 @@ def load_config(environ: Mapping[str, str]) -> Config:
 
     try:
         keep = int(get("OMNIGENT_DOGFOOD_KEEP"))
-        ui_port = int(get("OMNIGENT_DOGFOOD_UI_PORT"))
         drain_timeout = float(get("OMNIGENT_DOGFOOD_DRAIN_TIMEOUT"))
         health_timeout = float(get("OMNIGENT_DOGFOOD_HEALTH_TIMEOUT"))
     except ValueError as exc:
@@ -223,10 +201,6 @@ def load_config(environ: Mapping[str, str]) -> Config:
         remote=get("OMNIGENT_DOGFOOD_REMOTE"),
         ref=get("OMNIGENT_DOGFOOD_REF"),
         keep=max(2, keep),
-        ui=_truthy(get("OMNIGENT_DOGFOOD_UI")),
-        ui_host=get("OMNIGENT_DOGFOOD_UI_HOST"),
-        ui_port=ui_port,
-        databricks_profile=get("OMNIGENT_DOGFOOD_DATABRICKS_PROFILE"),
         uv_sync_args=tuple(shlex.split(get("OMNIGENT_DOGFOOD_UV_SYNC_ARGS"))),
         drain_timeout=drain_timeout,
         health_timeout=health_timeout,
@@ -293,27 +267,20 @@ class ExistingHost:
     ours: bool
 
 
-def host_service_path(environ: Mapping[str, str], system: str) -> Path:
-    if system == "Darwin":
-        return Path.home() / "Library" / "LaunchAgents" / f"{HOST_LAUNCHD_LABEL}.plist"
+def host_service_path(environ: Mapping[str, str]) -> Path:
     config_home = Path(environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
     return config_home / "systemd" / "user" / HOST_SYSTEMD_UNIT
 
 
-def service_command(content: bytes, system: str) -> tuple[str, ...]:
-    """Return the argv a host unit or plist runs."""
-    if system == "Darwin":
-        payload = plistlib.loads(content)
-        return tuple(str(part) for part in payload.get("ProgramArguments", []))
+def service_command(content: bytes) -> tuple[str, ...]:
+    """Return the argv a host unit runs."""
     for line in content.decode(errors="replace").splitlines():
         if line.startswith("ExecStart="):
             return tuple(shlex.split(line.removeprefix("ExecStart=")))
     return ()
 
 
-def classify_host_service(
-    path: Path, content: bytes, system: str, recorded: object = None
-) -> ExistingHost:
+def classify_host_service(path: Path, content: bytes, recorded: object = None) -> ExistingHost:
     """Tell a dogfood host from a user's own one: only the exact unit setup wrote is dogfood's.
 
     :param recorded: ``state.json``'s ``host_unit`` record of the unit dogfood last wrote.
@@ -323,24 +290,19 @@ def classify_host_service(
         and recorded.get("path") == str(path)
         and recorded.get("sha256") == hashlib.sha256(content).hexdigest()
     )
-    return ExistingHost(path=path, command=service_command(content, system), ours=ours)
+    return ExistingHost(path=path, command=service_command(content), ours=ours)
 
 
 def existing_host(config: Config, environ: Mapping[str, str]) -> ExistingHost | None:
-    path = host_service_path(environ, platform.system())
+    path = host_service_path(environ)
     if not path.exists():
         return None
-    return classify_host_service(
-        path,
-        path.read_bytes(),
-        platform.system(),
-        read_state(config).get("host_unit"),
-    )
+    return classify_host_service(path, path.read_bytes(), read_state(config).get("host_unit"))
 
 
 def record_host_unit(config: Config, environ: Mapping[str, str]) -> None:
     """Remember the unit `host enable` just wrote, so later runs know it is ours."""
-    path = host_service_path(environ, platform.system())
+    path = host_service_path(environ)
     if path.exists():
         digest = hashlib.sha256(path.read_bytes()).hexdigest()
         write_state(config, host_unit={"path": str(path), "sha256": digest})
@@ -498,12 +460,10 @@ def release_python(release: Path) -> Path:
     return release / ".venv" / "bin" / "python"
 
 
-def build_environment(config: Config, environ: Mapping[str, str]) -> dict[str, str]:
+def build_environment(environ: Mapping[str, str]) -> dict[str, str]:
     env = caller_environment(environ)
     for name in ("VIRTUAL_ENV", "UV_PROJECT_ENVIRONMENT", "OMNIGENT_WRAPPER_COMMAND"):
         env.pop(name, None)
-    env["OMNIGENT_URL"] = config.server
-    env.setdefault("NODE_OPTIONS", "--max-old-space-size=12000")
     return env
 
 
@@ -514,7 +474,7 @@ def remove_release(config: Config, release: Path, runner: Runner) -> None:
 
 
 def build_release(config: Config, sha: str, runner: Runner, environ: Mapping[str, str]) -> Path:
-    """Create, install, build and smoke-test the release for *sha*."""
+    """Create, install and smoke-test the release for *sha*."""
     release = release_dir(config, sha)
     if (release / READY_MARKER).exists():
         runner.say(f"release {sha[:12]} is already built")
@@ -522,7 +482,7 @@ def build_release(config: Config, sha: str, runner: Runner, environ: Mapping[str
     if release.exists():
         remove_release(config, release, runner)
     config.releases.mkdir(parents=True, exist_ok=True)
-    env = build_environment(config, environ)
+    env = build_environment(environ)
     try:
         runner.run(["git", "-C", config.repo, "worktree", "add", "--detach", release, sha])
         runner.run(["uv", "sync", *config.uv_sync_args], cwd=release, env=env)
@@ -531,24 +491,6 @@ def build_release(config: Config, sha: str, runner: Runner, environ: Mapping[str
         python = release_python(release)
         smoke = "import omnigent.cli, omnigent.host.service_entry"
         runner.run([python, "-I", "-c", smoke], cwd=release, env=env)
-        if config.ui:
-            runner.run(
-                ["pnpm", "install", "--frozen-lockfile", "--filter", "web"], cwd=release, env=env
-            )
-            runner.run(
-                [
-                    "pnpm",
-                    "--dir",
-                    "web",
-                    "exec",
-                    "vite",
-                    "build",
-                    "--outDir",
-                    release / "web-dist",
-                ],
-                cwd=release,
-                env=env,
-            )
     except DogfoodError:
         remove_release(config, release, runner)
         raise
@@ -633,10 +575,7 @@ def enable_host(config: Config, runner: Runner, environ: Mapping[str, str]) -> N
 
 
 def restart_host(runner: Runner) -> None:
-    if platform.system() == "Darwin":
-        runner.run(["launchctl", "kickstart", "-k", f"gui/{os.getuid()}/{HOST_LAUNCHD_LABEL}"])
-    else:
-        runner.run(["systemctl", "--user", "restart", HOST_SYSTEMD_UNIT])
+    runner.run(["systemctl", "--user", "restart", HOST_SYSTEMD_UNIT])
 
 
 def wait_for_health(
@@ -648,117 +587,6 @@ def wait_for_health(
             return True
         time.sleep(5)
     return False
-
-
-# --- web UI service -------------------------------------------------------------------
-
-
-def ui_command(config: Config) -> list[str]:
-    vite = config.current / "web" / "node_modules" / ".bin" / "vite"
-    return [
-        str(vite),
-        "preview",
-        "--outDir",
-        str(config.current / "web-dist"),
-        "--host",
-        config.ui_host,
-        "--port",
-        str(config.ui_port),
-        "--strictPort",
-    ]
-
-
-def ui_environment(config: Config, environ: Mapping[str, str]) -> dict[str, str]:
-    env = {"OMNIGENT_URL": config.server, "PATH": environ.get("PATH", "/usr/bin:/bin")}
-    if "HOME" in environ:
-        env["HOME"] = environ["HOME"]
-    if config.databricks_profile:
-        env["OMNIGENT_DATABRICKS_PROFILE"] = config.databricks_profile
-    return env
-
-
-def systemd_quote(value: str) -> str:
-    escaped = value.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%")
-    return f'"{escaped}"'
-
-
-def ui_systemd_unit(config: Config, environ: Mapping[str, str]) -> str:
-    env_lines = [
-        f"Environment={systemd_quote(f'{key}={value}')}"
-        for key, value in sorted(ui_environment(config, environ).items())
-    ]
-    command = ui_command(config)
-    exec_start = " ".join(
-        systemd_quote(part if index == 0 else part.replace("$", "$$"))
-        for index, part in enumerate(command)
-    )
-    return "\n".join(
-        [
-            "[Unit]",
-            "Description=Omnigent dogfood web UI",
-            "",
-            "[Service]",
-            "Type=simple",
-            # systemd takes this path verbatim: quotes would make it relative.
-            f"WorkingDirectory={str(config.current / 'web').replace('%', '%%')}",
-            *env_lines,
-            f"ExecStart={exec_start}",
-            "Restart=on-failure",
-            "RestartSec=5s",
-            "",
-            "[Install]",
-            "WantedBy=default.target",
-            "",
-        ]
-    )
-
-
-def ui_launchd_plist(config: Config, environ: Mapping[str, str]) -> bytes:
-    payload = {
-        "Label": UI_LAUNCHD_LABEL,
-        "ProgramArguments": ui_command(config),
-        "EnvironmentVariables": ui_environment(config, environ),
-        "WorkingDirectory": str(config.current / "web"),
-        "RunAtLoad": True,
-        "KeepAlive": {"SuccessfulExit": False},
-        "StandardOutPath": str(config.logs / "ui.log"),
-        "StandardErrorPath": str(config.logs / "ui.log"),
-    }
-    return plistlib.dumps(payload, sort_keys=True)
-
-
-def ui_service_path(environ: Mapping[str, str]) -> Path:
-    if platform.system() == "Darwin":
-        return Path.home() / "Library" / "LaunchAgents" / f"{UI_LAUNCHD_LABEL}.plist"
-    config_home = Path(environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
-    return config_home / "systemd" / "user" / UI_SYSTEMD_UNIT
-
-
-def wait_launchd_unloaded(runner: Runner, target: str) -> None:
-    """``launchctl bootout`` returns before the job is gone; wait for the unload."""
-    deadline = time.monotonic() + LAUNCHD_UNLOAD_TIMEOUT_S
-    while runner.run(["launchctl", "print", target], check=False, capture=True).returncode == 0:
-        if time.monotonic() >= deadline:
-            raise DogfoodError(f"launchd job {target} did not unload in time.")
-        time.sleep(0.2)
-
-
-def install_ui(config: Config, runner: Runner, environ: Mapping[str, str]) -> None:
-    """Write the UI service and (re)start it on the current release."""
-    path = ui_service_path(environ)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if platform.system() == "Darwin":
-        config.logs.mkdir(parents=True, exist_ok=True)
-        domain = f"gui/{os.getuid()}"
-        runner.run(["launchctl", "bootout", f"{domain}/{UI_LAUNCHD_LABEL}"], check=False)
-        wait_launchd_unloaded(runner, f"{domain}/{UI_LAUNCHD_LABEL}")
-        path.write_bytes(ui_launchd_plist(config, environ))
-        runner.run(["launchctl", "bootstrap", domain, path])
-        return
-    path.write_text(ui_systemd_unit(config, environ))
-    runner.run(["systemctl", "--user", "daemon-reload"])
-    runner.run(["systemctl", "--user", "enable", UI_SYSTEMD_UNIT])
-    runner.run(["systemctl", "--user", "restart", UI_SYSTEMD_UNIT])
 
 
 # --- flows ----------------------------------------------------------------------------
@@ -780,7 +608,7 @@ def restart_services(
     old_pid: object,
     regenerate: bool,
 ) -> bool:
-    """Restart the host and UI on ``current`` and report whether a new host came online.
+    """Restart the host on ``current`` and report whether a new host came online.
 
     Only setup regenerates the host unit. Updates and rollbacks restart it as installed:
     its ExecStart goes through ``current``, and its environment is the one setup saw.
@@ -793,8 +621,6 @@ def restart_services(
             restart_host(runner)
     else:
         restart_host(runner)
-    if config.ui:
-        install_ui(config, runner, environ)
     healthy = wait_for_health(config, runner, environ, old_pid)
     runner.say("host is online" if healthy else "host did not come online in time")
     return healthy
@@ -997,10 +823,34 @@ def check_wrapper_policy(config: Config, environ: Mapping[str, str]) -> None:
         raise DogfoodError(UNWRAPPED_EXPLANATION)
 
 
-def check_tools(config: Config) -> list[str]:
-    tools = ["git", "uv"] + (["pnpm", "node"] if config.ui else [])
-    tools.append("launchctl" if platform.system() == "Darwin" else "systemctl")
-    return [tool for tool in tools if shutil.which(tool) is None]
+def check_tools() -> list[str]:
+    return [tool for tool in ("git", "uv") if shutil.which(tool) is None]
+
+
+def check_platform() -> None:
+    """dogfood needs systemd user services, and systemd-run to update outside the host."""
+    missing = [tool for tool in ("systemctl", "systemd-run") if shutil.which(tool) is None]
+    if platform.system() == "Linux" and not missing:
+        return
+    found = f"{platform.system()}, missing {', '.join(missing)}" if missing else platform.system()
+    raise DogfoodError(
+        f"dogfood supports only Linux with systemd user services ({found} here). It runs\n"
+        "updates in a transient `systemd-run --user` unit so restarting the host can't kill\n"
+        "them. Without that, run your host yourself from a checkout you keep current, e.g.\n"
+        "`uv sync` there, then `omnigent host enable --server <url>`. macOS is a follow-up."
+    )
+
+
+def check_saved_server(config: Config) -> None:
+    """One dogfood home serves one server; switching means removing it first."""
+    saved = read_env_file(config.home / "config.env").get("OMNIGENT_DOGFOOD_SERVER", "")
+    if saved and config.server and saved.strip() != config.server:
+        raise DogfoodError(
+            f"dogfood is set up for {saved}, not {config.server}, and doesn't switch servers.\n"
+            "Follow 'Removing it' in dev/dogfood/README.md, then run setup with the new\n"
+            "OMNIGENT_DOGFOOD_SERVER. Or set OMNIGENT_DOGFOOD_HOME to a separate home, once the\n"
+            "other host is removed: there is one host service per user."
+        )
 
 
 def manual_replace_steps(host: ExistingHost) -> str:
@@ -1020,7 +870,7 @@ def setup_preflight(config: Config, environ: Mapping[str, str]) -> None:
     """Check everything setup needs before it changes anything."""
     if not config.server:
         raise DogfoodError("Set OMNIGENT_DOGFOOD_SERVER to your Omnigent server URL.")
-    if missing := check_tools(config):
+    if missing := check_tools():
         raise DogfoodError(f"Missing tools on PATH: {', '.join(missing)}")
     host = existing_host(config, environ)
     if host is not None and not host.ours:
@@ -1029,11 +879,6 @@ def setup_preflight(config: Config, environ: Mapping[str, str]) -> None:
 
 def service_main_pid(runner: Runner) -> int | None:
     """The host service's running main process, or ``None`` when it isn't running."""
-    if platform.system() == "Darwin":
-        target = f"gui/{os.getuid()}/{HOST_LAUNCHD_LABEL}"
-        output = runner.run(["launchctl", "print", target], check=False, capture=True).stdout
-        found = re.search(r"^\s*pid = (\d+)$", output, re.MULTILINE)
-        return int(found.group(1)) if found else None
     args = ["systemctl", "--user", "show", "--property=MainPID", "--value", HOST_SYSTEMD_UNIT]
     output = runner.run(args, check=False, capture=True).stdout.strip()
     return int(output) if output.isdigit() and int(output) > 0 else None
@@ -1074,10 +919,8 @@ def do_setup(config: Config, runner: Runner, environ: Mapping[str, str]) -> int:
             current=current.name if current else None,
             setup={"finished": now_iso(), "healthy": healthy},
         )
-    service = HOST_LAUNCHD_LABEL if platform.system() == "Darwin" else HOST_SYSTEMD_UNIT
-    print(f"Host: {service} on {sha[:12]}")
-    if config.ui:
-        print(f"Web UI: {config.ui_url}")
+    print(f"Host: {HOST_SYSTEMD_UNIT} on {sha[:12]}")
+    print(f"Web UI: run `just dev ui --prod --server {config.server}` from {config.current}")
     return 0 if healthy else 1
 
 
@@ -1130,18 +973,6 @@ def detach(config: Config, environ: Mapping[str, str], args: Sequence[str]) -> i
     run_id = f"{stamp}-{secrets.token_hex(3)}"
     log_path = config.logs / f"{args[0]}-{run_id}.log"
     env = {**detach_environment(config, environ), "OMNIGENT_DOGFOOD_LOG": str(log_path)}
-    if platform.system() == "Darwin" or shutil.which("systemd-run") is None:
-        with open_private(log_path) as log:
-            subprocess.Popen(
-                [sys.executable, str(script), *args, "--foreground"],
-                env=env,
-                stdin=subprocess.DEVNULL,
-                stdout=log,
-                stderr=subprocess.STDOUT,
-                start_new_session=True,
-            )
-        print(f"Started {args[0]} in the background. Log: {log_path}")
-        return 0
     unit = f"{UPDATE_UNIT_PREFIX}-{run_id}"
     started = subprocess.run(
         detach_command(script, unit, list(env), args),
@@ -1166,18 +997,15 @@ def do_status(config: Config) -> int:
         "server": config.server,
         "current": current.name if current else None,
         "previous": previous.name if previous else None,
-        "ui_url": config.ui_url if config.ui else None,
         "state": state,
     }
-    if platform.system() != "Darwin":
-        for unit in (HOST_SYSTEMD_UNIT, UI_SYSTEMD_UNIT):
-            active = subprocess.run(
-                ["systemctl", "--user", "is-active", unit],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            report[unit] = active.stdout.strip()
+    active = subprocess.run(
+        ["systemctl", "--user", "is-active", HOST_SYSTEMD_UNIT],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    report[HOST_SYSTEMD_UNIT] = active.stdout.strip()
     print(json.dumps(report, indent=2, sort_keys=True))
     return 0
 
@@ -1188,7 +1016,6 @@ def do_logs(config: Config, args: argparse.Namespace) -> int:
         if config.logs.exists()
         else []
     )
-    logs = [path for path in logs if path.name != "ui.log"]
     if not logs:
         print("No update logs yet.")
         return 0
@@ -1201,7 +1028,7 @@ def do_logs(config: Config, args: argparse.Namespace) -> int:
 def parser() -> argparse.ArgumentParser:
     root = argparse.ArgumentParser(prog="dogfood", description=__doc__.splitlines()[0])
     commands = root.add_subparsers(dest="command", required=True)
-    commands.add_parser("setup", help="Clone, build and start the host and UI.")
+    commands.add_parser("setup", help="Clone, build and start the host.")
     for name, text in (
         ("update", "Move to the latest commit."),
         ("rollback", "Go back to the previous release."),
@@ -1278,6 +1105,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         config = load_config(environ)
         if args.command in {"setup", "update", "rollback"}:
             check_wrapper_policy(config, environ)
+            check_platform()
+            check_saved_server(config)
         if args.command in DETACHED_COMMANDS and not args.foreground:
             if not config.server:
                 raise DogfoodError("Run setup first (OMNIGENT_DOGFOOD_SERVER is not set).")
