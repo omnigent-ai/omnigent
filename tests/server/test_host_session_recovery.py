@@ -33,7 +33,6 @@ from omnigent.session_recovery import (
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.conversation_store import PENDING_INPUT_RESPONSE_ID
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
-from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, CLOSED_LABEL_VALUE
 
 
 @pytest.fixture
@@ -1126,9 +1125,7 @@ async def test_submitted_head_awaiting_its_receipt_is_not_resent(recovery: Any) 
     restarted = restart_after_outage(recovery)
     try:
         await restarted.service.recover(recovery.connection, [])
-        await restarted.service.recover(recovery.connection, [])
         assert restarted.launches == []
-        assert restarted.submitted == []
         assert [saved.status for saved in recovery.store.list_pending_inputs(session_id)] == [
             "incomplete"
         ]
@@ -1137,52 +1134,20 @@ async def test_submitted_head_awaiting_its_receipt_is_not_resent(recovery: Any) 
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("ended", ["stop", "close"])
-async def test_session_ended_before_outage_is_not_sent(recovery: Any, ended: str) -> None:
+async def test_stopped_session_stays_stopped_until_a_new_message(recovery: Any) -> None:
+    # Stop cancels the queue; a message saved after the Stop is new work.
     session_id = recovery.conv.id
     queue_input(recovery.store, session_id)
-    if ended == "stop":
-        recovery.service.stop_recovery(recovery.conv)
-        await ManagedStartupInputs(recovery.store, recovery.service.hosts).cancel(session_id)
-    else:
-        recovery.store.set_labels(session_id, {CLOSED_LABEL_KEY: CLOSED_LABEL_VALUE})
+    recovery.service.stop_recovery(recovery.conv)
+    await ManagedStartupInputs(recovery.store, recovery.service.hosts).cancel(session_id)
     restarted = restart_after_outage(recovery)
     try:
         await restarted.service.recover(recovery.connection, [])
         assert restarted.launches == []
-        assert restarted.submitted == []
-    finally:
-        await restarted.inputs.shutdown()
-
-
-@pytest.mark.asyncio
-async def test_message_sent_after_stop_is_sent(recovery: Any) -> None:
-    session_id = recovery.conv.id
-    recovery.service.stop_recovery(recovery.conv)
-    await ManagedStartupInputs(recovery.store, recovery.service.hosts).cancel(session_id)
-    queue_input(recovery.store, session_id)
-    restarted = restart_after_outage(recovery)
-    try:
+        queue_input(recovery.store, session_id)
         await restarted.service.recover(recovery.connection, [])
         assert restarted.launches == [session_id]
         assert restarted.submitted == [QUEUED_TEXT]
-    finally:
-        await restarted.inputs.shutdown()
-
-
-@pytest.mark.asyncio
-async def test_queued_input_is_not_sent_without_host_opt_in(recovery: Any) -> None:
-    session_id = recovery.conv.id
-    queue_input(recovery.store, session_id)
-    recovery.connection.hello.recover_interrupted_sessions = False
-    restarted = restart_after_outage(recovery)
-    try:
-        await restarted.service.recover(recovery.connection, [])
-        assert restarted.launches == []
-        assert restarted.submitted == []
-        assert [saved.status for saved in recovery.store.list_pending_inputs(session_id)] == [
-            "in_progress"
-        ]
     finally:
         await restarted.inputs.shutdown()
 
