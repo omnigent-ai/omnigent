@@ -325,6 +325,21 @@ class LocalSpaceFiles(SpaceFiles):
             raise NotFound("Space directory not found") from None
         return wanted[:limit], len(wanted) > limit
 
+    def fingerprint(self, path: str) -> object | None:
+        # Names, inodes, mtimes and sizes of the direct children: an overwrite in place or by
+        # rename changes one of them.
+        target = self._resolve(path)
+        try:
+            with os.scandir(target) as entries:
+                children = [
+                    (entry.name, stat.st_ino, stat.st_mtime_ns, stat.st_size)
+                    for entry in entries
+                    for stat in (entry.stat(follow_symlinks=False),)
+                ]
+        except (FileNotFoundError, NotADirectoryError):
+            raise NotFound("Space directory not found") from None
+        return tuple(sorted(children))
+
     def mkdirs(self, path: str) -> None:
         self._resolve(path)
         if self._create_root:

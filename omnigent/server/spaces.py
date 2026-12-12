@@ -53,6 +53,7 @@ from omnigent.spaces.actions import ACTION_STATES
 from omnigent.spaces.constraints import ConstraintViolation
 from omnigent.spaces.documents import WriteOutcome
 from omnigent.spaces.frame_errors import ReportRateLimiter, frame_error_fields
+from omnigent.spaces.ownership import SingleProcessOwnership, SpaceOwnership
 from omnigent.spaces.progress import SessionStateReader
 from omnigent.spaces.service import SpaceError, SpaceService, SpaceViewer, canonical_bytes
 from omnigent.spaces.telemetry import note
@@ -66,6 +67,7 @@ from omnigent.stores.space_store import (
     NotFound,
     SpaceStore,
 )
+from omnigent.stores.space_store.cache import SpaceCache
 from omnigent.telemetry import emit as _tel_emit
 from omnigent.telemetry.anon import current_anon_user_id as _tel_current_anon_user_id
 from omnigent.telemetry.events import (
@@ -135,6 +137,11 @@ _SPACE_ERRORS = (
 def spaces_enabled(state: Any) -> bool:
     """Whether the server's ``spaces`` release feature is on."""
     return getattr(state, "feature_flags", FeatureFlags()).enabled(Feature.SPACES)
+
+
+def space_owner_cache_enabled(state: Any) -> bool:
+    """Whether the owner cache and routing keys are on. Read per request, so it turns off live."""
+    return getattr(state, "feature_flags", FeatureFlags()).enabled(Feature.SPACE_OWNER_CACHE)
 
 
 def _validation_message(error: RequestValidationError) -> tuple[str, dict]:
@@ -216,8 +223,19 @@ async def _body(request: Request, limit: int = MAX_HTTP_BODY_BYTES) -> dict:
     return value
 
 
+def _no_owner_gate(request: Request, space_id: str | None) -> SpaceCache | None:  # noqa: ARG001
+    return None
+
+
 class _SpaceRoute(APIRoute):
-    """Gates a route on the feature and answers space errors in the space shape."""
+    """Gates a route on the feature and answers space errors in the space shape.
+
+    The owner gate of a space route also runs here, so every route that names a space is
+    checked in one place. A router sets its own gate on a subclass (see
+    :func:`_space_route_class`).
+    """
+
+    _owner_gate: Callable[[Request, str | None], SpaceCache | None] = staticmethod(_no_owner_gate)
 
     def get_route_handler(self) -> Callable[[Request], Any]:
         original = super().get_route_handler()
@@ -225,11 +243,10 @@ class _SpaceRoute(APIRoute):
         async def guarded(request: Request) -> Response:
             if not spaces_enabled(request.app.state):
                 return space_failure(SpaceError("NOT_FOUND", "Not found", 404))
-            note(
-                space_caller=_caller(request),
-                space_id=request.path_params.get("app_id") or request.path_params.get("space_id"),
-            )
+            space_id = request.path_params.get("app_id") or request.path_params.get("space_id")
+            note(space_caller=_caller(request), space_id=space_id)
             try:
+                request.state.space_owner_cache = self._owner_gate(request, space_id)
                 response = await original(request)
             except _SPACE_ERRORS as exc:
                 return space_failure(exc, getattr(request.state, "space_request_id", None))
@@ -250,6 +267,15 @@ class _SpaceRoute(APIRoute):
             return response
 
         return guarded
+
+
+def _space_route_class(owner_gate: Callable[[Request, str | None], SpaceCache | None]) -> type:
+    """A route class whose space routes pass through *owner_gate*."""
+
+    class _Routed(_SpaceRoute):
+        _owner_gate = staticmethod(owner_gate)
+
+    return _Routed
 
 
 def viewer_can_read_session(
@@ -318,6 +344,7 @@ def create_spaces_router(
     conversation_store: ConversationStore,
     auth_provider: AuthProvider | None = None,
     permission_store: PermissionStore | None = None,
+    space_ownership: SpaceOwnership | None = None,
 ) -> APIRouter:
     """Build the spaces router, mounted under ``/v1``.
 
@@ -327,8 +354,33 @@ def create_spaces_router(
     :param auth_provider: Identifies the caller; ``None`` in single-user mode.
     :param permission_store: Checks which sessions the caller may read, refuses an
         agent's call from a shared session, and names grantees; ``None`` skips those.
+    :param space_ownership: Which spaces this process owns; ``None`` owns them all.
     """
-    router = APIRouter(route_class=_SpaceRoute)
+    ownership = space_ownership or SingleProcessOwnership()
+    owner_cache = SpaceCache()
+
+    def _owner_gate(request: Request, space_id: str | None) -> SpaceCache | None:
+        """The owner cache for a space request, or ``None``.
+
+        Refuses with ``wrong_replica`` when another process owns the space. Off, it does nothing.
+        """
+        if space_id is None or not space_owner_cache_enabled(request.app.state):
+            return None
+        owns = ownership.owns(space_id)
+        if owns is False:
+            owner_cache.drop_space(space_id)
+            raise SpaceError(
+                "wrong_replica",
+                "This space is served by another replica; retry with its routing key",
+                400,
+                details={"routing_key": _routing_key(space_id)},
+            )
+        return owner_cache if owns is True else None
+
+    def _routing_key(space_id: str) -> str:
+        return ownership.routing_key(current_workspace_id(), space_id)
+
+    router = APIRouter(route_class=_space_route_class(_owner_gate))
     frame_error_limiter = ReportRateLimiter(
         MAX_FRAME_ERROR_REPORTS_PER_MINUTE, 60, MAX_FRAME_ERROR_TRACKED_VIEWERS
     )
@@ -393,6 +445,7 @@ def create_spaces_router(
 
     async def run(request: Request, operation: Callable[[SpaceService], Any]) -> Any:
         user_id = require_user(request, auth_provider) or RESERVED_USER_LOCAL
+        cache: SpaceCache | None = getattr(request.state, "space_owner_cache", None)
 
         def call() -> Any:
             viewer = _viewer(user_id)
@@ -412,6 +465,7 @@ def create_spaces_router(
                 viewer,
                 _sessions(viewer.user_id),
                 _display_names,
+                cache=cache,
             )
             return operation(service)
 
@@ -580,8 +634,12 @@ def create_spaces_router(
 
     @router.get("/spaces/{app_id}")
     async def get_space(app_id: str, request: Request) -> Response:
-        """One space with the caller's ``permissions``."""
-        return _json(await run(request, lambda service: service.get(app_id)))
+        """One space with the caller's ``permissions``, and its ``routing_key`` when the
+        owner cache is on."""
+        value = await run(request, lambda service: service.get(app_id))
+        if space_owner_cache_enabled(request.app.state):
+            value = {**value, "routing_key": _routing_key(app_id)}
+        return _json(value)
 
     @router.patch("/spaces/{app_id}")
     async def rename_space(app_id: str, request: Request) -> Response:
@@ -877,7 +935,10 @@ def create_spaces_router(
                 request,
                 lambda service: service.rpc(app_id, body.get("revision_id"), method, params),
             )
-            encoded = canonical_bytes({"result": result})
+            payload: dict[str, Any] = {"result": result}
+            if space_owner_cache_enabled(request.app.state):
+                payload["routing_key"] = _routing_key(app_id)
+            encoded = canonical_bytes(payload)
             if len(encoded) > MAX_RPC_BYTES:
                 raise CapacityExceeded("RPC response exceeds its message limit")
         except Exception:

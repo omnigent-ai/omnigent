@@ -244,6 +244,18 @@ class SpaceFiles(ABC):
         page = names[start : start + limit]
         return page, start + limit < len(names)
 
+    def fingerprint(self, path: str) -> object | None:  # noqa: ARG002
+        """A value that changes whenever a direct child of directory *path* is created,
+        replaced or removed, or a child's contents change; ``None`` when the store cannot
+        tell.
+
+        The owner's cache compares fingerprints to find out-of-band changes, so a store that
+        returns ``None`` is never cached. The value must be comparable with ``==``.
+
+        :raises NotFound: When the directory does not exist.
+        """
+        return None
+
     @abstractmethod
     def mkdirs(self, path: str) -> None:
         """Create a directory and its missing ancestors within the scope; idempotent.
@@ -287,6 +299,9 @@ class PrefixedFiles(SpaceFiles):
 
     def list_page(self, path: str, *, after: str | None, limit: int) -> tuple[list[str], bool]:
         return self._inner.list_page(self._path(path), after=after, limit=limit)
+
+    def fingerprint(self, path: str) -> object | None:
+        return self._inner.fingerprint(self._path(path))
 
     def mkdirs(self, path: str) -> None:
         self._inner.mkdirs(self._path(path))

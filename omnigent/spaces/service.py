@@ -99,6 +99,7 @@ from omnigent.stores.space_store import (
     StoreError,
     is_space_id,
 )
+from omnigent.stores.space_store.cache import SpaceCache
 
 _log = logging.getLogger(__name__)
 
@@ -202,10 +203,13 @@ _NEXT_STEPS_UNPUBLISHED = (
 class SpaceError(Exception):
     """A refused space request with its API error code and HTTP status."""
 
-    def __init__(self, code: str, message: str, status: int = 400) -> None:
+    def __init__(
+        self, code: str, message: str, status: int = 400, details: dict | None = None
+    ) -> None:
         super().__init__(message)
         self.code = code
         self.status = status
+        self.details = details
 
 
 def _require_approved(revision: dict, publication: dict, capability: str) -> None:
@@ -830,6 +834,7 @@ class SpaceService:
         viewer: SpaceViewer,
         sessions: SessionStateReader | None = None,
         display_names: Callable[[Sequence[str]], dict[str, str]] | None = None,
+        cache: SpaceCache | None = None,
     ) -> None:
         """
         :param store: Where spaces are kept.
@@ -839,12 +844,15 @@ class SpaceService:
             progress; ``None`` reports progress from the ledger alone.
         :param display_names: Names for user IDs, e.g. a shared space's owner;
             ``None`` shows the IDs.
+        :param cache: The owner's cache, when this process owns the space; ``None`` reads
+            the store directly.
         """
         self.store = store
         self.access = access
         self.viewer = viewer
         self.sessions = sessions
         self._display_names = display_names
+        self._cache = cache
         self._salts: dict[str, str] = {}
 
     # -- resolving spaces and permissions ------------------------------------
@@ -3076,10 +3084,15 @@ class SpaceService:
             if error is not None:
                 raise _schema_mismatch(collection, error)
         if viewer_scope:
-            # The viewer's own folder for the space: no one else reads it.
+            # The viewer's own folder for the space: no one else reads it, so its cache is the
+            # viewer's alone.
             files, root = self._own(space, writing=method in writes), VIEWER_DATA_ROOT
+            scope = f"viewer:{self.viewer.key}"
         else:
             files, root = self._files(space), "data"
+            scope = "shared"
+        if self._cache is not None:
+            files = self._cache.files(files, space.id, scope)
         store = ImmutableDocumentStore(files, root, limits=_DATA_STORE_LIMITS, track_changes=True)
         # Each scope's rules are enforced over that scope's records: a viewer's unique values
         # and limits count only their own.

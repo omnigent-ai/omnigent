@@ -79,6 +79,7 @@ class Feature(StrEnum):
     FLOATING_PANES = "floating_panes"
     SPACES = "spaces"
     SPACE_SHARING = "space_sharing"
+    SPACE_OWNER_CACHE = "space_owner_cache"
     SHARED_SESSION_UPDATES_SOCKET = "shared_session_updates_socket"
     REDUCED_UI_POLLING = "reduced_ui_polling"
     PULL_REQUESTS_V2 = "pull_requests_v2"
@@ -514,6 +515,17 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         description="Spaces: agent-built web apps beside sessions, their routes and agent tools",
         owner="server",
         review_by_release="0.27.0",
+    ),
+    FeatureDefinition(
+        feature=Feature.SPACE_OWNER_CACHE,
+        description=(
+            "Owner-side space cache: the process that owns a space serves its data from memory, "
+            "requests carry a space routing key, and a non-owner refuses with wrong_replica. "
+            "Off keeps every space request on the uncached path"
+        ),
+        owner="server",
+        review_by_release="0.27.0",
+        frontend_visible=False,
     ),
     FeatureDefinition(
         feature=Feature.SPACE_SHARING,
