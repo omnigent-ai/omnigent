@@ -171,7 +171,10 @@ export function MainSessionPage() {
   }, [created, navigate, sessionId]);
 
   let content;
-  if (!available) {
+  if (created !== null && sessionId === null) {
+    // A started session still has to be named: Try again stays, whatever the reads say.
+    content = <MainSessionSetup created={created} setCreated={setCreated} />;
+  } else if (!available) {
     content = (
       <p className="text-sm text-muted-foreground" data-testid="main-session-unavailable">
         This server doesn’t offer a Main session.

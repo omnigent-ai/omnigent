@@ -363,25 +363,31 @@ describe("MainSessionPage", () => {
     expect(server.archived).toEqual([]);
   });
 
-  it("still names the started session after a refresh that also failed", async () => {
-    const server = newServer({ putAnswers: [Response.json({}, { status: 404 })] });
-    // The refresh after the failed naming reaches the older server too.
-    const { client } = renderPage();
-    fireEvent.click(await screen.findByTestId("main-session-start"));
-    server.getAnswers.push(Response.json({}, { status: 404 }));
-    expect(await screen.findByTestId("main-session-unavailable")).toBeInTheDocument();
+  // A 404 is an answer; another failure is retried three times.
+  it.each([
+    ["reaches an older server", 404, 1],
+    ["fails", 500, 4],
+  ])(
+    "keeps Try again for the started session when the read after naming %s",
+    async (_name, status, reads) => {
+      const server = newServer({ putAnswers: [Response.json({}, { status: 404 })] });
+      renderPage();
+      const start = await screen.findByTestId("main-session-start");
+      // The read that follows the failed naming fails too.
+      server.getAnswers.push(...Array.from({ length: reads }, () => Response.json({}, { status })));
+      fireEvent.click(start);
 
-    // A later read reaches a server that offers Main again.
-    await act(async () => {
-      await client.refetchQueries({ queryKey: ["main-session"] });
-    });
-    await waitFor(() => expect(startButton()).toHaveTextContent("Try again"));
-    fireEvent.click(startButton());
+      await waitFor(() => expect(startButton()).toHaveTextContent("Try again"));
+      await waitFor(() => expect(server.getAnswers).toEqual([]));
+      expect(screen.getByTestId("main-session-error")).toBeInTheDocument();
+      expect(navigate).not.toHaveBeenCalledWith("/", { replace: true });
+      fireEvent.click(startButton());
 
-    await waitFor(() => expect(navigate).toHaveBeenCalledWith("/c/conv_new", { replace: true }));
-    expect(createSession).toHaveBeenCalledOnce();
-    expect(server.puts).toEqual(["conv_new", "conv_new"]);
-  });
+      await waitFor(() => expect(navigate).toHaveBeenCalledWith("/c/conv_new", { replace: true }));
+      expect(createSession).toHaveBeenCalledOnce();
+      expect(server.puts).toEqual(["conv_new", "conv_new"]);
+    },
+  );
 
   it("shows why a start failed and keeps the setup open", async () => {
     const server = newServer();
