@@ -24,6 +24,7 @@ from omnigent.entities.conversation import ErrorData, MessageData, NewConversati
 from omnigent.entities.scheduled_task import ScheduledRunLogContext
 from omnigent.harness_plugins import CLAUDE_NATIVE_CODING_AGENT, CODEX_NATIVE_CODING_AGENT
 from omnigent.host.frames import HostHelloFrame
+from omnigent.inner.native_attachments import framework_notices
 from omnigent.runtime import pending_inputs
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
@@ -1500,6 +1501,112 @@ async def test_queued_input_preserves_identity_and_rechecks_access(
         [message] = [item for item in history if item["type"] == "message"]
         assert message.get("created_by") == (None if user_id == "local" else user_id)
     assert entry.created_by == user_id
+
+
+# The first delivery from a startup queue names the session the server verified when it saved
+# the input, or no one. It never names the owner who saved it. Factory is off in every row.
+async def test_managed_create_initial_input_names_the_creating_session_on_first_delivery(
+    auth_app: FastAPI,
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
+    from tests.server.integration.test_sessions_attribution import _bind_runner
+
+    async def no_launch(**_: Any) -> None:
+        return None
+
+    monkeypatch.setattr(routes_core, "_run_managed_launch", no_launch)
+
+    auth_client.headers["X-Forwarded-Email"] = "alice"
+    agent = await create_test_agent(auth_client)
+    source = (await auth_client.post("/v1/sessions", json={"agent_id": agent["id"]})).json()
+    response = await auth_client.post(
+        "/v1/sessions",
+        json={"agent_id": agent["id"], "host_type": "managed", "initial_input": _INPUT},
+        headers={**_bind_runner(db_uri, source["id"]), ORCHESTRATION_SOURCE_HEADER: source["id"]},
+    )
+    assert response.status_code == 201, response.text
+    startup = auth_app.state.startup_inputs
+    [entry] = startup.conversations.list_pending_inputs(response.json()["id"])
+    forwarded: list[dict[str, Any]] = []
+    runner = _stub_runner(monkeypatch, forwarded)
+    try:
+        await startup._deliver(auth_app, response.json()["id"], entry)
+    finally:
+        await runner.aclose()
+    [turn] = [event for event in forwarded if event.get("type") == "message"]
+    [notice] = framework_notices(turn["content"])
+    assert f"session {source['id']}" in notice
+    assert "alice" not in notice
+
+
+async def test_queued_parent_runner_message_names_the_parent_on_first_delivery(
+    auth_app: FastAPI,
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+    from tests.server.integration.test_sessions_attribution import _bind_runner
+
+    async def relay_ready(*_: Any, **__: Any) -> None:
+        return None
+
+    monkeypatch.setattr("omnigent.server.routes.sessions._ensure_runner_relay_ready", relay_ready)
+
+    auth_client.headers["X-Forwarded-Email"] = "alice"
+    agent = await create_test_agent(auth_client)
+    parent = (await auth_client.post("/v1/sessions", json={"agent_id": agent["id"]})).json()
+    child = SqlAlchemyConversationStore(db_uri).create_conversation(
+        agent_id=agent["id"], title="Child", parent_conversation_id=parent["id"]
+    )
+    startup = auth_app.state.startup_inputs
+    startup.conversations.set_labels(child.id, {STARTUP_LABEL: "pending"})
+    headers = {**_bind_runner(db_uri, parent["id"]), **_bind_runner(db_uri, child.id)}
+    response = await auth_client.post(
+        f"/v1/sessions/{child.id}/events",
+        json={**_INPUT, "from_session_id": parent["id"]},
+        headers=headers,
+    )
+    assert response.status_code == 202, response.text
+    [entry] = startup.conversations.list_pending_inputs(child.id)
+    forwarded: list[dict[str, Any]] = []
+    runner = _stub_runner(monkeypatch, forwarded)
+    try:
+        await startup._deliver(auth_app, child.id, entry)
+    finally:
+        await runner.aclose()
+    [turn] = [event for event in forwarded if event.get("type") == "message"]
+    [notice] = framework_notices(turn["content"])
+    assert f"session {parent['id']}" in notice
+    assert "alice" not in notice
+
+
+async def test_queued_input_with_no_verified_source_gets_no_note(
+    auth_app: FastAPI,
+    auth_client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    auth_client.headers["X-Forwarded-Email"] = "alice"
+    agent = await create_test_agent(auth_client)
+    response = await auth_client.post("/v1/sessions", json={"agent_id": agent["id"]})
+    assert response.status_code == 201, response.text
+    session_id = response.json()["id"]
+    startup = auth_app.state.startup_inputs
+    startup.conversations.set_labels(session_id, {STARTUP_LABEL: "pending"})
+    response = await auth_client.post(f"/v1/sessions/{session_id}/events", json=_INPUT)
+    assert response.status_code == 202, response.text
+    [entry] = startup.conversations.list_pending_inputs(session_id)
+    forwarded: list[dict[str, Any]] = []
+    runner = _stub_runner(monkeypatch, forwarded)
+    try:
+        await startup._deliver(auth_app, session_id, entry)
+    finally:
+        await runner.aclose()
+    [turn] = [event for event in forwarded if event.get("type") == "message"]
+    assert framework_notices(turn["content"]) == []
 
 
 @pytest.mark.parametrize("with_first", [True, False])

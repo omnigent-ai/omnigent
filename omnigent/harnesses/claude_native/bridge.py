@@ -223,6 +223,21 @@ def remove_pending_framework_context(bridge_dir: Path, entry_id: str) -> None:
             _write_pending_framework_context(bridge_dir, kept)
 
 
+def withdraw_pending_framework_note(bridge_dir: Path, entry_id: str) -> None:
+    """Keep the entry queued under *entry_id* for its hook, but with no note.
+
+    Used when a submission may have gone out: the hook still consumes the entry in order,
+    and no identical prompt from anyone else can take its sender.
+    """
+    with _framework_context_lock(bridge_dir):
+        entries = _read_pending_framework_context(bridge_dir)
+        withdrawn = [
+            {**entry, "notice": ""} if entry.get("id") == entry_id else entry for entry in entries
+        ]
+        if withdrawn != entries:
+            _write_pending_framework_context(bridge_dir, withdrawn)
+
+
 def take_pending_framework_context(bridge_dir: Path, prompt: str | None) -> str | None:
     """Consume the oldest entry for *prompt* and return its note, if it is trusted.
 

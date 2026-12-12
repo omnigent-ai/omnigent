@@ -46,6 +46,7 @@ from omnigent.harnesses.claude_native.bridge import (
     read_transcript_path,
     remove_pending_framework_context,
     terminal_dialog_pending,
+    withdraw_pending_framework_note,
 )
 from omnigent.host.identity_env import in_managed_sandbox
 from omnigent.inner.executor import (
@@ -399,11 +400,24 @@ class ClaudeNativeExecutor(Executor):
                 "\n\n".join(notices),
                 entry_id,
             )
-            await self._inject(partial(inject_user_message, self._bridge_dir, content=text))
         except BaseException:
-            # Runs after the write has finished, even when a cancel landed during it.
+            # Nothing was typed yet; runs after the write, even if a cancel landed during it.
             await _run_blocking_to_completion(
                 remove_pending_framework_context, self._bridge_dir, entry_id
+            )
+            raise
+        try:
+            await self._inject(partial(inject_user_message, self._bridge_dir, content=text))
+        except ClaudeMessageNotAccepted:
+            # The draft stayed in Claude's input box, so the prompt was never taken.
+            await _run_blocking_to_completion(
+                remove_pending_framework_context, self._bridge_dir, entry_id
+            )
+            raise
+        except BaseException:
+            # Enter may already have gone out, so the entry stays for its hook, with no note.
+            await _run_blocking_to_completion(
+                withdraw_pending_framework_note, self._bridge_dir, entry_id
             )
             raise
 

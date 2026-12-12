@@ -1262,17 +1262,45 @@ def register_events_routes(
         """
         if not _has_runner_created_by_authority(request, conv):
             return None
+        parent = await _verified_parent(request, conv, body, conversation_store)
+        return NO_SENDER_NOTE if parent is None else parent_session_sender(parent)
+
+    async def _verified_parent(
+        request: Request | _RunnerEventContext | StartupInputContext,
+        conv: Any,
+        body: Any,
+        conversation_store: ConversationStore,
+    ) -> Any:
+        """The stored parent that a runner post claims and its runner is bound to, or None."""
         claimed = body.from_session_id
         if not claimed or claimed != conv.parent_conversation_id:
-            return NO_SENDER_NOTE
+            return None
         parent = await asyncio.to_thread(
             conversation_store.get_conversation,
             claimed,
             label_keys=parent_sender_label_keys(),
         )
         if parent is None or not _has_bound_runner_authority(request, parent):
-            return NO_SENDER_NOTE
-        return parent_session_sender(parent)
+            return None
+        return parent
+
+    async def _admitted_sender_session_id(
+        request: Request | _RunnerEventContext | StartupInputContext,
+        conv: Any,
+        body: Any,
+        conversation_store: ConversationStore,
+        peer_source: Any,
+    ) -> str | None:
+        """The verified session that sent an input saved during startup, or None.
+
+        Saved inputs keep only this id, so a runner post with no verified parent saves none.
+        """
+        if peer_source is not None:
+            return peer_source.id
+        if not _has_runner_created_by_authority(request, conv):
+            return None
+        parent = await _verified_parent(request, conv, body, conversation_store)
+        return parent.id if parent is not None else None
 
     def _has_runner_created_by_authority(
         request: Request | _RunnerEventContext | StartupInputContext, conv: Any
@@ -2341,7 +2369,9 @@ def register_events_routes(
                 first=False,
                 factory_level_cap=forwarding_cap,
                 factory_source_session_id=factory_source_session_id,
-                sender_session_id=peer_source.id if peer_source is not None else None,
+                sender_session_id=await _admitted_sender_session_id(
+                    request, current, body, conversation_store, peer_source
+                ),
             )
             await startup.deliver_pending(request.app, session_id, current)
             return {
@@ -4777,18 +4807,23 @@ def register_events_routes(
                 first=False,
                 factory_level_cap=forwarding_cap,
                 factory_source_session_id=factory_source_session_id,
-                sender_session_id=peer_source.id if peer_source is not None else None,
+                sender_session_id=await _admitted_sender_session_id(
+                    request, conv, body, conversation_store, peer_source
+                ),
             )
             await startup.deliver_pending(request.app, session_id, conv)
             return {
                 "queued": True,
                 "pending_id": pending_inputs.make_pending_id(session_id, saved.id),
             }
+        # A saved input with no verified source gets no note; it never falls back to its owner.
         notice_sender = (
             parent_session_sender(peer_source)
             if peer_source is not None
             else await _startup_input_sender(request.sender_session_id, conversation_store)
             if isinstance(request, StartupInputContext) and request.sender_session_id
+            else NO_SENDER_NOTE
+            if isinstance(request, StartupInputContext)
             else await _runner_notice_sender(request, conv, body, conversation_store)
         )
         # The agent is already loaded above, so only a message needs its harness read.
