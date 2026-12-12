@@ -63,6 +63,7 @@ from omnigent.errors import (
     ErrorCode,
     ErrorImpact,
     ErrorPhase,
+    HostSelectionError,
     OmnigentError,
     WrongReplicaError,
     is_cancelled_rpc_error,
@@ -443,6 +444,10 @@ class ServerInfoResponse(BaseModel):
     # Session creates accept ``workflow_id``; older servers ignore it.
     session_create_workflow_id: bool = True
     scripted_sessions: bool = False
+    # POST /v1/sessions/orchestrated/host defaults omitted ``host_id`` to the
+    # caller's routing host and supports ``host_cursor`` pagination on host
+    # selection errors; absent on older servers that require an explicit host_id.
+    scripted_sessions_default_host: bool = False
     # Scheduled tasks accept explicit modes that skip approval; servers that omit
     # this may reject them, so clients hide those modes.
     scheduled_task_approval_skipping_modes: bool = True
@@ -4137,11 +4142,14 @@ def create_app(
                     error_phase=exc.phase.value,
                 ),
             )
-        error = (
-            _wrong_replica_error_body(request, exc)
-            if isinstance(exc, WrongReplicaError)
-            else {"code": exc.code, "message": exc.message}
-        )
+        if isinstance(exc, WrongReplicaError):
+            error = _wrong_replica_error_body(request, exc)
+        elif isinstance(exc, HostSelectionError):
+            error = {"code": exc.code, "message": exc.message, "hosts": exc.hosts}
+            if exc.next_cursor is not None:
+                error["next_cursor"] = exc.next_cursor
+        else:
+            error = {"code": exc.code, "message": exc.message}
         return JSONResponse(status_code=exc.http_status, content={"error": error})
 
     @app.exception_handler(RequestValidationError)
@@ -4987,6 +4995,9 @@ def create_app(
                 "factory_project_runtime_validation": True,
                 "session_list_scoped_archives": True,
                 "scripted_sessions": app.state.feature_flags.enabled(Feature.SCRIPTED_SESSIONS),
+                "scripted_sessions_default_host": app.state.feature_flags.enabled(
+                    Feature.SCRIPTED_SESSIONS
+                ),
                 "sibling_sessions": frontend_features[Feature.SIBLING_SESSIONS.value],
                 "session_nest_moves": True,
                 "request_managed_sandbox_host_id": True,

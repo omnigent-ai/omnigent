@@ -3982,16 +3982,25 @@ async def _execute_session_create(
     if placement != "child" and has_config_path:
         return json.dumps({"error": "Independent sessions require agent_id"})
     explicit_placement = {
-        key: args[key] for key in ("host_id", "workspace", "git") if args.get(key) is not None
+        key: args[key]
+        for key in ("host_id", "workspace", "git", "host_cursor")
+        if args.get(key) is not None
     }
     if explicit_placement and placement != "host":
-        return json.dumps({"error": "host_id, workspace and git require placement='host'"})
+        return json.dumps(
+            {"error": "host_id, workspace, git and host_cursor require placement='host'"}
+        )
     if placement == "host":
-        if any(
-            not isinstance(args.get(key), str) or not str(args[key]).strip()
-            for key in ("host_id", "workspace")
+        if not isinstance(args.get("workspace"), str) or not str(args["workspace"]).strip():
+            return json.dumps({"error": "placement='host' requires workspace"})
+        if args.get("host_id") is not None and (
+            not isinstance(args.get("host_id"), str) or not str(args["host_id"]).strip()
         ):
-            return json.dumps({"error": "placement='host' requires host_id and workspace"})
+            return json.dumps({"error": "host_id must be a nonempty string"})
+        if args.get("host_cursor") is not None and (
+            not isinstance(args.get("host_cursor"), str) or not str(args["host_cursor"]).strip()
+        ):
+            return json.dumps({"error": "host_cursor must be a nonempty string"})
         git = args.get("git")
         if git is not None and (
             not isinstance(git, dict)
@@ -4135,8 +4144,31 @@ async def _execute_session_create(
                 }
             )
         if placement == "host":
-            host_id = str(args["host_id"])
-            unconfirmed_creation["host_id"] = host_id
+            host_id = _optional_string(args.get("host_id"))
+            if host_id is not None:
+                unconfirmed_creation["host_id"] = host_id
+            elif info_data.get("scripted_sessions_default_host") is not True:
+                return json.dumps(
+                    {
+                        "error": (
+                            "This Omnigent server requires an explicit host_id for "
+                            "placement='host'; no session was created. Obtain your "
+                            "host_id from sys_session_get_info and pass host_id explicitly."
+                        )
+                    }
+                )
+            if (
+                args.get("host_cursor") is not None
+                and info_data.get("scripted_sessions_default_host") is not True
+            ):
+                return json.dumps(
+                    {
+                        "error": (
+                            "This Omnigent server does not support host_cursor host "
+                            "discovery pagination; no session was created."
+                        )
+                    }
+                )
         # An older server ignores the field, so the session would quietly start in
         # its agent's default mode instead.
         if (
@@ -4202,7 +4234,7 @@ async def _execute_session_create(
 
         async def send_create() -> httpx.Response:
             assert server_client is not None
-            if placement in ("managed", "host"):
+            if placement == "managed" or (placement == "host" and host_id is not None):
                 from omnigent.runner.session_requests import post_on_host
 
                 return await post_on_host(
@@ -4252,6 +4284,22 @@ async def _execute_session_create(
         if placement != "child":
             denied["detail"] = resp.text[:1000]
         return json.dumps(denied)
+    if placement == "host" and resp.status_code == 400:
+        try:
+            error_body = resp.json()
+        except ValueError:
+            error_body = None
+        error_payload = error_body.get("error") if isinstance(error_body, dict) else None
+        if isinstance(error_payload, dict) and isinstance(error_payload.get("hosts"), list):
+            host_error: dict[str, object] = {
+                "error": _optional_string(error_payload.get("message"))
+                or "Unknown or missing host_id",
+                "hosts": error_payload["hosts"],
+            }
+            next_cursor = _optional_string(error_payload.get("next_cursor"))
+            if next_cursor is not None:
+                host_error["next_cursor"] = next_cursor
+            return json.dumps(host_error)
     if resp.status_code >= 400:
         return json.dumps(
             {"error": f"sys_session_create returned {resp.status_code}", "detail": resp.text[:200]}

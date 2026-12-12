@@ -672,6 +672,28 @@ class WrongReplicaError(OmnigentError):
         self.replay_safe = replay_safe
 
 
+class HostSelectionError(OmnigentError):
+    """Explicit host placement lacked a known owned host; carries the caller's hosts.
+
+    :param message: Human-readable reason the target host could not be used.
+    :param hosts: Bounded page of the caller's owned non-sandbox hosts
+        (``id``, ``name``, ``online``, ``harnesses``) so an agent can pick one.
+    :param next_cursor: Opaque keyset cursor for continuing discovery past the
+        current examined window, or ``None`` when exhausted.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        hosts: list[dict[str, Any]],
+        next_cursor: str | None = None,
+    ) -> None:
+        super().__init__(message, code=ErrorCode.INVALID_INPUT)
+        self.hosts = hosts
+        self.next_cursor = next_cursor
+
+
 # Full-enumeration attempts before a persistently stale cursor propagates.
 _STALE_CURSOR_ATTEMPTS = 3
 

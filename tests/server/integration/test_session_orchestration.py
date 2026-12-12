@@ -5099,3 +5099,242 @@ async def test_owner_moves_one_session_into_and_out_of_a_nest(auth_client, peers
     assert detached.status_code == 200, detached.text
     assert detached.json().get("family") is None
     assert {row.id for row in store.get_session_family(source["id"])} == {source["id"], peer.id}
+
+
+async def test_explicit_host_defaults_to_caller_host_and_lists_owned_hosts_on_error(
+    auth_client, auth_app, peers, db_uri, monkeypatch
+):
+    """Omitting host_id uses routing_host_session; missing/unknown errors list owned hosts."""
+    from omnigent.db.utils import now_epoch
+    from omnigent.host.frames import (
+        HostCreateWorktreeFrame,
+        HostLaunchRunnerFrame,
+        HostStatFrame,
+        decode_host_frame,
+    )
+    from omnigent.server.sharing_settings import SiblingSessionDestinations
+    from tests.server.integration.test_sessions_permissions import _register_online_host
+
+    source, _, _ = peers
+    auth_app.state.feature_flags = resolve_feature_flags(
+        {FEATURES_ENV_VAR: "scripted_sessions,sibling_sessions"}
+    )
+    host_store = auth_app.state.host_store
+    online_host = uuid4().hex
+    offline_host = uuid4().hex
+    managed_host = uuid4().hex
+    bob_host = uuid4().hex
+
+    _register_online_host(auth_app, online_host, "alice")
+    host_store.upsert_on_connect(
+        online_host,
+        "macbook",
+        "alice",
+        configured_harnesses={"claude-sdk": True, "codex": "needs-auth"},
+    )
+    host_store.upsert_on_connect(
+        offline_host,
+        "linux-worker",
+        "alice",
+        configured_harnesses={"codex": True},
+    )
+    host_store.set_offline(offline_host)
+    host_store.register_managed_host(
+        host_id=managed_host,
+        name="managed-ephemeral",
+        user_id="alice",
+        token="sandbox-tok",
+        provider="modal",
+        sandbox_id="sb-1",
+        token_expires_at=now_epoch() + 600,
+    )
+    _register_online_host(auth_app, bob_host, "bob")
+    host_store.upsert_on_connect(
+        bob_host,
+        "bob-laptop",
+        "bob",
+        configured_harnesses={"claude-sdk": True},
+    )
+
+    expected_hosts = [
+        {
+            "id": online_host,
+            "name": "macbook",
+            "online": True,
+            "harnesses": {"claude-sdk": True, "codex": "needs-auth"},
+        },
+        {
+            "id": offline_host,
+            "name": "linux-worker",
+            "online": False,
+            "harnesses": {"codex": True},
+        },
+    ]
+
+    store = SqlAlchemyConversationStore(db_uri)
+    before = {s.id for s in store.list_conversations().data}
+
+    # 1. Hostless caller omitting host_id (even with git) gets owned hosts and creates nothing.
+    missing_res = json.loads(
+        await execute_tool(
+            tool_name="sys_session_create",
+            arguments=json.dumps(
+                {
+                    "agent_id": source["agent_id"],
+                    "placement": "host",
+                    "workspace": "/repos/example",
+                    "git": {"branch_name": "review"},
+                }
+            ),
+            server_client=auth_client,
+            conversation_id=source["id"],
+        )
+    )
+    assert "host_id is required" in missing_res["error"], missing_res
+    assert missing_res["hosts"] == expected_hosts
+    assert {s.id for s in store.list_conversations().data} == before
+
+    # 2. Unknown non-UUID, unknown UUID, and another user's host_id all return caller's hosts only.
+    for bad_host in ("macbook", uuid4().hex, bob_host):
+        unknown_res = json.loads(
+            await execute_tool(
+                tool_name="sys_session_create",
+                arguments=json.dumps(
+                    {
+                        "agent_id": source["agent_id"],
+                        "placement": "host",
+                        "host_id": bad_host,
+                        "workspace": "/repos/example",
+                    }
+                ),
+                server_client=auth_client,
+                conversation_id=source["id"],
+            )
+        )
+        assert "Unknown host_id" in unknown_res["error"], unknown_res
+        assert "Independent session creation is unavailable" not in unknown_res["error"]
+        assert unknown_res["hosts"] == expected_hosts
+        assert all(h["id"] != bob_host and h["id"] != managed_host for h in unknown_res["hosts"])
+        assert {s.id for s in store.list_conversations().data} == before
+
+    # 3. Host-bound caller (child -> routing_host_session) omitting host_id defaults to own host,
+    #    even with git worktree and under CURRENT_HOST destination policy.
+    store.set_host_id(source["id"], online_host, workspace="/repos/source")
+    source_conv = store.get_conversation(source["id"])
+    assert source_conv is not None
+    child = store.create_conversation(
+        agent_id=source["agent_id"],
+        parent_conversation_id=source["id"],
+        runner_id=source_conv.runner_id,
+    )
+    auth_app.state.sibling_session_destinations = lambda: SiblingSessionDestinations.CURRENT_HOST
+
+    frames = []
+
+    def answer_host(connection, payload):
+        frame = decode_host_frame(payload)
+        frames.append(frame)
+        assert connection.host_id == online_host
+        if isinstance(frame, HostStatFrame):
+            connection.pending_stats[frame.request_id].set_result(
+                {"status": "ok", "exists": True, "type": "directory", "canonical_path": frame.path}
+            )
+        elif isinstance(frame, HostCreateWorktreeFrame):
+            connection.pending_create_worktrees[frame.request_id].set_result(
+                {"status": "ok", "worktree_path": "/repos/review", "branch": frame.branch_name}
+            )
+        elif isinstance(frame, HostLaunchRunnerFrame):
+            connection.pending_launches[frame.request_id].set_result({"status": "launched"})
+        else:
+            pytest.fail(f"Unexpected host frame: {frame}")
+
+    monkeypatch.setattr(auth_app.state.host_registry, "send_text", answer_host)
+    created = json.loads(
+        await execute_tool(
+            tool_name="sys_session_create",
+            arguments=json.dumps(
+                {
+                    "agent_id": source["agent_id"],
+                    "placement": "host",
+                    "workspace": "/repos/example",
+                    "git": {"branch_name": "review", "base_branch": "main"},
+                }
+            ),
+            server_client=auth_client,
+            conversation_id=child.id,
+        )
+    )
+    assert "error" not in created, created
+    created_conv = store.get_conversation(created["conversation_id"])
+    assert created_conv is not None
+    assert created_conv.host_id == online_host
+    assert created_conv.workspace == "/repos/review"
+    assert any(isinstance(f, HostCreateWorktreeFrame) for f in frames)
+    assert any(isinstance(f, HostLaunchRunnerFrame) for f in frames)
+
+    # 4. A full leading window of excluded managed sandboxes returns an empty resumable page
+    #    with next_cursor (never falsely reported as exhausted), and malformed cursors return 400.
+    auth_app.state.sibling_session_destinations = lambda: SiblingSessionDestinations.ANY_HOST
+    for index in range(50):
+        host_store.register_managed_host(
+            host_id=uuid4().hex,
+            name=f"aaa-managed-{index:02d}",
+            user_id="alice",
+            token=f"sandbox-tok-{index}",
+            provider="modal",
+            sandbox_id=f"sb-lead-{index}",
+            token_expires_at=now_epoch() + 600,
+        )
+    before_paging = {s.id for s in store.list_conversations().data}
+    empty_page = json.loads(
+        await execute_tool(
+            tool_name="sys_session_create",
+            arguments=json.dumps(
+                {
+                    "agent_id": source["agent_id"],
+                    "placement": "host",
+                    "host_id": "unknown-host",
+                    "workspace": "/repos/example",
+                }
+            ),
+            server_client=auth_client,
+            conversation_id=source["id"],
+        )
+    )
+    assert empty_page["hosts"] == []
+    assert empty_page.get("next_cursor")
+    assert "no eligible owned hosts in this page" in empty_page["error"]
+    assert "no owned hosts are registered" not in empty_page["error"]
+
+    second_page = json.loads(
+        await execute_tool(
+            tool_name="sys_session_create",
+            arguments=json.dumps(
+                {
+                    "agent_id": source["agent_id"],
+                    "placement": "host",
+                    "host_id": "unknown-host",
+                    "host_cursor": empty_page["next_cursor"],
+                    "workspace": "/repos/example",
+                }
+            ),
+            server_client=auth_client,
+            conversation_id=source["id"],
+        )
+    )
+    assert second_page["hosts"] == expected_hosts
+    assert "next_cursor" not in second_page
+
+    bad_cursor_resp = await auth_client.post(
+        "/v1/sessions/orchestrated/host",
+        headers={ORCHESTRATION_SOURCE_HEADER: source["id"]},
+        json={
+            "agent_id": source["agent_id"],
+            "host_id": "unknown-host",
+            "host_cursor": "not-a-valid-cursor",
+            "workspace": "/repos/example",
+        },
+    )
+    assert bad_cursor_resp.status_code == 400
+    assert "Invalid host_cursor" in bad_cursor_resp.text
+    assert {s.id for s in store.list_conversations().data} == before_paging

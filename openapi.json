@@ -7230,6 +7230,18 @@
             "default": null,
             "title": "Harness Override"
           },
+          "host_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Host Cursor"
+          },
           "host_id": {
             "anyOf": [
               {
@@ -9015,6 +9027,11 @@
             "title": "Scripted Sessions",
             "type": "boolean"
           },
+          "scripted_sessions_default_host": {
+            "default": false,
+            "title": "Scripted Sessions Default Host",
+            "type": "boolean"
+          },
           "server_version": {
             "title": "Server Version",
             "type": "string"
@@ -10305,6 +10322,18 @@
             ],
             "default": null,
             "title": "Harness Override"
+          },
+          "host_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Host Cursor"
           },
           "host_id": {
             "anyOf": [
