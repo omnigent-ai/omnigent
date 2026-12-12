@@ -208,6 +208,19 @@ def test_a_rate_limit_on_one_host_keeps_another_hosts_failing_sign_in(
     assert [account["state"] for account in there["accounts"]] == (["success"] if cached else [])
     assert there["accounts_check"] == "failed"
 
+    # Next, both hosts' checks are rate limited: a kept listing has this host's rejection,
+    # never the success it answered before; with none kept, there's nothing to bring back.
+    clock[0] += github_resource._ACCOUNTS_FRESH_SECONDS + 1
+    limited = "API rate limit exceeded for user."
+    answers.extend([(1, _listing(host=limited, other=limited), ""), _UNAUTHORIZED])
+    later = github_resource._reference_info("/root", _PR)
+    assert [account["state"] for account in later["accounts"]] == (["error"] if cached else [])
+    assert later["accounts_check"] == "failed"
+    # Keeping the answered host didn't renew the kept listing: it ages out on its first schedule.
+    clock[0] = github_resource._ACCOUNTS_LAST_GOOD_SECONDS + 1
+    answers.extend([(1, _listing(host=limited, other=limited), ""), _UNAUTHORIZED])
+    assert github_resource._reference_info("/root", _PR)["accounts"] == []
+
 
 def test_a_failure_reports_only_its_own_answers_limit(
     answers: list[tuple[int | None, str, str]], monkeypatch: pytest.MonkeyPatch

@@ -743,6 +743,8 @@ def _partly_answered(accounts: list[dict[str, Any]]) -> _AccountsAnswer:
     if not answered:
         return _last_good_unanswered() or _NO_ACCOUNTS
     last_good = _cached_accounts(_ACCOUNTS_LAST_GOOD_SECONDS)
+    if last_good is not None:
+        _keep_answered_hosts(answered, limited)
     kept = [
         account
         for account in (last_good.accounts if last_good else [])
@@ -755,6 +757,22 @@ def _partly_answered(accounts: list[dict[str, Any]]) -> _AccountsAnswer:
         listed_at=last_good.listed_at if last_good and kept else time.time(),
         unanswered_hosts=limited,
     )
+
+
+def _keep_answered_hosts(answered: list[dict[str, Any]], limited: frozenset[str]) -> None:
+    """Put the answered hosts' accounts in the kept listing, so a later check with no answer
+    never brings back an older success. The kept listing keeps its age, and with it the
+    limited hosts' accounts.
+    """
+    global _accounts_listed
+    with _accounts_lock:
+        if (previous := _accounts_listed) is None:
+            return
+        kept_clock, _, previous_accounts, kept_at = previous
+        kept = [a for a in previous_accounts if str(a.get("host")).lower() in limited]
+        accounts = [dict(a) for a in answered] + kept
+        authenticated = any(a.get("state") == "success" for a in accounts)
+        _accounts_listed = (kept_clock, authenticated, accounts, kept_at)
 
 
 def _last_good_unanswered() -> _AccountsAnswer | None:
