@@ -259,7 +259,7 @@ class StuckToolCallCheck:
             reason = f"tool call: {call.name} `{call.preview}`, {minutes} min"[:256]
             self._labelled.add((workspace_id, session_id))
             await asyncio.to_thread(store.set_labels, session_id, {STUCK_LABEL_KEY: reason})
-            settings = factory_settings(project.config)
+            settings = await asyncio.to_thread(factory_settings, project.config)
             retired = retired_identities(settings)
             roles = await asyncio.to_thread(
                 self._factory.identities.list_identities, project.id, limit=IDENTITY_PAGE_MAX
