@@ -351,7 +351,12 @@ def create_workflows_router(
         """The caller, once an agent tool's write from a shared session is refused."""
         user_id = require_user(request, auth_provider)
         await asyncio.to_thread(
-            require_named_source_private, request, user_id, conversation_store, permission_store
+            require_named_source_private,
+            request,
+            user_id,
+            conversation_store,
+            permission_store,
+            owner_private=True,
         )
         return user_id
 
@@ -543,6 +548,7 @@ def create_workflows_router(
                     conversation_store,
                     permission_store,
                     private=True,
+                    owner_private=True,
                 )
             else:
                 session = await asyncio.to_thread(

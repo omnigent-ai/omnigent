@@ -377,7 +377,12 @@ def create_spaces_router(
                 return True
             try:
                 require_owned_session(
-                    session_id, user_id, conversation_store, permission_store, private=True
+                    session_id,
+                    user_id,
+                    conversation_store,
+                    permission_store,
+                    private=True,
+                    owner_private=True,
                 )
             except (OmnigentError, ValueError):
                 return False
@@ -404,6 +409,7 @@ def create_spaces_router(
                 None if auth_provider is None else viewer.user_id,
                 conversation_store,
                 permission_store,
+                owner_private=True,
             )
             _bind_agent_source_session(request)
             service = SpaceService(
