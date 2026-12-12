@@ -297,10 +297,12 @@ _FRAMEWORK_SKILL_GROUPS = {
     "save-workflow": "journal",
     "import-memory": "memory",
     "space": "spaces",
+    "orchestrator": "scheduled_tasks",
 }
-# These also need the server's workflows feature; the others follow their tool group alone
+# These also need their server feature enabled; the others follow their tool group alone
 # (the runner turns ``spaces`` off for a server without spaces).
 WORKFLOW_FRAMEWORK_SKILLS = frozenset({"workflow", "save-workflow"})
+SESSION_TRIGGER_FRAMEWORK_SKILLS = frozenset({"orchestrator"})
 
 
 def framework_skill_names(spec: AgentSpec | None = None) -> list[str]:
@@ -316,7 +318,12 @@ def framework_skill_names(spec: AgentSpec | None = None) -> list[str]:
     ]
 
 
-def framework_skills(spec: AgentSpec, *, workflows_enabled: bool = False) -> list[SkillSpec]:
+def framework_skills(
+    spec: AgentSpec,
+    *,
+    workflows_enabled: bool = False,
+    session_triggers_enabled: bool = False,
+) -> list[SkillSpec]:
     """The skills Omnigent ships for the agent's tool groups, e.g. ``workflow``.
 
     Like bundled skills, they ignore ``skills_filter``; an agent drops one by
@@ -326,11 +333,14 @@ def framework_skills(spec: AgentSpec, *, workflows_enabled: bool = False) -> lis
 
     :param workflows_enabled: Whether the server offers workflows; required for
         the workflow skills only.
+    :param session_triggers_enabled: Whether the server enables omnigent event
+        triggers; required for the ``orchestrator`` skill.
     """
     names = {
         name
         for name in framework_skill_names(spec)
-        if workflows_enabled or name not in WORKFLOW_FRAMEWORK_SKILLS
+        if (workflows_enabled or name not in WORKFLOW_FRAMEWORK_SKILLS)
+        and (session_triggers_enabled or name not in SESSION_TRIGGER_FRAMEWORK_SKILLS)
     }
     if not names or not FRAMEWORK_SKILLS_DIR.is_dir():
         return []
@@ -348,6 +358,7 @@ def resolve_session_skills(
     *,
     warnings: list[str] | None = None,
     workflows_enabled: bool = False,
+    session_triggers_enabled: bool = False,
 ) -> list[SkillSpec]:
     """Use identical precedence and filters for menu discovery and invocation."""
     from omnigent.harness_aliases import canonicalize_harness
@@ -382,7 +393,11 @@ def resolve_session_skills(
     # Last, so an agent's or user's own skill of the same name wins.
     merged.extend(
         skill
-        for skill in framework_skills(spec, workflows_enabled=workflows_enabled)
+        for skill in framework_skills(
+            spec,
+            workflows_enabled=workflows_enabled,
+            session_triggers_enabled=session_triggers_enabled,
+        )
         if skill.user_invocable and skill.name not in seen
     )
     return merged

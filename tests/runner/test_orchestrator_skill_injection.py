@@ -153,3 +153,62 @@ def test_native_memory_skill_follows_only_the_memory_tool_group(
 
     assert (tmp_path / "skills" / "import-memory" / "SKILL.md").is_file() is memory_on
     assert not (tmp_path / "skills" / "workflow").exists()
+
+
+@pytest.mark.parametrize("scheduled_tasks_on", [False, True])
+@pytest.mark.parametrize("session_triggers_enabled", [False, True])
+def test_native_orchestrator_skill_requires_flag_and_scheduled_tasks_group(
+    tmp_path: Path, scheduled_tasks_on: bool, session_triggers_enabled: bool
+) -> None:
+    """``orchestrator`` is linked only when session_triggers and scheduled_tasks are both on."""
+    from omnigent.spec.types import AgentSpec, ToolGroupsConfig
+
+    spec = AgentSpec(
+        spec_version=1,
+        tool_groups=ToolGroupsConfig(
+            journal=False, memory=False, spaces=False, scheduled_tasks=scheduled_tasks_on
+        ),
+    )
+    _ensure_orchestrator_skills_in_bundle(
+        tmp_path, spec, session_triggers_enabled=session_triggers_enabled
+    )
+
+    want = scheduled_tasks_on and session_triggers_enabled
+    assert (tmp_path / "skills" / "orchestrator" / "SKILL.md").is_file() is want
+    if want:
+        # Turning session_triggers back off removes the stale framework symlink.
+        _ensure_orchestrator_skills_in_bundle(tmp_path, spec, session_triggers_enabled=False)
+        assert not (tmp_path / "skills" / "orchestrator").exists()
+
+
+def test_a_disabled_orchestrator_skill_leaves_the_persistent_codex_home(tmp_path: Path) -> None:
+    """A Codex home kept across launches loses the framework link, not a user's skill."""
+    from omnigent.inner.codex_executor import populate_codex_skills_from_bundle
+    from omnigent.runner.native.orchestration import _drop_disabled_framework_skill_links
+    from omnigent.spec.types import AgentSpec, ToolGroupsConfig
+
+    spec = AgentSpec(
+        spec_version=1,
+        tool_groups=ToolGroupsConfig(
+            journal=False, memory=False, spaces=False, scheduled_tasks=True
+        ),
+    )
+    bundle, codex_home = tmp_path / "bundle", tmp_path / "codex-home"
+    user_skill = tmp_path / "mine" / "orchestrator"
+    user_skill.mkdir(parents=True)
+    (user_skill / "SKILL.md").write_text("---\nname: orchestrator\n---\nMine.\n")
+
+    def launch(*, enabled: bool) -> None:
+        _ensure_orchestrator_skills_in_bundle(bundle, spec, session_triggers_enabled=enabled)
+        _drop_disabled_framework_skill_links(bundle, codex_home / "skills")
+        populate_codex_skills_from_bundle(codex_home, bundle, "all")
+
+    launch(enabled=True)
+    assert (codex_home / "skills" / "orchestrator" / "SKILL.md").is_file()
+    # The next launch after the flag turns off no longer offers it.
+    launch(enabled=False)
+    assert not (codex_home / "skills" / "orchestrator").exists()
+    # A skill of the same name the user put there is left alone.
+    (codex_home / "skills" / "orchestrator").symlink_to(user_skill)
+    launch(enabled=False)
+    assert (codex_home / "skills" / "orchestrator").resolve() == user_skill.resolve()
