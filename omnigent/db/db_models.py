@@ -1631,6 +1631,16 @@ class SqlConversationItem(ConversationBase):
             "response_id",
             "id",
         ),
+        Index(
+            "ix_conversation_items_pending_status_position",
+            "workspace_id",
+            "conversation_id",
+            "response_id",
+            "status",
+            "position",
+            "id",
+            "created_at",
+        ),
         # Latest-message previews scan one type per conversation ordered by
         # position DESC (list_latest_message_items_for_conversations). Ordering
         # type before position lets the scan seek to (workspace_id,
