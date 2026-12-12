@@ -378,6 +378,17 @@ def test_a_zero_exit_rate_limited_account_check_is_never_a_sign_out(
     assert [account["state"] for account in off.accounts] == ["error"]
     assert "_error" not in off.accounts[0]
 
+    # Turning the flag over takes effect at the next read, though the listing is cached.
+    github_resource._forget_gh_accounts()
+    started.clear()
+    with pr_resource.github_read_budget_scope(True):
+        assert github_resource._list_accounts("/root")[1][0]["state"] is None
+    with pr_resource.github_read_budget_scope(False):
+        assert github_resource._list_accounts("/root")[1][0]["state"] == "error"
+    with pr_resource.github_read_budget_scope(True):
+        assert github_resource._list_accounts("/root")[1][0]["state"] is None
+    assert len(started) == 3
+
 
 def _workspace_checkout(tmp_path: Path) -> Path:
     """A git checkout on a branch with one commit, whose ``origin`` is on the held host."""

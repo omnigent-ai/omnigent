@@ -483,6 +483,8 @@ _accounts_refreshed = _NO_ACCOUNTS
 # When the last refresh finished, answered or not: one that gave no answer isn't retried
 # until the freshness window has passed again, so a rate-limited gh isn't asked on every read.
 _accounts_refreshed_at: float | None = None
+# The `github_read_budget` state the cached accounts were classified under; None when none are.
+_accounts_read_budget: bool | None = None
 
 
 @dataclass
@@ -557,11 +559,28 @@ def _reporting_accounts_check(
 def _forget_gh_accounts() -> None:
     """Drop the cached listing, so the next read asks ``gh``; for tests."""
     global _accounts_listed, _accounts_refreshes, _accounts_refreshed, _accounts_refreshed_at
+    global _accounts_read_budget
     with _accounts_lock:
         _accounts_listed = None
         _accounts_refreshes = 0
         _accounts_refreshed = _NO_ACCOUNTS
         _accounts_refreshed_at = None
+        _accounts_read_budget = None
+
+
+def _drop_accounts_classified_otherwise() -> None:
+    """Drop cached accounts classified under the other ``github_read_budget`` state.
+
+    With the flag on, a rate-limited check is listed unchecked; off, it is a failing one. So
+    turning the flag over takes effect at the next read, not when the cache ages out.
+    """
+    global _accounts_listed, _accounts_refreshed_at, _accounts_read_budget
+    budget = pr_resource.github_read_budget_on()
+    with _accounts_lock:
+        if _accounts_read_budget is not None and _accounts_read_budget != budget:
+            _accounts_listed = None
+            _accounts_refreshed_at = None
+        _accounts_read_budget = budget
 
 
 def _cached_accounts(max_age: float) -> _AccountsAnswer | None:
@@ -613,6 +632,7 @@ def _recent_accounts() -> _AccountsAnswer | None:
 
 def _shared_accounts(root: str) -> _AccountsAnswer:
     global _accounts_refreshes, _accounts_refreshed, _accounts_refreshed_at
+    _drop_accounts_classified_otherwise()
     if (recent := _recent_accounts()) is not None:
         return recent
     with _accounts_lock:
