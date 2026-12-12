@@ -264,6 +264,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     COST_CONTROL_OVERRIDE_VALUES,
     SUBAGENT_ROUTING_OVERRIDE_VALUES,
     _catalog_prefetch_tasks,
+    _declined_mcp_elicitations,
     _logger,
     _managed_launch_tasks,
     _model_options_cache,
@@ -10773,6 +10774,7 @@ async def _apply_pending_policy_ask_writes(
             # Declined — remove the stashed writes (POLICIES.md §7.2:
             # a denied ASK leaves no trace).
             _pending_policy_ask_writes.pop(elicitation_id, None)
+            _declined_mcp_elicitations[elicitation_id] = session_id
         return
     # Non-MCP relay path: claim the entry atomically (no await between
     # the get above and this pop, so duplicate verdicts — a client

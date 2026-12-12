@@ -887,6 +887,12 @@ _pending_policy_ask_writes: WorkspaceScopedCache[str, _PendingPolicyAskWrites] =
     WorkspaceScopedCache(lambda: cachetools.LRUCache(maxsize=512))
 )
 
+# Declined MCP elicitation id -> owning session id, so the agent's retry of the call
+# reads "denied" rather than "not found". Bounded and short-lived; it never grants a call.
+_declined_mcp_elicitations: WorkspaceScopedCache[str, str] = WorkspaceScopedCache(
+    lambda: cachetools.TTLCache(maxsize=512, ttl=600)
+)
+
 
 _TURN_ACTOR_LABEL = "omnigent.turn_actor"
 
@@ -1335,6 +1341,7 @@ __all__ = [
     "_browser_action_owners",
     "_browser_action_registry",
     "_catalog_prefetch_tasks",
+    "_declined_mcp_elicitations",
     "_deferred_elicitation_clear_tasks",
     "_intentional_runner_stop_locks",
     "_intentional_stop_sessions",
