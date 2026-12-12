@@ -28,6 +28,7 @@ import { ElicitationMessage } from "@/components/blocks/ElicitationMessage";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { authenticatedFetch } from "@/lib/identity";
+import { rateLimitRefusalCount, registerRateLimitRecovery } from "@/lib/throttleWindow";
 import { formatPreview } from "@/lib/previewFormat";
 import { fileEditRequestFromWire } from "@/lib/toolEditDiff";
 
@@ -48,7 +49,8 @@ type PageState =
   | { kind: "pending"; data: ElicitationData }
   | { kind: "resolved" }
   | { kind: "recovering" }
-  | { kind: "submitted"; action: "accept" | "decline" | "cancel" }
+  // `sending` until the server accepts the verdict: a rate-limited one is still being retried.
+  | { kind: "submitted"; action: "accept" | "decline" | "cancel"; sending: boolean }
   | { kind: "error"; message: string };
 
 export function ApprovePage() {
@@ -71,6 +73,7 @@ export function ApprovePage() {
     let polling = false;
     let nativeDeliverySeen = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let stopRecovery: (() => void) | null = null;
     const load = async () => {
       const revision = submission.current.revision;
       try {
@@ -78,8 +81,22 @@ export function ApprovePage() {
           `/v1/sessions/${encodeURIComponent(sessionId)}/elicitations/${encodeURIComponent(elicitationId)}`,
         );
         if (cancelled) return;
+        if (res.status !== 429) {
+          stopRecovery?.();
+          stopRecovery = null;
+        }
         if (!res.ok) {
           if (polling || revision !== submission.current.revision) return;
+          if (res.status === 429) {
+            // Not an answer: the page's rate-limit recovery loads it again once the
+            // limit lets it, and the page shows it's still loading meanwhile.
+            stopRecovery ??= registerRateLimitRecovery(async () => {
+              const refusalsBefore = rateLimitRefusalCount();
+              await load();
+              return rateLimitRefusalCount() > refusalsBefore;
+            });
+            return;
+          }
           setState({ kind: "error", message: `Server error: ${res.status}` });
           return;
         }
@@ -116,6 +133,7 @@ export function ApprovePage() {
     return () => {
       cancelled = true;
       clearTimeout(timer);
+      stopRecovery?.();
     };
   }, [sessionId, elicitationId]);
 
@@ -141,13 +159,15 @@ export function ApprovePage() {
           },
         });
       } else {
-        setState({ kind: "submitted", action });
+        setState({ kind: "submitted", action, sending: true });
       }
       try {
         const res = await authenticatedFetch(
           `/v1/sessions/${encodeURIComponent(sessionId)}/elicitations/${encodeURIComponent(elicitationId)}/resolve`,
           {
             method: "POST",
+            // Waits out a rate limit and sends it again, like the in-chat card's approve().
+            retryRateLimited: true,
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
               action,
@@ -156,8 +176,14 @@ export function ApprovePage() {
             }),
           },
         );
-        if (!res.ok && submission.current === submitted) {
-          setState({ kind: "error", message: `Resolve failed: ${res.status}` });
+        if (submission.current === submitted) {
+          if (!res.ok) setState({ kind: "error", message: `Resolve failed: ${res.status}` });
+          else
+            setState((current) =>
+              current.kind === "submitted"
+                ? { kind: "submitted", action, sending: false }
+                : current,
+            );
         }
       } catch (err) {
         if (submission.current === submitted) {
@@ -226,7 +252,11 @@ export function ApprovePage() {
               </>
             )}
           </AlertTitle>
-          <AlertDescription className="text-sm">You can close this page.</AlertDescription>
+          <AlertDescription className="text-sm">
+            {state.sending
+              ? "Sending your answer. Keep this page open until it's sent."
+              : "You can close this page."}
+          </AlertDescription>
         </Alert>
       )}
 
