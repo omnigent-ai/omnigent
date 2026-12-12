@@ -246,6 +246,10 @@ SCHEDULED_TASK_WORKTREE_SOURCE_LABEL_KEY = "omnigent.scheduled_task_worktree_sou
 # Server-owned: the automation run this session serves, set before each run's
 # prompt is sent. Journal entries the session records are attributed to it.
 SCHEDULED_TASK_RUN_LABEL_KEY = "omnigent.scheduled_task_run"
+# Server-owned: an automation has continued (or been saved to continue) this
+# session, exempting it from idle retention. Presence is the whole signal; any
+# automation, ever.
+CONTINUED_BY_AUTOMATION_LABEL_KEY = "omnigent.continued_by_automation"
 SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY = "omnigent.scheduled_task_initial_run"
 SCHEDULED_TASK_PENDING_RUN_LABEL_PREFIX = "omnigent.pending_scheduled_run."
 # Server-owned: the session's current loop, shared by all editors.
@@ -371,6 +375,8 @@ _FORK_ONLY_DROPPED_LABEL_KEYS = IMPORT_PROVENANCE_LABEL_KEYS | {
     ARCHIVED_AT_LABEL_KEY,
     # A fork of an automation's copy isn't what the automation runs from.
     SCHEDULED_TASK_SOURCE_LABEL_KEY,
+    # Nor is a fork of a continued session the session an automation continues.
+    CONTINUED_BY_AUTOMATION_LABEL_KEY,
     # Nor is a fork of a session a run launched; the automation doesn't share it.
     SCHEDULED_TASK_LAUNCH_LABEL_KEY,
     # Closing seals only that child (a stopped side chat, a closed sub-agent);
@@ -654,6 +660,16 @@ class ConversationStore(ABC):
     paginated listing, appending items, full-text search,
     updates, and deletion.
     """
+
+    # The live gate for idle-retention coordination, set once the retention
+    # loop is wired: it is evaluated at each use, so pin writes and
+    # continuation saves take their extra coordination only while retention
+    # actually runs — flipped live with the feature flag — and a deployment
+    # with retention off keeps its previous statements. ``None`` never
+    # coordinates. Coordination ordering is safe under a flip: the conditional
+    # archive re-reads protections under its row locks, so closing the gate
+    # cannot undermine an archive transaction already running.
+    idle_archive_gate: Callable[[], bool] | None = None
 
     def sessions_with_pending_inputs(self, session_ids: list[str]) -> list[str]:
         """Find saved inputs among at most 200 sessions in the current workspace."""
@@ -1107,6 +1123,31 @@ class ConversationStore(ABC):
         """
         ...
 
+    def scan_sessions_page(
+        self,
+        *,
+        after: tuple[int, str] | None = None,
+        limit: int = 100,
+    ) -> list[tuple[int, Conversation]]:
+        """Page every session across every workspace in primary-key batches.
+
+        A privileged retention scan, like the reaper's host scan: fixed-size
+        batches walk the ``(workspace_id, id)`` primary-key index with no other
+        SQL predicate, so one query seeks to the cursor and examines only the
+        rows it returns on every dialect. The caller filters the batches;
+        archive state, idle age and parent absence are application-side rules,
+        because any of them as a SQL filter would be residual and could force
+        one page to scan past an unbounded run of excluded rows.
+
+        :param after: Keyset cursor ``(workspace_id, id)`` from the previous
+            page's last row.
+        :param limit: Most sessions to return, 1 to 500.
+        :returns: ``(workspace_id, conversation)`` rows in cursor order, with
+            labels and live state hydrated. Stores without this operation must
+            fail closed.
+        """
+        raise NotImplementedError
+
     def list_project_conversation_ids_page(
         self,
         project_id: str,
@@ -1548,6 +1589,53 @@ class ConversationStore(ABC):
         """
         raise NotImplementedError
 
+    def archive_conversation_if_idle(
+        self,
+        conversation_id: str,
+        *,
+        idle_before: int,
+        chain_ids: tuple[str, ...] = (),
+    ) -> Conversation | None:
+        """Archive only while the session and its creator chain stayed archivable.
+
+        Rechecks the protection rules under the session's and any *chain_ids*
+        creators' row locks — busy live state under the metadata locks, then
+        activity, archive state and any user's pin under the conversation
+        locks — and archives only when all pass, so a resume, pin or new
+        activity that lands while the caller's snapshot was stale keeps the
+        session and its descendants. An already archived creator passes. Stores
+        without this operation must fail closed: the caller keeps the session.
+
+        :param conversation_id: Session to archive, e.g. ``"conv_abc123"``.
+        :param idle_before: Epoch seconds; a newer ``updated_at`` counts as
+            activity and refuses the archive.
+        :param chain_ids: The session's unarchived-at-snapshot creators, root
+            first; a protected creator refuses the descendant's archive.
+        :returns: The archived :class:`Conversation`, or ``None`` when the
+            session is missing, protected or already archived.
+        """
+        raise NotImplementedError
+
+    def note_continuation_target(self, session_id: str, observed: Conversation | None) -> bool:
+        """Mark a session a scheduled task is saved to continue.
+
+        With idle retention off this is a pure ``observed is not None`` — a
+        deployment without archiving adds no statements to the save, and the
+        session is marked at its task's next firing once retention is on. With
+        it on, the write locks the conversation row, refuses an archived session
+        (the task must be saved onto a live one), and stamps the
+        continued-by-automation marker: the conditional idle archive re-reads
+        that marker under the same lock, so a session an automation was just
+        pointed at is never archived afterwards.
+
+        :param session_id: The continued session, e.g. ``"conv_abc123"``.
+        :param observed: The session as the caller just read it, used only
+            while retention is off.
+        :returns: Whether the session exists.
+        """
+        del session_id  # The default implementation cannot mark anything.
+        return observed is not None
+
     @abstractmethod
     def update_conversation_with_changes(
         self,
@@ -1807,12 +1895,16 @@ class ConversationStore(ABC):
         run_id: str,
         *,
         action: Literal["begin", "commit", "rollback"],
+        note_continuation: bool = False,
     ) -> None:
         """Begin or settle a continued run's tentative session attribution.
 
         A rollback removes this attempt from the pending chain even if another
         attempt replaced it. A commit retains it as a valid predecessor once
         sending may have begun. Each operation must be atomic across replicas.
+        ``note_continuation`` also stamps the continued-by-automation marker,
+        exempting the session from idle retention, but only while retention
+        runs.
         """
         raise NotImplementedError
 

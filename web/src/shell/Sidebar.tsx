@@ -6,11 +6,13 @@ import {
   nestedSessionSidebarKey,
 } from "@/lib/nestedSessionDrafts";
 import {
+  EVERY_SESSION_FAMILY_COLLAPSED,
   heldFolderRows,
   orderSessionFamilies,
   isIndentedSibling,
   isSessionPinned,
   sessionFamilyGroups,
+  type CollapsedSessionFamilies,
 } from "@/lib/sessionFamilies";
 import { isSupersededWrite } from "@/lib/supersededWrite";
 import { filterSessionScope, sessionVisibility } from "@/lib/sessionVisibility";
@@ -35,6 +37,7 @@ import {
   useProjectFolderPageSize,
 } from "@/lib/projectFolderPaginationPreferences";
 import { useSessionRowQuickActions } from "@/lib/sessionRowQuickActionsPreferences";
+import { useNestedAgentsPlacement } from "@/lib/nestedAgentsPlacementPreferences";
 import { FactoryAvatar } from "@/projectHome/FactoryAvatar";
 import {
   useFactorySessionRole,
@@ -60,7 +63,6 @@ import {
   type RefObject,
   createContext,
   type ContextType,
-  Fragment,
   memo,
   useCallback,
   useContext,
@@ -438,6 +440,7 @@ import {
   SessionHarnessIcon,
   sessionLocationLabel,
   sessionRepoName,
+  SessionMetaLine,
   SessionUpdatedLabel,
   useSessionBranch,
 } from "./sessionRowMeta";
@@ -457,7 +460,9 @@ import {
   SIDEBAR_GRID_MEMBER_HIGHLIGHT,
   SIDEBAR_GRID_SELECTED_RING,
   SIDEBAR_OPEN_MENU_HIGHLIGHT,
+  SIDEBAR_FAMILY_BRANCH,
   SIDEBAR_FAMILY_LINE,
+  SIDEBAR_FAMILY_STEM,
 } from "./sidebarStyles";
 import { isCanvasPathname } from "@/canvas/canvasNavigation";
 import {
@@ -2211,7 +2216,7 @@ function ProjectFolder({
   onToggleCollapsed: () => void;
   /** Header click outside its chevron; unset leaves the whole header a collapse toggle. */
   onActivate?: () => void;
-  collapsedFamilies: ReadonlySet<string>;
+  collapsedFamilies: CollapsedSessionFamilies;
   onToggleFamily: (familyId: string) => void;
   pinnedConversationIds: string[];
   /** Jump slot per numbered row (the first ten the sidebar lists). */
@@ -2488,6 +2493,7 @@ function ProjectFolder({
         loading={query.isFetchingNextPage}
         marker={hiddenMarker}
         onShowMore={showMore}
+        alignTitleWithFamilies={collapsedFamilies !== EVERY_SESSION_FAMILY_COLLAPSED}
       />
     );
   }
@@ -2554,6 +2560,7 @@ function ProjectFolder({
           marker={marker}
           muted={menuActions.mute?.muted}
           conversations={draftRow ? [draftRow, ...display.rows] : display.rows}
+          familyConversations={conversations}
           heldConversations={expanded ? undefined : [...(draftRow ? [draftRow] : []), ...heldRows]}
           listRef={listRef}
           activeConversationId={activeConversationId}
@@ -2662,10 +2669,13 @@ function ProjectShowMoreRow({
   loading,
   marker,
   onShowMore,
+  alignTitleWithFamilies = false,
 }: {
   loading: boolean;
   marker: SessionState | null;
   onShowMore: () => unknown;
+  /** Start the label at the session titles' edge past the family icon gutter. */
+  alignTitleWithFamilies?: boolean;
 }) {
   return (
     <div className="pl-6">
@@ -2681,6 +2691,7 @@ function ProjectShowMoreRow({
           SIDEBAR_ROW,
           "relative flex w-full cursor-pointer items-center text-left text-muted-foreground transition-colors aria-disabled:cursor-default",
           SIDEBAR_HOVER_HIGHLIGHT,
+          alignTitleWithFamilies && "pl-8",
         )}
       >
         {loading ? (
@@ -2791,15 +2802,15 @@ function ConversationList({
   const grids = useGridSessions();
   const nestedDrafts = useNestedSessionDrafts();
   const draftQueryClient = useQueryClient();
-  const [collapsedFamilies, setCollapsedFamilies] = useState<Set<string>>(
+  const [storedCollapsedFamilies, setCollapsedFamilies] = useState<Set<string>>(
     () => new Set(readStoredStringList(COLLAPSED_SESSION_FAMILIES_STORAGE_KEY)),
   );
   useEffect(() => {
     writeStoredStringList(
       COLLAPSED_SESSION_FAMILIES_STORAGE_KEY,
-      [...collapsedFamilies].slice(-MAX_STORED_COLLAPSED_SESSION_FAMILIES),
+      [...storedCollapsedFamilies].slice(-MAX_STORED_COLLAPSED_SESSION_FAMILIES),
     );
-  }, [collapsedFamilies]);
+  }, [storedCollapsedFamilies]);
   const toggleFamily = useCallback((familyId: string) => {
     setCollapsedFamilies((previous) => {
       const next = new Set(previous);
@@ -2811,6 +2822,11 @@ function ConversationList({
   // Row-invariant values resolved once here and shared with rows via context
   // (see IsMobileContext etc.), so each row doesn't run its own copy.
   const isMobile = useIsMobileViewport();
+  // Phones hide the session title, so they keep nested agents in the sidebar.
+  const nestedAgentsInTitle = useNestedAgentsPlacement() === "title" && !isMobile;
+  const collapsedFamilies: CollapsedSessionFamilies = nestedAgentsInTitle
+    ? EVERY_SESSION_FAMILY_COLLAPSED
+    : storedCollapsedFamilies;
   const serverInfo = useServerInfo();
   // Host metadata is shared by every row tooltip. Resolve it once at the list
   // owner so ordinary rows do not each create their own polling observer.
@@ -4500,6 +4516,7 @@ function ConversationList({
                           collapsedFamilies={collapsedFamilies}
                           onToggleFamily={toggleFamily}
                           conversations={sections.pinned}
+                          familyConversations={loadedSections.pinned}
                           activeConversationId={displayedActiveId}
                           pinnedConversationIds={pinnedConversationIds}
                           sessionShortcutSlots={sessionShortcutSlots}
@@ -4694,6 +4711,7 @@ function ConversationList({
                     <ConversationSection
                       title="Shared with me"
                       conversations={sections.shared}
+                      familyConversations={loadedSections.shared}
                       emptyMessage={
                         sharedListOnly && !sessionStatus ? SIDEBAR_FILTER_EMPTY.shared : undefined
                       }
@@ -4737,6 +4755,7 @@ function ConversationList({
                                     )
                               }
                               conversations={group.conversations}
+                              familyConversations={loadedSections.sessions}
                               emptyMessage={
                                 group.title === "Working" && !sessionStatus
                                   ? emptyMessage
@@ -4760,6 +4779,7 @@ function ConversationList({
                         <ConversationSection
                           title="Sessions"
                           conversations={sections.sessions}
+                          familyConversations={loadedSections.sessions}
                           emptyMessage={sessionStatus ? undefined : SIDEBAR_FILTER_EMPTY[activeTab]}
                           footer={sessionStatus}
                           collapsed={effectiveCollapsedSections.includes("Chats")}
@@ -5664,6 +5684,7 @@ function ConversationSection({
   muted,
   active,
   conversations,
+  familyConversations,
   heldConversations,
   activeConversationId,
   pinnedConversationIds,
@@ -5703,6 +5724,8 @@ function ConversationSection({
   /** Whether this section header represents the current page context. */
   active?: boolean;
   conversations: Conversation[];
+  /** Complete loaded family data before display pagination. */
+  familyConversations: Conversation[];
   /** Rows still listed while collapsed (a project folder's open session). */
   heldConversations?: Conversation[];
   /** The active conversation's resolved top-level root id, or null — each row
@@ -5721,7 +5744,7 @@ function ConversationSection({
   onRenameHeader?: () => void;
   /** Shown in place of the header and its controls while the title is edited. */
   headerEditor?: ReactNode;
-  collapsedFamilies: ReadonlySet<string>;
+  collapsedFamilies: CollapsedSessionFamilies;
   onToggleFamily: (familyId: string) => void;
   onRowClick: (e: MouseEvent<HTMLAnchorElement>) => void;
   onTogglePinned: (conversationId: string) => void;
@@ -5786,7 +5809,27 @@ function ConversationSection({
     const representative = familyRepresentative(row);
     return representative && representative.id !== row.id ? representative.id : undefined;
   };
+  // Title-menu families list only their head, which stands in for the open nested agent.
+  const headsOnly = collapsedFamilies === EVERY_SESSION_FAMILY_COLLAPSED;
+  const activeFamilyId = headsOnly
+    ? familyConversations.find(
+        (row) =>
+          row.id === activeConversationId ||
+          (activeDraftSourceId !== null && row.nested_draft_source_id === activeDraftSourceId),
+      )?.family?.id
+    : undefined;
+  // Counts every loaded nested session, including those a collapsed folder doesn't list.
+  const fullFamilies = headsOnly ? sessionFamilyGroups(familyConversations) : families;
+  const activeFamilyHeadId =
+    activeFamilyId === undefined ? undefined : fullFamilies.get(activeFamilyId)?.[0]?.id;
+  const familyMenuCount = (row: Conversation) => {
+    if (!headsOnly || !row.family) return undefined;
+    const members = fullFamilies.get(row.family.id);
+    if (!members || members[0].id !== row.id) return undefined;
+    return members.filter((member) => member !== row && !member.nested_draft_source_id).length;
+  };
   const familyExpandedState = (row: Conversation) =>
+    !headsOnly &&
     row.family &&
     familyRepresentative(row)?.id === row.id &&
     families.get(row.family.id)!.length > 1
@@ -5919,11 +5962,16 @@ function ConversationSection({
                   familyParentTitle={familyParentTitle(conv)}
                   familyParentId={familyParentId(conv)}
                   familyExpanded={familyExpandedState(conv)}
+                  familyMenuCount={familyMenuCount(conv) || undefined}
+                  alignTitleWithFamilies={!headsOnly}
                   onToggleFamily={() => onToggleFamily(conv.family!.id)}
                   isActive={
                     conv.id === activeConversationId ||
                     conv.nested_draft_source_id === activeDraftSourceId ||
-                    conv.project_draft_name !== undefined
+                    conv.project_draft_name !== undefined ||
+                    (conv.id === activeFamilyHeadId &&
+                      !conv.provisional &&
+                      conv.nested_draft_source_id === undefined)
                   }
                   inActiveGrid={gridMembers.has(conv.id)}
                   gridSelected={conv.id === grids?.selectedSessionId}
@@ -6603,48 +6651,6 @@ function SessionSharedHint({ sharing }: { sharing: SessionSharing }) {
 }
 
 // A row's second line: the "Show" project, environment, repo and branch, each omitted when empty.
-function SessionMetaLine({
-  project,
-  environment,
-  repo,
-  branch,
-}: {
-  project: { name: string; icon: string | null } | null;
-  environment: ReactNode;
-  repo: string | null;
-  branch: string | null;
-}) {
-  const metaIcon = (Icon: LucideIcon) => <Icon aria-hidden className="size-3.5 shrink-0" />;
-  const parts: { key: string; icon: ReactNode; value: ReactNode }[] = [];
-  if (project !== null)
-    parts.push({
-      key: "project",
-      icon: <ProjectRowIcon icon={project.icon} />,
-      value: project.name,
-    });
-  if (environment != null)
-    parts.push({ key: "environment", icon: metaIcon(LaptopIcon), value: environment });
-  if (repo !== null) parts.push({ key: "repo", icon: metaIcon(FolderGit2Icon), value: repo });
-  if (branch !== null) parts.push({ key: "branch", icon: metaIcon(GitBranchIcon), value: branch });
-  if (parts.length === 0) return null;
-  return (
-    <span
-      data-testid="session-row-meta"
-      className="flex w-full min-w-0 items-center gap-1.5 text-sm text-muted-foreground"
-    >
-      {parts.map(({ key, icon, value }, i) => (
-        <Fragment key={key}>
-          {i > 0 && <span aria-hidden>·</span>}
-          <span className="flex min-w-0 items-center gap-1">
-            {icon}
-            <span className={key === "environment" ? "sr-only" : "truncate"}>{value}</span>
-          </span>
-        </Fragment>
-      ))}
-    </span>
-  );
-}
-
 // A label-left, value-right line in the session tooltip's details block. A
 // `suffix` stays visible when a long value truncates.
 function SessionTooltipDetail({
@@ -7062,7 +7068,9 @@ function ConversationRowImpl({
   conversation,
   familyIndented = false,
   familyExpanded,
+  alignTitleWithFamilies = false,
   familyNestedCount,
+  familyMenuCount,
   familyParentTitle,
   familyParentId,
   onToggleFamily,
@@ -7086,8 +7094,12 @@ function ConversationRowImpl({
   conversation: Conversation;
   familyIndented?: boolean;
   familyExpanded?: boolean;
+  /** Reserve the family icon's gutter so every title lines up with nested titles. */
+  alignTitleWithFamilies?: boolean;
   /** Loaded nested sessions under this family parent, for its tooltip. */
   familyNestedCount?: number;
+  /** Nested sessions reached from the session title menu, badged on their hidden family's head. */
+  familyMenuCount?: number;
   /** The family parent's title, for a nested session's tooltip. */
   familyParentTitle?: string;
   /** The family parent's id, so a card that names it as creator can skip "Nested in". */
@@ -7571,6 +7583,15 @@ function ConversationRowImpl({
           {label}
           {hasUnseenMessages && <span className="sr-only"> (unread)</span>}
         </span>
+        {familyMenuCount !== undefined && (
+          <span
+            data-testid="session-row-family-count"
+            className="ml-1.5 shrink-0 text-xs text-muted-foreground tabular-nums"
+          >
+            +{familyMenuCount}
+            <span className="sr-only"> nested {familyMenuCount === 1 ? "agent" : "agents"}</span>
+          </span>
+        )}
       </div>
       {/* Row 2: the "Show" metadata, each part omitted when it has no value. */}
       <SessionMetaLine
@@ -7594,6 +7615,7 @@ function ConversationRowImpl({
   // mode) or wrapped in the right-click ContextMenuTrigger below.
   const rowLink = (
     <div className="relative">
+      {familyExpanded && <span aria-hidden="true" className={SIDEBAR_FAMILY_STEM} />}
       {familyExpanded !== undefined && (
         <button
           type="button"
@@ -7639,8 +7661,9 @@ function ConversationRowImpl({
           "w-full",
           // Touch reaches the row menu by long press.
           "mobile-touch-target",
-          // Aligns the parent title with its nested rows' titles (ml-6 + px-2).
-          familyExpanded !== undefined && "pl-8",
+          // Aligns the parent title with its nested rows' titles (ml-6 + px-2); other
+          // top-level rows keep the same gutter so every title starts at one edge.
+          (familyExpanded !== undefined || (alignTitleWithFamilies && !familyIndented)) && "pl-8",
           // Mobile drops the pin + kebab (see the trailing controls below), so it
           // reserves only what the badge needs — the same width desktop uses at
           // rest, before hover reveals the controls.
@@ -7743,7 +7766,12 @@ function ConversationRowImpl({
         data-sibling-session={familyIndented ? "true" : undefined}
         className={cn("group relative", familyIndented && "ml-6")}
       >
-        {familyIndented && <span aria-hidden="true" className={SIDEBAR_FAMILY_LINE} />}
+        {familyIndented && (
+          <>
+            <span aria-hidden="true" className={SIDEBAR_FAMILY_LINE} />
+            <span aria-hidden="true" className={SIDEBAR_FAMILY_BRANCH} />
+          </>
+        )}
         {draftSourceId && !selectionMode ? (
           <ContextMenu>
             <ContextMenuTrigger asChild>{rowLink}</ContextMenuTrigger>
@@ -7817,7 +7845,12 @@ function ConversationRowImpl({
         }
       }}
     >
-      {familyIndented && <span aria-hidden="true" className={SIDEBAR_FAMILY_LINE} />}
+      {familyIndented && (
+        <>
+          <span aria-hidden="true" className={SIDEBAR_FAMILY_LINE} />
+          <span aria-hidden="true" className={SIDEBAR_FAMILY_BRANCH} />
+        </>
+      )}
       {insertion && (
         <span
           data-testid={pinInsertion ? "pin-order-insertion" : "session-order-insertion"}
@@ -8189,7 +8222,9 @@ const ConversationRow = memo(ConversationRowImpl, (prev, next) => {
   return (
     prev.familyIndented === next.familyIndented &&
     prev.familyExpanded === next.familyExpanded &&
+    prev.alignTitleWithFamilies === next.alignTitleWithFamilies &&
     prev.familyNestedCount === next.familyNestedCount &&
+    prev.familyMenuCount === next.familyMenuCount &&
     prev.familyParentTitle === next.familyParentTitle &&
     prev.familyParentId === next.familyParentId &&
     prev.isActive === next.isActive &&

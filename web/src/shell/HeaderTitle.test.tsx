@@ -34,23 +34,39 @@ beforeEach(() => {
 afterEach(cleanup);
 
 describe("HeaderTitle", () => {
-  it("opens from the rename shortcut with the title selected and saves on Enter", () => {
-    renderTitle(<HeaderTitle conversationId="conv-1" title="Planning" />);
-    expect(screen.getByTestId("header-title")).toHaveAttribute(
-      "aria-keyshortcuts",
-      "Control+Alt+R",
-    );
-    fireEvent.keyDown(window, { code: "KeyR", ctrlKey: true, altKey: true });
+  it.each([false, true])(
+    "opens from the rename shortcut and restores the idle control on Enter (family menu=%s)",
+    (familyMenu) => {
+      renderTitle(
+        <HeaderTitle
+          conversationId="conv-1"
+          title="Planning"
+          idle={familyMenu ? <button type="button">Choose family</button> : undefined}
+        />,
+      );
+      if (familyMenu)
+        expect(screen.getByRole("button", { name: "Choose family" })).toBeInTheDocument();
+      else
+        expect(screen.getByTestId("header-title")).toHaveAttribute(
+          "aria-keyshortcuts",
+          "Control+Alt+R",
+        );
+      fireEvent.keyDown(window, { code: "KeyR", ctrlKey: true, altKey: true });
 
-    const input = screen.getByRole("textbox", { name: "Session name" }) as HTMLInputElement;
-    expect(input).toHaveFocus();
-    expect([input.selectionStart, input.selectionEnd]).toEqual([0, "Planning".length]);
-    fireEvent.change(input, { target: { value: "Roadmap" } });
-    fireEvent.keyDown(input, { code: "KeyR", ctrlKey: true, altKey: true, repeat: true });
-    expect(input).toHaveValue("Roadmap");
-    fireEvent.keyDown(input, { key: "Enter" });
-    expect(mocks.rename).toHaveBeenCalledExactlyOnceWith({ id: "conv-1", title: "Roadmap" });
-  });
+      const input = screen.getByRole("textbox", { name: "Session name" }) as HTMLInputElement;
+      expect(input).toHaveFocus();
+      expect([input.selectionStart, input.selectionEnd]).toEqual([0, "Planning".length]);
+      fireEvent.change(input, { target: { value: "Roadmap" } });
+      fireEvent.keyDown(input, { code: "KeyR", ctrlKey: true, altKey: true, repeat: true });
+      expect(input).toHaveValue("Roadmap");
+      fireEvent.keyDown(input, { key: "Enter" });
+      if (!familyMenu)
+        expect(mocks.rename).toHaveBeenCalledExactlyOnceWith({ id: "conv-1", title: "Roadmap" });
+      expect(screen.queryByRole("textbox", { name: "Session name" })).toBeNull();
+      if (familyMenu)
+        expect(screen.getByRole("button", { name: "Choose family" })).toBeInTheDocument();
+    },
+  );
 
   it("does not open from the shortcut while a rename is saving", () => {
     mocks.pending = true;

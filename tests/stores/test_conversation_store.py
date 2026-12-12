@@ -292,6 +292,27 @@ def test_fork_drops_the_automation_run_label(
     assert not any(key.startswith(SCHEDULED_TASK_PENDING_RUN_LABEL_PREFIX) for key in fork.labels)
 
 
+def test_fork_drops_the_continued_by_automation_marker(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """A fork of a continued session is not the session the automation continues.
+
+    The marker exempts a session from idle retention for good; a person's
+    fork of it is their own session, so the marker must not ride along.
+    """
+    from omnigent.stores.conversation_store import CONTINUED_BY_AUTOMATION_LABEL_KEY
+
+    source = conversation_store.create_conversation(title="continued source")
+    conversation_store.set_labels(source.id, {CONTINUED_BY_AUTOMATION_LABEL_KEY: "1"})
+
+    fork = conversation_store.fork_conversation(source.id)
+
+    assert CONTINUED_BY_AUTOMATION_LABEL_KEY not in fork.labels
+    assert (
+        CONTINUED_BY_AUTOMATION_LABEL_KEY in conversation_store.get_conversation(source.id).labels
+    )
+
+
 def test_worker_finds_its_creator_run_by_the_stored_creator_id(db_uri: str) -> None:
     """A store that names sessions by other ids still gives a worker its creator's run."""
     from omnigent.stores.conversation_store import (
@@ -3270,6 +3291,601 @@ def test_list_conversations_asc_with_after_cursor(
     all_ids = [c.id for c in page1.data + page2.data + page3.data]
     full_asc = conversation_store.list_conversations(limit=100, order="asc")
     assert all_ids == [c.id for c in full_asc.data]
+
+
+def test_scan_sessions_pages_keyset_batches_across_workspaces(
+    conversation_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The retention scan pages raw primary-key batches across every workspace.
+
+    The batches carry every session — archived, sub-agent and recently updated
+    rows included — because the sweep filters them in the application; the
+    SQL side stays a pure covering-index walk so one query examines only the
+    rows it returns. Keyset continuation reproduces a single full read, each
+    row reports its workspace, and an empty page reads no labels.
+    """
+    from omnigent.db.db_models import workspace_scope
+    from omnigent.stores.conversation_store import (
+        CREATED_BY_SESSION_LABEL_KEY,
+        SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
+    )
+
+    idle = conversation_store.create_conversation(
+        labels={"omnigent.pinned.x": "1", SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY: "task-1"}
+    )
+    recent = conversation_store.create_conversation()
+    child = conversation_store.create_conversation(parent_conversation_id=recent.id)
+    archived = conversation_store.create_conversation()
+    conversation_store.update_conversation(archived.id, archived=True)
+    # The same caller-supplied id in two workspaces: the label maps must stay
+    # per-workspace, or one workspace's provenance decides the other's archive.
+    shared_id = "aabbccddeeff00112233445566778899"
+    shared_local = conversation_store.create_conversation(
+        conversation_id=shared_id, labels={SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY: "task-2"}
+    )
+    with workspace_scope(7):
+        other_workspace = conversation_store.create_conversation(
+            labels={CREATED_BY_SESSION_LABEL_KEY: idle.id}
+        )
+        shared_tenant = conversation_store.create_conversation(
+            conversation_id=shared_id, labels={CREATED_BY_SESSION_LABEL_KEY: shared_id}
+        )
+
+    full = conversation_store.scan_sessions_page(limit=100)
+    expected = [
+        (0, row.id)
+        for row in sorted((idle, recent, child, archived, shared_local), key=lambda c: c.id)
+    ]
+    expected.extend(
+        (7, row.id) for row in sorted((other_workspace, shared_tenant), key=lambda c: c.id)
+    )
+    assert [(workspace, session.id) for workspace, session in full] == expected
+    by_workspace_and_id = {(workspace, session.id): session for workspace, session in full}
+    # Only the bounded provenance keys are hydrated — a pin is not — and each
+    # workspace's row carries its own labels alone.
+    assert by_workspace_and_id[(0, idle.id)].labels == {
+        SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY: "task-1"
+    }
+    assert by_workspace_and_id[(0, shared_id)].labels == {
+        SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY: "task-2"
+    }
+    assert by_workspace_and_id[(7, other_workspace.id)].labels == {
+        CREATED_BY_SESSION_LABEL_KEY: idle.id
+    }
+    assert by_workspace_and_id[(7, shared_id)].labels == {CREATED_BY_SESSION_LABEL_KEY: shared_id}
+    assert by_workspace_and_id[(0, child.id)].parent_conversation_id == recent.id
+    assert by_workspace_and_id[(0, archived.id)].archived is True
+
+    walked: list[tuple[int, str]] = []
+    cursor = None
+    while True:
+        page = conversation_store.scan_sessions_page(after=cursor, limit=1)
+        if not page:
+            break
+        walked.append((page[0][0], page[0][1].id))
+        workspace, last = page[-1]
+        cursor = (workspace, last.id)
+    assert walked == expected
+
+    # An empty page (the read past the table's end) must not read labels: an
+    # unrestricted label query would load the whole label table.
+    from tests._helpers.statements import recorded_statements
+
+    with recorded_statements(engines=[conversation_store._conv_engine]) as statements:
+        assert conversation_store.scan_sessions_page(after=cursor, limit=100) == []
+    assert not any("conversation_labels" in statement for statement in statements), statements
+
+    with pytest.raises(ValueError, match="limit"):
+        conversation_store.scan_sessions_page(limit=0)
+
+
+def test_scan_sessions_pages_seek_the_primary_key_without_a_sort(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """Each scan page and its label read walk indexes and never sort or scan.
+
+    A sort or a table scan would examine unbounded rows per page, which the
+    database contract forbids: every query must examine only the rows it
+    returns — the conversation page from the primary-key index, and the label
+    read as an exact-key seek on the label table's primary key.
+    """
+    from sqlalchemy import event
+
+    engine = conversation_store._conv_engine
+    if engine.dialect.name != "sqlite":
+        pytest.skip("asserts the SQLite query plan")
+    root = conversation_store.create_conversation(
+        labels={"omnigent.scheduled_task_origin": "task-1"}
+    )
+    # A run of sub-agent children between the root and later rows must not
+    # force the page past them.
+    for _ in range(20):
+        conversation_store.create_conversation(parent_conversation_id=root.id)
+    conversation_store.create_conversation()
+
+    executed: list[tuple[str, Any]] = []
+
+    def _record(_conn: Any, _cursor: Any, statement: str, parameters: Any, *_: Any) -> None:
+        if statement.lstrip().upper().startswith("SELECT") and (
+            "FROM conversations" in statement or "FROM conversation_labels" in statement
+        ):
+            executed.append((statement, parameters))
+
+    event.listen(engine, "before_cursor_execute", _record)
+    try:
+        first = conversation_store.scan_sessions_page(limit=1)
+        workspace, last = first[-1]
+        conversation_store.scan_sessions_page(after=(workspace, last.id), limit=1)
+    finally:
+        event.remove(engine, "before_cursor_execute", _record)
+
+    conversation_statements = [entry for entry in executed if "FROM conversations" in entry[0]]
+    label_statements = [entry for entry in executed if "FROM conversation_labels" in entry[0]]
+    assert len(conversation_statements) == 2
+    assert len(label_statements) == 2
+
+    def _plan(statement: str, parameters: Any) -> list[str]:
+        with engine.connect() as connection:
+            return [
+                row[-1]
+                for row in connection.exec_driver_sql(
+                    f"EXPLAIN QUERY PLAN {statement}", parameters
+                )
+            ]
+
+    conversation_plans = [_plan(*entry) for entry in conversation_statements]
+    label_plans = [_plan(*entry) for entry in label_statements]
+    for plan in [*conversation_plans, *label_plans]:
+        assert not any("TEMP B-TREE" in step for step in plan), plan
+    for plan in conversation_plans:
+        # Both conversation pages walk the primary-key index in order; no
+        # table scan that would examine rows past the page.
+        assert any("sqlite_autoindex_conversations_1" in step for step in plan), plan
+    # The cursor page seeks to the cursor rather than scanning from the start.
+    assert any("SEARCH conversations USING INDEX" in step for step in conversation_plans[1]), (
+        conversation_plans[1]
+    )
+    # Each label read seeks the label table's primary key by conversation and
+    # the bounded exact provenance keys — never a table scan, which could
+    # examine every label row.
+    for plan in label_plans:
+        assert any("sqlite_autoindex_conversation_labels_1" in step for step in plan), plan
+        assert not any("SCAN conversation_labels" in step for step in plan), plan
+
+
+def test_archive_if_idle_refuses_protected_sessions(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """The conditional archive keeps pinned, busy and label-capped sessions.
+
+    The pin read compares keys in application code — a key range in SQL would
+    follow the database's collation — and a session with more labels than the
+    read cap is kept because a pin could sit past it.
+    """
+    from omnigent.db.db_models import SqlConversationLabel
+    from omnigent.stores.conversation_store import (
+        PINNED_LABEL_KEY,
+        family_pinned_label_key,
+        pinned_label_key,
+    )
+
+    plain = conversation_store.create_conversation(title="plain")
+    pinned = conversation_store.create_conversation(title="pinned")
+    conversation_store.set_labels(pinned.id, {pinned_label_key("u@example.test"): "1"})
+    family_pinned = conversation_store.create_conversation(title="family pinned")
+    # Family pins are server-owned on the public path; write the row directly.
+    with conversation_store._conv_session("test_setup") as label_session:
+        label_session.merge(
+            SqlConversationLabel(
+                workspace_id=0,
+                conversation_id=family_pinned.id,
+                key=family_pinned_label_key("u@example.test"),
+                value="1",
+                updated_at=1,
+            )
+        )
+    busy = conversation_store.create_conversation(title="busy")
+    conversation_store.set_session_live_status(busy.id, "running")
+    capped = conversation_store.create_conversation(title="capped")
+    from omnigent.stores.conversation_store.sqlalchemy_store import _PIN_LABEL_READ_CAP
+
+    conversation_store.set_labels(
+        capped.id, {f"omnigent.label.{index}": str(index) for index in range(_PIN_LABEL_READ_CAP)}
+    )
+    # The bare canonical key protects too, even though the web client writes
+    # per-user keys.
+    bare = conversation_store.create_conversation(title="bare pin")
+    conversation_store.set_labels(bare.id, {PINNED_LABEL_KEY: "1"})
+
+    far_future = 4_000_000_000
+    assert (
+        conversation_store.archive_conversation_if_idle(plain.id, idle_before=far_future)
+        is not None
+    )
+    for protected in (pinned, family_pinned, busy, capped, bare):
+        assert (
+            conversation_store.archive_conversation_if_idle(protected.id, idle_before=far_future)
+            is None
+        )
+        assert conversation_store.get_conversation(protected.id).archived is False
+    # A session marked as continued by any automation is refused too.
+    from omnigent.stores.conversation_store import CONTINUED_BY_AUTOMATION_LABEL_KEY
+
+    marked = conversation_store.create_conversation(title="continued")
+    conversation_store.set_labels(marked.id, {CONTINUED_BY_AUTOMATION_LABEL_KEY: "1"})
+    assert (
+        conversation_store.archive_conversation_if_idle(marked.id, idle_before=far_future) is None
+    )
+    assert conversation_store.get_conversation(marked.id).archived is False
+
+    # The pin survives every refused write.
+    assert (
+        pinned_label_key("u@example.test") in conversation_store.get_conversation(pinned.id).labels
+    )
+
+
+def test_archive_if_idle_rolls_back_when_an_unlocking_pin_lands_mid_write(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """A pin that commits inside the archive transaction rolls the write back.
+
+    Real two transactions: the archive runs with a hook on its row update, and
+    a label-row insert — what an older, non-row-locking pin writer in a mixed
+    fleet does — commits on a second connection while the first still holds
+    its locks. The locked second pin read must see it and roll the archive,
+    its flag and its timestamp label, back.
+    """
+    engine = conversation_store._conv_engine
+    if engine.dialect.name in ("sqlite", "cockroachdb"):
+        pytest.skip("needs a commit inside another open transaction")
+    from sqlalchemy import event, insert
+
+    from omnigent.db.db_models import SqlConversationLabel, current_workspace_id
+    from omnigent.stores.conversation_store import pinned_label_key
+
+    session = conversation_store.create_conversation(title="raced")
+    pin_key = pinned_label_key("owner@example.test")
+    far_future = 4_000_000_000
+    racing_write = threading.Event()
+
+    def _plant_pin(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+        if not statement.lstrip().upper().startswith("UPDATE CONVERSATIONS"):
+            return
+        if racing_write.is_set():
+            return
+        racing_write.set()
+        with conversation_store._conv_session_immediate("pin_race") as racing:
+            racing.execute(
+                insert(SqlConversationLabel).values(
+                    workspace_id=current_workspace_id(),
+                    conversation_id=session.id,
+                    key=pin_key,
+                    value="1",
+                    updated_at=1,
+                )
+            )
+
+    event.listen(engine, "before_cursor_execute", _plant_pin)
+    try:
+        assert (
+            conversation_store.archive_conversation_if_idle(session.id, idle_before=far_future)
+            is None
+        )
+    finally:
+        event.remove(engine, "before_cursor_execute", _plant_pin)
+
+    assert racing_write.is_set()
+    # The rollback undid the archive flag and timestamp; the racing pin itself
+    # survived and now protects the session.
+    fetched = conversation_store.get_conversation(session.id)
+    assert fetched.archived is False
+    assert "omnigent.archived_at" not in fetched.labels
+    assert pin_key in fetched.labels
+
+
+def test_archive_if_idle_rolls_back_when_a_marker_lands_mid_write(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """A continuation marker committed inside the archive transaction refuses it.
+
+    Real two transactions: the archive runs with a hook on its row update, and
+    a marker written on a second connection — what a save on a replica that
+    races this archive does — commits while the first still holds its locks.
+    The locked second protection read must see it and roll the archive back.
+    """
+    engine = conversation_store._conv_engine
+    if engine.dialect.name in ("sqlite", "cockroachdb"):
+        pytest.skip("needs a commit inside another open transaction")
+    from sqlalchemy import event, insert
+
+    from omnigent.db.db_models import SqlConversationLabel, current_workspace_id
+    from omnigent.stores.conversation_store import CONTINUED_BY_AUTOMATION_LABEL_KEY
+
+    session = conversation_store.create_conversation(title="raced marker")
+    far_future = 4_000_000_000
+    racing_write = threading.Event()
+
+    def _plant_marker(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+        if not statement.lstrip().upper().startswith("UPDATE CONVERSATIONS"):
+            return
+        if racing_write.is_set():
+            return
+        racing_write.set()
+        with conversation_store._conv_session_immediate("marker_race") as racing:
+            racing.execute(
+                insert(SqlConversationLabel).values(
+                    workspace_id=current_workspace_id(),
+                    conversation_id=session.id,
+                    key=CONTINUED_BY_AUTOMATION_LABEL_KEY,
+                    value="1",
+                    updated_at=1,
+                )
+            )
+
+    event.listen(engine, "before_cursor_execute", _plant_marker)
+    try:
+        assert (
+            conversation_store.archive_conversation_if_idle(session.id, idle_before=far_future)
+            is None
+        )
+    finally:
+        event.remove(engine, "before_cursor_execute", _plant_marker)
+
+    assert racing_write.is_set()
+    # The rollback undid the archive flag and timestamp; the racing marker
+    # survived, and a later sweep keeps the session.
+    fetched = conversation_store.get_conversation(session.id)
+    assert fetched.archived is False
+    assert "omnigent.archived_at" not in fetched.labels
+    assert CONTINUED_BY_AUTOMATION_LABEL_KEY in fetched.labels
+
+
+def test_loop_supersession_publication_serializes_with_loop_arming(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """Loop supersession cannot commit inside a loop-arming transaction.
+
+    Real two transactions: arm_loop pauses holding the conversation row lock,
+    and the supersession publication — which takes the same lock — runs on
+    another connection. It must wait for the arming rather than committing
+    invisibly inside it; once it lands, the next arming is refused.
+    """
+    engine = conversation_store._conv_engine
+    if engine.dialect.name in ("sqlite", "cockroachdb"):
+        pytest.skip("needs row locks across two open transactions")
+    import concurrent.futures
+
+    from sqlalchemy import event
+
+    from omnigent.stores.conversation_store import (
+        LOOP_TIMER_SUPERSEDED_LABEL_KEY,
+        LoopSessionSupersededError,
+    )
+
+    conversation = conversation_store.create_conversation(title="loop session")
+    armed_at_probe = threading.Event()
+    resume_arming = threading.Event()
+
+    def _pause_before_arming(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+        # Pause once, on the arming's label read; the hook is armed from the
+        # moment the event is set, and every later read passes through.
+        if "FROM conversation_labels" not in statement or armed_at_probe.is_set():
+            return
+        armed_at_probe.set()
+        resume_arming.wait(10)
+
+    event.listen(engine, "before_cursor_execute", _pause_before_arming)
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            arming = pool.submit(conversation_store.arm_loop, conversation.id, "timer-1")
+            assert armed_at_probe.wait(10)
+            supersede = pool.submit(
+                conversation_store.set_labels,
+                conversation.id,
+                {LOOP_TIMER_SUPERSEDED_LABEL_KEY: "1"},
+            )
+            # The publication cannot commit while the arming holds the lock.
+            assert (
+                conversation_store.get_labels(conversation.id, (LOOP_TIMER_SUPERSEDED_LABEL_KEY,))
+                == {}
+            )
+            resume_arming.set()
+            assert arming.result(20) is None  # No loop was armed before.
+            supersede.result(20)
+
+        assert (
+            LOOP_TIMER_SUPERSEDED_LABEL_KEY
+            in conversation_store.get_conversation(conversation.id).labels
+        )
+        with pytest.raises(LoopSessionSupersededError):
+            conversation_store.arm_loop(conversation.id, "timer-2")
+    finally:
+        event.remove(engine, "before_cursor_execute", _pause_before_arming)
+
+
+def test_pin_writes_keep_their_disabled_path_statements(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """Pin operations gain no conversation-row write while retention is off.
+
+    Only an enabled idle archive needs pin writes to serialize through the
+    conversation-row lock: with it off — the default — pinning, unpinning and
+    family pins keep their previous statements, and only the enabled
+    counterpart takes the lock.
+    """
+    from omnigent.stores.conversation_store import pinned_label_key
+    from tests._helpers.statements import recorded_statements
+
+    conv = conversation_store.create_conversation()
+    partner = conversation_store.create_conversation()
+    conversation_store.add_new_sibling(conv.id, partner.id, user_id="owner@example.test")
+    pin_key = pinned_label_key("owner@example.test")
+
+    with recorded_statements(engines=[conversation_store._conv_engine]) as statements:
+        conversation_store.set_labels(conv.id, {"omnigent.note": "one"})
+        conversation_store.set_labels(conv.id, {pin_key: "1"})
+        conversation_store.delete_label(conv.id, pin_key)
+        conversation_store.set_family_pin(conv.id, "1", user_id="owner@example.test")
+        conversation_store.set_family_pin(conv.id, "", user_id="owner@example.test")
+    assert not any("UPDATE conversations" in statement for statement in statements), statements
+
+    conversation_store.idle_archive_gate = lambda: True
+    with recorded_statements(engines=[conversation_store._conv_engine]) as statements:
+        conversation_store.set_labels(conv.id, {pin_key: "1"})
+        conversation_store.delete_label(conv.id, pin_key)
+        conversation_store.set_family_pin(conv.id, "1", user_id="owner@example.test")
+    # Every enabled pin write takes the conversation-row lock — a row UPDATE
+    # on SQLite, a locking read where the dialect supports one.
+    assert any(
+        "UPDATE conversations" in statement or "FOR UPDATE" in statement.upper()
+        for statement in statements
+    ), statements
+
+
+def test_archive_if_idle_serializes_with_family_pin_publication(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """A family pin cannot commit inside the archive transaction.
+
+    Real two transactions: the archive pauses holding the member's row lock,
+    and the family-pin publication — which locks every member row first —
+    runs on another connection. It must wait for the archive rather than
+    committing invisibly inside it; when it wins the race instead, the
+    archive's pin read refuses the write.
+    """
+    engine = conversation_store._conv_engine
+    if engine.dialect.name in ("sqlite", "cockroachdb"):
+        pytest.skip("needs row locks across two open transactions")
+    import concurrent.futures
+
+    from sqlalchemy import event
+
+    from omnigent.stores.conversation_store import (
+        SCHEDULED_TASK_ORIGIN_LABEL_KEY,
+        family_pinned_label_key,
+    )
+
+    representative = conversation_store.create_conversation(title="representative")
+    member = conversation_store.create_conversation(
+        labels={SCHEDULED_TASK_ORIGIN_LABEL_KEY: "task-1"}, title="automation member"
+    )
+    conversation_store.add_new_sibling(representative.id, member.id, user_id="owner@example.test")
+    # The member locks serialize family pins only while retention runs.
+    conversation_store.idle_archive_gate = lambda: True
+    far_future = 4_000_000_000
+    archive_at_probe = threading.Event()
+    resume_archive = threading.Event()
+
+    def _pause_before_pin_read(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+        # Pause once, on the archive's first pin read; the hook is armed from
+        # the moment the event is set, and every later read passes through.
+        if "FROM conversation_labels" not in statement or archive_at_probe.is_set():
+            return
+        archive_at_probe.set()
+        resume_archive.wait(10)
+
+    event.listen(engine, "before_cursor_execute", _pause_before_pin_read)
+    try:
+        # First ordering: the archive holds the member's row lock, so the
+        # family pin waits for it and lands after.
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            archive = pool.submit(
+                conversation_store.archive_conversation_if_idle,
+                member.id,
+                idle_before=far_future,
+            )
+            assert archive_at_probe.wait(10)
+            family_pin = pool.submit(
+                conversation_store.set_family_pin,
+                representative.id,
+                "1",
+                user_id="owner@example.test",
+            )
+            # The publication cannot commit while the archive holds the lock.
+            assert (
+                conversation_store.get_labels(
+                    member.id, (family_pinned_label_key("owner@example.test"),)
+                )
+                == {}
+            )
+            resume_archive.set()
+            assert archive.result(20) is not None
+            family_pin.result(20)
+
+        fetched = conversation_store.get_conversation(member.id)
+        assert fetched.archived is True
+        assert family_pinned_label_key("owner@example.test") in fetched.labels
+
+        # Second ordering: the pin commits first, and the archive refuses.
+        other = conversation_store.create_conversation(
+            labels={SCHEDULED_TASK_ORIGIN_LABEL_KEY: "task-2"}, title="second member"
+        )
+        conversation_store.add_new_sibling(
+            representative.id, other.id, user_id="owner@example.test"
+        )
+        conversation_store.set_family_pin(representative.id, "1", user_id="owner@example.test")
+        assert (
+            conversation_store.archive_conversation_if_idle(other.id, idle_before=far_future)
+            is None
+        )
+        assert conversation_store.get_conversation(other.id).archived is False
+    finally:
+        event.remove(engine, "before_cursor_execute", _pause_before_pin_read)
+
+
+def test_archive_if_idle_refuses_a_child_whose_creator_is_protected(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """The conditional write protects the creator chain, not just the session."""
+    creator = conversation_store.create_conversation(title="creator")
+    child = conversation_store.create_conversation(title="child")
+    far_future = 4_000_000_000
+
+    # A pinned creator keeps the child.
+    conversation_store.set_labels(creator.id, {"omnigent.pinned.u@example.test": "1"})
+    assert (
+        conversation_store.archive_conversation_if_idle(
+            child.id, idle_before=far_future, chain_ids=(creator.id,)
+        )
+        is None
+    )
+    assert conversation_store.get_conversation(child.id).archived is False
+
+    # An already archived creator no longer protects it.
+    conversation_store.update_conversation(creator.id, archived=True)
+    assert (
+        conversation_store.archive_conversation_if_idle(
+            child.id, idle_before=far_future, chain_ids=(creator.id,)
+        )
+        is not None
+    )
+    assert conversation_store.get_conversation(child.id).archived is True
+
+    # A creator restored after the caller's snapshot protects it again: the
+    # write re-decides the restored row under its locks, where the restore
+    # itself counts as activity inside the window.
+    import time as time_module
+
+    from omnigent.db.db_models import SqlConversation as SqlConversationRow
+
+    restored_creator = conversation_store.create_conversation(title="restored creator")
+    restored_child = conversation_store.create_conversation(title="restored child")
+    conversation_store.update_conversation(restored_creator.id, archived=True)
+    with conversation_store._conv_session("test_setup") as setup:
+        row = setup.get(SqlConversationRow, (0, restored_child.id))
+        assert row is not None
+        row.updated_at = 1  # Idle far past the window.
+    conversation_store.update_conversation(restored_creator.id, archived=False)
+    assert (
+        conversation_store.archive_conversation_if_idle(
+            restored_child.id,
+            idle_before=time_module.time() - 60,
+            chain_ids=(restored_creator.id,),
+        )
+        is None
+    )
+    assert conversation_store.get_conversation(restored_child.id).archived is False
 
 
 # ── list_items type filter ────────────────────────────

@@ -120,7 +120,8 @@ export interface OmnigentCollection<T extends JsonValue = JsonValue> {
   ) => Promise<OmnigentDocument<T>>;
   delete: (id: string, options: OmnigentConditionalOptions) => Promise<OmnigentDeletedDocument>;
   /**
-   * Polls the first page every `intervalMs` and calls `listener` with each snapshot, starting with
+   * Re-reads the first page when its collection changes, at least every five minutes, and calls `listener` with each
+   * snapshot (`intervalMs` is the polling cadence on hosts without change checks), starting with
    * `loading`, or with a `live` one marked `cached` when an earlier load read this page:
    * `collection.watch((snapshot) => render(snapshot.items), { intervalMs: 2000 })`.
    * It is not an async iterator.

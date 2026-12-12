@@ -520,6 +520,7 @@ class PersistentTaskScheduler:
         session_busy: SessionBusy | None = None,
         trigger_check: TriggerCheck | None = None,
         trigger_poll: TriggerPollResolver | None = None,
+        on_poll: Callable[[], Awaitable[None]] | None = None,
         now: Callable[[], float] = time.time,
         poll_seconds: float = DEFAULT_SCHEDULER_CONFIG.poll_seconds,
         renewal_seconds: float = DEFAULT_SCHEDULER_CONFIG.renewal_seconds,
@@ -559,6 +560,9 @@ class PersistentTaskScheduler:
         self._trigger_check = trigger_check
         self._trigger_poll = resolver
         self._trigger_checks: LRUCache[tuple[int, str], _TriggerCheckRun] = LRUCache(maxsize=4096)
+        # Work the poll loop runs after its own tasks, like idle retention;
+        # the callback must return promptly so it cannot stall the next poll.
+        self._on_poll = on_poll
         self._now = now
         self._poll_seconds = config.poll_seconds
         self._renewal_seconds = config.renewal_seconds
@@ -623,6 +627,8 @@ class PersistentTaskScheduler:
         while True:
             try:
                 await self.poll_once()
+                if self._on_poll is not None:
+                    await self._on_poll()
             except Exception:
                 _logger.exception(
                     "Could not check scheduled tasks for work; will check again on the next poll",
