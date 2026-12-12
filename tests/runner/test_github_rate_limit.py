@@ -228,17 +228,17 @@ def test_a_rate_limit_on_one_host_keeps_another_hosts_failing_sign_in(
     assert [account["state"] for account in aged] == [None]
 
 
-def _two_logins(octo: str | None = None, work: str | None = None) -> str:
-    """Two logins on ``_HOST``, ``octo`` active: each one's check error, None for a pass."""
+def _two_logins(octo: str | None = None, work: str | None = None, active: str = "octo") -> str:
+    """Two logins on ``_HOST``, ``active`` active: each one's check error, None for a pass."""
     accounts = []
     for login, error in (("octo", octo), ("work", work)):
-        account = {"login": login, "active": login == "octo", "host": _HOST}
+        account = {"login": login, "active": login == active, "host": _HOST}
         account.update({"state": "error", "error": error} if error else {"state": "success"})
         accounts.append(account)
     return json.dumps({"hosts": {_HOST: accounts}})
 
 
-@pytest.mark.parametrize("cache", ["absent", "valid", "expired"])
+@pytest.mark.parametrize("cache", ["absent", "valid", "expired", "switched"])
 def test_a_rate_limited_login_keeps_a_healthy_login_on_its_host_to_switch_to(
     answers: list[tuple[int | None, str, str]], monkeypatch: pytest.MonkeyPatch, cache: str
 ) -> None:
@@ -252,9 +252,26 @@ def test_a_rate_limited_login_keeps_a_healthy_login_on_its_host_to_switch_to(
         github_resource._reference_info("/root", _PR)
         clock[0] += (
             github_resource._ACCOUNTS_FRESH_SECONDS + 1
-            if cache == "valid"
+            if cache != "expired"
             else github_resource._ACCOUNTS_LAST_GOOD_SECONDS + 1
         )
+    if cache == "switched":
+        # The host's active login is now `work`, and both checks ran into a limit: each
+        # keeps its last state, but who is active is what gh says now, refresh after refresh.
+        limit = "API rate limit exceeded for user."
+        for _ in range(2):
+            answers.extend([(1, _two_logins(limit, limit, active="work"), ""), _UNAUTHORIZED])
+            info = github_resource._reference_info("/root", _PR)
+            clock[0] += github_resource._ACCOUNTS_FRESH_SECONDS + 1
+            active = {account["login"]: account["active"] for account in info["accounts"]}
+            assert active == {"octo": False, "work": True}
+            assert {account["state"] for account in info["accounts"]} == {"success"}
+            assert info["selected_account"] == "work"
+        # gh then gives no listing at all: the kept one says the same.
+        answers.extend([(1, "not json", ""), _UNAUTHORIZED])
+        info = github_resource._reference_info("/root", _PR)
+        assert info["selected_account"] == "work"
+        return
     # The active login's check ran into a limit; the other login's check passed.
     answers.extend([(1, _two_logins(octo="API rate limit exceeded for user."), ""), _UNAUTHORIZED])
 

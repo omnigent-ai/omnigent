@@ -765,10 +765,14 @@ def _partly_answered(accounts: list[dict[str, Any]]) -> _AccountsAnswer:
     ]
     last_good = _cached_accounts(_ACCOUNTS_LAST_GOOD_SECONDS)
     if last_good is not None:
-        _keep_answered_accounts(answered, frozenset(limited))
+        _keep_answered_accounts(answered, limited)
     cached = {_account_key(a): a for a in (last_good.accounts if last_good else [])}
+    # gh's listing says who the account is now, active or not; only its state is kept.
     kept = [
-        cached.get(key) or {**{k: v for k, v in account.items() if k != "_error"}, "state": None}
+        {
+            **{k: v for k, v in account.items() if k != "_error"},
+            "state": cached[key].get("state") if key in cached else None,
+        }
         for key, account in limited.items()
     ]
     listed = answered + kept
@@ -781,18 +785,22 @@ def _partly_answered(accounts: list[dict[str, Any]]) -> _AccountsAnswer:
 
 
 def _keep_answered_accounts(
-    answered: list[dict[str, Any]], limited: frozenset[tuple[str, str]]
+    answered: list[dict[str, Any]], limited: dict[tuple[str, str], dict[str, Any]]
 ) -> None:
     """Put the answered accounts in the kept listing, so a later check with no answer never
     brings back an older success. The kept listing keeps its age, and with it the limited
-    accounts' last good states.
+    accounts' last good states, under what gh lists for them now.
     """
     global _accounts_listed
     with _accounts_lock:
         if (previous := _accounts_listed) is None:
             return
         kept_clock, _, previous_accounts, kept_at, read_budget = previous
-        kept = [a for a in previous_accounts if _account_key(a) in limited]
+        kept = [
+            {**{k: v for k, v in limited[key].items() if k != "_error"}, "state": a.get("state")}
+            for a in previous_accounts
+            if (key := _account_key(a)) in limited
+        ]
         accounts = [dict(a) for a in answered] + kept
         authenticated = any(a.get("state") == "success" for a in accounts)
         _accounts_listed = (kept_clock, authenticated, accounts, kept_at, read_budget)
