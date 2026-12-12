@@ -468,19 +468,57 @@ def test_fail_closed_unknown_event_fails_open() -> None:
     assert fail_closed_hook_output("SomeNewEvent") is None
 
 
-def test_fail_ask_pre_tool_use_returns_ask() -> None:
+def test_fail_ask_pre_tool_use_returns_ask(monkeypatch: pytest.MonkeyPatch) -> None:
     """
     ``fail_ask_hook_output`` returns ``permissionDecision: "ask"`` for ``PreToolUse``.
 
     Using ``"ask"`` explicitly prompts the user regardless of permission mode
     (unlike ``None``, which fails open in ``bypassPermissions``/``acceptEdits``).
     """
+    monkeypatch.delenv("OMNIGENT_POLICY_UNAVAILABLE_ACTION", raising=False)
     output = fail_ask_hook_output("PreToolUse")
     assert output is not None
     hook = output["hookSpecificOutput"]
     assert hook["hookEventName"] == "PreToolUse"
     assert hook["permissionDecision"] == "ask"
     assert hook["permissionDecisionReason"]
+
+
+@pytest.mark.parametrize("raw", ["", "ask", "ASK", " ask "])
+def test_fail_ask_pre_tool_use_respects_explicit_ask_override(
+    monkeypatch: pytest.MonkeyPatch, raw: str
+) -> None:
+    """Empty or explicit ``ask`` override preserves interactive approval."""
+    monkeypatch.setenv("OMNIGENT_POLICY_UNAVAILABLE_ACTION", raw)
+    output = fail_ask_hook_output("PreToolUse")
+    assert output is not None
+    assert output["hookSpecificOutput"]["permissionDecision"] == "ask"
+
+
+@pytest.mark.parametrize("raw", ["deny", "DENY", " deny ", "allow", "unknown"])
+def test_fail_ask_pre_tool_use_fails_closed_when_deny_or_invalid(
+    monkeypatch: pytest.MonkeyPatch, raw: str
+) -> None:
+    """``deny`` (and any unrecognized non-empty value) denies ``PreToolUse`` instead of asking."""
+    monkeypatch.setenv("OMNIGENT_POLICY_UNAVAILABLE_ACTION", raw)
+    output = fail_ask_hook_output("PreToolUse", "server connection refused")
+    assert output is not None
+    hook = output["hookSpecificOutput"]
+    assert hook["hookEventName"] == "PreToolUse"
+    assert hook["permissionDecision"] == "deny"
+    assert "server connection refused" in hook["permissionDecisionReason"]
+
+
+def test_fail_ask_deny_override_preserves_other_hook_events(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With ``deny`` configured, ``UserPromptSubmit`` still blocks and result hooks fail open."""
+    monkeypatch.setenv("OMNIGENT_POLICY_UNAVAILABLE_ACTION", "deny")
+    prompt_out = fail_ask_hook_output("UserPromptSubmit")
+    assert prompt_out is not None
+    assert prompt_out["decision"] == "block"
+    assert fail_ask_hook_output("PostToolUse") is None
+    assert fail_ask_hook_output("PostToolUseFailure") is None
 
 
 def test_fail_ask_pre_tool_use_with_detail_includes_detail() -> None:
@@ -1414,6 +1452,7 @@ async def test_hook_outage_grid(
     from omnigent.harnesses.claude_native import bridge as relay_bridge
     from omnigent.harnesses.claude_native import hook as permission_hook
 
+    monkeypatch.delenv(native_policy_hook.POLICY_UNAVAILABLE_ACTION_ENV, raising=False)
     now = 0.0
     attempts: list[tuple[float, dict[str, object]]] = []
     sleeps: list[float] = []
@@ -1588,6 +1627,7 @@ async def test_policy_hook_absolute_deadline(
     from omnigent.harnesses.kimi_native import hook as kimi_hook
     from omnigent.harnesses.pi_native import bridge as pi_bridge
 
+    monkeypatch.delenv(native_policy_hook.POLICY_UNAVAILABLE_ACTION_ENV, raising=False)
     now = 0.0
     bodies: list[dict[str, object]] = []
     disconnected = threading.Event()

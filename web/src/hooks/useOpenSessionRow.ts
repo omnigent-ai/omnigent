@@ -85,6 +85,8 @@ export async function fetchConversationById(
         ? wire.pending_elicitations.length
         : 0,
       status: wire.status ?? "idle",
+      background_work_running: wire.background_work_running ?? undefined,
+      blocked_on: wire.blocked_on ?? null,
       runner_online: wire.runner_online ?? undefined,
       host_online: wire.host_online ?? undefined,
       git_branch: wire.git_branch ?? null,

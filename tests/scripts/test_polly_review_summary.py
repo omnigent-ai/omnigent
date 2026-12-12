@@ -4329,3 +4329,21 @@ def test_linked_issues_lookup_failure_records_unavailable(
     assert detail in result.stdout
     assert result.stdout.count("\n") == 1
     assert json.loads((tmp_path / "linked_issues.json").read_text()) is None
+
+
+def test_process_logs_skip_links_configs_and_special_files(tmp_path):
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    (logs / "runner").mkdir()
+    (logs / "runner/run.log").write_text("process evidence")
+    secret = tmp_path / "secret"
+    secret.write_text("do not export")
+    (logs / "config.yaml").write_text("private config")
+    (logs / "symlink.log").symlink_to(secret)
+    (logs / "directory-link").symlink_to(tmp_path, target_is_directory=True)
+    os.link(secret, logs / "hardlink.log")
+    os.mkfifo(logs / "pipe.log")
+    assert dict(_HELPERS["process_logs"](logs)) == {"runner/run.log": "process evidence"}
+    alias = tmp_path / "alias"
+    alias.symlink_to(logs, target_is_directory=True)
+    assert dict(_HELPERS["process_logs"](alias)) == {}
