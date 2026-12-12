@@ -8,6 +8,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
+from omnigent.db.db_models import current_workspace_id
 from omnigent.db.utils import now_epoch
 from omnigent.entities import Conversation, ConversationItem
 from omnigent.server.feature_flags import DeploymentGate, deployment_gate_enabled
@@ -198,9 +199,9 @@ class HostSessionRecoverer:
         # Saved-input service and app, used to drain queued input after a runner restart.
         self.startup_inputs = startup_inputs
         self.app = app
-        # Host id -> (its current connection, queued session id -> (state, launch time, detail)).
+        # (workspace id, host id) -> (its current connection, queued session id -> state).
         self._queued_restarts: dict[
-            str, tuple[HostConnection, dict[str, tuple[str, int, str]]]
+            tuple[int, str], tuple[HostConnection, dict[str, tuple[str, int, str]]]
         ] = {}
         self._retirement_tasks: set[asyncio.Task[None]] = set()
         self._validate_prompt(recovery_prompt)
@@ -278,6 +279,21 @@ class HostSessionRecoverer:
         if self.hosts.get(recovery.host_id) is not None and not self.enabled(recovery.host_id):
             return False
         return self.store.admit_session_recovery(session_id, recovery)
+
+    def owns_next_turn(self, session_id: str, host_id: str | None) -> bool:
+        """Whether a queued-input relaunch on the current connection takes the next turn.
+
+        While true, runner-connect initialization skips history recovery; the saved-input
+        drain delivers the queued instruction instead.
+        """
+        if host_id is None:
+            return False
+        entry = self._queued_restarts.get((current_workspace_id(), host_id))
+        connection = self.hosts.get(host_id)
+        if entry is None or connection is None or entry[0] is not connection:
+            return False
+        state = entry[1].get(session_id)
+        return state is not None and state[0] == "relaunched"
 
     def schedule_retirement(self, connection: HostConnection) -> None:
         """Keep opt-out bookkeeping independent of normal host connection handling."""
@@ -539,15 +555,32 @@ class HostSessionRecoverer:
             if attempt.attempts >= MAX_RECOVERY_ATTEMPTS:
                 await self._fail(conv, retry, f"Automatic session recovery stopped: {exc}")
 
+    def _prune_queued_restarts(self) -> None:
+        """Drop restart states whose host connection is no longer registered."""
+        for key, (connection, _) in list(self._queued_restarts.items()):
+            workspace_id, host_id = key
+            if self.hosts.get(host_id, workspace_id) is not connection:
+                del self._queued_restarts[key]
+
     def _queued_restart_states(
         self, connection: HostConnection
     ) -> dict[str, tuple[str, int, str]]:
-        """Restart states for this connection; a new connection starts over."""
-        entry = self._queued_restarts.get(connection.host_id)
+        """Restart states for this connection in this workspace; a new connection starts over."""
+        self._prune_queued_restarts()
+        key = (current_workspace_id(), connection.host_id)
+        entry = self._queued_restarts.get(key)
         if entry is None or entry[0] is not connection:
             entry = (connection, {})
-            self._queued_restarts[connection.host_id] = entry
+            self._queued_restarts[key] = entry
         return entry[1]
+
+    def _queued_input_still_relaunchable(
+        self, connection: HostConnection, session_id: str
+    ) -> bool:
+        """Re-checked at launch admission: the connection is current and input is still queued."""
+        return self.hosts.get(connection.host_id) is connection and any(
+            item.status != "failed" for item in self.store.list_pending_inputs(session_id)
+        )
 
     async def _report_queued_restart_failure(
         self,
@@ -618,7 +651,19 @@ class HostSessionRecoverer:
             return
         states[session_id] = ("relaunched", now, "")
         try:
-            launch = await _launch_runner_on_host(conv, self.store, self.hosts, connection)
+            launch = await _launch_runner_on_host(
+                conv,
+                self.store,
+                self.hosts,
+                connection,
+                recovery_allowed=lambda: self._queued_input_still_relaunchable(
+                    connection, session_id
+                ),
+            )
+            if launch.error_code == "recovery_cancelled":
+                # Stop or a replaced connection superseded the relaunch before it was admitted.
+                states.pop(session_id, None)
+                return
             if launch.error or launch.error_code:
                 raise RuntimeError(launch.error or launch.error_code)
         except Exception as exc:  # noqa: BLE001 — any failed launch is reported once, never retried.

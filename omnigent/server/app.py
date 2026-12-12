@@ -6492,13 +6492,22 @@ def create_app(
                             trigger="runner_connect",
                             suppress_recovery_turn=bool(
                                 host_session_recoverer is not None
-                                and await asyncio.to_thread(
-                                    host_session_recoverer.enabled, conv.host_id
+                                and (
+                                    await asyncio.to_thread(
+                                        host_session_recoverer.owns_next_turn,
+                                        conv.id,
+                                        conv.host_id,
+                                    )
+                                    or (
+                                        await asyncio.to_thread(
+                                            host_session_recoverer.enabled, conv.host_id
+                                        )
+                                        and await asyncio.to_thread(
+                                            conversation_store.get_session_recovery, conv.id
+                                        )
+                                        is not None
+                                    )
                                 )
-                                and await asyncio.to_thread(
-                                    conversation_store.get_session_recovery, conv.id
-                                )
-                                is not None
                             ),
                         )
                         # A removed agent was already logged as expected.
