@@ -47,7 +47,12 @@ def test_the_skill_comes_with_the_space_tool_group_not_with_workflows() -> None:
 
 def _skill_text() -> str:
     """SKILL.md and every file it points to, so a name counts wherever the guidance lives."""
-    return "\n".join(path.read_text() for path in sorted(SKILL_DIR.rglob("*")) if path.is_file())
+    text_suffixes = {".md", ".html", ".js", ".css", ".json", ".py"}
+    return "\n".join(
+        path.read_text()
+        for path in sorted(SKILL_DIR.rglob("*"))
+        if path.is_file() and path.suffix in text_suffixes
+    )
 
 
 def test_the_skill_names_only_tools_that_exist_and_the_exact_watch_signatures() -> None:
@@ -75,6 +80,7 @@ def test_every_reference_the_skill_names_exists() -> None:
         "references/design.md",
         "references/example-page.html",
         "references/templates.md",
+        "references/local-preview.md",
     }
     for name in named:
         assert (SKILL_DIR / name).is_file(), name

@@ -335,6 +335,8 @@ async def _forwarded_cap_without_sign_in(client: httpx.AsyncClient, db_uri: str)
         ids.append(created.json()["id"])
         settings.update(ids[-1], actor_user_id=None, changes={"enabled": True})
     project_id, target_id = ids
+    # Filing across boards needs the target to list this project as a board reader.
+    settings.update(target_id, actor_user_id=None, changes={"board_readers": [project_id]})
     store = SqlAlchemyConversationStore(db_uri)
     sid = (await create_test_session(client))["id"]
     store.set_conversation_project(sid, project_id)

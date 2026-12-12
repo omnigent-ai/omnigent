@@ -24,10 +24,13 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from functools import cached_property
 from types import MappingProxyType
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
+
+if TYPE_CHECKING:
+    from omnigent.factory.access import FactoryAuthority
 
 from omnigent.db.account_authority import require_active_account
 from omnigent.db.db_models import (
@@ -712,6 +715,7 @@ class SqlAlchemyFactorySettingsStore:
         document: object,
         moves: Mapping[str, str],
         actor_level: int | None = None,
+        authority: FactoryAuthority | None = None,
     ) -> Stages | None:
         """Replace the project's stages with *document*, moving removed stages' tickets.
 
@@ -737,16 +741,17 @@ class SqlAlchemyFactorySettingsStore:
         project_id = parsed
 
         found: list[dict[str, Any]] = []
+        writer = authority.user_id if authority is not None else actor.user_id
 
         def write(session: Session) -> Stages | None:
             found.clear()
-            require_active_account(session, actor.user_id)
+            require_active_account(session, writer)
             row = session.get(
                 SqlProject, (current_workspace_id(), project_id), with_for_update=True
             )
             if row is None:
                 return None
-            _require_allowed(row, [STAGES_SETTING], actor.user_id, actor_level)
+            _require_allowed(row, [STAGES_SETTING], writer, actor_level)
             config = decode_config(row.config)
             settings = factory_settings(config)
             before = project_stages(settings)

@@ -5,10 +5,11 @@ change wasn't made and sending it again can't apply it twice. The page should
 send it again on its own, paced by the limiter, and the change should land with
 no second click and no failure message.
 
-Four actions cover the ways the app sends writes: renaming a session from the
+Five actions cover the ways the app sends writes: renaming a session from the
 chat header (a mutation hook), saving the title instructions in Settings (a
-direct call), uploading a message's attachment (an upload with progress) and
-approving a tool call the agent is blocked on (a direct call).
+direct call), uploading a message's attachment (an upload with progress),
+approving a tool call the agent is blocked on (a direct call) and deleting a
+project, whose ticket-cleanup preview must go through before the delete is sent.
 The limiter's answer is the platform proxy's shape: ``Retry-After: 1`` and an
 ``error_code`` body. Everything else is the real server.
 """
@@ -244,3 +245,45 @@ def test_rate_limited_approval_goes_through_on_its_own(
             )
         asking.join(timeout=30)
     assert not failures, "rate-limited approval:\n" + "\n".join(failures)
+
+
+def test_rate_limited_project_delete_goes_through_on_its_own(
+    page: Page, seeded_session: tuple[str, str]
+) -> None:
+    """Deleting a project whose ticket-cleanup preview is refused twice: the project is deleted."""
+    base_url, session_id = seeded_session
+    project = f"Project {uuid4().hex[:6]}"
+    page.goto(f"{base_url}/c/{session_id}")
+    # Fine-pointer layouts reveal this control only while its header is hovered.
+    page.get_by_role("button", name="Projects", exact=True).hover()
+    page.get_by_test_id("new-project").click()
+    page.get_by_placeholder("Project name…").fill(project)
+    page.get_by_test_id("new-project-confirm").click()
+    header = page.locator('button[data-slot="context-menu-trigger"]').filter(has_text=project)
+    expect(header).to_be_visible(timeout=_TIMEOUT_MS)
+
+    def server_projects() -> list[str]:
+        listed = httpx.get(f"{base_url}/v1/projects", timeout=10.0).json()
+        return [p["name"] for p in listed.get("data", listed if isinstance(listed, list) else [])]
+
+    assert project in server_projects(), "the project was created on the server"
+    refused, delivered = _throttle(
+        page, "**/v1/projects/*/tickets:delete-all*", "POST", refusals=2
+    )
+
+    header.click(button="right")
+    page.get_by_test_id("delete-project").click()
+    page.get_by_role("button", name="Delete project").click()
+
+    failures: list[str] = []
+    if not _wait_for(page, lambda: project not in server_projects(), timeout_s=30):
+        failures.append("the project was deleted on the server with no second try")
+    if not _wait_for(page, lambda: header.count() == 0, timeout_s=15):
+        failures.append("the project's folder left the sidebar")
+    if len(refused) != 2:
+        failures.append(f"the limiter refused two cleanup previews: saw {len(refused)}")
+    if not delivered:
+        failures.append("the cleanup preview reached the server after the refusals")
+    if page.get_by_text(re.compile(r"Couldn.t delete", re.IGNORECASE)).count():
+        failures.append("a delete failure message showed")
+    assert not failures, "rate-limited project delete:\n" + "\n".join(failures)

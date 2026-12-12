@@ -1,0 +1,29 @@
+// Whether Draw is open on a session's Chrome browser. While it is, this viewer sends Chrome no
+// input or navigation, tab switches included: the marks are on the page Draw opened on. The
+// stream itself still runs (frames, resizes), and agents can still act on the browser.
+import { tabTools, useTabTools } from "@/components/BrowserPane/designTools/core/designToolsStore";
+import { browserViewId } from "@/lib/browserTabs";
+import type { ChromeBrowserClientMessage } from "./chromeBrowserProtocol";
+
+/** The design tools' tab for a session's Chrome browser: its requests go to that session. */
+export function chromeBrowserDesignTabId(conversationId: string): string {
+  return browserViewId(conversationId, "chrome-browser");
+}
+
+/** Whether Draw is open on the session's Chrome browser, kept up to date. */
+export function useChromeBrowserDrawing(conversationId: string): boolean {
+  return useTabTools(chromeBrowserDesignTabId(conversationId)).tool !== null;
+}
+
+/** Whether Draw is open on the session's Chrome browser now, for code outside a render. */
+export function isChromeBrowserDrawing(conversationId: string): boolean {
+  return tabTools(chromeBrowserDesignTabId(conversationId)).tool !== null;
+}
+
+/**
+ * Whether `message` acts on the page (input, navigation, tabs), which this viewer doesn't send
+ * while drawing. Only the stream's own upkeep doesn't; anything new acts on it by default.
+ */
+export function actsOnPage(message: ChromeBrowserClientMessage): boolean {
+  return message.type !== "frame_ack" && message.type !== "resize";
+}

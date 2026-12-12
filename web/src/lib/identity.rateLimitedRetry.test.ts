@@ -230,6 +230,55 @@ describe("authenticatedFetch rate-limited writes", () => {
       },
     );
 
+    it("doesn't let a superseded retry's 429 take the newer write's wait, so a third write still stops it", async () => {
+      // A's retry is in flight when B goes out and is refused; A's retry then comes back 429 too.
+      const sent: string[] = [];
+      let answerRetry: (res: Response) => void = () => {};
+      fetchMock.mockImplementation((_input: RequestInfo | URL, init?: RequestInit) => {
+        const body = String(init?.body);
+        sent.push(body);
+        if (body === '{"title":"C"}') return Promise.resolve(new Response("{}", { status: 200 }));
+        if (sent.length === 2) {
+          return new Promise<Response>((resolve) => {
+            answerRetry = resolve;
+          });
+        }
+        return Promise.resolve(refused());
+      });
+      const { authenticatedFetch } = await import("./identity");
+      const { isSupersededWrite } = await import("./supersededWrite");
+      const write = (title: string) =>
+        authenticatedFetch("/v1/sessions/s1", {
+          method: "PATCH",
+          retryRateLimited: true,
+          replaces: "session:s1:title",
+          body: JSON.stringify({ title }),
+        });
+      const older = write("A").catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(1_200);
+      let settled: unknown = "pending";
+      const newer = write("B").then(
+        (res) => {
+          settled = res;
+        },
+        (error: unknown) => {
+          settled = error;
+        },
+      );
+      await vi.advanceTimersByTimeAsync(10);
+      answerRetry(refused());
+      await vi.advanceTimersByTimeAsync(10);
+
+      // C replaces B while B waits; B gives up at once instead of waiting out its own backoff.
+      await write("C");
+      await vi.advanceTimersByTimeAsync(10);
+      expect(isSupersededWrite(settled)).toBe(true);
+      expect(isSupersededWrite(await older)).toBe(true);
+      await vi.runAllTimersAsync();
+      await newer;
+      expect(sent).toEqual(['{"title":"A"}', '{"title":"A"}', '{"title":"B"}', '{"title":"C"}']);
+    });
+
     it("stops one whose last try was in flight when the newer one went out", async () => {
       // A's first retry is held in flight while B goes out, then refused too.
       const sent: [number, string][] = [];
@@ -436,6 +485,11 @@ describe("authenticatedFetch rate-limited writes", () => {
         () => projects.createProject("P", undefined, false, { retryRateLimited: true }),
       ],
       ["DELETE /v1/projects/p2", () => projects.deleteProject("p2")],
+      // The ticket-cleanup preview a project delete waits on.
+      [
+        "POST /v1/projects/p3/tickets:delete-all?dry_run=true",
+        () => projects.deleteProjectTickets("p3", true),
+      ],
       ["DELETE /v1/scheduled-tasks/t1", () => tasks.deleteScheduledTask("t1")],
       ["POST /v1/scheduled-tasks/t2/run", () => tasks.runScheduledTaskNow("t2")],
       ["PATCH /v1/scheduled-tasks/t3", () => tasks.updateScheduledTask("t3", { state: "paused" })],
