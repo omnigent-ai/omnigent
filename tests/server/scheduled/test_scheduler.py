@@ -37,6 +37,7 @@ class _FakeTask:
     session_mode: str = "new"
     execution_target: str = "connected_host"
     kind: str = "automation"
+    trigger_config: dict[str, object] | None = None
 
 
 # ── Fakes ────────────────────────────────────────────────────────────────────

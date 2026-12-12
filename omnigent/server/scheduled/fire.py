@@ -123,6 +123,7 @@ from omnigent.server.routes._sessions.helpers import (
     _announce_session_added,
     _session_status_from_cache,
 )
+from omnigent.server.scheduled import session_triggers
 from omnigent.server.scheduled.dispatch_scheduler import (
     FireIdentity,
     FireIdentityRevoked,
@@ -151,6 +152,7 @@ from omnigent.server.scheduled.schedule import (
     RETRYABLE_STARTUP_ERROR_CODES,
     continued_sandbox_host_id,
     continued_task_sandbox_host_id,
+    is_event_trigger_key,
     is_trigger_automation,
     joins_session_sandbox,
     manual_session_id,
@@ -1222,6 +1224,7 @@ async def _run_fire_for_task(
     _announce_session_added(
         effective.user_id if effective.user_id is not None else deps.single_user_owner, conv.id
     )
+    session_triggers.notify("session.created", conv.id, occurrence="created")
 
     # Default-public access is optional decoration on top of the owner
     # grant, so a failure here must not cancel an otherwise-ready run — the
@@ -4085,6 +4088,34 @@ class ClaimedRunExecutor:
                     error_code="owner_identity_unavailable",
                 )
                 return
+            if is_event_trigger_key(lease.run.trigger_key):
+                if not session_triggers.enabled():
+                    await recorder.finish(
+                        "skipped",
+                        error="Omnigent event triggers are off on this server, so the "
+                        "event was not delivered.",
+                        error_code="session_triggers_off",
+                    )
+                    return
+                # The run's key names its event; details are read now, as the owner,
+                # once the event is checked to still be within the task's projects.
+                try:
+                    prompt = await asyncio.to_thread(
+                        session_triggers.render_event_prompt,
+                        task.prompt,
+                        lease.run.trigger_key,
+                        owner_user_id=task.user_id,
+                        status_lookup=_session_status_from_cache,
+                        task=task,
+                    )
+                except session_triggers.EventOutOfScope as exc:
+                    await recorder.finish(
+                        "skipped",
+                        error=f"The event was not delivered: {exc}.",
+                        error_code="event_out_of_scope",
+                    )
+                    return
+                task = replace(task, prompt=prompt)
             if task.kind == "timer":
                 await _fire_timer(
                     self._deps,
