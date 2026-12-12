@@ -4701,7 +4701,7 @@ async def test_role_sessions_stay_in_their_project_on_single_family_and_bulk_mov
         moved = await move(off, solo_role, other_id)
     assert moved.status_code == 200, moved.text
     # An exact real-route SQL budget: the off path reads no session owner.
-    assert len(statements) == 87, statements
+    assert len(statements) == 72, statements
     unfiled = await move(off, plain, "")
     assert unfiled.status_code == 200, unfiled.text
     assert {m.project_id for m in conversations.get_session_family(plain)} == {None}

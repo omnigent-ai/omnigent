@@ -3034,3 +3034,249 @@ def test_a_conversation_comments_number_comes_only_from_a_bounded_anchor(
 @pytest.mark.parametrize("url", [None, 5, "https://github.com/o/r/pull/8"])
 def test_a_conversation_comment_without_an_anchor_has_no_number(url: object) -> None:
     assert github_resource._issue_comment_number(url) is None
+
+
+class _PrReadGh(_ScriptedAuthGh):
+    """A signed-in ``gh`` whose ``gh pr view`` calls answer in turn, then keep the last."""
+
+    def __init__(self, *views: tuple[int | None, str, str]) -> None:
+        super().__init__(_listing("octo"))
+        self.views = list(views)
+
+    def __call__(
+        self, argv: Sequence[str], *, cwd: str, token: str | None = None
+    ) -> tuple[int, str, str]:
+        if list(argv[:2]) != ["pr", "view"]:
+            return super().__call__(argv, cwd=cwd, token=token)
+        self.calls.append(list(argv))
+        return self.views.pop(0) if len(self.views) > 1 else self.views[0]
+
+    def pr_views(self) -> int:
+        return sum(1 for call in self.calls if call[:2] == ["pr", "view"])
+
+
+_GH_SIGN_IN_PROMPT = (
+    "To get started with GitHub CLI, please run:  gh auth login\n"
+    "Alternatively, populate the GH_TOKEN environment variable with a GitHub API "
+    "authentication token."
+)
+
+
+_API = "(https://api.github.com/graphql)"
+_POST = 'Post "https://api.github.com/graphql":'
+# Each ``gh pr view`` exit and output, and the outcome and reason the host reports for it.
+_PR_READ_CASES = [
+    ((None, "", "timed out"), "no_answer", "timed_out"),
+    (
+        (75, "", "[command_timer] Rate limit reached for gh; retry in 1sec."),
+        "no_answer",
+        "rate_limited",
+    ),
+    ((1, "", "GraphQL: API rate limit exceeded for user ID 1."), "no_answer", "rate_limited"),
+    (
+        (1, "", f"HTTP 403: API rate limit exceeded for user ID 1. {_API}"),
+        "no_answer",
+        "rate_limited",
+    ),
+    ((1, "", "HTTP 403: You have exceeded a secondary rate limit."), "no_answer", "rate_limited"),
+    ((0, "not json", ""), "no_answer", "unavailable"),
+    ((0, "[]", ""), "no_answer", "unavailable"),
+    ((1, "", f"HTTP 502: Bad Gateway {_API}"), "no_answer", "unavailable"),
+    (
+        (1, "", f"{_POST} dial tcp: lookup api.github.com: no such host"),
+        "no_answer",
+        "unavailable",
+    ),
+    ((1, "", f"{_POST} net/http: TLS handshake timeout"), "no_answer", "unavailable"),
+    (
+        (1, "", "error connecting to api.github.com\ncheck your connection"),
+        "no_answer",
+        "unavailable",
+    ),
+    ((4, "", _GH_SIGN_IN_PROMPT), "failed", "auth_required"),
+    ((1, "", _GH_SIGN_IN_PROMPT), "failed", "auth_required"),
+    (
+        (1, "", f"HTTP 401: Bad credentials {_API}\nTry authenticating with:  gh auth login"),
+        "failed",
+        "bad_credentials",
+    ),
+    (
+        (
+            1,
+            "",
+            "GraphQL: Resource protected by organization SAML enforcement. You must grant your "
+            "Personal Access token access to this organization.",
+        ),
+        "failed",
+        "sso_required",
+    ),
+    (
+        (
+            1,
+            "",
+            "GraphQL: Although you appear to have the correct authorization credentials, "
+            "the `sso` organization has an IP allow list enabled, and your IP address is not "
+            "permitted to access this resource.",
+        ),
+        "failed",
+        "ip_allow_list",
+    ),
+    (
+        (
+            1,
+            "",
+            "GraphQL: Your token has not been granted the required scopes to execute this query. "
+            "The 'login' field requires one of the following scopes: ['read:org'], but your "
+            "token has only been granted the: ['repo'] scopes.",
+        ),
+        "failed",
+        "token_scopes",
+    ),
+    (
+        (1, "", "GraphQL: Could not resolve to a PullRequest with the number of 7. (repository)"),
+        "failed",
+        "not_found",
+    ),
+    (
+        (1, "", "GraphQL: Could not resolve to a Repository with the name 'example/repo'."),
+        "failed",
+        "not_found",
+    ),
+    (
+        (1, "", "HTTP 404: Not Found (https://api.github.com/repos/example/repo/pulls/7)"),
+        "failed",
+        "not_found",
+    ),
+    ((1, "", f"HTTP 403: Must have admin rights to Repository. {_API}"), "failed", "forbidden"),
+    (
+        (1, "", "GraphQL: Resource not accessible by integration (repository)"),
+        "failed",
+        "forbidden",
+    ),
+    ((1, "", "something else went wrong"), "failed", "other"),
+    ((2, "", ""), "failed", "other"),
+    # Only gh's own error lines count: these words elsewhere in stderr pick nothing.
+    (
+        (1, "", "warning: last run saw HTTP 401: Bad credentials\nhint: gh auth login"),
+        "failed",
+        "other",
+    ),
+    (
+        (1, "", "note: To get started with GitHub CLI, please run:  gh auth login"),
+        "failed",
+        "other",
+    ),
+    (
+        (1, "", "HTTP 403: SSO is mentioned nowhere near the word that matters"),
+        "failed",
+        "forbidden",
+    ),
+]
+
+
+@pytest.mark.parametrize(("view", "read", "reason"), _PR_READ_CASES)
+def test_a_pr_read_that_gives_no_pr_reports_a_closed_reason(
+    monkeypatch: pytest.MonkeyPatch,
+    accounts_clock: list[float],
+    view: tuple[int | None, str, str],
+    read: str,
+    reason: str,
+) -> None:
+    del accounts_clock
+    info = _read_pr_info(monkeypatch, _PrReadGh(view))
+
+    assert (info["pr_read"], info["pr_read_reason"]) == (read, reason)
+    allowed = {
+        "no_answer": github_resource.PR_READ_NO_ANSWER_REASONS,
+        "failed": github_resource.PR_READ_FAILED_REASONS,
+    }[read]
+    assert info["pr_read_reason"] in allowed
+    assert info["pr"] is None
+    assert info["authenticated"] is False
+    assert info["selected_account"] == "octo"
+
+
+def test_a_pr_read_that_answers_reports_only_that_it_answered(
+    monkeypatch: pytest.MonkeyPatch, accounts_clock: list[float]
+) -> None:
+    del accounts_clock
+    pr = {"number": 7, "title": "t", "state": "OPEN", "headRefName": "f", "baseRefName": "main"}
+    info = _read_pr_info(monkeypatch, _PrReadGh((0, json.dumps(pr), "")))
+
+    assert info["pr_read"] == "answered"
+    assert "pr_read_reason" not in info
+    assert info["authenticated"] is True
+    assert info["pr"]["title"] == "t"
+
+
+def test_a_pr_read_reports_the_outcome_of_its_last_field_retry(
+    monkeypatch: pytest.MonkeyPatch, accounts_clock: list[float]
+) -> None:
+    del accounts_clock
+    gh = _PrReadGh(
+        (1, "", "GraphQL: Resource not accessible by personal access token (statusCheckRollup)"),
+        (1, "", "GraphQL: Could not resolve to a PullRequest with the number of 7."),
+    )
+    info = _read_pr_info(monkeypatch, gh)
+
+    assert gh.pr_views() == 2
+    assert (info["pr_read"], info["pr_read_reason"]) == ("failed", "not_found")
+
+
+def test_a_pr_read_on_an_unknown_host_reports_other_with_no_gh_run(
+    monkeypatch: pytest.MonkeyPatch, accounts_clock: list[float], tmp_path: Path
+) -> None:
+    del accounts_clock
+    monkeypatch.setenv("GH_CONFIG_DIR", str(tmp_path))
+    monkeypatch.delenv("GH_HOST", raising=False)
+    gh = _PrReadGh((0, "{}", ""))
+    info = _read_pr_info(monkeypatch, gh, host="unknown.example.com")
+
+    assert (info["pr_read"], info["pr_read_reason"]) == ("failed", "other")
+    assert gh.calls == []
+
+
+# GitHub's error text can name an API host, the owner's SSO request, the host's address,
+# the token's scopes, or a credential. None of it may reach the payload.
+_LEAKING_STDERR = {
+    "HTTP 404: Not Found "
+    "(https://api.ghe.example.com/api/v3/repos/acme/app/pulls/7?per_page=99)": (
+        "ghe.example.com",
+        "per_page",
+    ),
+    "GraphQL: Resource protected by organization SAML enforcement. Visit "
+    "https://github.com/orgs/acme/sso?authorization_request=REQ1234567890 to grant access.": (
+        "authorization_request",
+        "REQ1234567890",
+        "acme",
+    ),
+    "GraphQL: Although you appear to have the correct authorization credentials, the `acme` "
+    "organization has an IP allow list enabled, and your IP address (203.0.113.7) is not "
+    "permitted to access this resource.": ("203.0.113.7", "acme"),
+    "GraphQL: Your token has not been granted the required scopes to execute this query. The "
+    "'login' field requires one of the following scopes: ['read:org'], but your token has only "
+    "been granted the: ['gist', 'workflow'] scopes.": ("read:org", "gist", "workflow"),
+    "HTTP 401: Bad credentials (https://api.github.com/graphql)\n"
+    "token 0123456789abcdef0123456789abcdef01234567": ("0123456789abcdef",),
+    "HTTP 403: Forbidden\nAuthorization: Basic ZXhhbXBsZTpleGFtcGxl": ("ZXhhbXBsZTpleGFtcGxl",),
+    'Post "https://api.github.com/graphql?access_token=example-secret-value": '
+    "dial tcp: i/o timeout": (
+        "access_token",
+        "example-secret-value",
+    ),
+}
+
+
+@pytest.mark.parametrize("stderr", list(_LEAKING_STDERR))
+def test_a_failed_pr_read_puts_none_of_ghs_text_on_the_wire(
+    monkeypatch: pytest.MonkeyPatch, accounts_clock: list[float], stderr: str
+) -> None:
+    del accounts_clock
+    info = _read_pr_info(monkeypatch, _PrReadGh((1, "", stderr)))
+    payload = json.dumps(info)
+
+    for leaked in _LEAKING_STDERR[stderr]:
+        assert leaked not in payload
+    assert info["pr_read_reason"] in (
+        github_resource.PR_READ_NO_ANSWER_REASONS | github_resource.PR_READ_FAILED_REASONS
+    )
