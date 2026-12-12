@@ -7,6 +7,7 @@ route) with a small cap patched in, so the drop path runs as production calls it
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import uuid
 from typing import Any
@@ -14,7 +15,7 @@ from typing import Any
 import pytest
 
 from omnigent.runner import app as runner_app
-from omnigent.runner import create_runner_app, subagent_work
+from omnigent.runner import bounded_queue, create_runner_app, subagent_work, tool_dispatch
 from tests.runner.conftest import (
     _FakeProcessManager,
     _runner_client,
@@ -183,3 +184,103 @@ def test_forgetting_a_session_restarts_its_drop_count(
         "1 so far)",
         "1 so far)",
     ]
+
+
+async def test_evicted_subagent_completions_release_their_work_entries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Completions pushed out of a full inbox unregister their work, as draining them does."""
+    monkeypatch.setattr(subagent_work, "INBOX_CAP", 2)
+    parent_session_id = f"conv_{uuid.uuid4().hex}"
+    child_session_ids = [f"conv_child_{uuid.uuid4().hex}" for _ in range(4)]
+    inbox: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+    subagent_work._session_inboxes_ref[parent_session_id] = inbox
+    try:
+        for index, child_session_id in enumerate(child_session_ids):
+            subagent_work.register_subagent_work(
+                parent_session_id=parent_session_id,
+                child_session_id=child_session_id,
+                agent="researcher",
+                title=f"task {index}",
+            )
+            subagent_work.mark_subagent_work_terminal(
+                child_session_id,
+                status="completed",
+                output=f"result {index}",
+                confirmed_completion=True,
+            )
+        # The two oldest completions were evicted, so their dispatches no longer hold output.
+        assert [subagent_work.get_subagent_work(child) is None for child in child_session_ids] == [
+            True,
+            True,
+            False,
+            False,
+        ]
+
+        # Without a server client the drain fails closed and re-queues what it read.
+        drained = await tool_dispatch._drain_inbox(inbox, conversation_id=parent_session_id)
+        assert child_session_ids[2] in drained
+        assert child_session_ids[3] in drained
+        assert child_session_ids[0] not in drained
+        assert inbox.qsize() == 2
+        assert [subagent_work.get_subagent_work(child) is None for child in child_session_ids] == [
+            True,
+            True,
+            False,
+            False,
+        ]
+    finally:
+        subagent_work._session_inboxes_ref.pop(parent_session_id, None)
+        for child_session_id in child_session_ids:
+            subagent_work.unregister_subagent_work(child_session_id)
+
+
+async def test_late_async_cancellation_after_delete_does_not_recount_drops(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A pending async tool cancelled by delete reports into a full, torn-down inbox uncounted."""
+    monkeypatch.setattr(tool_dispatch, "INBOX_CAP", 1)
+
+    async def _never_finishes(**_kwargs: Any) -> str:
+        await asyncio.Event().wait()
+        return "unreachable"
+
+    monkeypatch.setattr(tool_dispatch, "execute_tool", _never_finishes)
+    session_id = f"conv_{uuid.uuid4().hex}"
+    app = create_runner_app(
+        process_manager=_FakeProcessManager(_ScriptedHarnessClient([])),  # type: ignore[arg-type]
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+    inbox: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+    inbox.put_nowait({"type": "test.marker"})
+    subagent_work._session_inboxes_ref[session_id] = inbox
+    session_async_tasks = app.state.session_async_tasks.setdefault(session_id, {})
+    handle = json.loads(
+        tool_dispatch._spawn_async_tool(
+            {"tool": "slow", "args": "{}"},
+            session_inbox=inbox,
+            session_async_tasks=session_async_tasks,
+            server_client=None,
+            terminal_registry=None,
+            resource_registry=None,
+            agent_spec=None,
+            conversation_id=session_id,
+            task_id=None,
+            agent_id=None,
+            agent_name=None,
+            runner_workspace=None,
+            mcp_manager=None,
+            filesystem_registry=None,
+        )
+    )
+    background_task, _cancel_event = session_async_tasks[handle["handle_id"]]
+    await asyncio.sleep(0)  # let the background task reach its cancellation wait
+    try:
+        async with _runner_client(app) as client:
+            resp = await client.delete(f"/v1/sessions/{session_id}")
+            assert resp.status_code == 200, resp.text
+        await background_task
+    finally:
+        subagent_work._session_inboxes_ref.pop(session_id, None)
+
+    assert [key for key in bounded_queue._dropped_counts if key[1] == session_id] == []

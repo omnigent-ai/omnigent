@@ -1117,6 +1117,29 @@ def _deliver_corrected_completion(
     return _deliver_subagent_completion(entry)
 
 
+def release_evicted_subagent_completion(item: _JsonObject) -> None:
+    """
+    Unregister a sub-agent completion that a full inbox pushed out unread.
+
+    Mirrors what draining it does, so the dispatch's output is not retained
+    after its inbox item is gone. A provisional launch failure is kept so the
+    child's real terminal edge can still replace it.
+
+    :param item: The evicted inbox payload.
+    :returns: None.
+    """
+    if item.get("type") != "sub_agent":
+        return
+    child_session_id = item.get("conversation_id")
+    work_id = item.get("work_id")
+    if not isinstance(child_session_id, str) or not isinstance(work_id, str):
+        return
+    entry = _subagent_work_by_child.get(child_session_id)
+    if entry is None or entry.work_id != work_id or entry.launch_timed_out:
+        return
+    unregister_subagent_work(child_session_id, work_id=work_id, remember_drained_delivery=True)
+
+
 def _deliver_subagent_completion(entry: _SubagentWorkEntry) -> _SubagentDeliveryAck:
     """
     Push a terminal sub-agent payload into the parent session inbox.
@@ -1172,6 +1195,7 @@ def _deliver_subagent_completion(entry: _SubagentWorkEntry) -> _SubagentDelivery
         cap=INBOX_CAP,
         what="sub-agent inbox",
         session_id=entry.parent_session_id,
+        on_evict=release_evicted_subagent_completion,
     )
     entry.delivered = True
     return _SubagentDeliveryAck(

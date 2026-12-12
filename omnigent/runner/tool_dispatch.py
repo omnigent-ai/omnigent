@@ -10886,6 +10886,8 @@ async def _drain_inbox(
             retry_payloads.append(payload)
         else:
             await _cleanup_drained_subagent_work(evaluation.payload, server_client=server_client)
+    from omnigent.runner import subagent_work as _subagent_work
+
     for payload in retry_payloads:
         bounded_put(
             inbox,
@@ -10893,6 +10895,7 @@ async def _drain_inbox(
             cap=INBOX_CAP,
             what="sub-agent inbox",
             session_id=conversation_id,
+            on_evict=_subagent_work.release_evicted_subagent_completion,
         )
     return "\n\n".join(items) if items else "Inbox is empty — no completed tasks."
 
