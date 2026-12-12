@@ -74,11 +74,11 @@ vi.mock("@/hooks/useHostWorktrees", () => ({
   },
 }));
 vi.mock("@/hooks/useAvailableAgents", () => ({ useAvailableAgents: vi.fn() }));
-// The Policies row's picker lists this registry.
+// The Policies row's picker lists this registry; a test may add entries with defaults.
+const ASK_GUARD = { handler: "h.ask", kind: "callable", name: "Ask Guard", description: "asks" };
+const policyRegistry = vi.hoisted(() => ({ current: [] as unknown[] }));
 vi.mock("@/hooks/usePolicies", () => ({
-  usePolicyRegistry: () => ({
-    data: [{ handler: "h.ask", kind: "callable", name: "Ask Guard", description: "asks first" }],
-  }),
+  usePolicyRegistry: () => ({ data: policyRegistry.current }),
 }));
 vi.mock("@/lib/mcpRegistry", () => ({
   registryRequest: vi.fn(),
@@ -346,6 +346,7 @@ const mutateAsync = vi.fn();
 const updateMutateAsync = vi.fn();
 
 beforeEach(() => {
+  policyRegistry.current = [ASK_GUARD];
   // A new draft starts at a random minute; 0 keeps the 9:00 default these tests assume.
   vi.spyOn(Math, "random").mockReturnValue(0);
   gitWorkspace.available = true;
@@ -5283,6 +5284,27 @@ describe("CreateScheduledTaskDialog trigger template", () => {
     expect(prompt).toContain("call sys_session_create");
   });
 
+  it("lets the default Slack policy read the channels a new trigger watches", async () => {
+    policyRegistry.current = DEFAULT_POLICY_REGISTRY;
+    renderTrigger("slack", { scheduled_task_policies: true });
+    type("task-trigger-scope", "#eng-support");
+    type("task-trigger-instructions", "Reproduce it.");
+
+    await submittedPrompt();
+    expect(mutateAsync.mock.calls[0][0].policies).toEqual([NO_GMAIL, slackPolicy(["eng-support"])]);
+  });
+
+  it("leaves the Slack channel policy off a trigger that watches direct messages", async () => {
+    policyRegistry.current = DEFAULT_POLICY_REGISTRY;
+    renderTrigger("slack", { scheduled_task_policies: true });
+    pick("task-trigger-event", "task-trigger-event-dm");
+    type("task-trigger-scope", "alice");
+    type("task-trigger-instructions", "Answer it.");
+
+    await submittedPrompt();
+    expect(mutateAsync.mock.calls[0][0].policies).toEqual([NO_GMAIL]);
+  });
+
   it("watches Slack DMs from listed senders, or one group DM, with prefixed scopes", async () => {
     renderTrigger("slack");
     expect(screen.getByTestId("task-trigger-scope-prefix")).toHaveTextContent("#");
@@ -8787,6 +8809,35 @@ describe("CreateScheduledTaskDialog MCP services", () => {
   });
 });
 
+/** Registry entries that declare the policies a new automation starts with. */
+const DEFAULT_POLICY_REGISTRY = [
+  ASK_GUARD,
+  {
+    handler: "omnigent.policies.builtins.google.gmail_policy",
+    kind: "factory",
+    name: "Gmail Access",
+    description: "mail",
+    automation_default: { name: "no_gmail", factory_params: { allow_read: false } },
+  },
+  {
+    handler: "omnigent.policies.builtins.slack.slack_policy",
+    kind: "factory",
+    name: "Slack Channel Access",
+    description: "slack",
+    automation_default: { name: "slack_watched_channels", factory_params: { read_channels: [] } },
+  },
+];
+const NO_GMAIL = {
+  name: "no_gmail",
+  handler: "omnigent.policies.builtins.google.gmail_policy",
+  factoryParams: { allow_read: false },
+};
+const slackPolicy = (channels: string[]) => ({
+  name: "slack_watched_channels",
+  handler: "omnigent.policies.builtins.slack.slack_policy",
+  factoryParams: { read_channels: channels },
+});
+
 describe("CreateScheduledTaskDialog policies", () => {
   const savedPolicies = [
     { name: "ask_guard", handler: "h.ask" },
@@ -8950,6 +9001,115 @@ describe("CreateScheduledTaskDialog policies", () => {
     await waitFor(() => expect(mutateAsync).toHaveBeenCalledTimes(1));
     // A server from before policies would refuse the field.
     expect(mutateAsync.mock.calls[0][0]).not.toHaveProperty("policies");
+  });
+
+  it("starts a new automation with the default policies, less the ones removed", async () => {
+    policyRegistry.current = DEFAULT_POLICY_REGISTRY;
+    render(<CreateScheduledTaskDialog open onOpenChange={vi.fn()} />, {
+      info: { scheduled_task_policies: true },
+    });
+    expect(screen.getByTestId("task-policies-list").textContent).toContain("no_gmail");
+    expect(screen.getByTestId("task-policies-hint").textContent).toContain("starts with these");
+
+    fireEvent.click(screen.getByRole("button", { name: "Remove policy slack_watched_channels" }));
+    fireEvent.change(screen.getByLabelText("Automation title"), { target: { value: "Review" } });
+    fireEvent.change(screen.getByRole("textbox", { name: "Instructions" }), {
+      target: { value: "Review new issues" },
+    });
+    fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+
+    await waitFor(() => expect(mutateAsync).toHaveBeenCalledTimes(1));
+    expect(mutateAsync.mock.calls[0][0].policies).toEqual([NO_GMAIL]);
+  });
+
+  it.each([false, true])(
+    "adds no default policy to an automation being edited, or without the capability=%s",
+    async (editing) => {
+      policyRegistry.current = DEFAULT_POLICY_REGISTRY;
+      render(
+        <CreateScheduledTaskDialog
+          open
+          onOpenChange={vi.fn()}
+          editingTask={editing ? scheduledTask() : undefined}
+        />,
+        { info: { scheduled_task_policies: editing } },
+      );
+      expect(screen.queryByTestId("task-policies-list")).toBeNull();
+
+      fireEvent.change(screen.getByLabelText("Automation title"), { target: { value: "Review" } });
+      if (!editing) {
+        fireEvent.change(screen.getByRole("textbox", { name: "Instructions" }), {
+          target: { value: "Review new issues" },
+        });
+      }
+      fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+
+      const saved = editing ? updateMutateAsync : mutateAsync;
+      await waitFor(() => expect(saved).toHaveBeenCalledTimes(1));
+      const input = editing ? saved.mock.calls[0][0].input : saved.mock.calls[0][0];
+      expect(input).not.toHaveProperty("policies");
+    },
+  );
+
+  it("updates the Slack policy only when an edit changes the watched channels", async () => {
+    policyRegistry.current = DEFAULT_POLICY_REGISTRY;
+    const watching = (scope: string) =>
+      scheduledTask({
+        prompt: encodeTriggerPrompt(
+          {
+            source: "slack",
+            ...emptyTriggerFields("slack"),
+            scope,
+            instructions: "Answer the question.",
+            worker: {
+              placement: "same_host",
+              agentId: "ag_claude_native",
+              model: "opus",
+              effort: "",
+              permissionMode: "",
+            },
+          },
+          { sessionLink: "https://example.test/c/CONVERSATION_ID" },
+        ),
+        sessionMode: "continue",
+        sessionId: "poller",
+        rrule: "FREQ=MINUTELY;INTERVAL=30",
+        // Saved with a channel the owner added beside the watched one.
+        policies: [NO_GMAIL, slackPolicy(["support", "C0EXTRA0001"])],
+      });
+    const info = {
+      scheduled_task_policies: true,
+      scheduled_task_session_modes: true,
+      scheduled_task_subhour: true,
+      scheduled_task_trigger_headers: true,
+    };
+    const view = render(
+      <CreateScheduledTaskDialog open onOpenChange={vi.fn()} editingTask={watching("support")} />,
+      { info },
+    );
+
+    // An edit that keeps the channels leaves the saved policies alone.
+    fireEvent.change(screen.getByTestId("task-trigger-instructions"), {
+      target: { value: "Answer in English." },
+    });
+    fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+    await waitFor(() => expect(updateMutateAsync).toHaveBeenCalledTimes(1));
+    expect(updateMutateAsync.mock.calls[0][0].input).not.toHaveProperty("policies");
+
+    view.unmount();
+    render(
+      <CreateScheduledTaskDialog open onOpenChange={vi.fn()} editingTask={watching("support")} />,
+      { info },
+    );
+    fireEvent.change(screen.getByTestId("task-trigger-scope"), {
+      target: { value: "eng-help" },
+    });
+    fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+    await waitFor(() => expect(updateMutateAsync).toHaveBeenCalledTimes(2));
+    expect(updateMutateAsync.mock.calls[1][0].input.policies).toEqual([
+      NO_GMAIL,
+      slackPolicy(["eng-help"]),
+    ]);
   });
 
   it("creates an automation with the policy picked in the Add Policy dialog", async () => {

@@ -66,3 +66,27 @@ async def test_internal_only_policies_excluded_from_registry(
     assert len(internal_only_handlers) > 0, (
         "Registry should contain at least one internal_only policy"
     )
+
+
+async def test_policy_registry_marks_automation_defaults(client: httpx.AsyncClient) -> None:
+    """Entries a new automation gets by default carry their name and parameters."""
+    resp = await client.get("/v1/policy-registry")
+    assert resp.status_code == 200
+    defaults = {
+        entry["handler"].rsplit(".", 1)[-1]: entry["automation_default"]
+        for entry in resp.json()["data"]
+        if entry["automation_default"] is not None
+    }
+
+    assert defaults["gmail_policy"] == {
+        "name": "no_gmail",
+        "factory_params": {"allow_read": False, "allow_drafts": False},
+    }
+    assert defaults["contain_session"] == {"name": "session_containment"}
+    assert set(defaults) == {
+        "gdrive_policy",
+        "gmail_policy",
+        "gcalendar_policy",
+        "slack_policy",
+        "contain_session",
+    }

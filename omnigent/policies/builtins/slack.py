@@ -1,0 +1,399 @@
+"""Built-in Slack access policy: reads only in listed channels.
+
+:func:`slack_policy` gates the Slack MCP tools that take a Web API method and its
+parameters (``slack_read_api_call``, ``slack_write_api_call`` and their batch
+forms). It decides by the method, not by which tool carries it, so a history read
+sent through the write tool is treated as a read:
+
+- Reading messages (``conversations.history``, ``conversations.replies`` and the
+  other methods in :data:`CHANNEL_READ_METHODS`) is allowed only in the channels
+  the policy lists.
+- Looking up channels and people (:data:`LOOKUP_METHODS`) is allowed: it returns
+  names and IDs, not messages.
+- Posting (:data:`POST_METHODS`) is allowed unless ``allow_post`` is false.
+- Every other method, such as ``search.messages``, is denied, because it is not
+  limited to one channel.
+
+A channel may be listed by ID (``C0123ABCD``) or by name (``eng-support``). The
+history methods take an ID, so a channel listed by name is readable once a lookup
+result (``conversations.info`` or ``conversations.list``) has shown which ID has
+that name. Those IDs are kept in the session's ``session_state``.
+
+Like the Google policies, this enforces only at the Slack MCP tool-call boundary.
+It does not cover a shell calling the Slack API with a token, or another tool
+that wraps Slack under a different name.
+
+YAML usage::
+
+    policies:
+      slack_guard:
+        type: function
+        function:
+          path: omnigent.policies.builtins.slack.slack_policy
+          arguments: {read_channels: ["eng-support", "C0123ABCD"]}
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass
+from typing import Any
+
+from omnigent.policies.builtins._tool_calls import (
+    append_updates,
+    canonical_tool_name,
+    deny,
+    parse_result_payload,
+    parse_tool_call,
+)
+from omnigent.policies.schema import PolicyEvent, PolicyResponse
+
+# Session-state key for the IDs of channels listed by name, learned from lookups.
+READABLE_CHANNEL_IDS_STATE_KEY = "slack_readable_channel_ids"
+
+# Server prefixes stripped to obtain the canonical tool name, longest first.
+_DEFAULT_TOOL_PREFIXES: tuple[str, ...] = ("mcp__slack__", "slack__")
+
+_SINGLE_CALL_TOOLS = frozenset({"slack_read_api_call", "slack_write_api_call"})
+_BATCH_CALL_TOOLS = frozenset({"slack_batch_read_api_call", "slack_batch_write_api_call"})
+# Tools that describe the API and call nothing.
+_DOCUMENTATION_TOOLS = frozenset({"slack_get_api_info", "slack_get_service_info"})
+_OWNED_PREFIX = "slack_"
+
+# Methods that return one channel's messages or members, named by ``channel``.
+CHANNEL_READ_METHODS = frozenset(
+    {
+        "conversations.history",
+        "conversations.replies",
+        "conversations.members",
+        "chat.getPermalink",
+        "pins.list",
+        "reactions.get",
+    }
+)
+# Methods that return names and IDs of channels, people or the workspace.
+LOOKUP_METHODS = frozenset(
+    {
+        "auth.test",
+        "team.info",
+        "conversations.info",
+        "conversations.list",
+        "users.info",
+        "users.list",
+        "users.lookupByEmail",
+        "users.profile.get",
+    }
+)
+# Methods that send or change the caller's own messages, reactions and uploads.
+POST_METHODS = frozenset(
+    {
+        "chat.postMessage",
+        "chat.postEphemeral",
+        "chat.update",
+        "chat.delete",
+        "chat.scheduleMessage",
+        "chat.meMessage",
+        "reactions.add",
+        "reactions.remove",
+        "conversations.open",
+        "files.getUploadURLExternal",
+        "files.completeUploadExternal",
+    }
+)
+
+# A channel, private channel or direct-message ID, e.g. ``C0123ABCD``.
+_CHANNEL_ID = re.compile(r"^[CGD][A-Z0-9]{6,}$")
+
+
+@dataclass(frozen=True)
+class _SlackConfig:
+    """
+    Resolved configuration passed to the decision helpers.
+
+    :param channel_ids: IDs of the channels listed by ID.
+    :param channel_names: Lowercase names of the channels listed by name.
+    :param allow_post: Whether posting is allowed.
+    :param deny_reason: Reason prefix for DENY decisions.
+    """
+
+    channel_ids: frozenset[str]
+    channel_names: frozenset[str]
+    allow_post: bool
+    deny_reason: str
+
+
+def _split_channels(read_channels: list[str] | None) -> tuple[frozenset[str], frozenset[str]]:
+    """
+    Split the listed channels into IDs and lowercase names.
+
+    :param read_channels: Entries such as ``"C0123ABCD"``, ``"#eng"`` or ``"eng"``.
+    :returns: ``(ids, names)``; blank and non-string entries are dropped.
+    """
+    ids: set[str] = set()
+    names: set[str] = set()
+    for entry in read_channels or []:
+        if not isinstance(entry, str):
+            continue
+        channel = entry.strip().removeprefix("#")
+        if _CHANNEL_ID.match(channel):
+            ids.add(channel)
+        elif channel:
+            names.add(channel.lower())
+    return frozenset(ids), frozenset(names)
+
+
+def _method_calls(canonical: str, args: dict[str, Any]) -> list[tuple[object, object]] | None:  # type: ignore[explicit-any]
+    """
+    The ``(method, params)`` pairs one tool call makes.
+
+    :param canonical: Canonical tool name, e.g. ``"slack_batch_read_api_call"``.
+    :param args: The tool's arguments.
+    :returns: One pair for a single call, one per entry for a batch, or ``None``
+        when a batch's parameters are not a list.
+    """
+    method = args.get("endpoint")
+    if canonical in _SINGLE_CALL_TOOLS:
+        return [(method, args.get("params"))]
+    batch = args.get("batch_params")
+    if not isinstance(batch, list):
+        return None
+    return [(method, params) for params in batch]
+
+
+def _readable_channel_ids(event: PolicyEvent, config: _SlackConfig) -> set[str]:
+    """
+    Every channel ID the session may read: listed IDs plus looked-up names.
+
+    :param event: The policy event, for its ``session_state``.
+    :param config: Resolved configuration.
+    :returns: The readable channel IDs.
+    """
+    learned = (event.get("session_state") or {}).get(READABLE_CHANNEL_IDS_STATE_KEY)
+    return set(config.channel_ids) | (set(learned) if isinstance(learned, list) else set())
+
+
+def _method_denial(
+    method: object, params: object, readable: set[str], config: _SlackConfig
+) -> str | None:
+    """
+    Why one API method call is refused, or ``None`` when it is allowed.
+
+    :param method: The Web API method, e.g. ``"conversations.history"``.
+    :param params: The method's parameters, e.g. ``{"channel": "C0123ABCD"}``.
+    :param readable: Channel IDs the session may read.
+    :param config: Resolved configuration.
+    :returns: The denial text, or ``None``.
+    """
+    if not isinstance(method, str) or not method:
+        return "The call names no Slack API method."
+    if method in LOOKUP_METHODS:
+        return None
+    if method in POST_METHODS:
+        return None if config.allow_post else "Posting to Slack is not permitted."
+    if method not in CHANNEL_READ_METHODS:
+        return f"The method {method!r} is not limited to one channel."
+    channel = params.get("channel") if isinstance(params, dict) else None
+    if isinstance(channel, str) and channel in readable:
+        return None
+    if config.channel_names:
+        return (
+            "Reading is limited to this policy's channels. A channel listed by name "
+            "becomes readable after conversations.info is called with its ID."
+        )
+    return "Reading is limited to this policy's channels."
+
+
+def _decide_tool_call(
+    event: PolicyEvent, prefixes: tuple[str, ...], config: _SlackConfig
+) -> PolicyResponse | None:
+    """
+    Apply the Slack rules to one ``tool_call`` event.
+
+    :param event: The ``tool_call`` policy event.
+    :param prefixes: Server prefixes to strip for canonicalization.
+    :param config: Resolved configuration.
+    :returns: A DENY response, or ``None`` to abstain.
+    """
+    parsed = parse_tool_call(event, prefixes)
+    if parsed is None:
+        return None
+    canonical = parsed.canonical
+    if canonical in _DOCUMENTATION_TOOLS:
+        return None
+    if canonical not in _SINGLE_CALL_TOOLS and canonical not in _BATCH_CALL_TOOLS:
+        if canonical.startswith(_OWNED_PREFIX):
+            return deny(f"{config.deny_reason} Tool {parsed.raw_tool!r} is not permitted.")
+        return None
+    calls = _method_calls(canonical, parsed.args)
+    if calls is None:
+        return deny(f"{config.deny_reason} The batch has no list of parameters.")
+    readable = _readable_channel_ids(event, config)
+    for method, params in calls:
+        denial = _method_denial(method, params, readable, config)
+        if denial is not None:
+            return deny(f"{config.deny_reason} {denial}")
+    return None
+
+
+def _channels_in(payload: object) -> Iterator[dict[str, Any]]:  # type: ignore[explicit-any]
+    """
+    The channel objects in a lookup result.
+
+    :param payload: A parsed ``conversations.info`` or ``conversations.list``
+        result, or a list of them from a batch.
+    :returns: Each channel object found.
+    """
+    if isinstance(payload, list):
+        for item in payload:
+            yield from _channels_in(item)
+        return
+    if not isinstance(payload, dict):
+        return
+    channel = payload.get("channel")
+    if isinstance(channel, dict):
+        yield channel
+    channels = payload.get("channels")
+    if isinstance(channels, list):
+        yield from (item for item in channels if isinstance(item, dict))
+    # A batch result nests each call's own result.
+    for key in ("results", "result"):
+        nested = payload.get(key)
+        if isinstance(nested, (list, dict)):
+            yield from _channels_in(nested)
+        elif isinstance(nested, str):
+            yield from _channels_in(parse_result_payload(nested))
+
+
+def _record_looked_up_channels(
+    event: PolicyEvent, prefixes: tuple[str, ...], config: _SlackConfig
+) -> PolicyResponse | None:
+    """
+    Record the IDs of listed channel names that a lookup result shows.
+
+    :param event: A ``tool_result`` event.
+    :param prefixes: Server prefixes for canonicalization.
+    :param config: Resolved configuration.
+    :returns: ALLOW with APPEND ``state_updates`` for new IDs, or ``None``.
+    """
+    if not config.channel_names:
+        return None
+    raw_tool = event.get("target")
+    request = event.get("request_data")
+    if not isinstance(raw_tool, str) or not isinstance(request, dict):
+        return None
+    canonical = canonical_tool_name(raw_tool, prefixes)
+    if canonical not in _SINGLE_CALL_TOOLS and canonical not in _BATCH_CALL_TOOLS:
+        return None
+    arguments = request.get("arguments")
+    method = arguments.get("endpoint") if isinstance(arguments, dict) else None
+    if method not in ("conversations.info", "conversations.list"):
+        return None
+    found = {
+        channel_id
+        for channel in _channels_in(parse_result_payload(event.get("data")))
+        if isinstance(channel_id := channel.get("id"), str)
+        and _CHANNEL_ID.match(channel_id)
+        and isinstance(name := channel.get("name"), str)
+        and name.lower() in config.channel_names
+    }
+    updates = append_updates(
+        found,
+        (event.get("session_state") or {}).get(READABLE_CHANNEL_IDS_STATE_KEY),
+        READABLE_CHANNEL_IDS_STATE_KEY,
+    )
+    if not updates:
+        return None
+    return {"result": "ALLOW", "state_updates": updates}
+
+
+def slack_policy(
+    *,
+    read_channels: list[str] | None = None,
+    allow_post: bool = True,
+    tool_prefixes: list[str] | None = None,
+    deny_reason: str = "Slack operation blocked by policy.",
+) -> Callable[[PolicyEvent], PolicyResponse | None]:
+    """
+    Build a Slack access policy callable.
+
+    :param read_channels: Channels whose messages may be read, by ID or name,
+        e.g. ``["C0123ABCD", "eng-support"]``. ``None`` or empty allows none.
+    :param allow_post: Whether the agent may post, edit and react. Default ``True``.
+    :param tool_prefixes: Server prefixes to strip. ``None`` uses the defaults.
+    :param deny_reason: Reason text attached to DENY decisions.
+    :returns: A one-argument policy callable.
+    """
+    channel_ids, channel_names = _split_channels(read_channels)
+    config = _SlackConfig(
+        channel_ids=channel_ids,
+        channel_names=channel_names,
+        allow_post=allow_post,
+        deny_reason=deny_reason,
+    )
+    prefixes = tuple(tool_prefixes) if tool_prefixes is not None else _DEFAULT_TOOL_PREFIXES
+
+    def _evaluate(event: PolicyEvent) -> PolicyResponse | None:
+        """
+        Route a Slack event: learn channel IDs from results, gate tool calls.
+
+        :param event: The policy event.
+        :returns: A :class:`PolicyResponse`, or ``None`` to abstain.
+        """
+        phase = event.get("type")
+        if phase == "tool_result":
+            return _record_looked_up_channels(event, prefixes, config)
+        if phase == "tool_call":
+            return _decide_tool_call(event, prefixes, config)
+        return None
+
+    return _evaluate
+
+
+# The policy an automation gets by default: no channel is readable until its
+# owner lists the ones the automation watches.
+AUTOMATION_DEFAULT_NAME = "slack_watched_channels"
+
+POLICY_REGISTRY: list[dict[str, Any]] = [  # type: ignore[explicit-any]
+    {
+        "handler": "omnigent.policies.builtins.slack.slack_policy",
+        "kind": "factory",
+        "name": "Slack Channel Access",
+        "description": (
+            "Limits reading Slack messages to listed channels, through a Slack MCP "
+            "server whose tools take a Web API method. Channel and people lookups stay "
+            "allowed; search and every method not limited to one channel are denied. "
+            "Posting is allowed unless turned off."
+        ),
+        "params_schema": {
+            "type": "object",
+            "properties": {
+                "read_channels": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": (
+                        "Channels whose messages may be read, by ID or name. Empty allows none."
+                    ),
+                },
+                "allow_post": {
+                    "type": "boolean",
+                    "description": "Allow posting, editing and reacting.",
+                    "default": True,
+                },
+                "tool_prefixes": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Server prefixes to strip from tool names.",
+                },
+                "deny_reason": {
+                    "type": "string",
+                    "description": "Reason text attached to DENY decisions.",
+                },
+            },
+        },
+        "automation_default": {
+            "name": AUTOMATION_DEFAULT_NAME,
+            "factory_params": {"read_channels": []},
+        },
+    },
+]

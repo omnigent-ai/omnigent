@@ -1,0 +1,252 @@
+"""Built-in session containment policy.
+
+:func:`contain_session` keeps a session's effects inside the session and the
+sessions it starts. It denies the system tools through which one prompt could
+outlive its run or reach the rest of its owner's account:
+
+- creating, changing or deleting scheduled tasks, and setting reminders;
+- adding a policy to the session;
+- writing or deleting long-term memory;
+- messaging a session this one did not create;
+- starting a session on a host chosen by ID.
+
+Each group can be allowed again by its own parameter. It suits a session whose
+prompt includes text its owner did not write, such as an automation that answers
+messages from a channel.
+
+The sessions a session created are remembered in ``session_state`` from the
+results of ``sys_session_create``, so it can keep messaging its own workers.
+
+YAML usage::
+
+    policies:
+      contained:
+        type: function
+        function:
+          path: omnigent.policies.builtins.containment.contain_session
+          arguments: {allow_memory_writes: true}
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any
+
+from omnigent.policies.builtins._tool_calls import (
+    append_updates,
+    deny,
+    parse_result_payload,
+    parse_tool_call,
+)
+from omnigent.policies.schema import PolicyEvent, PolicyResponse
+
+# Session-state key for the IDs of sessions this session created.
+CREATED_SESSIONS_STATE_KEY = "contained_created_session_ids"
+
+_SCHEDULED_TASK_TOOLS = frozenset(
+    {
+        "sys_scheduled_task_create",
+        "sys_scheduled_task_update",
+        "sys_scheduled_task_delete",
+        "sys_reminder_set",
+    }
+)
+_POLICY_TOOLS = frozenset({"sys_add_policy"})
+_MEMORY_WRITE_TOOLS = frozenset({"memory_write", "memory_delete"})
+_SESSION_CREATE_TOOL = "sys_session_create"
+_SESSION_MESSAGE_TOOL = "sys_session_message"
+# Result fields that carry a created session's ID.
+_CREATED_SESSION_ID_KEYS = ("conversation_id", "session_id")
+# Server prefixes a harness may put before a system tool's name.
+_TOOL_PREFIXES: tuple[str, ...] = ("mcp__omnigent__",)
+
+
+@dataclass(frozen=True)
+class _ContainmentConfig:
+    """
+    Resolved configuration passed to the decision helper.
+
+    :param allow_scheduled_task_changes: Whether scheduled tasks and reminders may change.
+    :param allow_policy_changes: Whether policies may be added to the session.
+    :param allow_memory_writes: Whether long-term memory may be written or deleted.
+    :param allow_other_sessions: Whether sessions this one did not create may be messaged.
+    :param allow_host_placement: Whether a session may be started on a host chosen by ID.
+    :param deny_reason: Reason prefix for DENY decisions.
+    """
+
+    allow_scheduled_task_changes: bool
+    allow_policy_changes: bool
+    allow_memory_writes: bool
+    allow_other_sessions: bool
+    allow_host_placement: bool
+    deny_reason: str
+
+
+def _created_session_ids(event: PolicyEvent) -> set[str]:
+    """
+    The IDs of sessions this session created, from ``session_state``.
+
+    :param event: The policy event.
+    :returns: The created session IDs (empty when none are recorded).
+    """
+    recorded = (event.get("session_state") or {}).get(CREATED_SESSIONS_STATE_KEY)
+    return set(recorded) if isinstance(recorded, list) else set()
+
+
+def _decide_tool_call(event: PolicyEvent, config: _ContainmentConfig) -> PolicyResponse | None:
+    """
+    Apply the containment rules to one ``tool_call`` event.
+
+    :param event: The ``tool_call`` policy event.
+    :param config: Resolved configuration.
+    :returns: A DENY response, or ``None`` to abstain.
+    """
+    parsed = parse_tool_call(event, _TOOL_PREFIXES)
+    if parsed is None:
+        return None
+    tool, args = parsed.canonical, parsed.args
+    if tool in _SCHEDULED_TASK_TOOLS and not config.allow_scheduled_task_changes:
+        return deny(f"{config.deny_reason} Changing scheduled tasks is not permitted.")
+    if tool in _POLICY_TOOLS and not config.allow_policy_changes:
+        return deny(f"{config.deny_reason} Adding policies is not permitted.")
+    if tool in _MEMORY_WRITE_TOOLS and not config.allow_memory_writes:
+        return deny(f"{config.deny_reason} Writing memory is not permitted.")
+    if (
+        tool == _SESSION_CREATE_TOOL
+        and not config.allow_host_placement
+        and args.get("placement") == "host"
+    ):
+        return deny(
+            f"{config.deny_reason} Starting a session on a host chosen by ID is not permitted."
+        )
+    if (
+        tool == _SESSION_MESSAGE_TOOL
+        and not config.allow_other_sessions
+        and args.get("session_id") not in _created_session_ids(event)
+    ):
+        return deny(f"{config.deny_reason} Messaging is limited to sessions this session created.")
+    return None
+
+
+def _record_created_session(event: PolicyEvent) -> PolicyResponse | None:
+    """
+    Record the ID of a session that ``sys_session_create`` reports it created.
+
+    :param event: A ``tool_result`` event.
+    :returns: ALLOW with APPEND ``state_updates`` for a new ID, or ``None``.
+    """
+    raw_tool = event.get("target")
+    if not isinstance(raw_tool, str) or raw_tool.removeprefix(_TOOL_PREFIXES[0]) != (
+        _SESSION_CREATE_TOOL
+    ):
+        return None
+    result = parse_result_payload(event.get("data"))
+    if not isinstance(result, dict) or result.get("error"):
+        return None
+    created = {
+        value
+        for key in _CREATED_SESSION_ID_KEYS
+        if isinstance(value := result.get(key), str) and value
+    }
+    updates = append_updates(
+        created,
+        (event.get("session_state") or {}).get(CREATED_SESSIONS_STATE_KEY),
+        CREATED_SESSIONS_STATE_KEY,
+    )
+    if not updates:
+        return None
+    return {"result": "ALLOW", "state_updates": updates}
+
+
+def contain_session(
+    *,
+    allow_scheduled_task_changes: bool = False,
+    allow_policy_changes: bool = False,
+    allow_memory_writes: bool = False,
+    allow_other_sessions: bool = False,
+    allow_host_placement: bool = False,
+    deny_reason: str = "Blocked by the session containment policy.",
+) -> Callable[[PolicyEvent], PolicyResponse | None]:
+    """
+    Build a session containment policy callable.
+
+    :param allow_scheduled_task_changes: Allow creating, updating and deleting
+        scheduled tasks and setting reminders. Default ``False``.
+    :param allow_policy_changes: Allow adding policies to the session. Default ``False``.
+    :param allow_memory_writes: Allow writing and deleting long-term memory.
+        Default ``False``.
+    :param allow_other_sessions: Allow messaging sessions this session did not
+        create. Default ``False``.
+    :param allow_host_placement: Allow starting a session on a host chosen by ID.
+        Default ``False``.
+    :param deny_reason: Reason text attached to DENY decisions.
+    :returns: A one-argument policy callable.
+    """
+    config = _ContainmentConfig(
+        allow_scheduled_task_changes=allow_scheduled_task_changes,
+        allow_policy_changes=allow_policy_changes,
+        allow_memory_writes=allow_memory_writes,
+        allow_other_sessions=allow_other_sessions,
+        allow_host_placement=allow_host_placement,
+        deny_reason=deny_reason,
+    )
+
+    def _evaluate(event: PolicyEvent) -> PolicyResponse | None:
+        """
+        Route an event: remember created sessions on results, gate tool calls.
+
+        :param event: The policy event.
+        :returns: A :class:`PolicyResponse`, or ``None`` to abstain.
+        """
+        phase = event.get("type")
+        if phase == "tool_result":
+            return _record_created_session(event)
+        if phase == "tool_call":
+            return _decide_tool_call(event, config)
+        return None
+
+    return _evaluate
+
+
+def _allow_param(description: str) -> dict[str, object]:
+    """A boolean ``allow_*`` parameter's schema, off by default."""
+    return {"type": "boolean", "description": description, "default": False}
+
+
+POLICY_REGISTRY: list[dict[str, Any]] = [  # type: ignore[explicit-any]
+    {
+        "handler": "omnigent.policies.builtins.containment.contain_session",
+        "kind": "factory",
+        "name": "Session Containment",
+        "description": (
+            "Keeps a session's effects inside the session and the sessions it starts. "
+            "Denies changing scheduled tasks and reminders, adding policies, writing "
+            "memory, messaging sessions it did not create, and starting sessions on a "
+            "host chosen by ID. Each can be allowed again."
+        ),
+        "params_schema": {
+            "type": "object",
+            "properties": {
+                "allow_scheduled_task_changes": _allow_param(
+                    "Allow creating, updating and deleting scheduled tasks and reminders."
+                ),
+                "allow_policy_changes": _allow_param("Allow adding policies to the session."),
+                "allow_memory_writes": _allow_param(
+                    "Allow writing and deleting long-term memory."
+                ),
+                "allow_other_sessions": _allow_param(
+                    "Allow messaging sessions this session did not create."
+                ),
+                "allow_host_placement": _allow_param(
+                    "Allow starting a session on a host chosen by ID."
+                ),
+                "deny_reason": {
+                    "type": "string",
+                    "description": "Reason text attached to DENY decisions.",
+                },
+            },
+        },
+        "automation_default": {"name": "session_containment"},
+    },
+]

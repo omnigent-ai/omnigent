@@ -1,0 +1,250 @@
+"""
+Tests for the built-in Slack policy (:mod:`omnigent.policies.builtins.slack`).
+
+- The decision table runs the callable directly: which API methods a session may
+  call, through which tools, for which channels.
+- The name-lookup journey runs a real :class:`PolicyEngine` over a SQLite store,
+  because the looked-up channel ID has to survive an engine rebuild.
+- The registry case covers discovery, schema validation and the automation default.
+"""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+import pytest
+
+from omnigent.policies.builtins.slack import (
+    AUTOMATION_DEFAULT_NAME,
+    READABLE_CHANNEL_IDS_STATE_KEY,
+    slack_policy,
+)
+from omnigent.policies.function import resolve_function_policy
+from omnigent.policies.registry import get_entry, load_registry, validate_factory_params
+from omnigent.policies.types import EvaluationContext
+from omnigent.runtime.policies.engine import PolicyEngine
+from omnigent.spec.types import FunctionPolicySpec, FunctionRef, Phase, PolicyAction
+from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from tests.policies.builtins.helpers import tool_call_event, tool_result_event
+
+_HANDLER = "omnigent.policies.builtins.slack.slack_policy"
+_READ = "mcp__slack__slack_read_api_call"
+_WRITE = "mcp__slack__slack_write_api_call"
+_BATCH_READ = "mcp__slack__slack_batch_read_api_call"
+_WATCHED = "C0WATCHED01"
+_OTHER = "C0OTHER0001"
+_DIRECT_MESSAGE = "D0DIRECT001"
+
+
+def _decision(
+    tool: str,
+    arguments: dict[str, Any],
+    *,
+    session_state: dict[str, Any] | None = None,
+    **policy_arguments: Any,
+) -> str:
+    """The policy's verdict on one tool call: ``"DENY"``, or ``"abstain"`` when it allows."""
+    policy = slack_policy(**({"read_channels": [_WATCHED]} | policy_arguments))
+    response = policy(tool_call_event(tool, arguments, session_state))
+    return "abstain" if response is None else response["result"]
+
+
+@pytest.mark.parametrize(
+    ("tool", "arguments", "expected"),
+    [
+        pytest.param(
+            _READ,
+            {"endpoint": "conversations.history", "params": {"channel": _WATCHED}},
+            "abstain",
+            id="history-of-a-listed-channel",
+        ),
+        pytest.param(
+            "slack__slack_read_api_call",
+            {"endpoint": "conversations.replies", "params": {"channel": _WATCHED, "ts": "1.2"}},
+            "abstain",
+            id="thread-of-a-listed-channel-on-another-server-prefix",
+        ),
+        pytest.param(
+            _READ,
+            {"endpoint": "conversations.history", "params": {"channel": _OTHER}},
+            "DENY",
+            id="history-of-another-channel",
+        ),
+        pytest.param(
+            _READ,
+            {"endpoint": "conversations.history", "params": {"channel": _DIRECT_MESSAGE}},
+            "DENY",
+            id="history-of-a-direct-message",
+        ),
+        pytest.param(
+            _READ, {"endpoint": "conversations.history"}, "DENY", id="history-without-a-channel"
+        ),
+        pytest.param(
+            _READ,
+            {"endpoint": "search.messages", "params": {"query": "secret", "channel": _WATCHED}},
+            "DENY",
+            id="search-even-when-it-names-a-listed-channel",
+        ),
+        pytest.param(
+            _WRITE,
+            {"endpoint": "conversations.history", "params": {"channel": _OTHER}},
+            "DENY",
+            id="a-read-sent-through-the-write-tool",
+        ),
+        pytest.param(_READ, {"params": {"channel": _WATCHED}}, "DENY", id="no-method"),
+        pytest.param(
+            _READ,
+            {"endpoint": "conversations.list", "params": {"types": "private_channel,im"}},
+            "abstain",
+            id="listing-channels",
+        ),
+        pytest.param(
+            _READ, {"endpoint": "users.info", "params": {"user": "U1"}}, "abstain", id="a-person"
+        ),
+        pytest.param(
+            _WRITE,
+            {"endpoint": "chat.postMessage", "params": {"channel": _OTHER, "text": "hi"}},
+            "abstain",
+            id="posting-to-any-channel",
+        ),
+        pytest.param(
+            _BATCH_READ,
+            {"endpoint": "conversations.history", "batch_params": [{"channel": _WATCHED}]},
+            "abstain",
+            id="a-batch-of-listed-channels",
+        ),
+        pytest.param(
+            _BATCH_READ,
+            {
+                "endpoint": "conversations.history",
+                "batch_params": [{"channel": _WATCHED}, {"channel": _OTHER}],
+            },
+            "DENY",
+            id="a-batch-with-one-other-channel",
+        ),
+        pytest.param(
+            _BATCH_READ, {"endpoint": "conversations.history"}, "DENY", id="a-batch-of-nothing"
+        ),
+        pytest.param("mcp__slack__slack_get_api_info", {}, "abstain", id="the-api-reference"),
+        pytest.param("mcp__slack__slack_export", {}, "DENY", id="an-unknown-slack-tool"),
+        pytest.param(
+            "mcp__google__gmail_search", {"query": "x"}, "abstain", id="another-service's-tool"
+        ),
+    ],
+)
+def test_reads_stay_in_the_listed_channels(
+    tool: str, arguments: dict[str, Any], expected: str
+) -> None:
+    assert _decision(tool, arguments) == expected
+
+
+def test_posting_can_be_turned_off_and_no_listed_channel_reads_nothing() -> None:
+    post = {"endpoint": "chat.postMessage", "params": {"channel": _WATCHED, "text": "hi"}}
+    history = {"endpoint": "conversations.history", "params": {"channel": _WATCHED}}
+
+    assert _decision(_WRITE, post, allow_post=False) == "DENY"
+    # The automation default: nothing is readable until a channel is listed.
+    assert _decision(_READ, history, read_channels=[]) == "DENY"
+    assert _decision(_READ, history, read_channels=None) == "DENY"
+    # A custom server name is matched through tool_prefixes.
+    assert _decision("chat__slack_read_api_call", history, tool_prefixes=["chat__"]) == "abstain"
+    assert _decision("chat__slack_read_api_call", {"endpoint": "search.all"}) == "abstain"
+
+
+def _engine(
+    store: SqlAlchemyConversationStore, conversation_id: str, state: dict[str, Any]
+) -> PolicyEngine:
+    """A fresh engine over the Slack policy, as the server builds for each evaluation."""
+    spec = FunctionPolicySpec(
+        name="slack_guard",
+        on=None,
+        function=FunctionRef(path=_HANDLER, arguments={"read_channels": ["#Eng-Support"]}),
+    )
+    return PolicyEngine(
+        policies=[resolve_function_policy(spec)],
+        label_defs={},
+        ask_timeout=30,
+        conversation_id=conversation_id,
+        initial_labels={},
+        initial_session_state=state,
+        conversation_store=store,
+    )
+
+
+async def _history(engine: PolicyEngine, channel: str) -> PolicyAction:
+    arguments = {"endpoint": "conversations.history", "params": {"channel": channel}}
+    result = await engine.evaluate(
+        EvaluationContext(
+            phase=Phase.TOOL_CALL, tool_name=_READ, content={"name": _READ, "arguments": arguments}
+        )
+    )
+    return result.action
+
+
+async def test_a_channel_listed_by_name_is_readable_once_a_lookup_shows_its_id(
+    db_uri: str,
+) -> None:
+    store = SqlAlchemyConversationStore(db_uri)
+    conversation = store.create_conversation()
+    engine = _engine(store, conversation.id, {})
+    assert await _history(engine, _WATCHED) == PolicyAction.DENY
+
+    # The listing names the watched channel and one that is not listed.
+    listing = {
+        "ok": True,
+        "channels": [
+            {"id": _WATCHED, "name": "eng-support"},
+            {"id": _OTHER, "name": "finance-private"},
+        ],
+    }
+    lookup = {"endpoint": "conversations.list", "params": {"types": "public_channel"}}
+    recorded = await engine.evaluate(
+        EvaluationContext(
+            phase=Phase.TOOL_RESULT,
+            tool_name=_READ,
+            content={"result": json.dumps(listing)},
+            request_data={"name": _READ, "arguments": lookup},
+        )
+    )
+    assert recorded.action == PolicyAction.ALLOW
+
+    reloaded = store.get_conversation(conversation.id)
+    assert reloaded is not None
+    assert reloaded.session_state.get(READABLE_CHANNEL_IDS_STATE_KEY) == [_WATCHED]
+    rebuilt = _engine(store, conversation.id, dict(reloaded.session_state))
+    assert await _history(rebuilt, _WATCHED) == PolicyAction.ALLOW
+    assert await _history(rebuilt, _OTHER) == PolicyAction.DENY
+
+
+def test_only_a_lookup_result_teaches_a_channel_id() -> None:
+    policy = slack_policy(read_channels=["eng-support"])
+    channel = json.dumps({"ok": True, "channel": {"id": _WATCHED, "name": "eng-support"}})
+
+    def learned(tool: str, method: str, result: str = channel) -> list[str]:
+        response = policy(tool_result_event(tool, result, request_arguments={"endpoint": method}))
+        return [update["value"] for update in (response or {}).get("state_updates", [])]
+
+    assert learned(_READ, "conversations.info") == [_WATCHED]
+    # A message that quotes a channel object is not a lookup.
+    assert learned(_READ, "conversations.history") == []
+    assert learned("mcp__other__search", "conversations.info") == []
+    assert learned(_READ, "conversations.info", "not json") == []
+    # A channel whose name is not listed stays unreadable.
+    other = json.dumps({"channel": {"id": _OTHER, "name": "finance-private"}})
+    assert learned(_READ, "conversations.info", other) == []
+
+
+def test_the_registry_offers_the_policy_and_its_automation_default() -> None:
+    load_registry()
+    entry = get_entry(_HANDLER)
+
+    assert entry is not None and entry.kind == "factory"
+    assert entry.automation_default == {
+        "name": AUTOMATION_DEFAULT_NAME,
+        "factory_params": {"read_channels": []},
+    }
+    assert (
+        validate_factory_params(_HANDLER, {"read_channels": ["eng"], "allow_post": False}) is None
+    )
+    assert validate_factory_params(_HANDLER, {"read_channels": "eng"}) is not None

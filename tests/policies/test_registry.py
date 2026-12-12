@@ -10,19 +10,23 @@ from __future__ import annotations
 
 import subprocess
 import sys
+import types
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
 
 from omnigent.policies.builtins import cel
+from omnigent.policies.function import resolve_function_policy
 from omnigent.policies.registry import (
+    get_entry,
     get_params_schema,
     get_registry,
     is_registered_handler,
     load_registry,
     validate_factory_params,
 )
+from omnigent.spec.types import FunctionPolicySpec, FunctionRef
 
 _CEL_HANDLER = "omnigent.policies.builtins.cel.cel_policy"
 # OR-chained tool-name checks read tool-call fields on events that lack them.
@@ -453,3 +457,56 @@ def test_is_registered_handler_includes_extra_modules() -> None:
     # Re-scan without extras leaves built-ins intact (idempotent reload).
     load_registry()
     assert is_registered_handler("omnigent.policies.builtins.safety.ask_on_os_tools") is True
+
+
+def test_automation_defaults_are_buildable_policies_under_distinct_names() -> None:
+    """Every default a client pre-selects for a new automation can be saved and built."""
+    load_registry()
+    defaults = {
+        entry.handler: entry.automation_default
+        for entry in get_registry()
+        if entry.automation_default is not None
+    }
+
+    assert sorted(str(default["name"]) for default in defaults.values()) == [
+        "no_gcalendar",
+        "no_gdrive",
+        "no_gmail",
+        "session_containment",
+        "slack_watched_channels",
+    ]
+    for handler, default in defaults.items():
+        factory_params = default.get("factory_params")
+        assert factory_params is None or isinstance(factory_params, dict)
+        assert validate_factory_params(handler, factory_params) is None
+        spec = FunctionPolicySpec(
+            name=str(default["name"]),
+            on=None,
+            function=FunctionRef(path=handler, arguments=factory_params),
+        )
+        assert callable(resolve_function_policy(spec).evaluate)
+
+
+@pytest.mark.parametrize(
+    "declared",
+    ["no_gmail", {"factory_params": {}}, {"name": ""}, {"name": "x", "factory_params": [1]}],
+)
+def test_a_malformed_automation_default_is_dropped(
+    declared: object, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A deployment module's bad declaration leaves its policy registered, not a default."""
+    module = types.ModuleType("deployment_policies")
+    module.POLICY_REGISTRY = [  # type: ignore[attr-defined]
+        {"handler": "deployment_policies.guard", "automation_default": declared},
+        {"handler": "deployment_policies.other", "automation_default": {"name": "other"}},
+    ]
+    monkeypatch.setitem(sys.modules, "deployment_policies", module)
+
+    load_registry(extra_modules=["deployment_policies"])
+    try:
+        guard = get_entry("deployment_policies.guard")
+        other = get_entry("deployment_policies.other")
+        assert guard is not None and guard.automation_default is None
+        assert other is not None and other.automation_default == {"name": "other"}
+    finally:
+        load_registry()

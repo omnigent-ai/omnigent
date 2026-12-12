@@ -38,6 +38,8 @@ BUILTIN_POLICY_MODULES = [
     "omnigent.policies.builtins.safety",
     "omnigent.policies.builtins.cost",
     "omnigent.policies.builtins.google",
+    "omnigent.policies.builtins.slack",
+    "omnigent.policies.builtins.containment",
     "omnigent.policies.builtins.github",
     "omnigent.policies.builtins.gitlab",
     "omnigent.policies.builtins.working_dir",

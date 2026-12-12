@@ -57,6 +57,11 @@ import { ComposerHarnessTrigger } from "@/components/composer/ComposerControls";
 import { PickerSectionHeader } from "@/components/composer/HarnessMenuRow";
 import { AutomationOverlapField } from "@/components/scheduled/AutomationOverlapField";
 import {
+  defaultAutomationPolicies,
+  defaultSlackPolicyName,
+  withWatchedSlackChannels,
+} from "@/components/scheduled/automationDefaultPolicies";
+import {
   AutomationPoliciesClearField,
   AutomationPoliciesField,
 } from "@/components/scheduled/AutomationPoliciesField";
@@ -104,6 +109,7 @@ import {
   triggerPromptSource,
   triggerMcpService,
   triggerServiceName,
+  slackTriggerChannels,
   triggerWorkerSettingsOf,
   updateTriggerWorkerPlacement,
   updateTriggerWorkerSettings,
@@ -124,6 +130,7 @@ import {
 } from "@/hooks/useConversations";
 import { useAvailableAgents, type AvailableAgent } from "@/hooks/useAvailableAgents";
 import { useHosts } from "@/hooks/useHosts";
+import { usePolicyRegistry } from "@/hooks/usePolicies";
 import { useHostWorktrees } from "@/hooks/useHostWorktrees";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { McpRegistryPicker } from "@/components/McpRegistry";
@@ -611,9 +618,6 @@ function ScheduledTaskDialogContent({
   // alone, and the row follows the task if it is refreshed while the dialog is open.
   const [policiesTouched, setPoliciesTouched] = useState(false);
   const savedPolicies = editingTask?.policies;
-  useEffect(() => {
-    if (open && !policiesTouched) setPolicies(savedPolicies ?? []);
-  }, [open, policiesTouched, savedPolicies]);
   // When on, each fire runs in a FRESH managed sandbox (execution_target =
   // "managed_sandbox") instead of a connected host. Catalog-backed providers
   // offer repository selection instead of browsing a connected host.
@@ -651,6 +655,22 @@ function ScheduledTaskDialogContent({
   const [triggerFields, setTriggerFields] = useState<TriggerFields>(() =>
     emptyTriggerFields("jira"),
   );
+  // A new automation starts with the registry's default policies; an edit shows the task's.
+  // A Slack direct-message trigger watches no channel, so it gets no channel policy.
+  const { data: policyRegistry } = usePolicyRegistry(open && policiesSupported);
+  const watchesSlackDirectMessages =
+    trigger === "slack" && slackTriggerChannels({ ...triggerFields, source: trigger }) === null;
+  const defaultPolicies = useMemo(() => {
+    if (editingTask) return [];
+    const slackPolicyName = defaultSlackPolicyName(policyRegistry ?? []);
+    return defaultAutomationPolicies(policyRegistry ?? []).filter(
+      (policy) => !(watchesSlackDirectMessages && policy.name === slackPolicyName),
+    );
+  }, [editingTask, policyRegistry, watchesSlackDirectMessages]);
+  const initialPolicies = editingTask ? savedPolicies : defaultPolicies;
+  useEffect(() => {
+    if (open && !policiesTouched) setPolicies(initialPolicies ?? []);
+  }, [open, policiesTouched, initialPolicies]);
   // Like the model and effort overrides, this choice outlives switching trigger types.
   // A workflow can override it (see `triggerTaskSessionMode`).
   const [pickedTriggerTaskSessionMode, setTriggerTaskSessionMode] =
@@ -747,7 +767,6 @@ function ScheduledTaskDialogContent({
       setCostLimit(editingTask?.maxCostUsd == null ? "" : String(editingTask.maxCostUsd));
       setMaxRetries(editingTask ? (editingTask.maxRetries ?? 0) : DEFAULT_SCHEDULED_TASK_RETRIES);
       setOverlapMode(editingTask?.overlapMode ?? "allow");
-      setPolicies(editingTask?.policies ?? []);
       setPoliciesTouched(false);
       if (editingTask) {
         const parsedSchedule = savedSchedule;
@@ -1359,6 +1378,24 @@ function ScheduledTaskDialogContent({
     renderedTriggerPrompt = renderTriggerConfigPrompt(renderedTriggerConfig, triggerPromptContext);
   }
   const effectivePrompt = trigger !== null ? renderedTriggerPrompt : freeTextPrompt;
+  // The default Slack policy reads the channels the trigger watches. A new automation
+  // gets them at save; an edit gets them only when it changes which channels are watched.
+  const watchedSlackChannels =
+    renderedTriggerConfig !== null ? slackTriggerChannels(renderedTriggerConfig) : null;
+  const savedSlackChannels =
+    editingTriggerConfig != null ? slackTriggerChannels(editingTriggerConfig) : null;
+  const policiesToSave =
+    watchedSlackChannels !== null &&
+    (!editingTask || watchedSlackChannels.join() !== savedSlackChannels?.join())
+      ? withWatchedSlackChannels(
+          policies,
+          defaultSlackPolicyName(policyRegistry ?? []),
+          watchedSlackChannels,
+        )
+      : policies;
+  const sendsPolicies = policiesSupported
+    ? policiesTouched || policiesToSave !== policies || (!editingTask && policiesToSave.length > 0)
+    : policiesTouched && policies.length === 0;
   // A schedule's saved workflow, sent as itself to a server that stores it: the server
   // writes the prompt, and only workflowId null stops running the workflow.
   const scheduledWorkflowInput = () => {
@@ -1905,10 +1942,11 @@ function ScheduledTaskDialogContent({
         ...(overlapShown && overlapMode !== (editingTask?.overlapMode ?? "allow")
           ? { overlapMode }
           : {}),
-        // Sent only when the row changed them: a server without them takes the save,
-        // and a list the dialog never showed edited is never written back. A server
-        // with them turned off takes only the empty list its row can produce.
-        ...(policiesTouched && (policiesSupported || policies.length === 0) ? { policies } : {}),
+        // Sent only when the row changed them, a new automation starts with some, or
+        // its watched channels changed: a server without them takes the save, and a
+        // list the dialog never showed edited is never written back. A server with
+        // them turned off takes only the empty list its row can produce.
+        ...(sendsPolicies ? { policies: policiesToSave } : {}),
         ...(executionTargetChanged ? { executionTarget } : {}),
         ...(worktreesSupported && baseBranch !== (editingTask?.baseBranch ?? null)
           ? { baseBranch }
@@ -2809,6 +2847,11 @@ function ScheduledTaskDialogContent({
                                 setPolicies(next);
                                 setPoliciesTouched(true);
                               }}
+                              hint={
+                                !editingTask && defaultPolicies.length > 0
+                                  ? "A new automation starts with these. Remove one to let its sessions do what it blocks."
+                                  : undefined
+                              }
                             />
                           ) : (
                             (savedPolicies?.length ?? 0) > 0 && (

@@ -556,6 +556,34 @@ Controls Google Calendar access. Defaults to read-only.
 | `allow_modify_events` | boolean | `false` | Allow updating/deleting events |
 | `tool_prefixes` | string[] | `["mcp__google__", "google__"]` | Tool-name prefixes |
 
+### Slack
+
+#### `slack_policy`
+
+Limits reading Slack messages to listed channels, through a Slack MCP server whose tools take a Web API method and its parameters (`slack_read_api_call`, `slack_write_api_call` and their batch forms). It decides by the method, whichever tool carries it. History, thread, member, pin and reaction reads are allowed only in the listed channels. Channel and people lookups are allowed. Posting, editing and reacting are allowed unless turned off. Every other method, such as `search.messages`, is denied because it is not limited to one channel, and so is any other tool whose name starts with `slack_`.
+
+A channel listed by name becomes readable once a `conversations.info` or `conversations.list` result has shown which ID has that name. Like the Google policies, it enforces only at the MCP tool-call boundary: it does not cover a shell that calls the Slack API with a token.
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `read_channels` | string[] | none | Channels whose messages may be read, by ID or name. Empty allows none |
+| `allow_post` | boolean | `true` | Allow posting, editing and reacting |
+| `tool_prefixes` | string[] | `["mcp__slack__", "slack__"]` | Tool-name prefixes |
+
+### Containment
+
+#### `contain_session`
+
+Keeps a session's effects inside the session and the sessions it starts, for a session whose prompt includes text its owner did not write. It denies changing scheduled tasks and reminders, adding policies, writing or deleting memory, messaging a session it did not create (`sys_session_message`), and starting a session on a host chosen by ID (`sys_session_create` with `placement: "host"`). It keeps messaging the sessions it created with `sys_session_create`. Reads, sub-agents, and sessions started beside it or in a sandbox are left alone.
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `allow_scheduled_task_changes` | boolean | `false` | Allow creating, updating and deleting scheduled tasks and reminders |
+| `allow_policy_changes` | boolean | `false` | Allow adding policies to the session |
+| `allow_memory_writes` | boolean | `false` | Allow writing and deleting long-term memory |
+| `allow_other_sessions` | boolean | `false` | Allow messaging sessions this session did not create |
+| `allow_host_placement` | boolean | `false` | Allow starting a session on a host chosen by ID |
+
 ### Working directory
 
 #### `block_working_dir_changes`
@@ -770,6 +798,14 @@ Then register the module in the server config:
 policy_modules:
   - myorg.policies
 ```
+
+An entry may also declare `automation_default`, with the `name` the policy gets on an automation and, for a factory, its `factory_params`:
+
+```python
+        "automation_default": {"name": "no_blocked_domains", "factory_params": {"blocked_domains": ["example.com"]}},
+```
+
+`GET /v1/policy-registry` returns it, and the New automation dialog starts a new automation with every entry that declares one (see [Automations](AUTOMATIONS.md)). The server adds no policy itself: an automation created through the API has only the policies its request lists. The built-in defaults are `no_gmail`, `no_gdrive`, `no_gcalendar` (the Google policies with reading turned off), `slack_watched_channels` (`slack_policy`) and `session_containment` (`contain_session`).
 
 ---
 
