@@ -6330,7 +6330,9 @@ class _FakeStreamingRunnerClient:
         self._frames = frames
         self.stream_urls: list[str] = []
 
-    def stream(self, method: str, url: str, timeout: object = None) -> _FakeStreamCtx:
+    def stream(
+        self, method: str, url: str, headers: object = None, timeout: object = None
+    ) -> _FakeStreamCtx:
         """Record the URL and return the canned streaming context."""
         del method, timeout
         self.stream_urls.append(url)
@@ -6397,9 +6399,11 @@ class _ScriptedStreamingRunnerClient:
     def __init__(self, steps: list[str | Callable[[], None]]) -> None:
         self._steps = steps
 
-    def stream(self, method: str, url: str, timeout: object = None) -> _ScriptedStreamCtx:
+    def stream(
+        self, method: str, url: str, headers: object = None, timeout: object = None
+    ) -> _ScriptedStreamCtx:
         """Return the scripted streaming context."""
-        del method, url, timeout
+        del method, url, timeout, headers
         return _ScriptedStreamCtx(self._steps)
 
 

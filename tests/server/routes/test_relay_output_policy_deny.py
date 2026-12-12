@@ -309,8 +309,10 @@ class _ScriptedRunnerClient:
         self._release = release
         self._events = events
 
-    def stream(self, method: str, path: str, *, timeout: Any) -> _ScriptedStreamResponse:
-        del method, path, timeout
+    def stream(
+        self, method: str, path: str, *, headers: object = None, timeout: Any
+    ) -> _ScriptedStreamResponse:
+        del method, path, timeout, headers
         return _ScriptedStreamResponse(self._release, self._events)
 
 

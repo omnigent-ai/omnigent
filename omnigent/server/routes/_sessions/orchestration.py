@@ -119,6 +119,7 @@ from omnigent.runner.subagent_routing import (
     harness_family,
     subagent_routing_enabled,
 )
+from omnigent.runner.transports.ws_tunnel.frames import PASSIVE_REQUEST_HEADER
 from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
 from omnigent.runtime import (
     disconnect_outcome,
@@ -11241,11 +11242,13 @@ async def _relay_runner_stream_once(
     try:
         # Every connection reopens this stream, so the runner relearns that inferred
         # status edges and input-only failures are handled below; an older runner
-        # ignores the parameters.
+        # ignores the parameters. The reopen is passive so a tunnel reconnect does
+        # not restart the runner's idle clock.
         async with runner_client.stream(
             "GET",
             f"/v1/sessions/{session_id}/stream"
             "?accepts_inferred_status=true&accepts_input_only_failures=true",
+            headers={PASSIVE_REQUEST_HEADER: "1"},
             timeout=_relay_timeout,
         ) as resp:
             resp.raise_for_status()
