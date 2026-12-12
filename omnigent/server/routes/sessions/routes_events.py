@@ -1794,11 +1794,21 @@ def register_events_routes(
         from omnigent.server.session_journal import require_current_workflow_run
 
         await require_current_workflow_run(conversation_store, session_id, body.workflow_run_id)
+        # Read once per request, off the loop, and shared by the checks below.
+        message_agent = (
+            await asyncio.to_thread(agent_store.get, conv.agent_id)
+            if body.type == "message" and conv.agent_id is not None
+            else None
+        )
         # Resolved at most once per request, off the loop, for every check below.
-        native_terminal = _NativeTerminalCheck()
+        native_terminal = _NativeTerminalCheck(agent=message_agent)
         native_harness = (
             await asyncio.to_thread(
-                _native_pane_harness, conv, agent_store=agent_store, agent_cache=agent_cache
+                _native_pane_harness,
+                conv,
+                agent_store=agent_store,
+                agent_cache=agent_cache,
+                agent=message_agent,
             )
             if body.type == "message"
             else None
@@ -2338,6 +2348,7 @@ def register_events_routes(
                     actor=_actor,
                     file_store=file_store,
                     artifact_store=artifact_store,
+                    agent=message_agent,
                 )
             except Exception as _policy_exc:
                 # Policy evaluation crashed (e.g. factory misconfigured).
@@ -4616,7 +4627,12 @@ def register_events_routes(
             conversation_store,
             conversation=conv,
         )
-        _agent = await asyncio.to_thread(agent_store.get, conv.agent_id) if conv.agent_id else None
+        if message_agent is not None and message_agent.id == conv.agent_id:
+            _agent = message_agent
+        else:
+            _agent = (
+                await asyncio.to_thread(agent_store.get, conv.agent_id) if conv.agent_id else None
+            )
         # Determine whether the agent has MCP servers so the runner's
         # proxy_stream handler knows to initialise ProxyMcpManager.
         # agent_cache.load() is O(1) on a warm in-memory cache; the
