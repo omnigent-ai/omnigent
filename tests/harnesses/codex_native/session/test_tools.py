@@ -800,3 +800,25 @@ def test_command_execution_leaves_normal_output_untouched() -> None:
     assert tool_call.output == "/repo\n"
     assert "Full Access" not in tool_call.output
     assert "danger-full-access" not in tool_call.output
+
+
+@pytest.mark.parametrize(
+    ("command_status", "output", "expected_output"),
+    [
+        ("declined", None, "[command status: declined]"),
+        ("failed", "partial", "[command status: failed]\npartial"),
+    ],
+)
+def test_command_execution_marks_failed_or_declined_without_exit_code(
+    command_status: str, output: str | None, expected_output: str
+) -> None:
+    """A declined or failed command without an exit code is marked in its output."""
+    item = {
+        "command": "rm -rf build",
+        "aggregatedOutput": output,
+        "exitCode": None,
+        "status": command_status,
+    }
+    tool_call = codex_native_forwarder._command_execution_tool_call("call_1", item)
+    assert tool_call is not None
+    assert tool_call.output == expected_output

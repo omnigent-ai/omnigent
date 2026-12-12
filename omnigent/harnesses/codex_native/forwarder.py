@@ -9334,6 +9334,11 @@ def _command_execution_tool_call(call_id: str, item: _JsonObject) -> _CodexToolC
     if isinstance(exit_code, int) and exit_code != 0:
         suffix = f"[exit code: {exit_code}]"
         output_text = f"{output_text}\n{suffix}" if output_text else suffix
+    # failed/declined may omit exitCode; the marker goes first so the
+    # collapsed card preview still shows it.
+    elif (command_status := item.get("status")) in ("failed", "declined"):
+        marker = f"[command status: {command_status}]"
+        output_text = f"{marker}\n{output_text}" if output_text else marker
     # Turn codex's opaque "sandbox can't start" bwrap failure into actionable
     # recovery guidance; a no-op for any other output.
     output_text = _augment_sandbox_namespace_error(output_text)
