@@ -6767,6 +6767,19 @@ describe("sidebar_grouping_ui release flag", () => {
     expect(loading).not.toHaveClass("text-sm");
   });
 
+  it("shows no loading footer under a folder's rows while its first page is in flight", () => {
+    projectsMock.push("Alpha");
+    projectSessionsLoadingRef.current = true;
+    mockConversations([conv("conv_mine", "Claude Code", { labels: { omni_project: "Alpha" } })]);
+    renderGroupingSidebar();
+    fireEvent.click(screen.getByRole("button", { name: /^Alpha/ }));
+
+    // The folder already lists this session from the global window, so the
+    // footer below it would read as a stuck fetch under a loaded list.
+    expect(screen.getByText("conv_mine")).toBeInTheDocument();
+    expect(screen.queryByText("Loading…")).toBeNull();
+  });
+
   it("selects project, Shared and Sessions rows together from the Projects header", () => {
     projectsMock.push("Alpha");
     mockConversations([
