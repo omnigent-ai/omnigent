@@ -1,5 +1,7 @@
 """Native permission modes accepted by automations and their launch arguments."""
 
+from collections.abc import Sequence
+
 # Keep these mappings aligned with the web permission constants in
 # claudePermissionMode.ts and nativeHarnessModes.ts.
 PERMISSION_LAUNCH_ARGS: dict[str, dict[str, list[str]]] = {
@@ -94,6 +96,54 @@ def created_session_launch_args(harness: str | None, mode: str) -> list[str] | N
             f"permission_mode {mode!r} is not a mode of {harness or 'this agent'!r}; {supported}"
         )
     return list(modes[mode]) or None
+
+
+def without_codex_permission_args(args: Sequence[str] | None) -> list[str]:
+    """
+    Drop Codex's approval and sandbox selectors from launch args.
+
+    :param args: Launch args, e.g. ``["--sandbox", "workspace-write", "--verbose"]``.
+    :returns: The other args in order, e.g. ``["--verbose"]``.
+    """
+    config_keys = {
+        "approval_policy",
+        "approvals_reviewer",
+        "default_permissions",
+        "sandbox_mode",
+    }
+    value_options = {"--ask-for-approval", "-a", "--sandbox", "-s"}
+    kept: list[str] = []
+    args = list(args or ())
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        # A following option is never a value; e.g. a bare ``-c`` is Claude's ``--continue``.
+        has_value = index + 1 < len(args) and not args[index + 1].startswith("-")
+        if arg == "--dangerously-bypass-approvals-and-sandbox":
+            index += 1
+            continue
+        if arg in value_options:
+            index += 2 if has_value else 1
+            continue
+        if arg.startswith(("--ask-for-approval=", "-a=", "--sandbox=", "-s=")):
+            index += 1
+            continue
+        if arg in {"--config", "-c"} and has_value:
+            key = args[index + 1].partition("=")[0].strip()
+            if key in config_keys:
+                index += 2
+                continue
+            kept.extend(args[index : index + 2])
+            index += 2
+            continue
+        if arg.startswith(("--config=", "-c=")):
+            key = arg.split("=", 1)[1].partition("=")[0].strip()
+            if key in config_keys:
+                index += 1
+                continue
+        kept.append(arg)
+        index += 1
+    return kept
 
 
 # The shared meaning of each mode across harness vocabularies. Keep aligned with

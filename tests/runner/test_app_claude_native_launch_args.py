@@ -91,6 +91,27 @@ from omnigent.runner.subagent_routing import AUTO_HARNESS_LABEL_KEY
             ["hello", "--mcp-config", "mcp.json"],
             ("hello", "--mcp-config", "mcp.json", "--model", "claude-opus-4-7"),
         ),
+        # Codex's "Ask for approval" selectors make Claude exit at startup.
+        (
+            None,
+            None,
+            [
+                "--sandbox",
+                "workspace-write",
+                "--ask-for-approval",
+                "on-request",
+                "-c",
+                'approvals_reviewer="user"',
+                "--verbose",
+            ],
+            ("--verbose",),
+        ),
+        (
+            None,
+            None,
+            ["--sandbox", "read-only", "--", "--sandbox=read-only"],
+            ("--", "--sandbox=read-only"),
+        ),
     ],
     ids=[
         "effort-only",
@@ -104,6 +125,8 @@ from omnigent.runner.subagent_routing import AUTO_HARNESS_LABEL_KEY
         "empty-passthrough-still-adds-model",
         "unknown-effort-dropped",
         "leading-prompt-stays-first",
+        "codex-permission-args-dropped",
+        "positional-text-after-terminator-kept",
     ],
 )
 def test_build_claude_native_base_args(
