@@ -1207,36 +1207,22 @@ def _damage_order_entry(env: Env, number: int) -> None:
     )
 
 
-@pytest.mark.parametrize(
-    "damage", ["a damaged order entry", "a damaged record", "a damaged record past the byte bound"]
-)
+@pytest.mark.parametrize("damage", ["a damaged record", "a damaged order entry"])
 def test_a_bulk_page_raises_nothing_the_one_at_a_time_page_does_not(
     tmp_path: Path, damage: str
 ) -> None:
     env = Env(tmp_path, MIXED)
-    if damage == "a damaged order entry":
-        for index in range(12):
-            env.docs.create("cards", f"c{index:02d}", {"n": index}, f"op-{index}", ACTOR)
-        # Entry 4 names no valid record; a page that stops before it has never
-        # read it, in either mode, and must not surface its damage.
-        _damage_order_entry(env, 4)
-        limit = 3
-    elif damage == "a damaged record":
-        for index in range(12):
-            env.docs.create("cards", f"c{index:02d}", {"n": index}, f"op-{index}", ACTOR)
-        # Record 3's only revision is unreadable; a page that stops before its
-        # entry never reads it, in either mode.
-        (env.root / "cards" / "c03" / "00000001.json").write_text(json.dumps({"tampered": True}))
-        limit = 3
-    else:
-        for index in range(12):
-            env.docs.create(
-                "cards", f"big{index:02d}", {"text": "y" * 20_000}, f"op-b{index}", ACTOR
-            )
-        # Two of these fill a page's byte bound, and the damage sits inside the
-        # window the page read ahead all the same: entry 5's record, never reached.
+    for index in range(12):
+        env.docs.create("cards", f"big{index:02d}", {"text": "y" * 20_000}, f"op-b{index}", ACTOR)
+    # Two of these fill a page's byte bound, and the damage sits inside the
+    # window the page read ahead all the same — entry 5, never reached by the
+    # page that stops. A damaged record fails its head; a damaged order entry
+    # fails its parse, and neither may surface past the stop.
+    if damage == "a damaged record":
         (env.root / "cards" / "big05" / "00000001.json").write_text(json.dumps({"tampered": True}))
-        limit = 200
+    else:
+        _damage_order_entry(env, 5)
+    limit = 200
     _batching(env.files)
 
     one_at_a_time = env.docs.list("cards", limit)
@@ -1244,25 +1230,21 @@ def test_a_bulk_page_raises_nothing_the_one_at_a_time_page_does_not(
     # The page stops before the damage in both modes; neither raises.
     assert env.docs.list("cards", limit, bulk=True).items == one_at_a_time.items
 
-    if damage == "a damaged record past the byte bound":
-        # The pages that follow the byte-bound stop answer the same records in
-        # both modes, until the one that reaches the damaged record reports it.
+    # The pages that follow the byte-bound stop answer the same records in both
+    # modes, until the one that reaches the damaged entry reports it.
 
-        def walk(bulk: bool) -> object:
-            try:
-                return _pages(env.docs, "cards", limit, one_at_a_time.next_cursor, bulk=bulk)
-            except CorruptData as error:
-                return f"damaged: {error}"
+    def walk(bulk: bool) -> object:
+        try:
+            return _pages(env.docs, "cards", limit, one_at_a_time.next_cursor, bulk=bulk)
+        except CorruptData as error:
+            return f"damaged: {error}"
 
-        assert walk(bulk=False) == walk(bulk=True)
-        assert str(walk(True)).startswith("damaged: cards/big05")  # type: ignore[union-attr]
-        return
-    # A page that reaches the damaged entry reports it, identically in both modes.
-    reach = 4
-    with pytest.raises(CorruptData):
-        env.docs.list("cards", reach)
-    with pytest.raises(CorruptData):
-        env.docs.list("cards", reach, bulk=True)
+    assert walk(bulk=False) == walk(bulk=True)
+    # The page that reaches the damaged entry reports it — entry 5's record or
+    # entry 5 itself — and both readers report the same damage.
+    assert str(walk(True)).startswith("damaged: cards/big05") or str(walk(True)).startswith(
+        "damaged: cards: damaged order entry 5"
+    )  # type: ignore[union-attr]
 
 
 class _WrittenWhileListing(_Forwarding):

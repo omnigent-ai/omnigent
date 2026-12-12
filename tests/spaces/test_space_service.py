@@ -4907,8 +4907,9 @@ def test_data_list_rides_the_batch_reads_and_the_other_reads_do_not(
         batched.append(len(paths))
         return _original(self, paths, *args, **kwargs)
 
-    # The service reads through wrapping scopes, so the hook's default is what
-    # runs; the store is declared native for the page, as a remote-call one is.
+    # The service reads through wrapping scopes (the fixture's HookedFiles does
+    # not itself declare the capability), so the hook's default is what runs and
+    # the store is declared native for the page, as a remote-call one is.
     monkeypatch.setattr(SpaceFiles, "read_json_batch", counting)
     monkeypatch.setattr(SpaceFiles, "batches_reads", True)
 
