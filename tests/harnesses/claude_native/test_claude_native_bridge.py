@@ -872,6 +872,53 @@ def test_background_agent_mark_ends_when_the_main_conversation_continues(
     assert reader.read() is still_held
 
 
+def _reply_logged(timestamp: str) -> dict[str, Any]:
+    return {
+        "type": "assistant",
+        "timestamp": timestamp,
+        "message": {"content": [{"type": "text", "text": "final report"}]},
+    }
+
+
+_REPLY_LOGGED_BEFORE_STOP = _reply_logged("2001-01-01T00:00:00.000Z")
+_REPLY_LOGGED_AFTER_STOP = _reply_logged("2999-01-01T00:00:00.000Z")
+
+
+@pytest.mark.parametrize(
+    ("written_after_stop", "still_held"),
+    [
+        ([_REPLY_LOGGED_BEFORE_STOP], True),
+        ([_STOP_HOOK_FEEDBACK, _REPLY_LOGGED_BEFORE_STOP], True),
+        ([_REPLY_LOGGED_BEFORE_STOP, _STOP_HOOK_FEEDBACK], False),
+        ([_REPLY_LOGGED_BEFORE_STOP, _REPLY_LOGGED_AFTER_STOP], False),
+        ([_REPLY_LOGGED_AFTER_STOP, _REPLY_LOGGED_BEFORE_STOP], False),
+    ],
+)
+def test_background_agent_mark_outlasts_the_turn_entries_claude_writes_after_stop(
+    tmp_path: Path, written_after_stop: list[dict[str, Any]], still_held: bool
+) -> None:
+    """Claude can write a turn's last tool result and reply after its Stop; they keep the hold."""
+    bridge_dir = tmp_path / "bridge"
+    transcript_path = tmp_path / "transcript.jsonl"
+    _append_entries(
+        transcript_path,
+        {"type": "user", "message": {"content": "review the change"}},
+        {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "toolu_1"}]}},
+        {
+            "type": "user",
+            "message": {"content": [{"type": "tool_result", "tool_use_id": "toolu_1"}]},
+        },
+    )
+    record_hook_event(bridge_dir, _stop_leaving_agent_running(transcript_path))
+    reader = BackgroundAgentsAfterTurnReader(bridge_dir)
+    assert reader.read() is True
+
+    _append_entries(transcript_path, *written_after_stop)
+
+    assert reader.read() is still_held
+    assert reader.read() is still_held
+
+
 def test_background_agent_mark_ignores_a_stop_another_hook_already_blocked(
     tmp_path: Path,
 ) -> None:
@@ -916,11 +963,11 @@ def test_background_agent_mark_parses_each_complete_appended_line_once(
     _write_turn(transcript_path)
     record_hook_event(bridge_dir, _stop_leaving_agent_running(transcript_path))
     parsed: list[bytes] = []
-    entry_type = claude_native_bridge._main_conversation_entry_type
+    main_entry = claude_native_bridge._main_conversation_entry
     monkeypatch.setattr(
         claude_native_bridge,
-        "_main_conversation_entry_type",
-        lambda line: parsed.append(line) or entry_type(line),
+        "_main_conversation_entry",
+        lambda line: parsed.append(line) or main_entry(line),
     )
     reader = BackgroundAgentsAfterTurnReader(bridge_dir)
     progress = json.dumps({"type": "progress", "data": {"type": "agent_progress"}})

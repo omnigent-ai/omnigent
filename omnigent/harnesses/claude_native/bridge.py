@@ -3744,8 +3744,9 @@ def record_hook_event(bridge_dir: Path, payload: _JsonObject) -> None:
     """
     _ensure_secure_dir(bridge_dir)
     with _bridge_metadata_write_lock(bridge_dir):
+        recorded_at = time.time()
         envelope = {
-            "recorded_at": time.time(),
+            "recorded_at": recorded_at,
             "payload": payload,
         }
         with (bridge_dir / _HOOKS_FILE).open("a", encoding="utf-8") as handle:
@@ -3784,7 +3785,9 @@ def record_hook_event(bridge_dir: Path, payload: _JsonObject) -> None:
                 seen.add(claude_session_id)
                 state["seen_claude_session_ids"] = sorted(seen)
             if event_name == "Stop":
-                state["background_agents_after_turn"] = _background_agent_hold(payload)
+                state["background_agents_after_turn"] = _background_agent_hold(
+                    payload, recorded_at
+                )
             elif event_name in {"UserPromptSubmit", "StopFailure", "SessionStart"}:
                 state["background_agents_after_turn"] = None
         else:
@@ -3849,7 +3852,9 @@ class BackgroundAgentsAfterTurnReader:
     ``UserPromptSubmit``, ``StopFailure`` or ``SessionStart``.
     A blocking ``Stop`` hook resumes the same turn with no new prompt, so a main
     conversation entry after that turn's last reply also ends it, as does a
-    transcript cut short of that reply. Each read parses only the complete
+    transcript cut short of that reply. Claude may write the turn's last entries
+    after its ``Stop``, so that reply is the last one logged before the ``Stop``,
+    and tool results never end the hold. Each read parses only the complete
     transcript lines appended since the previous one.
 
     :param bridge_dir: Bridge directory path.
@@ -3857,9 +3862,10 @@ class BackgroundAgentsAfterTurnReader:
 
     def __init__(self, bridge_dir: Path) -> None:
         self._bridge_dir = bridge_dir
-        self._hold: tuple[str, int] | None = None
+        self._hold: tuple[str, int, float | None] | None = None
         self._transcript_identity: tuple[int, int] | None = None
         self._scanned_to = 0
+        self._resumed = False
         self._released = False
         self._agents: list[_JsonObject] = []
 
@@ -3887,8 +3893,10 @@ class BackgroundAgentsAfterTurnReader:
             self._hold = None
             self._agents = []
             return False
-        if self._hold != (transcript_path, offset):
-            self._hold = (transcript_path, offset)
+        raw_stopped_at = raw.get("stopped_at") if isinstance(raw, dict) else None
+        stopped_at = raw_stopped_at if isinstance(raw_stopped_at, float) else None
+        if self._hold != (transcript_path, offset, stopped_at):
+            self._hold = (transcript_path, offset, stopped_at)
             self._transcript_identity = None
             self._released = False
             raw_agents = raw.get("agents") if isinstance(raw, dict) else None
@@ -3908,17 +3916,27 @@ class BackgroundAgentsAfterTurnReader:
                 identity = (status.st_dev, status.st_ino)
                 if identity != self._transcript_identity or status.st_size < self._scanned_to:
                     self._transcript_identity, self._scanned_to = identity, offset
+                    self._resumed = False
                 handle.seek(self._scanned_to)
                 for line in handle:
                     if not line.endswith(b"\n"):
                         break
                     self._scanned_to += len(line)
-                    if _main_conversation_entry_type(line) in {"user", "assistant"}:
-                        self._released = True
-                        return False
+                    entry = _main_conversation_entry(line)
+                    if entry is None:
+                        continue
+                    if entry["type"] == "assistant":
+                        logged_at = _transcript_timestamp(entry.get("timestamp"))
+                        if stopped_at is None or logged_at is None or logged_at >= stopped_at:
+                            self._released = True
+                            return False
+                        # A user entry before the stopped turn's own late reply was part of it.
+                        self._resumed = False
+                    elif entry["type"] == "user" and not _is_tool_result_entry(entry):
+                        self._resumed = True
         except OSError:
             return False
-        return True
+        return not self._resumed
 
 
 def read_seen_claude_session_ids(bridge_dir: Path) -> set[str]:
@@ -4853,7 +4871,7 @@ def _is_background_shell(raw: object) -> bool:
     return raw.get("type") not in _BACKGROUND_AGENT_TASK_TYPES
 
 
-def _background_agent_hold(payload: _JsonObject) -> _JsonObject | None:
+def _background_agent_hold(payload: _JsonObject, stopped_at: float) -> _JsonObject | None:
     """Where the turn's last reply ends at a ``Stop`` that left an agent running, if one did.
 
     The hold also keeps the running agents' display fields, so the session can
@@ -4880,7 +4898,12 @@ def _background_agent_hold(payload: _JsonObject) -> _JsonObject | None:
         for task in running[:_BACKGROUND_TASK_FORWARD_LIMIT]
         if (detail := _normalize_background_task(task)) is not None
     ]
-    return {"transcript_path": transcript_path, "transcript_offset": offset, "agents": agents}
+    return {
+        "transcript_path": transcript_path,
+        "transcript_offset": offset,
+        "stopped_at": stopped_at,
+        "agents": agents,
+    }
 
 
 def _offset_after_last_main_reply(transcript_path: str) -> int | None:
@@ -4899,20 +4922,32 @@ def _offset_after_last_main_reply(transcript_path: str) -> int | None:
     position, found = start, None
     for line in tail.splitlines(keepends=True):
         position += len(line)
-        if line.endswith(b"\n") and _main_conversation_entry_type(line) == "assistant":
+        entry = _main_conversation_entry(line) if line.endswith(b"\n") else None
+        if entry is not None and entry["type"] == "assistant":
             found = position
     return found
 
 
-def _main_conversation_entry_type(line: bytes) -> str | None:
+def _main_conversation_entry(line: bytes) -> _JsonObject | None:
     try:
         entry = json.loads(line)
     except ValueError:
         return None
     if not isinstance(entry, dict) or entry.get("isSidechain"):
         return None
-    entry_type = entry.get("type")
-    return entry_type if isinstance(entry_type, str) else None
+    return entry if isinstance(entry.get("type"), str) else None
+
+
+def _is_tool_result_entry(entry: _JsonObject) -> bool:
+    message = entry.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    return (
+        isinstance(content, list)
+        and bool(content)
+        and all(
+            isinstance(block, dict) and block.get("type") == "tool_result" for block in content
+        )
+    )
 
 
 def _normalize_background_task(raw: object) -> _JsonObject | None:
