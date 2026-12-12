@@ -930,8 +930,21 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
         return item.id !== write.item.id;
       }));
     }
+    // A settled replace is the server's record. A pending one keeps the record's version and metadata.
     return items.map(function (item) {
-      return item.id === write.id ? write.item : item;
+      if (item.id !== write.id) return item;
+      return write.settled ? write.item : Object.assign({}, item, { value: write.item.value });
+    });
+  }
+
+  // Dependent writes queued behind this one take the record's settled identity, however deep they sit.
+  function propagateIdentity(write, id) {
+    (write.followers || []).forEach(function (follower) {
+      follower.id = id;
+      if (follower.item) {
+        follower.item = Object.assign({}, follower.item, { id: id });
+      }
+      propagateIdentity(follower, id);
     });
   }
 
@@ -939,9 +952,10 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
   // The start function sends the write; a queued write sends once the write it waits for has answered.
   function sendOptimistic(name, write, start) {
     var key = chainKey(name, write.id);
-    beginOptimistic(name, write);
+    // Set before any watch listener runs, since a listener may queue a write behind this one.
     var done = deferredValue();
     write.done = done;
+    beginOptimistic(name, write);
     var pending;
     try {
       pending = write.waitFor ? write.waitFor.then(function () {
@@ -959,11 +973,14 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
       (write.followers || []).forEach(function (follower) {
         retargetWrite(follower, result);
       });
+      if (result && typeof result.id === 'string') {
+        propagateIdentity(write, result.id);
+      }
       if (writeChains.get(key) === write) {
         writeChains.delete(key);
       }
       done.resolve(result);
-      var settled = write.kind === 'delete' ? { kind: 'delete', id: write.id } : { kind: write.kind, id: write.kind === 'create' ? result.id : write.id, item: result };
+      var settled = write.kind === 'delete' ? { kind: 'delete', id: write.id } : { kind: write.kind, id: write.kind === 'create' ? result.id : write.id, item: result, settled: true };
       settleOptimistic(name, write, settled);
       return afterOwnWrite(name)(result);
     }, function (error) {
@@ -1316,11 +1333,17 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
           collection: name,
           deferred: false,
           // Whether a snapshot's records for this collection differ from the first page this watch holds.
+          // The snapshot is the collection's first records for the largest limit any watch asks for, so
+          // this watch compares only the prefix its own limit covers.
           differsFromSnapshot: function (entries) {
-            if (lastReadAt === null || failures > 0 || !Array.isArray(entries) || entries.length !== baseItems.length) {
+            if (lastReadAt === null || failures > 0 || !Array.isArray(entries)) {
               return true;
             }
-            return entries.some(function (entry, index) {
+            var own = entries.slice(0, limit);
+            if (own.length !== baseItems.length) {
+              return true;
+            }
+            return own.some(function (entry, index) {
               return baseItems[index].id !== entry.id || baseItems[index].version !== entry.version;
             });
           },

@@ -194,6 +194,56 @@ describe("SpacePushHub", () => {
     ]);
   });
 
+  it("covers each collection at its largest limit, so a smaller watch does not resubscribe", () => {
+    const subscription = hub.subscribe(
+      "app-1",
+      { revisionId: "r1", hidden: false },
+      listenerLog().listener,
+    );
+    lastSocket().open();
+    lastSocket().receive({ type: "snapshot", collections: {} });
+    subscription?.watchCollection("cards", 50);
+    subscription?.watchCollection("cards", 10);
+    expect(lastSocket().subscribes()).toEqual([
+      { type: "subscribe", revision_id: "r1", collections: [] },
+      { type: "subscribe", revision_id: "r1", collections: [{ name: "cards", limit: 50 }] },
+    ]);
+    subscription?.watchCollection("cards", 80);
+    expect(lastSocket().subscribes().at(-1)).toEqual({
+      type: "subscribe",
+      revision_id: "r1",
+      collections: [{ name: "cards", limit: 80 }],
+    });
+  });
+
+  it("brings a parked space back for a visible frame that joins it", async () => {
+    const hidden = hub.subscribe(
+      "app-1",
+      { revisionId: "r1", hidden: true },
+      listenerLog().listener,
+    );
+    lastSocket().open();
+    lastSocket().receive({ type: "snapshot", collections: {} });
+    for (let elapsed = 0; elapsed < PARK_AFTER_HIDDEN_MS; elapsed += 30_000) {
+      // oxlint-disable-next-line no-await-in-loop -- each heartbeat waits on the fake clock in turn
+      await vi.advanceTimersByTimeAsync(30_000);
+      lastSocket().receive({ type: "heartbeat" });
+    }
+    expect(lastSocket().closes).toEqual([1000]);
+    expect(opened).toHaveLength(1);
+
+    const joined = listenerLog();
+    hub.subscribe("app-1", { revisionId: "r1", hidden: false }, joined.listener);
+    expect(opened).toHaveLength(2);
+    lastSocket().open();
+    lastSocket().receive({ type: "snapshot", collections: { cards: [{ id: "a", version: "2" }] } });
+    expect(joined.frames.at(-1)).toEqual({
+      kind: "snapshot",
+      collections: { cards: [{ id: "a", version: "2" }] },
+    });
+    hidden?.release();
+  });
+
   it("gives a frame that joins a live space its live state at once", () => {
     const first = listenerLog();
     hub.subscribe("app-1", { revisionId: "r1", hidden: false }, first.listener);

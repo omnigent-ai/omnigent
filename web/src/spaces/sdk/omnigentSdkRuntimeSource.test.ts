@@ -1180,6 +1180,139 @@ describe("omnigent SDK runtime", () => {
       expect(snapshots.at(-1)?.items.map((item) => item.id)).toEqual(["a"]);
     });
 
+    it("compares a snapshot only over the prefix each watch's own limit covers", async () => {
+      await pushEvent({ event: "space.push", live: true });
+      const small = [] as number[];
+      client.data.collection("cards").watch(() => undefined, { limit: 10 });
+      client.data.collection("cards").watch(() => undefined, { limit: 50 });
+      const records = Array.from({ length: 30 }, (_, index) => ({
+        id: `r${index}`,
+        value: {},
+        version: "1",
+      }));
+      for (const request of requestsWithMethod(hostPort, "data.v1.list")) {
+        const limit = (request.params as { limit: number }).limit;
+        small.push(limit);
+        respond(hostPort, {
+          id: request.id,
+          ok: true,
+          result: { items: records.slice(0, limit), nextCursor: null },
+        });
+      }
+      await vi.advanceTimersByTimeAsync(0);
+      const readsBefore = requestsWithMethod(hostPort, "data.v1.list").length;
+
+      await snapshotOf({
+        cards: records.map((record) => ({ id: record.id, version: record.version })),
+      });
+      expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(readsBefore);
+    });
+
+    it("lets a listener queue a write on a pending create before the create answers", async () => {
+      await pushEvent({ event: "space.push", live: true });
+      let queued: Promise<unknown> | null = null;
+      client.data.collection("cards").watch((snapshot) => {
+        const pending = snapshot.items.find((item) => item.id.startsWith("pending-"));
+        if (pending && queued === null) {
+          queued = client.data
+            .collection("cards")
+            .replace(pending.id, { title: "Edited" }, { ifVersion: "pending" });
+        }
+      });
+      answerLatestList([]);
+      await vi.advanceTimersByTimeAsync(0);
+      const created = client.data.collection("cards").create({ title: "New" });
+      const outcomes = Promise.allSettled([created, queued ?? Promise.resolve()]);
+
+      answerLast("data.v1.create", {
+        ok: true,
+        result: { id: "card-9", version: "1", value: { title: "New" } },
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(lastRequest("data.v1.replace").params).toMatchObject({ id: "card-9", ifVersion: "1" });
+      answerLast("data.v1.replace", {
+        ok: true,
+        result: { id: "card-9", version: "2", value: { title: "Edited" } },
+      });
+      const settled = await outcomes;
+      expect(settled.map((result) => result.status)).toEqual(["fulfilled", "fulfilled"]);
+    });
+
+    it("keeps a settled record's version and metadata while a replace is pending", async () => {
+      await pushEvent({ event: "space.push", live: true });
+      client.data.collection("cards").watch((snapshot) => snapshots.push(snapshot));
+      answerLatestList([
+        {
+          id: "a",
+          value: { title: "A" },
+          version: "3",
+          createdAt: "t0",
+          updatedAt: "t1",
+          createdBy: "u",
+          updatedBy: "u",
+        },
+      ]);
+      await vi.advanceTimersByTimeAsync(0);
+
+      const write = client.data
+        .collection("cards")
+        .replace("a", { title: "B" }, { ifVersion: "3" });
+      const shown = snapshots.at(-1)?.items[0];
+      expect(shown).toMatchObject({
+        id: "a",
+        value: { title: "B" },
+        version: "3",
+        createdAt: "t0",
+      });
+
+      respond(hostPort, {
+        id: lastRequestId(hostPort),
+        ok: true,
+        result: {
+          id: "a",
+          version: "4",
+          value: { title: "B" },
+          createdAt: "t0",
+          updatedAt: "t2",
+          createdBy: "u",
+          updatedBy: "u",
+        },
+      });
+      await write;
+      expect(snapshots.at(-1)?.items[0]?.version).toBe("4");
+    });
+
+    it("keeps a queued delete removed at every step, from the create's answer to the replace's", async () => {
+      await pushEvent({ event: "space.push", live: true });
+      client.data.collection("cards").watch((snapshot) => snapshots.push(snapshot));
+      answerLatestList([{ id: "a", value: {}, version: "1" }]);
+      await vi.advanceTimersByTimeAsync(0);
+
+      const created = client.data.collection("cards").create({ title: "New" });
+      const pendingId = snapshots.at(-1)?.items[0]?.id ?? "";
+      const replaced = client.data
+        .collection("cards")
+        .replace(pendingId, { title: "Edited" }, { ifVersion: "pending" });
+      const deleted = client.data.collection("cards").delete(pendingId, { ifVersion: "pending" });
+      const outcomes = Promise.allSettled([created, replaced, deleted]);
+      const ids = () => snapshots.at(-1)?.items.map((item) => item.id);
+      expect(ids()).toEqual(["a"]);
+
+      answerLast("data.v1.create", { ok: true, result: { id: "card-9", version: "1", value: {} } });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(ids()).toEqual(["a"]);
+
+      answerLast("data.v1.replace", {
+        ok: true,
+        result: { id: "card-9", version: "2", value: {} },
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(ids()).toEqual(["a"]);
+      answerLast("data.v1.delete", { ok: true, result: { id: "card-9", version: "2" } });
+      await outcomes;
+      expect(ids()).toEqual(["a"]);
+    });
+
     it("rolls a failed write back and re-reads its collection", async () => {
       await pushEvent({ event: "space.push", live: true });
       client.data.collection("cards").watch((snapshot) => snapshots.push(snapshot));

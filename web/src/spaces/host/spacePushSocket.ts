@@ -252,7 +252,8 @@ export class SpacePushHub {
     const subscriber: Subscriber = { listener, hidden: options.hidden };
     current.subscribers.add(subscriber);
     current.revisionId = options.revisionId;
-    if (current.parkTimer !== null && !options.hidden) this.unpark(current);
+    // A visible frame joining a parked space brings its socket back, whatever the park timer says.
+    if (!options.hidden) this.unpark(current);
     this.evaluate(current);
     // A frame joining a live space starts live too, since no snapshot will come for it.
     if (current.live) listener.onLive(true);
@@ -266,7 +267,9 @@ export class SpacePushHub {
     }
     return {
       watchCollection: (collection, limit) => {
-        if (!current.subscribers.has(subscriber) || current.collections.get(collection) === limit) {
+        // The stream covers the largest limit any watch asks for, so a smaller watch never resubscribes.
+        const known = current.collections.get(collection);
+        if (!current.subscribers.has(subscriber) || (known !== undefined && known >= limit)) {
           return;
         }
         current.collections.set(collection, limit);
