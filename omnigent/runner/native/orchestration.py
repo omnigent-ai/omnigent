@@ -311,8 +311,13 @@ async def _cancel_auto_forwarder_task(session_id: str) -> None:
 
 
 def _codex_turn_in_flight(bridge_dir: Path | None) -> bool:
-    """Whether the bridge records a running turn or shell command; unreadable counts as running."""
+    """Whether the session, or a child thread on its app-server, may still be working.
+
+    The bridge records the parent's running turn or shell command; the live forwarder
+    knows its side chats' and sub-agents' turns. Anything unknown counts as running.
+    """
     from omnigent.harnesses.codex_native.bridge import read_bridge_state
+    from omnigent.harnesses.codex_native.side_chat import child_work_may_be_in_flight
 
     if bridge_dir is None:
         return True
@@ -322,7 +327,9 @@ def _codex_turn_in_flight(bridge_dir: Path | None) -> bool:
         return True
     if state is None:
         return True
-    return any((state.active_turn_id, state.pending_shell_command_id, state.active_shell_turn_id))
+    return any(
+        (state.active_turn_id, state.pending_shell_command_id, state.active_shell_turn_id)
+    ) or child_work_may_be_in_flight(bridge_dir)
 
 
 async def teardown_codex_native_app_server(

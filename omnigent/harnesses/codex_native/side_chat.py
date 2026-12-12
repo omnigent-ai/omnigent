@@ -100,6 +100,34 @@ def register_side_chat_forwarder(
     )
 
 
+_IN_FLIGHT_CHILD_STATUSES = frozenset({"running", "waiting"})
+
+
+def child_work_may_be_in_flight(bridge_dir: Path) -> bool:
+    """
+    Whether a child thread on this parent's app-server may still be working.
+
+    Side chats and sub-agents run on the parent's app-server, and their turns never
+    touch the parent's bridge state. Unknown counts as working: no live forwarder,
+    a child announced but not yet mapped, an open child turn, or a child whose
+    latest status is running or waiting.
+
+    :param bridge_dir: The parent session's native Codex bridge directory.
+    """
+    active = _side_chat_forwarders.get(bridge_dir)
+    if active is None:
+        return True
+    state = active.state
+    return (
+        bool(state.pending_child_threads)
+        or any(stream.active_turn_id is not None for stream in state.child_streams.values())
+        or any(
+            status in _IN_FLIGHT_CHILD_STATUSES
+            for status in state.child_turn_status_by_thread.values()
+        )
+    )
+
+
 def unregister_side_chat_forwarder(bridge_dir: Path, codex_client: CodexAppServerClient) -> None:
     """Leave a replacement forwarder registered when its predecessor exits."""
     current = _side_chat_forwarders.get(bridge_dir)
