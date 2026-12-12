@@ -357,11 +357,13 @@ is out of scope.
 `Identity()`, or a lone integer primary key without `autoincrement=False`
 (SQLAlchemy makes that one auto-increment).
 
-**Required:** A migration that changes a table's primary-key columns adds, in the
-same migration, an index on the old key's columns (unique if callers rely on
-it) and drops any `UNIQUE` key the new primary key duplicates; a later migration
-drops the old-key index once no query uses it. Writers that upsert or
-deduplicate on the old key show how duplicates are avoided.
+**Required:** A migration that changes a table's primary-key columns adds, in
+the same migration, an index on the old key's columns (unique if callers rely on
+it). A `UNIQUE` key the new primary key duplicates, and later the old-key index
+once no query uses it, are retired through [Deployment
+practices](#deployment-practices) (hints removed, invisible, dropped in a later
+migration). Writers that upsert or deduplicate on the old key show how
+duplicates are avoided.
 
 **Recommended:** Reflect immutable parent-child relationships in keys
 (`conversations` `(workspace_id, id)`, its items `conversation_items`
@@ -557,7 +559,8 @@ Migration PRs need the reviews in
 **Required:** Before dropping a column or table (`op.drop_column`,
 `op.drop_table`, or their batch forms), a merged earlier migration renamed it to
 a name containing `deprecated` (such as `<name>_deprecated`), and the PR states
-the observation period and that no code uses it. A type change adds the new
+the observation period, that no code uses it, and that its data is no longer
+needed (for audit or recovery as well). A type change adds the new
 column, backfills it, moves readers and writers to it, and retires the old
 column through this process. Replacing a column inside one migration (add, copy,
 drop, rename) drops the original and is held to this rule.
@@ -646,13 +649,16 @@ engine that rows examined stay near rows returned on a deep page.
 - **Small bounded set.** For a set the code caps at `N` (at most 10,000) that
   callers sort or filter arbitrarily: read by primary key with `LIMIT N + 1`,
   fail if `N + 1` rows return, then sort and filter in Python.
-- **Bounded scan, reduce in Python.** For a filter the index lacks, a per-key
-  reduction (newest per key, dedupe, count), or many optional filters: read
-  keyset pages and filter each page until enough rows are found, a page is
-  short, or a fixed budget of rows examined (at most 10,001) is spent; then
-  return what was found with the cursor to continue. Run a `NOT` range as its
-  complementary ranges, and an `OR` across columns as one bounded query per
-  branch on its own index, merged by the sort key with duplicates dropped.
+- **Bounded scan, filter in Python.** For a row-local filter the index lacks, or
+  many optional filters: read keyset pages and filter each page until enough
+  rows are found, a page is short, or a fixed budget of rows examined (at most
+  10,001) is spent; then return what was found with the cursor to continue. A
+  reduction across rows (newest per key, dedupe, count) cannot resume from a row
+  cursor: reduce a complete capped set ("Small bounded set") and fail on
+  truncation, or keep the result in a table maintained on write; a count stopped
+  by the budget is reported as incomplete, never as a total. Run a `NOT` range
+  as its complementary ranges, and an `OR` across columns as one bounded query
+  per branch on its own index, merged by the sort key with duplicates dropped.
 - **Conditional aggregate.** Keep only index columns in the bounded derived
   table's `WHERE` and move the other filter into the aggregate,
   `func.sum(case((condition, col)))`; detect truncation when `COUNT(*)` of the
