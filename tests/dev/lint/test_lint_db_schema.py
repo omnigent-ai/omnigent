@@ -358,6 +358,30 @@ def test_sql_the_check_cannot_read_is_reported() -> None:
         *unchecked,
         ("db-rename-before-drop", "notes", "body_deprecated"),
     }
+    # Wrappers and keyword arguments read through to their SQL, so a drop in it is
+    # judged; any other wrapper, or SQL behind one that can't be read, is reported.
+    drop_sql = '"ALTER TABLE notes DROP COLUMN body"'
+    for wrapped in (
+        f"op.execute(sa.text({drop_sql}).bindparams())",
+        f"op.execute(sa.text({drop_sql}).execution_options(autocommit=True))",
+        f"op.execute(sa.DDL({drop_sql}))",
+        f"op.execute(sqltext={drop_sql})",
+        f"op.get_bind().execute(statement=sa.text({drop_sql}))",
+    ):
+        assert rules(wrapped) == {("db-rename-before-drop", "notes", "body")}, wrapped
+    for unreadable in (
+        "op.execute(sa.text(statement).bindparams())",
+        "op.execute(sa.DDL(statement))",
+        "op.execute(sqltext=statement)",
+        f"op.execute(sa.text({drop_sql}).compile())",
+        "op.execute(make_sql())",
+    ):
+        assert rules(unreadable) == unchecked, unreadable
+    # Operations the check can't name, and drops it can't classify, are reported.
+    assert rules('getattr(op, name)("notes")') == unchecked
+    assert rules("helper_from_elsewhere(op)") == unchecked
+    assert rules('op.execute("DROP TEMPORARY TABLE notes")') == unchecked
+    assert rules('op.execute("ALTER TABLE notes DROP PARTITION p2024")') == unchecked
     # Reviewed and suppressed with a reason, it passes.
     history = _single(
         "op.execute(statement)  # custom-lint: disable=db-unchecked-sql -- reviewed: one UPDATE"
@@ -616,6 +640,69 @@ def test_drop_needs_a_deprecated_name_from_an_earlier_migration() -> None:
         )
         == set()
     )
+
+    # Only a name bound once, by a plain top-level assignment, resolves: a branch, a
+    # loop or a second binding may leave a different value on some engine.
+    unresolved_table = {("db-rename-before-drop", "?", "")}
+    on_postgres = 'if op.get_bind().dialect.name == "postgresql":\n'
+    assert (
+        rules(f'name = "notes"\n{on_postgres}    name = "notes_deprecated"\nop.drop_table(name)')
+        == unresolved_table
+    )
+    assert rules(
+        f'column = "body"\n{on_postgres}    column = "body_deprecated"\n'
+        'op.drop_column("notes", column)'
+    ) == {("db-rename-before-drop", "notes", "?")}
+    for binding in (
+        'name = "notes_deprecated"\nname += ""',
+        'if name := "notes_deprecated":\n    pass',
+        'for name in ["notes_deprecated"]:\n    pass',
+        'try:\n    name = "notes_deprecated"\nexcept Exception:\n    name = "notes"',
+        'with op.get_context().autocommit_block():\n    name = "notes_deprecated"',
+    ):
+        assert rules(f"{binding}\nop.drop_table(name)") == unresolved_table, binding
+    # The same holds for module constants, and for one a function rebinds as `global`.
+    module = _single("op.drop_table(_DROP)")
+    module["b2_change.py"] = module["b2_change.py"].replace(
+        '_TABLE = "notes"',
+        f'_TABLE = "notes"\n_DROP = "notes"\n{on_postgres}    _DROP = "notes_deprecated"',
+    )
+    assert _rules(module, ["b2_change.py"]) == unresolved_table
+    rebound = _single(
+        "op.drop_table(_DROP)",
+        helpers='def _rebind():\n    global _DROP\n    _DROP = "notes_deprecated"\n',
+    )
+    rebound["b2_change.py"] = rebound["b2_change.py"].replace(
+        '_TABLE = "notes"', '_TABLE = "notes"\n_DROP = "notes_deprecated"'
+    )
+    assert _rules(rebound, ["b2_change.py"]) == unresolved_table
+    # Controls: one local assignment, a module constant, and a helper given a literal.
+    assert rules('name = "notes_deprecated"\nop.drop_table(name)') == set()
+    constant = _single("op.drop_table(_OLD)")
+    constant["b2_change.py"] = constant["b2_change.py"].replace(
+        '_TABLE = "notes"', '_TABLE = "notes"\n_OLD = "notes_deprecated"'
+    )
+    assert _rules(constant, ["b2_change.py"]) == set()
+    assert (
+        rules('_drop("notes_deprecated")', helpers="def _drop(table):\n    op.drop_table(table)\n")
+        == set()
+    )
+    # A drop on a table this migration renames, from or to, can't be tied to an earlier
+    # column rename, so it is never staged.
+    for upgrade in (
+        'op.alter_column("notes", "body", new_column_name="body_deprecated")\n'
+        'op.rename_table("notes", "archive")\n'
+        'op.drop_column("archive", "body_deprecated")',
+        'op.execute("ALTER TABLE notes RENAME COLUMN body TO body_deprecated")\n'
+        'op.execute("ALTER TABLE notes RENAME TO archive")\n'
+        'op.execute("ALTER TABLE archive DROP COLUMN body_deprecated")',
+        'op.execute("RENAME TABLE notes TO archive")\n'
+        'op.drop_column("archive", "body_deprecated")',
+    ):
+        assert rules(upgrade) == {("db-rename-before-drop", "archive", "body_deprecated")}, upgrade
+    assert rules(
+        'op.rename_table("notes_deprecated", "notes_kept")\nop.drop_table("notes_deprecated")'
+    ) == {("db-rename-before-drop", "notes_deprecated", "")}
 
 
 def test_index_recreated_under_its_name_is_an_in_place_change() -> None:
