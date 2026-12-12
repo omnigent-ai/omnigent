@@ -132,7 +132,8 @@ the header menu), and each place is a separate entry point.
   On the Inbox, ⌘K lists under **Inbox** the **Inbox filter** setting (the tabs)
   and, for each card, what the card itself offers: Open, Open to respond, Mark
   as read, Reply…, which expands the card and focuses its reply field where the
-  viewer can reply, and an automation's Open or Mark failed as read. Under
+  viewer can reply, an automation's Open or Mark failed as read, and an
+  interrupted run's Open or Dismiss. Under
   **Sessions**, Mark all as read clears every loaded unread session, and the
   open session's **Conversation** group adds Resume sandbox while its sandbox
   sleeps or failed to wake (`web/src/pages/InboxPage.test.tsx`,
@@ -554,6 +555,16 @@ the header menu), and each place is a separate entry point.
   a hidden system-tagged prompt; Stop, newer input, approvals, and archive win.
   Completed turns stay stopped. Automatic launch retries are bounded and survive
   a server restart. Embedded deployments stay off until their deployment gate allows it.
+- `interrupted-run-inbox`: when a host or runner disconnect stops a top-level
+  session's turn (or automatic recovery fails), the Inbox lists a red **Run
+  interrupted** card in place of its unread card, counted in the badge. It stays
+  after the host reconnects, until the agent produces output, a new turn starts,
+  the user stops it, or the viewer dismisses it. **Resume** (editors only) sends the
+  same system-tagged continue prompt host recovery uses; an offline host keeps the
+  card with a retry note. **Dismiss**, Mark all as read and ⌘K hide that one
+  interruption for this browser; a later one shows again
+  (`web/src/pages/InboxPage.test.tsx`,
+  `tests/server/routes/test_disconnect_outcome_recovery.py`).
 - `workspace-recovery`: a missing-workspace error offers **Continue in another
   directory…**. Choose an existing host directory, optionally with a new git
   worktree of it, to fork the conversation into a new session; the original
@@ -1317,7 +1328,10 @@ Changes, or Pull Requests (in the Workspace rail or the mobile session menu)
 presses Reconnect host for the user. This only happens for editors, on an idle
 session whose launch isn't already running, and does exactly what pressing
 Reconnect host does (a pick made while session liveness is still loading wakes
-once eligibility resolves for that session). Reconnect host, a Files, Changes,
+once eligibility resolves for that session). Typing a new prompt past five
+characters presses Reconnect host the same way, once per draft, so the sandbox
+warms while the prompt is written; a restored draft, a prompt recalled with ↑,
+or a slash command leaves it asleep until it is edited or sent. Reconnect host, a Files, Changes,
 or Pull Requests pick, the terminal's Resume, and a tabs-sidebar shell tab's
 Resume session join one wake per session, including after switching to another
 session and back. The Resume sandbox notices (the Changes view, the tabs
@@ -1998,7 +2012,12 @@ feature overrides cannot enable unavailable ticket routes.
   `retry_session`, spins the chip and menu dots with no toast, and turns them
   green once `/health` reports the host online. Sibling tests cover a failed
   wake's error toast and Reconnect host retry, a session opened mid-wake, and a
-  wake whose stage outlasts its limit. No passive open wake, Files/Changes/Pull
+  wake whose stage outlasts its limit. Recalling an old prompt with ↑ leaves
+  it asleep and typing a prompt past five characters wakes it, in
+  `test_typing_a_prompt_prewarms_asleep_sandbox` of the same file; the
+  threshold, once-per-draft and slash-command rules are in
+  `web/src/hooks/useSandboxAutoWake.test.ts` and
+  `web/src/pages/ChatPage.composer.test.tsx`. No passive open wake, Files/Changes/Pull
   Requests picks (including loading-time deferred picks and mobile menu
   drawers), and the one-wake-per-session sharing are covered by
   `web/src/hooks/useSandboxAutoWake.test.ts`,

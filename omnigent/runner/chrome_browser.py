@@ -20,6 +20,12 @@ Wire protocol, viewer side:
 ``ready`` carries ``tab_controls: true`` so a viewer knows this runner opens and
 closes tabs; an older runner omits it and ignores those messages.
 
+A ``new_tab`` may carry a ``request_id``. The runner says how each such request
+ended in every later ``state`` of the same connection: ``opened_requests`` maps a
+request id to the tab it opened, ``failed_requests`` lists the ones no tab opened
+for. A request asked again on the connection opens no second tab. ``ready``
+carries ``tab_requests: true`` once a runner does this.
+
 A read-only viewer gets frames and state. Of what it sends, only ``frame_ack``
 and ``resize`` are used, and its ``resize`` only caps its own frames, never the
 page's size.
@@ -45,6 +51,7 @@ import json
 import logging
 import math
 import os
+import re
 import time
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
@@ -83,6 +90,8 @@ WS_CLOSE_CHROME_BROWSER_PAGE_GONE: Final[int] = 4405
 WS_CLOSE_CHROME_BROWSER_UNREACHABLE: Final[int] = 4502
 # The host is signing its Chrome profile in; the pane retries until setup ends.
 WS_CLOSE_CHROME_BROWSER_SETTING_UP: Final[int] = 4409
+# This connection has answered as many new-tab requests as it keeps; the viewer connects again.
+WS_CLOSE_CHROME_BROWSER_REQUESTS_FULL: Final[int] = 4410
 
 _LOOPBACK_HOSTS: Final[frozenset[str]] = frozenset({"localhost", "127.0.0.1", "::1"})
 _DISCOVERY_TIMEOUT_S: Final[float] = 5.0
@@ -137,6 +146,12 @@ _ATTACH_NOT_ALLOWED: Final[str] = "Not allowed"
 _WEB_ADDRESSES_ONLY: Final[str] = "Only http and https addresses can be opened."
 # Viewer messages whose failure notice names the action, so a viewer can tell it apart.
 _TAB_ACTIONS: Final[frozenset[str]] = frozenset({"select_tab", "new_tab", "close_tab"})
+_REQUEST_ID: Final[re.Pattern[str]] = re.compile(r"[A-Za-z0-9_-]{1,64}")
+# New-tab answers a connection keeps; its viewer asks for a handful at a time. One forgotten could
+# open twice if asked again, so a connection that has this many ends instead.
+_MAX_REQUEST_ANSWERS: Final[int] = 100
+# Sessions whose last shown tab this runner keeps for their next connection.
+_MAX_REMEMBERED_SESSIONS: Final[int] = 200
 # Viewer input an agent action would interleave with; resize and tab picks still go through.
 _AGENT_EXCLUSIVE_CONTROLS: Final[frozenset[str]] = frozenset(
     {"mouse", "key", "text", "navigate", "back", "forward", "reload"}
@@ -146,6 +161,9 @@ _AGENT_BUSY_NOTICE_INTERVAL_S: Final[float] = 3.0
 
 # Per session, the tab its viewer shows now, so the agent acts where the user looks.
 _shown_tabs: dict[str, str] = {}
+# Per session, the tab a viewer showed last, kept once its viewers leave: the next connection
+# shows it again, rather than whichever tab Chrome lists first.
+_last_shown_tabs: dict[str, str] = {}
 # Tabs an agent action is driving right now, and how many actions are driving each.
 _agent_busy_tabs: dict[str, int] = {}
 
@@ -181,6 +199,10 @@ def _show_tab(session_id: str, viewer: ChromeBrowserSession, target_id: str) -> 
         viewers.remove(viewer)
     viewers.append(viewer)
     _shown_tabs[session_id] = target_id
+    _last_shown_tabs.pop(session_id, None)
+    _last_shown_tabs[session_id] = target_id
+    while len(_last_shown_tabs) > _MAX_REMEMBERED_SESSIONS:
+        del _last_shown_tabs[next(iter(_last_shown_tabs))]
 
 
 def _leave_session(session_id: str, viewer: ChromeBrowserSession) -> None:
@@ -241,6 +263,11 @@ class _FailedTabAction:
             return None
         tab_id = payload.get("id")
         return cls(kind, tab_id if isinstance(tab_id, str) else None)
+
+
+def _request_id(value: object) -> str | None:
+    """*value* when it is a usable new-tab request id, else ``None``."""
+    return value if isinstance(value, str) and _REQUEST_ID.fullmatch(value) else None
 
 
 class ViewerSocket(Protocol):
@@ -799,6 +826,16 @@ class ChromeBrowserSession:
         # replying to the next start, so frames count once the latest start's marker arrives.
         self._screencast_starts = 0
         self._measured_start = 0
+        # How this connection's new-tab requests ended: the tab each opened, or None.
+        self._request_answers: dict[str, str | None] = {}
+        # A state report failed and none went out since, so the viewer's view is stale.
+        self._state_unsent = False
+        # A close of the shown tab is underway. One showing the next tab without it would read
+        # as the close having gone through, before Chrome could still refuse it, so state waits.
+        self._closing_shown = False
+        # Held for a viewer's tab action and for leaving a tab closed elsewhere, which run on
+        # different tasks: two switches at once could load a requested page into the wrong tab.
+        self._tab_switch_lock = asyncio.Lock()
         self._agent_notice_at = float("-inf")
         # Keys and buttons the viewer pressed and hasn't released, with each one's release.
         self._viewer_held: dict[str, tuple[str, dict[str, Any]]] = {}
@@ -816,7 +853,13 @@ class ChromeBrowserSession:
         await self._attach_first_usable()
         # Only once a page is shown, so a viewer can't mistake a failing attach for a stream.
         await self._send_json(
-            {"type": "ready", "read_only": self._read_only, "tab_controls": True}
+            {
+                "type": "ready",
+                "read_only": self._read_only,
+                "tab_controls": True,
+                "tab_requests": True,
+                **self._request_answers_message(),
+            }
         )
 
         events = asyncio.create_task(self._pump_events())
@@ -886,8 +929,11 @@ class ChromeBrowserSession:
         return tab_id if isinstance(tab_id, str) and tab_id in self._shown_tab_ids() else None
 
     async def _attach_first_usable(self) -> None:
-        """Show the first tab Chrome lets the bridge attach to, or a new blank one."""
-        for target_id in self._shown_tab_ids():
+        """Show the session's tab shown last, else the first Chrome lets the bridge attach to,
+        else a new blank one."""
+        shown = self._shown_tab_ids()
+        last = _last_shown_tabs.get(self._ownership.session_id) if self._ownership else None
+        for target_id in sorted(shown, key=lambda each: each != last):
             if await self._attach(target_id):
                 return
         created_id = await self._create_own_tab()
@@ -1111,14 +1157,34 @@ class ChromeBrowserSession:
         async with self._send_lock:
             await self._viewer.send_text(json.dumps(payload, separators=(",", ":")))
 
+    def _request_answers_message(self) -> dict[str, Any]:
+        answers = self._request_answers
+        return {
+            "opened_requests": {key: tab for key, tab in answers.items() if tab is not None},
+            "failed_requests": [key for key, tab in answers.items() if tab is None],
+        }
+
     async def _send_state(self) -> bool:
         """Send the shown tab's state; False when it couldn't be read, for a later try."""
+        if self._closing_shown:
+            # Sent once the close is done, either way.
+            self._state_unsent = True
+            return False
+        shown = self._target_id
         try:
             history = await self._page("Page.getNavigationHistory")
         except (CdpCommandError, TimeoutError):
-            # The page is between documents, or slow to say; its next event sends state. A
-            # report failing after an action took effect mustn't read as the action failing.
+            # The page is between documents, or slow to say; its next event sends state, else
+            # the ownership clock does. A report failing after an action took effect mustn't
+            # read as the action failing.
+            self._state_unsent = True
             return False
+        if self._closing_shown or self._target_id != shown:
+            # A close or a switch began meanwhile: this history is the old tab's, and the state
+            # goes out once that ends.
+            self._state_unsent = True
+            return False
+        self._state_unsent = False
         entries = history.get("entries", [])
         index = history.get("currentIndex", 0)
         current = entries[index] if 0 <= index < len(entries) else {}
@@ -1133,6 +1199,7 @@ class ChromeBrowserSession:
                 "loading": self._loading,
                 "tab_id": self._target_id,
                 "tabs": [self._tabs[target_id] for target_id in self._shown_tab_ids()],
+                **self._request_answers_message(),
             }
         )
         await self._report_profile()
@@ -1171,7 +1238,7 @@ class ChromeBrowserSession:
             await asyncio.sleep(_OWNERSHIP_SYNC_S)
             try:
                 unpublished = await self._sync_owned() or unpublished
-                if unpublished:
+                if unpublished or self._state_unsent:
                     unpublished = not await self._send_state()
             except (CdpCommandError, TimeoutError) as exc:
                 _logger.debug("Chrome browser tab sync failed: %s", exc)
@@ -1205,16 +1272,26 @@ class ChromeBrowserSession:
             return
         if method == "Target.targetDestroyed":
             target_id = str(params.get("targetId", ""))
+            order = self._shown_tab_ids()
             self._tabs.pop(target_id, None)
             self._refused.pop(target_id, None)
             self._closing.discard(target_id)
             if self._ownership is not None and target_id in self._owned:
                 self._owned.discard(target_id)
                 await self._ownership.remove(target_id)
-            if params.get("targetId") == self._target_id:
-                raise ChromeBrowserError(
-                    "the page was closed", close_code=WS_CLOSE_CHROME_BROWSER_PAGE_GONE
-                )
+            if target_id == self._target_id:
+                # Closed elsewhere, as by another viewer of the session: the stream moves to a
+                # neighbor, as a close from here does, rather than reconnecting to the first tab.
+                async with self._tab_switch_lock:
+                    if target_id != self._target_id:
+                        # A tab action moved the stream off it meanwhile.
+                        await self._send_state()
+                        return
+                    if not await self._show_neighbor_of(target_id, order):
+                        raise ChromeBrowserError(
+                            "the page was closed", close_code=WS_CLOSE_CHROME_BROWSER_PAGE_GONE
+                        )
+                return
             await self._send_state()
             return
         event_session_id = event.get("sessionId")
@@ -1327,7 +1404,11 @@ class ChromeBrowserSession:
             return
         failed = _FailedTabAction.of(kind, payload)
         try:
-            await self._handle_control(kind, payload)
+            if failed is None:
+                await self._handle_control(kind, payload)
+            else:
+                async with self._tab_switch_lock:
+                    await self._handle_control(kind, payload)
         except CdpCommandError:
             # Chrome refuses commands while a page is being replaced; the viewer can retry.
             await self._send_notice("The browser didn't accept that. Try again.", failed)
@@ -1408,7 +1489,9 @@ class ChromeBrowserSession:
                 if not await self._attach(tab_id):
                     await self._send_refused_notice(_FailedTabAction("select_tab", tab_id))
         elif kind == "new_tab":
-            await self._open_new_tab(payload.get("url"))
+            await self._open_requested_tab(
+                payload.get("url"), _request_id(payload.get("request_id"))
+            )
         elif kind == "close_tab":
             await self._close_tab(payload.get("id"))
 
@@ -1424,27 +1507,74 @@ class ChromeBrowserSession:
         await self._send_notice("Chrome doesn't allow showing that tab.", failed)
         await self._send_state()
 
-    async def _open_new_tab(self, raw_url: object) -> None:
+    async def _open_requested_tab(self, raw_url: object, request_id: str | None) -> None:
+        """Open the tab a viewer asked for, once per *request_id*, and say how it went."""
+        if request_id is not None and request_id in self._request_answers:
+            # Asked again on this connection: its answer goes out again, and no second tab.
+            await self._send_state()
+            return
+        if request_id is not None and len(self._request_answers) >= _MAX_REQUEST_ANSWERS:
+            # Full: this request fails, and the connection ends, as forgetting an answer could
+            # let a request open twice. Its viewer connects again with none.
+            self._answer_request(request_id, None)
+            with contextlib.suppress(CdpCommandError, TimeoutError):
+                await self._send_state()
+            raise ChromeBrowserError(
+                "too many new tabs asked on one connection",
+                close_code=WS_CLOSE_CHROME_BROWSER_REQUESTS_FULL,
+            )
+        await self._open_new_tab(raw_url, request_id)
+
+    def _answer_request(self, request_id: str | None, tab_id: str | None) -> None:
+        """Keep how *request_id* ended, for this connection's states."""
+        if request_id is not None:
+            self._request_answers[request_id] = tab_id
+
+    async def _open_new_tab(self, raw_url: object, request_id: str | None) -> None:
         """Open a tab of this session's, blank or at *raw_url*, and show it."""
         url = None
         if raw_url is not None:
             url = navigable_url(raw_url)
             if url is None:
+                self._answer_request(request_id, None)
                 await self._send_notice(_WEB_ADDRESSES_ONLY, _FailedTabAction("new_tab"))
+                await self._send_state()
                 return
-        if not await self._show_new_tab():
+        try:
+            shown = await self._show_new_tab()
+        except Exception:
+            # No tab opened. The answer goes out with the next state, even if no event comes to
+            # send one.
+            self._answer_request(request_id, None)
+            self._state_unsent = True
+            raise
+        if not shown:
+            self._answer_request(request_id, None)
             await self._send_refused_notice(_FailedTabAction("new_tab"))
             return
-        # Only once the tab is this session's: another session may claim a new tab first.
+        # Nothing else switches tabs meanwhile (the switch lock), so the shown tab is the new one.
+        self._answer_request(request_id, self._target_id)
+        problem = await self._load_page_in_new_tab(url)
+        if problem is not None:
+            # The tab is open and shown; only loading its page failed.
+            await self._send_notice(problem)
+        if request_id is not None:
+            await self._send_state()
+
+    async def _load_page_in_new_tab(self, url: str | None) -> str | None:
+        """Load *url* in the tab just opened, once it is this session's; returns why it didn't.
+
+        Not before: another session may claim a new tab first, and must not see the address.
+        """
         if url is None:
-            return
+            return None
         try:
             await self._page("Page.navigate", {"url": url})
         except CdpCommandError:
-            # The tab is open and shown; only loading its page failed.
-            await self._send_notice("The browser didn't open that page. Try again.")
+            return "The browser didn't open that page. Try again."
         except TimeoutError:
-            await self._send_notice("The browser is taking a while to respond.")
+            return "The browser is taking a while to respond."
+        return None
 
     async def _show_new_tab(self) -> bool:
         """Open a blank tab of this session's and show it; False when Chrome won't show it.
@@ -1460,8 +1590,9 @@ class ChromeBrowserSession:
         try:
             if await self._attach(created_id):
                 return True
-        except Exception:
-            # Once the stream moved to it, only reporting its state failed; it stays open.
+        except BaseException:
+            # Once the stream moved to it, only reporting its state failed; it stays open. Before
+            # that, even cut short, nothing shows it, so it goes.
             if self._target_id != created_id:
                 await self._close_quietly(created_id)
             raise
@@ -1484,25 +1615,37 @@ class ChromeBrowserSession:
             return
         order = self._shown_tab_ids()
         self._closing.add(tab_id)
+        self._closing_shown = tab_id == self._target_id
         try:
-            if tab_id == self._target_id:
+            if self._closing_shown:
                 await self._show_instead_of(tab_id, order)
             await self._cdp.command("Target.closeTarget", {"targetId": tab_id})
         except Exception:
             # The tab stays open, so it goes back on the viewer's list.
             self._closing.discard(tab_id)
+            self._closing_shown = False
             with contextlib.suppress(Exception):
                 await self._send_state()
             raise
+        finally:
+            self._closing_shown = False
         await self._send_state()
 
     async def _show_instead_of(self, closing_id: str, order: list[str]) -> None:
-        """Move the stream off *closing_id*: to the tab before it, else after it, else a new one.
-
-        Before first, as the workspace's Browser pages do.
+        """Move the stream off *closing_id*: to a neighbor, else a new blank tab.
 
         :raises CdpCommandError: When Chrome won't show even a new blank tab; the
             stream stays on *closing_id*.
+        """
+        if await self._show_neighbor_of(closing_id, order):
+            return
+        if not await self._show_new_tab():
+            raise CdpCommandError("Chrome refused the new tab")
+
+    async def _show_neighbor_of(self, closing_id: str, order: list[str]) -> bool:
+        """Show the tab before *closing_id* in *order*, else after it, as Browser pages do.
+
+        :returns: False when no other tab of the viewer's could be shown.
         """
         index = order.index(closing_id) if closing_id in order else len(order)
         for target_id in [*reversed(order[:index]), *order[index + 1 :]]:
@@ -1510,15 +1653,11 @@ class ChromeBrowserSession:
                 continue
             try:
                 if await self._attach(target_id):
-                    return
+                    return True
             except (CdpCommandError, TimeoutError):
-                # Shown already, and only what followed failed: it stays.
-                if self._target_id == target_id:
-                    return
                 # E.g. the tab closed meanwhile; the next one may still do.
                 continue
-        if not await self._show_new_tab():
-            raise CdpCommandError("Chrome refused the new tab")
+        return False
 
     async def _resize(self, payload: Mapping[str, Any]) -> None:
         viewport = clamp_viewport(payload.get("width"), payload.get("height"))
@@ -1585,7 +1724,16 @@ async def create_session_tab(
         created_id = str(created["targetId"])
         if on_created is not None:
             on_created(created_id)
-        if ownership is None or await ownership.add(created_id):
+        if ownership is None:
+            return created_id
+        try:
+            added = await ownership.add(created_id)
+        except BaseException:
+            # Unrecorded, no session would ever close it; the next attach would claim it.
+            with contextlib.suppress(CdpCommandError, TimeoutError):
+                await cdp.command("Target.closeTarget", {"targetId": created_id})
+            raise
+        if added:
             return created_id
     raise ChromeBrowserError(
         "Chrome browser tabs kept going to other sessions",

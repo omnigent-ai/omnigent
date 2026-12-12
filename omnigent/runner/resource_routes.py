@@ -24,6 +24,7 @@ import httpx
 from fastapi import FastAPI, HTTPException, Query, Request, WebSocket
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.responses import RangeNotSatisfiable
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from omnigent._platform import normalize_interactive_shells
 from omnigent.entities.session_resources import (
@@ -144,6 +145,27 @@ def _server_tracking_fields(body: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+class _GitHubReadBudget:
+    """Serve each GitHub resource request under the server's ``github_read_budget`` stamp.
+
+    Pure ASGI, so the stamp's context reaches the route and the worker thread it runs ``gh`` on.
+    """
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http" or "/resources/github" not in scope.get("path", ""):
+            await self.app(scope, receive, send)
+            return
+        from omnigent.runner import pr_resource
+
+        query = urllib.parse.parse_qs(scope.get("query_string", b"").decode("latin-1"))
+        stamp = query.get("github_read_budget", [None])[-1]
+        with pr_resource.github_read_budget_scope(stamp):
+            await self.app(scope, receive, send)
+
+
 def register_resource_routes(
     app: FastAPI,
     *,
@@ -189,6 +211,8 @@ def register_resource_routes(
     The keyword arguments are the runner app's shared session state and helpers.
     """
     from omnigent.runtime.filesystem_registry import detect_git_root
+
+    app.add_middleware(_GitHubReadBudget)
 
     async def _resolve_conversation_id(response_id: str) -> str | None:
         return _resp_to_conv.get(response_id)

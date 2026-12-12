@@ -28,6 +28,7 @@ from omnigent.stores.conversation_store import (
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.host_store import HostStore
+from tests.budgets import budget
 from tests.server.helpers import FakeSandboxLauncher, HostStartInvocation
 
 pytestmark = pytest.mark.asyncio
@@ -404,7 +405,7 @@ async def test_an_undo_during_the_new_grace_keeps_the_sandbox(db_uri, monkeypatc
     monkeypatch.setattr(asyncio, "sleep", gated_sleep)
 
     await _launch_for(conversations, host_store, fake, conv.id)
-    await asyncio.wait_for(in_grace.wait(), timeout=5)
+    await asyncio.wait_for(in_grace.wait(), timeout=budget(5))
     # Undo on another replica: only the persisted flag changes.
     conversations.update_conversation(conv.id, archived=False)
     release.set()
@@ -474,11 +475,11 @@ async def test_a_turn_that_may_be_running_finishes_before_the_teardown(
 
     await _launch_for(conversations, host_store, fake, conv.id)
     teardown = orchestration._pending_archive_stops[conv.id]
-    await asyncio.wait_for(polled.wait(), timeout=5)
+    await asyncio.wait_for(polled.wait(), timeout=budget(5))
     assert not teardown.done() and fake.stopped == []
 
     conversations.set_session_live_status(conv.id, "idle")
-    await asyncio.wait_for(teardown, timeout=5)
+    await asyncio.wait_for(teardown, timeout=budget(5))
     assert len(fake.stopped) == 1
 
 

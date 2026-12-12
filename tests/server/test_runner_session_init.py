@@ -758,13 +758,20 @@ async def test_callers_arriving_during_the_agent_check_share_one_init() -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("invalidate", ["runner", "session"])
 @pytest.mark.parametrize("cancel_caller", [False, True])
+@pytest.mark.parametrize("attempt", ["initialized", "recorded"])
 async def test_retired_initialization_preserves_each_callers_cancellation(
-    invalidate: str, cancel_caller: bool
+    invalidate: str, cancel_caller: bool, attempt: str
 ) -> None:
     registry, client = _Registry(), _Client()
     initializer = RunnerSessionInitializer(registry, server_version="test")  # type: ignore[arg-type]
     conv = _conversation()
-    first = asyncio.create_task(initializer.initialize(conv, client, timeout=10))  # type: ignore[arg-type]
+    if attempt == "initialized":
+        first_attempt = initializer.initialize(conv, client, timeout=10)  # type: ignore[arg-type]
+    else:
+        # A create's own notify, recorded as the tunnel's attempt.
+        send = client.post("/v1/sessions", json={"session_id": conv.id})
+        first_attempt = initializer.record(conv, client, send)  # type: ignore[arg-type]
+    first = asyncio.create_task(first_attempt)
     await client.entered.wait()
     second = asyncio.create_task(initializer.initialize(conv, client, timeout=10))  # type: ignore[arg-type]
     await asyncio.sleep(0)

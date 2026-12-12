@@ -435,6 +435,7 @@ async def _run(
 @pytest.fixture(autouse=True)
 async def _isolated(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[None]:
     monkeypatch.setattr(chrome_browser, "_shown_tabs", {})
+    monkeypatch.setattr(chrome_browser, "_last_shown_tabs", {})
     monkeypatch.setattr(chrome_browser, "_agent_busy_tabs", {})
     monkeypatch.setattr(chrome_browser_agent, "_agent_tabs", {})
     monkeypatch.setattr(chrome_browser_agent, "_capture_scales", {})

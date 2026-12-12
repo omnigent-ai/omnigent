@@ -28,6 +28,20 @@ _logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
+class DailyCostDelta:
+    """One cost increment for a user's daily rollup (see :meth:`ConversationStore.add_daily_cost`).
+
+    :param user_id: The user the cost is attributed to, e.g. ``"alice@example.com"``.
+    :param day_utc: UTC day as ``"YYYY-MM-DD"``, e.g. ``"2026-06-05"``.
+    :param delta_usd: USD amount to add; must be positive.
+    """
+
+    user_id: str
+    day_utc: str
+    delta_usd: float
+
+
+@dataclass(frozen=True)
 class DeliveryClaim:
     """Complete a pinned receipt atomically with its destination input."""
 
@@ -256,6 +270,11 @@ SCHEDULED_TASK_SOURCE_LABEL_KEY = "omnigent.scheduled_task_source"
 # sibling session, directly or through other launches. Forks drop it.
 SCHEDULED_TASK_LAUNCH_LABEL_KEY = "omnigent.scheduled_task_launch"
 
+# Server-owned: epoch seconds when a host or runner disconnect interrupted this
+# session's turn, ``""`` once the run continues. It survives the runner's passive
+# reconnect so the Inbox can ask the user to resume a turn that never did.
+RUN_INTERRUPTED_AT_LABEL_KEY = "omnigent.run_interrupted_at"
+
 # Server-owned monitoring state. Readers must use stuck_tool_call_labels_are_valid;
 # labels describe a stuck call only while the stored session is running.
 STUCK_LABEL_KEY = "omnigent.stuck"
@@ -366,6 +385,8 @@ _FORK_ONLY_DROPPED_LABEL_KEYS = IMPORT_PROVENANCE_LABEL_KEYS | {
     # A truncated fork's newest item differs; its next append recomputes it.
     LATEST_ACTIVITY_ERROR_LABEL_KEY,
     LATEST_ACTIVITY_ERROR_RESPONSE_LABEL_KEY,
+    # The fork's run was never interrupted.
+    RUN_INTERRUPTED_AT_LABEL_KEY,
 }
 
 
@@ -747,6 +768,36 @@ class ConversationStore(ABC):
     ) -> list[str]:
         """Page the sessions assigned to a host, including not-yet-launched sessions."""
         return []
+
+    def list_host_startup_work_page(
+        self,
+        host_id: str,
+        *,
+        after: str | None = None,
+        limit: int = 500,  # noqa: ARG002
+    ) -> tuple[list[str], str | None]:
+        """
+        Page a host's sessions, keeping those whose startup may still need its replica.
+
+        A page examines up to *limit* of the sessions assigned to the host, in id order
+        after *after*, and returns those among them, in the same order, that may have
+        startup work: a saved input waiting to be delivered or for its receipt, a startup
+        label other than ``failed``, a move's claim as the runner, or dropped automatic
+        updates not yet reported. Startup recovery leaves every other session as it is.
+
+        This default can't tell those sessions apart, so it returns every session, one
+        :meth:`list_host_conversation_ids` page at a time, and ignores *limit*.
+
+        :param host_id: The host whose sessions to page.
+        :param after: The cursor a previous page returned, or ``None`` to start.
+        :param limit: Most sessions one page examines.
+        :returns: The page's sessions with possible startup work, and the cursor for the
+            next page: the last session this page examined, or ``None`` after the host's
+            last session. A page can return no sessions and still a cursor.
+        """
+        ids = self.list_host_conversation_ids(host_id, after=after)
+        # 32 is that listing's default page size.
+        return ids, ids[-1] if len(ids) == 32 else None
 
     def __init__(
         self, storage_location: str, conversation_storage_location: str | None = None
@@ -1884,6 +1935,8 @@ class ConversationStore(ABC):
         self,
         conversation_id: str,
         usage: dict[str, Any],
+        *,
+        daily_cost: DailyCostDelta | None = None,
     ) -> None:
         """
         Persist the cumulative LLM token usage for a conversation.
@@ -1899,6 +1952,9 @@ class ConversationStore(ABC):
             ``{"input_tokens": 1500, "output_tokens": 350,
             "total_tokens": 1850}``. May carry a nested ``"by_model"``
             sub-dict (per-model token/cost buckets), hence ``Any``.
+        :param daily_cost: When set, also adds this increment to the
+            user's daily rollup, as :meth:`add_daily_cost` would, in the
+            same transaction: both land or neither does, with one commit.
         """
         ...
 

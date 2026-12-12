@@ -26,8 +26,8 @@ export interface SidebarToggleHandlers {
   onToggleRight?: () => void;
 }
 
-// Rich-text editors keep ⌘B for Bold.
-const RICH_TEXT_SELECTOR = "[contenteditable]:not([contenteditable='false'])";
+// Rich-text editors keep ⌘B for Bold; the chat composer's input is plain text and binds none.
+const RICH_TEXT_SELECTOR = `[contenteditable]:not([contenteditable='false']):not(${COMPOSER_INPUT_SELECTOR})`;
 
 /** The sidebar a keydown toggles, or null when it isn't a sidebar chord here. */
 export function sidebarToggleSide(
