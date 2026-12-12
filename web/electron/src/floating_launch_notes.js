@@ -5,10 +5,7 @@
 
 /** How long a note waits for its window's page to subscribe before it is dropped. */
 const FLOATING_LAUNCH_NOTE_TIMEOUT_MS = 15_000;
-/**
- * Sent to a subscribed page with `{ kind: "show", note }`, `{ kind: "settle", … }` or
- * `{ kind: "withdraw", … }`.
- */
+/** Sent to a subscribed page with `{ kind: "show", note }` or `{ kind: "withdraw", … }`. */
 const FLOATING_LAUNCH_NOTE_CHANNEL = "omnigent:floating-composer:launch-note";
 
 /**
@@ -21,11 +18,12 @@ function createFloatingLaunchNotes(options = {}) {
   const takers = new Map();
   /** @type {WeakSet<object>} windows whose going away drops their notes */
   const watched = new WeakSet();
+  /** @type {WeakSet<object>} panels whose going away withdraws the notes they delivered */
+  const watchedOwners = new WeakSet();
   /**
-   * By stable id. `note` is null once sent: a shown note keeps only what a settle or withdraw
-   * needs.
-   * @type {Map<string, { contents: object, sessionId: string, serverUrl: string,
-   *   note: object | null, timer: object | null }>}
+   * By stable id. `note` is null once sent: a shown note keeps only what a withdraw needs.
+   * @type {Map<string, { contents: object, owner: object | undefined, sessionId: string,
+   *   serverUrl: string, note: object | null, timer: object | null }>}
    */
   const notes = new Map();
 
@@ -38,28 +36,34 @@ function createFloatingLaunchNotes(options = {}) {
     }
   }
 
-  /** Forgets a note, held or sent; a held one's timer stops with it. */
-  function forget(stableId, entry) {
-    clearTimeout(entry.timer);
-    notes.delete(stableId);
-  }
-
-  /** Forgets every note of a window, held or sent, when the window goes away. */
-  function forgetWindow(contents) {
-    for (const [stableId, entry] of notes) {
-      if (entry.contents === contents) forget(stableId, entry);
+  /** Drops the notes a predicate picks, without telling anyone. */
+  function forgetWhere(predicate) {
+    for (const [stableId, entry] of [...notes]) {
+      if (!predicate(entry)) continue;
+      clearTimeout(entry.timer);
+      notes.delete(stableId);
     }
   }
 
-  /**
-   * Ends a note the panel is done with: a note already shown gets its settle or withdraw; one still
-   * held is dropped unsent. A settle with no posted content is a withdraw.
-   */
-  function end(sessionId, stableId, payload) {
-    const entry = notes.get(stableId);
-    if (entry === undefined || entry.sessionId !== sessionId) return;
-    forget(stableId, entry);
-    if (entry.note === null) send(entry.contents, payload);
+  /** Withdraws the notes a predicate picks: a shown one is taken back from its page, a held one dropped. */
+  function withdrawWhere(predicate) {
+    for (const [stableId, entry] of [...notes]) {
+      if (!predicate(entry)) continue;
+      clearTimeout(entry.timer);
+      notes.delete(stableId);
+      if (entry.note === null) {
+        send(entry.contents, { kind: "withdraw", sessionId: entry.sessionId, stableId });
+      }
+    }
+  }
+
+  /** The panel that delivers notes: each time it goes away, its notes are withdrawn with it. */
+  function watchOwner(owner) {
+    if (watchedOwners.has(owner)) return;
+    watchedOwners.add(owner);
+    const gone = () => withdrawWhere((entry) => entry.owner === owner);
+    owner.on?.("destroyed", gone);
+    owner.on?.("render-process-gone", gone);
   }
 
   return {
@@ -69,10 +73,11 @@ function createFloatingLaunchNotes(options = {}) {
      */
     addTaker(contents, serverUrl) {
       takers.set(contents, serverUrl);
-      for (const [stableId, entry] of notes) {
+      for (const [stableId, entry] of [...notes]) {
         if (entry.contents !== contents) continue;
         if (entry.serverUrl !== serverUrl) {
-          forget(stableId, entry);
+          clearTimeout(entry.timer);
+          notes.delete(stableId);
         } else if (entry.note !== null) {
           clearTimeout(entry.timer);
           send(contents, { kind: "show", note: entry.note });
@@ -81,9 +86,13 @@ function createFloatingLaunchNotes(options = {}) {
         }
       }
     },
-    /** The page unsubscribed. Notes already sent stay with it; queued ones keep waiting. */
+    /**
+     * The page unsubscribed or was replaced. Its shown notes leave with it, so no later withdraw
+     * reaches a document that isn't showing them; queued ones keep waiting for a page of their server.
+     */
     forgetTaker(contents) {
       takers.delete(contents);
+      forgetWhere((entry) => entry.contents === contents && entry.note === null);
     },
     /** @returns {boolean} */
     isTaker(contents) {
@@ -91,20 +100,26 @@ function createFloatingLaunchNotes(options = {}) {
     },
     /**
      * Shows a launch's note in a window: sent now to a page subscribed for `serverUrl`, else held
-     * until one subscribes. A held note that never gets its page is dropped with one log line.
+     * until one subscribes. A note for a page subscribed to another server is dropped at once. A
+     * held note that never gets its page is dropped with one log line.
      *
      * @param {object} contents
      * @param {{ sessionId: string, stableId: string, text: string, files: object[] }} note
      * @param {string} serverUrl The server the launch's window is on.
+     * @param {object} [owner] The panel that delivers the note.
      */
-    deliver(contents, note, serverUrl) {
+    deliver(contents, note, serverUrl, owner) {
       if (!watched.has(contents)) {
         watched.add(contents);
-        contents.once?.("destroyed", () => forgetWindow(contents));
+        contents.on?.("destroyed", () => forgetWhere((entry) => entry.contents === contents));
       }
-      if (takers.get(contents) === serverUrl) {
+      if (owner !== undefined) watchOwner(owner);
+      const subscribed = takers.get(contents);
+      if (subscribed !== undefined && subscribed !== serverUrl) return;
+      if (subscribed === serverUrl) {
         notes.set(note.stableId, {
           contents,
+          owner,
           sessionId: note.sessionId,
           serverUrl,
           note: null,
@@ -121,6 +136,7 @@ function createFloatingLaunchNotes(options = {}) {
       timer.unref?.();
       notes.set(note.stableId, {
         contents,
+        owner,
         sessionId: note.sessionId,
         serverUrl,
         note,
@@ -128,22 +144,17 @@ function createFloatingLaunchNotes(options = {}) {
       });
     },
     /**
-     * The panel posted the launch's message: a sent note's settlement goes to the page showing it,
-     * with the posted content, and a still-queued one is dropped unsent. Without posted content
-     * it's a withdraw.
+     * The panel's message was posted: the copy takes the note's place, so the note is dropped
+     * here and nothing is sent to its window.
      *
      * @param {string} sessionId
      * @param {string} stableId
-     * @param {{ content: object[], pendingId?: string } | null} posted
      */
-    settle(sessionId, stableId, posted) {
-      end(
-        sessionId,
-        stableId,
-        posted
-          ? { kind: "settle", sessionId, stableId, posted }
-          : { kind: "withdraw", sessionId, stableId },
-      );
+    settle(sessionId, stableId) {
+      const entry = notes.get(stableId);
+      if (entry === undefined || entry.sessionId !== sessionId) return;
+      clearTimeout(entry.timer);
+      notes.delete(stableId);
     },
     /**
      * The panel gave up on the launch's message: a sent note's withdrawal goes to the page showing
@@ -153,7 +164,11 @@ function createFloatingLaunchNotes(options = {}) {
      * @param {string} stableId
      */
     withdraw(sessionId, stableId) {
-      end(sessionId, stableId, { kind: "withdraw", sessionId, stableId });
+      const entry = notes.get(stableId);
+      if (entry === undefined || entry.sessionId !== sessionId) return;
+      clearTimeout(entry.timer);
+      notes.delete(stableId);
+      if (entry.note === null) send(entry.contents, { kind: "withdraw", sessionId, stableId });
     },
   };
 }

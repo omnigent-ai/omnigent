@@ -20,7 +20,6 @@
 //   * This module never throws: a broken/old shell must not take down
 //     notifications in the browser path.
 
-import type { MessageContentBlock } from "@/lib/blocks";
 import type { CodeHostDesktopApi, CodeHostDesktopFeatures } from "./nativeBridgeCodeHost";
 
 /**
@@ -418,16 +417,9 @@ export interface FloatingLaunchNote {
   files: { name: string; type: string; bytes: Uint8Array<ArrayBuffer> }[];
 }
 
-/** A launch's message as the panel posted it: the server's content and, when it gave one, its pending id. */
-export interface FloatingLaunchPosted {
-  content: MessageContentBlock[];
-  pendingId?: string;
-}
-
-/** What the shell tells a main window about a launch's note: show it, settle it, or withdraw it. */
+/** What the shell tells a main window about a launch's note: show it, or withdraw it. */
 export type FloatingLaunchNoteEvent =
   | { kind: "show"; note: FloatingLaunchNote }
-  | { kind: "settle"; sessionId: string; stableId: string; posted: FloatingLaunchPosted }
   | { kind: "withdraw"; sessionId: string; stableId: string };
 
 /** The desktop shell's floating New Agent panel. */
@@ -454,8 +446,8 @@ export interface FloatingComposerBridge {
   onShown?: (callback: () => void) => () => void;
   /** From a main window: subscribes to launch notes and their withdrawals; returns an unsubscribe. Newer shells only. */
   onLaunchNote?: (callback: (event: FloatingLaunchNoteEvent) => void) => () => void;
-  /** From the panel: the launch's message was posted, so its note becomes the window's own posted send. Newer shells only. */
-  settleLaunchNote?: (sessionId: string, stableId: string, posted: FloatingLaunchPosted) => void;
+  /** From the panel: its message was posted, so its note is dropped and nothing is shown. Newer shells only. */
+  settleLaunchNote?: (sessionId: string, stableId: string) => void;
   /** From the panel: the launch gave up on its message, so its note leaves the window. Newer shells only. */
   withdrawLaunchNote?: (sessionId: string, stableId: string) => void;
 }

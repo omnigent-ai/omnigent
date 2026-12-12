@@ -171,7 +171,7 @@ function readyAgent(conversationId: string): string | null {
     useChatStore.getState().queuedMessages,
     false,
     false,
-    holdsInitialDraft(state),
+    holdsInitialDraft(state, conversationId),
   );
   if (queue || state.startupPending || wouldHoldSend(state)) return null;
   return state.boundAgentId;

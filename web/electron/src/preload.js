@@ -408,13 +408,9 @@ contextBridge.exposeInMainWorld("omnigentDesktop", {
      * opens, and to their withdrawals. Returns an unsubscribe function.
      */
     onLaunchNote: launchNoteSubscriber(),
-    /** From the panel: the launch's message was posted, so its note becomes the window's posted send. */
-    settleLaunchNote: (sessionId, stableId, posted) =>
-      ipcRenderer.send("omnigent:floating-composer:launch-note-settle", {
-        sessionId,
-        stableId,
-        posted,
-      }),
+    /** From the panel: its message was posted, so its note is dropped and nothing is shown. */
+    settleLaunchNote: (sessionId, stableId) =>
+      ipcRenderer.send("omnigent:floating-composer:launch-note-settle", { sessionId, stableId }),
     /** From the panel: the launch gave up on its message, so its note leaves the window. */
     withdrawLaunchNote: (sessionId, stableId) =>
       ipcRenderer.send("omnigent:floating-composer:launch-note-withdraw", { sessionId, stableId }),

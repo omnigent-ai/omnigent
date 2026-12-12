@@ -1487,7 +1487,7 @@ function SideChatComposer({
         readAlwaysSteer() && !queue,
         // A codex /side command posts now even mid-turn, as the full-screen composer does.
         gridCell && usesNativeSideChatFork(harness) && isSideChatCommand(message.trim()),
-        holdsInitialDraft(child),
+        holdsInitialDraft(child, childId),
       )
     ) {
       clearComposer(composerKey);

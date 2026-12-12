@@ -1030,9 +1030,8 @@ describe("ChatPage warm switch", () => {
     const mutations: MutationRecord[] = [];
     const observer = new MutationObserver((records) => mutations.push(...records));
     observer.observe(document.body, { childList: true, subtree: true });
-    // The note arrives before the route; the window shows it, then routes, in one task.
+    // The note arrives before the route, so the window holds it.
     act(() => receiveLaunchNote({ kind: "show", note: launchNote }));
-    // The shell's open shows the note and routes in one task, before React renders either.
     act(() => {
       showHeldLaunchNote("/c/conv_c");
       window.history.pushState({}, "", "/c/conv_c");
@@ -1047,27 +1046,81 @@ describe("ChatPage warm switch", () => {
     expect(commitLog.at(-1)).toMatchObject({ urlConvId: "conv_c", activeConversationId: "conv_c" });
     expect(screen.getByText("Fix the build")).toBeInTheDocument();
     expect(screen.getByTestId("working-indicator")).toBeInTheDocument();
+    // Only the note is showing, so there is nothing to stop yet.
+    expect(screen.queryByRole("button", { name: "Interrupt" })).toBeNull();
     expect(send).not.toHaveBeenCalled();
+  });
 
-    // The panel's post went through, then the server's copy of the message lands: one bubble remains.
+  it("keeps one bubble while the server holds the panel's message, and shows the note again once it's gone", async () => {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    initChatStore(qc);
+    seedLiveEntry("conv_a", "alpha transcript");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() => new Promise<Response>(() => {})),
+    );
+    useChatStore.setState({ send: vi.fn().mockResolvedValue(undefined) });
+    renderPage(qc, { deferNavigation: true });
+    await screen.findByText("alpha transcript");
+    act(() => receiveLaunchNote({ kind: "show", note: launchNote }));
+    act(() => {
+      showHeldLaunchNote("/c/conv_c");
+      window.history.pushState({}, "", "/c/conv_c");
+      fireEvent.click(screen.getByRole("link", { name: "finish gamma navigation" }));
+    });
+    const entry = conversationRegistry.peek("conv_c")!;
+
+    // A snapshot replays the panel's message as the server's pending input: that copy shows.
     act(() =>
-      receiveLaunchNote({
-        kind: "settle",
-        sessionId: "conv_c",
-        stableId: launchNote.stableId,
-        posted: { content: [{ type: "input_text", text: "Fix the build" }] },
+      entry.setState({
+        loadingConversation: false,
+        boundAgentId: "agent_example",
+        pendingUserMessages: [
+          {
+            tempId: "pending_c",
+            content: [{ type: "input_text", text: "Fix the build" }],
+            replayed: true,
+          },
+        ],
       }),
     );
+    expect(screen.getAllByText("Fix the build")).toHaveLength(1);
+
+    // A later snapshot no longer holds it: the note shows again, still one bubble.
+    act(() => entry.setState({ pendingUserMessages: [] }));
+    expect(screen.getAllByText("Fix the build")).toHaveLength(1);
+    expect(screen.getByTestId("working-indicator")).toBeInTheDocument();
+  });
+
+  it("drops the note once the transcript holds a user message, leaving that message alone", async () => {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    initChatStore(qc);
+    seedLiveEntry("conv_a", "alpha transcript");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() => new Promise<Response>(() => {})),
+    );
+    useChatStore.setState({ send: vi.fn().mockResolvedValue(undefined) });
+    renderPage(qc, { deferNavigation: true });
+    await screen.findByText("alpha transcript");
+    act(() => receiveLaunchNote({ kind: "show", note: launchNote }));
+    act(() => {
+      showHeldLaunchNote("/c/conv_c");
+      window.history.pushState({}, "", "/c/conv_c");
+      fireEvent.click(screen.getByRole("link", { name: "finish gamma navigation" }));
+    });
     act(() =>
       conversationRegistry
         .peek("conv_c")!
         .setState({ loadingConversation: false, boundAgentId: "agent_example" }),
     );
+
+    // The session's first user message lands in the transcript, from anywhere (here, a TUI).
     act(() => {
       handleSessionEvent(
         {
           type: "session_input_consumed",
-          itemId: launchNote.stableId,
+          itemId: "item_tui",
           itemType: "message",
           clearedPendingId: null,
           data: { role: "user", content: [{ type: "input_text", text: "Fix the build" }] },
@@ -1075,8 +1128,38 @@ describe("ChatPage warm switch", () => {
         "conv_c",
       );
     });
+
     expect(screen.getAllByText("Fix the build")).toHaveLength(1);
-    expect(send).not.toHaveBeenCalled();
+    expect(conversationRegistry.peek("conv_c")!.getState().pendingUserMessages).toEqual([]);
+  });
+
+  it("withdraws the note when the panel gives up on its message", () => {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    initChatStore(qc);
+    seedLiveEntry("conv_a", "alpha transcript");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() => new Promise<Response>(() => {})),
+    );
+    renderPage(qc, { deferNavigation: true });
+    act(() => receiveLaunchNote({ kind: "show", note: launchNote }));
+    act(() => {
+      showHeldLaunchNote("/c/conv_c");
+      window.history.pushState({}, "", "/c/conv_c");
+      fireEvent.click(screen.getByRole("link", { name: "finish gamma navigation" }));
+    });
+    expect(screen.getByText("Fix the build")).toBeInTheDocument();
+
+    act(() =>
+      receiveLaunchNote({
+        kind: "withdraw",
+        sessionId: "conv_c",
+        stableId: launchNote.stableId,
+      }),
+    );
+
+    expect(screen.queryByText("Fix the build")).toBeNull();
+    expect(screen.queryByTestId("working-indicator")).toBeNull();
   });
 
   it("shows a launch's note over a route the window already committed, and yields the placeholder", async () => {

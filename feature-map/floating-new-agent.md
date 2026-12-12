@@ -33,8 +33,9 @@ off by default.
   sandbox. The session opens in an Omnigent window of the same
   server, which comes forward, and the panel hides. The panel posts the first
   message itself, and the main window shows it as a note in the session's chat,
-  so the bubble and Working stay on screen while the agent starts. The
-  note leaves once the message is in the chat, or when the panel gives up on it.
+  so the bubble and Working stay on screen while the agent starts. The note
+  shows with Working, and no Stop, until the message is in the chat or on the server;
+  it leaves once the message is in the chat, or when the panel gives up on it.
   A skill launch has no note. A successful launch clears the panel for the next
   prompt.
 - `launch-failure`: when the first message can't be delivered (the server never

@@ -5861,12 +5861,14 @@ function registerIpc() {
       // A launched session or a linked page comes forward, over the app the user was in.
       if (target) {
         // The note goes first on the same channel, so it is in place when the route opens.
-        if (note !== null) floatingLaunchNotes.deliver(target.webContents, note, serverUrl);
+        if (note !== null)
+          floatingLaunchNotes.deliver(target.webContents, note, serverUrl, event.sender);
         sendOpenPath(target, openPath);
         focusAndRestore(target);
       } else {
         const win = createWindow(undefined, { serverUrl, path: openPath });
-        if (note !== null) floatingLaunchNotes.deliver(win.webContents, note, serverUrl);
+        if (note !== null)
+          floatingLaunchNotes.deliver(win.webContents, note, serverUrl, event.sender);
       }
       // focusAndRestore already brought the app forward on macOS.
       if (!target || process.platform !== "darwin") app.focus({ steal: true });
@@ -5898,20 +5900,14 @@ function registerIpc() {
     }
   });
 
-  // From the panel: its launch's message was posted, so its note becomes the window's posted send.
+  // From the panel: its message was posted, so the copy takes the note's place and nothing is sent.
   ipcMain.on("omnigent:floating-composer:launch-note-settle", (event, settlement) => {
     const panel = BrowserWindow.fromWebContents(event.sender);
     if (!isPinnedOriginSender(event) || !floatingComposerController?.isPanel(panel)) return;
-    const { sessionId, stableId, posted } = settlement ?? {};
-    if (typeof sessionId !== "string" || typeof stableId !== "string") return;
-    // Posted content the window can't take is a withdraw: its note leaves, and the copy shows.
-    const content = Array.isArray(posted?.content) ? posted.content : null;
-    const pendingId = typeof posted?.pendingId === "string" ? posted.pendingId : undefined;
-    floatingLaunchNotes.settle(
-      sessionId,
-      stableId,
-      content === null ? null : { content, pendingId },
-    );
+    const { sessionId, stableId } = settlement ?? {};
+    if (typeof sessionId === "string" && typeof stableId === "string") {
+      floatingLaunchNotes.settle(sessionId, stableId);
+    }
   });
 
   // Dock/taskbar badge. Each window's SPA reports ITS unread count; the

@@ -47,14 +47,13 @@ import {
   releaseConversation,
   retryConversationLoad,
   SESSION_READ_TIMEOUT_MS,
-  settleLaunchNote,
-  showLaunchNote,
-  withdrawLaunchNote,
   useChatStore,
   type PendingUserMessage,
   type QueuedMessage,
 } from "./chatStore";
 import { conversationRegistry } from "./conversationRegistry";
+import { receiveLaunchNote } from "@/shell/floatingComposer/floatingLaunch";
+import { hasCommittedUserMessage, launchNoteFor, shownLaunchNote } from "./launchNotes";
 import { setStreamSlotManagerForTest } from "./streamSlots";
 import { uploadProgressKey, useUploadProgressStore } from "./uploadProgress";
 
@@ -71,6 +70,7 @@ import {
   pushableStream,
   readConversationRows,
   seedConversationsCache,
+  seedPendingInputs,
   seedSession,
   sse,
   tick,
@@ -2857,192 +2857,137 @@ describe("chatStore — navigate-first first send (B1/B2 regressions)", () => {
 describe("chatStore — a floating-panel launch's note", () => {
   const ID_A = "a".repeat(32);
   const ID_B = "b".repeat(32);
-  const bubbleTexts = () =>
-    useChatStore
-      .getState()
-      .pendingUserMessages.map((p) => p.content.map((b) => ("text" in b ? b.text : "")).join(""));
-  const note = (stableId: string) => ({ stableId, text: "Fix the build", files: [] });
-
-  it("keeps its bubble and Working through a snapshot that doesn't hold the message yet", async () => {
-    seedSession("conv_note");
-    const releaseSnapshot = holdNextSessionSnapshot("conv_note");
-    showLaunchNote("conv_note", note(ID_A));
-    expect(bubbleTexts()).toEqual(["Fix the build"]);
-    expect(holdsInitialDraft(useChatStore.getState())).toBe(true);
-
-    releaseSnapshot();
-    await vi.waitFor(() => expect(useChatStore.getState().loadingConversation).toBe(false));
-    expect(bubbleTexts()).toEqual(["Fix the build"]);
-    expect(holdsInitialDraft(useChatStore.getState())).toBe(true);
+  const note = (sessionId: string, stableId: string) => ({
+    sessionId,
+    stableId,
+    text: "Fix the build",
+    files: [],
   });
-
-  /** Seeds a Claude-native session, whose transcript names items its own way. */
-  const seedNativeSession = (id: string) => {
-    seedSession(id);
-    fetchMock.mockImplementation((input, init) =>
-      String(input).split("?")[0] === `/v1/sessions/${id}` && (init?.method ?? "GET") === "GET"
-        ? mockResponse({
-            id,
-            agent_id: "agent_xyz",
-            status: "idle",
-            created_at: 0,
-            harness: "claude-native",
-            labels: { "omnigent.wrapper": "claude-native-ui" },
-          })
-        : defaultFetchHandler(input, init),
-    );
-  };
-  /** The bodies of the messages posted to a session, in order. */
   const postedBodies = (id: string) =>
     fetchMock.mock.calls
       .filter(([u, init]) => String(u) === `/v1/sessions/${id}/events` && init?.method === "POST")
       .map(([, init]) => String((init as RequestInit).body));
+  const routeTo = (id: string) => {
+    window.history.replaceState({}, "", `/c/${id}`);
+    onTestFinished(() => window.history.replaceState({}, "", "/"));
+  };
 
-  const launchCopyCases = [
-    {
-      case: "a web session, whose copy carries the stable id",
-      copyFirst: true,
-      native: false,
-      files: [],
-      text: "Fix the build",
-      posted: { content: [{ type: "input_text" as const, text: "Fix the build" }] },
-      copy: { itemId: ID_A, clearedPendingId: null, text: "Fix the build" },
-    },
-    {
-      case: "a Claude-native session, whose copy has its own item id and an attachment prefix",
-      copyFirst: true,
-      native: true,
-      files: [new File(["notes"], "notes.txt", { type: "text/plain" })],
-      text: "Fix the build",
-      posted: {
+  it("shows a snapshot's copy of the panel's message once, beside no note", async () => {
+    window.history.replaceState({}, "", "/c/conv_snap");
+    onTestFinished(() => window.history.replaceState({}, "", "/"));
+    seedSession("conv_snap", []);
+    // The server holds the panel's message as a pending input, with its attachment's file id.
+    seedPendingInputs("conv_snap", [
+      {
+        pending_id: "pending_snap",
         content: [
-          { type: "input_file" as const, file_id: "file_1", filename: "notes.txt" },
-          { type: "input_text" as const, text: "Fix the build" },
+          { type: "input_file", file_id: "file_1", filename: "notes.txt" },
+          { type: "input_text", text: "Fix the build" },
         ],
-        pendingId: "pending_native",
       },
-      copy: {
-        itemId: "native_item",
-        clearedPendingId: "pending_native",
-        text: "[Attached: notes.txt]\nFix the build",
+    ]);
+    receiveLaunchNote({
+      kind: "show",
+      note: {
+        sessionId: "conv_snap",
+        stableId: "d".repeat(32),
+        text: "Fix the build",
+        files: [{ name: "notes.txt", type: "text/plain", bytes: new Uint8Array([1]) }],
       },
-    },
-    {
-      case: "a Claude-native attachment alone",
-      native: true,
-      files: [new File(["notes"], "notes.txt", { type: "text/plain" })],
-      text: "",
-      posted: {
-        content: [{ type: "input_file" as const, file_id: "file_1", filename: "notes.txt" }],
-        pendingId: "pending_files",
-      },
-      copy: {
-        itemId: "native_files",
-        clearedPendingId: "pending_files",
-        text: "[Attached: notes.txt]",
-      },
-    },
-  ];
+    });
 
-  it.each(launchCopyCases)(
-    "settles the panel's message into the window's own posted bubble, then one copy replaces it ($case)",
-    async ({ native, files, text, posted, copy }) => {
-      if (native) seedNativeSession("conv_copy");
-      else seedSession("conv_copy");
-      showLaunchNote("conv_copy", { stableId: ID_A, text, files });
-      await vi.waitFor(() => expect(useChatStore.getState().loadingConversation).toBe(false));
-      expect(useChatStore.getState().isNativeTerminalSession).toBe(native);
-
-      // A prompt typed while the panel's message is held queues behind it.
-      void useChatStore.getState().send("Next prompt", "agent_xyz");
-      expect(useChatStore.getState().queuedMessages.map((m) => m.text)).toEqual(["Next prompt"]);
-
-      // The panel's post went through: the bubble is now the window's own posted send.
-      settleLaunchNote("conv_copy", ID_A, posted);
-      expect(holdsInitialDraft(useChatStore.getState())).toBe(false);
-      expect(useChatStore.getState().pendingUserMessages).toHaveLength(1);
-
-      handleSessionEvent(
-        {
-          type: "session_input_consumed",
-          itemId: copy.itemId,
-          itemType: "message",
-          clearedPendingId: copy.clearedPendingId,
-          data: { role: "user", content: [{ type: "input_text", text: copy.text }] },
-        },
-        "conv_copy",
-      );
-
-      expect(useChatStore.getState().pendingUserMessages).toEqual([]);
-      const committed = useChatStore.getState().blocks.filter((b) => b.type === "user_message");
-      expect(committed.map((b) => b.ctx.itemId)).toEqual([copy.itemId]);
-
-      // The turn ends, and the prompt that waited behind the held message goes out.
-      handleSessionEvent(
-        { type: "session_status", conversationId: "conv_copy", status: "idle" },
-        "conv_copy",
-      );
-      useChatStore.getState().maybeFlushQueuedHead();
-      await vi.waitFor(() =>
-        expect(postedBodies("conv_copy").some((body) => body.includes("Next prompt"))).toBe(true),
-      );
-    },
-  );
-
-  it.each(launchCopyCases.filter((c) => c.copyFirst))(
-    "takes a copy that lands before the panel's settle into the one bubble; the settle is then a no-op ($case)",
-    ({ native, files, text, posted, copy }) => {
-      if (native) seedNativeSession("conv_early");
-      else seedSession("conv_early");
-      showLaunchNote("conv_early", { stableId: ID_A, text, files });
-
-      // The server's copy reaches the window while the panel's reply is still on its way.
-      handleSessionEvent(
-        {
-          type: "session_input_consumed",
-          itemId: copy.itemId,
-          itemType: "message",
-          clearedPendingId: copy.clearedPendingId,
-          data: { role: "user", content: [{ type: "input_text", text: copy.text }] },
-        },
-        "conv_early",
-      );
-
-      expect(useChatStore.getState().pendingUserMessages).toEqual([]);
-      expect(holdsInitialDraft(useChatStore.getState())).toBe(false);
-      const committed = useChatStore.getState().blocks.filter((b) => b.type === "user_message");
-      expect(committed.map((b) => b.ctx.itemId)).toEqual([copy.itemId]);
-
-      // The panel's settle lands after the copy: it finds no bubble and changes nothing.
-      settleLaunchNote("conv_early", ID_A, posted);
-      expect(useChatStore.getState().pendingUserMessages).toEqual([]);
-      expect(holdsInitialDraft(useChatStore.getState())).toBe(false);
-      expect(useChatStore.getState().status).toBe("idle");
-      const after = useChatStore.getState().blocks.filter((b) => b.type === "user_message");
-      expect(after.map((b) => b.ctx.itemId)).toEqual([copy.itemId]);
-    },
-  );
-
-  it("drops a held note on Stop, without restoring its message as a draft", () => {
-    seedSession("conv_stop_note");
-    showLaunchNote("conv_stop_note", note(ID_B));
-
-    useChatStore.getState().stop();
-
-    expect(bubbleTexts()).toEqual([]);
-    expect(useChatStore.getState().failedSendDraft).toBeNull();
-    expect(holdsInitialDraft(useChatStore.getState())).toBe(false);
+    await vi.waitFor(() => expect(useChatStore.getState().loadingConversation).toBe(false));
+    // One bubble for the message: the server's pending copy, not a second beside it.
+    expect(useChatStore.getState().pendingUserMessages).toHaveLength(1);
+    expect(useChatStore.getState().blocks.filter((b) => b.type === "user_message")).toHaveLength(0);
   });
 
-  it("leaves with the panel's withdrawal, and no committed copy stands in for it", () => {
+  it("keeps its note through a snapshot that doesn't hold the message yet", async () => {
+    seedSession("conv_note");
+    routeTo("conv_note");
+    const releaseSnapshot = holdNextSessionSnapshot("conv_note");
+    receiveLaunchNote({ kind: "show", note: note("conv_note", ID_A) });
+    expect(launchNoteFor("conv_note")).toMatchObject({ stableId: ID_A });
+
+    releaseSnapshot();
+    await vi.waitFor(() => expect(useChatStore.getState().loadingConversation).toBe(false));
+    expect(launchNoteFor("conv_note")).toMatchObject({ stableId: ID_A });
+  });
+
+  it("leaves with the panel's withdrawal", () => {
     seedSession("conv_withdrawn");
-    showLaunchNote("conv_withdrawn", note(ID_B));
-    expect(bubbleTexts()).toEqual(["Fix the build"]);
+    routeTo("conv_withdrawn");
+    receiveLaunchNote({ kind: "show", note: note("conv_withdrawn", ID_B) });
+    expect(launchNoteFor("conv_withdrawn")).toBeDefined();
 
-    withdrawLaunchNote("conv_withdrawn", ID_B);
+    receiveLaunchNote({ kind: "withdraw", sessionId: "conv_withdrawn", stableId: ID_B });
 
-    expect(bubbleTexts()).toEqual([]);
-    expect(holdsInitialDraft(useChatStore.getState())).toBe(false);
+    expect(launchNoteFor("conv_withdrawn")).toBeUndefined();
+    expect(holdsInitialDraft(useChatStore.getState(), "conv_withdrawn")).toBe(false);
+  });
+
+  it("ends with an unrelated committed message, which stands alone", async () => {
+    seedSession("conv_tui");
+    routeTo("conv_tui");
+    receiveLaunchNote({ kind: "show", note: note("conv_tui", ID_A) });
+    await vi.waitFor(() => expect(useChatStore.getState().loadingConversation).toBe(false));
+
+    handleSessionEvent(
+      {
+        type: "session_input_consumed",
+        itemId: "item_tui",
+        itemType: "message",
+        clearedPendingId: null,
+        data: { role: "user", content: [{ type: "input_text", text: "typed in the terminal" }] },
+      },
+      "conv_tui",
+    );
+
+    const state = useChatStore.getState();
+    expect(
+      shownLaunchNote(launchNoteFor("conv_tui"), {
+        hasCommitted: hasCommittedUserMessage(state.blocks),
+        pendingCount: state.pendingUserMessages.length,
+      }),
+    ).toBeNull();
+    expect(holdsInitialDraft(state, "conv_tui")).toBe(false);
+    expect(state.pendingUserMessages).toEqual([]);
+    expect(state.blocks.filter((b) => b.type === "user_message").map((b) => b.ctx.itemId)).toEqual([
+      "item_tui",
+    ]);
+  });
+
+  it("queues a composer send behind the note, and sends it only once the note's copy is in", async () => {
+    seedSession("conv_hold");
+    routeTo("conv_hold");
+    receiveLaunchNote({ kind: "show", note: note("conv_hold", ID_A) });
+    await vi.waitFor(() => expect(useChatStore.getState().loadingConversation).toBe(false));
+
+    void useChatStore.getState().send("Next prompt", "agent_xyz");
+    expect(useChatStore.getState().queuedMessages.map((m) => m.text)).toEqual(["Next prompt"]);
+
+    // The turn-ready idle comes before the copy: the queue still waits behind the note.
+    handleSessionEvent(
+      { type: "session_status", conversationId: "conv_hold", status: "idle" },
+      "conv_hold",
+    );
+    useChatStore.getState().maybeFlushQueuedHead();
+    expect(postedBodies("conv_hold")).toEqual([]);
+
+    handleSessionEvent(
+      {
+        type: "session_input_consumed",
+        itemId: ID_A,
+        itemType: "message",
+        clearedPendingId: null,
+        data: { role: "user", content: [{ type: "input_text", text: "Fix the build" }] },
+      },
+      "conv_hold",
+    );
+    useChatStore.getState().maybeFlushQueuedHead();
+    await vi.waitFor(() =>
+      expect(postedBodies("conv_hold").some((body) => body.includes("Next prompt"))).toBe(true),
+    );
   });
 });
 

@@ -1556,7 +1556,7 @@ function AppShellImpl() {
             chat.queuedMessages,
             readAlwaysSteer(),
             false,
-            holdsInitialDraft(chat),
+            holdsInitialDraft(chat, chat.conversationId),
           )
         ) {
           chat.enqueueMessage(text, files);

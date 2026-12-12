@@ -258,13 +258,8 @@ describe("launchFromPanel", () => {
       );
       expect(outcome).toEqual(delivered);
       expect(bridge.withdrawLaunchNote).not.toHaveBeenCalled();
-      expect(bridge.settleLaunchNote).toHaveBeenCalledWith("conv_1", shownNote().stableId, {
-        content: [
-          { type: "input_file", file_id: "file_1", filename: "notes.txt" },
-          { type: "input_text", text: "Fix the build" },
-        ],
-        pendingId: undefined,
-      });
+      // The post went through: the note is cleaned up, and nothing is shown or sent for it.
+      expect(bridge.settleLaunchNote).toHaveBeenCalledWith("conv_1", shownNote().stableId);
     });
 
     it("hands the note the attachment's bytes, as they were read", async () => {
@@ -283,9 +278,26 @@ describe("launchFromPanel", () => {
       vi.spyOn(broken, "arrayBuffer").mockRejectedValue(new Error("unreadable"));
 
       expect(await launchFromPanel(request({ files: [broken] }))).toEqual(delivered);
+      expect(warn).toHaveBeenCalledWith(
+        "[floatingComposer] couldn't prepare a launch's note:",
+        expect.any(Error),
+      );
       expect(bridge.openInMainWindow).toHaveBeenCalledWith("/c/conv_1", null, null);
       expect(postEvent).toHaveBeenCalledTimes(1);
       warn.mockRestore();
+    });
+
+    it("builds no note, and reads no attachment, on a shell that can't settle one", async () => {
+      bridgeOf.mockReturnValue({
+        openInMainWindow: vi.fn().mockResolvedValue({ ok: true }),
+        withdrawLaunchNote: vi.fn(),
+      });
+      const file = new File(["x"], "notes.txt", { type: "text/plain" });
+      const arrayBuffer = vi.spyOn(file, "arrayBuffer");
+
+      expect(await launchFromPanel(request({ files: [file] }))).toEqual(delivered);
+      expect(arrayBuffer).not.toHaveBeenCalled();
+      expect(postEvent).toHaveBeenCalledTimes(1);
     });
 
     it("withdraws its note when the server refuses the post", async () => {

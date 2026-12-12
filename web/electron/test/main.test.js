@@ -4620,7 +4620,7 @@ describe("floating panel wiring", () => {
     assert.equal(panel.destroyed, true);
   });
 
-  // Opens from the panel with a route, the unused message slot, and the launch's note.
+  // The second slot stays so an older shell never sees a message to offer.
   const openFromPanel = async (h, routePath, launchMessage, launchNote) => ({
     ...(await h.ipc.get("omnigent:floating-composer:open-in-main-window")(
       fromPanel(h),
@@ -4839,6 +4839,27 @@ describe("floating panel wiring", () => {
     });
   });
 
+  for (const goneEvent of ["destroyed", "render-process-gone"]) {
+    it(`withdraws the notes a panel delivered when the panel goes away (${goneEvent})`, async (t) => {
+      const h = loadNavigationHarness({ platform: "darwin" });
+      t.after(h.cleanup);
+      h.api.registerIpc();
+      openPanel(h);
+      const main = addMain(h);
+      subscribeMain(h, main);
+      await openFromPanel(h, "/c/abc", null, launchNote());
+
+      // The panel's page crashed or was replaced before it could settle its note.
+      h.webContents.emit(goneEvent);
+
+      assert.deepEqual(notesTo(main).at(-1), {
+        kind: "withdraw",
+        sessionId: "abc",
+        stableId: STABLE_ID,
+      });
+    });
+  }
+
   it("drops a queued note that is withdrawn before its page subscribes", async (t) => {
     t.mock.timers.enable({ apis: ["setTimeout"] });
     const h = loadNavigationHarness({ platform: "darwin" });
@@ -4871,7 +4892,7 @@ describe("floating panel wiring", () => {
     assert.deepEqual(main.sent, [["omnigent:open-path", "/c/abc"]]);
   });
 
-  it("forwards a settlement to the window holding the note, with the posted content", async (t) => {
+  it("settles a shown note without sending its window anything", async (t) => {
     const h = loadNavigationHarness({ platform: "darwin" });
     t.after(h.cleanup);
     h.api.registerIpc();
@@ -4883,16 +4904,33 @@ describe("floating panel wiring", () => {
     h.ipc.get("omnigent:floating-composer:launch-note-settle")(fromPanel(h), {
       sessionId: "abc",
       stableId: STABLE_ID,
-      posted,
     });
-
-    // What the window receives, as the wire carries it.
-    assert.deepEqual(JSON.parse(JSON.stringify(notesTo(main).at(-1))), {
-      kind: "settle",
+    // The settled note is gone: a later withdraw has nothing left to reach.
+    h.ipc.get("omnigent:floating-composer:launch-note-withdraw")(fromPanel(h), {
       sessionId: "abc",
       stableId: STABLE_ID,
-      posted,
     });
+
+    assert.deepEqual(notesTo(main), [{ kind: "show", note: launchNote() }]);
+  });
+
+  it("takes a shown note back from a document that has been replaced, so a later withdraw reaches none", async (t) => {
+    const h = loadNavigationHarness({ platform: "darwin" });
+    t.after(h.cleanup);
+    h.api.registerIpc();
+    openPanel(h);
+    const main = addMain(h);
+    const event = subscribeMain(h, main);
+    await openFromPanel(h, "/c/abc", null, launchNote());
+
+    // The window's document is replaced: its page unsubscribes and the note goes with it.
+    h.ipc.get("omnigent:floating-composer:launch-notes")(event, false);
+    h.ipc.get("omnigent:floating-composer:launch-note-withdraw")(fromPanel(h), {
+      sessionId: "abc",
+      stableId: STABLE_ID,
+    });
+
+    assert.deepEqual(notesTo(main), [{ kind: "show", note: launchNote() }]);
   });
 
   it("drops a queued note whose window has moved to another server before its page subscribes", async (t) => {

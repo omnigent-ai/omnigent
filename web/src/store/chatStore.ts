@@ -125,6 +125,7 @@ import {
 } from "@/lib/rateLimitedRetry";
 import { isRetryableRequestError, queryRetryDelay } from "@/lib/queryRetry";
 import { conversationRegistry, type ConversationEntry } from "./conversationRegistry";
+import { hasCommittedUserMessage, launchNoteFor, type LaunchNote } from "./launchNotes";
 import {
   createInitialConversationState,
   hasUnsentWorkToCarry,
@@ -534,14 +535,6 @@ export function beginLocalConversation(
   return { tempConvId, pendingMsgTempId, createToken };
 }
 
-/**
- * Whether a bubble is an unsent first message this window holds back. A launch note isn't one: the
- * panel posts its message, so the copy of that message may take the bubble at any time.
- */
-function isUnsentDraft(bubble: PendingUserMessage | undefined): boolean {
-  return bubble?.initialDraft !== undefined && !bubble.sentByPanel;
-}
-
 /** A first message's optimistic bubble, held on screen until the message is sent. */
 function initialDraftBubble(
   tempId: string,
@@ -572,12 +565,21 @@ function initialDraftBubble(
 /** Whether a temporary conversation still owns its unsent first message. */
 export function hasPendingLocalMessage(tempConvId: string): boolean {
   const state = conversationRegistry.peek(tempConvId)?.getState();
-  return state !== undefined && holdsInitialDraft(state);
+  return state !== undefined && holdsInitialDraft(state, tempConvId);
 }
 
-/** Whether a first message is still held for startup; nothing queued may overtake it. */
-export function holdsInitialDraft(state: Pick<ConversationState, "pendingUserMessages">): boolean {
-  return state.pendingUserMessages.some((message) => message.initialDraft !== undefined);
+/**
+ * Whether a first message is still held for startup, so nothing queued may overtake it: an unsent
+ * draft, or the session's launch note until its message is in the transcript.
+ */
+export function holdsInitialDraft(
+  state: Pick<ConversationState, "pendingUserMessages" | "blocks">,
+  conversationId: string | null | undefined,
+): boolean {
+  return (
+    state.pendingUserMessages.some((message) => message.initialDraft !== undefined) ||
+    (launchNoteFor(conversationId) !== undefined && !hasCommittedUserMessage(state.blocks))
+  );
 }
 
 /** Keep a conversation's queued messages from sending until the user retries each one. */
@@ -727,8 +729,6 @@ export interface PendingUserMessage {
   origin?: string;
   /** Client submission identity, available before the POST response. */
   stableId?: string;
-  /** A floating launch's note: the panel posts this message, and this window holds the bubble until it reports the post. */
-  sentByPanel?: boolean;
   content: MessageContentBlock[];
   /** Unsent draft awaiting session/model readiness, including unuploaded files. */
   initialDraft?: { text: string; files: File[] };
@@ -2642,104 +2642,9 @@ export function returnPendingInitialPrompt(
   ]);
 }
 
-/**
- * The state a bubble takes just before its POST: its content becomes the server's blocks, and a held
- * first message hands over to the runner, so the send latch takes over the hold. A send and a
- * floating launch's note settle a bubble through this same step.
- */
-function beginBubblePost(
-  sessionId: string,
-  tempId: string,
-  post: { content: PendingUserMessage["content"] | null; heldFirst: boolean },
-): void {
-  const content = post.content;
-  if (content !== null) {
-    setterFor(sessionId)((s) => ({
-      pendingUserMessages: s.pendingUserMessages.map((p) =>
-        p.tempId === tempId ? { ...p, content } : p,
-      ),
-    }));
-  }
-  if (post.heldFirst) {
-    // From this point Interrupt belongs to the runner, not the local draft.
-    setterFor(sessionId)((s) => ({
-      pendingUserMessages: s.pendingUserMessages.map((p) =>
-        p.tempId === tempId ? { ...p, initialDraft: undefined } : p,
-      ),
-      status: "streaming",
-      sendLatchedAt: Date.now(),
-      sendLatchSeenRunning: null,
-    }));
-  }
-}
-
-/**
- * The state a bubble takes once its POST is accepted: the server can now account for the message,
- * and its consumed event ends the bubble. A command whose receipt beat the reply is already in the
- * transcript, so its bubble goes at once.
- */
-function acceptBubblePost(sessionId: string, tempId: string, pendingId: string | undefined): void {
-  setterFor(sessionId)((s) => ({
-    pendingUserMessages:
-      pendingId && s.settledCommandIds.includes(pendingId)
-        ? s.pendingUserMessages.filter((p) => p.tempId !== tempId)
-        : s.pendingUserMessages.map((p) =>
-            p.tempId === tempId ? { ...p, posted: true, ...(pendingId ? { pendingId } : {}) } : p,
-          ),
-    settledShellInputs: s.settledShellInputs.map((entry) =>
-      entry.tempId === tempId && pendingId ? { ...entry, pendingId } : entry,
-    ),
-  }));
-}
-
-/**
- * The floating panel posted a launch note's message: its bubble becomes the window's own posted
- * send, so the consumed event that ends a send ends it too.
- */
-export function settleLaunchNote(
-  sessionId: string,
-  stableId: string,
-  posted: { content: PendingUserMessage["content"]; pendingId?: string },
-): void {
-  const bubble = setterForState(sessionId)?.pendingUserMessages.find(
-    (p) => p.sentByPanel && p.stableId === stableId,
-  );
-  if (bubble === undefined) return;
-  beginBubblePost(sessionId, bubble.tempId, {
-    content: posted.content,
-    heldFirst: bubble.initialDraft !== undefined,
-  });
-  acceptBubblePost(sessionId, bubble.tempId, posted.pendingId);
-}
-
-/**
- * Show a floating-panel launch's message on its session while the panel posts it. The bubble holds
- * Working until the message's committed copy lands, or the panel withdraws it. Nothing here sends it.
- */
-export function showLaunchNote(
-  sessionId: string,
-  note: { stableId: string; text: string; files: File[] },
-): void {
-  void useChatStore.getState().switchTo(sessionId);
-  setterFor(sessionId)((s) => ({
-    pendingUserMessages: [
-      ...s.pendingUserMessages.filter((p) => !(p.sentByPanel && p.stableId === note.stableId)),
-      {
-        ...initialDraftBubble(`note_${note.stableId}`, note.text, note.files),
-        stableId: note.stableId,
-        sentByPanel: true,
-      },
-    ],
-  }));
-}
-
-/** Takes a launch note's bubble back, once the panel gives up on its message. */
-export function withdrawLaunchNote(sessionId: string, stableId: string): void {
-  setterFor(sessionId)((s) => ({
-    pendingUserMessages: s.pendingUserMessages.filter(
-      (p) => !(p.sentByPanel && p.stableId === stableId),
-    ),
-  }));
+/** A launch note's bubble, built from the note each time it renders; the store never holds it. */
+export function launchNoteBubble(note: LaunchNote): PendingUserMessage {
+  return initialDraftBubble(`note_${note.stableId}`, note.text, note.files);
 }
 
 const HARNESS_CATALOG_QUERY = {
@@ -2980,7 +2885,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     if (target.command === "compact" && rejectBusyCompact(target.conversationId)) return;
     // Nothing can be steered past a first message still held for startup; it stays queued.
     const targetState = setterForState(target.conversationId);
-    if (targetState !== null && holdsInitialDraft(targetState)) return;
+    if (targetState !== null && holdsInitialDraft(targetState, target.conversationId)) return;
     // Remove BEFORE the POST so a concurrent flush can't also send it.
     setActive({ queuedMessages: s.queuedMessages.filter((m) => m.queueId !== queueId) });
     void s.send(target.text, agentId, target.files, queuedSendOptions(target));
@@ -2993,7 +2898,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     const own = inRefusalOrder(s.queuedMessages.filter((m) => m.conversationId === conversationId));
     if (own.length === 0 || holdsQueue(own, conversationId)) return;
     const state = setterForState(conversationId);
-    if (state !== null && holdsInitialDraft(state)) return;
+    if (state !== null && holdsInitialDraft(state, conversationId)) return;
     // When the first one will be held for startup, the rest stay queued behind it.
     if (state !== null && wouldHoldSend(state)) {
       s.steerMessage(own[0]!.queueId);
@@ -3074,7 +2979,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       sideChatSettingsPending(s.conversationId) ||
       s.boundAgentId === null ||
       s.sessionStatus === "running" ||
-      holdsInitialDraft(s)
+      holdsInitialDraft(s, targetId ?? s.conversationId)
     ) {
       return;
     }
@@ -3142,7 +3047,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       if (statusById.get(conversationId) !== "idle") continue;
       // The sidebar can still say idle while a compact control starts.
       const local = setterForState(conversationId);
-      if (local !== null && holdsInitialDraft(local)) continue;
+      if (local !== null && holdsInitialDraft(local, conversationId)) continue;
       if (
         local?.sessionHarness === "codex-native" ||
         local?.sessionHarness === "claude-sdk" ||
@@ -3392,7 +3297,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       !compacts &&
       !opts?.reusePendingTempId &&
       targetState !== null &&
-      holdsInitialDraft(targetState)
+      holdsInitialDraft(targetState, pinnedId ?? get().conversationId)
     ) {
       const target = pinnedId ?? get().conversationId;
       if (opts?.onError !== undefined) {
@@ -3692,11 +3597,26 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       // upload can outlive a switch away, and leaving the bubble on
       // `pending:<filename>` ids means the consumed fallback commits those
       // placeholders as if they were real attachments.
-      beginBubblePost(sessionId, tempId, {
-        content: fileBlocks.length > 0 ? serverContent : null,
-        heldFirst: Boolean(initialDraft),
-      });
-      if (initialDraft) initialDispatched = true;
+      if (fileBlocks.length > 0) {
+        setterFor(sessionId)((s) => ({
+          pendingUserMessages: s.pendingUserMessages.map((p) =>
+            p.tempId === tempId ? { ...p, content: serverContent } : p,
+          ),
+        }));
+      }
+
+      if (initialDraft) {
+        // From this point Interrupt belongs to the runner, not the local draft.
+        setterFor(sessionId)((s) => ({
+          pendingUserMessages: s.pendingUserMessages.map((p) =>
+            p.tempId === tempId ? { ...p, initialDraft: undefined } : p,
+          ),
+          status: "streaming",
+          sendLatchedAt: Date.now(),
+          sendLatchSeenRunning: null,
+        }));
+        initialDispatched = true;
+      }
       // The fence: no await since the cancel check above, so Cancel can't race the POST.
       endProgress();
       // Only a message that is going to the server publishes its uploads for reuse.
@@ -3757,7 +3677,26 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         // what releases this conversation's entry for eviction, since the
         // server can now replay it. The bubble keeps rendering until its
         // consumed event pops it.
-        acceptBubblePost(sessionId, tempId, postResult.pendingId);
+        setterFor(sessionId)((s) => ({
+          // A command whose receipt beat this reply is already in the transcript.
+          pendingUserMessages:
+            postResult.pendingId && s.settledCommandIds.includes(postResult.pendingId)
+              ? s.pendingUserMessages.filter((p) => p.tempId !== tempId)
+              : s.pendingUserMessages.map((p) =>
+                  p.tempId === tempId
+                    ? {
+                        ...p,
+                        posted: true,
+                        ...(postResult.pendingId ? { pendingId: postResult.pendingId } : {}),
+                      }
+                    : p,
+                ),
+          settledShellInputs: s.settledShellInputs.map((entry) =>
+            entry.tempId === tempId && postResult.pendingId
+              ? { ...entry, pendingId: postResult.pendingId }
+              : entry,
+          ),
+        }));
       }
       // Note: native-terminal messages return a `pending_id`, but the
       // optimistic bubble deliberately keeps its client temp id as its
@@ -4300,15 +4239,6 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     const state = get();
     const sessionId = state.conversationId;
     if (!sessionId) return;
-    // A held launch note is the panel's to post: Stop clears it, and nothing is restored.
-    if (state.pendingUserMessages.some((p) => p.initialDraft && p.sentByPanel)) {
-      setActive({
-        pendingUserMessages: state.pendingUserMessages.filter(
-          (p) => !(p.initialDraft && p.sentByPanel),
-        ),
-      });
-      return;
-    }
     const initialDraft = state.pendingUserMessages.find((p) => p.initialDraft)?.initialDraft;
     if (initialDraft) {
       const draft = getSessionDraft(sessionId) ?? initialDraft;
@@ -11128,7 +11058,7 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
           ) {
             return {};
           }
-          if (s.pendingUserMessages.length === 0 || isUnsentDraft(s.pendingUserMessages[0]))
+          if (s.pendingUserMessages.length === 0 || s.pendingUserMessages[0]?.initialDraft)
             return {};
           return { pendingUserMessages: s.pendingUserMessages.slice(1) };
         }
@@ -11178,7 +11108,7 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
           ownsNoBubble ||
           unmatchedEnvelope ||
           (eventContent !== null && isSystemUserContent(eventContent)) ||
-          isUnsentDraft(s.pendingUserMessages[0])
+          s.pendingUserMessages[0]?.initialDraft
             ? undefined
             : s.pendingUserMessages[0];
         if (head) {
