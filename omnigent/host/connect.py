@@ -212,6 +212,7 @@ from omnigent.onboarding.harness_login import (
 )
 from omnigent.onboarding.harness_readiness import (
     configured_harness_map,
+    harness_cli_unavailable_reason,
     harness_is_configured,
 )
 from omnigent.onboarding.provider_config import ANTHROPIC_FAMILY, OPENAI_FAMILY
@@ -2336,11 +2337,19 @@ class HostProcess:
                     )
         if not harness_ready:
             setup_hint = await asyncio.to_thread(harness_setup_hint, frame.harness)
+            # Name the CLI state (e.g. binary-missing) only when the CLI is what fails
+            # readiness; None means the refusal has another cause.
+            cli_reason = (
+                await asyncio.to_thread(harness_cli_unavailable_reason, frame.harness)
+                if frame.harness is not None
+                else None
+            )
+            reason = f" ({cli_reason})" if cli_reason else ""
             return self._launch_failed(
                 frame,
                 (
                     f"harness {frame.harness!r} is not configured on host "
-                    f"{self._identity.name!r} — {setup_hint}"
+                    f"{self._identity.name!r}{reason} — {setup_hint}"
                 ),
                 error_code=HARNESS_NOT_CONFIGURED_ERROR_CODE,
             )
