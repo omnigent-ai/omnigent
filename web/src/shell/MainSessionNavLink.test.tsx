@@ -44,6 +44,12 @@ describe("MainSessionNavLink", () => {
     expect(row()).toHaveAttribute("aria-current", "page");
   });
 
+  it("isn't marked on a project page that happens to be named main", () => {
+    setMainSession({ session_id: null });
+    renderAt("/projects/main");
+    expect(row()).not.toHaveAttribute("aria-current");
+  });
+
   it("opens the Main session and marks it while it is open", () => {
     setMainSession({ session_id: "conv_main" });
     renderAt("/c/conv_main");
