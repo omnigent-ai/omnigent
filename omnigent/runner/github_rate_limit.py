@@ -88,25 +88,6 @@ def classify_message(message: str) -> RateLimit | None:
     return None
 
 
-def classify_account_check(stdout: str, host: str) -> RateLimit | None:
-    """The rate limit a ``gh auth status --json hosts`` answer names for *host*'s accounts.
-
-    That command exits zero even when an account's check fails, and says why in the
-    account's ``error``, so the exit code alone can't tell a rate limit from a success.
-    """
-    try:
-        hosts = json.loads(stdout).get("hosts")
-    except (ValueError, AttributeError):
-        return None
-    entries = hosts.get(host) if isinstance(hosts, dict) else None
-    for entry in entries if isinstance(entries, list) else []:
-        error = entry.get("error") if isinstance(entry, dict) else None
-        if entry.get("state") == "error" and isinstance(error, str):
-            if (limit := classify_message(error)) is not None:
-                return limit
-    return None
-
-
 def _retry_in(stderr: str) -> float | None:
     match = _RETRY_IN.search(stderr)
     if match is None:

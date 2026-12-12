@@ -331,13 +331,9 @@ def _answer_rate_limit(
     argv: list[str], invocation_host: str | None, result: tuple[int | None, str, str]
 ) -> ReadRateLimit | None:
     """The rate limit a finished ``gh`` call's own answer names, or ``None``."""
-    host = github_rate_limit.call_host(argv) or invocation_host
-    limit = github_rate_limit.classify(*result)
-    if limit is None and argv[:2] == ["auth", "status"] and host:
-        # ``auth status --json`` exits zero, naming a failed check in the account's error.
-        limit = github_rate_limit.classify_account_check(result[1], host)
-    if limit is None:
+    if (limit := github_rate_limit.classify(*result)) is None:
         return None
+    host = github_rate_limit.call_host(argv) or invocation_host
     _logger.warning("github_resource: GitHub is rate limiting %s (%s)", host, limit.kind)
     return ReadRateLimit(host, limit, time.time())
 
