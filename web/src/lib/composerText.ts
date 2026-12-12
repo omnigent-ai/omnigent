@@ -1,4 +1,5 @@
 import {
+  isComposerTargetLocked,
   isComposerTextarea,
   type ComposerInsertOptions,
   type ComposerPasteEvent,
@@ -24,8 +25,8 @@ export function insertComposerText(
     if (inserted) target.revealCaret();
     return inserted;
   }
+  if (isComposerTargetLocked(target)) return false;
   const textarea = target;
-  if (textarea.readOnly || textarea.disabled) return false;
   // Chromium merges an insert into the typing around it unless the selection moved since.
   if (options?.separateUndo) breakTypingGroup(textarea);
   textarea.setSelectionRange(start, end);

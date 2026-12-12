@@ -4915,6 +4915,7 @@ function ComposerImpl(
       shouldSubmitFromKeyboard,
       shouldPreferSendOverCompletion,
       shouldSteerAllFromKeyboard,
+      takesListIndentKey,
     }: ComposerKeyIntent,
   ) => {
     // Ctrl+B backgrounds Claude Code's running task, as it does in the terminal view.
@@ -4952,7 +4953,8 @@ function ComposerImpl(
     // submission.
     if (slashCompletion.handleKey(e, { shouldPreferSendOverCompletion })) return;
 
-    if (isPermissionModeCycleKey(e) && cyclePermissionMode()) {
+    // In a nested list item Shift+Tab outdents it instead.
+    if (!takesListIndentKey && isPermissionModeCycleKey(e) && cyclePermissionMode()) {
       e.preventDefault();
       return;
     }
