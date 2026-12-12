@@ -159,7 +159,6 @@ def _epoch_name(number: int) -> str:
     return f"e{number:06d}"
 
 
-_GENERATION = re.compile(r"^g([0-9]{1,12})$")
 # How many generations below the committed one a rebuild's retirement deletes by
 # number, instead of listing the index root: the work per retirement is fixed by
 # the window. Generations only step by one, and a retirement that stopped leaves
