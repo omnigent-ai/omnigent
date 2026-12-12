@@ -162,6 +162,24 @@ def test_app_extractor_reports_a_damaged_part_as_a_fallback_error(
         assert list(destination.iterdir()) == []
 
 
+def test_app_extractor_refuses_a_stream_whose_crc_does_not_match(tmp_path: Path) -> None:
+    """Only the full-stream check reads the gzip trailer that tarfile may never reach."""
+    extractor, module = _load_archive_extractor()
+    data = bytearray(_make_spa_archive(tmp_path).read_bytes())
+    data[-8] ^= 0xFF  # The trailer's CRC-32 of the uncompressed data.
+    (tmp_path / "web-ui.tar.gz").unlink()
+    size = len(data) // 2 + 1
+    for index in range(2):
+        part = tmp_path / f"web-ui.tar.gz.part-{index:03d}"
+        part.write_bytes(bytes(data[index * size : (index + 1) * size]))
+    destination = tmp_path / "extracted"
+    destination.mkdir()
+
+    with pytest.raises(ValueError):
+        extractor(module.find_web_ui_archive_parts(tmp_path), destination)
+    assert list(destination.iterdir()) == []
+
+
 def test_app_prefers_archive_parts_over_an_unsplit_archive(tmp_path: Path) -> None:
     _, module = _load_archive_extractor()
     assert module.find_web_ui_archive_parts(tmp_path) == []
