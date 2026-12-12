@@ -143,6 +143,9 @@ vi.mock("@/store/chatStore", () => ({
 // tell its own session apart from everything else the stream pushes.
 const pushMatchers: ((item: SessionListWireItem) => boolean)[] = [];
 let announcePushedSession: ((row: SessionListWireItem | null) => void) | null = null;
+// What the server lists for a create whose request dropped; the lookup's own
+// retries and window are covered in useConversations.test.ts.
+let droppedCreateLookup: typeof UseConversationsModule.findDroppedCreateSession = async () => null;
 vi.mock("@/lib/sessionUpdatesSocket", () => ({
   nextPushedSession: (match: (item: SessionListWireItem) => boolean, signal: AbortSignal) => {
     pushMatchers.push(match);
@@ -237,6 +240,9 @@ vi.mock("@/hooks/useConversations", async (importOriginal) => ({
   // Same reason as useProjects above: the landing reads useConversations for
   // hasNoSessions, so stub it to avoid an authenticatedFetch skewing calls[0].
   useConversations: () => ({ data: undefined }),
+  findDroppedCreateSession: (
+    ...args: Parameters<typeof UseConversationsModule.findDroppedCreateSession>
+  ) => droppedCreateLookup(...args),
 }));
 // Dynamic harness-label fetching is covered separately. Keep it synchronous
 // here so exact create-POST call-count assertions only observe the POST.
@@ -457,6 +463,7 @@ beforeEach(() => {
   removeLocalConversationMock.mockReturnValue(false);
   pushMatchers.length = 0;
   announcePushedSession = null;
+  droppedCreateLookup = async () => null;
   vi.mocked(authenticatedFetch).mockReset();
   vi.mocked(registryRequest).mockReset();
   vi.mocked(authorizeRegistryService).mockReset();
@@ -2009,6 +2016,62 @@ describe("NewChatLandingScreen create flow", () => {
     );
     expect(resolveCreate).toBeTypeOf("function");
   });
+
+  it.each([
+    { foundBy: "the session lookup" },
+    { foundBy: "the updates stream while the lookup runs" },
+  ])(
+    "opens the session the server made for a create whose request dropped: $foundBy",
+    async ({ foundBy }) => {
+      const row = {
+        id: "conv_dropped",
+        parent_session_id: null,
+        labels: { "omnigent.client_create_token": "1234567890abcdef1234567890abcdef" },
+      } as unknown as SessionListWireItem & UseConversationsModule.Conversation;
+      let lookupEnded = false;
+      droppedCreateLookup = async (match, signal) => {
+        if (foundBy === "the session lookup") return [row].find(match) ?? null;
+        await new Promise((resolve) => {
+          signal.addEventListener("abort", resolve, { once: true });
+        });
+        lookupEnded = true;
+        return null;
+      };
+      vi.mocked(authenticatedFetch).mockRejectedValueOnce(new TypeError("Failed to fetch"));
+      beginLocalConversationMock.mockReturnValue({
+        tempConvId: "temp:1234567890abcdef1234567890abcdef",
+        pendingMsgTempId: "pend_1",
+        createToken: "1234567890abcdef1234567890abcdef",
+      });
+
+      renderLanding();
+      await waitForWorkspaceSeed();
+      typeMessage("inspect the repo");
+      fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
+      if (foundBy !== "the session lookup") {
+        await waitFor(() => expect(pushMatchers.at(-1)?.(row)).toBe(true));
+        act(() => announcePushedSession?.(row));
+      }
+
+      await waitFor(() =>
+        expect(hydrateLocalConversationMock).toHaveBeenCalledWith(
+          "temp:1234567890abcdef1234567890abcdef",
+          "conv_dropped",
+          "ag_hello",
+          "inspect the repo",
+          [],
+          "pend_1",
+          null,
+          expect.any(Function),
+          expect.any(Function),
+          undefined,
+          false,
+        ),
+      );
+      expect(removeLocalConversationMock).not.toHaveBeenCalled();
+      expect(lookupEnded).toBe(foundBy !== "the session lookup");
+    },
+  );
 
   it("keeps a managed create on its temp route until the HTTP response succeeds", async () => {
     let resolveCreate!: (response: Response) => void;

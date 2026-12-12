@@ -3276,6 +3276,78 @@ async function fetchAllProjectSessions(project: string): Promise<Conversation[]>
   return [...members.values()];
 }
 
+// Long enough for the network to return after a wake and a quick create to commit.
+export const DROPPED_CREATE_LOOKUP_WINDOW_MS = 30_000;
+const DROPPED_CREATE_LOOKUP_INTERVAL_MS = 2_000;
+
+function pauseUnlessAborted(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal.aborted) {
+      resolve();
+      return;
+    }
+    const done = () => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", done);
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    signal.addEventListener("abort", done, { once: true });
+  });
+}
+
+/**
+ * Find the caller's newest session matching `match` after its create request
+ * failed in transport; the server still finishes it, possibly later. Asks until
+ * a match, a non-retryable answer, the lookup window ends, or `signal` aborts.
+ */
+export async function findDroppedCreateSession(
+  match: (row: Conversation) => boolean,
+  signal: AbortSignal,
+): Promise<Conversation | null> {
+  const params = new URLSearchParams({
+    order: "desc",
+    sort_by: "created_at",
+    limit: "20",
+    visibility: "mine",
+  });
+  const lookup = new AbortController();
+  const endLookup = () => lookup.abort();
+  const windowTimer = setTimeout(endLookup, DROPPED_CREATE_LOOKUP_WINDOW_MS);
+  if (signal.aborted) endLookup();
+  else signal.addEventListener("abort", endLookup, { once: true });
+  try {
+    while (!lookup.signal.aborted) {
+      try {
+        // eslint-disable-next-line no-await-in-loop
+        const res = await authenticatedFetch(`/v1/sessions?${params.toString()}`, {
+          signal: listDeadlineSignal(lookup.signal),
+        });
+        if (res.ok) {
+          // eslint-disable-next-line no-await-in-loop
+          const page = (await res.json()) as ConversationsPage;
+          const found = page.data.find(match);
+          if (found !== undefined) return found;
+        } else {
+          // eslint-disable-next-line no-await-in-loop
+          const failure = await apiErrorFromResponse(res);
+          if (!isRetryableRequestError(failure)) return null;
+        }
+      } catch (error) {
+        // A body that isn't JSON won't become JSON on a retry; a dropped,
+        // timed-out or ended request may recover, and the loop condition decides.
+        if (error instanceof SyntaxError) return null;
+      }
+      // eslint-disable-next-line no-await-in-loop
+      await pauseUnlessAborted(DROPPED_CREATE_LOOKUP_INTERVAL_MS, lookup.signal);
+    }
+    return null;
+  } finally {
+    clearTimeout(windowTimer);
+    signal.removeEventListener("abort", endLookup);
+  }
+}
+
 /**
  * Fetch up to `limit` session ids filed under a project (archived included),
  * server-side via the `?project=` filter. A single page — enough to answer

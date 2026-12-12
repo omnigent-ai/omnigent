@@ -405,6 +405,7 @@ import {
 } from "@/lib/devinFusion";
 import { modelConfigurationSourceRows } from "@/lib/modelConfigurationSource";
 import {
+  findDroppedCreateSession,
   useProjectConfig,
   useProjects,
   moveConversationToProject,
@@ -6908,8 +6909,28 @@ function NewChatLandingContent({
         const pushedRow = sandboxSelected
           ? Promise.resolve(null)
           : nextPushedSession(matchOwnCreate, abortPush.signal);
+        // Route the new session's first requests by its chosen host id
+        // before any snapshot of it loads. Only seeds: a null here would
+        // erase a host the session's snapshot already recorded.
+        const routeCreatedSession = (row: { id: string; labels?: Record<string, string> }) => {
+          const requestedHostId = sessionRoutingHostId(null, row.labels);
+          if (requestedHostId !== null) setSessionHost(row.id, requestedHostId);
+          return { id: row.id };
+        };
         const confirmed = (async (): Promise<{ id: string } | { error: string }> => {
-          const response = await createRequest;
+          let response: Response;
+          try {
+            response = await createRequest;
+          } catch (error) {
+            // A sleep or network drop can lose the response of a create the
+            // server still finishes, and with it a client-sent first prompt.
+            // The pushed row can still win while the lookup runs.
+            const dropped = sandboxSelected
+              ? null
+              : await findDroppedCreateSession(matchOwnCreate, abortPush.signal);
+            if (dropped === null) throw error;
+            return routeCreatedSession(dropped);
+          }
           if (!response.ok) {
             if (sandboxSelected) {
               void queryClient.invalidateQueries({ queryKey: SANDBOX_PROFILES_QUERY_KEY });
@@ -6926,16 +6947,9 @@ function NewChatLandingContent({
             }
             return { error: await describeCreateError(response) };
           }
-          const created = (await response.json()) as {
-            id: string;
-            labels?: Record<string, string>;
-          };
-          // Route the new session's first requests by its chosen host id
-          // before any snapshot of it loads. Only seeds: a null here would
-          // erase a host the session's snapshot already recorded.
-          const requestedHostId = sessionRoutingHostId(null, created.labels);
-          if (requestedHostId !== null) setSessionHost(created.id, requestedHostId);
-          return { id: created.id };
+          return routeCreatedSession(
+            (await response.json()) as { id: string; labels?: Record<string, string> },
+          );
         })();
         // Once the create answers, its id is authoritative — stop listening.
         void confirmed.finally(() => abortPush.abort()).catch(() => {});

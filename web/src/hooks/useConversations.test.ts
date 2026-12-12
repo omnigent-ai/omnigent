@@ -20,6 +20,8 @@ import {
   markSessionsDeleting,
   fetchAllArchivedProjectNames,
   fetchProjectSessionIds,
+  DROPPED_CREATE_LOOKUP_WINDOW_MS,
+  findDroppedCreateSession,
   renameConversation,
   useArchiveConversation,
   useArchivedProjectNames,
@@ -3816,6 +3818,136 @@ describe("fetchProjectSessionIds", () => {
       visibility: "all",
       include_archived: "true",
     });
+  });
+});
+
+describe("findDroppedCreateSession", () => {
+  const isOurs = (row: { labels?: Record<string, string> }) => row.labels?.token === "ours";
+  const page = (...tokens: string[]) =>
+    mockResponse({ data: tokens.map((token) => ({ id: `conv_${token}`, labels: { token } })) });
+  const unreadableBody = (error: Error) =>
+    ({
+      ok: true,
+      status: 200,
+      json: async () => {
+        throw error;
+      },
+    }) as unknown as Response;
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("keeps asking while the server is unreachable, then returns the matching row", async () => {
+    fetchMock
+      .mockRejectedValueOnce(new TypeError("Failed to fetch"))
+      .mockResolvedValueOnce(mockResponse({ detail: "Bad gateway" }, { ok: false, status: 502 }))
+      .mockResolvedValueOnce(page("theirs", "ours"));
+
+    const found = findDroppedCreateSession(isOurs, new AbortController().signal);
+    await vi.advanceTimersByTimeAsync(4_000);
+
+    await expect(found).resolves.toMatchObject({ id: "conv_ours" });
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    const params = new URL(String(fetchMock.mock.calls[0][0]), "http://localhost").searchParams;
+    expect(Object.fromEntries(params)).toMatchObject({
+      order: "desc",
+      sort_by: "created_at",
+      visibility: "mine",
+    });
+  });
+
+  it.each([
+    { failure: "drops", error: new TypeError("network error") },
+    { failure: "times out", error: new DOMException("The operation timed out.", "TimeoutError") },
+  ])("keeps asking when a response body $failure mid-read", async ({ error }) => {
+    fetchMock.mockResolvedValueOnce(unreadableBody(error)).mockResolvedValueOnce(page("ours"));
+
+    const found = findDroppedCreateSession(isOurs, new AbortController().signal);
+    await vi.advanceTimersByTimeAsync(2_000);
+
+    await expect(found).resolves.toMatchObject({ id: "conv_ours" });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps asking while the server lists no match, then returns the session once listed", async () => {
+    fetchMock
+      .mockResolvedValueOnce(page("theirs"))
+      .mockResolvedValueOnce(page("theirs"))
+      .mockResolvedValueOnce(page("ours", "theirs"));
+
+    const found = findDroppedCreateSession(isOurs, new AbortController().signal);
+    await vi.advanceTimersByTimeAsync(4_000);
+
+    await expect(found).resolves.toMatchObject({ id: "conv_ours" });
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  it("returns null when the lookup window ends without a match", async () => {
+    fetchMock.mockImplementation(async () => page("theirs"));
+
+    let settled = false;
+    const found = findDroppedCreateSession(isOurs, new AbortController().signal).finally(() => {
+      settled = true;
+    });
+    await vi.advanceTimersByTimeAsync(DROPPED_CREATE_LOOKUP_WINDOW_MS - 1);
+    expect(settled).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+
+    await expect(found).resolves.toBe(null);
+    const calls = fetchMock.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(fetchMock).toHaveBeenCalledTimes(calls);
+  });
+
+  it.each([
+    {
+      answer: "a 403",
+      response: () => mockResponse({ detail: "Forbidden" }, { ok: false, status: 403 }),
+    },
+    {
+      answer: "a body that isn't JSON",
+      response: () => unreadableBody(new SyntaxError("Unexpected token <")),
+    },
+  ])("stops at $answer, which a retry cannot change", async ({ response }) => {
+    fetchMock.mockResolvedValueOnce(response());
+
+    await expect(findDroppedCreateSession(isOurs, new AbortController().signal)).resolves.toBe(
+      null,
+    );
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    { phase: "the pause between requests", respond: async () => page("theirs") },
+    {
+      phase: "a request",
+      respond: (_url: string, init?: RequestInit) =>
+        new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(init.signal?.reason), {
+            once: true,
+          });
+        }),
+    },
+  ])("stops as soon as the caller aborts during $phase", async ({ respond }) => {
+    fetchMock.mockImplementation(respond);
+    const caller = new AbortController();
+    let settled = false;
+
+    const found = findDroppedCreateSession(isOurs, caller.signal).finally(() => {
+      settled = true;
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    caller.abort();
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(settled).toBe(true);
+    await expect(found).resolves.toBe(null);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
   });
 });
 
