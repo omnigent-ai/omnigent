@@ -14829,3 +14829,62 @@ def test_resolve_native_claude_config_spec_api_key_auth_skips_connect_broker(
     dc._write_sidecar(cfg, "https://srv", "hid", "launch-tok", "https://ws.example")
 
     assert claude_native.resolve_native_claude_config(spec=spec, refresh_models=False) is None
+
+
+@pytest.mark.parametrize("shape", ["symlinked-out", "regular"])
+async def test_cold_resume_reads_a_sandboxed_local_transcript_only_under_its_root(
+    shape: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """
+    With history unavailable, cold resume falls back to a local transcript only inside its root.
+
+    A sandboxed child can plant a symlink in its own project folder; the host must not
+    read the file it points at to decide the transcript is resumable.
+    """
+    from omnigent.harnesses.claude_native import bridge as claude_native_bridge
+
+    monkeypatch.setattr(claude_native_bridge, "_BRIDGE_ROOT", tmp_path / "bridges")
+    projects_dir = tmp_path / ".claude" / "projects"
+    monkeypatch.setattr(claude_native, "_CLAUDE_PROJECTS_DIR", projects_dir)
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    target_dir = claude_native._claude_project_dir_for_cwd(workspace)
+    target_dir.mkdir(parents=True)
+    source_uuid = "55555555-5555-5555-5555-555555555555"
+    target = target_dir / f"{source_uuid}.jsonl"
+    resumable_line = json.dumps({"type": "user", "uuid": "u1", "message": {"role": "user"}})
+    if shape == "symlinked-out":
+        outside = tmp_path / "host" / f"{source_uuid}.jsonl"
+        outside.parent.mkdir()
+        outside.write_text(resumable_line + "\n", encoding="utf-8")
+        target.symlink_to(outside)
+    else:
+        target.write_text(resumable_line + "\n", encoding="utf-8")
+    bridge_dir = claude_native_bridge.bridge_dir_for_bridge_id("conv_cold_resume")
+    claude_native_bridge.set_sandboxed_transcript_root(bridge_dir, target_dir)
+
+    def unavailable(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(503, json={"error": {"code": "unavailable"}})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(unavailable), base_url="http://127.0.0.1:8000"
+    ) as client:
+        if shape == "symlinked-out":
+            with pytest.raises(claude_native._ResumeHistoryUnavailableError):
+                await claude_native._ensure_local_claude_resume_transcript(
+                    client,
+                    session_id="conv_cold_resume",
+                    external_session_id=source_uuid,
+                    workspace=workspace,
+                    bridge_dir=bridge_dir,
+                )
+        else:
+            result = await claude_native._ensure_local_claude_resume_transcript(
+                client,
+                session_id="conv_cold_resume",
+                external_session_id=source_uuid,
+                workspace=workspace,
+                bridge_dir=bridge_dir,
+            )
+            assert result == target
