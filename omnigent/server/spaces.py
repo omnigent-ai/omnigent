@@ -51,6 +51,7 @@ from omnigent.spaces.access import (
     workspace_registration,
 )
 from omnigent.spaces.actions import ACTION_STATES
+from omnigent.spaces.changes import ChangeLog
 from omnigent.spaces.constraints import ConstraintViolation
 from omnigent.spaces.documents import WriteOutcome
 from omnigent.spaces.frame_errors import ReportRateLimiter, frame_error_fields
@@ -67,6 +68,7 @@ from omnigent.stores.space_store import (
     InvalidInput,
     NotFound,
     SpaceStore,
+    StoreError,
     is_space_id,
 )
 from omnigent.stores.space_store.cache import SpaceCache
@@ -240,10 +242,25 @@ class _OwnerDecision:
     routing_key: str | None = None
     # The cache an uncached request may have raced with; checked again once the request is done.
     watched: SpaceCache | None = None
+    # Ownership is unknown: reads go uncached, and writes are refused until it is known again.
+    unknown: bool = False
+    # The space was just acquired and is inside its grace period: served uncached.
+    warming: bool = False
+    # The grace period is over: the space's cache is reset and caught up before this request.
+    catch_up: Callable[[str], None] | None = None
 
 
 def _no_owner_gate(request: Request, space_id: str | None) -> _OwnerDecision:  # noqa: ARG001
     return _OwnerDecision()
+
+
+def _ownership_unknown() -> SpaceError:
+    return SpaceError(
+        "UNAVAILABLE",
+        "Ownership of this space is not known right now; retry shortly",
+        503,
+        details={"reason": "ownership_unknown", "retryable": True},
+    )
 
 
 class _SpaceRoute(APIRoute):
@@ -266,6 +283,11 @@ class _SpaceRoute(APIRoute):
             note(space_caller=_caller(request), space_id=space_id)
             try:
                 decision = self._owner_gate(request, space_id)
+                if decision.unknown and request.method not in {"GET", "HEAD"}:
+                    if not (request.url.path.endswith("/rpc")):
+                        raise _ownership_unknown()
+                if decision.catch_up is not None and space_id is not None:
+                    await asyncio.to_thread(decision.catch_up, space_id)
                 if decision.drop is not None and space_id is not None:
                     # Off the loop: the drop waits for the cache lock, which workers hold.
                     await asyncio.to_thread(decision.drop, space_id)
@@ -277,6 +299,7 @@ class _SpaceRoute(APIRoute):
                         details={"routing_key": decision.routing_key},
                     )
                 request.state.space_owner_cache = decision.cache
+                request.state.space_owner_unknown = decision.unknown
                 try:
                     response = await original(request)
                 finally:
@@ -378,6 +401,9 @@ def _limit(request: Request, default: int) -> int:
     return int(raw)
 
 
+SPACE_OWNER_GRACE_SECONDS = 45.0
+
+
 def create_spaces_router(
     space_store: SpaceStore,
     space_access: SpaceAccess,
@@ -386,6 +412,7 @@ def create_spaces_router(
     auth_provider: AuthProvider | None = None,
     permission_store: PermissionStore | None = None,
     space_ownership: SpaceOwnership | None = None,
+    owner_grace_seconds: float = SPACE_OWNER_GRACE_SECONDS,
 ) -> APIRouter:
     """Build the spaces router, mounted under ``/v1``.
 
@@ -396,30 +423,69 @@ def create_spaces_router(
     :param permission_store: Checks which sessions the caller may read, refuses an
         agent's call from a shared session, and names grantees; ``None`` skips those.
     :param space_ownership: Which spaces this process owns; ``None`` owns them all.
+    :param owner_grace_seconds: How long a newly acquired space is served uncached before its
+        cache is loaded.
     """
     ownership = space_ownership or SingleProcessOwnership()
     owner_cache = SpaceCache()
+    # Spaces acquired recently, with when; and those whose grace ended and are catching up.
+    acquired_at: dict[str, float] = {}
+    clock = time.monotonic
+    catching_up: set[str] = set()
+
+    def _forget_acquisition(space_id: str) -> None:
+        acquired_at.pop(space_id, None)
+
+    ownership.on_lost(_forget_acquisition)
     ownership.on_lost(owner_cache.drop_space)
 
-    def _owner_gate(request: Request, space_id: str | None) -> _OwnerDecision:
+    def _decide(enabled: bool, space_id: str | None) -> _OwnerDecision:
         """How a space request meets the owner cache.
 
         Off, this makes no ownership call and reads one dictionary entry, so the off path adds no
-        load. A space whose state was cached before the cache went off, or before ownership
-        became unknown, is dropped first, so no later read trusts state from before a write this
-        process made uncached.
+        load. A space cached before the cache went off, or while ownership is unknown, is dropped,
+        so no later read trusts state from before a write this process made uncached. A space
+        acquired recently is served uncached for its grace period, then caught up once.
         """
         if space_id is None or not is_space_id(space_id):
             return _OwnerDecision()
         dropping = owner_cache.drop_space if owner_cache.holds_or_filling(space_id) else None
-        if not space_owner_cache_enabled(request.app.state):
+        if not enabled:
             return _OwnerDecision(drop=dropping, watched=owner_cache)
         owns = ownership.owns(space_id)
         if owns is False:
             return _OwnerDecision(drop=owner_cache.drop_space, routing_key=_routing_key(space_id))
-        if owns is True:
+        if owns is None:
+            return _OwnerDecision(drop=dropping, watched=owner_cache, unknown=True)
+        acquired = acquired_at.get(space_id)
+        if acquired is None:
             return _OwnerDecision(cache=owner_cache)
-        return _OwnerDecision(drop=dropping, watched=owner_cache)
+        if clock() - acquired < owner_grace_seconds or space_id in catching_up:
+            return _OwnerDecision(drop=dropping, watched=owner_cache, warming=True)
+        catching_up.add(space_id)
+        # The catch-up runs before the handler, which then reads through the loaded cache.
+        return _OwnerDecision(cache=owner_cache, catch_up=_catch_up)
+
+    def _owner_gate(request: Request, space_id: str | None) -> _OwnerDecision:
+        return _decide(space_owner_cache_enabled(request.app.state), space_id)
+
+    def _catch_up(space_id: str) -> None:
+        """Reset a newly owned space's cache and read its change log once to catch late writes."""
+        try:
+            owner_cache.drop_space(space_id)
+            with contextlib.suppress(StoreError):
+                ChangeLog(space_store.space_files(space_id), "data").read(
+                    ChangeLog.current_bucket()
+                )
+        finally:
+            acquired_at.pop(space_id, None)
+            catching_up.discard(space_id)
+
+    def _on_acquired(space_id: str) -> None:
+        acquired_at[space_id] = clock()
+        owner_cache.drop_space(space_id)
+
+    ownership.on_acquired(_on_acquired)
 
     def _routing_key(space_id: str) -> str:
         return ownership.routing_key(current_workspace_id(), space_id)
@@ -973,6 +1039,12 @@ def create_spaces_router(
         if not isinstance(method, str):
             raise InvalidInput("RPC method must be a string")
         note(space_rpc_method=method)
+        if getattr(request.state, "space_owner_unknown", False) and method in {
+            "data.v1.create",
+            "data.v1.replace",
+            "data.v1.delete",
+        }:
+            raise _ownership_unknown()
         params = body.get("params", {})
         try:
             result = await run(

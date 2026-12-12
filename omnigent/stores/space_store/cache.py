@@ -1,21 +1,16 @@
 """The owner's in-memory cache of space files.
 
-A process that owns a space (see :mod:`omnigent.spaces.ownership`) serves its reads from
-memory and commits its writes through this cache. The cache wraps a :class:`SpaceFiles`
-and keeps, per directory, the files and listings read from it.
-
-Each directory is a group with a fingerprint from :meth:`SpaceFiles.fingerprint`. A group
-is trusted for ``revalidate_seconds``; after that its fingerprint is read again, and a
-different fingerprint drops the group, so the next read goes to the store. A store that
-returns no fingerprint is never cached. Writes made through the cache drop the affected
-group and cache the written file under the group's new fingerprint.
+A process that owns a space serves its reads from memory and commits its writes through this
+cache. Nothing else writes the space while the owner holds it, so the cache needs no
+revalidation: it is filled only by reads that passed the store's normal checks, updated by the
+owner's own committed writes, and evicted least-recently-used under a byte budget.
 
 Every invalidation bumps the space's epoch. A read captures the epoch before it reaches the
-store and fills the cache only if the epoch has not moved since, so a slow read can never
-restore state that a concurrent write has already superseded.
+store and fills the cache only if the epoch has not moved since, so a slow read cannot restore
+state that a write has superseded.
 
-Read-only access checks stay with the caller: the cache holds only what the caller's
-checked reads returned.
+Read-only access checks stay with the caller: the cache holds only what the caller's checked
+reads returned.
 """
 
 from __future__ import annotations
@@ -25,30 +20,24 @@ import contextlib
 import copy
 import json
 import threading
-import time
 from collections import OrderedDict
-from collections.abc import Callable, Iterator
-from dataclasses import dataclass, field
+from collections.abc import Iterator
 from typing import Any, Final
 
-from omnigent.stores.space_store import SpaceFiles, StoreError
+from omnigent.stores.space_store import NotFound, SpaceFiles
 from omnigent.stores.space_store.group_commit import GroupCommit
 
-__all__ = [
-    "DEFAULT_MAX_BYTES",
-    "DEFAULT_PER_SPACE_BYTES",
-    "DEFAULT_REVALIDATE_SECONDS",
-    "CachedSpaceFiles",
-    "SpaceCache",
-]
+__all__ = ["DEFAULT_MAX_BYTES", "DEFAULT_PER_SPACE_BYTES", "CachedSpaceFiles", "SpaceCache"]
 
 DEFAULT_MAX_BYTES: Final = 2 * 1024**3
 DEFAULT_PER_SPACE_BYTES: Final = 256 * 1024**2
-DEFAULT_REVALIDATE_SECONDS: Final = 60.0
 
 _FILE: Final = "f"
 _LISTING: Final = "l"
 _MISS: Final = object()
+# A file the store reported missing. The owner's own create replaces it, and nothing else writes
+# the space while this process owns it, so it stays valid until then.
+_ABSENT: Final = object()
 # Attributes of the wrapped store that callers may probe with getattr. They are forwarded
 # uncached: the cache serves only the read methods it wraps.
 _FORWARDED_UNCACHED: Final = frozenset({"read_json_batch", "list_paths_batch", "batches_reads"})
@@ -56,30 +45,23 @@ _FORWARDED_UNCACHED: Final = frozenset({"read_json_batch", "list_paths_batch", "
 _RETAINED_FACTOR: Final = 3
 _OVERHEAD_BYTES: Final = 128
 
-# (space ID, scope, directory) for a group; a group key extended by ("f"|"l", name) for an entry.
-GroupKey = tuple[str, str, str]
+# (space ID, scope, directory, kind, name). A listing uses kind "l" and an empty name.
 EntryKey = tuple[str, str, str, str, str]
 
 
-@dataclass
-class _Group:
-    fingerprint: object
-    checked_at: float
-    children: set[EntryKey] = field(default_factory=set)
+def _record_key(space_id: str) -> EntryKey:
+    """The space's record shares the space's entries, so dropping the space drops it too."""
+    return (space_id, "", "", "m", "")
 
 
 def _normalized(path: str) -> str:
-    """Directory and file paths without empty components, so aliases share one group."""
+    """Paths without empty components, so aliases share one entry."""
     return "/".join(part for part in path.split("/") if part)
 
 
 def _split(path: str) -> tuple[str, str]:
     directory, _, name = path.rpartition("/")
     return directory, name
-
-
-def _parent(directory: str) -> str:
-    return directory.rpartition("/")[0]
 
 
 def _ancestors(path: str) -> list[str]:
@@ -108,8 +90,6 @@ class SpaceCache:
     :param max_bytes: Total bytes of cached entries.
     :param per_space_bytes: Bytes one space may hold; a space over it evicts its own oldest
         entries first, so one large space cannot push out every other.
-    :param revalidate_seconds: How long a group is trusted before its fingerprint is read again.
-    :param clock: Monotonic clock, injectable for tests.
     :param commit: Group commit for writes; a new one by default.
     """
 
@@ -118,21 +98,15 @@ class SpaceCache:
         *,
         max_bytes: int = DEFAULT_MAX_BYTES,
         per_space_bytes: int = DEFAULT_PER_SPACE_BYTES,
-        revalidate_seconds: float = DEFAULT_REVALIDATE_SECONDS,
-        clock: Callable[[], float] = time.monotonic,
         commit: GroupCommit | None = None,
     ) -> None:
         self._max_bytes = max_bytes
         self._per_space_bytes = per_space_bytes
-        self._revalidate = revalidate_seconds
-        self._clock = clock
         self.commit = commit if commit is not None else GroupCommit()
         self._lock = threading.RLock()
         # Insertion order is LRU order, globally and per space.
         self._entries: OrderedDict[EntryKey, tuple[int, object]] = OrderedDict()
         self._space_entries: dict[str, OrderedDict[EntryKey, int]] = {}
-        self._groups: dict[GroupKey, _Group] = {}
-        self._space_groups: dict[str, set[GroupKey]] = {}
         # One counter feeds every epoch, so a retired space never reuses an epoch a fill holds.
         self._epochs: dict[str, int] = {}
         self._epoch_counter = 0
@@ -145,8 +119,8 @@ class SpaceCache:
         return CachedSpaceFiles(inner, self, space_id, scope)
 
     def holds_or_filling(self, space_id: str) -> bool:
-        """Whether state is cached for *space_id* or being filled. Lock-free membership."""
-        return space_id in self._space_groups or space_id in self._filling
+        """Whether entries are cached for *space_id* or being filled. Lock-free membership."""
+        return space_id in self._space_entries or space_id in self._filling
 
     def epoch(self, space_id: str) -> int:
         """The space's invalidation epoch. A fill is accepted only if it is unchanged."""
@@ -175,10 +149,8 @@ class SpaceCache:
 
     def _retire_if_idle(self, space_id: str) -> None:
         """Forget a space's epoch once nothing can hold it: no fill in flight, nothing cached."""
-        if space_id not in self._filling and space_id not in self._space_groups:
+        if space_id not in self._filling and space_id not in self._space_entries:
             self._epochs.pop(space_id, None)
-
-    # -- entries ------------------------------------------------------------------------
 
     def get(self, key: EntryKey) -> object:
         with self._lock:
@@ -189,25 +161,12 @@ class SpaceCache:
             self._space_entries[key[0]].move_to_end(key)
             return item[1]
 
-    def put(
-        self,
-        group_key: GroupKey,
-        key: EntryKey,
-        value: object,
-        fingerprint: object,
-        epoch: int,
-    ) -> None:
-        """Cache *value* in its group, unless the space was invalidated since *epoch*.
-
-        Also skipped when the group's fingerprint has moved on.
-        """
+    def put(self, key: EntryKey, value: object, epoch: int) -> None:
+        """Cache *value*, unless the space was invalidated since *epoch* was read."""
         space = key[0]
         size = _size_of(value)
         with self._lock:
             if self._epochs.get(space, 0) != epoch:
-                return
-            group = self._groups.get(group_key)
-            if group is not None and group.fingerprint != fingerprint:
                 return
             if size > self._per_space_bytes or size > self._max_bytes:
                 return
@@ -218,106 +177,83 @@ class SpaceCache:
                 self._evict(next(iter(space_order)))
             while self._bytes + size > self._max_bytes and self._entries:
                 self._evict(next(iter(self._entries)))
-            group = self._groups.get(group_key)
-            if group is None:
-                group = _Group(fingerprint, self._clock())
-                self._groups[group_key] = group
-                self._space_groups.setdefault(space, set()).add(group_key)
             self._entries[key] = (size, value)
             space_order[key] = size
             self._bytes += size
             self._space_bytes[space] = self._space_bytes.get(space, 0) + size
-            group.children.add(key)
 
     def _evict(self, key: EntryKey) -> None:
         size, _ = self._entries.pop(key)
         self._bytes -= size
         space = key[0]
-        self._space_entries[space].pop(key, None)
+        order = self._space_entries.get(space)
+        if order is not None:
+            order.pop(key, None)
+            if not order:
+                del self._space_entries[space]
         remaining = self._space_bytes.get(space, 0) - size
         if remaining > 0:
             self._space_bytes[space] = remaining
         else:
             self._space_bytes.pop(space, None)
-        group_key = key[:3]
-        group = self._groups.get(group_key)
-        if group is not None:
-            group.children.discard(key)
-            if not group.children:
-                self._remove_group(group_key)
+        self._retire_if_idle(space)
 
-    def _remove_group(self, group_key: GroupKey) -> None:
-        self._groups.pop(group_key, None)
-        groups = self._space_groups.get(group_key[0])
-        if groups is not None:
-            groups.discard(group_key)
-            if not groups:
-                self._space_groups.pop(group_key[0], None)
-                self._retire_if_idle(group_key[0])
-
-    # -- groups -------------------------------------------------------------------------
-
-    def fresh_fingerprint(self, group_key: GroupKey) -> object | None:
-        """The group's fingerprint while it is trusted, else ``None``."""
+    def invalidate(self, space_id: str, scope: str, directory: str, name: str | None) -> None:
+        """Drop one cached file (or, with no *name*, the directory's listing)."""
         with self._lock:
-            group = self._groups.get(group_key)
-            if group is None or self._clock() - group.checked_at >= self._revalidate:
-                return None
-            return group.fingerprint
-
-    def cached_names(self, group_key: GroupKey) -> tuple[str, ...] | None:
-        """The directory's cached listing while it is trusted, else ``None``. Never fills."""
-        with self._lock:
-            if self.fresh_fingerprint(group_key) is None:
-                return None
-            hit = self.get((*group_key, _LISTING, ""))
-            return None if hit is _MISS else hit  # type: ignore[return-value]
-
-    def settle(self, group_key: GroupKey, fingerprint: object) -> None:
-        """Trust the group again when *fingerprint* matches it; drop it when it differs."""
-        with self._lock:
-            group = self._groups.get(group_key)
-            if group is None:
-                return
-            if group.fingerprint == fingerprint:
-                group.checked_at = self._clock()
-            else:
-                self.drop_group(group_key)
-
-    def drop_group(self, group_key: GroupKey) -> None:
-        with self._lock:
-            self._bump(group_key[0])
-            self._drop_group_locked(group_key)
-
-    def _drop_group_locked(self, group_key: GroupKey) -> None:
-        group = self._groups.get(group_key)
-        if group is None:
-            return
-        for key in list(group.children):
-            self._evict(key)
-        self._remove_group(group_key)
+            self._bump(space_id)
+            key = (
+                (space_id, scope, directory, _LISTING, "")
+                if name is None
+                else (
+                    space_id,
+                    scope,
+                    directory,
+                    _FILE,
+                    name,
+                )
+            )
+            if key in self._entries:
+                self._evict(key)
 
     def drop_subtree(self, space_id: str, scope: str, path: str) -> None:
-        """Drop *path*'s groups and everything under it, and its parent's listing."""
+        """Drop everything at or under *path*, and its parent's listing."""
         prefix = f"{path}/" if path else ""
         with self._lock:
             self._bump(space_id)
-            for group_key in list(self._space_groups.get(space_id, ())):
-                directory = group_key[2]
-                if group_key[1] == scope and (directory == path or directory.startswith(prefix)):
-                    self._drop_group_locked(group_key)
-            if path:
-                self._drop_group_locked((space_id, scope, _parent(path)))
+            for key in list(self._space_entries.get(space_id, ())):
+                if key[1] != scope:
+                    continue
+                if key[2] == path or key[2].startswith(prefix):
+                    self._evict(key)
+            parent = path.rpartition("/")[0]
+            listing = (space_id, scope, parent, _LISTING, "")
+            if path and listing in self._entries:
+                self._evict(listing)
 
     def drop_space(self, space_id: str) -> None:
         """Forget everything cached for a space, in every scope."""
         with self._lock:
             self._bump(space_id)
-            for group_key in list(self._space_groups.get(space_id, ())):
-                self._drop_group_locked(group_key)
-            self._space_entries.pop(space_id, None)
-            self._space_bytes.pop(space_id, None)
+            for key in list(self._space_entries.get(space_id, ())):
+                self._evict(key)
             self._retire_if_idle(space_id)
+
+    def record(self, space_id: str) -> dict | None:
+        """The space's cached record, as a dict, or ``None``."""
+        hit = self.get(_record_key(space_id))
+        return None if hit is _MISS else _private(hit)  # type: ignore[return-value]
+
+    def put_record(self, space_id: str, record: dict, epoch: int) -> None:
+        self.put(_record_key(space_id), _private(record), epoch)
+
+    def forget_record(self, space_id: str) -> None:
+        """Drop the cached record after the space's metadata changed."""
+        with self._lock:
+            self._bump(space_id)
+            key = _record_key(space_id)
+            if key in self._entries:
+                self._evict(key)
 
     def cached_bytes(self) -> int:
         with self._lock:
@@ -325,7 +261,7 @@ class SpaceCache:
 
 
 class CachedSpaceFiles(SpaceFiles):
-    """A :class:`SpaceFiles` whose reads are served from a :class:`SpaceCache` when trusted."""
+    """A :class:`SpaceFiles` whose reads are served from a :class:`SpaceCache`."""
 
     def __init__(self, inner: SpaceFiles, cache: SpaceCache, space_id: str, scope: str) -> None:
         self._inner = inner
@@ -339,6 +275,9 @@ class CachedSpaceFiles(SpaceFiles):
     def _inside_lock(self) -> bool:
         return getattr(self._locked, "depth", 0) > 0
 
+    def _key(self, directory: str, kind: str, name: str) -> EntryKey:
+        return (self._space_id, self._scope, directory, kind, name)
+
     @property
     def supports_delete(self) -> bool:  # type: ignore[override]
         return self._inner.supports_delete
@@ -347,21 +286,6 @@ class CachedSpaceFiles(SpaceFiles):
         if name in _FORWARDED_UNCACHED:
             return getattr(self._inner, name)
         raise AttributeError(name)
-
-    def _group(self, directory: str) -> GroupKey:
-        return (self._space_id, self._scope, directory)
-
-    def _trusted_fingerprint(self, group_key: GroupKey, directory: str) -> object | None:
-        """A fingerprint that entries read now may be cached under, or ``None`` to bypass."""
-        fresh = self._cache.fresh_fingerprint(group_key)
-        if fresh is not None:
-            return fresh
-        current = self._inner.fingerprint(directory)
-        if current is None:
-            self._cache.drop_group(group_key)
-            return None
-        self._cache.settle(group_key, current)
-        return current
 
     @contextlib.contextmanager
     def exclusive(self, name: str) -> Iterator[bool]:
@@ -383,73 +307,60 @@ class CachedSpaceFiles(SpaceFiles):
         if self._inside_lock():
             return self._inner.read_json(path)
         directory, name = _split(path)
-        group_key = self._group(directory)
-        key = (*group_key, _FILE, name)
+        key = self._key(directory, _FILE, name)
+        hit = self._cache.get(key)
+        if hit is _ABSENT:
+            raise NotFound("Space file not found")
+        if hit is not _MISS:
+            return _private(hit)
         with self._cache.filling(self._space_id):
-            fingerprint = self._cache.fresh_fingerprint(group_key)
-            if fingerprint is not None:
-                hit = self._cache.get(key)
-                if hit is not _MISS:
-                    return _private(hit)
-            else:
-                fingerprint = self._trusted_fingerprint(group_key, directory)
             epoch = self._cache.epoch(self._space_id)
-            value = self._inner.read_json(path)
-            if fingerprint is not None:
-                self._cache.put(group_key, key, _private(value), fingerprint, epoch)
+            try:
+                value = self._inner.read_json(path)
+            except NotFound:
+                self._cache.put(key, _ABSENT, epoch)
+                raise
+            self._cache.put(key, _private(value), epoch)
             return value
 
     def create_json(self, path: str, value: dict) -> None:
         path = _normalized(path)
         directory, name = _split(path)
         self._cache.commit.run(lambda: self._inner.create_json(path, value))
-        group_key = self._group(directory)
-        self._cache.drop_group(group_key)
-        try:
-            fingerprint = self._inner.fingerprint(directory)
-        except StoreError:
-            return
-        if fingerprint is not None:
+        # The write is committed; the listing it changed is refreshed on its next read.
+        self._cache.invalidate(self._space_id, self._scope, directory, None)
+        with self._cache.filling(self._space_id):
             epoch = self._cache.epoch(self._space_id)
-            key = (*group_key, _FILE, name)
-            self._cache.put(group_key, key, _private(value), fingerprint, epoch)
+            self._cache.put(self._key(directory, _FILE, name), _private(value), epoch)
 
     def list_paths(self, path: str) -> list[str]:
         path = _normalized(path)
         if self._inside_lock():
             return self._inner.list_paths(path)
-        group_key = self._group(path)
-        key = (*group_key, _LISTING, "")
+        key = self._key(path, _LISTING, "")
+        hit = self._cache.get(key)
+        if hit is not _MISS:
+            return list(hit)  # type: ignore[call-overload]
         with self._cache.filling(self._space_id):
-            fingerprint = self._trusted_fingerprint(group_key, path)
-            if fingerprint is not None:
-                hit = self._cache.get(key)
-                if hit is not _MISS:
-                    return list(hit)  # type: ignore[call-overload]
             epoch = self._cache.epoch(self._space_id)
             names = self._inner.list_paths(path)
-            if fingerprint is not None:
-                self._cache.put(group_key, key, tuple(names), fingerprint, epoch)
+            self._cache.put(key, tuple(names), epoch)
             return names
 
     def list_page(self, path: str, *, after: str | None, limit: int) -> tuple[list[str], bool]:
-        # Only a trusted listing already cached is sliced; a page never fills the cache, so a
-        # large directory keeps the store's own paging.
-        names = (
-            None
-            if self._inside_lock()
-            else self._cache.cached_names(self._group(_normalized(path)))
-        )
+        # Only a listing already cached is sliced; a page never fills the cache, so a large
+        # directory keeps the store's own paging.
+        names = None
+        if not self._inside_lock():
+            hit = self._cache.get(self._key(_normalized(path), _LISTING, ""))
+            names = None if hit is _MISS else hit
         if names is None:
             return self._inner.list_page(_normalized(path), after=after, limit=limit)
-        start = 0 if after is None else bisect.bisect_right(names, after)
-        return list(names[start : start + limit]), start + limit < len(names)
+        start = 0 if after is None else bisect.bisect_right(names, after)  # type: ignore[arg-type]
+        return list(names[start : start + limit]), start + limit < len(names)  # type: ignore[index]
 
     def mkdirs(self, path: str) -> None:
         path = _normalized(path)
         self._inner.mkdirs(path)
         for directory in _ancestors(path):
-            self._cache.drop_group(self._group(directory))
-
-    def fingerprint(self, path: str) -> object | None:
-        return self._inner.fingerprint(_normalized(path))
+            self._cache.invalidate(self._space_id, self._scope, directory, None)

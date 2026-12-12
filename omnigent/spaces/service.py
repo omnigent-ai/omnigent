@@ -39,7 +39,7 @@ import time
 import uuid
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime
 from typing import Any, cast
 
@@ -860,7 +860,7 @@ class SpaceService:
     def _resolve(self, app_id: Any) -> tuple[Space, SpacePermissions]:
         if not is_space_id(app_id):
             raise NotFound("Space not found")
-        space = self.store.get(app_id)
+        space = self._record(app_id)
         if space is None:
             # Deleting a space can't reach the folders other users keep for it; each goes
             # the next time its user asks for the space.
@@ -879,7 +879,30 @@ class SpaceService:
             )
 
     def _files(self, space: Space) -> SpaceFiles:
-        return self.store.space_files(space.id)
+        """The space's shared files. Through the owner cache when this process owns the space:
+        that covers its publication, revisions and bookkeeping as well as its data."""
+        return self._cached(space, self.store.space_files(space.id), "shared")
+
+    def _cached(self, space: Space, files: SpaceFiles, scope: str) -> SpaceFiles:
+        if self._cache is None:
+            return files
+        return self._cache.files(files, space.id, scope)
+
+    def _record(self, app_id: str) -> Space | None:
+        """The space's record, from the owner cache when this process owns it. A fill is
+        accepted only if no write to the space landed while the store was read."""
+        cache = self._cache
+        if cache is None:
+            return self.store.get(app_id)
+        cached = cache.record(app_id)
+        if cached is not None:
+            return Space(**cached)
+        with cache.filling(app_id):
+            epoch = cache.epoch(app_id)
+            space = self.store.get(app_id)
+            if space is not None:
+                cache.put_record(app_id, asdict(space), epoch)
+        return space
 
     # -- what the viewer keeps for one space, in their own files ----------------------
 
@@ -900,7 +923,11 @@ class SpaceService:
         files = self._user_files()
         if writing and not owned_by(space, self.viewer.user_id, self.viewer.registration):
             _mark_space_folders(files)
-        return PrefixedFiles(files, f"{USER_SPACES_ROOT}/{space.id}")
+        return self._cached(
+            space,
+            PrefixedFiles(files, f"{USER_SPACES_ROOT}/{space.id}"),
+            f"viewer:{self.viewer.key}",
+        )
 
     def _forget_own(self, space_id: str) -> None:
         """Remove the viewer's folder for a space that no longer exists; best effort, and
@@ -1362,6 +1389,8 @@ class SpaceService:
         with self._lifecycle(space):
             if name != space.name:
                 renamed = self.store.rename(space.id, name)
+                if self._cache is not None:
+                    self._cache.forget_record(space.id)
                 if renamed is None:
                     raise NotFound("Space not found")
                 space = renamed
@@ -1426,6 +1455,8 @@ class SpaceService:
         # than grant rows for a space that's already gone.
         self.access.forget(space.id)
         self.store.delete(space.id)
+        if self._cache is not None:
+            self._cache.drop_space(space.id)
         # The deleter's own folder for it now; everyone else's the next time they ask for it.
         self._forget_own(space.id)
         return {"id": app_id, "deleted": True}
@@ -3084,15 +3115,9 @@ class SpaceService:
             if error is not None:
                 raise _schema_mismatch(collection, error)
         if viewer_scope:
-            # The viewer's own folder for the space: no one else reads it, so its cache is the
-            # viewer's alone.
             files, root = self._own(space, writing=method in writes), VIEWER_DATA_ROOT
-            scope = f"viewer:{self.viewer.key}"
         else:
             files, root = self._files(space), "data"
-            scope = "shared"
-        if self._cache is not None:
-            files = self._cache.files(files, space.id, scope)
         store = ImmutableDocumentStore(files, root, limits=_DATA_STORE_LIMITS, track_changes=True)
         # Each scope's rules are enforced over that scope's records: a viewer's unique values
         # and limits count only their own.

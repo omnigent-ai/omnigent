@@ -186,20 +186,28 @@ async def test_an_owner_refusal_names_the_key_the_deployment_computes(
     assert response.json()["error"]["details"] == {"routing_key": "f" * 32}
 
 
-async def test_an_unknown_ownership_serves_the_space_without_refusing(
+async def test_unknown_ownership_serves_reads_and_refuses_writes_with_a_retryable_503(
     stores: SimpleNamespace, tmp_path: Path
 ) -> None:
+    owner = _Ownership(True)
     transport = httpx.ASGITransport(
-        app=_app(stores, tmp_path, features="spaces,space_owner_cache", ownership=_Ownership(None))
+        app=_app(stores, tmp_path, features="spaces,space_owner_cache", ownership=owner)
     )
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
         space = await _published(client)
-        rpc = await client.post(
+        owner.answer = None
+        read = await client.post(
             f"/v1/spaces/{space['id']}/rpc", json=_rpc(space, "list"), headers=_as(ALICE)
         )
+        write = await client.post(
+            f"/v1/spaces/{space['id']}/rpc",
+            json=_rpc(space, "create", value={"title": "Ship"}, operation_id="c1"),
+            headers=_as(ALICE),
+        )
 
-    assert rpc.status_code == 200, rpc.text
-    assert rpc.json()["result"]["items"] == []
+    assert read.status_code == 200, read.text
+    assert write.status_code == 503, write.text
+    assert write.json()["error"]["details"] == {"reason": "ownership_unknown", "retryable": True}
 
 
 async def test_turning_the_cache_off_or_losing_ownership_never_leaves_a_stale_read(
@@ -236,17 +244,23 @@ async def test_turning_the_cache_off_or_losing_ownership_never_leaves_a_stale_re
         assert (await call("get", id=first["id"]))["value"] == {"title": "v2"}
 
         owner.answer = None
-        third = await call(
-            "replace",
-            id=first["id"],
-            if_version=second["version"],
-            value={"title": "v3"},
-            operation_id="r2",
+        refused = await client.post(
+            f"{base}/rpc",
+            json=_rpc(
+                space,
+                "replace",
+                id=first["id"],
+                if_version=second["version"],
+                value={"title": "v3"},
+                operation_id="r2",
+            ),
+            headers=_as(ALICE),
         )
+        assert refused.status_code == 503, refused.text
         owner.answer = True
         fetched = await call("get", id=first["id"])
-        assert fetched["value"] == {"title": "v3"}
-        assert fetched["version"] == third["version"]
+        assert fetched["value"] == {"title": "v2"}
+        assert fetched["version"] == second["version"]
 
 
 async def test_the_off_path_makes_no_ownership_call(
@@ -316,3 +330,159 @@ def test_a_malformed_space_id_never_reaches_the_ownership_provider(
 
     assert response.status_code == 404
     assert owner.asked == []
+
+
+async def test_a_newly_acquired_space_is_served_uncached_until_its_grace_period_passes(
+    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.stores.space_store import cache as cache_module
+
+    real_monotonic = time.monotonic
+    offset = [0.0]
+    # The router reads the clock when it is built, so the offset applies from here on.
+    monkeypatch.setattr(time, "monotonic", lambda: real_monotonic() + offset[0])
+    owner = _Ownership(True)
+    transport = httpx.ASGITransport(
+        app=_app(stores, tmp_path, features="spaces,space_owner_cache", ownership=owner)
+    )
+    cached_spaces: list[str] = []
+    original = cache_module.SpaceCache.files
+
+    def spy(self, inner, space_id, scope):  # type: ignore[no-untyped-def]
+        cached_spaces.append(space_id)
+        return original(self, inner, space_id, scope)
+
+    monkeypatch.setattr(cache_module.SpaceCache, "files", spy)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        space = await _published(client)
+        owner.notify_acquired(space["id"])
+        cached_spaces.clear()
+        await client.post(
+            f"/v1/spaces/{space['id']}/rpc", json=_rpc(space, "list"), headers=_as(ALICE)
+        )
+        assert cached_spaces == []  # inside the grace period: uncached
+
+        offset[0] += 46
+        await client.post(
+            f"/v1/spaces/{space['id']}/rpc", json=_rpc(space, "list"), headers=_as(ALICE)
+        )
+        assert cached_spaces and set(cached_spaces) == {space["id"]}  # grace over: cached
+
+
+async def test_a_warm_list_and_get_read_no_setup_or_data_files(
+    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.stores.space_store.local import LocalSpaceFiles, LocalSpaceStore
+
+    reads: list[str] = []
+    for name in ("read_json", "list_paths", "list_page"):
+        original = getattr(LocalSpaceFiles, name)
+
+        def counted(self, *args, _original=original, _name=name, **kwargs):  # type: ignore[no-untyped-def]
+            reads.append(f"{_name}:{args[0] if args else kwargs}")
+            return _original(self, *args, **kwargs)
+
+        monkeypatch.setattr(LocalSpaceFiles, name, counted)
+    store_reads: list[str] = []
+    original_get = LocalSpaceStore.get
+
+    def counted_get(self, space_id):  # type: ignore[no-untyped-def]
+        store_reads.append(space_id)
+        return original_get(self, space_id)
+
+    monkeypatch.setattr(LocalSpaceStore, "get", counted_get)
+    owner = _Ownership(True)
+    transport = httpx.ASGITransport(
+        app=_app(stores, tmp_path, features="spaces,space_owner_cache", ownership=owner)
+    )
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        space = await _published(client)
+        created = await client.post(
+            f"/v1/spaces/{space['id']}/rpc",
+            json=_rpc(space, "create", value={"title": "Ship"}, operation_id="c1"),
+            headers=_as(ALICE),
+        )
+        record_id = created.json()["result"]["id"]
+        for method, params in (("list", {}), ("get", {"id": record_id})):
+            await client.post(
+                f"/v1/spaces/{space['id']}/rpc",
+                json=_rpc(space, method, **params),
+                headers=_as(ALICE),
+            )
+
+        reads.clear()
+        store_reads.clear()
+        for method, params in (("list", {}), ("get", {"id": record_id})):
+            response = await client.post(
+                f"/v1/spaces/{space['id']}/rpc",
+                json=_rpc(space, method, **params),
+                headers=_as(ALICE),
+            )
+            assert response.status_code == 200, response.text
+
+    assert reads == []
+    assert store_reads == []
+
+
+async def test_a_publish_is_seen_at_once_through_the_owner_cache(
+    stores: SimpleNamespace, tmp_path: Path
+) -> None:
+    owner = _Ownership(True)
+    transport = httpx.ASGITransport(
+        app=_app(stores, tmp_path, features="spaces,space_owner_cache", ownership=owner)
+    )
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        space = await _published(client)
+        before = await client.get(f"/v1/spaces/{space['id']}", headers=_as(ALICE))
+        revision = await client.post(
+            f"/v1/spaces/{space['id']}/revisions",
+            json={
+                "html": "<main>Board v2</main>",
+                "sdk_version": 1,
+                "capabilities": ["data.read", "data.write"],
+                "collections": {
+                    "cards": {"type": "object", "properties": {"title": {"type": "string"}}}
+                },
+                "actions": [],
+            },
+            headers=_as(ALICE),
+        )
+        published = await client.post(
+            f"/v1/spaces/{space['id']}/publish",
+            json={"revision_id": revision.json()["id"], "if_version": before.json()["version"]},
+            headers=_as(ALICE),
+        )
+        after = await client.get(f"/v1/spaces/{space['id']}", headers=_as(ALICE))
+
+    assert published.status_code == 200, published.text
+    assert before.json()["published_revision"] == space["published_revision"]
+    assert after.json()["published_revision"] == revision.json()["id"]
+    assert after.json()["version"] != before.json()["version"]
+
+
+async def test_losing_ownership_drops_the_space_from_the_owner_cache(
+    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.stores.space_store import cache as cache_module
+
+    dropped: list[str] = []
+    original = cache_module.SpaceCache.drop_space
+
+    def spy(self, space_id):  # type: ignore[no-untyped-def]
+        dropped.append(space_id)
+        return original(self, space_id)
+
+    monkeypatch.setattr(cache_module.SpaceCache, "drop_space", spy)
+    owner = _Ownership(True)
+    transport = httpx.ASGITransport(
+        app=_app(stores, tmp_path, features="spaces,space_owner_cache", ownership=owner)
+    )
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        space = await _published(client)
+        await client.post(
+            f"/v1/spaces/{space['id']}/rpc", json=_rpc(space, "list"), headers=_as(ALICE)
+        )
+        dropped.clear()
+        owner.notify_lost(space["id"])
+
+    assert dropped == [space["id"]]
