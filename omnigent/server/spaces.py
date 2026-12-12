@@ -874,6 +874,7 @@ def create_spaces_router(
                     else None
                 ),
                 on_repair=owner_cache.drop_space,
+                on_commit=owner_cache.drop_space,
             )
             app_id = request.path_params.get("app_id")
             still_owned = (
@@ -1443,8 +1444,8 @@ def create_spaces_router(
             await _serve_space_updates(websocket, app_id, viewer, subscriber)
         finally:
             if hub.unsubscribe(subscriber):
-                # The space has no sockets left: drop its log, in a worker thread.
-                asyncio.get_running_loop().run_in_executor(None, hub.evict_if_idle, app_id)
+                # The space has no sockets left: its log is dropped on the loop, where it lives.
+                hub.evict_if_idle(app_id)
 
     async def _until_warm(app_id: str) -> SpaceCache | None:
         """Waits out the space's grace period, then returns the cache to read through."""
@@ -1485,12 +1486,14 @@ def create_spaces_router(
         *shared*, concurrent subscribes with the same set share one load.
         """
 
+        # The cursor is taken on the loop, before the store is read, so the snapshot covers it.
+        try:
+            cursor = hub.cursor(app_id, viewer.user_id)
+        except HubBusy:
+            # Every logged space is watched: this process cannot take another socket.
+            raise _Close(CLOSE_TOO_MANY) from None
+
         def load() -> tuple[dict[str, Any], Cursor]:
-            try:
-                cursor = hub.cursor(app_id, viewer.user_id)
-            except HubBusy:
-                # Every logged space is watched: this process cannot take another socket.
-                raise _Close(CLOSE_TOO_MANY) from None
             service = SpaceService(
                 space_store,
                 space_access,

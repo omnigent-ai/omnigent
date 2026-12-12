@@ -187,8 +187,8 @@ async def test_a_closed_space_marks_the_cursor_evicted_and_a_new_log_has_a_new_i
     before = hub.cursor(SPACE, "alice")
 
     hub.close_space(SPACE, CLOSE_MOVED)
-    after = hub.cursor(SPACE, "alice")
     await _settle()
+    after = hub.cursor(SPACE, "alice")
 
     assert before.space.evicted and before.space.closed == CLOSE_MOVED
     assert before.viewer.evicted
@@ -322,3 +322,21 @@ async def test_a_departed_viewers_log_does_not_hold_capacity_for_the_space() -> 
     assert bob_cursor.viewer.evicted
     assert hub.subscribe(SPACE, "carol") is not None
     hub.cursor(SPACE, "carol")  # must not raise HubBusy: bob's log is gone
+
+
+async def test_closing_a_popular_space_closes_its_sockets_in_chunks() -> None:
+    hub = SpaceUpdateHub(max_per_viewer=1000)
+    subscribers = [hub.subscribe(SPACE, f"user-{index}") for index in range(200)]
+    assert all(subscriber is not None for subscriber in subscribers)
+
+    hub.reconnect_space(SPACE)
+    closed_per_turn = []
+    for _ in range(10):
+        before = sum(subscriber.closed is not None for subscriber in subscribers)  # type: ignore[union-attr]
+        await asyncio.sleep(0)
+        closed_per_turn.append(
+            sum(subscriber.closed is not None for subscriber in subscribers) - before  # type: ignore[union-attr]
+        )
+
+    assert max(closed_per_turn) <= hub_module.WAKE_CHUNK
+    assert sum(closed_per_turn) == 200

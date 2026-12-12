@@ -839,6 +839,7 @@ class SpaceService:
         denied: Callable[[str], None] | None = None,
         memoize_access: bool = False,
         on_repair: Callable[[str], None] | None = None,
+        on_commit: Callable[[str], None] | None = None,
     ) -> None:
         """
         :param store: Where spaces are kept.
@@ -865,6 +866,9 @@ class SpaceService:
         # Called with a space ID after this request repaired its settings, so any process
         # cache that holds the old settings drops them. Reads with no cache still repair.
         self._on_repair = on_repair
+        # Called before an uncached write publishes its change, so a process cache that still
+        # holds the replaced values drops them first.
+        self._on_commit = on_commit
         self._salts: dict[str, str] = {}
 
     # -- resolving spaces and permissions ------------------------------------
@@ -3114,6 +3118,8 @@ class SpaceService:
         scopes = revision.get("collection_scopes", {})
 
         def committed(collection: str, record_id: str, version: str, deleted: bool) -> None:
+            if self._cache is None and self._on_commit is not None:
+                self._on_commit(space.id)
             scope = "viewer" if collection in scopes else "shared"
             change = {
                 "collection": collection,
