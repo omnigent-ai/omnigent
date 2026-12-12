@@ -361,6 +361,8 @@ class StartupInputOptions(BaseModel):
     #: Server-only cap retained with a forwarded input, never copied from client options.
     factory_level_cap: SkipJsonSchema[int | None] = None
     factory_source_session_id: SkipJsonSchema[str | None] = None
+    #: Server-only: the verified session that sent this input, named in its sender note.
+    sender_session_id: SkipJsonSchema[str | None] = None
 
 
 # Longest message phase or origin label kept, e.g. Codex ``"partial_answer"``.
@@ -369,6 +371,26 @@ _MAX_MESSAGE_LABEL_LENGTH = 64
 # Origin the server stamps on user messages a runner posts (e.g. sub-agent wake
 # notices). Only runner posts may carry it; the events route refuses it otherwise.
 RUNTIME_MESSAGE_ORIGIN = "runtime"
+
+
+#: Startup options that only the server may set; a client's copies are dropped on write.
+SERVER_ONLY_STARTUP_OPTIONS = frozenset(
+    {"factory_level_cap", "factory_source_session_id", "sender_session_id"}
+)
+
+
+def without_server_startup_options(data: Any) -> Any:
+    """Drop the server-only startup options from client-supplied item data."""
+    if not isinstance(data, Mapping) or not isinstance(data.get("startup_options"), Mapping):
+        return data
+    return {
+        **data,
+        "startup_options": {
+            key: value
+            for key, value in data["startup_options"].items()
+            if key not in SERVER_ONLY_STARTUP_OPTIONS
+        },
+    }
 
 
 def without_runtime_origin(data: Any) -> Any:

@@ -3761,11 +3761,13 @@ async def test_orchestrated_endpoint_requires_source(auth_client, peers, monkeyp
 async def test_startup_queue_admission_and_replay(
     auth_client, auth_app, peers, db_uri, monkeypatch, restriction, before_admission
 ):
+    from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
     from omnigent.server.startup_inputs import STARTUP_LABEL
 
     source, target, captured = peers
     store = SqlAlchemyConversationStore(db_uri)
     store.set_labels(target["id"], {STARTUP_LABEL: "pending"})
+    store.set_labels(source["id"], {_TURN_ACTOR_LABEL: "alice"})
     permissions = SqlAlchemyPermissionStore(db_uri)
     permissions.ensure_user("bob")
     startup = auth_app.state.startup_inputs
@@ -3805,6 +3807,12 @@ async def test_startup_queue_admission_and_replay(
         delivered = [body for path, body in captured.get("posts", []) if path.endswith("/events")]
         assert len(delivered) == 1
         assert f"[Message from session {source['id']}]" in json.dumps(delivered)
+        # Factory is off here. The delivered note names the verified source session, not
+        # the person whose turn sent it.
+        assert getattr(auth_app.state, "factory", None) is None
+        forwarded = json.dumps(delivered)
+        assert f"session {source['id']}; role none; acts for alice" in forwarded
+        assert 'Message sender: \\"alice\\"' not in forwarded
         assert store.list_pending_inputs(target["id"]) == []
         assert refusal in (await _send(auth_client, source, target))["detail"]
 

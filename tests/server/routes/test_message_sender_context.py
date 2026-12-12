@@ -1360,3 +1360,70 @@ async def test_runner_post_without_a_verified_parent_names_no_one(
     assert response.is_success, response.text
 
     assert framework_notices(sent[-1]["content"]) == []
+
+
+# The source session of a saved input is set by the server only. A client-sent value is dropped
+# on write, so a message can't make its note name a session it never came from.
+async def test_client_startup_option_cannot_name_another_session(
+    sender_session: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.runner.identity import token_bound_runner_id
+    from omnigent.server.routes import sessions as sessions_mod
+    from omnigent.server.routes.sessions import routes_events as events_mod
+    from tests.server.helpers import create_test_session
+
+    app, store, conv, runner, sent = sender_session
+    app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "-factory"})
+
+    async def runner_client(*_args: Any, **_kwargs: Any) -> httpx.AsyncClient:
+        return runner
+
+    async def relay_ready(*_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    monkeypatch.setattr(sessions_mod, "_get_runner_client", runner_client)
+    monkeypatch.setattr(events_mod, "_ensure_runner_relay_ready", relay_ready)
+    other = store.create_conversation(title="Other")
+    body = {
+        "type": "message",
+        "data": {
+            "role": "user",
+            "content": [{"type": "input_text", "text": "ship it"}],
+            "startup_options": {"sender_session_id": other.id},
+        },
+    }
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://server",
+        headers={"X-Forwarded-Email": ALICE},
+    ) as alice:
+        session = (await create_test_session(alice))["id"]
+        store.set_conversation_project(session, conv.project_id)
+        store.update_conversation(session, harness_override="openai-agents")
+        assert store.set_runner_id(session, token_bound_runner_id("runner-token"))
+        response = await alice.post(f"/v1/sessions/{session}/events", json=body)
+    assert response.is_success, response.text
+
+    assert framework_notices(sent[-1]["content"]) == [sender_notice(ALICE)]
+    saved = store.list_items(session, type="message").data[-1]
+    assert other.id not in json.dumps(saved.data.model_dump(mode="json"))
+
+
+# Every client boundary drops the server-only startup options, so no client can set a sender.
+def test_client_boundaries_drop_server_only_startup_options() -> None:
+    from omnigent.entities.conversation import without_server_startup_options
+
+    client = {
+        "role": "user",
+        "startup_options": {
+            "model_override": "m",
+            "factory_level_cap": 3,
+            "factory_source_session_id": "f",
+            "sender_session_id": "s",
+        },
+    }
+
+    stripped = without_server_startup_options(client)
+
+    assert stripped["startup_options"] == {"model_override": "m"}
+    assert client["startup_options"]["sender_session_id"] == "s"

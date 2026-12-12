@@ -1186,6 +1186,21 @@ def register_events_routes(
         token = (request.headers.get(RUNNER_TUNNEL_TOKEN_HEADER) or "").strip()
         return token_bound_runner_id(token) if token else None
 
+    async def _startup_input_sender(
+        sender_session_id: str,
+        conversation_store: ConversationStore,
+    ) -> str:
+        """Name the verified session that sent a saved input, or no one if it is gone.
+
+        The source was verified when the input was saved. Only the note reads this id.
+        """
+        source = await asyncio.to_thread(
+            conversation_store.get_conversation,
+            sender_session_id,
+            label_keys=parent_sender_label_keys(),
+        )
+        return parent_session_sender(source) if source is not None else NO_SENDER_NOTE
+
     async def _runner_notice_sender(
         request: Request | _RunnerEventContext | StartupInputContext,
         conv: Any,
@@ -2280,6 +2295,7 @@ def register_events_routes(
                 first=False,
                 factory_level_cap=forwarding_cap,
                 factory_source_session_id=factory_source_session_id,
+                sender_session_id=peer_source.id if peer_source is not None else None,
             )
             await startup.deliver_pending(request.app, session_id, current)
             return {
@@ -4696,6 +4712,7 @@ def register_events_routes(
                 first=False,
                 factory_level_cap=forwarding_cap,
                 factory_source_session_id=factory_source_session_id,
+                sender_session_id=peer_source.id if peer_source is not None else None,
             )
             await startup.deliver_pending(request.app, session_id, conv)
             return {
@@ -4705,6 +4722,8 @@ def register_events_routes(
         notice_sender = (
             parent_session_sender(peer_source)
             if peer_source is not None
+            else await _startup_input_sender(request.sender_session_id, conversation_store)
+            if isinstance(request, StartupInputContext) and request.sender_session_id
             else await _runner_notice_sender(request, conv, body, conversation_store)
         )
         # The agent is already loaded above, so only a message needs its harness read.
