@@ -107,6 +107,35 @@ describe("remembered full-screen modes", () => {
     setShownSpaceId(null);
     expect(useSpaceRailRequest.getState().shownSpaceId).toBeNull();
   });
+});
+
+/** Gives the page a Web Locks manager that runs each request after the one before it, as the browser does. */
+function installLockManager(): void {
+  let queue: Promise<unknown> = Promise.resolve();
+  Object.defineProperty(navigator, "locks", {
+    configurable: true,
+    value: {
+      request: (_name: string, callback: () => unknown) => {
+        const run = queue.then(() => callback());
+        queue = run.catch(() => undefined);
+        return run;
+      },
+    },
+  });
+}
+
+function removeLockManager(): void {
+  Reflect.deleteProperty(navigator, "locks");
+}
+
+describe.each([
+  ["without Web Locks", false],
+  ["with Web Locks", true],
+])("saving across tabs, %s", (_label, withLocks) => {
+  beforeEach(() => {
+    if (withLocks) installLockManager();
+  });
+  afterEach(removeLockManager);
 
   it("keeps another tab's write when this tab writes from a copy loaded before it", async () => {
     const firstTab = await openTab();
@@ -115,11 +144,28 @@ describe("remembered full-screen modes", () => {
     // The second tab writes, and the first tab's storage event has not been delivered yet.
     secondTab.rememberSpaceFullScreen("space-b", false);
     firstTab.rememberSpaceFullScreenInSession("conv_1", "space-a", true);
+    await Promise.all([firstTab.whenRememberedModesSaved(), secondTab.whenRememberedModesSaved()]);
 
     const stored = await reloadRememberedModes();
     expect(stored.fullScreenBySpace.get("space-a")).toBe(true);
     expect(stored.fullScreenBySpace.get("space-b")).toBe(false);
     expect(firstTab.useSpaceRailRequest.getState().fullScreenBySpace.get("space-b")).toBe(false);
+  });
+
+  it("saves a choice this tab's copy already holds when another tab stored a different one", async () => {
+    const firstTab = await openTab();
+    firstTab.rememberSpaceFullScreen("space-a", false);
+    await firstTab.whenRememberedModesSaved();
+    const secondTab = await openTab();
+
+    // The second tab enters full screen; the first tab hasn't had its storage event yet, so its
+    // copy still holds docked when the viewer then chooses docked there.
+    secondTab.rememberSpaceFullScreen("space-a", true);
+    await secondTab.whenRememberedModesSaved();
+    firstTab.rememberSpaceFullScreen("space-a", false);
+    await firstTab.whenRememberedModesSaved();
+
+    expect((await reloadRememberedModes()).fullScreenBySpace.get("space-a")).toBe(false);
   });
 
   it("shows another tab's choices once its storage event is delivered", async () => {
@@ -131,26 +177,12 @@ describe("remembered full-screen modes", () => {
       firstTab.useSpaceRailRequest.getState().fullScreenBySpace.get("space-b"),
     ).toBeUndefined();
 
+    // The storage event follows the write, once the write has landed.
+    await secondTab.whenRememberedModesSaved();
     dispatchStorageEvent(SPACE_FULL_SCREEN_STORAGE_KEY);
     expect(firstTab.useSpaceRailRequest.getState().fullScreenBySpace.get("space-b")).toBe(false);
   });
 
-  it("keeps the store's own choices when storage can't be read, and writes nothing it can't", async () => {
-    vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
-      throw new Error("storage blocked");
-    });
-    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
-      throw new Error("storage blocked");
-    });
-
-    const tab = await openTab();
-    expect(tab.spaceOpensFullScreen("space-a")).toBe(true);
-    tab.rememberSpaceFullScreen("space-a", false);
-    tab.rememberSpaceFullScreenInSession("conv_1", "space-b", true);
-
-    expect(tab.spaceOpensFullScreen("space-a")).toBe(false);
-    expect(tab.sessionSpaceOpensFullScreen("conv_1", "space-b")).toBe(true);
-  });
   it("keeps every choice in memory when storage can't be read, and writes them once it can", async () => {
     const getItem = vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
       throw new Error("storage blocked");
@@ -164,6 +196,7 @@ describe("remembered full-screen modes", () => {
     expect(tab.sessionSpaceOpensFullScreen("conv_1", "space-b")).toBe(true);
     // Storage that accepts writes again gets the whole of this tab's copy.
     getItem.mockRestore();
+    await tab.whenRememberedModesSaved();
     const stored = await reloadRememberedModes();
     expect(stored.fullScreenBySpace.get("space-a")).toBe(false);
     expect(
@@ -180,6 +213,7 @@ describe("remembered full-screen modes", () => {
     // Storage reads fine but refuses writes, so the second change must not drop the first.
     tab.rememberSpaceFullScreen("space-a", false);
     tab.rememberSpaceFullScreen("space-b", true);
+    await tab.whenRememberedModesSaved();
 
     expect(tab.spaceOpensFullScreen("space-a")).toBe(false);
     expect(tab.spaceOpensFullScreen("space-b")).toBe(true);
@@ -187,10 +221,59 @@ describe("remembered full-screen modes", () => {
 
     setItem.mockRestore();
     tab.rememberSpaceFullScreen("space-c", true);
+    await tab.whenRememberedModesSaved();
     const stored = await reloadRememberedModes();
     expect(stored.fullScreenBySpace.get("space-a")).toBe(false);
     expect(stored.fullScreenBySpace.get("space-b")).toBe(true);
     expect(stored.fullScreenBySpace.get("space-c")).toBe(true);
+  });
+});
+
+describe("saving with Web Locks", () => {
+  beforeEach(installLockManager);
+  afterEach(removeLockManager);
+
+  it("keeps a tab's write when another tab's write lands between its read and its write", async () => {
+    // The first tab's save holds the storage lock. The second tab's change, made while that save
+    // reads storage, waits for the lock, so the second write is not lost to the first.
+    const firstTab = await openTab();
+    const secondTab = await openTab();
+    const readItem = Storage.prototype.getItem;
+    let interleaved = false;
+    vi.spyOn(Storage.prototype, "getItem").mockImplementation(function (
+      this: Storage,
+      key: string,
+    ) {
+      if (!interleaved && key === SPACE_FULL_SCREEN_STORAGE_KEY) {
+        interleaved = true;
+        secondTab.rememberSpaceFullScreen("space-b", false);
+      }
+      return readItem.call(this, key);
+    });
+
+    firstTab.rememberSpaceFullScreen("space-a", true);
+    await firstTab.whenRememberedModesSaved();
+    await secondTab.whenRememberedModesSaved();
+
+    expect(interleaved).toBe(true);
+    const stored = JSON.parse(localStorage.getItem(SPACE_FULL_SCREEN_STORAGE_KEY) ?? "null");
+    expect(stored.spaces).toEqual([
+      { space: "space-a", fullScreen: true },
+      { space: "space-b", fullScreen: false },
+    ]);
+  });
+});
+
+describe("saving without Web Locks", () => {
+  it("writes at once when the browser has no Web Locks", async () => {
+    removeLockManager();
+    const tab = await openTab();
+
+    tab.rememberSpaceFullScreen("space-a", false);
+
+    expect(JSON.parse(localStorage.getItem(SPACE_FULL_SCREEN_STORAGE_KEY) ?? "null")).toMatchObject(
+      { spaces: [{ space: "space-a", fullScreen: false }] },
+    );
   });
 });
 

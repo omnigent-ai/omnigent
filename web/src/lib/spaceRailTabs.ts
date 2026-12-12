@@ -154,31 +154,73 @@ type ModesChange = (modes: SpaceFullScreenModes) => SpaceFullScreenModes;
  * holds, so a refused write isn't lost by the next change.
  */
 let unsavedChanges: ModesChange[] = [];
+// The last save this tab queued, so a test can wait for it.
+let queuedSaves: Promise<void> = Promise.resolve();
 
 function replayUnsavedChanges(base: SpaceFullScreenModes): SpaceFullScreenModes {
   return unsavedChanges.reduce((modes, unsaved) => unsaved(modes), base);
 }
 
-/**
- * Applies one change to the remembered modes as storage holds them now, so another tab's write
- * since this tab last looked is kept. If storage can't be read, this tab's own copy is the base.
- */
-function changeRememberedModes(change: ModesChange): void {
-  const stored = readSpaceFullScreenModes();
+function currentModes(): SpaceFullScreenModes {
   const state = useSpaceRailRequest.getState();
-  const base: SpaceFullScreenModes =
-    stored === null
-      ? { spaces: state.fullScreenBySpace, sessionSpaces: state.fullScreenBySessionSpace }
-      : replayUnsavedChanges(stored);
-  const next = change(base);
-  const needsWrite = stored === null ? next !== base : next !== stored;
-  const written = needsWrite ? writeSpaceFullScreenModes(next) : true;
-  if (written) unsavedChanges = [];
-  else if (next !== base) unsavedChanges = [...unsavedChanges, change];
+  return { spaces: state.fullScreenBySpace, sessionSpaces: state.fullScreenBySessionSpace };
+}
+
+function setModes(modes: SpaceFullScreenModes): void {
   useSpaceRailRequest.setState({
-    fullScreenBySpace: next.spaces,
-    fullScreenBySessionSpace: next.sessionSpaces,
+    fullScreenBySpace: modes.spaces,
+    fullScreenBySessionSpace: modes.sessionSpaces,
   });
+}
+
+/**
+ * Writes this tab's unsaved changes over what storage holds now, so another tab's write since this
+ * tab last looked is kept. If storage can't be read, this tab's own copy is the record.
+ */
+function writeUnsavedChanges(): void {
+  const pending = unsavedChanges.length;
+  if (pending === 0) return;
+  const stored = readSpaceFullScreenModes();
+  const modes = stored === null ? currentModes() : replayUnsavedChanges(stored);
+  // Storage already holds every change: nothing to write.
+  if (modes === stored || writeSpaceFullScreenModes(modes)) {
+    unsavedChanges = unsavedChanges.slice(pending);
+  }
+  setModes(modes);
+}
+
+/**
+ * Saves the unsaved changes. Where the browser has Web Locks, the read and the write run under the
+ * storage lock, so no other tab's write lands between them; elsewhere they run at once.
+ */
+function saveUnsavedChanges(): void {
+  const locks = typeof navigator === "undefined" ? undefined : navigator.locks;
+  if (locks === undefined || locks === null) {
+    writeUnsavedChanges();
+    return;
+  }
+  queuedSaves = queuedSaves
+    .then(() => locks.request(SPACE_FULL_SCREEN_STORAGE_KEY, writeUnsavedChanges))
+    .then(
+      () => undefined,
+      () => undefined,
+    );
+}
+
+/** Applies one change to this tab's remembered modes now, and saves it. */
+function changeRememberedModes(change: ModesChange): void {
+  const base = currentModes();
+  const next = change(base);
+  // A choice this tab's copy already holds is still saved: another tab may have stored a
+  // different one that this tab hasn't heard about yet.
+  if (next !== base) setModes(next);
+  unsavedChanges = [...unsavedChanges, change];
+  saveUnsavedChanges();
+}
+
+/** Resolves once the saves this tab has queued have run. For tests. */
+export function whenRememberedModesSaved(): Promise<void> {
+  return queuedSaves;
 }
 
 function withSpaceMode(
@@ -239,11 +281,7 @@ if (typeof window !== "undefined") {
     if (event.key !== null && event.key !== SPACE_FULL_SCREEN_STORAGE_KEY) return;
     const stored = readSpaceFullScreenModes();
     if (stored === null) return;
-    const modes = replayUnsavedChanges(stored);
-    useSpaceRailRequest.setState({
-      fullScreenBySpace: modes.spaces,
-      fullScreenBySessionSpace: modes.sessionSpaces,
-    });
+    setModes(replayUnsavedChanges(stored));
   });
 }
 

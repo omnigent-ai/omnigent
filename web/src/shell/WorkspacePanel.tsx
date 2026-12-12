@@ -1989,8 +1989,12 @@ function WorkspacePanelImpl({
       ((rightRailTab === "browser" && browsers.selected === null) ||
         (rightRailTab === "chrome-browser" && !chromeBrowserTabShown && !chromeBrowserWaiting) ||
         (rightRailTab === "sidechat" && sideChats.selected === null) ||
-        // A saved space tab waits for the session's spaces before it counts as gone.
-        (rightRailTab === "space" && spaceRail.selected === null && !spaceRail.loading)) &&
+        // A saved space tab waits for the session's spaces: a failed load leaves them unknown, and
+        // the tab is kept until a later load says whether it is gone.
+        (rightRailTab === "space" &&
+          spaceRail.selected === null &&
+          spaceRail.listKnown &&
+          !spaceRail.loading)) &&
       selectedFilePath === null &&
       selectedTerminalKey === null
     ) {
@@ -2003,6 +2007,7 @@ function WorkspacePanelImpl({
     chromeBrowserWaiting,
     sideChats.selected,
     spaceRail.selected,
+    spaceRail.listKnown,
     spaceRail.loading,
     selectedFilePath,
     selectedTerminalKey,

@@ -146,6 +146,7 @@ def test_a_full_screen_space_survives_crossing_the_phone_breakpoint(
     base = spaces_server
     space_id, session_id = space_with_session(base, f"Breakpoint {start['width']}")
     url = f"{base}/c/{session_id}?space={space_id}"
+    rail = page.get_by_role("complementary", name="Workspace")
     page.set_viewport_size(start)
     page.goto(url)
     for viewport in then:
@@ -153,6 +154,8 @@ def test_a_full_screen_space_survives_crossing_the_phone_breakpoint(
         expect(page).to_have_url(url, timeout=_UI_MS)
         page.set_viewport_size(viewport)
         if viewport == _DESKTOP:
+            # The space still fills the desktop panel after the resize.
+            expect(rail).to_have_attribute("data-maximized", "true", timeout=_UI_MS)
             sidebar = expect(page.locator('aside[aria-label="Conversations"]'))
             if start == _DESKTOP:
                 sidebar.not_to_have_attribute("inert", "", timeout=_UI_MS)
