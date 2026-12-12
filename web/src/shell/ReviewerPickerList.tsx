@@ -73,11 +73,13 @@ export interface ReviewerPickerNote {
 export interface ReviewerPeopleSource {
   /** The repository's users and teams that can be asked; teams by slug. */
   assignable: readonly PullRequestReviewCandidate[];
-  /**
-   * Who this user requested reviews from on this device, most recent first, then who was asked
-   * on the same author's other PRs in this organization that this app has already read.
-   */
+  /** Who this user requested reviews from on this device, most recent first. */
   requested: readonly Person[];
+  /**
+   * Who was asked on the same author's other PRs in this organization that this app has already
+   * read. Offered under Recent before typing, and ranked last on ties once something is typed.
+   */
+  seen: readonly Person[];
   /** Nothing has answered yet, so an empty list means "still reading". */
   pending: boolean;
   /** Notes in the order they show: teams left unlisted, then a failure or a partial list. */
@@ -133,16 +135,12 @@ export function useReviewerPeopleSource(
   const candidates = usePullRequestReviewCandidates(conversationId, prUrl, open);
   // The host searches for the typed text beyond the listed candidates.
   const hostSearch = useHostReviewerSearch(conversationId, prUrl, query, open);
-  const recent = useRequestedReviewers(prUrl);
+  const requested = useRequestedReviewers(prUrl);
   const queryClient = useQueryClient();
   // Read as the picker opens: the PRs read while it's open don't move its rows.
   const seen = useMemo(
     () => (open ? reviewersSeenNear(queryClient, prUrl) : []),
     [open, queryClient, prUrl],
-  );
-  const requested = useMemo(
-    () => (seen.length > 0 ? [...recent, ...seen] : recent),
-    [recent, seen],
   );
   const notes: ReviewerPickerNote[] = [];
   // The account the list was read as can't see the repository's teams: say whose list it is.
@@ -160,6 +158,7 @@ export function useReviewerPeopleSource(
   return {
     assignable: hostSearch.candidates.length > 0 ? [...listed, ...hostSearch.candidates] : listed,
     requested,
+    seen,
     pending: candidates.isPending || hostSearch.searching,
     notes,
   };
@@ -292,6 +291,7 @@ function PickerNote({ note }: { note: ReviewerPickerNote }) {
  */
 export function ReviewerPickerList({
   people,
+  recent = NO_TARGETS,
   query,
   onQueryChange,
   typed,
@@ -307,6 +307,8 @@ export function ReviewerPickerList({
 }: {
   /** Everyone to offer, prepared once per list change. */
   people: readonly PreparedPerson[];
+  /** Who to offer under Recent before anything is typed, in order, each once; from `people`. */
+  recent?: readonly PullRequestReviewerTarget[];
   query: string;
   onQueryChange: (query: string) => void;
   /** What the typed text asks for, where it names someone. */
@@ -343,11 +345,23 @@ export function ReviewerPickerList({
   const leading = (person: Person) =>
     query.trim() === "" && checkedAtOpen.has(pullRequestReviewerKey(person));
   const requestedRows = ranked.map(({ person }) => person).filter(leading);
-  // Unfiltered, the people this user asked before come next, ahead of the repository's list.
-  const recent = ({ person, source }: PreparedPerson) =>
-    query.trim() === "" && source === "requested" && !leading(person);
-  const recentRows = ranked.filter(recent).map(({ person }) => person);
-  const rest = ranked.filter((entry) => !leading(entry.person) && !recent(entry));
+  // Unfiltered, the people asked before come next, ahead of the repository's list.
+  const recentRows = useMemo(() => {
+    if (query.trim() !== "") return [];
+    const byKey = new Map(people.map(({ person }) => [pullRequestReviewerKey(person), person]));
+    const listed = new Set<string>();
+    return recent.flatMap((target) => {
+      const key = pullRequestReviewerKey(target);
+      const person = byKey.get(key);
+      if (!person || checkedAtOpen.has(key) || listed.has(key)) return [];
+      listed.add(key);
+      return [person];
+    });
+  }, [query, people, recent, checkedAtOpen]);
+  const recentKeys = new Set(recentRows.map(pullRequestReviewerKey));
+  const rest = ranked.filter(
+    ({ person }) => !leading(person) && !recentKeys.has(pullRequestReviewerKey(person)),
+  );
   const users = rest.filter(({ person }) => person.kind === "user").map(({ person }) => person);
   const teams = rest.filter(({ person }) => person.kind === "team").map(({ person }) => person);
   const typedTarget = typed(query);

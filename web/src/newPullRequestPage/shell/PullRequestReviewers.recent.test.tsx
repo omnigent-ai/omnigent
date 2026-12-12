@@ -34,7 +34,8 @@ vi.mock("@/lib/host", async (importOriginal) => ({
 
 const PR_URL = "https://github.com/acme/app/pull/7";
 const OTHER_PR = "https://github.com/acme/app/pull/8";
-const REVIEWERS_PATH = "/v1/sessions/conv_1/resources/github/reviewers";
+// Any session's reviewers resource: the candidate list on GET, a request on POST.
+const REVIEWERS_PATH = /^\/v1\/sessions\/[^/]+\/resources\/github\/reviewers$/;
 const alice: PullRequestReviewCandidate = { login: "alice", kind: "user", name: "Alice Liddell" };
 
 /** Stub fetch: the candidate list answers `listed`, and reviewer requests succeed. */
@@ -44,7 +45,7 @@ function stubFetch(listed: () => Response | Promise<Response>) {
     "fetch",
     vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
       const url = new URL(String(input), "http://localhost");
-      if (url.pathname !== REVIEWERS_PATH) {
+      if (!REVIEWERS_PATH.test(url.pathname)) {
         return Promise.resolve(new Response("{}", { status: 404 }));
       }
       if (init?.method === "POST") {
@@ -91,12 +92,12 @@ function overview(
   };
 }
 
-function renderReviewers(client: QueryClient, prUrl = PR_URL) {
-  client.setQueryData(["pr-page-github-info", "conv_1", prUrl], overview(prUrl, "dev", []));
+function renderReviewers(client: QueryClient, prUrl = PR_URL, conversationId = "conv_1") {
+  client.setQueryData(["pr-page-github-info", conversationId, prUrl], overview(prUrl, "dev", []));
   return render(
     <QueryClientProvider client={client}>
       <PullRequestReviewers
-        conversationId="conv_1"
+        conversationId={conversationId}
         prUrl={prUrl}
         reviewers={[]}
         author="dev"
@@ -196,6 +197,49 @@ it("offers who was asked on the author's other PRs here, however they were asked
       .getAllByRole("option")
       .map((option) => option.textContent),
   ).toEqual(["kim", "Team core"]);
+  // Taken from what was read already: the only call is the candidates read the picker makes.
+  expect(vi.mocked(fetch).mock.calls.map(([input]) => String(input))).toEqual([
+    expect.stringMatching(/\/v1\/sessions\/conv_1\/resources\/github\/reviewers\?/),
+  ]);
+});
+
+it("ranks typed matches as the repository lists them, whoever was asked on other PRs", async () => {
+  const kia: PullRequestReviewCandidate = { login: "kia", kind: "user", name: null };
+  const kiz: PullRequestReviewCandidate = { login: "kiz", kind: "user", name: null };
+  stubFetch(() => json({ object: "list", data: [kia, kiz], has_more: false }));
+  const client = newClient();
+  client.setQueryData(
+    ["pr-page-github-info", "conv_2", OTHER_PR],
+    overview(OTHER_PR, "dev", [{ login: "kiz", kind: "user", state: "PENDING" }]),
+  );
+  renderReviewers(client);
+  openPicker();
+  await screen.findByRole("option", { name: /^kia/ });
+  fireEvent.change(screen.getByRole("combobox", { name: "Filter reviewers" }), {
+    target: { value: "ki" },
+  });
+
+  // Seen on another PR isn't asked by this user: it gets no lead once something is typed.
+  const people = screen.getByRole("group", { name: "People" });
+  expect(
+    within(people)
+      .getAllByRole("option")
+      .map((option) => option.textContent)
+      .filter((text) => !text?.includes("Not in list")),
+  ).toEqual(["kia", "kiz"]);
+});
+
+it("lists someone under Recent once, not again under People", async () => {
+  recordRequestedReviewers(PR_URL, [{ login: "alice", kind: "user" }], requestedReviewersOwner());
+  stubFetch(() => json({ object: "list", data: [alice], has_more: false }));
+  renderReviewers(newClient());
+  openPicker();
+
+  const recent = await screen.findByRole("group", { name: "Recent" });
+  expect(within(recent).getByRole("option", { name: /^alice/ })).toBeVisible();
+  await waitFor(() => expect(screen.queryByText("Loading the rest of the reviewers…")).toBeNull());
+  expect(screen.getAllByRole("option", { name: /^alice/ })).toHaveLength(1);
+  expect(screen.queryByRole("group", { name: "People" })).toBeNull();
 });
 
 it("reads the repository's candidates once for its PRs in a session", async () => {
@@ -212,4 +256,22 @@ it("reads the repository's candidates once for its PRs in a session", async () =
   expect(await screen.findByRole("option", { name: /^alice/ })).toBeVisible();
   await act(async () => {});
   expect(reads).toHaveBeenCalledTimes(1);
+});
+
+it.each([
+  ["another repository", "https://github.com/acme/web/pull/3", "conv_1"],
+  ["another session", OTHER_PR, "conv_2"],
+])("reads the candidates again for %s", async (_case, nextPr, nextSession) => {
+  const reads = stubFetch(() => json({ object: "list", data: [alice], has_more: false }));
+  const client = newClient();
+  const first = renderReviewers(client);
+  openPicker();
+  expect(await screen.findByRole("option", { name: /^alice/ })).toBeVisible();
+  closePicker();
+  first.unmount();
+
+  renderReviewers(client, nextPr, nextSession);
+  openPicker();
+  expect(await screen.findByRole("option", { name: /^alice/ })).toBeVisible();
+  expect(reads).toHaveBeenCalledTimes(2);
 });

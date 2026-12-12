@@ -19,8 +19,18 @@ export interface Person {
   name: string | null;
 }
 
-/** Where a person came from, best first: ties in a match go to the earlier source. */
-export const PERSON_SOURCES = ["reviewer", "requested", "recent", "assignable", "member"] as const;
+/**
+ * Where a person came from, best first: ties in a match go to the earlier source. `seen` is last:
+ * someone only seen on other PRs never leads anyone the other sources list.
+ */
+export const PERSON_SOURCES = [
+  "reviewer",
+  "requested",
+  "recent",
+  "assignable",
+  "member",
+  "seen",
+] as const;
 export type PersonSource = (typeof PERSON_SOURCES)[number];
 
 export interface PreparedPerson {

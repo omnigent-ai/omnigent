@@ -230,13 +230,14 @@ function PullRequestReviewerPicker({
     if (!open) setQuery("");
   }, [open]);
   const source = useReviewerPeopleSource(conversationId, prUrl, open, query);
-  const { requested: requestedHere, assignable } = source;
+  const { requested: requestedHere, assignable, seen } = source;
   // Folded once per list change; each keystroke only ranks.
   const people = useMemo(() => {
     const merged = mergePeople({
       reviewer: reviewers.map(({ login, kind }) => ({ login, kind, name: null })),
       requested: requestedHere,
       assignable,
+      seen,
     });
     // GitHub refuses a review request from the PR's author.
     return preparePeople(
@@ -245,7 +246,9 @@ function PullRequestReviewerPicker({
           person.kind === "team" || person.login.toLowerCase() !== author?.toLowerCase(),
       ),
     );
-  }, [reviewers, requestedHere, assignable, author]);
+  }, [reviewers, requestedHere, assignable, seen, author]);
+  // Who this user asked here before, then who was asked on the author's other PRs.
+  const recent = useMemo(() => [...requestedHere, ...seen], [requestedHere, seen]);
 
   return (
     <Popover open={open} onOpenChange={setOpen}>
@@ -268,6 +271,7 @@ function PullRequestReviewerPicker({
       >
         <ReviewerPickerList
           people={people}
+          recent={recent}
           query={query}
           onQueryChange={setQuery}
           typed={typedReviewer}
