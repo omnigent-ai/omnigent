@@ -1067,7 +1067,8 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
       changeFeed.state = 'unknown';
       checkChanges();
     }
-    if (changeFeed.state === 'unknown') {
+    // Wait only for a check that is in flight; a bootstrap that never started must not hold the watch.
+    if (changeFeed.state === 'unknown' && changeFeed.controller !== null) {
       record.deferred = true;
     } else {
       record.poll();

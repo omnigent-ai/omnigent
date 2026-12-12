@@ -507,6 +507,11 @@ function newMount(): FrameMount {
  * Whether the frame's page is off screen to it: parked, or on a surface that does not show it now.
  * A caller that does not say (a template preview) leaves it on screen.
  */
+/** Whether the browser tab is in the background, which parks the space's update socket too. */
+function documentHidden(): boolean {
+  return typeof document !== "undefined" && document.visibilityState === "hidden";
+}
+
 function frameOffScreen(parked: boolean, ticketsActive: boolean | undefined): boolean {
   return parked || ticketsActive === false;
 }
@@ -1398,7 +1403,7 @@ export function SpaceFrame({
             latest.app.id,
             {
               revisionId: latest.content.revision_id,
-              hidden: frameOffScreen(parkedRef.current, latest.ticketsActive),
+              hidden: frameOffScreen(parkedRef.current, latest.ticketsActive) || documentHidden(),
             },
             {
               onFrame: (frame) => {
@@ -1582,7 +1587,13 @@ export function SpaceFrame({
   const offScreen = frameOffScreen(parked, ticketsActive);
   useEffect(() => {
     bridgeRef.current?.setHidden(offScreen);
-    pushRef.current?.setHidden(offScreen);
+    pushRef.current?.setHidden(offScreen || documentHidden());
+  }, [offScreen]);
+  // A backgrounded tab parks the update socket as an off-screen frame does.
+  useEffect(() => {
+    const onVisibilityChange = () => pushRef.current?.setHidden(offScreen || documentHidden());
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => document.removeEventListener("visibilitychange", onVisibilityChange);
   }, [offScreen]);
   // Parked, the frame's polls wait and what it showed over the page closes. Shown again while
   // connected, it counts as a frame of its space coming up, for a page waiting for one.

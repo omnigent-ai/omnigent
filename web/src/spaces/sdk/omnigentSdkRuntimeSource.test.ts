@@ -1023,6 +1023,22 @@ describe("omnigent SDK runtime", () => {
       expect(listsOf("cards").length).toBeGreaterThan(reads);
     });
 
+    it("reads a watch created after push takes over from a page that started hidden", async () => {
+      await pushEvent({ event: "ui.visibility", hidden: true });
+      client.data.collection("cards").watch(() => undefined);
+      await pushEvent({ event: "space.push", live: true });
+      await snapshotOf({ cards: [] });
+      await pushEvent({ event: "ui.visibility", hidden: false });
+
+      const notes: OmnigentWatchSnapshot[] = [];
+      client.data.collection("notes").watch((snapshot) => notes.push(snapshot));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(listsOf("notes")).toHaveLength(1);
+      answerEveryList([]);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(notes.at(-1)?.status).toBe("live");
+    });
+
     it("returns to periodic checks when push goes down", async () => {
       await pushEvent({ event: "space.push", live: true });
       client.data.collection("cards").watch(() => undefined);

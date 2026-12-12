@@ -1,19 +1,4 @@
-// The space update stream: one WebSocket per space per tab, shared by the frames that show the
-// space (`WS /v1/spaces/{app_id}/updates`, owner-keyed). The host holds the socket, since a
-// sandboxed frame cannot open one, and hands each frame what it needs through its bridge.
-//
-// Protocol: a subscribe names the collections the frames watch, with their list limits. The
-// server answers with a snapshot of each collection's first `limit` records (ids and versions),
-// then pushes changes as they happen. The snapshot is the reconciliation: each frame compares it
-// with what its watches hold, and re-reads only the watches that differ. A new watch after the
-// socket opened sends a fresh subscribe on the same socket.
-//
-// Lifecycle: a socket opens when the first frame subscribes and closes when the last one leaves.
-// It reconnects with jittered backoff, and a 4409 close (the space moved) reconnects at once. A
-// missing heartbeat for HEARTBEAT_DEAD_MS counts as dead. While every subscriber is hidden, the
-// socket closes after PARK_AFTER_HIDDEN_MS and reopens when one shows again. Close codes 4404
-// (feature off or space unknown) and 4403 (permission denied), and a `revoked` frame, end push
-// for the page: those spaces are read by polling, and a refused space is not retried until reload.
+// Shares one owner-routed update socket per Space; handles reconciliation, reconnects, and hidden parking.
 
 import { resolveWebSocketUrl } from "@/lib/host";
 import { nextReconnectDelay } from "@/lib/reconnectBackoff";
@@ -312,6 +297,9 @@ export class SpacePushHub {
   private connect(channel: Channel): void {
     if (channel.refused || channel.subscribers.size === 0) return;
     channel.retryTimer = null;
+    // A reconnect uses the owner key learned since the last socket, not the one it opened with.
+    const learned = this.routingKeyOf(channel.appId);
+    if (learned !== undefined) channel.routingKey = learned;
     let socket: SpacePushSocket;
     try {
       socket = this.open(this.url(channel.appId, channel.routingKey));

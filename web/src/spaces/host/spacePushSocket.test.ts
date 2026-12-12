@@ -275,6 +275,22 @@ describe("SpacePushHub", () => {
     expect(first.live.at(-1)).toBe(true);
   });
 
+  it("reconnects with the owner key learned since the last socket", async () => {
+    const subscription = hub.subscribe(
+      "app-1",
+      { revisionId: "r1", hidden: false },
+      listenerLog().listener,
+    );
+    subscription?.watchCollection("cards", 50);
+    lastSocket().open();
+    lastSocket().receive({ type: "snapshot", collections: {} });
+
+    keys["app-1"] = KEY_B;
+    lastSocket().drop(1006);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(opened.at(-1)?.url).toBe(`ws://test/app-1?key=${KEY_B}`);
+  });
+
   it("does not reopen a refused space for a frame that mounts after the others left", () => {
     const first = hub.subscribe(
       "app-1",
