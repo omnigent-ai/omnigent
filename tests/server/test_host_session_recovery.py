@@ -19,6 +19,7 @@ from omnigent.server.host_session_recovery import HostSessionRecoverer, record_t
 from omnigent.server.managed_hosts import ManagedSandboxConfig, ManagedSandboxDeployment
 from omnigent.server.startup_inputs import ManagedStartupInputs
 from omnigent.session_recovery import (
+    RECOVERY_ATTEMPT_S,
     RECOVERY_MAX_AGE_S,
     RECOVERY_NOTICE,
     RECOVERY_PROMPT,
@@ -1065,10 +1066,13 @@ def restart_server(recovery: Any, monkeypatch: pytest.MonkeyPatch) -> Any:
 
 async def assert_queued_input_restarted_once_and_drained(recovery: Any, restarted: Any) -> None:
     session_id = recovery.conv.id
-    await restarted.service.recover(recovery.connection, [])
     try:
-        await poll_until_async(lambda: not recovery.store.list_pending_inputs(session_id))
+        # The first pass launches without waiting; the host's next pass drains once it is online.
+        await restarted.service.recover(recovery.connection, [])
         recovery.launch.assert_awaited_once()
+        assert restarted.delivered == []
+        await restarted.service.recover(recovery.connection, [])
+        await poll_until_async(lambda: not recovery.store.list_pending_inputs(session_id))
         assert len(restarted.delivered) == 1
         recovery.initializer.initialize.assert_not_awaited()
         await restarted.service.recover(recovery.connection, [])
@@ -1137,6 +1141,34 @@ async def test_queued_input_restart_requires_host_opt_in(
         recovery.initializer.initialize.assert_not_awaited()
         return
     await assert_queued_input_restarted_once_and_drained(recovery, restarted)
+
+
+@pytest.mark.asyncio
+async def test_runner_that_never_comes_online_is_reported_once_after_its_window(
+    recovery: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    queued_input(recovery.store, recovery.conv.id)
+    restarted = restart_server(recovery, monkeypatch)
+
+    async def launch_without_runner(conv: Any, store: Any, *_: Any, **__: Any) -> Any:
+        store.replace_runner_id(conv.id, "new")
+        return SimpleNamespace(runner_id="new", error=None, error_code=None)
+
+    recovery.launch.side_effect = launch_without_runner
+    try:
+        await restarted.service.recover(recovery.connection, [])
+        recovery.clock[0] += RECOVERY_ATTEMPT_S
+        await restarted.service.recover(recovery.connection, [])
+        assert recovery.publish_status.call_count == 0
+        recovery.clock[0] += 1
+        await restarted.service.recover(recovery.connection, [])
+        await restarted.service.recover(recovery.connection, [])
+        recovery.launch.assert_awaited_once()
+        assert recovery.publish_status.call_count == 1
+        assert recovery.publish_status.call_args.args[1] == "failed"
+        assert restarted.delivered == []
+    finally:
+        await restarted.inputs.shutdown()
 
 
 @pytest.mark.asyncio

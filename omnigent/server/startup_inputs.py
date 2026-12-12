@@ -1810,6 +1810,9 @@ class ManagedStartupInputs:
             _publish_sandbox_status(session_id, "failed", message)
             _publish_status(session_id, "failed", failure_origin="startup_input_failed")
 
+    # Public name for host session recovery, which reports queued restart failures.
+    report_failure = _report_failure
+
     async def shutdown(self) -> None:
         self._factory_idle_unsubscribe()
         self._factory_idle_loop = None
