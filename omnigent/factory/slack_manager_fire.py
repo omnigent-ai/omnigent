@@ -46,6 +46,14 @@ async def manager_fire_problem(
     check: Callable[[], Awaitable[None]],
 ) -> tuple[str, str] | None:
     """Ordinary tasks return without a query; disabled marked managers stay inert."""
+    from omnigent.server.scheduled.source_session import (
+        MANAGER_CHECKPOINT,
+        MANAGER_CHECKPOINT_CLAIM,
+    )
+
+    # Each run names only the checkpoint its own binding read carries.
+    MANAGER_CHECKPOINT.set(None)
+    MANAGER_CHECKPOINT_CLAIM.set(None)
     target = factory_target(task.prompt)
     if target is None:
         return None
@@ -63,27 +71,55 @@ async def manager_fire_problem(
     if preflight is None:
         return "Slack manager preparation is unavailable.", "factory_slack_binding_unavailable"
     await check()
-    problem = await asyncio.to_thread(preflight, tasks, task, target)
+    loaded: dict[str, Any] = {}
+    problem = await asyncio.to_thread(preflight, tasks, task, target, loaded=loaded)
     if problem is not None:
         _logger.warning("scheduled fire: Slack manager %s did not run: %s", task.id, problem)
         return problem, "factory_slack_binding_unavailable"
+    publish_manager_checkpoint(app_state, task, loaded.get("binding"))
     return None
 
 
-async def load_manager_checkpoint(app_state: Any, task: ScheduledTask) -> None:
-    """Name a replaced manager's checkpoint in this run's prompt; flag-off reads nothing."""
-    from omnigent.factory.beta.slack_manager import consume_manager_checkpoint
-    from omnigent.server.scheduled.source_session import MANAGER_CHECKPOINT
+def publish_manager_checkpoint(app_state: Any, task: ScheduledTask, payload: Any) -> None:
+    """Name a replaced manager's checkpoint in this run, from the binding preflight read."""
+    from omnigent.factory.beta.slack_manager import CHECKPOINT_FIELD, CHECKPOINT_TASK_FIELD
+    from omnigent.server.scheduled.source_session import (
+        MANAGER_CHECKPOINT,
+        MANAGER_CHECKPOINT_CLAIM,
+    )
 
-    target = factory_target(task.prompt)
     flags = getattr(app_state, "feature_flags", None)
-    factory = getattr(app_state, "factory", None)
-    checkpoint = None
+    if payload is None or flags is None:
+        return
+    if not flags.enabled(Feature.FACTORY_SLACK_MANAGER_LAZY_START):
+        return
+    target = factory_target(task.prompt)
+    value = payload.get(CHECKPOINT_FIELD)
     if (
-        target is not None
-        and factory is not None
-        and flags is not None
-        and flags.enabled(Feature.FACTORY_SLACK_MANAGER_LAZY_START)
+        target is None
+        or payload.get(CHECKPOINT_TASK_FIELD) != task.id
+        or not isinstance(value, str)
     ):
-        checkpoint = await asyncio.to_thread(consume_manager_checkpoint, factory, target, task.id)
-    MANAGER_CHECKPOINT.set(checkpoint)
+        return
+    MANAGER_CHECKPOINT.set(value)
+    MANAGER_CHECKPOINT_CLAIM.set((target, task.id))
+
+
+async def clear_manager_checkpoint_after_send(app_state: Any) -> None:
+    """Stop naming the checkpoint once this run's prompt was accepted; a skipped run keeps it."""
+    from omnigent.factory.beta.slack_manager import clear_manager_checkpoint
+    from omnigent.server.scheduled.source_session import MANAGER_CHECKPOINT_CLAIM
+
+    claim = MANAGER_CHECKPOINT_CLAIM.get()
+    factory = getattr(app_state, "factory", None)
+    if claim is None or factory is None:
+        return
+    MANAGER_CHECKPOINT_CLAIM.set(None)
+    target, task_id = claim
+    try:
+        await asyncio.to_thread(clear_manager_checkpoint, factory, target, task_id)
+    except Exception:
+        # The note repeats on the next run, which the agent's own checkpoint then supersedes.
+        _logger.warning(
+            "Could not clear the checkpoint of Slack manager %s", task_id, exc_info=True
+        )

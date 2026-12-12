@@ -685,10 +685,16 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                     actor=caller.user_id,
                 )
                 candidate_id = payload.get("manager_candidate_task_id")
-                if candidate_id:
-                    # A replacement a crash left before its swap is not the link's manager.
+                if candidate_id and (
                     retire_candidate(
                         request.app.state.factory, caller.project.id, key, candidate_id
+                    )
+                    == "failed"
+                ):
+                    # Keep the pointer, so a retried Unlink still finds the replacement.
+                    raise OmnigentError(
+                        "Could not remove a Slack manager replacement; retry Unlink",
+                        code=ErrorCode.CONFLICT,
                     )
                 retired = "manager_removed"
                 if task_id:

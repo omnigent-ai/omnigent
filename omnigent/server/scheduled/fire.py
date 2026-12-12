@@ -87,7 +87,7 @@ from omnigent.entities import Conversation, ScheduledTask, ScheduledTaskRun
 from omnigent.entities.workflow import Workflow
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.slack_manager_fire import (
-    load_manager_checkpoint,
+    clear_manager_checkpoint_after_send,
     manager_fire_problem,
     skip_disabled_manager_fire,
 )
@@ -1017,7 +1017,6 @@ async def _run_fire_for_task(
     if manager_problem is not None:
         await recorder.finish("skipped", error=manager_problem[0], error_code=manager_problem[1])
         return
-    await load_manager_checkpoint(deps.app_state, task)
     if is_proactive_task(task):
         skip = await asyncio.to_thread(fire_skip_reason, deps.app_state, deps.agent_store, task)
         if skip is not None:
@@ -1605,6 +1604,7 @@ async def _continue_session(
         return
     else:
         await _settle_run_label(deps, session_id, recorder.run_id, stamp, sent=True)
+        await clear_manager_checkpoint_after_send(deps.app_state)
     finally:
         _PROMPT_SEND_PROGRESS.reset(progress_token)
     await recorder.finish("succeeded", conversation_id=session_id)

@@ -103,7 +103,6 @@ if TYPE_CHECKING:
     from omnigent.stores.comment_store import CommentStore
     from omnigent.stores.conversation_store import ConversationStore
     from omnigent.stores.file_store import FileStore
-    from omnigent.stores.scheduled_task_store import ScheduledTaskStore
 
 _logger = logging.getLogger(__name__)
 
@@ -342,9 +341,7 @@ class FactoryRuntime:
         self.slack_manager_mutation_problem: (
             Callable[[ScheduledTask, tuple[str, str], str], str | None] | None
         ) = None
-        self.slack_manager_preflight: (
-            Callable[[ScheduledTaskStore, ScheduledTask, tuple[str, str]], str | None] | None
-        ) = None
+        self.slack_manager_preflight: Callable[..., str | None] | None = None
         self.agent_store = agent_store
         self.agent_cache = agent_cache
         self.artifact_store = artifact_store

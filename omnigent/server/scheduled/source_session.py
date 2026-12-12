@@ -54,6 +54,10 @@ class SourceCopyIncompleteError(RuntimeError):
 
 # The replaced-manager checkpoint a manager run's prompt names; set per run by the fire path.
 MANAGER_CHECKPOINT: ContextVar[str | None] = ContextVar("manager_checkpoint", default=None)
+# The (target, task id) whose checkpoint this run named; cleared once its prompt is accepted.
+MANAGER_CHECKPOINT_CLAIM: ContextVar[tuple[tuple[str, str], str] | None] = ContextVar(
+    "manager_checkpoint_claim", default=None
+)
 
 
 def run_prompt_text(task: ScheduledTask) -> str:
