@@ -16,12 +16,14 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import itertools
 import json
 import time
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
 from starlette.responses import JSONResponse, Response
@@ -30,6 +32,12 @@ from omnigent.db.db_models import current_workspace_id
 from omnigent.debug_logging import add_audit_attrs, mark_request_audit_suppressed
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
+from omnigent.runtime.space_data_stream import (
+    CLOSE_MOVED,
+    CLOSE_TOO_MANY,
+    SpaceUpdateHub,
+    Subscriber,
+)
 from omnigent.server.auth import LEVEL_READ, RESERVED_USER_LOCAL, AuthProvider
 from omnigent.server.feature_flags import Feature, FeatureFlags
 from omnigent.server.permissions import check_session_access
@@ -50,9 +58,11 @@ from omnigent.spaces.access import (
     workspace_registration,
 )
 from omnigent.spaces.actions import ACTION_STATES
+from omnigent.spaces.changes import ChangeLog
 from omnigent.spaces.constraints import ConstraintViolation
 from omnigent.spaces.documents import WriteOutcome
 from omnigent.spaces.frame_errors import ReportRateLimiter, frame_error_fields
+from omnigent.spaces.ownership import SingleProcessOwnership, SpaceOwnership
 from omnigent.spaces.progress import SessionStateReader
 from omnigent.spaces.service import SpaceError, SpaceService, SpaceViewer, canonical_bytes
 from omnigent.spaces.telemetry import note
@@ -65,7 +75,10 @@ from omnigent.stores.space_store import (
     InvalidInput,
     NotFound,
     SpaceStore,
+    StoreError,
+    is_space_id,
 )
+from omnigent.stores.space_store.cache import SpaceCache
 from omnigent.telemetry import emit as _tel_emit
 from omnigent.telemetry.anon import current_anon_user_id as _tel_current_anon_user_id
 from omnigent.telemetry.events import (
@@ -135,6 +148,11 @@ _SPACE_ERRORS = (
 def spaces_enabled(state: Any) -> bool:
     """Whether the server's ``spaces`` release feature is on."""
     return getattr(state, "feature_flags", FeatureFlags()).enabled(Feature.SPACES)
+
+
+def space_owner_cache_enabled(state: Any) -> bool:
+    """Whether the owner cache and routing keys are on. Read per request, so it turns off live."""
+    return getattr(state, "feature_flags", FeatureFlags()).enabled(Feature.SPACE_OWNER_CACHE)
 
 
 def _validation_message(error: RequestValidationError) -> tuple[str, dict]:
@@ -216,8 +234,170 @@ async def _body(request: Request, limit: int = MAX_HTTP_BODY_BYTES) -> dict:
     return value
 
 
+@dataclass(frozen=True)
+class _OwnerDecision:
+    """How a space request meets the owner cache.
+
+    :param cache: The cache the request may read and write through; ``None`` reads the store.
+    :param drop: Drops the space's cached state, to run off the loop before the request; ``None``
+        when there is none to drop.
+    :param routing_key: The key to name in a ``wrong_replica`` refusal, or ``None`` to serve.
+    """
+
+    cache: SpaceCache | None = None
+    drop: Callable[[str], None] | None = None
+    routing_key: str | None = None
+    # The cache an uncached request may have raced with; checked again once the request is done.
+    watched: SpaceCache | None = None
+    # Ownership is unknown: reads go uncached, and writes are refused until it is known again.
+    unknown: bool = False
+    # The space was just acquired and is inside its grace period: served uncached.
+    warming: bool = False
+    # The feature was just turned on here: served uncached now, without waiting for the warm-up.
+    flag_warming: bool = False
+    # The grace period is over: the space's cache is reset and caught up before this request.
+    catch_up: Callable[[str], bool] | None = None
+
+
+# How long a socket waits after a change before it sends the frame, so a burst is one frame.
+SPACE_UPDATES_COALESCE_SECONDS = 0.25
+# Keepalive interval; a heartbeat does no store I/O.
+SPACE_UPDATES_HEARTBEAT_SECONDS = 30.0
+# How often a socket re-reads the feature flag, so it closes soon after the flag turns off.
+SPACE_UPDATES_FLAG_CHECK_SECONDS = 1.0
+# Bounds on what a client may ask for in one subscribe.
+SPACE_UPDATES_MAX_MESSAGE_BYTES = 4096
+SPACE_UPDATES_MAX_COLLECTIONS = 64
+SPACE_UPDATES_MAX_LIMIT = 500
+SPACE_UPDATES_MAX_SNAPSHOT_ITEMS = 2000
+# Changed ids one collection may carry in a frame before the frame asks for a re-read.
+SPACE_UPDATES_MAX_IDS_PER_COLLECTION = 256
+# Events a socket holds while its snapshot is computed; past this it closes and re-reads.
+SPACE_UPDATES_MAX_HELD_EVENTS = 1024
+
+
+class _Close(Exception):
+    """Ends a space update socket with a close code."""
+
+    def __init__(self, code: int) -> None:
+        super().__init__(code)
+        self.code = code
+
+
+def _parse_subscribe(message: dict[str, Any]) -> tuple[str, list[tuple[str, int]]]:
+    """The revision and ``(collection, limit)`` pairs a subscribe asks for.
+
+    :raises _Close: 1008 for a malformed subscribe, 1009 for one asking for too many items.
+    """
+    revision_id = message.get("revision_id")
+    collections = message.get("collections")
+    if not isinstance(revision_id, str) or not 1 <= len(revision_id) <= 128:
+        raise _Close(1008)
+    if (
+        not isinstance(collections, list)
+        or not 1 <= len(collections) <= SPACE_UPDATES_MAX_COLLECTIONS
+    ):
+        raise _Close(1008)
+    parsed: list[tuple[str, int]] = []
+    for item in collections:
+        name = item.get("name") if isinstance(item, dict) else None
+        limit = item.get("limit") if isinstance(item, dict) else None
+        if not isinstance(name, str) or not 1 <= len(name) <= 128:
+            raise _Close(1008)
+        if type(limit) is not int or not 1 <= limit <= SPACE_UPDATES_MAX_LIMIT:
+            raise _Close(1008)
+        parsed.append((name, limit))
+    if sum(limit for _, limit in parsed) > SPACE_UPDATES_MAX_SNAPSHOT_ITEMS:
+        raise _Close(1009)
+    return revision_id, parsed
+
+
+def _coalesce(
+    batch: Sequence[dict[str, Any]], names: frozenset[str], floor: int
+) -> list[dict[str, Any]]:
+    """The ``changed`` frames for a batch of changes to the subscribed collections, after *floor*:
+    one per scope, the last version of each record, the highest sequence in each frame, and a
+    resync flag where a collection is too large."""
+    by_scope: dict[str, dict[str, dict[str, dict[str, Any]]]] = {}
+    highest: dict[str, int] = {}
+    for event in batch:
+        if event["seq"] <= floor or event["collection"] not in names:
+            continue
+        scope = event["scope"]
+        records = by_scope.setdefault(scope, {}).setdefault(event["collection"], {})
+        records[event["id"]] = {
+            "id": event["id"],
+            "version": event["version"],
+            "deleted": event["deleted"],
+        }
+        highest[scope] = max(highest.get(scope, 0), event["seq"])
+    frames: list[dict[str, Any]] = []
+    for scope, collections in by_scope.items():
+        resync = any(
+            len(records) > SPACE_UPDATES_MAX_IDS_PER_COLLECTION for records in collections.values()
+        )
+        changed = {
+            name: list(records.values())
+            for name, records in collections.items()
+            if len(records) <= SPACE_UPDATES_MAX_IDS_PER_COLLECTION
+        }
+        frames.append(
+            {
+                "type": "changed",
+                "scope": scope,
+                "seq": highest[scope],
+                "changed": changed,
+                "resync": resync,
+            }
+        )
+    return frames
+
+
+def _single_flight(
+    inflight: dict[tuple[Any, ...], asyncio.Task[Any]],
+    key: tuple[Any, ...],
+    load: Callable[[], Any],
+) -> asyncio.Task[Any]:
+    """The shared load for *key*: callers that arrive while it runs await the same task."""
+    task = inflight.get(key)
+    if task is None:
+        task = asyncio.ensure_future(load())
+        inflight[key] = task
+        task.add_done_callback(lambda _done, _key=key: inflight.pop(_key, None))
+    return task
+
+
+def _no_owner_gate(request: Request, space_id: str | None) -> _OwnerDecision:  # noqa: ARG001
+    return _OwnerDecision()
+
+
+async def _settle_then_drop(
+    work: asyncio.Future[Any] | None, watched: SpaceCache | None, space_id: str | None
+) -> None:
+    if work is not None:
+        await asyncio.wait({work})
+    if watched is not None and space_id is not None and watched.holds_or_filling(space_id):
+        await asyncio.to_thread(watched.drop_space, space_id)
+
+
+def _ownership_unknown() -> SpaceError:
+    return SpaceError(
+        "UNAVAILABLE",
+        "Ownership of this space is not known right now; retry shortly",
+        503,
+        details={"reason": "ownership_unknown", "retryable": True},
+    )
+
+
 class _SpaceRoute(APIRoute):
-    """Gates a route on the feature and answers space errors in the space shape."""
+    """Gates a route on the feature and answers space errors in the space shape.
+
+    The owner gate of a space route also runs here, so every route that names a space is
+    checked in one place. A router sets its own gate on a subclass (see
+    :func:`_space_route_class`).
+    """
+
+    _owner_gate: Callable[[Request, str | None], _OwnerDecision] = staticmethod(_no_owner_gate)
 
     def get_route_handler(self) -> Callable[[Request], Any]:
         original = super().get_route_handler()
@@ -225,12 +405,44 @@ class _SpaceRoute(APIRoute):
         async def guarded(request: Request) -> Response:
             if not spaces_enabled(request.app.state):
                 return space_failure(SpaceError("NOT_FOUND", "Not found", 404))
-            note(
-                space_caller=_caller(request),
-                space_id=request.path_params.get("app_id") or request.path_params.get("space_id"),
-            )
+            space_id = request.path_params.get("app_id") or request.path_params.get("space_id")
+            note(space_caller=_caller(request), space_id=space_id)
             try:
-                response = await original(request)
+                decision = self._owner_gate(request, space_id)
+                if decision.unknown and request.method not in {"GET", "HEAD"}:
+                    if not (request.url.path.endswith("/rpc")):
+                        raise _ownership_unknown()
+                cache_for_request = decision.cache
+                if decision.catch_up is not None and space_id is not None:
+                    if not await asyncio.to_thread(decision.catch_up, space_id):
+                        # Ownership changed during the catch-up: read the store this time.
+                        cache_for_request = None
+                if decision.drop is not None and space_id is not None:
+                    # Off the loop: the drop waits for the cache lock, which workers hold.
+                    await asyncio.to_thread(decision.drop, space_id)
+                if decision.routing_key is not None:
+                    raise SpaceError(
+                        "wrong_replica",
+                        "This space is served by another replica; retry with its routing key",
+                        400,
+                        details={"routing_key": decision.routing_key},
+                    )
+                request.state.space_owner_cache = cache_for_request
+                request.state.space_owner_unknown = decision.unknown
+                try:
+                    response = await original(request)
+                finally:
+                    # The cleanup is a shielded task, so repeated cancellation cannot skip it. It
+                    # waits for the worker, which may still write, then drops what a read filled.
+                    work = getattr(request.state, "space_work", None)
+                    watched = decision.watched
+                    if (work is not None and not work.done()) or (
+                        watched is not None
+                        and space_id is not None
+                        and watched.holds_or_filling(space_id)
+                    ):
+                        cleanup = asyncio.ensure_future(_settle_then_drop(work, watched, space_id))
+                        await asyncio.shield(cleanup)
             except _SPACE_ERRORS as exc:
                 return space_failure(exc, getattr(request.state, "space_request_id", None))
             except OmnigentError as exc:
@@ -250,6 +462,15 @@ class _SpaceRoute(APIRoute):
             return response
 
         return guarded
+
+
+def _space_route_class(owner_gate: Callable[[Request, str | None], _OwnerDecision]) -> type:
+    """A route class whose space routes pass through *owner_gate*."""
+
+    class _Routed(_SpaceRoute):
+        _owner_gate = staticmethod(owner_gate)
+
+    return _Routed
 
 
 def viewer_can_read_session(
@@ -311,6 +532,12 @@ def _limit(request: Request, default: int) -> int:
     return int(raw)
 
 
+SPACE_OWNER_GRACE_SECONDS = 45.0
+# How long the feature must have been on in this process before its cache is filled or served:
+# longer than the time for a flag change to reach every process.
+SPACE_OWNER_FLAG_WARMUP_SECONDS = 300.0
+
+
 def create_spaces_router(
     space_store: SpaceStore,
     space_access: SpaceAccess,
@@ -318,6 +545,9 @@ def create_spaces_router(
     conversation_store: ConversationStore,
     auth_provider: AuthProvider | None = None,
     permission_store: PermissionStore | None = None,
+    space_ownership: SpaceOwnership | None = None,
+    owner_grace_seconds: float = SPACE_OWNER_GRACE_SECONDS,
+    flag_warmup_seconds: float | None = None,
 ) -> APIRouter:
     """Build the spaces router, mounted under ``/v1``.
 
@@ -327,8 +557,128 @@ def create_spaces_router(
     :param auth_provider: Identifies the caller; ``None`` in single-user mode.
     :param permission_store: Checks which sessions the caller may read, refuses an
         agent's call from a shared session, and names grantees; ``None`` skips those.
+    :param space_ownership: Which spaces this process owns; ``None`` owns them all.
+    :param owner_grace_seconds: How long a newly acquired space is served uncached before its
+        cache is loaded.
+    :param flag_warmup_seconds: How long the feature must have been on in this process before
+        the cache is filled or served.
     """
-    router = APIRouter(route_class=_SpaceRoute)
+    ownership = space_ownership or SingleProcessOwnership()
+    warmup_seconds = (
+        SPACE_OWNER_FLAG_WARMUP_SECONDS if flag_warmup_seconds is None else flag_warmup_seconds
+    )
+    owner_cache = SpaceCache()
+    hub = SpaceUpdateHub()
+    inflight_snapshots: dict[tuple[Any, ...], asyncio.Task[Any]] = {}
+    ownership.on_lost(lambda space_id: hub.close_space(space_id, CLOSE_MOVED))
+    # Spaces acquired recently, with when; and those whose grace ended and are catching up.
+    # When this process first saw the feature on (None while it is off).
+    flag_on_since: list[float | None] = [None]
+    # A generation per acquisition: a catch-up clears only the acquisition it was started for.
+    acquired_at: dict[str, tuple[int, float]] = {}
+    generations = itertools.count(1)
+    clock = time.monotonic
+    catching_up: dict[str, int] = {}
+
+    def _forget_acquisition(space_id: str) -> None:
+        acquired_at.pop(space_id, None)
+
+    ownership.on_lost(_forget_acquisition)
+    ownership.on_lost(owner_cache.drop_space)
+
+    def _decide(enabled: bool, space_id: str | None) -> _OwnerDecision:
+        """How a space request meets the owner cache.
+
+        Off, this makes no ownership call and reads one dictionary entry, so the off path adds no
+        load. A space cached before the cache went off, or while ownership is unknown, is dropped,
+        so no later read trusts state from before a write this process made uncached. A space
+        acquired recently is served uncached for its grace period, then caught up once.
+        """
+        if space_id is None or not is_space_id(space_id):
+            return _OwnerDecision()
+        if not enabled:
+            if flag_on_since[0] is not None:
+                # The flag went off here: nothing cached may outlive it.
+                flag_on_since[0] = None
+                return _OwnerDecision(
+                    drop=lambda _space_id: owner_cache.drop_all(), watched=owner_cache
+                )
+            return _OwnerDecision(
+                drop=owner_cache.drop_space if owner_cache.holds_or_filling(space_id) else None,
+                watched=owner_cache,
+            )
+        if flag_on_since[0] is None:
+            # Turned on here: whatever this process cached before may have missed writes made
+            # elsewhere while the feature was off, so it is dropped before anything is served.
+            flag_on_since[0] = clock()
+            owns = ownership.owns(space_id)
+            if owns is False:
+                return _OwnerDecision(
+                    drop=owner_cache.drop_space, routing_key=_routing_key(space_id)
+                )
+            return _OwnerDecision(
+                drop=lambda _space_id: owner_cache.drop_all(),
+                watched=owner_cache,
+                warming=True,
+                unknown=owns is None,
+            )
+        dropping = owner_cache.drop_space if owner_cache.holds_or_filling(space_id) else None
+        owns = ownership.owns(space_id)
+        if owns is False:
+            return _OwnerDecision(drop=owner_cache.drop_space, routing_key=_routing_key(space_id))
+        if owns is None:
+            return _OwnerDecision(drop=dropping, watched=owner_cache, unknown=True)
+        if clock() - flag_on_since[0] < warmup_seconds:
+            # The flag was just seen on. Other processes may not have it yet, so nothing is
+            # filled or served from the cache until it has been on for the whole warm-up.
+            return _OwnerDecision(
+                drop=dropping, watched=owner_cache, warming=True, flag_warming=True
+            )
+        acquired = acquired_at.get(space_id)
+        if acquired is None:
+            return _OwnerDecision(cache=owner_cache)
+        generation, since = acquired
+        if clock() - since < owner_grace_seconds or space_id in catching_up:
+            return _OwnerDecision(drop=dropping, watched=owner_cache, warming=True)
+        catching_up[space_id] = generation
+        # The catch-up runs before the handler, which then reads through the loaded cache.
+        return _OwnerDecision(
+            cache=owner_cache, catch_up=lambda sid, gen=generation: _catch_up(sid, gen)
+        )
+
+    def _owner_gate(request: Request, space_id: str | None) -> _OwnerDecision:
+        return _decide(space_owner_cache_enabled(request.app.state), space_id)
+
+    def _catch_up(space_id: str, generation: int) -> bool:
+        """Reset a newly owned space's cache and read its change log once to catch late writes.
+
+        :returns: Whether this acquisition is still the current one. Only then is the cache used.
+        """
+        try:
+            owner_cache.drop_space(space_id)
+            with contextlib.suppress(StoreError):
+                ChangeLog(space_store.space_files(space_id), "data").read(
+                    ChangeLog.current_bucket()
+                )
+        finally:
+            if catching_up.get(space_id) == generation:
+                del catching_up[space_id]
+        current = acquired_at.get(space_id)
+        if current is None or current[0] != generation:
+            return False
+        del acquired_at[space_id]
+        return True
+
+    def _on_acquired(space_id: str) -> None:
+        acquired_at[space_id] = (next(generations), clock())
+        owner_cache.drop_space(space_id)
+
+    ownership.on_acquired(_on_acquired)
+
+    def _routing_key(space_id: str) -> str:
+        return ownership.routing_key(current_workspace_id(), space_id)
+
+    router = APIRouter(route_class=_space_route_class(_owner_gate))
     frame_error_limiter = ReportRateLimiter(
         MAX_FRAME_ERROR_REPORTS_PER_MINUTE, 60, MAX_FRAME_ERROR_TRACKED_VIEWERS
     )
@@ -393,6 +743,8 @@ def create_spaces_router(
 
     async def run(request: Request, operation: Callable[[SpaceService], Any]) -> Any:
         user_id = require_user(request, auth_provider) or RESERVED_USER_LOCAL
+        cache: SpaceCache | None = getattr(request.state, "space_owner_cache", None)
+        pushing = space_owner_cache_enabled(request.app.state)
 
         def call() -> Any:
             viewer = _viewer(user_id)
@@ -412,10 +764,20 @@ def create_spaces_router(
                 viewer,
                 _sessions(viewer.user_id),
                 _display_names,
+                cache=cache,
+                publish=hub.publish if pushing else None,
+                denied=(
+                    (lambda space_id: hub.revoke_user(space_id, viewer.user_id))
+                    if pushing
+                    else None
+                ),
             )
             return operation(service)
 
-        return await asyncio.to_thread(call)
+        work = asyncio.ensure_future(asyncio.to_thread(call))
+        request.state.space_work = work
+        # Shielded: a cancelled request leaves its write to finish, and the guard waits for it.
+        return await asyncio.shield(work)
 
     def _json(value: Any, status_code: int = 200) -> JSONResponse:
         return JSONResponse(value, status_code=status_code, headers=_NO_STORE)
@@ -580,8 +942,12 @@ def create_spaces_router(
 
     @router.get("/spaces/{app_id}")
     async def get_space(app_id: str, request: Request) -> Response:
-        """One space with the caller's ``permissions``."""
-        return _json(await run(request, lambda service: service.get(app_id)))
+        """One space with the caller's ``permissions``, and its ``routing_key`` when the
+        owner cache is on."""
+        value = await run(request, lambda service: service.get(app_id))
+        if space_owner_cache_enabled(request.app.state):
+            value = {**value, "routing_key": _routing_key(app_id)}
+        return _json(value)
 
     @router.patch("/spaces/{app_id}")
     async def rename_space(app_id: str, request: Request) -> Response:
@@ -871,13 +1237,22 @@ def create_spaces_router(
         if not isinstance(method, str):
             raise InvalidInput("RPC method must be a string")
         note(space_rpc_method=method)
+        if getattr(request.state, "space_owner_unknown", False) and method in {
+            "data.v1.create",
+            "data.v1.replace",
+            "data.v1.delete",
+        }:
+            raise _ownership_unknown()
         params = body.get("params", {})
         try:
             result = await run(
                 request,
                 lambda service: service.rpc(app_id, body.get("revision_id"), method, params),
             )
-            encoded = canonical_bytes({"result": result})
+            payload: dict[str, Any] = {"result": result}
+            if space_owner_cache_enabled(request.app.state):
+                payload["routing_key"] = _routing_key(app_id)
+            encoded = canonical_bytes(payload)
             if len(encoded) > MAX_RPC_BYTES:
                 raise CapacityExceeded("RPC response exceeds its message limit")
         except Exception:
@@ -911,11 +1286,276 @@ def create_spaces_router(
         )
         return Response(status_code=204, headers=_NO_STORE)
 
+    @router.websocket("/spaces/{app_id}/updates")
+    async def space_updates(websocket: WebSocket, app_id: str) -> None:
+        """Push a space's changes to its viewer's socket, for the collections it subscribes to.
+
+        Client frames: ``{"type": "subscribe", "revision_id", "collections": [{"name", "limit"}]}``
+        (a later subscribe replaces the set), and ``{"type": "unsubscribe"}``. Server frames:
+        ``snapshot`` (the first ``limit`` records of each collection, as ``{id, version}``, with
+        the sequence ``seq`` it reflects), ``changed`` (a coalesced burst of writes after that
+        sequence, scope ``shared`` or ``viewer``), ``revoked``, and ``heartbeat``.
+        Close codes: 4404 when the feature is off, the space is unknown or unreadable,
+        4403 when read access ends, 4409 when this process loses the space (reconnect with the
+        routing key), and 4429 past the per-viewer socket cap.
+        """
+        await websocket.accept()
+        state = websocket.app.state
+        if not (spaces_enabled(state) and space_owner_cache_enabled(state)):
+            await websocket.close(code=4404)
+            return
+        user_id = auth_provider.get_user_id(websocket) if auth_provider is not None else None
+        if auth_provider is not None and user_id is None:
+            await websocket.close(code=1008)
+            return
+        # Registered before the next await and before the final ownership check, so a loss
+        # during authentication finds this socket and closes it.
+        subscriber = hub.subscribe(app_id, user_id or RESERVED_USER_LOCAL)
+        if subscriber is None:
+            await websocket.close(code=CLOSE_TOO_MANY)
+            return
+        try:
+            if ownership.owns(app_id) is False:
+                await websocket.close(code=CLOSE_MOVED, reason=_routing_key(app_id))
+                return
+            try:
+                viewer = await asyncio.to_thread(_viewer, user_id or RESERVED_USER_LOCAL)
+            except OmnigentError:
+                await websocket.close(code=4403)
+                return
+            await _serve_space_updates(websocket, app_id, viewer, subscriber)
+        finally:
+            hub.unsubscribe(subscriber)
+
+    async def _until_warm(app_id: str) -> SpaceCache | None:
+        """Waits out the space's grace period, then returns the cache to read through."""
+        while True:
+            decision = _decide(True, app_id)
+            if decision.routing_key is not None:
+                # Another process owns the space now; this socket must reconnect there.
+                raise _Close(CLOSE_MOVED)
+            if decision.catch_up is not None:
+                if await asyncio.to_thread(decision.catch_up, app_id):
+                    return decision.cache
+                continue
+            if not decision.warming or decision.flag_warming:
+                return decision.cache
+            await asyncio.sleep(0.25)
+
+    async def _snapshot_of(
+        app_id: str,
+        viewer: SpaceViewer,
+        revision_id: str,
+        collections: list[tuple[str, int]],
+        cache: SpaceCache | None,
+        *,
+        shared: bool,
+    ) -> tuple[dict[str, Any], int]:
+        """The first records of each collection as ``{id, version}``, and the sequence they show.
+
+        The sequence is read before the records, so every change at or below it is in the answer.
+        One service answers every collection, so the viewer's access is resolved once. With
+        *shared*, concurrent subscribes with the same set share one load.
+        """
+
+        def load() -> tuple[dict[str, Any], int]:
+            seq = hub.current_seq(app_id)
+            service = SpaceService(
+                space_store,
+                space_access,
+                viewer,
+                None,
+                _display_names,
+                cache=cache,
+                memoize_access=True,
+            )
+            answers: dict[str, list[dict[str, Any]]] = {}
+            errors: dict[str, str] = {}
+            for name, limit in collections:
+                try:
+                    items = service.rpc(
+                        app_id, revision_id, "data.v1.list", {"collection": name, "limit": limit}
+                    )
+                except InvalidInput as error:
+                    errors[name] = error.__class__.__name__
+                    continue
+                answers[name] = [
+                    {"id": item["id"], "version": item["version"]} for item in items["items"]
+                ]
+            return {"collections": answers, "errors": errors}, seq
+
+        if not shared:
+            return await asyncio.to_thread(load)
+        key = (app_id, viewer.key, revision_id, tuple(collections))
+        return await asyncio.shield(
+            _single_flight(inflight_snapshots, key, lambda: asyncio.to_thread(load))
+        )
+
+    async def _serve_space_updates(
+        websocket: WebSocket, app_id: str, viewer: SpaceViewer, subscriber: Subscriber
+    ) -> None:
+        # ``watching`` is what the socket is subscribed to. ``pending`` holds changes not yet sent,
+        # bounded on every append. Changes are sent only after the snapshot that opened the set.
+        watching: dict[str, Any] = {
+            "revision_id": None,
+            "collections": [],
+            "names": frozenset(),
+            "seq": 0,
+        }
+        live = asyncio.Event()
+        changed = asyncio.Event()
+        pending: list[dict[str, Any]] = []
+        resync_needed = [False]
+        snapshot_lock = asyncio.Lock()
+
+        async def send(frame: dict[str, Any]) -> None:
+            # Encoded off the loop: a snapshot can be hundreds of kilobytes.
+            await websocket.send_text(await asyncio.to_thread(json.dumps, frame))
+
+        async def take_snapshot() -> None:
+            async with snapshot_lock:
+                live.clear()
+                cache = await _until_warm(app_id)
+                answer, seq = await _snapshot_of(
+                    app_id,
+                    viewer,
+                    watching["revision_id"],
+                    watching["collections"],
+                    cache,
+                    shared=True,
+                )
+                replay = hub.replay_since(app_id, viewer.user_id, seq)
+                if replay is None:
+                    # The ring no longer reaches back to the shared snapshot: take our own.
+                    answer, seq = await _snapshot_of(
+                        app_id,
+                        viewer,
+                        watching["revision_id"],
+                        watching["collections"],
+                        cache,
+                        shared=False,
+                    )
+                    replay = []
+                pending.extend(replay)
+                watching["seq"] = seq
+                await send({"type": "snapshot", "seq": seq, **answer})
+                if pending:
+                    changed.set()
+                live.set()
+
+        async def reader() -> None:
+            while True:
+                raw = await websocket.receive_text()
+                if len(raw.encode()) > SPACE_UPDATES_MAX_MESSAGE_BYTES:
+                    raise _Close(1009)
+                try:
+                    message = json.loads(raw)
+                except ValueError:
+                    continue
+                if not isinstance(message, dict):
+                    continue
+                if message.get("type") == "unsubscribe":
+                    watching.update(revision_id=None, collections=[], names=frozenset())
+                    pending.clear()
+                    live.set()
+                    continue
+                if message.get("type") != "subscribe":
+                    continue
+                revision_id, collections = _parse_subscribe(message)
+                # A subscribe replaces the set; changes for the old set are dropped.
+                watching.update(
+                    revision_id=revision_id,
+                    collections=collections,
+                    names=frozenset(name for name, _ in collections),
+                )
+                pending.clear()
+                try:
+                    await take_snapshot()
+                except (NotFound, SpaceError):
+                    raise _Close(4404) from None
+
+        async def pump() -> None:
+            # Always drains the subscriber's queue, so a snapshot in progress never lets it fill.
+            while True:
+                kind, payload = await subscriber.queue.get()
+                if kind == "close":
+                    raise _Close(payload)
+                if kind == "revoked":
+                    await send({"type": "revoked"})
+                    raise _Close(4403)
+                if kind == "overflow":
+                    subscriber.overflowed = False
+                    pending.clear()
+                    if resync_needed[0]:
+                        # Overflowed again before the resync it asked for: it stays behind.
+                        raise _Close(CLOSE_MOVED)
+                    resync_needed[0] = True
+                    changed.set()
+                    continue
+                if watching["revision_id"] is None:
+                    continue
+                pending.append(payload)
+                if len(pending) > SPACE_UPDATES_MAX_HELD_EVENTS:
+                    pending.clear()
+                    if resync_needed[0]:
+                        raise _Close(CLOSE_MOVED)
+                    resync_needed[0] = True
+                changed.set()
+
+        async def sender() -> None:
+            while True:
+                await changed.wait()
+                changed.clear()
+                await asyncio.sleep(SPACE_UPDATES_COALESCE_SECONDS)
+                await live.wait()
+                if resync_needed[0]:
+                    resync_needed[0] = False
+                    pending.clear()
+                    await take_snapshot()
+                    continue
+                batch = pending[:]
+                pending.clear()
+                for frame in _coalesce(batch, watching["names"], watching["seq"]):
+                    await send(frame)
+
+        async def keepalive() -> None:
+            while True:
+                await asyncio.sleep(SPACE_UPDATES_HEARTBEAT_SECONDS)
+                await send({"type": "heartbeat"})
+
+        async def flag_watch() -> None:
+            while True:
+                await asyncio.sleep(SPACE_UPDATES_FLAG_CHECK_SECONDS)
+                if not (
+                    spaces_enabled(websocket.app.state)
+                    and space_owner_cache_enabled(websocket.app.state)
+                ):
+                    raise _Close(4404)
+
+        tasks = [
+            asyncio.create_task(run()) for run in (reader, pump, sender, keepalive, flag_watch)
+        ]
+        try:
+            done, _pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+        for task in done:
+            failure = task.exception()
+            if isinstance(failure, _Close):
+                await websocket.close(code=failure.code)
+            elif isinstance(failure, WebSocketDisconnect) or failure is None:
+                return
+            else:
+                raise failure
+
     register_space_permissions_routes(
         router,
         space_store=space_store,
         space_access=space_access,
         auth_provider=auth_provider,
         permission_store=permission_store,
+        on_access_changed=hub.revoke_user,
     )
     return router

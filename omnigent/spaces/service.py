@@ -39,7 +39,7 @@ import time
 import uuid
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime
 from typing import Any, cast
 
@@ -99,6 +99,7 @@ from omnigent.stores.space_store import (
     StoreError,
     is_space_id,
 )
+from omnigent.stores.space_store.cache import SpaceCache
 
 _log = logging.getLogger(__name__)
 
@@ -202,10 +203,13 @@ _NEXT_STEPS_UNPUBLISHED = (
 class SpaceError(Exception):
     """A refused space request with its API error code and HTTP status."""
 
-    def __init__(self, code: str, message: str, status: int = 400) -> None:
+    def __init__(
+        self, code: str, message: str, status: int = 400, details: dict | None = None
+    ) -> None:
         super().__init__(message)
         self.code = code
         self.status = status
+        self.details = details
 
 
 def _require_approved(revision: dict, publication: dict, capability: str) -> None:
@@ -830,6 +834,10 @@ class SpaceService:
         viewer: SpaceViewer,
         sessions: SessionStateReader | None = None,
         display_names: Callable[[Sequence[str]], dict[str, str]] | None = None,
+        cache: SpaceCache | None = None,
+        publish: Callable[[str, str, dict, str], None] | None = None,
+        denied: Callable[[str], None] | None = None,
+        memoize_access: bool = False,
     ) -> None:
         """
         :param store: Where spaces are kept.
@@ -839,12 +847,20 @@ class SpaceService:
             progress; ``None`` reports progress from the ledger alone.
         :param display_names: Names for user IDs, e.g. a shared space's owner;
             ``None`` shows the IDs.
+        :param cache: The owner's cache, when this process owns the space; ``None`` reads
+            the store directly.
+        :param publish: Called as ``publish(space_id, scope, change, user_id)`` after each
+            committed data write, to push it to watching sockets; ``None`` pushes nothing.
         """
         self.store = store
         self.access = access
         self.viewer = viewer
         self.sessions = sessions
         self._display_names = display_names
+        self._cache = cache
+        self._memoize_access = memoize_access
+        self._change_publisher = publish
+        self._denied = denied
         self._salts: dict[str, str] = {}
 
     # -- resolving spaces and permissions ------------------------------------
@@ -852,7 +868,21 @@ class SpaceService:
     def _resolve(self, app_id: Any) -> tuple[Space, SpacePermissions]:
         if not is_space_id(app_id):
             raise NotFound("Space not found")
-        space = self.store.get(app_id)
+        if self._cache is not None or self._memoize_access:
+            # One service may answer several calls of one request; the viewer's access is
+            # resolved once for the space rather than once per call.
+            memo: dict[str, tuple[Space, SpacePermissions]] = self.__dict__.setdefault(
+                "_resolved", {}
+            )
+            if app_id in memo:
+                return memo[app_id]
+            resolved = self._resolve_uncached(app_id)
+            memo[app_id] = resolved
+            return resolved
+        return self._resolve_uncached(app_id)
+
+    def _resolve_uncached(self, app_id: str) -> tuple[Space, SpacePermissions]:
+        space = self._record(app_id)
         if space is None:
             # Deleting a space can't reach the folders other users keep for it; each goes
             # the next time its user asks for the space.
@@ -860,6 +890,8 @@ class SpaceService:
             raise NotFound("Space not found")
         permissions = self.access.permissions(self.viewer.user_id, space)
         if not permissions.read:
+            if self._denied is not None:
+                self._denied(space.id)
             raise NotFound("Space not found")
         return space, permissions
 
@@ -871,7 +903,35 @@ class SpaceService:
             )
 
     def _files(self, space: Space) -> SpaceFiles:
-        return self.store.space_files(space.id)
+        """The space's shared files. Through the owner cache when this process owns the space:
+        that covers its publication, revisions and bookkeeping as well as its data."""
+        return self._cached(space, self.store.space_files(space.id), "shared")
+
+    def _forget_deleted(self, space_id: str) -> None:
+        """Drop the owner cache's state for a space this request deleted."""
+        if self._cache is not None:
+            self._cache.drop_space(space_id)
+
+    def _cached(self, space: Space, files: SpaceFiles, scope: str) -> SpaceFiles:
+        if self._cache is None:
+            return files
+        return self._cache.files(files, space.id, scope)
+
+    def _record(self, app_id: str) -> Space | None:
+        """The space's record, from the owner cache when this process owns it. A fill is
+        accepted only if no write to the space landed while the store was read."""
+        cache = self._cache
+        if cache is None:
+            return self.store.get(app_id)
+        cached = cache.record(app_id)
+        if cached is not None:
+            return Space(**cached)
+        with cache.filling(app_id):
+            epoch = cache.epoch(app_id)
+            space = self.store.get(app_id)
+            if space is not None:
+                cache.put_record(app_id, asdict(space), epoch)
+        return space
 
     # -- what the viewer keeps for one space, in their own files ----------------------
 
@@ -892,7 +952,11 @@ class SpaceService:
         files = self._user_files()
         if writing and not owned_by(space, self.viewer.user_id, self.viewer.registration):
             _mark_space_folders(files)
-        return PrefixedFiles(files, f"{USER_SPACES_ROOT}/{space.id}")
+        return self._cached(
+            space,
+            PrefixedFiles(files, f"{USER_SPACES_ROOT}/{space.id}"),
+            f"viewer:{self.viewer.key}",
+        )
 
     def _forget_own(self, space_id: str) -> None:
         """Remove the viewer's folder for a space that no longer exists; best effort, and
@@ -1354,6 +1418,8 @@ class SpaceService:
         with self._lifecycle(space):
             if name != space.name:
                 renamed = self.store.rename(space.id, name)
+                if self._cache is not None:
+                    self._cache.forget_record(space.id)
                 if renamed is None:
                     raise NotFound("Space not found")
                 space = renamed
@@ -1407,6 +1473,7 @@ class SpaceService:
                 return {"id": app_id, "deleted": False}
             self.access.forget(space.id)
             self.store.delete(space.id)
+            self._forget_deleted(space.id)
         self._forget_own(space.id)
         return {"id": app_id, "deleted": True}
 
@@ -1418,6 +1485,7 @@ class SpaceService:
         # than grant rows for a space that's already gone.
         self.access.forget(space.id)
         self.store.delete(space.id)
+        self._forget_deleted(space.id)
         # The deleter's own folder for it now; everyone else's the next time they ask for it.
         self._forget_own(space.id)
         return {"id": app_id, "deleted": True}
@@ -2994,6 +3062,34 @@ class SpaceService:
             result = self._rpc(space, permissions, revision, publication, method, params)
         return self._for_space_code(space, result)
 
+    def _committed_hook(
+        self, space: Space, revision: dict
+    ) -> Callable[[str, str, str, bool], None] | None:
+        """Pushes each committed record change of a data write to watching sockets.
+
+        Called from the document store at its commit point, so it covers cascades and guard writes,
+        and not replays. Off (no publisher) it is ``None``.
+        """
+        publisher = self._change_publisher
+        if publisher is None:
+            return None
+        scopes = revision.get("collection_scopes", {})
+
+        def committed(collection: str, record_id: str, version: str, deleted: bool) -> None:
+            scope = "viewer" if collection in scopes else "shared"
+            change = {
+                "collection": collection,
+                "id": record_id,
+                "version": version,
+                "deleted": deleted,
+            }
+            try:
+                publisher(space.id, scope, change, self.viewer.user_id)
+            except Exception:  # noqa: BLE001 - the write is committed; the push is best effort
+                _log.warning("could not push a committed space change", exc_info=True)
+
+        return committed
+
     def _changes(self, space: Space, revision: dict, params: dict) -> dict:
         """Which collections of the published space moved since the cursor in ``since``.
 
@@ -3076,11 +3172,16 @@ class SpaceService:
             if error is not None:
                 raise _schema_mismatch(collection, error)
         if viewer_scope:
-            # The viewer's own folder for the space: no one else reads it.
             files, root = self._own(space, writing=method in writes), VIEWER_DATA_ROOT
         else:
             files, root = self._files(space), "data"
-        store = ImmutableDocumentStore(files, root, limits=_DATA_STORE_LIMITS, track_changes=True)
+        store = ImmutableDocumentStore(
+            files,
+            root,
+            limits=_DATA_STORE_LIMITS,
+            track_changes=True,
+            committed=self._committed_hook(space, revision),
+        )
         # Each scope's rules are enforced over that scope's records: a viewer's unique values
         # and limits count only their own.
         rules = [

@@ -1,0 +1,109 @@
+"""Which server process owns a space, and the routing key clients send for it.
+
+A deployment that runs several server processes can route every request for one space to
+one of them (the owner), so the owner can keep the space's data in memory (see
+:mod:`omnigent.stores.space_store.cache`). The server asks a :class:`SpaceOwnership` whether
+it owns a space; a process that does not own it refuses the space's requests with
+``wrong_replica`` and the routing key, and the client retries with that key.
+
+OSS runs one process, so the default :class:`SingleProcessOwnership` owns every space. A
+deployment that routes spaces replaces it through ``create_app(space_ownership=...)``, and may
+override :meth:`SpaceOwnership.routing_key` to match its own router.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+from abc import ABC, abstractmethod
+from collections.abc import Callable
+
+_logger = logging.getLogger(__name__)
+
+__all__ = [
+    "ROUTING_KEY_LENGTH",
+    "SingleProcessOwnership",
+    "SpaceOwnership",
+    "routing_key",
+]
+
+ROUTING_KEY_LENGTH = 32
+
+
+def routing_key(workspace_id: int | str | None, space_id: str) -> str:
+    """The key that routes a space's requests: 32 lowercase hex characters.
+
+    It hashes the workspace and the space, so the same space ID in two workspaces routes
+    apart. Clients send it back as the ``X-Databricks-Omnigent-Slice-Key`` header.
+    """
+    digest = hashlib.sha256(f"{workspace_id or ''}:{space_id}".encode()).hexdigest()
+    return digest[:ROUTING_KEY_LENGTH]
+
+
+class SpaceOwnership(ABC):
+    """Answers whether this server process owns a space.
+
+    A provider calls :meth:`notify_acquired` when this process takes a space and
+    :meth:`notify_lost` when it gives one up. Listeners (the owner cache, the push hub) then
+    act on the change. A provider must report every acquisition, including one after an unknown
+    interval, because the owner serves a newly acquired space uncached for a grace period.
+    """
+
+    def _listeners(self, name: str) -> list[Callable[[str], None]]:
+        # Lazy, so a subclass that does not call super().__init__() still works.
+        listeners: list[Callable[[str], None]] | None = self.__dict__.get(name)
+        if listeners is None:
+            listeners = self.__dict__[name] = []
+        return listeners
+
+    def _subscribe(self, name: str, listener: Callable[[str], None]) -> Callable[[], None]:
+        listeners = self._listeners(name)
+        listeners.append(listener)
+
+        def unsubscribe() -> None:
+            if listener in listeners:
+                listeners.remove(listener)
+
+        return unsubscribe
+
+    def _notify(self, name: str, space_id: str) -> None:
+        for listener in list(self._listeners(name)):
+            try:
+                listener(space_id)
+            except Exception:
+                _logger.exception("space ownership listener failed")
+
+    def on_lost(self, listener: Callable[[str], None]) -> Callable[[], None]:
+        """Call *listener* with a space ID when this process loses it; returns an unsubscribe."""
+        return self._subscribe("_lost_listeners", listener)
+
+    def notify_lost(self, space_id: str) -> None:
+        """Tell the listeners that this process no longer owns *space_id*."""
+        self._notify("_lost_listeners", space_id)
+
+    def on_acquired(self, listener: Callable[[str], None]) -> Callable[[], None]:
+        """Call *listener* with a space ID when this process takes it; returns an unsubscribe."""
+        return self._subscribe("_acquired_listeners", listener)
+
+    def notify_acquired(self, space_id: str) -> None:
+        """Tell the listeners that this process has taken *space_id*."""
+        self._notify("_acquired_listeners", space_id)
+
+    @abstractmethod
+    def owns(self, space_id: str) -> bool | None:
+        """``True`` when this process owns the space, ``False`` when another does.
+
+        ``None`` means the process cannot tell: the space is served without the owner's
+        cache, and nothing is refused.
+        """
+
+    def routing_key(self, workspace_id: int | str | None, space_id: str) -> str:
+        """The key a client sends for the space; overridable to match the deployment's router."""
+        return routing_key(workspace_id, space_id)
+
+
+class SingleProcessOwnership(SpaceOwnership):
+    """The OSS default: one process, which owns every space."""
+
+    def owns(self, space_id: str) -> bool | None:  # noqa: ARG002
+        return True
