@@ -1,7 +1,8 @@
+import { createRef } from "react";
 import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 
-import { Dialog, DialogContent, DialogTitle } from "./dialog";
+import { Dialog, DialogContent, DialogOverlay, DialogPortal, DialogTitle } from "./dialog";
 
 // The iOS shell keeps the WKWebView layout viewport full-height when the soft
 // keyboard opens, so a modal capped at `85vh` and centered on `50%` would sit
@@ -55,5 +56,23 @@ describe("DialogContent column sizing", () => {
   it("uses a single zero-minimum column so unbreakable content cannot widen the panel", () => {
     renderDialog();
     expect(screen.getByRole("dialog")).toHaveClass("grid-cols-[minmax(0,1fr)]");
+  });
+});
+
+describe("DialogOverlay ref forwarding", () => {
+  // Radix Presence reads the overlay node through this ref to wait for its exit
+  // animation; a plain function component drops the ref on React 18.
+  it("attaches a forwarded ref to the overlay element", () => {
+    const overlayRef = createRef<HTMLDivElement>();
+    render(
+      <Dialog open onOpenChange={() => {}}>
+        <DialogPortal>
+          <DialogOverlay ref={overlayRef} />
+        </DialogPortal>
+      </Dialog>,
+    );
+
+    expect(overlayRef.current).toBeInstanceOf(HTMLDivElement);
+    expect(overlayRef.current).toHaveAttribute("data-slot", "dialog-overlay");
   });
 });
