@@ -1,38 +1,24 @@
-import { createRequire } from "node:module";
 import { runInNewContext } from "node:vm";
-import { build } from "vite";
 import { beforeAll, expect, it } from "vitest";
-import { forceMonacoBrowserPlatform } from "../../vite.embed.config";
-
-const resolveModule = createRequire(import.meta.url);
-
-async function bundleIife(entry: string, name: string): Promise<string> {
-  const result = await build({
-    configFile: false,
-    logLevel: "silent",
-    plugins: [forceMonacoBrowserPlatform()],
-    build: {
-      write: false,
-      lib: {
-        entry: resolveModule.resolve(entry),
-        formats: ["iife"],
-        name,
-      },
-    },
-  });
-  if (!Array.isArray(result) || result[0].output[0].type !== "chunk") {
-    throw new Error(`Expected a bundled ${entry} module`);
-  }
-  return result[0].output[0].code;
-}
+import { forceBrowserPlatform } from "../../vite.embed.config";
+import { bundleModuleAsIife } from "./browserPlatformTestUtils";
 
 let xtermCode: string;
 let webglAddonCode: string;
 
 beforeAll(async () => {
+  // Explicit .mjs entries: the bare package names resolve to the CJS "main" builds.
   [xtermCode, webglAddonCode] = await Promise.all([
-    bundleIife("@xterm/xterm/lib/xterm.mjs", "xtermModule"),
-    bundleIife("@xterm/addon-webgl/lib/addon-webgl.mjs", "webglAddonModule"),
+    bundleModuleAsIife({
+      entry: "@xterm/xterm/lib/xterm.mjs",
+      name: "xtermModule",
+      plugins: [forceBrowserPlatform()],
+    }),
+    bundleModuleAsIife({
+      entry: "@xterm/addon-webgl/lib/addon-webgl.mjs",
+      name: "webglAddonModule",
+      plugins: [forceBrowserPlatform()],
+    }),
   ]);
 });
 
@@ -47,6 +33,8 @@ const domGlobals = {
   queueMicrotask: globalThis.queueMicrotask,
 };
 
+// The Windows and Linux rows are guards: they pass before and after the rewrite, and they
+// fail a change that makes every platform report Mac.
 it.each([
   ["Macintosh", "MacIntel", true],
   ["Windows NT 10.0", "Win32", false],
