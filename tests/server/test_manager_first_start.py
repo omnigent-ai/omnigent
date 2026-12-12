@@ -282,6 +282,7 @@ async def test_failed_first_starts_retry_fresh_then_the_third_ends_needs_repair(
     state = manager_state(app.state.factory, app.state.factory.project(project), binding)
     assert state == "needs_repair"
     assert binding["manager_reason"].startswith("The Slack manager's sandbox didn't start: ")
+    assert binding["manager_reason"].endswith("Unlink and link the channel again to retry.")
 
 
 @pytest.mark.asyncio
@@ -404,8 +405,9 @@ def test_a_replacement_never_inherits_a_watchers_give_up_reason() -> None:
 class _Launches:
     """Stands in for the managed launch: registers a sandbox under the fire's derived host.
 
-    *failures* attempts fail after their sandbox registers. *before_bind* parks an attempt
-    before its host binds, as a (reached, release) pair of events.
+    *failures* attempts fail after their sandbox registers. *before_register* and
+    *before_bind* park an attempt before its host registers or binds, as a (reached, release)
+    pair of events.
     """
 
     def __init__(
@@ -416,14 +418,20 @@ class _Launches:
         failures: int = 0,
         before_bind: tuple[asyncio.Event, asyncio.Event] | None = None,
         after_bind: tuple[asyncio.Event, asyncio.Event] | None = None,
+        before_register: tuple[asyncio.Event, asyncio.Event] | None = None,
     ) -> None:
         self.app, self.fake = app, fake
+        self.before_register = before_register
         self.failures, self.before_bind, self.after_bind = failures, before_bind, after_bind
         self.provisioned: list[str] = []
 
     async def __call__(self, **kwargs: Any) -> None:
         sandbox_id = f"sb-{uuid.uuid4().hex[:8]}"
         self.provisioned.append(sandbox_id)
+        if self.before_register is not None:
+            reached, release = self.before_register
+            reached.set()
+            await asyncio.wait_for(release.wait(), 30)
         host = self.app.state.host_store.register_managed_host(
             host_id=kwargs["host_id"],
             name=f"stub-{sandbox_id}",
@@ -558,6 +566,48 @@ async def test_unlink_of_an_active_sandbox_watcher_terminates_its_host_and_not_t
     assert removed.status_code == 200, removed.text
     assert watcher_sandbox in fake.terminated
     assert "sb-lead" not in fake.terminated
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["direct", "claimed"])
+async def test_unlink_before_a_first_start_registers_leaves_no_sandbox_or_prompt(
+    make: Any,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+    path: str,
+) -> None:
+    """Unlink lands while the first start's sandbox has not registered; the late bind is undone."""
+    from omnigent.server.routes import sessions
+
+    fake = _fake_launcher()
+    app, client, project = await _sandbox_lead(make, fake)
+    linked = await _link(client, project)
+    assert linked.status_code == 200, linked.text
+    binding = linked.json()
+    tasks = app.state.scheduled_task_store
+    watcher = tasks.get(binding["manager_task_id"])
+    reached, release = asyncio.Event(), asyncio.Event()
+    launches = _Launches(app, fake, before_register=(reached, release))
+    monkeypatch.setattr(sessions, "_run_managed_launch", launches)
+    startup = FakeStartupInputs()
+    if path == "direct":
+        firing = asyncio.create_task(_poll_sandbox(app, watcher, fake=fake, startup=startup))
+    else:
+        tasks.initialize_next_run_at(watcher, int(time.time()))
+        firing = asyncio.create_task(
+            _fire_claimed(app, watcher, fake=fake, startup=startup, registration_timeout_s=30)
+        )
+    await asyncio.wait_for(reached.wait(), 30)
+    removed = await asyncio.wait_for(client.delete(f"{_links(project)}/{binding['id']}"), 30)
+    assert removed.status_code == 200, removed.text
+    release.set()
+    await asyncio.wait_for(firing, 60)
+    await _drain_managed_launches()
+    current = tasks.get(watcher.id)
+    assert current is None or current.state == "deleted"
+    assert launches.provisioned and set(launches.provisioned) <= set(fake.terminated)
+    # A prompt saved for the session is failed with the launch, so none is left to deliver.
+    saved = {item["session_id"] for item in startup.enqueued}
+    assert saved <= {session_id for session_id, _reason in startup.launch_failures}
 
 
 @pytest.mark.asyncio
@@ -837,6 +887,9 @@ async def test_a_third_failure_outside_the_launch_path_still_stops_a_fourth_star
     await _drain_managed_launches()
     assert fourth.provisioned == []
     assert tasks.get(task.id).state == "paused"
+    skipped = [run for run in tasks.list_runs(task.id)[0] if run.status == "skipped"]
+    assert [run.error_code for run in skipped] == ["first_start_attempts_exhausted"]
+    assert skipped[0].error.endswith("Unlink and link the channel again to retry.")
     binding = {"id": binding_id, "manager_task_id": task.id, "channel_id": "C0FIRSTSTART"}
     assert manager_state(app.state.factory, app.state.factory.project(project), binding) == (
         "needs_repair"

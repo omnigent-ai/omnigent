@@ -126,6 +126,8 @@ async def clear_manager_checkpoint_after_send(app_state: Any) -> None:
 
 
 MAX_FIRST_START_ATTEMPTS = 3
+# Repair refuses a sandbox Lead, so a failed first start is retried by linking again.
+START_RETRY_ADVICE = "Unlink and link the channel again to retry."
 
 
 def _lazy_start_factory(app_state: Any) -> Any | None:

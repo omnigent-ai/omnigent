@@ -88,6 +88,7 @@ from omnigent.entities.workflow import Workflow
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.slack_manager_fire import (
     MAX_FIRST_START_ATTEMPTS,
+    START_RETRY_ADVICE,
     _lazy_start_factory,
     clear_manager_checkpoint_after_send,
     clear_manager_initializing,
@@ -1466,7 +1467,7 @@ async def _release_replaceable_session(deps: FireDeps, task: ScheduledTask) -> S
     if retry and await _give_up_first_start(deps, task):
         # Attempts that ended in recovery or after binding count too; none launches past the cap.
         raise _CannotLaunchScheduledFire(
-            "The Slack manager's sandbox did not start; use Repair",
+            f"The Slack manager's sandbox did not start. {START_RETRY_ADVICE}",
             error_code="first_start_attempts_exhausted",
         )
     if conv is not None and not retry and not await _sandbox_never_started(deps, task, conv):
@@ -3578,6 +3579,13 @@ def _make_managed_sandbox_start(deps: FireDeps) -> ManagedLaunchStart:
                     f"managed sandbox launch failed: {begun.error}",
                     _launch_error_code(tracker, conv.id, begun, error_codes),
                 )
+            elif await _manager_removed(deps, task):
+                # Unlink removed the watcher before this sandbox registered; stop it here.
+                await _terminate_run_sandbox(deps, host_id, conv.id)
+                reason = "The Slack link was removed while its manager was starting"
+                await _fail_running_run(deps, conv.id, reason, "manager_unlinked")
+                if deps.startup_inputs is not None:
+                    await deps.startup_inputs.record_launch_failure(conv.id, reason)
             else:
                 # Bound and running: the marked first start is usable, so it ends here.
                 await clear_manager_initializing(deps.app_state, task)
@@ -3592,6 +3600,14 @@ def _make_managed_sandbox_start(deps: FireDeps) -> ManagedLaunchStart:
         )
 
     return _start
+
+
+async def _manager_removed(deps: FireDeps, task: ScheduledTask) -> bool:
+    """Whether a flag-on Slack manager's watcher was deleted while its sandbox launched."""
+    if factory_target(task.prompt) is None or _lazy_start_factory(deps.app_state) is None:
+        return False
+    current = await asyncio.to_thread(deps.scheduled_task_store.get, task.id)
+    return current is None or current.state == "deleted"
 
 
 async def _end_failed_first_start(

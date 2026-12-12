@@ -226,7 +226,7 @@ def manager_state(
         return "needs_repair"
     failure = _start_failure(saved.payload, task)
     if task.state == "paused" and failure is not None:
-        binding["manager_reason"] = f"The Slack manager's sandbox didn't start: {failure}"
+        binding["manager_reason"] = start_failed_reason(failure)
         return "needs_repair"
     if not matches(task, project.id, binding) or has_scheduled_task_grants(
         factory.slack_manager_permissions, task.id
@@ -253,6 +253,12 @@ STARTING_REASON = (
 START_FAILURE_FIELD = "manager_start_failure"
 
 
+def start_failed_reason(reason: str) -> str:
+    from omnigent.factory.slack_manager_fire import START_RETRY_ADVICE
+
+    return f"The Slack manager's sandbox didn't start: {reason}. {START_RETRY_ADVICE}"
+
+
 def _start_failure(payload: dict[str, Any], task: ScheduledTask) -> str | None:
     """The give-up reason, if it belongs to *task*; a later watcher never inherits another's."""
     failure = payload.get(START_FAILURE_FIELD)
@@ -268,7 +274,7 @@ def _sessionless_state(
     """A watcher with no session is starting while its marked first start can still run."""
     failure = _start_failure(payload, task)
     if failure is not None:
-        binding["manager_reason"] = f"The Slack manager's sandbox didn't start: {failure}"
+        binding["manager_reason"] = start_failed_reason(failure)
         return "needs_repair"
     lazy_start = factory.slack_manager_lazy_start
     if (
@@ -326,7 +332,7 @@ def _first_start_refusal(factory: FactoryRuntime, task: ScheduledTask) -> str | 
     if len(failed) < MAX_FIRST_START_ATTEMPTS:
         return None
     reason = failed[0].error or "the sandbox did not start"
-    return f"The Slack manager's sandbox didn't start: {reason}"
+    return start_failed_reason(reason)
 
 
 def _sandbox_first_start(factory: FactoryRuntime, placement: ManagerPlacement) -> bool:
