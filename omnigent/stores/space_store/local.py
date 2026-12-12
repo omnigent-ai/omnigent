@@ -123,6 +123,7 @@ def _staged(tmp_dir: Path, data: bytes) -> str:
 
 def _replace_file(tmp_dir: Path, target: Path, value: dict) -> None:
     """Write *target* atomically, replacing any previous content."""
+    check_write_fence()
     tmp = _staged(tmp_dir, _encode(value))
     try:
         os.replace(tmp, target)
@@ -293,6 +294,7 @@ class LocalSpaceFiles(SpaceFiles):
 
     def delete_tree(self, path: str) -> None:
         target = self._resolve(path)
+        check_write_fence()
         trash = self._tmp_dir.parent / ".trash" / f"tree-{uuid.uuid4().hex}"
         trash.parent.mkdir(parents=True, exist_ok=True)
         # Moved out in one rename, so readers never see a partly removed directory.
@@ -560,6 +562,7 @@ class LocalSpaceStore(SpaceStore):
         owner_dir = self._owner_dir(owner_id, owner_registration)
         # Noted first, so a create that stops before its metadata is found and cleaned up
         # without listing every space (see _sweep).
+        check_write_fence()
         note = self._root / ".creating" / space.id
         note.parent.mkdir(parents=True, exist_ok=True)
         note.touch()
@@ -690,11 +693,13 @@ class LocalSpaceStore(SpaceStore):
         # Moving the directory out first makes the space disappear at once;
         # removing its files can then take as long as it needs.
         trash = self._root / ".trash" / f"{space_id}-{uuid.uuid4().hex}"
+        check_write_fence()
         with self._metadata_lock:
             found = self._read_record(space_id)
             if found is None:
                 return False
             space, segment = found
+            check_write_fence()
             trash.parent.mkdir(parents=True, exist_ok=True)
             try:
                 os.replace(self._space_dir(space_id), trash)
@@ -730,6 +735,7 @@ class LocalSpaceStore(SpaceStore):
     def delete_user_files(self, user_id: str, *, owner_registration: str | None = None) -> None:
         key = _user_key(user_id, owner_registration)
         trash = self._root / ".trash" / f"user-{key}-{uuid.uuid4().hex}"
+        check_write_fence()
         trash.parent.mkdir(parents=True, exist_ok=True)
         try:
             os.replace(self._user_dir(user_id, owner_registration), trash)
