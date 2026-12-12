@@ -5,7 +5,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Conversation } from "@/hooks/useConversations";
 import { SidebarDataContext } from "@/hooks/useSidebarData";
-import { resetReadStateForTests, seedRunUnreadBaseline } from "@/hooks/useUnseenConversations";
+import {
+  markConversationRead,
+  markConversationUnread,
+  resetReadStateForTests,
+  seedRunUnreadBaseline,
+} from "@/hooks/useUnseenConversations";
 import { SERVER_INFO_OFFLINE_FALLBACK } from "@/lib/bootCapabilities";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import {
@@ -225,8 +230,9 @@ describe("Space in the sidebar", () => {
         pending_elicitations_count: 1,
       } as Conversation;
       const sharing = new Set([`pin-${pins.length - 2}`, `pin-${pins.length - 1}`]);
-      function Sidebar() {
-        const sidebar = useMemo(() => ({ loadedRows: [sharedSession] }) as never, []);
+      const sharedRows = [sharedSession];
+      function Sidebar({ rows = sharedRows }: { rows?: Conversation[] }) {
+        const sidebar = useMemo(() => ({ loadedRows: rows }) as never, [rows]);
         return (
           <SidebarDataContext.Provider value={sidebar}>
             <SpaceSidebarNav active={false} />
@@ -258,6 +264,37 @@ describe("Space in the sidebar", () => {
         await waitFor(() =>
           expect(screen.getAllByTestId("pinned-space-session-state")).toHaveLength(2),
         );
+      });
+
+      it("follows read state, and leaves out the unread dot of a chat on screen", async () => {
+        localStorage.setItem(PINNED_SPACES_COLLAPSED_STORAGE_KEY, "true");
+        // The session finished a turn the viewer hasn't read.
+        const finished = {
+          ...sharedSession,
+          pending_elicitations_count: 0,
+          updated_at: 1_700_000_100,
+        };
+        seedRunUnreadBaseline(finished.id, finished.updated_at);
+        const elsewhere = renderWithSpaces(<Sidebar rows={[finished]} />);
+        await waitFor(() => expect(hiddenState()).toHaveAttribute("data-state", "unseen"));
+        // Reading it, with nothing else in the sidebar changing, takes the dot away.
+        act(() => markConversationRead(finished.id, finished.updated_at));
+        expect(screen.queryByTestId("pinned-spaces-hidden-state")).toBeNull();
+        elsewhere.unmount();
+
+        // With its chat on screen, new messages are being read: no dot, as its pinned row shows.
+        resetReadStateForTests();
+        seedRunUnreadBaseline(finished.id, finished.updated_at);
+        const open = renderWithSpaces(<Sidebar rows={[finished]} />, { path: `/c/${finished.id}` });
+        await waitFor(() =>
+          expect(open.queryClient.getQueryData(spaceSessionKey(`pin-${pins.length - 1}`))).toBe(
+            finished.id,
+          ),
+        );
+        expect(screen.queryByTestId("pinned-spaces-hidden-state")).toBeNull();
+        // Unless the viewer marked it unread.
+        act(() => markConversationUnread(finished.id, finished.updated_at));
+        expect(hiddenState()).toHaveAttribute("data-state", "unseen");
       });
 
       it("shows on Space while folded, counting a shared session once", async () => {

@@ -11,6 +11,9 @@ export function hiddenRowsMarkerState(
   conversations: Conversation[],
   states: readonly (SessionState | null)[],
   startingConversationId: string | null,
+  /** Whether a row shows its unread dot; by default, when it has unseen messages. */
+  showsUnread: (conversation: Conversation, index: number) => boolean = (c) =>
+    showsUnreadFor(c, isConversationUnseen(c.id, c.updated_at, c.status)),
 ): SessionState | null {
   let awaiting = 0;
   let terminalReason: string | undefined;
@@ -21,10 +24,7 @@ export function hiddenRowsMarkerState(
   let disconnected = false;
   let unseen = false;
   for (const [i, c] of conversations.entries()) {
-    const state = withUnreadState(
-      states[i],
-      showsUnreadFor(c, isConversationUnseen(c.id, c.updated_at, c.status)),
-    );
+    const state = withUnreadState(states[i], showsUnread(c, i));
     if (state?.kind === "awaiting") {
       awaiting += state.count;
       terminalReason ??= state.terminalReason;

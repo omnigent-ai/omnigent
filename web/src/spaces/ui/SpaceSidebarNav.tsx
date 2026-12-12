@@ -23,7 +23,13 @@ import { useSessionIndicatorState } from "@/hooks/useSessionIndicatorState";
 import type { SessionState } from "@/hooks/useSessionState";
 import { useSidebarDisplayPagination } from "@/hooks/useSidebarDisplayPagination";
 import { SidebarDataContext } from "@/hooks/useSidebarData";
+import {
+  isConversationUnseen,
+  isExplicitlyUnread,
+  useReadStateSnapshot,
+} from "@/hooks/useUnseenConversations";
 import { Link, useLocation, useRebasePath } from "@/lib/routing";
+import { showsUnreadFor, useMutedProjects } from "@/lib/sessionMute";
 import { createStoredPreference } from "@/lib/storedChoicePreference";
 import { cn } from "@/lib/utils";
 import {
@@ -195,8 +201,15 @@ function PinnedSpaceRow({
   );
 }
 
-/** The state the given pins' sessions show together, for a row that stands in for them. */
-function useHiddenPinsMarker(pins: readonly PinnedSpace[]): SessionState | null {
+/**
+ * The state the given pins' sessions show together, for a row that stands in for them. Each
+ * session counts as its own pinned row would: no unread dot while its chat is on screen, unless
+ * the viewer marked it unread.
+ */
+function useHiddenPinsMarker(
+  pins: readonly PinnedSpace[],
+  openSessionId: string | null,
+): SessionState | null {
   const sessionIds = useSpaceSessionIds(pins.map((pin) => pin.id));
   const rows = useContext(SidebarDataContext)?.loadedRows;
   // Spaces can share a session: count it once, or its approvals would add up per pin.
@@ -212,18 +225,37 @@ function useHiddenPinsMarker(pins: readonly PinnedSpace[]): SessionState | null 
   const startingConversationId = useChatStore((state) =>
     state.status === "streaming" || state.terminalPending ? state.conversationId : null,
   );
-  return hiddenRowsMarkerState(conversations, states, startingConversationId);
+  // Re-reads on read-state writes and mute changes, as each pinned row does.
+  useMutedProjects();
+  const unreadDots = useReadStateSnapshot(() =>
+    conversations
+      .map((row) => {
+        const unread =
+          isConversationUnseen(row.id, row.updated_at, row.status) &&
+          (row.id !== openSessionId || isExplicitlyUnread(row.id));
+        return showsUnreadFor(row, unread) ? "1" : "0";
+      })
+      .join(""),
+  );
+  return hiddenRowsMarkerState(
+    conversations,
+    states,
+    startingConversationId,
+    (_row, index) => unreadDots[index] === "1",
+  );
 }
 
 /** Lists the next page of pins, carrying the state of the pins it hides. */
 function PinnedSpacesShowMoreRow({
   hiddenPins,
+  openSessionId,
   onShowMore,
 }: {
   hiddenPins: readonly PinnedSpace[];
+  openSessionId: string | null;
   onShowMore: () => void;
 }) {
-  const state = useHiddenPinsMarker(hiddenPins);
+  const state = useHiddenPinsMarker(hiddenPins, openSessionId);
   return (
     <li className="group/pin relative">
       <button
@@ -249,15 +281,17 @@ function PinnedSpacesShowMoreRow({
 function SpacesNavRow({
   active,
   hiddenPins,
+  openSessionId,
   disclosure,
   onNavigate,
 }: {
   active: boolean;
   hiddenPins: readonly PinnedSpace[];
+  openSessionId: string | null;
   disclosure: { expanded: boolean; onToggle: () => void } | undefined;
   onNavigate?: (event: MouseEvent<HTMLAnchorElement>) => void;
 }) {
-  const state = useHiddenPinsMarker(hiddenPins);
+  const state = useHiddenPinsMarker(hiddenPins, openSessionId);
   return (
     <div className="relative">
       <PrimaryNavLink
@@ -318,6 +352,7 @@ export function SpaceSidebarNav({
         active={spaceCurrent}
         // Folded, the list keeps only the open pin, as a folded project keeps its open session.
         hiddenPins={collapsed ? pinned.filter((pin) => pin !== current) : []}
+        openSessionId={openSessionId}
         disclosure={
           pinned.length > 0
             ? { expanded: !collapsed, onToggle: () => collapsedPreference.write(!collapsed) }
@@ -364,6 +399,7 @@ function PagedPinnedSpaces({
         display.hasMore && (
           <PinnedSpacesShowMoreRow
             hiddenPins={hiddenPins}
+            openSessionId={rowProps.openSessionId}
             onShowMore={() => void display.loadMore()}
           />
         )
