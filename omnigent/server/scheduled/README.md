@@ -576,6 +576,11 @@ and `comment.created`; and, when Factory runs, on project ticket activity:
   maps its kind, and records a run for each matching task whose owner can read
   the project (`project_level`). A ticket event written by the task's own
   continued session is ignored unless `include_own_sessions` is set.
+- At fire time the event must still be within the task's projects: the
+  trigger's project filter and the project of the session the task continues are
+  checked again against where the event's session or ticket is now. A session
+  moved out, or a task rebound to another project's session, since the event was
+  recorded ends the run `skipped` (`event_out_of_scope`) before any detail is read.
 - At fire time `render_event_prompt` adds what the owner can read then: a
   session's title, live status, agent, project, parent, and the last error or
   the pending question; a ticket's title, stage, assignee, `needs-human` label,
