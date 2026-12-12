@@ -1294,7 +1294,14 @@ describe("omnigent SDK runtime", () => {
 
         await answerListReads(hostPort);
         expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(first + 2);
-        expect(cardSnapshots.at(-1)?.items).toEqual([]);
+        const followUp = requestsWithMethod(hostPort, "data.v1.list").at(-1);
+        respond(hostPort, {
+          id: followUp?.id,
+          ok: true,
+          result: { items: [{ id: "card-9", version: "1", value: {} }], nextCursor: null },
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(cardSnapshots.at(-1)?.items.map((item) => item.id)).toEqual(["card-9"]);
         await answerListReads(hostPort);
         expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(first + 2);
       });
@@ -1526,6 +1533,30 @@ describe("omnigent SDK runtime", () => {
         progress.dispose();
       });
 
+      it("keeps the idle cadence while an action watch's first progress reads keep failing", async () => {
+        client.data.collection("cards").watch(() => undefined);
+        await answerChangeCheck(hostPort);
+        await answerListReads(hostPort);
+        const progress = client.agent.watch(() => undefined, { actionIds: ["a1"] });
+        respond(hostPort, {
+          id: requestIdOf(hostPort, "agent.v1.progress"),
+          ok: false,
+          error: { code: "UNAVAILABLE", message: "down" },
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        const before = requestsWithMethod(hostPort, "data.v1.changes").length;
+
+        // A minute of 3 s ticks: the feed is idle, so its checks come at 30 s and 60 s only.
+        await tick(20, 3_000, () => {
+          answerLatest(hostPort, "data.v1.changes", {
+            ok: true,
+            result: { ...RESYNC_ANSWER, resync: false, changed: [] },
+          });
+        });
+        expect(requestsWithMethod(hostPort, "data.v1.changes")).toHaveLength(before + 2);
+        progress.dispose();
+      });
+
       it("returns checks to the idle cadence once an action watch is refused for good", async () => {
         client.data.collection("cards").watch(() => undefined);
         await answerChangeCheck(hostPort);
@@ -1556,7 +1587,8 @@ describe("omnigent SDK runtime", () => {
 
       it("keeps change checks running while this page keeps writing", async () => {
         client.data.collection("cards").watch(() => undefined);
-        client.data.collection("notes").watch(() => undefined);
+        const noteSnapshots: { items: { id: string }[] }[] = [];
+        client.data.collection("notes").watch((snapshot) => noteSnapshots.push(snapshot));
         await answerChangeCheck(hostPort);
         await answerListReads(hostPort);
         const notesReads = () =>
@@ -1599,6 +1631,16 @@ describe("omnigent SDK runtime", () => {
 
         expect(notified).toBe(true);
         expect(notesReads()).toBe(notesBefore + 1);
+        const noteRead = requestsWithMethod(hostPort, "data.v1.list")
+          .filter((request) => (request.params as { collection: string }).collection === "notes")
+          .at(-1);
+        respond(hostPort, {
+          id: noteRead?.id,
+          ok: true,
+          result: { items: [{ id: "note-1", version: "1", value: {} }], nextCursor: null },
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(noteSnapshots.at(-1)?.items.map((item) => item.id)).toEqual(["note-1"]);
       });
 
       it("waits on an initially hidden context until the host shows the page", async () => {

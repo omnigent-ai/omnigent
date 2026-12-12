@@ -1287,8 +1287,9 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     var failures = 0;
     var timer = null;
     var controller = null;
-    // Starts fast: the first answer says whether an action is open.
+    // Starts fast: the first answer says whether an action is open, and until one arrives it stays unconfirmed.
     var openAction = true;
+    var answered = false;
     var wakeUntil = actionIds.length === 0 && lastActionSubmittedAt !== null ? lastActionSubmittedAt + ACTION_WAKE_WINDOW_MS : 0;
     var snapshot = { status: 'loading', items: [], updatedAt: null, error: null };
     var refreshWaiters = [];
@@ -1344,6 +1345,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
             return;
           }
           failures = 0;
+          answered = true;
           openAction = !actionIsSettled(result.items, actionIds);
           snapshot = { status: 'live', items: result.items, updatedAt: new Date().toISOString(), error: null };
           // An open action moves the change checks to their fast cadence at once.
@@ -1362,8 +1364,8 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
           }
           failures += 1;
           var terminal = !error || TERMINAL_WATCH_CODES.indexOf(error.code) !== -1;
-          if (terminal) {
-            // A watch that stopped reading no longer holds the change checks at their fast cadence.
+          // A watch that stopped reading, or never got an answer, no longer holds the change checks fast.
+          if (terminal || !answered) {
             openAction = false;
           }
           snapshot = {
