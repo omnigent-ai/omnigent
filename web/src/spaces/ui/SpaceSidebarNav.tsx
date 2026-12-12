@@ -2,25 +2,39 @@
 // indented like sessions under a project. A pinned row opens its space full screen and keeps the
 // sidebar open. While a space fills the screen, its pinned row (or Space, for one that isn't
 // pinned) is the current item. A pinned row ends with its space session's state, as that
-// session's own row does. Many pins scroll inside a capped list, so the sessions below keep their
-// room.
-import { type MouseEvent, useContext, useLayoutEffect, useRef } from "react";
+// session's own row does. Like a project folder, Space's chevron folds the pins away (the open one
+// stays), and the list shows a page of pins behind "Show more". Many pins scroll inside a capped
+// list, so the sessions below keep their room.
+import {
+  type MouseEvent,
+  type ReactNode,
+  useContext,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+} from "react";
 import { PanelsTopLeftIcon } from "lucide-react";
 
 import { SessionStateBadge } from "@/components/SessionStateBadge";
 import { Button } from "@/components/ui/button";
 import type { Conversation } from "@/hooks/useConversations";
+import { useSessionBadgeStates } from "@/hooks/useSessionBadgeStates";
 import { useSessionIndicatorState } from "@/hooks/useSessionIndicatorState";
+import type { SessionState } from "@/hooks/useSessionState";
+import { useSidebarDisplayPagination } from "@/hooks/useSidebarDisplayPagination";
 import { SidebarDataContext } from "@/hooks/useSidebarData";
 import { Link, useLocation, useRebasePath } from "@/lib/routing";
+import { createStoredPreference } from "@/lib/storedChoicePreference";
 import { cn } from "@/lib/utils";
 import {
   SPACE_FULL_SCREEN_PARAM,
   spaceCoversConversation,
   useSpaceRailRequest,
 } from "@/lib/spaceRailTabs";
+import { hiddenRowsMarkerState } from "@/shell/hiddenRowsMarker";
 import { PrimaryNavLink } from "@/shell/PrimaryNavLink";
 import { SIDEBAR_HOVER_HIGHLIGHT, SIDEBAR_ROW } from "@/shell/sidebarStyles";
+import { useChatStore } from "@/store/chatStore";
 import type { PinnedSpace } from "@/spaces/api/spaceApi";
 import { sessionIdFromPath, spaceBoardPath } from "@/spaces/host/spacePages";
 import { IN_APP_SPACE_OPEN } from "./spaceNavigation";
@@ -28,9 +42,22 @@ import { useSpaceStartId } from "./SpaceRailTabs";
 import {
   useLinkedSpacesSync,
   useSpaceSessionId,
+  useSpaceSessionIds,
   useSpacesEnabled,
   useSpaceShelf,
 } from "./spaceQueries";
+
+// How many pins the list shows at first and adds with each Show more, as a project folder does.
+export const PINNED_SPACES_PAGE_SIZE = 5;
+
+export const PINNED_SPACES_COLLAPSED_STORAGE_KEY = "omnigent:sidebar-pinned-spaces-collapsed";
+
+// Per device, like the sidebar's other folded sections.
+const collapsedPreference = createStoredPreference<boolean>(
+  PINNED_SPACES_COLLAPSED_STORAGE_KEY,
+  (stored) => (stored === "true" || stored === "false" ? stored === "true" : undefined),
+  false,
+);
 
 /**
  * The most height the pinned list takes before it scrolls. On the mobile layout, where a row is
@@ -83,20 +110,25 @@ function PinnedSpaceSessionState({
   sessionShowing: boolean;
 }) {
   const { sessionState } = useSessionIndicatorState(conversation, sessionShowing);
-  if (sessionState === null) return null;
+  return <PinStateMarker state={sessionState} testId="pinned-space-session-state" />;
+}
+
+/** A session state at the end of a row in the pinned list, where a session's row has its own. */
+function PinStateMarker({ state, testId }: { state: SessionState | null; testId: string }) {
+  if (state === null) return null;
   return (
     <span
-      data-testid="pinned-space-session-state"
+      data-testid={testId}
       // The wide "Needs response" tag keeps its width; the small markers share a centered box,
       // so they line up with the session rows' markers below.
-      data-marker={sessionState.kind === "awaiting" ? "tag" : "dot"}
+      data-marker={state.kind === "awaiting" ? "tag" : "dot"}
       className={cn(
         // 10px in from a session row's own inset, which the list below adds around its rows.
         "-translate-y-1/2 pointer-events-none absolute top-1/2 right-3.5 flex h-5 items-center",
-        sessionState.kind !== "awaiting" && "w-6 justify-center",
+        state.kind !== "awaiting" && "w-6 justify-center",
       )}
     >
-      <SessionStateBadge state={sessionState} inSidebar />
+      <SessionStateBadge state={state} inSidebar />
     </span>
   );
 }
@@ -155,6 +187,85 @@ function PinnedSpaceRow({
   );
 }
 
+/** The state the given pins' sessions show together, for a row that stands in for them. */
+function useHiddenPinsMarker(pins: readonly PinnedSpace[]): SessionState | null {
+  const sessionIds = useSpaceSessionIds(pins.map((pin) => pin.id));
+  const rows = useContext(SidebarDataContext)?.loadedRows;
+  const sessionKey = sessionIds.join(",");
+  const conversations = useMemo(() => {
+    const byId = new Map((rows ?? []).map((row) => [row.id, row]));
+    return sessionKey.split(",").flatMap((id) => {
+      const row = id === "" ? undefined : byId.get(id);
+      return row ? [row] : [];
+    });
+  }, [rows, sessionKey]);
+  const states = useSessionBadgeStates(conversations);
+  const startingConversationId = useChatStore((state) =>
+    state.status === "streaming" || state.terminalPending ? state.conversationId : null,
+  );
+  return hiddenRowsMarkerState(conversations, states, startingConversationId);
+}
+
+/** Lists the next page of pins, carrying the state of the pins it hides. */
+function PinnedSpacesShowMoreRow({
+  hiddenPins,
+  onShowMore,
+}: {
+  hiddenPins: readonly PinnedSpace[];
+  onShowMore: () => void;
+}) {
+  const state = useHiddenPinsMarker(hiddenPins);
+  return (
+    <li className="group/pin relative">
+      <button
+        type="button"
+        data-testid="pinned-spaces-show-more"
+        onClick={onShowMore}
+        className={cn(
+          SIDEBAR_ROW,
+          "flex w-full cursor-pointer items-center pl-8 text-left text-muted-foreground transition-colors mobile-touch-target",
+          "focus-visible:ring-inset",
+          "group-has-[[data-marker=dot]]/pin:pr-10.5 group-has-[[data-marker=tag]]/pin:pr-31.5",
+          SIDEBAR_HOVER_HIGHLIGHT,
+        )}
+      >
+        Show more
+      </button>
+      <PinStateMarker state={state} testId="pinned-spaces-hidden-state" />
+    </li>
+  );
+}
+
+/** Space's own row; folded, it carries the state of the pins it hides. */
+function SpacesNavRow({
+  active,
+  hiddenPins,
+  disclosure,
+  onNavigate,
+}: {
+  active: boolean;
+  hiddenPins: readonly PinnedSpace[];
+  disclosure: { expanded: boolean; onToggle: () => void } | undefined;
+  onNavigate?: (event: MouseEvent<HTMLAnchorElement>) => void;
+}) {
+  const state = useHiddenPinsMarker(hiddenPins);
+  return (
+    <div className="group/pin relative">
+      <PrimaryNavLink
+        to="/space"
+        label="Spaces"
+        icon={PanelsTopLeftIcon}
+        active={active}
+        onClick={onNavigate}
+        componentId="sidebar.spaces"
+        testId="spaces-nav"
+        disclosure={disclosure && { ...disclosure, label: "pinned spaces" }}
+      />
+      <PinStateMarker state={state} testId="pinned-spaces-hidden-state" />
+    </div>
+  );
+}
+
 export function SpaceSidebarNav({
   active,
   onNavigate,
@@ -176,47 +287,113 @@ export function SpaceSidebarNav({
     spaceCoversConversation(state, routeSessionId ?? undefined, urlSpace),
   );
   const openSessionId = chatCovered ? null : routeSessionId;
+  const collapsed = collapsedPreference.use();
+  if (!enabled) return null;
   const pinned = shelf.data?.pinned ?? [];
   const isCurrent = (pinId: string) =>
     rebasePath(spaceBoardPath(pinId)) === pathname || fullScreenId === pinId;
-  // No list while spaces are off: one that comes back is new, and shows its current row again.
-  const listRef = useCurrentRowInView(
-    enabled ? (pinned.find((pin) => isCurrent(pin.id))?.id ?? null) : null,
-  );
-  if (!enabled) return null;
-  const spaceCurrent =
-    (active || fullScreenId !== null) && pinned.every((pin) => !isCurrent(pin.id));
+  const current = pinned.find((pin) => isCurrent(pin.id)) ?? null;
+  const spaceCurrent = (active || fullScreenId !== null) && current === null;
+  const rowProps = { isCurrent, openSessionId, onNavigate };
   return (
     <>
-      <PrimaryNavLink
-        to="/space"
-        label="Spaces"
-        icon={PanelsTopLeftIcon}
+      <SpacesNavRow
         active={spaceCurrent}
-        onClick={onNavigate}
-        componentId="sidebar.spaces"
-        testId="spaces-nav"
+        // Folded, the list keeps only the open pin, as a folded project keeps its open session.
+        hiddenPins={collapsed ? pinned.filter((pin) => pin !== current) : []}
+        disclosure={
+          pinned.length > 0
+            ? { expanded: !collapsed, onToggle: () => collapsedPreference.write(!collapsed) }
+            : undefined
+        }
+        onNavigate={onNavigate}
       />
-      {pinned.length > 0 && (
-        <ul
-          ref={listRef}
-          className={cn(
-            "relative m-0 flex shrink-0 list-none flex-col overflow-x-hidden overflow-y-auto overscroll-contain p-0",
-            PINNED_LIST_MAX_HEIGHT,
-          )}
-          aria-label="Pinned spaces"
-        >
-          {pinned.map((pin) => (
-            <PinnedSpaceRow
-              key={pin.id}
-              pin={pin}
-              current={isCurrent(pin.id)}
-              openSessionId={openSessionId}
-              onNavigate={onNavigate}
-            />
-          ))}
-        </ul>
+      {collapsed ? (
+        current && <PinnedSpacesList pins={[current]} currentId={current.id} {...rowProps} />
+      ) : (
+        <PagedPinnedSpaces pinned={pinned} currentId={current?.id ?? null} {...rowProps} />
       )}
     </>
   );
+}
+
+interface PinnedRowProps {
+  isCurrent: (pinId: string) => boolean;
+  openSessionId: string | null;
+  onNavigate?: (event: MouseEvent<HTMLAnchorElement>) => void;
+}
+
+/** The expanded list: a page of pins behind Show more, from the first page on each expand. */
+function PagedPinnedSpaces({
+  pinned,
+  currentId,
+  ...rowProps
+}: PinnedRowProps & { pinned: PinnedSpace[]; currentId: string | null }) {
+  // The open pin's page always shows.
+  const display = useSidebarDisplayPagination(
+    pinned,
+    "pinned-spaces",
+    PINNED_SPACES_PAGE_SIZE,
+    false,
+    noFurtherPages,
+    pinned.findIndex((pin) => pin.id === currentId),
+  );
+  const hiddenPins = pinned.slice(display.rows.length);
+  return (
+    <PinnedSpacesList
+      pins={display.rows}
+      currentId={currentId}
+      footer={
+        display.hasMore && (
+          <PinnedSpacesShowMoreRow
+            hiddenPins={hiddenPins}
+            onShowMore={() => void display.loadMore()}
+          />
+        )
+      }
+      {...rowProps}
+    />
+  );
+}
+
+function PinnedSpacesList({
+  pins,
+  currentId,
+  footer,
+  isCurrent,
+  openSessionId,
+  onNavigate,
+}: PinnedRowProps & {
+  pins: readonly PinnedSpace[];
+  currentId: string | null;
+  footer?: ReactNode;
+}) {
+  // A list that mounts (spaces coming back, a fold or an expand) shows its current row again.
+  const listRef = useCurrentRowInView(currentId);
+  if (pins.length === 0) return null;
+  return (
+    <ul
+      ref={listRef}
+      className={cn(
+        "relative m-0 flex shrink-0 list-none flex-col overflow-x-hidden overflow-y-auto overscroll-contain p-0",
+        PINNED_LIST_MAX_HEIGHT,
+      )}
+      aria-label="Pinned spaces"
+    >
+      {pins.map((pin) => (
+        <PinnedSpaceRow
+          key={pin.id}
+          pin={pin}
+          current={isCurrent(pin.id)}
+          openSessionId={openSessionId}
+          onNavigate={onNavigate}
+        />
+      ))}
+      {footer}
+    </ul>
+  );
+}
+
+function noFurtherPages() {
+  return undefined;
 }
