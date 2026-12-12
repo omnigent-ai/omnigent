@@ -837,18 +837,20 @@ def _record_for_task(
     def matches(task: ScheduledTask, config: SessionTriggerConfig) -> bool:
         if event.type not in config.events or not config.matches(event.type, conv, root):
             return False
-        # Checked on every try, so a task rebound to another session is checked again.
-        scope = _continued_project(wiring, task, continued_projects, seen)
-        if scope is not None and _session_project(conv, root) != scope:
-            return False
         if not config.include_own_sessions and (
             from_automation or _is_own_session(task, conv, root)
         ):
             return False
         # Without a permission store there are no grants: every session is the owner's.
-        if wiring.permission_store is not None:
-            return _holds_grant(wiring, _effective_owner(task), root_id, held_grants)
-        return True
+        # Checked before the continued session is read, so an owner without access costs
+        # no read of it.
+        if wiring.permission_store is not None and not _holds_grant(
+            wiring, _effective_owner(task), root_id, held_grants
+        ):
+            return False
+        # Checked on every try, so a task rebound to another session is checked again.
+        scope = _continued_project(wiring, task, continued_projects, seen)
+        return scope is None or _session_project(conv, root) == scope
 
     trigger_key = event.trigger_key
     outcome = _record_matching(wiring, task, matches, trigger_key, now)
