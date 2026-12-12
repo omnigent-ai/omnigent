@@ -33,7 +33,6 @@ from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 
-from omnigent.models import model_catalog
 from omnigent.util.threaded_auth import ThreadedAuth
 
 if TYPE_CHECKING:
@@ -1813,6 +1812,10 @@ class DatabricksExecutor(Executor):
         cfg = config or ExecutorConfig()
         model = cfg.model
         if not model:
+            # Imported lazily: the catalog loads the spec parser and provider config,
+            # which credential helpers that import this module don't need.
+            from omnigent.models import model_catalog
+
             resolution = await run_sync_on_thread(
                 model_catalog.resolve_catalog_model,
                 "databricks",

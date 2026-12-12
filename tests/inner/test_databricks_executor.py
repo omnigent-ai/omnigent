@@ -5,6 +5,7 @@ import builtins
 import datetime as dt
 import json
 import os
+import subprocess
 import sys
 import threading
 import unittest
@@ -3595,3 +3596,28 @@ def test_reused_token_source_re_resolves_adopted_auth_without_provenance(
     source = _ReusedDatabricksTokenSource()
     source.adopt(_DatabricksBearerAuth(_Cfg(), profile_name=None))
     assert source.current_token() == "tok-1"
+
+
+def test_import_leaves_model_catalog_unloaded() -> None:
+    """
+    Importing the executor does not load the model catalog.
+
+    Credential helpers import this module on their own; the catalog pulls in the
+    spec parser and provider config, which they never use. It is needed only when
+    a turn runs without a configured model.
+    """
+    code = (
+        "import sys\n"
+        "import omnigent.inner.databricks_executor\n"
+        "print('omnigent.models.model_catalog' in sys.modules)\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=_Path(__file__).resolve().parents[2],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.strip().splitlines()[-1] == "False"
