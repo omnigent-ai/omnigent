@@ -198,7 +198,7 @@ def _named_sessions(
         if session.parent_conversation_id is None
         and parse_id(session.project_id) == parse_id(caller.project.id)
     ]
-    readable = _readable(access, caller.user_id, eligible)
+    readable = _readable(access, caller.principal_id, eligible)
     if not readable:
         return _NamedSessions(sessions, readable)
     names: dict[str, str] = {}

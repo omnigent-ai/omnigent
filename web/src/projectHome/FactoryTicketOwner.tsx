@@ -8,6 +8,7 @@ import {
 } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import {
   factoryKeys,
   listTicketOwnerCandidates,
@@ -100,7 +101,19 @@ export function FactoryTicketOwner({
                 <span className="truncate">{ownerLabel}</span>
               </Button>
             </PopoverTrigger>
-            <PopoverContent aria-label="Choose ticket owner" className="space-y-2">
+            <PopoverContent
+              aria-label="Choose ticket owner"
+              className="space-y-2"
+              onOpenAutoFocus={(event) => {
+                // Start on the first actionable control, not a disabled row's focusable wrapper.
+                const first = (
+                  event.currentTarget as HTMLElement | null
+                )?.querySelector<HTMLElement>("button:not(:disabled)");
+                if (!first) return;
+                event.preventDefault();
+                first.focus();
+              }}
+            >
               <h2 className="text-sm font-medium">Assign responsibility</h2>
               <p className="text-xs text-muted-foreground">
                 Existing project members only. Requester and access stay unchanged.
@@ -116,36 +129,64 @@ export function FactoryTicketOwner({
                 </>
               ) : (
                 <div className="max-h-64 overflow-y-auto" role="group" aria-label="Project people">
-                  {[
-                    ...new Set(
-                      people.data.pages.flatMap((page) =>
-                        page.data.map((person) => person.user_id),
+                  <TooltipProvider delayDuration={300}>
+                    {[
+                      ...new Set(
+                        people.data.pages.flatMap((page) =>
+                          page.data.map((person) => person.user_id),
+                        ),
                       ),
-                    ),
-                  ].map((user) => (
-                    <Button
-                      key={user}
-                      variant={user === owner ? "secondary" : "ghost"}
-                      size="sm"
-                      className="w-full justify-start"
-                      aria-label={`${ownerDisplay(user, viewerId)} ${user}`}
-                      disabled={write.isPending || stale || conflict || user === owner}
-                      onClick={() =>
-                        write.mutate(
-                          { owner_id: user, expected_owner_id: expected },
-                          { onSuccess: () => setOpen(false) },
-                        )
-                      }
-                    >
-                      <FactoryAvatar name={personName(user)} colorKey={user} />
-                      <span className="flex min-w-0 flex-col items-start">
-                        <span className="max-w-full truncate">{ownerDisplay(user, viewerId)}</span>
-                        <span className="max-w-full truncate text-xs text-muted-foreground">
-                          {user}
-                        </span>
-                      </span>
-                    </Button>
-                  ))}
+                    ].map((user) => {
+                      const rowName = `${ownerDisplay(user, viewerId)} ${user}`;
+                      const rowDisabled = write.isPending || stale || conflict || user === owner;
+                      return (
+                        <Tooltip key={user}>
+                          {/* A disabled row's wrapper takes focus and hover, so its email stays reachable. */}
+                          <TooltipTrigger asChild>
+                            <span
+                              className={
+                                rowDisabled
+                                  ? "block rounded-sm outline-none focus-visible:ring-2 focus-visible:ring-ring [&_[disabled]]:pointer-events-none"
+                                  : "block"
+                              }
+                              role={rowDisabled ? "group" : undefined}
+                              tabIndex={rowDisabled ? 0 : undefined}
+                              aria-label={rowDisabled ? rowName : undefined}
+                              aria-disabled={rowDisabled || undefined}
+                            >
+                              <Button
+                                variant={user === owner ? "secondary" : "ghost"}
+                                size="sm"
+                                className="w-full justify-start"
+                                aria-label={rowName}
+                                disabled={rowDisabled}
+                                onClick={() =>
+                                  write.mutate(
+                                    { owner_id: user, expected_owner_id: expected },
+                                    { onSuccess: () => setOpen(false) },
+                                  )
+                                }
+                              >
+                                <FactoryAvatar name={personName(user)} colorKey={user} />
+                                <span className="min-w-0 truncate">
+                                  {ownerDisplay(user, viewerId)}
+                                </span>
+                              </Button>
+                            </span>
+                          </TooltipTrigger>
+                          {/* Above the row, kept on screen, so long emails stay readable on a phone. */}
+                          <TooltipContent
+                            side="top"
+                            align="start"
+                            collisionPadding={8}
+                            className="break-all"
+                          >
+                            {user}
+                          </TooltipContent>
+                        </Tooltip>
+                      );
+                    })}
+                  </TooltipProvider>
                   {people.data.pages.every((page) => !page.data.length) && (
                     <p className="text-xs">No eligible people in this project.</p>
                   )}

@@ -2331,6 +2331,7 @@ def test_evaluate_policy_pre_tool_use_fails_closed_when_verdict_unavailable(
     so a server outage / non-2xx / empty / malformed response must fail
     CLOSED (deny) instead of "no opinion" — the bypass reported in #536.
     """
+    monkeypatch.delenv(native_policy_hook.POLICY_UNAVAILABLE_ACTION_ENV, raising=False)
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._TRUSTED_PARENT", tmp_path)
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", tmp_path / "root")
     monkeypatch.setattr(
@@ -2729,6 +2730,7 @@ def test_evaluate_policy_fails_closed_when_reauth_unavailable(
     authoritative PreToolUse gate must still DENY rather than let an
     unevaluated tool through — preserving the fail-closed guarantee from #163.
     """
+    monkeypatch.delenv(native_policy_hook.POLICY_UNAVAILABLE_ACTION_ENV, raising=False)
 
     class _RedirectClient:
         def __init__(self, *, headers: dict[str, str], timeout: object, **_kwargs: object) -> None:
@@ -2792,6 +2794,7 @@ def test_generated_policy_command_delivers_its_verdict_through_the_fast_exit(
     The hook leaves through ``os._exit`` with stdout on a pipe, so a verdict
     still buffered there would be lost and Claude Code would run the tool.
     """
+    monkeypatch.delenv(native_policy_hook.POLICY_UNAVAILABLE_ACTION_ENV, raising=False)
 
     # A late curl failure must not buy the Python fallback a fresh hook timeout.
     requests: list[str] = []

@@ -40,6 +40,7 @@ from omnigent.inner.executor import (
     LiveMcpHarnessNotRunning,
     LiveMcpServerStatus,
     Message,
+    ModelOptionsReported,
     ReasoningChunk,
     SubAgentCompleted,
     SubAgentStarted,
@@ -50,6 +51,7 @@ from omnigent.inner.executor import (
     TurnCancelled,
     TurnComplete,
 )
+from omnigent.inner.native_attachments import FRAMEWORK_NOTICE_BLOCK_TYPE
 from omnigent.inner.tracing import TracingContext, is_tracing_enabled
 from omnigent.native.input_diagnostics import (
     INPUT_FIELDS,
@@ -1469,6 +1471,15 @@ class ExecutorAdapter(HarnessApp):
                     compacted_messages=event.compacted_messages,
                 )
             )
+        elif isinstance(event, ModelOptionsReported):
+            from omnigent.server.schemas import HarnessModelOptionsEvent, NativeModelOption
+
+            ctx.emit(
+                HarnessModelOptionsEvent(
+                    type="harness.model_options",
+                    models=[NativeModelOption.model_validate(row) for row in event.models],
+                )
+            )
         elif isinstance(event, SubAgentStarted):
             from omnigent.server.schemas import SubagentStartedEvent
 
@@ -1997,7 +2008,8 @@ def _normalize_message_content(
         return content
 
     has_multimodal = any(
-        isinstance(block, dict) and block.get("type") in _MULTIMODAL_BLOCK_TYPES
+        isinstance(block, dict)
+        and block.get("type") in {*_MULTIMODAL_BLOCK_TYPES, FRAMEWORK_NOTICE_BLOCK_TYPE}
         for block in content
     )
     if has_multimodal:

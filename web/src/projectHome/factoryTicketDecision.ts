@@ -106,9 +106,10 @@ function decisionChoices(question: string): { options: DecisionOption[]; lines: 
     const lines: string[] = [];
     for (const [line, key = "", text = ""] of question.matchAll(pattern)) {
       const option = splitOption(marker(key), text);
-      lines.push(line);
+      // A repeated label isn't a button, so its line stays in the question's text.
       if (seen.has(option.label)) continue;
       seen.add(option.label);
+      lines.push(line);
       options.push(option);
     }
     return { options, lines };
@@ -141,6 +142,11 @@ function decisionChoices(question: string): { options: DecisionOption[]; lines: 
  */
 export function decisionOptions(question: string): DecisionOption[] {
   return decisionChoices(question).options;
+}
+
+/** The source lines of *question* that its choice buttons show. */
+export function choiceLines(question: string): string[] {
+  return decisionChoices(question).lines;
 }
 
 // "I recommend A, …" or "Recommended: A"; a bare "Recommended …" needs its colon, so a
@@ -186,10 +192,12 @@ export function questionStem(
   question: string,
   recommendationLine: string | null,
   asButtons: boolean,
+  buttonLines?: readonly string[],
 ): string {
   const { options, lines } = decisionChoices(question);
   const shownAsButtons = asButtons && options.length > 0;
-  const hidden = new Set(shownAsButtons ? lines.map((line) => line.trim()) : []);
+  // Only lines the buttons show are removed; given *buttonLines*, exactly those lines.
+  const hidden = new Set(shownAsButtons ? (buttonLines ?? lines).map((line) => line.trim()) : []);
   if (recommendationLine) hidden.add(recommendationLine.trim());
   return question
     .split("\n")

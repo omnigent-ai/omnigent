@@ -762,34 +762,87 @@ def test_diff_endpoint_shows_git_diff_for_modified_file(
     )
 
 
+def _git(repository: Path, *arguments: str) -> str:
+    """Run git in *repository* with an inline identity, returning its stdout."""
+    return subprocess.check_output(
+        ["git", "-c", "user.email=e2e@omnigent.test", "-c", "user.name=e2e", *arguments],
+        cwd=repository,
+        text=True,
+    )
+
+
+def _seed_sibling_repositories(workspace: Path, names: tuple[str, ...]) -> list[Path]:
+    """Create one committed repository per name directly under *workspace*."""
+    repositories = [workspace / name for name in names]
+    for repository in repositories:
+        repository.mkdir(parents=True)
+        _git(repository, "init", "-q")
+        (repository / "shared.txt").write_text(f"{repository.name} original\n")
+        (repository / "deleted.txt").write_text("original deletion\n")
+        _git(repository, "add", ".")
+        _git(repository, "commit", "-qm", "seed")
+    return repositories
+
+
+def _edit_sibling_repositories(repositories: list[Path]) -> None:
+    """Leave a staged edit, a deletion and an untracked file across two repositories."""
+    for repository in repositories:
+        (repository / "shared.txt").write_text(f"{repository.name} edited\n")
+    _git(repositories[0], "add", "shared.txt")
+    (repositories[0] / "deleted.txt").unlink()
+    (repositories[1] / "new.txt").write_text("new file\n")
+
+
+def _assert_changes_match_git(
+    client: httpx.Client, session_id: str, workspace: Path, repositories: list[Path]
+) -> dict[str, str]:
+    """Assert the Changes listing and each diff equal what git reports per repository."""
+    response = client.get(_fs_changes_url(session_id))
+    assert response.status_code == 200, (
+        f"Changes listing failed: {response.status_code} {response.text}"
+    )
+    rows = {row["path"]: row for row in response.json()["data"]}
+    expected = {
+        f"{repository.name}/{entry[3:]}": (
+            "created" if entry[:2] == "??" else "deleted" if "D" in entry[:2] else "modified"
+        )
+        for repository in repositories
+        for entry in _git(repository, "status", "--porcelain=v1", "-z").split("\0")
+        if entry
+    }
+    assert {path: row["status"] for path, row in rows.items()} == expected
+    for path, row in rows.items():
+        repository_name, filename = path.split("/", 1)
+        assert row["repository_root"] == repository_name
+        repository = workspace / repository_name
+        diff = client.get(_fs_diff_url(session_id, path))
+        diff.raise_for_status()
+        assert diff.json()["before"] == (
+            None if row["status"] == "created" else _git(repository, "show", f"HEAD:{filename}")
+        )
+        assert diff.json()["after"] == (
+            None if row["status"] == "deleted" else (workspace / path).read_text()
+        )
+    return expected
+
+
+def _mock_stack_env(mock_llm_server_url: str) -> dict[str, str]:
+    return {
+        "OPENAI_API_KEY": "mock-key",
+        "OPENAI_BASE_URL": f"{mock_llm_server_url}/v1",
+        "OMNIGENT_SKIP_ONBOARD": "1",
+        "OMNIGENT_NO_UPDATE_CHECK": "1",
+    }
+
+
 @pytest.mark.min_runner_version("0.21.0")
 def test_parent_workspace_changes_survive_runner_restart(
     tmp_path: Path, mock_llm_server_url: str
 ) -> None:
     """The real runner reconstructs sibling repositories from disk without tool hooks."""
     workspace = tmp_path / "workspace"
-    repositories = [workspace / name for name in ("api", "web")]
-
-    def git(repository: Path, *arguments: str) -> str:
-        return subprocess.check_output(
-            ["git", "-c", "user.email=e2e@omnigent.test", "-c", "user.name=e2e", *arguments],
-            cwd=repository,
-            text=True,
-        )
-
-    for repository in repositories:
-        repository.mkdir(parents=True)
-        git(repository, "init", "-q")
-        (repository / "shared.txt").write_text(f"{repository.name} original\n")
-        (repository / "deleted.txt").write_text("original deletion\n")
-        git(repository, "add", ".")
-        git(repository, "commit", "-qm", "seed")
-    env = {
-        "OPENAI_API_KEY": "mock-key",
-        "OPENAI_BASE_URL": f"{mock_llm_server_url}/v1",
-        "OMNIGENT_SKIP_ONBOARD": "1",
-        "OMNIGENT_NO_UPDATE_CHECK": "1",
-    }
+    repositories = _seed_sibling_repositories(workspace, ("api", "web"))
+    env = _mock_stack_env(mock_llm_server_url)
     with (
         server_runner(tmp_path / "stack", workspace=workspace, server_env=env) as stack,
         httpx.Client(base_url=stack.base_url, timeout=60, trust_env=False) as client,
@@ -801,44 +854,10 @@ def test_parent_workspace_changes_survive_runner_restart(
             databricks_workspace_host=None,
             mock_llm_server_url=mock_llm_server_url,
         )
-        for repository in repositories:
-            (repository / "shared.txt").write_text(f"{repository.name} edited\n")
-        git(repositories[0], "add", "shared.txt")
-        (repositories[0] / "deleted.txt").unlink()
-        (repositories[1] / "new.txt").write_text("new file\n")
+        _edit_sibling_repositories(repositories)
 
         def assert_matches_git() -> dict[str, str]:
-            response = client.get(_fs_changes_url(session_id))
-            response.raise_for_status()
-            rows = {row["path"]: row for row in response.json()["data"]}
-            expected = {
-                f"{repository.name}/{entry[3:]}": (
-                    "created"
-                    if entry[:2] == "??"
-                    else "deleted"
-                    if "D" in entry[:2]
-                    else "modified"
-                )
-                for repository in repositories
-                for entry in git(repository, "status", "--porcelain=v1", "-z").split("\0")
-                if entry
-            }
-            assert {path: row["status"] for path, row in rows.items()} == expected
-            for path, row in rows.items():
-                repository_name, filename = path.split("/", 1)
-                assert row["repository_root"] == repository_name
-                repository = workspace / repository_name
-                diff = client.get(_fs_diff_url(session_id, path))
-                diff.raise_for_status()
-                assert diff.json()["before"] == (
-                    None
-                    if row["status"] == "created"
-                    else git(repository, "show", f"HEAD:{filename}")
-                )
-                assert diff.json()["after"] == (
-                    None if row["status"] == "deleted" else (workspace / path).read_text()
-                )
-            return expected
+            return _assert_changes_match_git(client, session_id, workspace, repositories)
 
         before_restart = assert_matches_git()
         assert len(before_restart) == 4
@@ -850,9 +869,51 @@ def test_parent_workspace_changes_survive_runner_restart(
         stack.start_runner(cwd=workspace, env=env)
         bind_session_runner(client.patch, "", session_id, stack.runner_id)
         assert assert_matches_git() == before_restart
-        git(repositories[0], "commit", "-qam", "accept edits")
-        git(repositories[1], "restore", "shared.txt")
+        _git(repositories[0], "commit", "-qam", "accept edits")
+        _git(repositories[1], "restore", "shared.txt")
         (repositories[1] / "new.txt").unlink()
         assert assert_matches_git() == {}
         (repositories[0] / "shared.txt").write_text("next edit\n")
         assert assert_matches_git() == {"api/shared.txt": "modified"}
+
+
+def _leave_stray_git_directory(entry: Path) -> None:
+    """A folder holding a leftover ``.git`` directory that git does not accept as a repository."""
+    (entry / ".git").mkdir(parents=True)
+    (entry / "cache.bin").write_bytes(b"cache")
+
+
+@pytest.mark.min_runner_version("0.26.0")
+def test_parent_workspace_changes_skip_a_folder_git_cannot_read(
+    tmp_path: Path, mock_llm_server_url: str
+) -> None:
+    """A stray ``.git`` folder beside the repositories must not hide their changes.
+
+    Git answers ``fatal: not a git repository`` for such a folder. Other entry
+    kinds git can't read are covered at the registry layer.
+    """
+    workspace = tmp_path / "workspace"
+    repositories = _seed_sibling_repositories(workspace, ("api", "web"))
+    _leave_stray_git_directory(workspace / "tooling")
+    env = _mock_stack_env(mock_llm_server_url)
+    with (
+        server_runner(tmp_path / "stack", workspace=workspace, server_env=env) as stack,
+        httpx.Client(base_url=stack.base_url, timeout=60, trust_env=False) as client,
+    ):
+        stack.start_runner(cwd=workspace, env=env)
+        session_id = _create_bound_session(
+            client,
+            live_runner_id=stack.runner_id,
+            databricks_workspace_host=None,
+            mock_llm_server_url=mock_llm_server_url,
+        )
+        assert client.get(f"/v1/runners/{stack.runner_id}/status").json()["online"]
+        _edit_sibling_repositories(repositories)
+
+        assert len(_assert_changes_match_git(client, session_id, workspace, repositories)) == 4
+        # Later listings follow the repositories too, not only the first read.
+        _git(repositories[0], "commit", "-qam", "accept edits")
+        assert _assert_changes_match_git(client, session_id, workspace, repositories) == {
+            "web/shared.txt": "modified",
+            "web/new.txt": "created",
+        }

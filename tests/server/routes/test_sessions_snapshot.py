@@ -34,6 +34,7 @@ from omnigent.server.routes.sessions import (
 )
 from omnigent.server.schemas import SessionResponse
 from omnigent.spec.types import AgentSpec, ExecutorSpec
+from tests.budgets import budget
 
 
 async def _drain_model_options(session_id: str) -> None:
@@ -1291,12 +1292,12 @@ async def test_session_snapshot_preserves_status_published_during_probe(
         _get_session_snapshot(conv_store, session_id)  # type: ignore[arg-type]
     )
     try:
-        await asyncio.wait_for(runner_client.arrived.wait(), timeout=1.0)
+        await asyncio.wait_for(runner_client.arrived.wait(), timeout=budget(1.0))
         helpers._publish_status(
             session_id, published_status, failure_origin="synthetic_native_failure"
         )
         runner_client.release.set()
-        snapshot = await asyncio.wait_for(snapshot_task, timeout=1.0)
+        snapshot = await asyncio.wait_for(snapshot_task, timeout=budget(1.0))
 
         assert snapshot.status == (
             "running" if published_status == "waiting" else published_status
@@ -1343,7 +1344,7 @@ async def test_session_status_edge_before_probe_task_starts_takes_precedence(
         assert _sessions_mod._runner_status_probe_inflight.get(session_id) is not None
         helpers._publish_status(session_id, "idle")
         runner_client.release.set()
-        assert await asyncio.wait_for(probe, timeout=1.0) == "idle"
+        assert await asyncio.wait_for(probe, timeout=budget(1.0)) == "idle"
         assert _sessions_mod._session_status_cache.get(session_id) == "idle"
     finally:
         runner_client.release.set()
@@ -1448,7 +1449,7 @@ async def test_session_snapshot_concurrent_cache_misses_share_one_status_probe()
     first = asyncio.create_task(
         orchestration._probe_runner_live_status(runner_client, session_id)  # type: ignore[arg-type]
     )
-    await asyncio.wait_for(runner_client.arrived.wait(), timeout=1.0)
+    await asyncio.wait_for(runner_client.arrived.wait(), timeout=budget(1.0))
     second = asyncio.create_task(
         orchestration._probe_runner_live_status(runner_client, session_id)  # type: ignore[arg-type]
     )
@@ -1476,7 +1477,7 @@ async def test_session_snapshot_cancelled_caller_does_not_abort_shared_status_pr
     first = asyncio.create_task(
         orchestration._probe_runner_live_status(runner_client, session_id)  # type: ignore[arg-type]
     )
-    await asyncio.wait_for(runner_client.arrived.wait(), timeout=1.0)
+    await asyncio.wait_for(runner_client.arrived.wait(), timeout=budget(1.0))
     second = asyncio.create_task(
         orchestration._probe_runner_live_status(runner_client, session_id)  # type: ignore[arg-type]
     )
@@ -1758,7 +1759,7 @@ async def test_session_snapshot_status_probe_bound_holds_over_the_tunnel_transpo
         await runner_client.aclose()
 
     assert snapshot.status == "idle"
-    assert elapsed < 1.0
+    assert elapsed < budget(1.0)
     tunnel = registry.get("runner_one")
     assert tunnel is not None
     assert tunnel.in_flight == {}
@@ -3698,6 +3699,49 @@ async def test_persist_error_labels_timestamp_and_recovery_preserve_activity(
         if key.startswith("omnigent.last_task_error_")
     )
     assert recovered.updated_at == conversation.updated_at
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("code", "keep_run_interruption", "expected"),
+    [
+        ("runner_disconnected", False, "1700000000"),
+        ("runner_interrupted", False, "1700000000"),
+        ("session_recovery_failed", False, "1700000000"),
+        # A genuine task failure replaces an earlier interruption.
+        ("runner_error", False, ""),
+        # Any clear ends it, except a passive runner reconnect.
+        (None, False, ""),
+        (None, True, None),
+    ],
+)
+async def test_persist_error_labels_marks_run_interruptions(
+    monkeypatch: pytest.MonkeyPatch,
+    code: str | None,
+    keep_run_interruption: bool,
+    expected: str | None,
+) -> None:
+    """Only host or runner loss marks a run interrupted; only a passive reconnect keeps it."""
+    from omnigent.server.routes._sessions import helpers
+    from omnigent.server.schemas import ErrorDetail
+    from omnigent.stores.conversation_store import RUN_INTERRUPTED_AT_LABEL_KEY
+
+    captured: dict[str, str] = {}
+
+    class _MockStore:
+        def set_labels(self, session_id: str, updates: dict[str, str]) -> None:
+            captured.update(updates)
+
+    monkeypatch.setattr(helpers.time, "time", lambda: 1_700_000_000)
+    error = None if code is None else ErrorDetail(code=code, message="The turn stopped.")
+    await _persist_session_status_error_labels(
+        "cc33dd44ee55ff667788990011223344",
+        error,
+        _MockStore(),  # type: ignore[arg-type]
+        keep_run_interruption=keep_run_interruption,
+    )
+
+    assert captured.get(RUN_INTERRUPTED_AT_LABEL_KEY) == expected
 
 
 # ── _runner_reject_detail ────────────────────────────────────────────────────
