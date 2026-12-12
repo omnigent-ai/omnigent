@@ -1086,3 +1086,27 @@ def test_a_full_disk_during_the_switch_still_leaves_a_host_running(
 
     assert links(system.config) == ("a", "z")
     assert system.host_pid is not None and system.host_release == "a" * 12
+
+
+def test_status_probes_end_at_the_drain_and_health_deadlines(tmp_path) -> None:
+    # A real process: `host status` that takes far longer than either deadline.
+    config = make_config(
+        tmp_path, OMNIGENT_DOGFOOD_DRAIN_TIMEOUT="1", OMNIGENT_DOGFOOD_HEALTH_TIMEOUT="1"
+    )
+    python = dogfood.release_python(config.releases / ("a" * 12))
+    python.parent.mkdir(parents=True)
+    python.write_text("#!/bin/sh\nexec sleep 8\n")
+    python.chmod(0o755)
+    config.current.symlink_to(config.releases / ("a" * 12))
+    environ = {"PATH": os.environ["PATH"]}
+
+    started = dogfood.time.monotonic()
+    timed_out = dogfood.drain(config, runner(), environ)
+    drained = dogfood.time.monotonic() - started
+    started = dogfood.time.monotonic()
+    healthy = dogfood.wait_for_health(config, runner(), environ, old_pid=None)
+    waited = dogfood.time.monotonic() - started
+
+    # The drain gives up as timed out, and an unanswered health check means roll back.
+    assert timed_out is True and healthy is False
+    assert drained < 4 and waited < 4, (drained, waited)

@@ -99,7 +99,10 @@ command finishes. Each update:
 2. Builds `releases/<sha>` with `uv sync`, and checks that the new venv imports
    the host entry point. A failed build leaves
    the running release alone.
-3. Waits up to `OMNIGENT_DOGFOOD_DRAIN_TIMEOUT` for running turns to finish. This
+3. Waits up to `OMNIGENT_DOGFOOD_DRAIN_TIMEOUT` for running turns to finish. The
+   deadline includes the `host status` probes: one still running at the deadline is
+   killed, and the drain counts as timed out. The same holds for the health wait in
+   step 5, where a probe killed at the deadline means rolling back. This
    covers top-level sessions only: `omnigent host status` doesn't list sub-agent
    sessions, so a sub-agent's running turn isn't waited on and ends with the restart.
 4. Stops the host, points `current` at the new release and `previous` at the old

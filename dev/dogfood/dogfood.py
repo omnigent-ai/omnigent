@@ -87,6 +87,14 @@ class DogfoodError(RuntimeError):
     """A step failed; the message says what to do next."""
 
 
+class ProbeTimeout(DogfoodError):
+    """A command ran past the deadline it was given and was killed."""
+
+
+# The longest any one `host status` may take where no drain or health deadline applies.
+STATUS_TIMEOUT_S = 60.0
+
+
 @dataclass(frozen=True)
 class Config:
     """Resolved settings; every field comes from an ``OMNIGENT_DOGFOOD_*`` variable."""
@@ -456,21 +464,33 @@ class Runner:
         env: Mapping[str, str] | None = None,
         check: bool = True,
         capture: bool = False,
+        timeout: float | None = None,
     ) -> subprocess.CompletedProcess[str]:
+        """Run *args*, logging the command and its redacted output.
+
+        :param timeout: Seconds before the command is killed and :class:`ProbeTimeout` raised.
+        """
         argv = [str(arg) for arg in args]
         self.say("$ " + shlex.join(argv))
-        result = subprocess.run(
-            argv,
-            cwd=cwd,
-            env=dict(env) if env is not None else None,
-            text=True,
-            # A stray non-UTF-8 byte from a build tool must not fail the step.
-            errors="replace",
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE if capture else subprocess.STDOUT,
-            check=False,
-        )
+        try:
+            result = subprocess.run(
+                argv,
+                cwd=cwd,
+                env=dict(env) if env is not None else None,
+                text=True,
+                # A stray non-UTF-8 byte from a build tool must not fail the step.
+                errors="replace",
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE if capture else subprocess.STDOUT,
+                check=False,
+                timeout=timeout,
+            )
+        except subprocess.TimeoutExpired as exc:
+            self.say(f"killed after {timeout:.0f} s")
+            raise ProbeTimeout(
+                f"`{redact(shlex.join(argv))}` took longer than {timeout:.0f} s"
+            ) from exc
         # Child diagnostics can carry index or remote URLs with credentials; the log never does.
         logged = result.stderr if capture else result.stdout
         if logged:
@@ -581,11 +601,18 @@ def omnigent_command(config: Config, *args: str, release: Path | None = None) ->
 
 
 def host_status(
-    config: Config, runner: Runner, environ: Mapping[str, str], release: Path | None = None
+    config: Config,
+    runner: Runner,
+    environ: Mapping[str, str],
+    release: Path | None = None,
+    *,
+    timeout: float = STATUS_TIMEOUT_S,
 ) -> list[dict[str, object]]:
     """Return ``host status`` daemons serving this server's workspace, or ``[]``.
 
     Scoped with ``--server`` so another workspace's healthy host can't stand in for ours.
+    ``host status --sessions`` makes several requests in a row, so the whole command gets
+    *timeout*; past it, :class:`ProbeTimeout` is raised.
     """
     args = ("host", "status", "--json", "--sessions", "--server", config.server)
     result = runner.run(
@@ -593,6 +620,7 @@ def host_status(
         env=host_enable_environment(config, environ),
         check=False,
         capture=True,
+        timeout=timeout,
     )
     try:
         daemons = json.loads(result.stdout).get("daemons", [])
@@ -631,13 +659,25 @@ def host_pid(daemons: Sequence[Mapping[str, object]]) -> object:
 def drain(
     config: Config, runner: Runner, environ: Mapping[str, str], release: Path | None = None
 ) -> bool:
-    """Wait a bounded time for running turns; return whether some were still running."""
+    """Wait a bounded time for running turns; return whether some were still running.
+
+    Each status probe gets only what is left of the deadline (at least a second); a probe
+    that runs past it counts as a drain that timed out.
+    """
     deadline = time.monotonic() + config.drain_timeout
-    running = running_session_ids(host_status(config, runner, environ, release))
-    while running and time.monotonic() < deadline:
-        runner.say(f"waiting for {len(running)} running session(s) to finish")
-        time.sleep(10)
-        running = running_session_ids(host_status(config, runner, environ, release))
+
+    def probe() -> list[str]:
+        left = max(deadline - time.monotonic(), 1.0)
+        return running_session_ids(host_status(config, runner, environ, release, timeout=left))
+
+    try:
+        running = probe()
+        while running and (left := deadline - time.monotonic()) > 0:
+            runner.say(f"waiting for {len(running)} running session(s) to finish")
+            time.sleep(min(10.0, left))
+            running = probe()
+    except ProbeTimeout:
+        return True
     return bool(running)
 
 
@@ -654,11 +694,16 @@ def host_service(runner: Runner, action: str) -> None:
 def wait_for_health(
     config: Config, runner: Runner, environ: Mapping[str, str], old_pid: object
 ) -> bool:
+    """Whether a new host comes online before the health deadline, probes included."""
     deadline = time.monotonic() + config.health_timeout
-    while time.monotonic() < deadline:
-        if host_is_healthy(host_status(config, runner, environ), old_pid):
+    while (left := deadline - time.monotonic()) > 0:
+        try:
+            daemons = host_status(config, runner, environ, timeout=max(left, 1.0))
+        except ProbeTimeout:
+            return False
+        if host_is_healthy(daemons, old_pid):
             return True
-        time.sleep(5)
+        time.sleep(min(5.0, max(deadline - time.monotonic(), 0.0)))
     return False
 
 
