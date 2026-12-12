@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Iterator
+from types import SimpleNamespace
 
 import pytest
 
@@ -26,7 +27,9 @@ from omnigent.factory.role_guidance import (
     ROUTER_GUIDANCE,
     ROUTING_SECTION,
     TICKET_WORK_INSTRUCTIONS,
+    for_session,
     helper_limit_section,
+    home_space_section,
 )
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
@@ -89,6 +92,29 @@ def test_both_texts_keep_role_sessions_out_of_approval_skipping_modes(text: str)
     assert "Auto mode is the most hands-off one allowed." in flat
     assert "never suggest switching one into it" in flat
     assert "ask the owner instead of working around approvals" in flat
+
+
+@pytest.mark.parametrize("text", [COORDINATION_SECTION, TICKET_WORK_INSTRUCTIONS])
+def test_handoffs_require_explicit_delivery_and_ticket_specific_uptake(text: str) -> None:
+    """Mention-only assignments and unrelated running turns must not count as uptake."""
+    flat = _flat(text)
+    for required in (
+        "sys_session_message",
+        "omnigent_factory__identity_session",
+        "omnigent_factory__ticket_link_session",
+        "first concrete command or change",
+        "receipt",
+        "uncertain delivery",
+        "unsuccessful or unconfirmed delivery",
+        "receipt timeout after submission",
+        "does not prove non-delivery",
+        "Require acknowledgement or history to establish uptake.",
+    ):
+        assert required in flat
+    assert "does not dispatch work" in flat or "does not prove work started" in flat
+    assert "acknowledge" in flat or "acknowledgement" in flat
+    assert "never automatically resend" in flat.lower()
+    assert "a failed id means delivery failed" not in flat
 
 
 def _project(db_uri: str, runtime: FactoryRuntime, *, opted_in: bool = True) -> str:
@@ -267,3 +293,86 @@ def test_every_guided_session_gets_the_projects_helper_limit(
     no_role = provider.current_instructions(_session(project_id, None))
     assert no_role is not None and no_role.endswith(TICKET_WORK_INSTRUCTIONS)
     assert "## Helper sessions" not in no_role
+
+
+@pytest.mark.parametrize("limit", [1, 10])
+def test_the_helper_section_requires_the_limit_precedence_reread_and_fallback(limit: int) -> None:
+    """The section must state the limit, the lower-limit precedence, the re-read before helpers,
+    the read-failure fallback and that harness subagents count, checked by key phrases."""
+    text = " ".join(helper_limit_section(limit).split())
+    assert f"Keep to at most {limit} helper sessions at once" in text
+    assert "name a lower limit, keep to the lower one" in text
+    assert "Before you start helpers in a turn, read `max_concurrent_helpers`" in text
+    assert "with `omnigent_factory__project_get`" in text
+    assert f"That value is current and wins over the {limit} here" in text
+    assert f"If the read fails, keep to {limit}." in text
+    assert "including your harness's own subagents" in text
+    assert "edit-shared session cannot create independent helper sessions" in text
+    assert "including with `same_host`" in text
+    assert "use supported native subagents within existing authority" in text
+    assert "keep authorized implementation in the accountable role's session" in text
+    assert "The Lead hands substantial work to that role and continues coordinating" in text
+    assert "proxying it through another session" in text
+
+
+DEFAULT_HELPERS = helper_limit_section(DEFAULT_MAX_CONCURRENT_HELPERS)
+HOME_SPACE_HEADING = "## Home space"
+OFFERED_TEXT = home_space_section(None)
+LINKED_TEXT = home_space_section("project-overview")
+LEAD = SimpleNamespace(id=LEAD_IDENTITY_UUID, is_lead=True)
+
+
+def test_the_lead_gets_the_offer_only_with_spaces_on_and_no_other_editors() -> None:
+    base = for_session(LEAD, router_id=None)
+    assert HOME_SPACE_HEADING not in base
+    assert for_session(LEAD, router_id=None, spaces_on=False, project_shared=False) == base
+    assert for_session(LEAD, router_id=None, spaces_on=True, project_shared=True) == base
+    offered = for_session(LEAD, router_id=None, spaces_on=True, project_shared=False)
+    assert offered == f"{LEAD_SKILL}\n\n{OFFERED_TEXT}\n\n{DEFAULT_HELPERS}"
+    # What the Lead must do, checked apart from the helper that writes it.
+    for rule in (
+        "`sys_space_list` before creating one",
+        "`tickets.read`",
+        "Don't copy ticket data",
+        "ask the owner to link it",
+        "**Home space**",
+    ):
+        assert rule in offered, rule
+
+
+def test_a_stored_home_space_id_selects_the_keep_current_text() -> None:
+    linked = for_session(
+        LEAD,
+        router_id=None,
+        settings={"home_space_id": "project-overview"},
+        spaces_on=True,
+        project_shared=False,
+    )
+    assert linked.startswith(f"{LEAD_SKILL}\n\n{LINKED_TEXT}")
+    assert "`project-overview`" in linked and "Keep it current" in linked
+    assert "Never delete it or replace it with another Space unless the owner asks" in linked
+    assert OFFERED_TEXT not in linked
+
+
+@pytest.mark.parametrize("invalid", ["Bad Id!", "x" * 65, "", None, 7])
+def test_an_invalid_stored_home_space_id_counts_as_unset(invalid: object) -> None:
+    text = for_session(
+        LEAD,
+        router_id=None,
+        settings={"home_space_id": invalid},
+        spaces_on=True,
+        project_shared=False,
+    )
+    assert OFFERED_TEXT in text and "Keep it current" not in text
+
+
+@pytest.mark.parametrize("identity", [None, SimpleNamespace(id="reviewer-id", is_lead=False)])
+def test_only_the_lead_gets_home_space_guidance(identity: SimpleNamespace | None) -> None:
+    text = for_session(identity, router_id=None, spaces_on=True, project_shared=False)
+    assert HOME_SPACE_HEADING not in text
+
+
+def test_the_router_gets_no_home_space_guidance() -> None:
+    router = SimpleNamespace(id="router-id", is_lead=False)
+    text = for_session(router, router_id="router-id", spaces_on=True, project_shared=False)
+    assert HOME_SPACE_HEADING not in text

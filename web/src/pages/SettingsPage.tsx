@@ -436,6 +436,7 @@ import {
   writeBackgroundSessionTitlesEnabled,
 } from "@/lib/backgroundSessionTitlesPreferences";
 import { SettingsHarnessesSection } from "./settings/SettingsHarnessesSection";
+import { ChromeBrowserSettingsGroup } from "./settings/ChromeBrowserSettingsGroup";
 import { SettingsCustomAgentsSection } from "./settings/SettingsCustomAgentsSection";
 import { SearchableShortcutsList } from "./settings/SearchableShortcutsList";
 import { PickerVisibilitySetting } from "./settings/PickerVisibilitySetting";
@@ -2443,6 +2444,7 @@ function GeneralSection() {
             {pullRequestsV2 && <PullRequestOpenDestinationControl />}
           </SettingsGroup>
         )}
+        {chromeBrowserOffered && <ChromeBrowserSettingsGroup />}
         {desktopAppHandoffSupported() && (
           <SettingsGroup title="Conversation links" testId="settings-group-conversation-links">
             <OpenInDesktopAppControl />
@@ -2888,7 +2890,7 @@ function StepperButton({
         onClick();
       }}
       className={cn(
-        "flex w-9 items-center justify-center text-muted-foreground transition-colors",
+        "flex w-9 cursor-pointer items-center justify-center text-muted-foreground transition-colors",
         "hover:bg-muted hover:text-foreground dark:hover:bg-muted/50",
         "disabled:pointer-events-none disabled:opacity-40",
       )}

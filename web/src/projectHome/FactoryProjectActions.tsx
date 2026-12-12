@@ -5,6 +5,7 @@ import { cn } from "@/lib/utils";
 import {
   FACTORY_NEW_TICKET,
   PROJECT_PANEL_CHAT_PARAM,
+  PROJECT_PANEL_SESSION_PARAM,
   PROJECT_PANEL_TICKET_PARAM,
 } from "./projectHomeNavigation";
 
@@ -31,6 +32,7 @@ export function FactoryNewTicketTrigger({
         lastNewTicketTrigger = event.currentTarget;
         const next = new URLSearchParams(search);
         next.set(PROJECT_PANEL_TICKET_PARAM, FACTORY_NEW_TICKET);
+        next.delete(PROJECT_PANEL_SESSION_PARAM);
         next.delete(PROJECT_PANEL_CHAT_PARAM);
         onOpen?.();
         replace(next);

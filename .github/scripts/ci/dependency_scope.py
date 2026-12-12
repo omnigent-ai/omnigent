@@ -70,6 +70,8 @@ DATABASE_PREFIXES = (
 DATABASE_FILES = {
     # The PostgreSQL lane also runs this cross-process database smoke test.
     "tests/server/test_plane_processes.py",
+    # The PostgreSQL lane also runs these ticket journeys and their query budgets.
+    "tests/factory/test_ticket_journeys.py",
     "omnigent/server/accounts_store.py",
     "omnigent/server/device_grant_store.py",
     # tests/stores calls these writers directly.

@@ -8,8 +8,9 @@ import { factoryKeys, updateMaxConcurrentHelpers, writeErrorMessage } from "@/li
 const MAX_CONCURRENT_HELPERS_CEILING = 20;
 
 /**
- * The helper limit a Manager or the owner sets for each role. It has its own Save button and
- * saves nothing else; Enter in the field also saves only this value.
+ * The helper limit a Manager or the owner sets for each role. Enter and Save both save only
+ * this value. A saved value that changes elsewhere replaces the draft, unless the draft is
+ * unsaved; then the draft stays and a notice says what changed.
  */
 export function FactoryHelperLimitField({
   projectId,
@@ -19,9 +20,18 @@ export function FactoryHelperLimitField({
   limit: number;
 }) {
   const queryClient = useQueryClient();
+  // The saved value the draft was last reconciled with.
+  const [known, setKnown] = useState(limit);
   const [draft, setDraft] = useState(String(limit));
+  const [notice, setNotice] = useState<string | null>(null);
   const parsed = Number(draft);
   const valid = Number.isInteger(parsed) && parsed >= 1 && parsed <= MAX_CONCURRENT_HELPERS_CEILING;
+  if (limit !== known) {
+    setKnown(limit);
+    // A valid draft equal to the previously saved value is untouched, so it follows the new value.
+    if (valid && parsed === known) setDraft(String(limit));
+    else setNotice(parsed === limit ? null : `Changed to ${limit} by someone else.`);
+  }
   const unsaved = !valid || parsed !== limit;
   const save = useMutation({
     mutationFn: () => updateMaxConcurrentHelpers(projectId, parsed),
@@ -55,7 +65,12 @@ export function FactoryHelperLimitField({
           className="w-24"
           value={draft}
           disabled={save.isPending}
-          onChange={(event) => setDraft(event.target.value)}
+          onChange={(event) => {
+            setDraft(event.target.value);
+            setNotice(null);
+            // Editing again means the refused value is no longer the one on screen.
+            if (save.isError) save.reset();
+          }}
           onKeyDown={onKeyDown}
         />
       </label>
@@ -69,8 +84,9 @@ export function FactoryHelperLimitField({
           Enter a whole number from 1 to {MAX_CONCURRENT_HELPERS_CEILING}.
         </p>
       )}
+      {notice && <p role="status">{notice}</p>}
       {valid && unsaved && !save.isError && <p role="status">Not saved yet.</p>}
-      {save.isError && (
+      {save.isError && unsaved && (
         <p role="alert" className="text-destructive">
           Not saved: {writeErrorMessage(save.error)}
         </p>

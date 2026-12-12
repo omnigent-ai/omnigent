@@ -9,8 +9,11 @@ import {
   keyMessage,
   modifierMask,
   mouseButtonName,
+  navigableStartUrl,
   pagePoint,
+  pageSite,
   parseServerMessage,
+  signInSite,
   chromeBrowserAttachPath,
 } from "./chromeBrowserProtocol";
 
@@ -53,6 +56,23 @@ describe("decodeFrame", () => {
 });
 
 describe("parseServerMessage", () => {
+  it("reads how new-tab requests ended, keeping only well-formed answers", () => {
+    const message = parseServerMessage(
+      JSON.stringify({
+        type: "state",
+        tab_id: "t1",
+        tabs: [],
+        opened_requests: { r1: "t1", r2: 7 },
+        failed_requests: ["r3", null],
+      }),
+    );
+
+    expect(message?.type === "state" && message.state.requests).toEqual({
+      opened: { r1: "t1" },
+      failed: ["r3"],
+    });
+  });
+
   it("reads state with defaults for missing fields", () => {
     expect(
       parseServerMessage(
@@ -83,11 +103,30 @@ describe("parseServerMessage", () => {
     expect(parseServerMessage('{"type":"ready","read_only":true}')).toEqual({
       type: "ready",
       readOnly: true,
+      tabControls: false,
+      tabRequests: false,
     });
+    expect(
+      parseServerMessage(
+        '{"type":"ready","read_only":false,"tab_controls":true,"tab_requests":true}',
+      ),
+    ).toEqual({ type: "ready", readOnly: false, tabControls: true, tabRequests: true });
     expect(parseServerMessage('{"type":"notice","message":"hi"}')).toEqual({
       type: "notice",
       message: "hi",
     });
+    expect(
+      parseServerMessage(
+        '{"type":"notice","message":"no","failed_tab_action":"close_tab","tab_id":"t2"}',
+      ),
+    ).toEqual({ type: "notice", message: "no", failed: { action: "close_tab", tabId: "t2" } });
+    expect(
+      parseServerMessage('{"type":"notice","message":"no","failed_tab_action":"zoom"}'),
+    ).toEqual({ type: "notice", message: "no" });
+    // A new tab that didn't open has no tab yet.
+    expect(
+      parseServerMessage('{"type":"notice","message":"no","failed_tab_action":"new_tab"}'),
+    ).toEqual({ type: "notice", message: "no", failed: { action: "new_tab" } });
     expect(parseServerMessage('{"type":"future"}')).toBeNull();
     expect(parseServerMessage("not json")).toBeNull();
   });
@@ -110,6 +149,9 @@ describe("parseServerMessage", () => {
       type: "profile",
       profile: { status: "setting_up", message: "Finish signing in.", startedBySession: "conv_2" },
     });
+    expect(
+      parseServerMessage('{"type":"profile","status":"setting_up","close_when_done":true}'),
+    ).toEqual({ type: "profile", profile: { status: "setting_up", closeWhenDone: true } });
     expect(parseServerMessage('{"type":"profile","status":"future"}')).toBeNull();
   });
 });
@@ -208,5 +250,46 @@ describe("keyMessage", () => {
     expect(
       keyMessage({ ...NO_MODIFIERS, key: "ArrowUp", code: "ArrowUp", keyCode: 38 }, "down"),
     ).not.toHaveProperty("text");
+  });
+
+  it("accepts only an http(s) start page with a host, as the runner's navigable_url does", () => {
+    expect(navigableStartUrl("  https://sso.example.com/start?x=1 ")).toBe(
+      "https://sso.example.com/start?x=1",
+    );
+    expect(navigableStartUrl("http://localhost:8080/")).toBe("http://localhost:8080/");
+    // Loose forms the URL parser fills in are sent normalized, as the server reads them.
+    expect(navigableStartUrl("https:sso.example.com")).toBe("https://sso.example.com/");
+    expect(navigableStartUrl("https:/sso.example.com/a")).toBe("https://sso.example.com/a");
+    for (const refused of [
+      "",
+      "sso.example.com",
+      "javascript:alert(1)",
+      "file:///etc/passwd",
+      "chrome://settings",
+      "about:blank",
+      `https://example.com/${"a".repeat(8200)}`,
+    ]) {
+      expect(navigableStartUrl(refused)).toBeNull();
+    }
+  });
+
+  it("turns a typed or pasted site into a bare domain", () => {
+    expect(signInSite(" Example.COM ")).toBe("example.com");
+    expect(signInSite("https://Mail.Example.net:8443/inbox?x=1")).toBe("mail.example.net");
+    expect(signInSite("app.example.com/path")).toBe("app.example.com");
+    expect(signInSite("localhost")).toBe("localhost");
+    for (const refused of [
+      "",
+      "*.example.com",
+      "com",
+      "ftp://example.com",
+      "exa mple.com",
+      "[::1]",
+    ]) {
+      expect(signInSite(refused)).toBeNull();
+    }
+    expect(pageSite("https://docs.example.com/d/1")).toBe("docs.example.com");
+    expect(pageSite("about:blank")).toBeNull();
+    expect(pageSite("chrome://settings")).toBeNull();
   });
 });

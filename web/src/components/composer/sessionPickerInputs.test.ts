@@ -22,6 +22,7 @@ vi.mock("@/hooks/useHosts", () => ({
 vi.mock("@/lib/agentLabels", async (importOriginal) => ({
   ...(await importOriginal<typeof AgentLabels>()),
   useHarnessEffortFamilies: () => ({}),
+  useAcpHarnessIds: () => new Set<string>(),
 }));
 
 const initialState = useChatStore.getState();

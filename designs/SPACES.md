@@ -53,6 +53,11 @@ comments.
   Its own script keeps running, under the same sandbox and CSP as on screen. A frame is not kept
   after its page stopped or never connected, in a template preview, or in a browser without
   `Element.moveBefore`, where moving a frame would reload it.
+- **A space's link** (`/space/:id`) opens the space beside the viewer's space session, which
+  it looks up and links first. Once this tab has opened the space there, the next open goes to
+  that session at once, when the sidebar still lists the session and its side panel still
+  shows the space, and asks the server afterwards (`openSpaceAtKnownSession`). A session that
+  is no longer the space's is forgotten, so the open after that looks it up again.
 
 ## Extension points
 

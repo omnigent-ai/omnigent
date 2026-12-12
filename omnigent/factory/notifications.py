@@ -35,7 +35,7 @@ import logging
 import time
 import uuid
 from collections import OrderedDict, deque
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from itertools import chain, groupby
@@ -55,6 +55,7 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.asks import ASK_EVENT, needs_human
 from omnigent.factory.assignees import ASSIGNEE_LABEL, assigned_identity
 from omnigent.factory.background import BackgroundScopeUnavailableError, background_scope
+from omnigent.factory.board_scan import BoardScan
 from omnigent.factory.identity_store import (
     IDENTITY_PAGE_MAX,
     effective_router,
@@ -172,13 +173,13 @@ LEVEL_CAP_ACTOR_KEY = "level_cap"
 
 @dataclass(frozen=True)
 class TurnActor:
-    """Whom a delivered turn acts as.
+    """The delivered input's audit author and write cap, not the agent's authority.
 
     :param user_id: The person who wrote the event, or the user the agent that wrote
         it runs as; ``None`` on a single-user server.
     :param level_cap: The most the turn may do in the project, one of :data:`LEVEL_CAPS`,
         such as ``LEVEL_EDIT`` for a message from someone outside it; ``None`` leaves the
-        user's own level.
+        author's input-trust level unchanged.
     """
 
     user_id: str | None
@@ -186,8 +187,11 @@ class TurnActor:
 
 
 def turn_level(runtime: FactoryRuntime, project: Project, actor: TurnActor) -> int | None:
-    """The level *actor*'s turn acts at in *project* now: the user's current level,
-    lowered to the cap when one is set. ``None`` once the user has no access."""
+    """The author's current input-trust level, lowered by the input cap.
+
+    Delivery drops an event when its author loses access. This is not the receiving
+    agent's authority, which comes from its own session and project grants.
+    """
     level = runtime.project_level(project, actor.user_id)
     if level is None or actor.level_cap is None or actor.level_cap >= level:
         return level
@@ -210,7 +214,7 @@ def read_level_cap(written: str) -> int:
 
 
 def tool_turn(user_id: str | None, actor: Mapping[str, str] | None) -> TurnActor:
-    """The turn a tool call acts for: *user_id*, capped at the level that the call's
+    """The tool call's audit author and input cap: *user_id*, with the cap that the call's
     *actor* carries under :data:`LEVEL_CAP_ACTOR_KEY`, which is its session's cap.
 
     :raises OmnigentError: ``FORBIDDEN`` for a cap :func:`read_level_cap` can't read.
@@ -288,6 +292,7 @@ class FactoryNotifications:
         monotonic: Callable[[], float] = time.monotonic,
         elect_scanner: Callable[[], bool] = lambda: False,
         batch_writes_enabled: Callable[[], bool] = lambda: False,
+        github_credential: Callable[[str | None], Awaitable[tuple[str, str | None]]] | None = None,
     ) -> None:
         self._runtime = runtime
         self._deliver = deliver
@@ -300,6 +305,16 @@ class FactoryNotifications:
         self._election_at = 0.0
         self._legacy_polling = False
         self._batch_writes_enabled = batch_writes_enabled
+        self._board_scan = BoardScan(
+            runtime,
+            owner_scope,
+            batch_writes_enabled,
+            self._router,
+            clock=clock,
+            monotonic=monotonic,
+            enabled=lambda: self._enabled(),
+            github_credential=github_credential,
+        )
         self._cursor: str | None = None
         self._lane_cursors: dict[int, str | None] = {}
         self._next_lane = 0
@@ -352,6 +367,7 @@ class FactoryNotifications:
 
     async def _run(self) -> None:
         timed = True
+        due_at = self._monotonic()
         while True:
             interval = LEASE_POLL_SECONDS
             try:
@@ -360,6 +376,8 @@ class FactoryNotifications:
                     await self._run_owned_pass()
                 else:
                     await self.run_pass()
+                    if timed and not await asyncio.to_thread(self._elect_scanner):
+                        await self._board_scan.maybe_scan(leased=True)
                 if self._legacy_polling or not await asyncio.to_thread(self._elect_scanner):
                     interval = (
                         DIGEST_POLL_SECONDS
@@ -370,9 +388,11 @@ class FactoryNotifications:
                 if self._legacy_polling or not await asyncio.to_thread(self._elect_scanner):
                     interval = POLL_SECONDS
                 _logger.exception("Could not deliver Factory ticket activity")
+            now = self._monotonic()
+            due_at = now + interval if timed else min(due_at, now + interval)
             try:
-                await asyncio.wait_for(self._wake.wait(), interval)
-                timed = False
+                await asyncio.wait_for(self._wake.wait(), max(0, due_at - now))
+                timed = self._monotonic() >= due_at
             except TimeoutError:
                 timed = True
             self._wake.clear()
@@ -430,7 +450,13 @@ class FactoryNotifications:
             return False
         if not await asyncio.to_thread(self._take_lease):
             return False
-        return await self.run_pass(leased=True)
+        again = await self.run_pass(leased=True)
+        if not self._legacy_polling:
+            await self._board_scan.maybe_scan(
+                leased=False,
+                renew=lambda: self._take_lease() and not self._legacy_polling,
+            )
+        return again
 
     async def run_pass(self, *, leased: bool = False) -> bool:
         """Settle up to :data:`PAGES_PER_PASS` pages of pending events.
@@ -520,8 +546,18 @@ class FactoryNotifications:
         owner_scope = await asyncio.to_thread(self._owner_scope, project.user_id)
         with owner_scope:
             if not await asyncio.to_thread(self._runtime.project_active, project):
-                await self._settle_all(events, NOTIFICATION_SKIPPED)
-                return False
+                again = False
+                for event in events:
+                    if (
+                        event.notification_state == NOTIFICATION_HANDOFF_PENDING
+                        and self._clock() - event.created_at
+                        >= PENDING_MAX_AGE_SECONDS + HANDOFF_SAVE_GRACE_SECONDS
+                    ):
+                        state = await self._expired_handoff(project, event)
+                        again |= state == NOTIFICATION_HANDOFF_PENDING
+                    else:
+                        again |= await self._expire_unopened([event])
+                return again
             if events[0].notification_state == NOTIFICATION_DIGEST:
                 imported = False
                 for event in events:
@@ -833,9 +869,16 @@ class FactoryNotifications:
                         batch.session_id,
                         input_id,
                     )
-                except (SQLAlchemyError, ValueError, EnvelopeCipherUnavailableError):
+                except (SQLAlchemyError, EnvelopeCipherUnavailableError):
+                    # Unknown whether it was saved, so it isn't settled or counted yet.
                     _logger.warning(
                         "Expired digest receipt unavailable (%d events)", len(batch.members)
+                    )
+                    return True
+                except ValueError:
+                    # Retrying can't repair a damaged receipt, so settle it without counting.
+                    _logger.warning(
+                        "Expired digest receipt unreadable (%d events)", len(batch.members)
                     )
                 _logger.warning(
                     "Digest retry window expired (%d events, %d saved inputs)",
@@ -994,7 +1037,9 @@ class FactoryNotifications:
                 return NOTIFICATION_AWAITING_WORKER if worker else NOTIFICATION_QUEUED
         return None
 
-    async def _expired_handoff(self, project: Project, event: TicketEvent) -> int | None:
+    async def _expired_handoff(
+        self, project: Project, event: TicketEvent | PendingNotification
+    ) -> int | None:
         if event.notification_state != NOTIFICATION_HANDOFF_PENDING:
             return NOTIFICATION_SKIPPED
 

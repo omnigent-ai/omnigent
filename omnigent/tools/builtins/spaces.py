@@ -89,7 +89,7 @@ SysSpaceDescribeTool = _space_tool(
 SysSpaceCreateTool = _space_tool(
     "sys_space_create",
     "Create a private space, a small web app such as a board or a tracker, shown beside your "
-    "session (session_id null: not shown)." + _SKILL,
+    "session (omit session_id; null: not shown)." + _SKILL,
     {
         "name": {"type": "string", "minLength": 1, "maxLength": 120},
         "session_id": {"type": ["string", "null"]},
@@ -199,7 +199,10 @@ SysSpaceRevisionCreateTool = _space_tool(
         "sdk_version": {"type": "integer", "enum": [1]},
         "capabilities": {
             "type": "array",
-            "items": {"type": "string", "enum": ["data.read", "data.write", "sessions.read"]},
+            "items": {
+                "type": "string",
+                "enum": ["data.read", "data.write", "sessions.read", "tickets.read"],
+            },
         },
         "collections": {"type": "object"},
         # Values "shared" or "viewer"; the skill explains them and the server checks them.

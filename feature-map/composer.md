@@ -99,6 +99,9 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   Equivalent model-ID spellings use the catalog's display name consistently,
   including case, gateway-prefix, and version-punctuation differences; context
   variants keep their own labels and checked rows, including in side chats.
+  ACP sessions (`acp:` agents and builtin ACP harnesses such as Antigravity ACP)
+  list the deployment's curated models when there are any, else the models the
+  agent itself offers, available after its first successful turn.
 - `effort-picker`: reasoning effort for harnesses that support it (Codex, Claude,
   Pi, Devin). States: available, unavailable placeholder, max/ultra levels, refused
   change (the pill keeps the applied level).
@@ -197,6 +200,23 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   the old session able to take capped requests and `/clear` again. States:
   loading, error/retry, unavailable while disconnected, and an incomplete
   catalog.
+- `model-argument-menu`: behind `chat_composer_codemirror`, once the CodeMirror
+  message draft reads `/model ` (the command menu completes it with its space),
+  an inline list of the session's models opens above the input. Rows are the
+  catalog ids the typed command would apply faithfully — ids with whitespace,
+  the reset keywords and Fusion pairings are left out — plus a **Default** row
+  where the session can go back to the agent's model. The current model is
+  checked (not while Smart Routing is on). Typing filters, with an exact id or
+  name first, then prefixes, then substrings. Nothing is highlighted until an
+  exact match or an arrow (or Ctrl-N/Ctrl-P) picks a row. Enter on a highlighted
+  row runs `/model <id>` exactly as typing it would; with nothing highlighted it
+  submits the typed text. Tab fills the draft without submitting, and Esc hides
+  the list until the draft changes. There are three ways in: typing `/model `
+  (the command menu adds the space), a bare `/model` sent with Enter — from the
+  key or the Send button — which opens the list instead of the settings dialog.
+  A draft carrying message context (reply quotes, attachments, @-mentions or
+  review comments) gets neither the list nor that intercept; it sends as today.
+  The standard textarea keeps today's behaviour.
 - `command-and-shell-tint`: in the main chat, side chats, Canvas grid cells
   and the new-session composer (textarea or CodeMirror), a leading known
   command or skill is tinted (the main chat's built-ins in any case, as they
@@ -317,8 +337,10 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
 - `at-mentions`: a bare `@` in the in-session or new-session composer shows a
   "Sessions" row. Opening it (click, Enter, Tab or →) shows a "Subagents" row
   for the current session's subagents, then every other session the sidebar
-  has loaded; Back or Esc goes up one level. In native coding-agent sessions workspace files and folders sit
-  below the Sessions row. Typing lists the top matching sessions inline above
+  has loaded; Back or Esc goes up one level. For native coding agents and custom
+  ACP agents explicitly enabled on the selected host (`workspace_file_mentions: true`
+  in the agent's config; restart the host to advertise changes), workspace files and folders
+  sit below the Sessions row. Typing lists the top matching sessions inline above
   the files and, after a short pause, searches session titles and the
   workspace. Picking a row puts a
   pill-styled `@name` token in the sentence; Backspace deletes a token whole, and
@@ -368,6 +390,12 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   breakdown refreshes when a turn starts, when it ends, and when the measured
   total or the context window changes. A server without the breakdown route
   still shows the measured header.
+- `session-links`: the link button in the in-session workspace bar opens a menu
+  containing only links the user pinned. Pin or unpin an HTTP(S) link from its
+  message control, or paste an address into the menu. Bare local or IP addresses
+  use HTTP; credentials are rejected. Each row opens its link and can unpin it.
+  Up to eight pins are kept per session in owner-scoped browser storage, for the
+  200 most recently pinned sessions. Pins are not displayed as composer chips.
 - `review-context`: submitting an Agent comment in PR Changes attaches a chip
   to the session composer. Hover previews the comment, click reveals it in
   Changes, and X deletes the saved comment. Failed deletion retains the chip.
@@ -393,6 +421,14 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   (numbers increment) and ends it after an empty item.
 - `focus-hotkey`: Ctrl+Shift+L focuses the in-session message box from anywhere
   in the session view (not on mobile).
+- `run-in-background-hotkey`: while a Claude Code native turn runs, Ctrl+B in
+  the message box (Control on macOS too) moves the running shell command or
+  agent to the background and keeps the draft. It does nothing for other
+  harnesses, read-only viewers, an idle turn, or servers that don't advertise
+  `run_in_background`; there Ctrl+B behaves as before. In the Windows and Linux
+  desktop app, Ctrl+B toggles the sidebar again once focus leaves the message
+  box, for example on Interrupt (`web/src/pages/ChatPage.composer.test.tsx`,
+  `web/src/hooks/useSidebarToggleHotkeys.test.tsx`).
 - `new-session-hotkey`: ⌘+Shift+O on macOS or Ctrl+Shift+O on Windows/Linux
   opens and focuses the new-session composer in browsers. Native shells use
   ⌘/Ctrl+N. Embedded apps require focus inside the app. Where that chord is
@@ -413,6 +449,13 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
 - `host-offline-hold`: a message sent to a native session whose host is offline
   waits in the queue as "Waiting for host", ahead of other queued messages, and
   sends once the host reconnects; no failed turn is recorded.
+- `rate-limited-send`: a message the server refuses with a rate limit (429)
+  stays in the transcript as the user's own pending message, with a spinner and
+  "Rate limited, retrying in N s", and sends again by itself after the server's
+  wait. Messages sent after it wait behind it, in order. If the limit outlasts
+  its resends (about a minute), it reads "Rate limited: not sent." with Retry.
+  Remove drops it at any point. The session isn't marked as errored. The same
+  holds in side chats and grid panes.
 - `offline-draft`: while a session is unreachable (host offline or runner
   stranded, and not a host that reconnects on send), the message box stays
   editable and keeps its draft; only Send is disabled, and Enter, Mod+Enter and
@@ -469,6 +512,10 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   flag off the picker mounts none of it
   (`web/src/components/composer/composerSectionSettings.test.tsx`,
   `web/src/components/composer/SessionHarnessPicker.test.tsx`).
+- `palette-run-in-background`: with `quick_pick_palette` on, ⌘K lists **Run in
+  background** (shown with Ctrl B) under **Conversation** under the same
+  conditions as the Ctrl+B shortcut, and hides it otherwise
+  (`tests/e2e_ui/chat/test_native_claude_run_in_background.py`).
 - `custom-agent-placement`: New session and Add nested agent can launch an uploaded
   custom agent on a fresh sandbox with repositories when `session_bundle_workspaces`
   is advertised. Nested custom agents can also use new or existing worktrees on a
@@ -503,8 +550,11 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   it to the new selection and adds a quote card. It is the session page's
   composer shown through a portal, so draft, sending, queueing and recovery are
   the session's. Its host, permission and harness controls show in the Open
-  session menu (in the sheet itself on a phone); `/model`, `/permissions` and
-  Ctrl+Shift+M open that menu with the picker. A tall draft's quotes and
+  session menu (in the sheet itself on a phone); `/permissions` and
+  Ctrl+Shift+M open that menu with the picker, and so does `/model` on the
+  textarea — behind `chat_composer_codemirror`, the CodeMirror input lists the
+  models inline instead (see `model-argument-menu`), unless the draft carries
+  reply quotes or other message context. A tall draft's quotes and
   attachments scroll within the room the popover has, so Send stays in view.
   Escape, a click elsewhere or going back into the space closes it, a `Draft ·
   N quotes` badge on the Open session button (in the space's header on a
@@ -551,6 +601,9 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   shows **Provisioning sandbox…**: it lists the provider's default catalog, the
   rows the new-session picker offered, until the session's host or its own
   catalog can answer. A pick is saved for the launch.
+- With `chat_composer_codemirror` on, in a session with a model picker, type
+  `/model ` (the command menu adds the space) or submit a bare `/model` with
+  Enter or Send to list the session's models inline (see `model-argument-menu`).
 - Press Ctrl+Alt+M or Ctrl+Alt+E to cycle models or effort; keep typing while
   the temporary menu shows the selected choice.
 - For a Codex session, open the Terminal view and change effort there, then
@@ -574,9 +627,9 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   box (stop it with the macOS Dictation controls), and other platforms show no
   button. A side chat's composer ("Ask a side question...") shows the same
   button under the same rule; the shortcut belongs to the main composer.
-- Type `@` mid-sentence and pick a session, a subagent of this session, or (in a
-  native coding-agent session) a file or folder; the pick becomes a pill in the
-  sentence. Send it, then click the session pill in the sent message to open
+- Type `@` mid-sentence and pick a session, a subagent of this session, or (for a
+  native coding agent or a custom ACP agent enabled on this host) a file or folder;
+  the pick becomes a pill in the sentence. Send it, then click the session pill in the sent message to open
   that session. From the file viewer, **Attach to agent** adds a file token to
   the end of the draft.
 - Send while the agent is working to queue a message, then steer it.
@@ -621,9 +674,14 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
 
 - Choose **+ → Browser** to open a Browser soft tab and navigate to a page. Use
   Annotate to click an element and type an instruction, or Draw to mark up the
-  page and add a note, then send. Where they're unavailable (older shells),
+  page and add a note, then send. In a narrow pane they are under **More
+  tools**; on a React page, **Parent component** in Annotate steps the pick out
+  to the component around the element. Where they're unavailable (older shells),
   enable Design mode instead, click an element, type an instruction in the
   floating popup, and use Send or Enter.
+- With the `chrome_browser` feature on, the session's **Chrome browser** tab has
+  the same Draw (no Annotate) over a still of its page, sent through the same
+  outbox; see `chrome-browser-draw` in [the Chrome browser map](chrome-browser.md).
 - Change Settings → Always steer (on by default) to choose whether
   busy-session Design-mode follow-ups queue or send immediately. Existing queued
   messages retain FIFO ordering. Annotate/Draw requests ignore it: they wait above
@@ -755,6 +813,10 @@ the context ring at the right end of the workspace bar above the composer for
 the measured summary, then click its headline or the ring to open the Context
 usage tray above the composer.
 
+**Session links** (open any session at desktop width): pin a chat message link
+with its pin control, or paste an address into the link menu above the composer.
+Open or unpin a saved link from that menu, or unpin it in the message.
+
 **Fork dialog** (Fork in the session header menu, or Fork from here on a
 message, with a native target): the same model, effort, and permission mode
 pickers, seeded from the source session when its harness family is kept.
@@ -830,6 +892,12 @@ managed MCP services. Use a fictional local OAuth provider for live sign-in
 checks and allow popups; the browser tests below stub the catalog and callbacks.
 Other connection providers alone do not enable the managed MCP picker.
 
+For the inline `/model` list, turn `chat_composer_codemirror` on in ⌘K and open
+a session with a model catalog; component coverage lives in
+`web/src/pages/ChatPage.composer.test.tsx` under "Composer /model list in the
+CodeMirror editor" (list, filtering, Enter/Tab/Esc, the bare-`/model`
+intercept, and the blocked-submit gates).
+
 - **`touch-targets`, new-session and in-session composers:**
   `tests/browser_ui/chat/test_composer_geometry_contract.py::test_landing_and_live_cards_share_the_geometry_contract`
   uses the built SPA with mocked APIs (no server required), comparing touch and
@@ -859,6 +927,14 @@ composer with its prompt`).
   rows: `tests/server/test_context_breakdown.py`; instruction delivery:
   `tests/runtime/test_prompt.py`; read access and measured total:
   `tests/server/integration/test_sessions_permissions.py::test_context_breakdown_requires_read_access`.
+
+- **`session-links`:** pin an agent's local link from its message; open it from
+  the menu and reload to check persistence. Pin a typed address and unpin its
+  row, then unpin a message link from the message and verify the menu is empty.
+  E2E: `tests/e2e_ui/composer/test_session_links.py`; components:
+  `web/src/components/composer/ComposerSessionLinks.test.tsx` and
+  `web/src/components/blocks/ChatMarkdown.pinnedLinks.test.tsx`; storage:
+  `web/src/lib/pinnedSessionLinks.test.ts`.
 
 - **`blocked-start`:** on a fresh new-session page with no working directory,
   enter a prompt or attach a file. Hover disabled Start, click it, then move
@@ -1392,6 +1468,8 @@ node --test e2e/desktop_dictation_availability.e2e.js`): no mic against a
 - The context breakdown needs a finished turn: before one, the ring is hidden.
   Its estimates come from stored content, so they can exceed the measured total
   (Other then reads ~0) and do not track the harness's own trimming.
+- Session link pins live in this browser's storage, so another device or
+  browser shows none. The menu lists only loaded transcript history.
 
 - The launch action banner appears only on deployments whose launch code
   reports it; Omnigent's own sandbox providers never do. Its text comes from the

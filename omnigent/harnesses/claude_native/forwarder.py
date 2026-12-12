@@ -60,6 +60,12 @@ from omnigent.harnesses.claude_native.bridge import (
     write_active_session_id,
     write_resume_cost_baseline,
 )
+from omnigent.harnesses.claude_native.compaction_snapshot import (
+    compaction_snapshot_message,
+    compaction_summary_boundary,
+    preserved_compaction_snapshot,
+    read_transcript_records,
+)
 from omnigent.harnesses.claude_native.diagnostics import ClaudeDebugLogFollower
 from omnigent.harnesses.claude_native.input_completion import ClaudeInputBoundaries
 from omnigent.harnesses.claude_native.message_display_hook import MESSAGE_DELTAS_FILE
@@ -92,6 +98,7 @@ from omnigent.session_event_batch import (
     MAX_SESSION_EVENT_BATCH_EVENTS,
     encode_session_event_batch,
 )
+from omnigent.util.http_retry import RateLimitGate, retry_wait_seconds
 from omnigent.util.reasoning_effort import CLAUDE_EFFORTS, EFFORT_CLEAR_VALUES
 from omnigent.version import VERSION
 
@@ -206,6 +213,8 @@ _SUBAGENT_POST_TIMEOUT_S = 30.0
 _EXTERNAL_SESSION_ID_RETRY_BASE_S = 5.0
 _EXTERNAL_SESSION_ID_RETRY_MAX_S = 120.0
 _MAX_SEEN_SOURCE_IDS = 2000
+# A backlog that built up behind a failed post drains no faster than one item per interval.
+_DRAIN_ITEM_INTERVAL_S = 0.25
 _SUBAGENT_FORWARD_CONCURRENCY = 8
 # A batch gets a bounded number of attempts before it is split into
 # source-keyed individual posts. Individual transient failures stay pending
@@ -784,15 +793,16 @@ class _SubagentStatusCapability:
 
     supported: bool = True
 
-    async def post_idle(self, client: httpx.AsyncClient, *, session_id: str) -> None:
+    async def post_idle(self, client: httpx.AsyncClient, *, session_id: str) -> bool:
         """Post an idle observation, or skip it once an old server rejects the type.
 
         :param client: Omnigent HTTP client.
         :param session_id: Child session receiving the observation.
+        :returns: Whether the server accepted the observation.
         :raises httpx.HTTPError: For failures other than an unknown event type.
         """
         if not self.supported:
-            return
+            return False
         resp = await client.post(
             f"/v1/sessions/{session_id}/events",
             json={"type": "subagent.status", "data": {"idle": True}},
@@ -815,8 +825,9 @@ class _SubagentStatusCapability:
                         "skipping idle observations until the forwarder restarts"
                     )
                 self.supported = False
-                return
+                return False
         resp.raise_for_status()
+        return True
 
 
 class _SubagentStateCheckpoint:
@@ -1131,6 +1142,7 @@ class _PostRetryTracker:
         max_not_confirmed_attempts: int = _SUBAGENT_DELIVERY_NOT_CONFIRMED_MAX_ATTEMPTS,
         base_delay_s: float = _HTTP_POST_RETRY_BASE_DELAY_S,
         max_delay_s: float = _HTTP_POST_RETRY_MAX_DELAY_S,
+        rate_limit_gate: RateLimitGate | None = None,
     ) -> None:
         """
         Initialize an empty retry tracker.
@@ -1141,13 +1153,23 @@ class _PostRetryTracker:
             ``subagent_delivery_not_confirmed`` 503 is exhausted.
         :param base_delay_s: Initial retry delay in seconds.
         :param max_delay_s: Maximum retry delay in seconds.
+        :param rate_limit_gate: Gate shared with the session's other trackers: a 429 on
+            any of their posts holds back all of them.
         :returns: None.
         """
+        self._rate_limit_gate = rate_limit_gate
         self._max_permanent_attempts = max(1, max_permanent_attempts)
         self._max_not_confirmed_attempts = max(1, max_not_confirmed_attempts)
         self._base_delay_s = max(0.0, base_delay_s)
         self._max_delay_s = max(0.0, max_delay_s)
         self._entries: dict[str, _PostRetryEntry] = {}
+        # Set by a failed post: the backlog behind it drains gradually instead of in one burst.
+        self.draining = False
+
+    @property
+    def rate_limit_gate(self) -> RateLimitGate | None:
+        """The rate-limit gate this tracker shares with the session's other posts, if any."""
+        return self._rate_limit_gate
 
     def retry_delay_s(self, key: str) -> float | None:
         """
@@ -1157,10 +1179,10 @@ class _PostRetryTracker:
         :returns: Remaining seconds to wait, or ``None`` when the
             caller may attempt the post now.
         """
+        remaining = 0.0 if self._rate_limit_gate is None else self._rate_limit_gate.remaining_s()
         entry = self._entries.get(key)
-        if entry is None:
-            return None
-        remaining = entry.next_attempt_at - time.monotonic()
+        if entry is not None:
+            remaining = max(remaining, entry.next_attempt_at - time.monotonic())
         if remaining <= 0:
             return None
         return remaining
@@ -1177,14 +1199,18 @@ class _PostRetryTracker:
             for key, entry in self._entries.items()
         )
 
-    def clear(self, key: str) -> None:
+    def clear(self, key: str, *, delivered: bool = True) -> None:
         """
         Remove retry state for a successfully handled event.
 
         :param key: Stable retry key, e.g. ``"hook:2:idle"``.
+        :param delivered: ``False`` after an ambiguous failure the caller won't retry; only a
+            confirmed delivery resets the shared rate-limit backoff.
         :returns: None.
         """
         self.discard(key)
+        if delivered and self._rate_limit_gate is not None:
+            self._rate_limit_gate.reset()
         # A cleared key means the post got through (or was ambiguously
         # delivered); reset process-level forward-sync health (#1120).
         _note_forward_success()
@@ -1242,6 +1268,12 @@ class _PostRetryTracker:
                 and entry.attempts >= max(1, max_transient_attempts)
             )
         )
+        response = exc.response if isinstance(exc, httpx.HTTPStatusError) else None
+        # A 429 holds back the session's other posts even when it exhausts this key.
+        rate_limit_wait = 0.0
+        if self._rate_limit_gate is not None and response is not None:
+            if response.status_code == 429:
+                rate_limit_wait = self._rate_limit_gate.record_rate_limit(response)
         if give_up:
             self._entries.pop(key, None)
             return _PostRetryDecision(
@@ -1251,10 +1283,13 @@ class _PostRetryTracker:
                 permanent=permanent,
             )
         exponent = min(max(0, entry.attempts - 1), _HTTP_POST_RETRY_MAX_BACKOFF_EXPONENT)
-        delay_s = min(
+        backoff_s = min(
             self._base_delay_s * (2**exponent),
             self._max_delay_s,
         )
+        # Honor a rate limit's Retry-After and jitter every wait, so sessions
+        # limited together don't retry together.
+        delay_s = max(retry_wait_seconds(response, backoff=backoff_s), rate_limit_wait)
         entry.next_attempt_at = time.monotonic() + delay_s
         return _PostRetryDecision(
             attempts=entry.attempts,
@@ -1434,12 +1469,14 @@ async def forward_claude_transcript_to_session(
     # prevents re-reads on the normal path.
     delta_state = _read_delta_forward_state(bridge_dir)
     seen_delta_keys: dict[tuple[str, int], None] = {}
-    item_retries = _PostRetryTracker()
-    status_retries = _PostRetryTracker()
+    # One rate limit applies to every post this forwarder makes, whichever tracker sends it.
+    rate_limit_gate = RateLimitGate()
+    item_retries = _PostRetryTracker(rate_limit_gate=rate_limit_gate)
+    status_retries = _PostRetryTracker(rate_limit_gate=rate_limit_gate)
     compaction_retries = _PostRetryTracker()
-    subagent_start_retries = _PostRetryTracker()
-    subagent_item_retries = _PostRetryTracker()
-    subagent_status_retries = _PostRetryTracker()
+    subagent_start_retries = _PostRetryTracker(rate_limit_gate=rate_limit_gate)
+    subagent_item_retries = _PostRetryTracker(rate_limit_gate=rate_limit_gate)
+    subagent_status_retries = _PostRetryTracker(rate_limit_gate=rate_limit_gate)
     session_event_batch_capability = _SessionEventBatchCapability()
     delta_batch_capability = _SessionEventBatchCapability()
     subagent_status_capability = _SubagentStatusCapability()
@@ -1565,12 +1602,14 @@ async def forward_claude_transcript_to_session(
                         # under the rotated session's dir.
                         subagent_state = SubagentForwardState(subagents={})
                         await _write_subagent_forward_state_async(bridge_dir, subagent_state)
-                        item_retries = _PostRetryTracker()
-                        status_retries = _PostRetryTracker()
+                        item_retries = _PostRetryTracker(rate_limit_gate=rate_limit_gate)
+                        status_retries = _PostRetryTracker(rate_limit_gate=rate_limit_gate)
                         compaction_retries = _PostRetryTracker()
-                        subagent_start_retries = _PostRetryTracker()
-                        subagent_item_retries = _PostRetryTracker()
-                        subagent_status_retries = _PostRetryTracker()
+                        subagent_start_retries = _PostRetryTracker(rate_limit_gate=rate_limit_gate)
+                        subagent_item_retries = _PostRetryTracker(rate_limit_gate=rate_limit_gate)
+                        subagent_status_retries = _PostRetryTracker(
+                            rate_limit_gate=rate_limit_gate
+                        )
                         external_session_id_mirrored = False
                         external_session_id_failures = 0
                         external_session_id_retry_at = 0.0
@@ -1609,12 +1648,14 @@ async def forward_claude_transcript_to_session(
                         # under the rotated session's dir.
                         subagent_state = SubagentForwardState(subagents={})
                         await _write_subagent_forward_state_async(bridge_dir, subagent_state)
-                        item_retries = _PostRetryTracker()
-                        status_retries = _PostRetryTracker()
+                        item_retries = _PostRetryTracker(rate_limit_gate=rate_limit_gate)
+                        status_retries = _PostRetryTracker(rate_limit_gate=rate_limit_gate)
                         compaction_retries = _PostRetryTracker()
-                        subagent_start_retries = _PostRetryTracker()
-                        subagent_item_retries = _PostRetryTracker()
-                        subagent_status_retries = _PostRetryTracker()
+                        subagent_start_retries = _PostRetryTracker(rate_limit_gate=rate_limit_gate)
+                        subagent_item_retries = _PostRetryTracker(rate_limit_gate=rate_limit_gate)
+                        subagent_status_retries = _PostRetryTracker(
+                            rate_limit_gate=rate_limit_gate
+                        )
                         external_session_id_mirrored = False
                         external_session_id_failures = 0
                         external_session_id_retry_at = 0.0
@@ -1702,6 +1743,7 @@ async def forward_claude_transcript_to_session(
                             state=delta_state,
                             seen_keys=seen_delta_keys,
                             batch_capability=delta_batch_capability,
+                            rate_limit_gate=rate_limit_gate,
                         )
                         # Mint a pending token for any PreCompact that first
                         # became visible THIS poll, before the transcript items
@@ -1727,6 +1769,7 @@ async def forward_claude_transcript_to_session(
                             compaction_retry_tracker=compaction_retries,
                             skip_user_messages=skip_user_messages,
                             dedupe=dedupe,
+                            batch_capability=session_event_batch_capability,
                         )
                         hook_state = await _forward_available_status_events(
                             client=client,
@@ -1813,6 +1856,7 @@ async def forward_claude_transcript_to_session(
                             session_id=current_session_id,
                             bridge_dir=bridge_dir,
                             dedupe=dedupe,
+                            rate_limit_gate=rate_limit_gate,
                         )
                         # Pane-only signals share one throttled capture.
                         await _forward_pane_signals(
@@ -2420,6 +2464,15 @@ async def _post_external_conversation_item_batch(
         raise httpx.HTTPError("session event batch response contained an invalid acknowledgement")
 
 
+def _capped_for_upload(item: ClaudeTranscriptItem) -> ClaudeTranscriptItem:
+    """Return ``item`` as the per-item post uploads it, with a tool result's output capped."""
+    if item.item_type == "function_call_output" and isinstance(
+        output := item.data.get("output"), str
+    ):
+        return replace(item, data={**item.data, "output": cap_tool_output(output)})
+    return item
+
+
 async def _post_external_conversation_items(
     client: httpx.AsyncClient,
     *,
@@ -2586,7 +2639,11 @@ async def _forward_one_subagent(
                     session_id=entry.child_conversation_id,
                     max_transient_attempts=_SUBAGENT_BATCH_MAX_TRANSIENT_ATTEMPTS,
                 )
-                if not decision.exhausted:
+                # A rate-limited batch is retried whole: splitting it sends one post per item.
+                rate_limited = (
+                    isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 429
+                )
+                if not decision.exhausted or rate_limited:
                     _logger.warning(
                         "Failed to forward claude-native sub-agent item batch; "
                         "child=%s items=%s attempt=%s permanent=%s "
@@ -2750,8 +2807,11 @@ async def _forward_one_subagent(
     if status_retry_tracker.retry_delay_s(retry_key) is not None:
         return
     try:
+        delivered = True
         if desired_status == "idle":
-            await status_capability.post_idle(client, session_id=entry.child_conversation_id)
+            delivered = await status_capability.post_idle(
+                client, session_id=entry.child_conversation_id
+            )
         else:
             await post_external_session_status(
                 client,
@@ -2778,7 +2838,8 @@ async def _forward_one_subagent(
         if decision.exhausted and _is_subagent_delivery_not_confirmed(exc):
             await checkpoint.put(replace(new_entry, last_status=desired_status))
         return
-    status_retry_tracker.clear(retry_key)
+    # An idle observation an old server skipped isn't a delivery, so it keeps the backoff.
+    status_retry_tracker.clear(retry_key, delivered=delivered)
     await checkpoint.put(replace(new_entry, last_status=desired_status))
 
 
@@ -3166,6 +3227,9 @@ async def _forward_available_subagents(
                         made_progress = True
                     continue
                 immediate_parent_session_id = parent_entry.child_conversation_id
+            if start_retry_tracker.retry_delay_s(retry_key) is not None:
+                # Rate limited since this poll began: it registers on a later poll.
+                continue
             try:
                 child_id = await _post_external_subagent_start(
                     client,
@@ -3698,6 +3762,11 @@ async def _forward_session_cost(
         dedupe.posted_policy_cost = policy_cost
     if "subagent_costs_usd" in payload:
         dedupe.posted_subagent_costs = subagent_costs
+
+
+async def _drain_pause(seconds: float) -> None:
+    """Pause between a draining backlog's item posts; a helper so tests can stub it."""
+    await asyncio.sleep(seconds)
 
 
 async def _supervisor_sleep(seconds: float) -> None:
@@ -4961,7 +5030,7 @@ async def _forward_available_status_events(
                                     seq,
                                     exc_info=True,
                                 )
-                                retry_tracker.clear(retry_key)
+                                retry_tracker.clear(retry_key, delivered=False)
                                 compaction_retry_tracker.clear_snapshot_failure(snapshot_retry_key)
                                 await _mark_compaction_persisted(bridge_dir, seq)
                             else:
@@ -5580,7 +5649,7 @@ async def _handle_compact_summary_item(
                 seq,
                 exc_info=True,
             )
-            retry_tracker.clear(retry_key)
+            retry_tracker.clear(retry_key, delivered=False)
             compaction_retry_tracker.clear_snapshot_failure(snapshot_retry_key)
             await _mark_compaction_persisted(bridge_dir, seq, expect_completion_ack=True)
             return True
@@ -5628,6 +5697,7 @@ async def _forward_available_items(
     dedupe: _ForwardDedupeState,
     compaction_retry_tracker: _PostRetryTracker | None = None,
     skip_user_messages: bool = False,
+    batch_capability: _SessionEventBatchCapability | None = None,
 ) -> TranscriptForwardState:
     """
     Forward currently available transcript items after ``state``.
@@ -5643,6 +5713,8 @@ async def _forward_available_items(
         compaction snapshot reads; ``retry_tracker`` when omitted.
     :param dedupe: Last usage / context-window / model values POSTed;
         mutated in place to suppress duplicate ``external_*`` events.
+    :param batch_capability: Whether the server accepts event arrays. With it, a backlog left
+        by a failed post goes up in arrays rather than one request per item.
     :returns: The updated transcript cursor state. On post failure it
         is the last durable cursor so retries don't re-post successful
         items.
@@ -5672,6 +5744,8 @@ async def _forward_available_items(
         if result.line_cursor == state.line_cursor and result.byte_offset == (
             state.byte_offset or 0
         ):
+            # Nothing new to post, so a backlog behind a failed post is drained.
+            retry_tracker.draining = False
             # A quiet poll can activate a pending settle once the file is
             # present and its last complete record reaches EOF.
             promoted = _promote_pending_settle(
@@ -5711,6 +5785,75 @@ async def _forward_available_items(
     )
     if updated != state:
         await _write_forward_state_async(bridge_dir, updated)
+    posted_this_pass = 0
+    # A backlog left by a failed post (``retry_tracker.draining``) goes up in arrays. Live items,
+    # user messages and compaction boundaries keep the one-request-per-item path below.
+    batch: list[ClaudeTranscriptItem] = []
+    batch_bytes = 2  # JSON array brackets.
+
+    async def flush_batch() -> bool:
+        """Post the queued backlog in one request; False ends this pass with the cursor kept."""
+        nonlocal updated, posted_this_pass, batch_bytes
+        queued = list(batch)
+        batch.clear()
+        batch_bytes = 2
+        assert batch_capability is not None
+        if posted_this_pass:
+            await _drain_pause(_DRAIN_ITEM_INTERVAL_S)
+        try:
+            await _post_external_conversation_item_batch(
+                client,
+                session_id=session_id,
+                items=[_PendingSubagentItem(item=_capped_for_upload(entry)) for entry in queued],
+            )
+        except httpx.HTTPError as exc:
+            if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 422:
+                # Servers predating event arrays reject them; the backlog goes one item at a time.
+                batch_capability.supported = False
+                _logger.info(
+                    "Omnigent server does not accept session event arrays; "
+                    "forwarding the transcript backlog one item at a time"
+                )
+                return False
+            # The first queued item retries on its own next, under the per-item rules.
+            decision = retry_tracker.record_failure(
+                f"item:{queued[0].source_id}", exc, session_id=session_id
+            )
+            _logger.warning(
+                "Failed to forward a backlog of Claude transcript items; session=%s items=%s "
+                "attempt=%s next_retry_s=%.3f http_status=%s",
+                session_id,
+                len(queued),
+                decision.attempts,
+                decision.delay_s,
+                _http_status_for_log(exc),
+                exc_info=True,
+                extra={"session_id": session_id},
+            )
+            return False
+        if batch_capability.supported is None:
+            batch_capability.supported = True
+        posted_this_pass += 1
+        for entry in queued:
+            retry_tracker.clear(f"item:{entry.source_id}")
+            await _maybe_sync_effort_from_slash_command(client, session_id=session_id, item=entry)
+            seen.add(entry.source_id)
+            seen_source_ids.append(entry.source_id)
+        updated = replace(
+            updated,
+            transcript_path=state.transcript_path,
+            line_cursor=state.line_cursor,
+            byte_offset=state.byte_offset,
+            current_response_id=current_response_id,
+            seen_source_ids=_bounded_seen_source_ids(seen_source_ids),
+            cursor_fingerprint=state.cursor_fingerprint,
+            settled_response_id=dedupe.settled_response_id,
+            pending_settled_response_id=dedupe.pending_settled_response_id,
+            pending_settled_at=dedupe.pending_settled_at,
+        )
+        await _write_forward_state_async(bridge_dir, updated)
+        return True
+
     for item in items:
         if item.source_id in seen:
             continue
@@ -5756,6 +5899,8 @@ async def _forward_available_items(
         # silently skipped, or resume would reload the full pre-compaction
         # history.
         if item.is_compact_summary:
+            if batch and not await flush_batch():
+                return updated
             handled = await _handle_compact_summary_item(
                 client,
                 session_id=session_id,
@@ -5812,7 +5957,36 @@ async def _forward_available_items(
             continue
         retry_key = f"item:{item.source_id}"
         if retry_tracker.retry_delay_s(retry_key) is not None:
+            if batch and not await flush_batch():
+                return updated
+            retry_tracker.draining = True
             return updated
+        if (
+            retry_tracker.draining
+            and batch_capability is not None
+            and batch_capability.supported is not False
+            # An item retrying after a failed batch goes on its own, then batching resumes.
+            and not retry_tracker.has_retry_state(retry_key)
+            and not (item.item_type == "message" and item.data.get("role") == "user")
+        ):
+            item_bytes = (
+                len(_encoded_subagent_batch([_PendingSubagentItem(_capped_for_upload(item))])) - 2
+            )
+            if item_bytes + 2 <= MAX_SUBAGENT_EVENT_BATCH_BYTES:
+                if batch and (
+                    len(batch) >= MAX_SESSION_EVENT_BATCH_EVENTS
+                    or batch_bytes + 1 + item_bytes > MAX_SUBAGENT_EVENT_BATCH_BYTES
+                ):
+                    if not await flush_batch():
+                        return updated
+                batch_bytes += (1 if batch else 0) + item_bytes
+                batch.append(item)
+                continue
+        if batch and not await flush_batch():
+            return updated
+        if retry_tracker.draining and posted_this_pass:
+            # Pace the backlog in this same pass, so cursor, turn and hook order stay as is.
+            await _drain_pause(_DRAIN_ITEM_INTERVAL_S)
         try:
             await _post_external_conversation_item(
                 client,
@@ -5822,6 +5996,7 @@ async def _forward_available_items(
             )
         except httpx.HTTPError as exc:
             decision = retry_tracker.record_failure(retry_key, exc, session_id=session_id)
+            retry_tracker.draining = True
             if decision.exhausted:
                 _logger.error(
                     "Dropping Claude transcript item after permanent HTTP failures; "
@@ -5905,6 +6080,7 @@ async def _forward_available_items(
             )
             return updated
         retry_tracker.clear(retry_key)
+        posted_this_pass += 1
         await _maybe_sync_effort_from_slash_command(client, session_id=session_id, item=item)
         seen.add(item.source_id)
         seen_source_ids.append(item.source_id)
@@ -5921,6 +6097,13 @@ async def _forward_available_items(
             pending_settled_at=dedupe.pending_settled_at,
         )
         await _write_forward_state_async(bridge_dir, updated)
+    if batch and not await flush_batch():
+        return updated
+    # Everything read was posted. Pacing continues while the session wrote more meanwhile.
+    if retry_tracker.draining and (
+        _transcript_end_offset(state.transcript_path) <= result.byte_offset
+    ):
+        retry_tracker.draining = False
     # Fully-consumed batch: a pending settle may activate now, provided
     # this batch carried no assistant output for the settling turn.
     _promote_pending_settle(
@@ -6030,6 +6213,7 @@ async def _forward_available_items(
         session_id=session_id,
         dedupe=dedupe,
         model=status_model or result.latest_model,
+        rate_limit_gate=retry_tracker.rate_limit_gate,
     )
     # Mirror a TUI-side `/rename` to the web session list. Claude writes the
     # operator's title as a `custom-title` metadata record, which renders no
@@ -6409,12 +6593,18 @@ async def _post_delta_batch(
     session_id: str,
     deltas: list[ClaudeMessageDelta],
     batch_capability: _SessionEventBatchCapability,
-) -> None:
-    async def post_individually() -> None:
+) -> bool:
+    """Post *deltas*; return whether the server accepted any of them."""
+
+    async def post_individually() -> bool:
+        delivered = False
         for delta in deltas:
             try:
                 await _post_external_output_text_delta(client, session_id=session_id, delta=delta)
+                delivered = True
             except httpx.HTTPError as exc:
+                if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 429:
+                    raise  # rate limited: the caller drops the rest and holds back later posts
                 _logger.debug(
                     "Dropping Claude streamed delta after HTTP failure; session=%s "
                     "message_id=%s index=%s http_status=%s",
@@ -6424,10 +6614,10 @@ async def _post_delta_batch(
                     _http_status_for_log(exc),
                     extra={"session_id": session_id},
                 )
+        return delivered
 
     if len(deltas) == 1 or batch_capability.supported is False:
-        await post_individually()
-        return
+        return await post_individually()
     events = [_delta_event(delta) for delta in deltas]
     try:
         response = await client.post(f"/v1/sessions/{session_id}/events", json=events)
@@ -6437,9 +6627,9 @@ async def _post_delta_batch(
             raise
         # Servers predating event arrays reject a list before applying entries.
         batch_capability.supported = False
-        await post_individually()
-    else:
-        batch_capability.supported = True
+        return await post_individually()
+    batch_capability.supported = True
+    return True
 
 
 async def _forward_available_deltas(
@@ -6450,6 +6640,7 @@ async def _forward_available_deltas(
     state: DeltaForwardState,
     seen_keys: dict[tuple[str, int], None],
     batch_capability: _SessionEventBatchCapability | None = None,
+    rate_limit_gate: RateLimitGate | None = None,
 ) -> DeltaForwardState:
     """
     Forward newly appended assistant-text deltas to the active session.
@@ -6470,6 +6661,8 @@ async def _forward_available_deltas(
     :param seen_keys: In-memory ``(message_id, index)`` dedupe ring,
         mutated in place. Guards the rare file-truncation rewind where
         the reader restarts from offset ``0``.
+    :param rate_limit_gate: The session's shared rate-limit gate; while it is
+        closed, previews are dropped instead of posted.
     :returns: The updated delta cursor state (offset advanced past the
         records just read).
     """
@@ -6494,14 +6687,24 @@ async def _forward_available_deltas(
         nonlocal pending, pending_bytes
         if not pending:
             return
+        if rate_limit_gate is not None and rate_limit_gate.remaining_s() > 0:
+            # Previews are transient and the final items carry the text, so a
+            # rate-limited session drops them instead of posting them.
+            pending = []
+            pending_bytes = 2
+            return
         try:
-            await _post_delta_batch(
+            delivered = await _post_delta_batch(
                 client,
                 session_id=session_id,
                 deltas=pending,
                 batch_capability=batch_capability,
             )
+            # Only a delta the server took ends a rate limit; a swallowed 503 doesn't.
+            if delivered and rate_limit_gate is not None:
+                rate_limit_gate.reset()
         except httpx.HTTPError as exc:
+            _record_rate_limit(rate_limit_gate, exc)
             _logger.debug(
                 "Dropping %d Claude streamed deltas after HTTP failure; session=%s http_status=%s",
                 len(pending),
@@ -7148,12 +7351,23 @@ async def _post_title_change_if_new(
         )
 
 
+def _record_rate_limit(gate: RateLimitGate | None, exc: httpx.HTTPError) -> None:
+    """Close *gate* for a 429 that a post outside the retry trackers received."""
+    if (
+        gate is not None
+        and isinstance(exc, httpx.HTTPStatusError)
+        and exc.response.status_code == 429
+    ):
+        gate.record_rate_limit(exc.response)
+
+
 async def _post_model_change_if_new(
     client: httpx.AsyncClient,
     *,
     session_id: str,
     dedupe: _ForwardDedupeState,
     model: str | None,
+    rate_limit_gate: RateLimitGate | None = None,
 ) -> None:
     """
     Report the observed model to ``reported_model``, verbatim and deduped.
@@ -7178,11 +7392,15 @@ async def _post_model_change_if_new(
         polls, so passing ``None`` does NOT clear it — it just means "no
         fresh observation," and a previously-observed-but-unposted model
         is still reconciled (retried) here.
+    :param rate_limit_gate: The session's shared rate-limit gate; while it is closed
+        the change waits for a later poll.
     """
     model = concrete_reported_model(model)
     if model is not None:
         dedupe.observed_model = model
     if dedupe.observed_model is None or dedupe.observed_model == dedupe.posted_model:
+        return
+    if rate_limit_gate is not None and rate_limit_gate.remaining_s() > 0:
         return
     try:
         await _post_external_model_change(
@@ -7191,7 +7409,10 @@ async def _post_model_change_if_new(
             model=dedupe.observed_model,
         )
         dedupe.posted_model = dedupe.observed_model
-    except httpx.HTTPError:
+        if rate_limit_gate is not None:
+            rate_limit_gate.reset()
+    except httpx.HTTPError as exc:
+        _record_rate_limit(rate_limit_gate, exc)
         # Leave posted_model behind observed_model so the next poll retries.
         _logger.warning(
             "Failed to mirror model change to Omnigent session=%s; model pill / "
@@ -7208,6 +7429,7 @@ async def _forward_model_from_status(
     session_id: str,
     bridge_dir: Path,
     dedupe: _ForwardDedupeState,
+    rate_limit_gate: RateLimitGate | None = None,
 ) -> None:
     """
     Report the statusLine's active model to ``reported_model`` each poll.
@@ -7240,6 +7462,7 @@ async def _forward_model_from_status(
         session_id=session_id,
         dedupe=dedupe,
         model=model.strip() if isinstance(model, str) and model.strip() else None,
+        rate_limit_gate=rate_limit_gate,
     )
 
 
@@ -7277,42 +7500,6 @@ async def _post_external_compaction_status(
         },
     )
     resp.raise_for_status()
-
-
-def _compaction_snapshot_message(
-    role: object, message: dict[object, object], content: object
-) -> dict[str, object]:
-    """
-    Build one snapshot entry from a Claude transcript record.
-
-    Claude Code writes one record per content block and rejoins records that
-    share ``message.id`` into one API message on resume, so that id travels
-    with the snapshot as ``message_id``.
-    """
-    snapshot: dict[str, object] = {"type": "message", "role": role, "content": content}
-    message_id = message.get("id")
-    if isinstance(message_id, str) and message_id:
-        snapshot["message_id"] = message_id
-    return snapshot
-
-
-def _compaction_summary_boundary(
-    records: Mapping[str, dict[str, object]], summary: Mapping[str, object]
-) -> dict[str, object] | None:
-    """Find the summary's boundary through optional Claude attachment records."""
-    parent_uuid = summary.get("parentUuid")
-    seen: set[str] = set()
-    while isinstance(parent_uuid, str) and parent_uuid not in seen:
-        seen.add(parent_uuid)
-        parent = records.get(parent_uuid)
-        if parent is None:
-            return None
-        if parent.get("type") == "system" and parent.get("subtype") == "compact_boundary":
-            return parent
-        if parent.get("type") != "attachment":
-            return None
-        parent_uuid = parent.get("parentUuid")
-    return None
 
 
 def _latest_compact_summary_uuid(
@@ -7354,7 +7541,7 @@ def _latest_compact_summary_uuid(
         (
             summary["uuid"]
             for summary in reversed(summaries)
-            if _compaction_summary_boundary(records, summary) == boundary
+            if compaction_summary_boundary(records, summary) == boundary
         ),
         None,
     )
@@ -7378,110 +7565,13 @@ def _restore_preserved_compaction_messages(
 
     Visibility matches claude_agent_sdk._internal.sessions._is_visible_message.
     """
-    records: dict[str, dict[str, object]] = {}
-    with transcript_path.open(encoding="utf-8") as transcript:
-        for line in transcript:
-            try:
-                record = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(record, dict) or not isinstance(record.get("uuid"), str):
-                continue
-            records[record["uuid"]] = record
-    summary = records.get(expected_summary_uuid)
-    if (
-        summary is None
-        or summary.get("type") != "user"
-        or summary.get("isCompactSummary") is not True
-        or not isinstance(summary.get("parentUuid"), str)
-    ):
-        raise ValueError("Claude compaction summary identity is not available")
-    boundary = _compaction_summary_boundary(records, summary)
-    if boundary is None:
-        raise ValueError("Claude compaction summary boundary is not available")
-    metadata = boundary.get("compactMetadata")
-    if not isinstance(metadata, dict):
-        return messages
-    if "preservedMessages" not in metadata and "preservedSegment" not in metadata:
-        return messages
-    preserved = metadata.get("preservedMessages")
-    segment = metadata.get("preservedSegment")
-    primary_is_valid = (
-        isinstance(preserved, dict)
-        and isinstance(preserved.get("anchorUuid"), str)
-        and isinstance(preserved.get("uuids"), list)
-        and all(isinstance(uid, str) for uid in preserved["uuids"])
+    preserved = preserved_compaction_snapshot(
+        read_transcript_records(transcript_path), expected_summary_uuid
     )
-    segment_is_valid = (
-        isinstance(segment, dict)
-        and isinstance(segment.get("anchorUuid"), str)
-        and isinstance(segment.get("headUuid"), str)
-        and isinstance(segment.get("tailUuid"), str)
-    )
-    if not primary_is_valid and not segment_is_valid:
-        raise ValueError("Invalid Claude preserved compaction metadata")
-
-    if primary_is_valid:
-        assert isinstance(preserved, dict)
-        anchor = preserved.get("anchorUuid")
-        retained_ids_value = preserved.get("uuids")
-        if not isinstance(retained_ids_value, list) or not all(
-            isinstance(uid, str) for uid in retained_ids_value
-        ):
-            raise ValueError("Invalid Claude preserved-message references")
-        retained_ids = retained_ids_value
-    else:
-        assert isinstance(segment, dict)
-        anchor = segment.get("anchorUuid")
-        head, cursor = segment.get("headUuid"), segment.get("tailUuid")
-        retained_ids = []
-        seen: set[str] = set()
-        while isinstance(cursor, str) and cursor not in seen:
-            seen.add(cursor)
-            retained_ids.append(cursor)
-            if cursor == head:
-                break
-            retained = records.get(cursor)
-            cursor = retained.get("parentUuid") if retained else None
-        else:
-            raise ValueError("Incomplete Claude preserved segment")
-        retained_ids.reverse()
-
-    if not isinstance(anchor, str):
-        raise ValueError("Invalid Claude compaction summary reference")
-    summary = records.get(anchor)
-    if (
-        summary is None
-        or summary.get("type") != "user"
-        or summary.get("isCompactSummary") is not True
-        or _compaction_summary_boundary(records, summary) != boundary
-    ):
-        raise ValueError("Claude compaction summary is not available yet")
-    if anchor != expected_summary_uuid:
-        raise ValueError("Claude compaction summary does not match the active item")
-    snapshot: list[tuple[str, dict[str, object]]] = []
-    included: set[str] = set()
-    for uid in [anchor, *retained_ids]:
-        if uid in included:
-            continue
-        record = records.get(uid)
-        if record is None:
-            raise ValueError("Claude retained message is not available yet")
-        included.add(uid)
-        role, message = record.get("type"), record.get("message")
-        if record.get("isMeta") or record.get("isSidechain") or record.get("teamName"):
-            continue
-        if role not in ("user", "assistant"):
-            continue
-        if not isinstance(message, dict):
-            raise ValueError("Claude retained message has no content")
-        content = message.get("content")
-        if not isinstance(content, (str, list)):
-            raise ValueError("Claude retained message has no content")
-        if not content:
-            _logger.warning("Skipping empty Claude retained message")
-            continue
-        snapshot.append((uid, _compaction_snapshot_message(role, message, content)))
+    if preserved is None:
+        return messages
+    snapshot = list(preserved.entries)
+    included = preserved.covered
 
     # The SDK may have followed either the summary or the retained tail.
     # Replace that prefix while preserving turns that followed compaction.
@@ -7595,7 +7685,7 @@ async def _persist_native_compaction_item(
             if not isinstance(record_uuid, str) or not record_uuid:
                 record_uuid = f"native-message-{index}"
             native_messages.append(
-                (record_uuid, _compaction_snapshot_message(role, raw_message, content))
+                (record_uuid, compaction_snapshot_message(role, raw_message, content))
             )
         if not native_messages:
             raise ValueError("Claude session reader returned no usable messages")

@@ -13,11 +13,18 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { MemoryRouter } from "react-router-dom";
+import { FoldedTicketMarkdown } from "@/projectHome/FactoryTicketMarkdown";
 import { FileViewerContext } from "@/shell/FileViewerContext";
 import { FileActionHost } from "@/shell/fileCommands/FileActionHost";
 import { CapabilitiesContext } from "@/lib/CapabilitiesContext";
 import type { ServerInfo } from "@/lib/capabilities";
-import { mentionPillMarkdown } from "@/lib/mentionPills";
+import {
+  mentionPillMarkdown,
+  type PersonMentionForm,
+  type RoleMentionForm,
+} from "@/lib/mentionPills";
+import { userColor } from "@/lib/userBadge";
 import { FilePathAwareMessageResponse } from "./ChatMarkdown";
 
 vi.mock("@/components/ui/toast", () => ({ showToast: vi.fn() }));
@@ -109,7 +116,17 @@ function renderMarkdown(
   viewer: typeof FILE_VIEWER = FILE_VIEWER,
   serverInfo: ServerInfo | "loading" = "loading",
   // The window's file action host, as the app shell mounts it with the tabs sidebar.
-  { host = serverInfo !== "loading" }: { host?: boolean } = {},
+  {
+    host = serverInfo !== "loading",
+    personMentions = [],
+    roleMentions = [],
+    folded = false,
+  }: {
+    host?: boolean;
+    personMentions?: readonly PersonMentionForm[];
+    roleMentions?: readonly RoleMentionForm[];
+    folded?: boolean;
+  } = {},
 ): void {
   changedPaths = changed;
   openFile.mockClear();
@@ -121,7 +138,20 @@ function renderMarkdown(
       <CapabilitiesContext.Provider value={serverInfo}>
         <FileViewerContext.Provider value={viewer}>
           {host && <FileActionHost />}
-          <FilePathAwareMessageResponse>{markdown}</FilePathAwareMessageResponse>
+          {folded ? (
+            <MemoryRouter>
+              <FoldedTicketMarkdown personMentions={personMentions} roleMentions={roleMentions}>
+                {markdown}
+              </FoldedTicketMarkdown>
+            </MemoryRouter>
+          ) : (
+            <FilePathAwareMessageResponse
+              personMentions={personMentions}
+              roleMentions={roleMentions}
+            >
+              {markdown}
+            </FilePathAwareMessageResponse>
+          )}
         </FileViewerContext.Provider>
       </CapabilitiesContext.Provider>
     </QueryClientProvider>,
@@ -685,6 +715,172 @@ describe("mention pills from tagged files", () => {
     expect(openFile).toHaveBeenLastCalledWith("src/a.ts");
     fireEvent.click(span);
     expect(openFile).toHaveBeenLastCalledWith("src/b.ts");
+  });
+});
+
+describe("person mention pills", () => {
+  it("uses the matcher's Unicode equivalence for role ambiguity without dropping distinct spellings", () => {
+    renderMarkdown("@Writer @Wrıter @ß @ẞ @Σ @ς", [], FILE_VIEWER, "loading", {
+      roleMentions: [
+        { form: "Writer", label: "Writer", roleId: "writer" },
+        { form: "Wrıter", label: "Wrıter", roleId: "other-writer" },
+        { form: "ß", label: "ß", roleId: "one" },
+        { form: "ẞ", label: "ẞ", roleId: "two" },
+        { form: "Σ", label: "Σ", roleId: "three" },
+        { form: "ς", label: "ς", roleId: "four" },
+      ],
+      personMentions: [
+        { form: "wrıter", label: "Person" },
+        { form: "ß", label: "Person" },
+      ],
+    });
+    expect(screen.getAllByTestId("role-mention-pill").map((pill) => pill.textContent)).toEqual([
+      "W@Writer",
+      "W@Wrıter",
+    ]);
+    expect(screen.queryByTestId("person-mention-pill")).toBeNull();
+    expect(document.body).toHaveTextContent("@ß @ẞ @Σ @ς");
+  });
+
+  it("keeps role chips in folded and expanded ticket activity", () => {
+    renderMarkdown(
+      `Ask @Engineer.\n\n${"Details. ".repeat(110)}\n\nThen @Engineer.`,
+      [],
+      FILE_VIEWER,
+      "loading",
+      {
+        folded: true,
+        roleMentions: [{ form: "Engineer", label: "Engineer", roleId: "engineer" }],
+      },
+    );
+    expect(screen.getAllByTestId("role-mention-pill")).toHaveLength(1);
+    fireEvent.click(screen.getByRole("button", { name: "Show more" }));
+    expect(screen.getAllByTestId("role-mention-pill")).toHaveLength(2);
+    fireEvent.click(screen.getByRole("button", { name: "Show less" }));
+    expect(screen.getAllByTestId("role-mention-pill")).toHaveLength(1);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("uses the same safe matcher for role chips and keeps the role's avatar identity", () => {
+    renderMarkdown(
+      "Ask @OMNIGENT ENGINEER, @Omnigent Engineer Lead! @Build/Test-owner. @Ann Lee. @Unknown @Engineer " +
+        "é@Omnigent Engineer @Omnigent Engineerño @Omnigent Engineer.other " +
+        "`@Omnigent Engineer` ``@Omnigent Engineer``\n" +
+        "~~~\n@Omnigent Engineer\n~~~\n" +
+        "[linked @Omnigent Engineer](https://example.test) " +
+        '[@Omnigent Engineer](#mention "omnigent-person-mention:0")',
+      [],
+      FILE_VIEWER,
+      "loading",
+      {
+        roleMentions: [
+          { form: "Omnigent Engineer", label: "Omnigent Engineer", roleId: "engineer" },
+          { form: "Omnigent Engineer Lead", label: "Omnigent Engineer Lead", roleId: "lead" },
+          { form: "Build/Test-owner", label: "Build/Test-owner", roleId: "builder" },
+        ],
+        personMentions: [{ form: "ann lee", label: "Ann Lee" }],
+      },
+    );
+    const pills = screen.getAllByTestId("role-mention-pill");
+    expect(pills).toHaveLength(3);
+    expect(pills[2]).toHaveTextContent("@Build/Test-owner");
+    expect(pills[0]).toHaveTextContent("@Omnigent Engineer");
+    expect(pills[1]).toHaveTextContent("@Omnigent Engineer Lead");
+    expect(pills[0].querySelector('[data-slot="avatar-fallback"]')).toHaveStyle({
+      backgroundColor: userColor("engineer"),
+    });
+    expect(pills[0].closest("a")).toBeNull();
+    expect(screen.getByTestId("person-mention-pill")).toHaveTextContent("@Ann Lee");
+    expect(screen.getByRole("link", { name: "linked @Omnigent Engineer" })).toBeVisible();
+    expect(screen.getByRole("link", { name: "@Omnigent Engineer" })).toBeVisible();
+    expect(document.querySelectorAll("code")).toHaveLength(3);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("keeps retired and ambiguous role forms plain without falling through to people or shorter roles", () => {
+    renderMarkdown("@Engineer Lead, @Engineer! @Ann Lee. @Ann.", [], FILE_VIEWER, "loading", {
+      roleMentions: [
+        { form: "Engineer", label: "Engineer", roleId: "engineer" },
+        { form: "Engineer Lead", label: "Engineer Lead", roleId: null },
+        { form: "Ann Lee", label: "Ann Lee", roleId: null },
+      ],
+      personMentions: [
+        { form: "ann lee", label: "Ann Lee" },
+        { form: "ann", label: "Ann" },
+      ],
+    });
+    expect(screen.getAllByTestId("role-mention-pill")).toHaveLength(1);
+    expect(screen.getByTestId("role-mention-pill")).toHaveTextContent("@Engineer");
+    expect(screen.getAllByTestId("person-mention-pill")).toHaveLength(1);
+    expect(screen.getByTestId("person-mention-pill")).toHaveTextContent("@Ann");
+    expect(document.body).toHaveTextContent("@Engineer Lead,");
+    expect(document.body).toHaveTextContent("@Ann Lee.");
+  });
+
+  it("chips trusted plain text without changing code, links, URLs or authored markers", () => {
+    const marker = '[@CEO](#mention "omnigent-mention:person:CEO")';
+    const personMarker = '[@Ann Lee](#mention "omnigent-person-mention:Ann Lee")';
+    renderMarkdown(
+      "Ask @Ann Lee, not é@Ann Lee or @Ann Leeño. " +
+        "`@Ann Lee` ``@Ann Lee``\n" +
+        "~~~\n@Ann Lee\n~~~\n````\n@Ann Lee\n````\n" +
+        "[linked @Ann Lee](https://example.test/@ann) " +
+        `https://example.test/@ann ${marker} ${personMarker}`,
+      [],
+      FILE_VIEWER,
+      "loading",
+      { personMentions: [{ form: "ann lee", label: "Ann Lee" }] },
+    );
+
+    const [pill] = screen.getAllByTestId("person-mention-pill");
+    expect(screen.getAllByTestId("person-mention-pill")).toHaveLength(1);
+    expect(pill).toHaveTextContent("@Ann Lee");
+    expect(pill).toHaveTextContent("AL");
+    expect(pill.closest("a")).toBeNull();
+    const rawCodeMentions = [...document.querySelectorAll("code")].filter((code) =>
+      code.textContent?.includes("@Ann Lee"),
+    );
+    expect(rawCodeMentions).toHaveLength(4);
+    rawCodeMentions.forEach((code) => expect(code).toHaveTextContent("@Ann Lee"));
+    expect(screen.getByRole("link", { name: "linked @Ann Lee" })).toBeVisible();
+    expect(screen.getByRole("link", { name: "@CEO" })).toBeVisible();
+    expect(screen.getByRole("link", { name: "@Ann Lee" })).toBeVisible();
+    expect(
+      screen.queryByText("@CEO", { selector: '[data-testid="person-mention-pill"]' }),
+    ).toBeNull();
+  });
+
+  it("leaves unknown identifier continuations plain beside a trusted short form", () => {
+    renderMarkdown(
+      "Ask @Ann. Then @ann.other, @ann.éclair, @ann-other, @ann+other, and @ann.lee@other.",
+      [],
+      FILE_VIEWER,
+      "loading",
+      {
+        personMentions: [
+          { form: "ann", label: "Ann" },
+          { form: "ann.lee", label: "Ann Lee" },
+        ],
+      },
+    );
+
+    const [pill] = screen.getAllByTestId("person-mention-pill");
+    expect(screen.getAllByTestId("person-mention-pill")).toHaveLength(1);
+    expect(pill).toHaveTextContent("@Ann");
+    expect(document.body).toHaveTextContent(
+      "Then @ann.other, @ann.éclair, @ann-other, @ann+other, and @ann.lee@other.",
+    );
+  });
+
+  it("uses trusted Unicode forms without requiring native randomUUID", () => {
+    vi.stubGlobal("crypto", {
+      getRandomValues: globalThis.crypto.getRandomValues.bind(globalThis.crypto),
+    });
+    renderMarkdown("Ask @ς.", [], FILE_VIEWER, "loading", {
+      personMentions: [{ form: "σ", label: "Sigma" }],
+    });
+
+    expect(screen.getByTestId("person-mention-pill")).toHaveTextContent("@Sigma");
   });
 });
 

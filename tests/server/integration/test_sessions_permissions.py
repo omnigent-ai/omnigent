@@ -24,6 +24,8 @@ import httpx
 import pytest
 import pytest_asyncio
 from fastapi import FastAPI
+from fastapi.responses import StreamingResponse
+from starlette.types import Message, Send
 
 from omnigent.entities import SessionPermission
 from omnigent.host.frames import HostHelloFrame
@@ -43,6 +45,7 @@ from omnigent.stores.host_store import HostStore
 from omnigent.stores.permission_store.sqlalchemy_store import (
     SqlAlchemyPermissionStore,
 )
+from tests.budgets import budget
 from tests.server.conftest import ControllableMockClient
 from tests.server.helpers import (
     build_agent_bundle,
@@ -1152,6 +1155,57 @@ async def test_cost_control_override_patch_requires_edit_access(
 
 
 # ── Public access via __public__ sentinel ────────────────────
+
+
+async def test_public_grant_policy_check_runs_off_the_event_loop(
+    auth_client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A ``__public__`` grant reads the public-sharing policy on a worker thread.
+
+    The policy reads the admin's override files, so it must not block the event loop.
+    """
+    from omnigent.server.routes.sessions import routes_permissions
+
+    agent = await create_test_agent(auth_client, user="bryan")
+    session = await _create_session_as(auth_client, agent["id"], "user-a", title="public-off-loop")
+    policy_threads: list[threading.Thread] = []
+    real_check = routes_permissions.require_public_grant_allowed
+
+    def recording_check(*args: Any, **kwargs: Any) -> None:
+        policy_threads.append(threading.current_thread())
+        return real_check(*args, **kwargs)
+
+    monkeypatch.setattr(routes_permissions, "require_public_grant_allowed", recording_check)
+    resp = await _grant_permission(
+        auth_client,
+        session["id"],
+        granter="user-a",
+        target_user="__public__",
+        level=LEVEL_READ,
+    )
+    assert resp.status_code == 200, resp.text
+    assert len(policy_threads) == 1
+    # The ASGI app runs on this test's event loop, i.e. this thread.
+    assert threading.current_thread() not in policy_threads
+
+
+async def test_public_grant_refused_by_kill_switch_off_the_event_loop(
+    auth_client: httpx.AsyncClient,
+    auth_app: FastAPI,
+) -> None:
+    """The public-sharing kill switch still refuses a ``__public__`` grant after the hop."""
+    agent = await create_test_agent(auth_client, user="bryan")
+    session = await _create_session_as(auth_client, agent["id"], "user-a", title="public-killed")
+    auth_app.state.public_sharing = lambda: False
+    resp = await _grant_permission(
+        auth_client,
+        session["id"],
+        granter="user-a",
+        target_user="__public__",
+        level=LEVEL_READ,
+    )
+    assert resp.status_code == 403, resp.text
 
 
 async def test_public_grant_hides_from_list_but_allows_direct_access(
@@ -3793,6 +3847,83 @@ async def test_stream_disconnect_broadcasts_leave_after_grace(
         await collector.stop()
 
 
+async def test_stream_disconnect_during_send_broadcasts_leave(
+    auth_client: httpx.AsyncClient,
+    auth_app: FastAPI,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A cancelled send must close the suspended generator, not wait for garbage collection."""
+    monkeypatch.setattr(presence, "_LEAVE_GRACE_S", 0.05)
+    agent = await create_test_agent(auth_client, user="alice@example.com")
+    session_id = (await _create_session_as(auth_client, agent["id"], "alice@example.com"))["id"]
+    collector = await start_session_stream_collector(session_id)
+    send_blocked = asyncio.Event()
+    resume_send = asyncio.Event()
+    disconnected = asyncio.Event()
+    stream_response = StreamingResponse.stream_response
+
+    async def stream_with_blocked_send(response: StreamingResponse, send: Send) -> None:
+        async def blocked_send(message: Message) -> None:
+            if message["type"] == "http.response.body":
+                send_blocked.set()
+                await resume_send.wait()
+            await send(message)
+
+        await stream_response(response, blocked_send)
+
+    monkeypatch.setattr(StreamingResponse, "stream_response", stream_with_blocked_send)
+    request_received = False
+
+    async def receive() -> Message:
+        nonlocal request_received
+        if not request_received:
+            request_received = True
+            return {"type": "http.request", "body": b"", "more_body": False}
+        await disconnected.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message: Message) -> None:
+        if message["type"] == "http.response.start":
+            assert message["status"] == 200
+        else:
+            assert message["type"] == "http.response.body"
+            assert message["more_body"] is False
+
+    task = asyncio.create_task(
+        auth_app(
+            {
+                "type": "http",
+                "asgi": {"version": "3.0", "spec_version": "2.3"},
+                "http_version": "1.1",
+                "method": "GET",
+                "scheme": "http",
+                "path": f"/v1/sessions/{session_id}/stream",
+                "query_string": b"",
+                "headers": [(b"host", b"test"), (b"x-forwarded-email", b"alice@example.com")],
+                "server": ("test", 80),
+                "client": ("127.0.0.1", 123),
+                "root_path": "",
+            },
+            receive,
+            send,
+        )
+    )
+    try:
+        join = await collector.next_event()
+        assert [viewer["user_id"] for viewer in join["viewers"]] == ["alice@example.com"]
+        await asyncio.wait_for(send_blocked.wait(), 2.0)
+        disconnected.set()
+        await asyncio.wait_for(task, 2.0)
+        leave = await collector.next_event()
+        assert leave["type"] == "session.presence"
+        assert leave["viewers"] == []
+        assert presence.snapshot(session_id, session_id)["viewers"] == []
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await collector.stop()
+
+
 async def test_stream_local_single_user_not_tracked(
     local_auth_client: httpx.AsyncClient,
 ) -> None:
@@ -3870,7 +4001,7 @@ async def test_stream_presence_spans_subagent_conversations(
         )
     )
     try:
-        join = await root_collector.next_event()
+        join = await root_collector.next_event(timeout=budget(2.0))
         assert join["type"] == "session.presence"
         assert [v["user_id"] for v in join["viewers"]] == ["alice@example.com"]
 
@@ -3887,7 +4018,7 @@ async def test_stream_presence_spans_subagent_conversations(
             # Alice's root stream learns of Bob. Pre-fix this never
             # fired: Bob's registration lived under the child id and
             # the root stream got no presence event at all.
-            both = await root_collector.next_event()
+            both = await root_collector.next_event(timeout=budget(2.0))
             assert both["type"] == "session.presence"
             assert both["conversation_id"] == parent_id
             assert [v["user_id"] for v in both["viewers"]] == [
@@ -3896,7 +4027,7 @@ async def test_stream_presence_spans_subagent_conversations(
             ]
             # Bob's child stream gets the SAME tree-wide list, stamped
             # with the child id his client guards incoming events by.
-            child_event = await child_collector.next_event()
+            child_event = await child_collector.next_event(timeout=budget(2.0))
             assert child_event["type"] == "session.presence"
             assert child_event["conversation_id"] == child.id
             assert [v["user_id"] for v in child_event["viewers"]] == [

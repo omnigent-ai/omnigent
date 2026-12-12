@@ -2694,6 +2694,35 @@ describe("PullRequestPanel", () => {
     }
   });
 
+  it.each([
+    ["not_found", "GitHub says this pull request doesn’t exist, or the account can’t see it."],
+    ["<b>x</b>", "GitHub couldn’t open this pull request."],
+  ])(
+    "shows the host's reason %s for a refused first read, with the account picker",
+    (reason, copy) => {
+      const info = state.info!.data!;
+      info.pr = null;
+      info.authenticated = false;
+      info.pr_read = "failed";
+      info.pr_read_reason = reason;
+      info.accounts = ["personal", "work"].map((login) => ({
+        login,
+        active: login === "personal",
+        state: "success",
+        host: "github.com",
+      }));
+      info.selected_account = "personal";
+      renderPanel();
+      const emptyState = screen.getByText("Couldn’t open this pull request").parentElement!;
+      expect(emptyState).toHaveTextContent(`${copy} Check again, or pick another account.`);
+      expect(emptyState).toContainElement(screen.getByRole("combobox", { name: "GitHub account" }));
+      expect(screen.queryByText(/may not have access/)).toBeNull();
+      expect(screen.queryByText("Couldn’t open this repository")).toBeNull();
+      expect(document.body.innerHTML).not.toContain("<b>x</b>");
+      expect(document.body).not.toHaveTextContent("<b>x</b>");
+    },
+  );
+
   it("hides the account selector when the provider can't switch accounts", () => {
     const info = state.info!.data!;
     info.repo = null;
@@ -4577,6 +4606,54 @@ describe("on the new pull request page", () => {
       expect(screen.getByRole("link", { name: "Open on GitHub" })).toHaveAttribute("href", PR);
       expect(screen.queryByRole("button", { name: "Add a comment…" })).toBeNull();
     });
+  });
+
+  it("keeps the PR and a half-written comment through a read that comes back without it", async () => {
+    state.realPrHooks = true;
+    const url = state.info!.data!.pr!.url;
+    const loaded = {
+      ...state.info!.data!,
+      selected_pr_url: url,
+      capabilities: {
+        account_switching: true,
+        base_remote_selection: true,
+        line_counts: true,
+        linked_pr_diff: true,
+        comment_posting: true,
+      },
+    };
+    // What the host answers once `gh pr view` fails, as when gh is rate limited: its account
+    // still checks out, but the repository didn't open.
+    const account = { login: "octocat", host: "github.com", active: true, state: "success" };
+    const unopened = { ...loaded, authenticated: false, accounts: [account], pr: null };
+    let answer: object = loaded;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() => Promise.resolve(new Response(JSON.stringify(answer)))),
+    );
+    const { client } = renderPanel();
+    fireEvent.click(await screen.findByRole("button", { name: "Add a comment…" }));
+    const box = await screen.findByRole("textbox", { name: "New PR comment" });
+    fireEvent.change(box, { target: { value: "Looks good once CI passes" } });
+
+    answer = unopened;
+    await act(() => client.refetchQueries({ queryKey: ["pr-page-github-info", "conv_1"] }));
+
+    await waitFor(() =>
+      expect(
+        screen
+          .getAllByRole("alert")
+          .some((alert) =>
+            /^Couldn’t update this pull request: .+ Showing what was loaded before\.$/.test(
+              alert.textContent ?? "",
+            ),
+          ),
+      ).toBe(true),
+    );
+    expect(screen.queryByText("Couldn’t open this repository")).toBeNull();
+    // The same editor, never remounted: a restored copy would be a new node.
+    expect(screen.getByRole("textbox", { name: "New PR comment" })).toBe(box);
+    expect(box).toHaveValue("Looks good once CI passes");
   });
 
   it("keeps a half-written comment when the page switches", async () => {
@@ -10043,6 +10120,83 @@ describe("pull requests while the session's machine comes back", () => {
     expect(screen.getByText("Checking GitHub timed out")).toBeVisible();
     expect(screen.queryByText(/sign-in/i)).toBeNull();
   });
+});
+
+describe("going back to the account that worked after GitHub refuses the next one", () => {
+  it.each([
+    ["refuses its sign-in", { pr_read: "failed", pr_read_reason: "bad_credentials" }],
+    ["rate limits it", { pr_read: "no_answer", pr_read_reason: "rate_limited" }],
+  ])(
+    "picks the first account again where GitHub %s",
+    async (_case, refusal) => {
+      state.realPrHooks = true;
+      state.storesPrs = false;
+      const actual = await vi.importActual<typeof UsePullRequestsModule>(
+        "@/newPullRequestPage/hooks/usePullRequests",
+      );
+      vi.mocked(usePullRequestInfo).mockImplementation(actual.usePullRequestInfo);
+      const loaded = state.info!.data!;
+      const auth = (selected: string) => ({
+        authenticated: true,
+        hint: null,
+        cli: { name: "gh", available: true },
+        accounts: ["personal", "work"].map((login) => ({
+          login,
+          active: login === "personal",
+          state: "success",
+          host: "github.com",
+        })),
+        selected_account: selected,
+      });
+      const capabilities = { ...loaded.capabilities, account_switching: true };
+      // The first account reads the PR; the second gets only GitHub's refusal.
+      const answerFor = (account: string) =>
+        account === "personal"
+          ? { ...loaded, auth: auth(account), capabilities }
+          : { ...loaded, pr: null, repo: null, auth: auth(account), capabilities, ...refusal };
+      let selected = "personal";
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+          const path = new URL(String(input), "http://localhost").pathname;
+          if (path.endsWith("/preferences")) {
+            selected = (JSON.parse(String(init?.body)) as { account: string }).account;
+            return new Response(JSON.stringify(answerFor(selected)));
+          }
+          if (path.endsWith("/resources/github")) {
+            return new Response(JSON.stringify(answerFor(selected)));
+          }
+          return new Response("{}", { status: 404 });
+        }),
+      );
+      const { client } = renderPanel();
+      const showsThePullRequest = () =>
+        waitFor(() => expect(document.body).toHaveTextContent(loaded.pr!.title), {
+          timeout: 5_000,
+        });
+      await showsThePullRequest();
+
+      // Switched to the second account: the choice's reply is that account's read, as
+      // useSetPullRequestPreference writes it; the page's next reads are that account's too.
+      selected = "work";
+      act(() => {
+        client.setQueryData(["pr-page-github-info", "conv_1"], answerFor(selected));
+      });
+      const picker = await screen.findByRole(
+        "combobox",
+        { name: "GitHub account" },
+        { timeout: 5_000 },
+      );
+      expect(document.body).not.toHaveTextContent(loaded.pr!.title);
+      expect(document.body).toHaveTextContent("Or pick another account.");
+
+      fireEvent.click(picker);
+      fireEvent.click(await screen.findByRole("option", { name: /^personal/ }));
+      await showsThePullRequest();
+      expect(selected).toBe("personal");
+    },
+    20_000,
+  );
 });
 
 describe("switching the merge account from a PR still loading its own read", () => {

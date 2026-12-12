@@ -158,8 +158,7 @@ stores into ``create_app``):
    (12-factor): the Modal launcher reads ``MODAL_TOKEN_ID`` /
    ``MODAL_TOKEN_SECRET`` (or ``~/.modal.toml``) and the Daytona
    launcher reads ``DAYTONA_API_KEY`` (plus optional
-   ``DAYTONA_API_URL`` / ``DAYTONA_TARGET`` /
-   ``DAYTONA_OUTBOUND_PROXY_URL``), and the Islo launcher
+   ``DAYTONA_TARGET`` / ``DAYTONA_OUTBOUND_PROXY_URL``), and the Islo launcher
    reads ``ISLO_API_KEY`` (plus optional ``ISLO_BASE_URL``) from the
    server process environment. Gensee reads the environment variable named by
    ``sandbox.gensee.api_token_env`` (``GENSEE_CONTROLLER_API_TOKEN`` by
@@ -225,6 +224,7 @@ from fastapi import HTTPException
 
 from omnigent.db.db_models import LABEL_VALUE_MAX_LEN
 from omnigent.db.utils import builtin_agent_id, now_epoch
+from omnigent.debug_logging import debug_event
 from omnigent.onboarding.sandboxes.base import (
     OwnerCredentialMissingError,
     SandboxCapabilityError,
@@ -678,6 +678,11 @@ class ManagedLaunch:
     # The scheduled-task run that began this launch, if one did. The tracker keeps one
     # entry per session, so that run tells its own launch from a later one by this.
     scheduled_run_id: str | None = None
+    # The host this launch started, as (host_id, workspace), once it runs with its
+    # armed token: from then on it can connect to any replica, so a shutdown that
+    # cancels the launch binds the session to it instead of failing the launch.
+    # Cleared when the launch starts tearing that host down.
+    handoff_host: tuple[str, str] | None = None
 
 
 @dataclass(eq=False)
@@ -4403,6 +4408,7 @@ async def launch_managed_host(
             on_stage=on_stage,
             slice_key_enabled=slice_key_enabled,
             owner_credentials=config.owner_credentials,
+            launch_state=launch_state,
         )
 
 
@@ -4631,6 +4637,73 @@ def _apply_git_clone_options(
     return [replace(repo, git_clone=options) for repo in repos]
 
 
+class _HostStartupTimer:
+    """Time one managed host start on the server's clock, from the ``starting`` stage.
+
+    :param on_stage: The launch's progress observer, wrapped as :attr:`on_stage`.
+    """
+
+    def __init__(self, on_stage: SandboxStageObserver | None) -> None:
+        self._on_stage = on_stage
+        # Wall clock, comparable with ``HostConnection.connected_at``.
+        self._started_at = time.time()
+        self._command_returned_at = self._started_at
+        # Stays None when the caller has none, so legacy launchers still receive none.
+        self.on_stage: SandboxStageObserver | None = None if on_stage is None else self._observe
+
+    def _observe(self, stage: str, *args: Any, **kwargs: Any) -> None:
+        if stage == "starting":
+            self._started_at = time.time()
+        if self._on_stage is not None:
+            # Forwarded exactly as the launcher called it; its errors propagate.
+            self._on_stage(stage, *args, **kwargs)
+
+    def command_returned(self) -> None:
+        """Mark the launcher's start commands as issued and returned."""
+        self._command_returned_at = time.time()
+
+    def log_online(self, host_id: str) -> None:
+        """Log where the time went, once the launch has seen the host online.
+
+        Best effort: a timing failure must never fail a launch or a wake.
+        """
+        try:
+            self._log_online(host_id)
+        except Exception:
+            _logger.debug("Could not log managed host startup timing", exc_info=True)
+
+    def _log_online(self, host_id: str) -> None:
+        # Process start and hello are None when the tunnel landed on another
+        # replica; the process start is also None from an older host.
+        from omnigent.server.routes._sessions.common import get_server_host_registry
+
+        online_at = time.time()
+        registry = get_server_host_registry()
+        conn = registry.get(host_id) if registry is not None else None
+
+        def offset_ms(at: float) -> int:
+            return round((at - self._started_at) * 1000)
+
+        hello_ms = offset_ms(conn.connected_at) if conn is not None else None
+        age_ms = conn.hello.process_age_ms if conn is not None else None
+        timings = {
+            "start_command_ms": offset_ms(self._command_returned_at),
+            # The sandbox reports an age, so its clock never enters this.
+            "host_process_started_ms": (
+                hello_ms - age_ms if hello_ms is not None and age_ms is not None else None
+            ),
+            "host_hello_ms": hello_ms,
+            "host_online_ms": offset_ms(online_at),
+        }
+        _logger.info(
+            "Managed host %s startup, ms after the starting stage: start command returned %s, "
+            "host process started %s, host hello %s, launch saw host online %s",
+            host_id,
+            *timings.values(),
+            extra=debug_event("managed_host_startup", host_id=host_id, **timings),
+        )
+
+
 async def _start_sandbox_host(
     launcher: SandboxHostLauncher,
     sandbox_id: str,
@@ -4729,6 +4802,7 @@ async def _register_and_start_host(
     expected_host: Host | None = None,
     slice_key_enabled: bool = False,
     owner_credentials: Mapping[str, Callable[[str], Mapping[str, object] | None]] | None = None,
+    launch_state: ManagedLaunch | None = None,
 ) -> ManagedHostLaunch:
     """
     Arm the credential, start the in-sandbox host, and await its
@@ -4770,6 +4844,9 @@ async def _register_and_start_host(
         (:attr:`ManagedSandboxDeployment.owner_credentials`), so a first
         launch's failure teardown still acts as the owner. ``None`` binds
         none.
+    :param launch_state: The session's tracked launch, which records the host
+        once it has started (see :attr:`ManagedLaunch.handoff_host`). ``None``
+        records nothing.
     :returns: The registered host, workspace, and canonical sandbox identity.
     :raises HTTPException: 502 when cloning, host startup, or
         registration fails.
@@ -4809,6 +4886,7 @@ async def _register_and_start_host(
             )
         # Arm the token before the host starts so its first dial-back authenticates.
         # Providers may replace the reserved sandbox ID during startup.
+        startup_timer = _HostStartupTimer(on_stage)
         workspace = await _start_sandbox_host(
             launcher,
             sandbox_id,
@@ -4821,8 +4899,9 @@ async def _register_and_start_host(
                 config.host_config, slice_key_enabled, config.server_url
             ),
             agent_name=agent_name,
-            on_stage=on_stage,
+            on_stage=startup_timer.on_stage,
         )
+        startup_timer.command_returned()
         # Some providers assign the real sandbox id only at start (Lambda
         # MicroVMs' run-microvm returns a microvmId unknowable at provision
         # time). Persist it so terminate / resume hit the id the provider knows.
@@ -4842,8 +4921,16 @@ async def _register_and_start_host(
                     f"managed host {host_id!r} changed while its sandbox was starting"
                 )
             record = updated
+        # The host now runs with an armed token any replica can verify, so a shutdown
+        # may hand this launch to it. Only a fresh host: a relaunch keeps its binding.
+        if launch_state is not None and expected_host is None:
+            launch_state.handoff_host = (host_id, workspace)
         await _wait_for_host_online(host_store, host_id)
+        startup_timer.log_online(host_id)
     except Exception as exc:
+        # The teardown below can be cancelled midway; the host must not be handed off.
+        if launch_state is not None:
+            launch_state.handoff_host = None
         # The provider allocated the sandbox before registration or startup
         # could fail, so both failures must attempt cleanup.
         if record is None:
@@ -5198,6 +5285,7 @@ async def resume_managed_host(
                 await _settle_stale_wake(launcher, host, host_store, sandbox_id=sandbox_id)
                 return
             with _provider_recovery_hint(launch_state, launcher, sandbox_id):
+                startup_timer = _HostStartupTimer(on_stage)
                 await _start_sandbox_host(
                     launcher,
                     sandbox_id,
@@ -5209,10 +5297,12 @@ async def resume_managed_host(
                     host_config=_with_host_slice_key(
                         entry.host_config, slice_key_enabled, entry.server_url
                     ),
-                    on_stage=on_stage,
+                    on_stage=startup_timer.on_stage,
                     agent_name=agent_name,
                 )
+                startup_timer.command_returned()
                 await _wait_for_host_online(host_store, host.host_id)
+                startup_timer.log_online(host.host_id)
         except SandboxGoneError:
             raise
         except Exception as exc:

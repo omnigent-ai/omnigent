@@ -55,7 +55,7 @@ PULL_REQUEST_FINDERS: frozenset[str] = frozenset(
 # changes something runs on to its end. Every entry streams and isn't a pull request method.
 # CaptureWorkingCopy only follows a capture, which runs on for everyone else when stopped.
 CANCELLABLE_STREAMS: frozenset[str] = frozenset(
-    {"ReadFile", "SearchText", "ReadBaseFile", "CaptureWorkingCopy"}
+    {"ReadFile", "SearchText", "ReadBaseFile", "ReadComparisonPatch", "CaptureWorkingCopy"}
 )
 
 
@@ -86,6 +86,7 @@ NON_PULL_REQUEST_METHODS: frozenset[str] = frozenset(
         "ResolveWorkingCopyBase",
         "ListWorkingCopyChanges",
         "ReadBaseFile",
+        "ReadComparisonPatch",
         "CaptureWorkingCopy",
         "ReadLinkText",
         "ListRepositoryRefs",

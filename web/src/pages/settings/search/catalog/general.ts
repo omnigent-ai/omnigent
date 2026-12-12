@@ -105,6 +105,55 @@ export const DEFAULT_BROWSER_ENTRY = settingsEntry({
   choices: ["System browser", "In-app browser", "Chrome browser"],
 });
 
+export const CHROME_BROWSER_HOST_CHROME_ENTRY = settingsEntry({
+  id: "chrome-browser-host-chrome",
+  available: (availability) => availability.chromeBrowser,
+  section: "general",
+  label: "Run a Chrome browser on this host",
+  description:
+    "The host runs its own headless Chrome, with its own sign-ins, for its sessions' Chrome browser tab. It starts or stops right away and stays that way when the host restarts. Turning it off reaches every session at once; a session already running when it's turned on gets it the next time it starts. Only the host's owner can change it.",
+  keywords: ["chrome", "browser", "host", "machine", "headless", "turn on", "enable", "start"],
+  parts: { machine: "Machine", retry: "Try reading this host's Chrome browser again" },
+  // The host picker lists the user's online hosts by name.
+  overlays: { machine: { runtimeChoices: {} } },
+  // Shown only while a read failed in a way that may pass.
+  presence: { retry: { states: ["read failed"] } },
+});
+
+export const CHROME_BROWSER_PROFILE_SETUP_ENTRY = settingsEntry({
+  id: "chrome-browser-profile-setup",
+  available: (availability) => availability.chromeBrowser,
+  section: "general",
+  label: "Advanced: profile setup",
+  description:
+    "Where the Chrome browser's guided sign-in starts on a host, which pages mean it needs signing in, and which sites' cookies to copy from your Chrome. Saved on the host for sessions started afterwards. Only the host's owner can change it.",
+  keywords: [
+    "chrome",
+    "browser",
+    "sign in",
+    "sign-in",
+    "profile",
+    "setup",
+    "sso",
+    "advanced",
+    "copy",
+    "cookies",
+  ],
+  parts: {
+    startUrl: "Sign-in start page",
+    donePage: "Signed in when this page loads",
+    doneRegex: "Signed-in page is a regular expression",
+    needsPages: "Needs sign-in",
+    needsRegex: "Needs sign-in addresses are regular expressions",
+    firstPages: "Needs sign-in until the first sign-in",
+    firstRegex: "Needs sign-in until the first sign-in addresses are regular expressions",
+    copyDomains: "Sites to copy from your Chrome",
+    save: "Save profile setup",
+  },
+  // A deployment setting with sign-in fields and sites shows read-only, without Save.
+  presence: { save: { states: ["editable"] } },
+});
+
 export const OPEN_IN_DESKTOP_APP_ENTRY = settingsEntry({
   id: "open-in-desktop-app",
   available: (availability) => availability.desktopAppHandoff,
@@ -272,6 +321,8 @@ export const GENERAL_SETTINGS = [
   TERMINAL_CLIPBOARD_ENTRY,
   OPEN_LINKS_IN_APP_ENTRY,
   DEFAULT_BROWSER_ENTRY,
+  CHROME_BROWSER_HOST_CHROME_ENTRY,
+  CHROME_BROWSER_PROFILE_SETUP_ENTRY,
   OPEN_IN_DESKTOP_APP_ENTRY,
   PULL_REQUEST_OPEN_DESTINATION_ENTRY,
   ADMIN_VIEW_ENTRY,

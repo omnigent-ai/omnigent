@@ -13,11 +13,7 @@
 import { useEffect, useState } from "react";
 import { authenticatedFetch } from "@/lib/identity";
 import { onHostStatusChanged } from "@/lib/nativeBridge";
-import {
-  getCachedServerInfo,
-  reducedUiPollingEnabled,
-  initialServerInfo,
-} from "@/lib/capabilities";
+import { reducedUiPollingEnabled, subscribeServerInfo } from "@/lib/capabilities";
 
 // Minimal shape the poller needs from each session: just its id. Both
 // the sidebar `Conversation` list and a single-session snapshot satisfy
@@ -184,24 +180,23 @@ export function useRunnerHealth(
     }
 
     const onVisibilityChange = () => {
+      if (!pauseWhileHidden) return;
       if (timer !== null) clearTimeout(timer);
       if (isVisible()) void poll(false);
     };
-    if (pauseWhileHidden) document.addEventListener("visibilitychange", onVisibilityChange);
-    if (getCachedServerInfo() === null) {
-      void initialServerInfo.then(() => {
-        if (cancelled || !reducedUiPollingEnabled()) return;
-        pauseWhileHidden = true;
-        document.addEventListener("visibilitychange", onVisibilityChange);
-        if (!isVisible() && timer !== null) {
-          clearTimeout(timer);
-          timer = null;
-        }
-      });
-    }
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    const unsubscribe = subscribeServerInfo(() => {
+      const next = reducedUiPollingEnabled();
+      if (pauseWhileHidden === next) return;
+      pauseWhileHidden = next;
+      if (timer !== null) clearTimeout(timer);
+      timer = null;
+      if (isVisible() && !inFlight) timer = setTimeout(() => void poll(true), nextDelayMs);
+    });
     void poll(false);
     return () => {
       cancelled = true;
+      unsubscribe();
       document.removeEventListener("visibilitychange", onVisibilityChange);
       if (timer !== null) clearTimeout(timer);
     };

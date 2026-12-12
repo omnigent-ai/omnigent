@@ -214,14 +214,11 @@ def get_tool(call: "BetaToolCall") -> str:
 
 
 def set_tool(call: "BetaToolCall") -> str:
-    """Only the current Lead acting for the owner may replace either KPI set."""
+    """Only the current Lead may replace either KPI set, with the asker recorded for audit."""
     runtime, project = call.runtime, call.project
     user_id = call.actor.get("run_as") if call.actor is not None else current_account_user()
-    if (
-        user_id != project.user_id
-        or runtime.session_identity(call.conversation.id, project.id) != LEAD_IDENTITY_UUID
-    ):
-        raise BetaStoreError("Only the project owner or its current Lead can change KPIs")
+    if runtime.session_identity(call.conversation.id, project.id) != LEAD_IDENTITY_UUID:
+        raise BetaStoreError("Only the project's current Lead can change KPIs")
     runtime.require_coordination(call.conversation.id, "Changing KPIs")
     arguments = dict(call.arguments)
     identity_id = arguments.pop("identity_id", None)

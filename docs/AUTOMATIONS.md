@@ -25,7 +25,9 @@ Already running agent sessions are not cancelled.
 
 `-automations_v2` only selects the legacy scheduler; it does not disable
 automations. Embedded deployments can separately use `create_app(automations=...)`
-to control access per caller while existing schedules continue running. The
+to control access per caller. An automation's runs are `skipped` with
+`automations_disabled` while that gate is off for its owner, since the owner
+can't reach the controls that pause or delete it. The
 deployment-wide `-automations` switch takes precedence over that access gate.
 
 ## Creating an automation
@@ -270,7 +272,7 @@ Each run carries `status`, `scheduled_at`, `fired_at`, `finished_at`, `conversat
 | `failed` | The firing or the turn failed; see `error_code`. |
 | `skipped` | The firing was deliberately not attempted -- for example an unsupported `execution_target`. |
 
-`ScheduledTaskRun` also declares `scheduled` and `starting` statuses. The legacy timers (`OMNIGENT_FEATURES=-automations_v2`) create runs at dispatch with status `running`. With `automations_v2`, the default, Run now records `scheduled` until a server claims the request. The persistent scheduler then records `starting` while it prepares a run, and `running` once the prompt is sent, or saved with its sandbox's host bound. A continued session's run goes straight to `succeeded` once its prompt is delivered.
+`ScheduledTaskRun` also declares `scheduled` and `starting` statuses. The legacy timers (`OMNIGENT_FEATURES=-automations_v2`) create runs at dispatch with status `running`. With `automations_v2`, the default, Run now records `scheduled` until a server claims the request. Pausing the automation cancels the requests that are still waiting, which are `skipped` with `task_paused` and don't start even if it's resumed; a Run now made after the pause still starts it. If more requests are waiting than one pause can cancel, or they keep arriving, the pause returns 409 and the automation stays active; the ones already cancelled stay cancelled, so pause it again. A server from before this release doesn't cancel them when it pauses an automation. The persistent scheduler then records `starting` while it prepares a run, and `running` once the prompt is sent, or saved with its sandbox's host bound. A continued session's run goes straight to `succeeded` once its prompt is delivered.
 
 The Runs list shows **Session needs approval · Open to review** when the linked session has a pending permission request or question and its runner is reachable. Stale counts from disconnected runners are hidden using the same liveness rules as the session sidebar. Sessions without a bound runner use their live approval requests rather than a persisted count. Open the run to review it. This is current session state, including when several runs reuse that session; it is not a historical per-run outcome. Permission enforcement and approval timeouts are unchanged.
 

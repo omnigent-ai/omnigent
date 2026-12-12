@@ -15,7 +15,7 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.access import not_found
 from omnigent.factory.identities import router_identity
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
-from omnigent.factory.project_settings import factory_settings
+from omnigent.factory.project_settings import factory_enabled, factory_settings
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.stages import project_stages
 from omnigent.factory.ticket_store import EVENT_PAGE_MAX, TICKET_PAGE_MAX, Ticket, parse_id
@@ -79,7 +79,7 @@ def core_project(factory: FactoryRuntime, project_id: str | None) -> Project:
     if (
         project is None
         or not factory.enabled_for(project.user_id)
-        or factory_settings(project.config).get("enabled") is not True
+        or not factory_enabled(project.config)
     ):
         raise not_found()
     return project
@@ -128,10 +128,9 @@ def authorize_lead(
     for project in (own, target):
         if not factory.project_active(project):
             raise not_found()
-        if (factory.project_level(project, user_id) or 0) < LEVEL_READ:
+        if (factory.project_level(project, own.user_id) or 0) < LEVEL_READ:
             raise not_found()
-    if reading:
-        require_reader(own, target)
+    require_reader(own, target)
     factory.require_coordination(
         source.id,
         "Reading another project's board" if reading else "Filing in another project",

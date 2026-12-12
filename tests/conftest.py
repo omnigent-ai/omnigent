@@ -400,6 +400,9 @@ def _forget_gh_accounts_if_loaded() -> None:
     github_resource = sys.modules.get("omnigent.runner.github_resource")
     if github_resource is not None:
         github_resource._forget_gh_accounts()
+    pr_resource = sys.modules.get("omnigent.runner.pr_resource")
+    if pr_resource is not None:
+        pr_resource.forget_read_budget()
 
 
 @pytest.fixture(autouse=True)
@@ -417,6 +420,18 @@ def _no_workspace_probe(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _no_serving_feature_flags(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Start each test outside a server, whose flags would be stamped on runner messages.
+
+    A server app records where it reads its flags process-wide, so one built by an
+    earlier test would otherwise stamp the messages a later test builds.
+    """
+    from omnigent.server import feature_flags
+
+    monkeypatch.setattr(feature_flags, "_serving_feature_flags", None)
+
+
+@pytest.fixture(autouse=True)
 def _forget_space_grants() -> Generator[None, None, None]:
     """Forget the in-memory space grants after each test that used them.
 
@@ -429,9 +444,12 @@ def _forget_space_grants() -> Generator[None, None, None]:
         grant_store.reset_space_grants()
 
 
-@pytest.fixture
+@pytest.fixture(autouse=True)
 def restore_recursion_limit() -> Generator[None, None, None]:
-    """Undo CEL's process-wide recursion-limit change for tests that opt in."""
+    """Restore the recursion limit after every test, so CEL's process-wide raise cannot leak.
+
+    It runs for every test; tests that request it by name get this same fixture once.
+    """
     limit = sys.getrecursionlimit()
     yield
     sys.setrecursionlimit(limit)

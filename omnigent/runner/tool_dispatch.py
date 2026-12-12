@@ -41,7 +41,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, BinaryIO, Protocol, cast
 
-from omnigent.stores.conversation_store import CREATED_BY_SESSION_LABEL_KEY
+from omnigent.stores.conversation_store import CREATED_BY_SESSION_LABEL_KEY, MAX_PENDING_INPUTS
+from omnigent.util.http_retry import jittered_retry_delay
 from omnigent.util.json_serialization import json_dumps_transport_safe
 from omnigent.util.json_types import JsonObject as _JsonObject
 
@@ -272,6 +273,11 @@ _ASK_GATE_DELIVERY_TIMEOUT = httpx.Timeout(_ASK_GATE_DELIVERY_READ_TIMEOUT_S, co
 # response, so this covers only the server's own create work.
 _SESSION_CREATE_READ_TIMEOUT_S = 120.0
 _SESSION_CREATE_TIMEOUT = httpx.Timeout(30.0, read=_SESSION_CREATE_READ_TIMEOUT_S)
+# A rate limiter refuses a create before the server takes it, so waiting out a short
+# limit and re-sending can't make a second session. The waits stay within this budget.
+_CREATE_RATE_LIMIT_BUDGET_S = 60.0
+_create_retry_clock = time.monotonic
+_create_retry_sleep = asyncio.sleep
 
 # Read timeouts for the two MCP-proxy hops that carry a tool call back to the
 # runner (runner → Omnigent server → runner). ``sys_os_shell`` accepts caller-provided
@@ -624,6 +630,42 @@ def strip_browser_tool_schemas(schemas: list[_JsonObject]) -> list[_JsonObject]:
     :returns: The same list minus any ``browser_*`` entries.
     """
     return _strip_tool_schemas(schemas, _BROWSER_TOOLS)
+
+
+async def shape_turn_browser_tools(
+    schemas: list[_JsonObject],
+    msg_body: _JsonObject,
+    *,
+    server_client: httpx.AsyncClient | None,
+    agent_spec: object,
+) -> list[_JsonObject]:
+    """
+    Fit a request-driven turn's spec tools to the browser that will perform them.
+
+    Without a renderer subscribed to the session stream the browser tools are
+    dropped; native harnesses ignore this per-turn list and keep their relay
+    surface. An absent hint from an older server keeps them. When the session's
+    host Chrome performs them, no renderer is needed and the schemas show what
+    that Chrome performs. Request-supplied tools are the caller's and untouched.
+
+    :param schemas: The turn's spec tool schemas.
+    :param msg_body: The runner message for the turn.
+    :param server_client: The runner's server client.
+    :param agent_spec: The session's agent spec.
+    :returns: The schemas the model may see this turn.
+    """
+    from omnigent.runner.chrome_browser_agent import HOST_CHROME_BROWSER_TOOLS
+    from omnigent.runner.chrome_browser_agent_routing import host_chrome_browser_enabled
+    from omnigent.tools.browser_agent_tools import filter_turn_browser_tools
+
+    host_chrome = await host_chrome_browser_enabled(server_client, agent_spec)
+    if msg_body.get("browser_renderer_available") is False and not host_chrome:
+        schemas = strip_browser_tool_schemas(schemas)
+    return filter_turn_browser_tools(
+        schemas,
+        msg_body,
+        host_chrome_tools=HOST_CHROME_BROWSER_TOOLS if host_chrome else None,
+    )
 
 
 def filter_workflow_tool_schemas(
@@ -3838,6 +3880,32 @@ async def _finalize_created_session(
     return json.dumps(handle)
 
 
+async def _create_waiting_out_rate_limits(
+    send: Callable[[], Awaitable[httpx.Response]],
+) -> httpx.Response:
+    """Send a session create, and again after each 429 while the waits fit the budget.
+
+    Each wait is the server's ``Retry-After`` or a jittered backoff that doubles per 429,
+    whichever is longer.
+
+    :param send: Sends the create once.
+    :returns: The first response that isn't a 429, else the last 429.
+    """
+    deadline = _create_retry_clock() + _CREATE_RATE_LIMIT_BUDGET_S
+    backoff = 0.5
+    while True:
+        response = await send()
+        if response.status_code != 429:
+            return response
+        delay = jittered_retry_delay(
+            response, backoff=backoff, max_delay=deadline - _create_retry_clock()
+        )
+        if delay is None:
+            return response
+        await _create_retry_sleep(delay)
+        backoff = min(backoff * 2, 5.0)
+
+
 async def _execute_session_create(
     args: _JsonObject,
     *,
@@ -4131,26 +4199,38 @@ async def _execute_session_create(
         if project_error is not None:
             return project_error
         create_requested = True
-        if placement in ("managed", "host"):
-            from omnigent.runner.session_requests import post_on_host
 
-            resp = await post_on_host(
-                server_client,
-                endpoint,
-                host_id=host_id,
-                json=body,
-                headers=headers,
-                timeout=_SESSION_CREATE_TIMEOUT,
-            )
-        else:
-            resp = await server_client.post(
+        async def send_create() -> httpx.Response:
+            assert server_client is not None
+            if placement in ("managed", "host"):
+                from omnigent.runner.session_requests import post_on_host
+
+                return await post_on_host(
+                    server_client,
+                    endpoint,
+                    host_id=host_id,
+                    json=body,
+                    headers=headers,
+                    timeout=_SESSION_CREATE_TIMEOUT,
+                )
+            return await server_client.post(
                 endpoint, json=body, headers=headers, timeout=_SESSION_CREATE_TIMEOUT
             )
+
+        resp = await _create_waiting_out_rate_limits(send_create)
     except Exception as exc:  # noqa: BLE001
         if placement != "child" and create_requested:
             return json.dumps(unconfirmed_creation)
         return json.dumps({"error": f"sys_session_create failed: {exc}"})
-    if placement != "child" and (resp.status_code >= 500 or resp.status_code in (408, 429)):
+    if resp.status_code == 429:
+        return json.dumps(
+            {
+                "error": "Session creation was rate limited and not accepted; "
+                "no session was created. Retry later.",
+                "agent_id": agent_id,
+            }
+        )
+    if placement != "child" and (resp.status_code >= 500 or resp.status_code == 408):
         return json.dumps(unconfirmed_creation)
     if placement in ("same_host", "host"):
         from omnigent.runner.session_requests import is_wrong_replica
@@ -5313,12 +5393,18 @@ async def _execute_browser_tool(
     *,
     server_client: httpx.AsyncClient | None,
     conversation_id: str | None,
+    agent_spec: object = None,
+    harness: str | None = None,
 ) -> str:
     """
     Runner-local handler for the ``browser_*`` embedded-browser tools.
 
-    Does the blocking round-trip that drives the Omnigent desktop app's
-    embedded browser: POST ``/v1/sessions/{conversation_id}/browser/
+    When ``host_chrome_browser_enabled`` says the session's host Chrome drives the
+    agent's browser tools, the action runs there
+    (``omnigent/runner/chrome_browser_agent.py``).
+
+    Otherwise it does the blocking round-trip that drives the Omnigent desktop
+    app's embedded browser: POST ``/v1/sessions/{conversation_id}/browser/
     action_request`` with ``{action, args}`` (where ``action`` is the
     tool name minus the ``browser_`` prefix) and return the server's JSON
     response as the tool output, preserving screenshots as native images.
@@ -5340,12 +5426,41 @@ async def _execute_browser_tool(
         ``{"url": "https://example.com"}``.
     :param server_client: HTTP client pointed at the Omnigent server.
     :param conversation_id: Current session id, e.g. ``"conv_abc123"``.
+    :param agent_spec: The session's agent spec, whose sandbox can rule host Chrome out.
+    :param harness: The harness the session runs; one that can't follow a routing change
+        stays on the desktop app's browser.
     :returns: The server action-result JSON string, or a timeout/error JSON.
     """
     if server_client is None:
         return json.dumps({"error": f"{tool_name} requires server access"})
     if conversation_id is None:
         return json.dumps({"error": f"{tool_name} requires a session id"})
+    from omnigent.runner.chrome_browser_agent import (
+        HOST_CHROME_BROWSER_TOOLS,
+        run_host_chrome_browser_action,
+    )
+    from omnigent.runner.chrome_browser_agent_routing import (
+        host_chrome_browser_enabled,
+        session_browser_mode,
+        watch_the_flag,
+    )
+    from omnigent.runner.chrome_browser_agent_watch import watch_generation
+
+    # Taken before the awaits below: an off answer arriving during them refuses the call.
+    admitted = watch_generation()
+
+    # A host-owned Chrome is preferred: the user watches it from any client, with the
+    # host's sign-ins. Tools it doesn't perform keep the desktop fallback.
+    if tool_name in HOST_CHROME_BROWSER_TOOLS and await host_chrome_browser_enabled(
+        server_client, agent_spec, harness=harness
+    ):
+        # The desktop app's switch, as the session recorded it, still limits the tools.
+        mode = await session_browser_mode(server_client, conversation_id)
+        output = await run_host_chrome_browser_action(
+            tool_name, args, session_id=conversation_id, mode=mode, admitted=admitted
+        )
+        watch_the_flag(server_client)
+        return _browser_screenshot_output(output) if tool_name == "browser_screenshot" else output
 
     # Strip the ``browser_`` prefix so the wire ``action`` matches the
     # frozen contract (navigate / snapshot / click / type / screenshot).
@@ -6695,6 +6810,21 @@ def _session_usage_projection(snap: _JsonObject) -> _JsonObject | None:
     }
 
 
+def _session_input_ids(value: object) -> tuple[list[str] | None, bool]:
+    """Project receipt IDs without content; missing or malformed evidence stays unknown."""
+    if not isinstance(value, list):
+        return None, False
+    identifiers: list[str] = []
+    truncated = len(value) > MAX_PENDING_INPUTS
+    for raw in value[:MAX_PENDING_INPUTS]:
+        entry = _string_object_dict(raw)
+        pending_id = entry.get("pending_id") if entry is not None else None
+        if not isinstance(pending_id, str) or not 1 <= len(pending_id) <= 128:
+            return None, truncated
+        identifiers.append(pending_id)
+    return identifiers, truncated
+
+
 async def _session_get_info_via_rest(
     args: _JsonObject,
     conversation_id: str,
@@ -6768,6 +6898,8 @@ async def _session_get_info_via_rest(
         _project_name_or_none(_optional_string(snap.get("project_id")), server_client),
     )
     usage = {"usage": _session_usage_projection(snap)} if include_usage else {}
+    pending_input_ids, pending_truncated = _session_input_ids(snap.get("pending_inputs"))
+    failed_input_ids, failed_truncated = _session_input_ids(snap.get("failed_inputs"))
     return json.dumps(
         {
             "session_id": snap.get("id"),
@@ -6778,6 +6910,10 @@ async def _session_get_info_via_rest(
             # status: repeated polls with an unchanged value let an
             # orchestrator detect a running session that is not advancing.
             "last_activity_at": snap.get("updated_at"),
+            "pending_input_ids": pending_input_ids,
+            "pending_input_ids_truncated": pending_truncated,
+            "failed_input_ids": failed_input_ids,
+            "failed_input_ids_truncated": failed_truncated,
             "title": snap.get("title"),
             "agent_id": snap.get("agent_id"),
             # Present the public agent name: a native-UI wrapper session
@@ -9006,6 +9142,12 @@ async def execute_tool(
                 args,
                 server_client=server_client,
                 conversation_id=conversation_id,
+                agent_spec=agent_spec,
+                harness=(
+                    _effective_harness_name(agent_spec, effective_harness)
+                    if agent_spec is not None
+                    else effective_harness
+                ),
             )
         elif _is_spec_local_python_tool(tool_name, agent_spec):
             output = await _execute_local_python_tool(

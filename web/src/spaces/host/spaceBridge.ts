@@ -16,6 +16,7 @@ import type {
   SpacePendingInputItem,
   SpaceRequestMessage,
   SpaceSessionListRequest,
+  SpaceTicketMethod,
   SpaceViewerSession,
   SpaceResponseMessage,
   SpaceTheme,
@@ -26,10 +27,12 @@ import {
   SPACE_MUTATING_METHODS,
   SPACE_METHOD_CAPABILITY,
   SPACE_NAVIGATION_DISPLAYS,
+  SPACE_PROJECT_ID_PATTERN,
   SPACE_PROTOCOL_VERSION,
   SPACE_SESSION_METHODS,
   isJsonDocumentValue,
   isSpaceNavigationMethod,
+  isSpaceTicketMethod,
   isWellFormedErrorCode,
   parseFrameMessage,
   serializedByteLength,
@@ -111,6 +114,14 @@ export interface StartSpaceBridgeOptions {
     items: SpaceViewerSession[];
     nextCursor: string | null;
   } | null>;
+  /**
+   * Reads a Factory project's tickets for `tickets.v1.*`, already in the SDK's shape. The request
+   * names the project, or none for the space's Home project. Throw a `BridgeError` or a
+   * `SpaceApiError` to refuse. Without it, ticket calls are refused.
+   */
+  tickets?: {
+    read: (request: SpaceTicketRequest, signal: AbortSignal) => Promise<unknown>;
+  };
   /**
    * Answers `sessions.v1.pendingInput` and `sessions.v1.showPendingInput`. `read` resolves `null`
    * when the viewer does not let the space see their sessions. `show` opens the session's own
@@ -242,6 +253,59 @@ export function toSessionListRequest(params: Record<string, unknown>): SpaceSess
   return params.after === undefined
     ? { limit }
     : { limit, after: requireString(params, "after", 128) };
+}
+
+/**
+ * A validated `tickets.v1.*` call. `summary` has no parameters; `list` pages the stage's tickets.
+ * `projectId` names the project; without it the host reads the project whose Home shows the space.
+ */
+export type SpaceTicketRequest = (
+  { kind: "summary" } | { kind: "list"; limit: number; stageId?: string; cursor?: string }
+) & { projectId?: string };
+
+/** Validates a `tickets.v1.*` call; a `projectId` only names the project, the host decides access. */
+export function toSpaceTicketRequest(
+  method: SpaceTicketMethod,
+  params: Record<string, unknown>,
+): SpaceTicketRequest {
+  const projectId = params.projectId === undefined ? undefined : requireProjectId(params.projectId);
+  const project = projectId === undefined ? {} : { projectId };
+  if (method === "tickets.v1.summary") {
+    requireKeys(params, [], ["projectId"]);
+    return { kind: "summary", ...project };
+  }
+  requireKeys(params, [], ["stageId", "limit", "cursor", "projectId"]);
+  const limit = params.limit ?? SPACE_LIMITS.defaultTicketListLimit;
+  if (
+    typeof limit !== "number" ||
+    !Number.isInteger(limit) ||
+    limit < 1 ||
+    limit > SPACE_LIMITS.maxTicketListLimit
+  ) {
+    throw new BridgeError(
+      "INVALID_ARGUMENT",
+      `"limit" must be an integer from 1 to ${SPACE_LIMITS.maxTicketListLimit}`,
+    );
+  }
+  const stageId =
+    params.stageId === undefined
+      ? undefined
+      : requireString(params, "stageId", SPACE_LIMITS.maxIdentifierLength);
+  const cursor = params.cursor === undefined ? undefined : requireString(params, "cursor", 4096);
+  return {
+    kind: "list",
+    limit,
+    ...(stageId === undefined ? {} : { stageId }),
+    ...(cursor === undefined ? {} : { cursor }),
+    ...project,
+  };
+}
+
+function requireProjectId(value: unknown): string {
+  if (typeof value !== "string" || !SPACE_PROJECT_ID_PATTERN.test(value)) {
+    throw new BridgeError("INVALID_ARGUMENT", '"projectId" must be a project ID');
+  }
+  return value;
 }
 
 /** What a frame was last told about pending input, compared to decide whether to tell it again. */
@@ -585,6 +649,8 @@ export function toRpcParams(
     }
     case "sessions.v1.pendingInput":
     case "sessions.v1.showPendingInput":
+    case "tickets.v1.summary":
+    case "tickets.v1.list":
     case "navigation.v1.newSession":
     case "navigation.v1.openSession":
     case "navigation.v1.newAutomation":
@@ -660,6 +726,8 @@ export function toSdkResult(method: SpaceMethod, result: unknown): unknown {
       return isRecord(result) ? snakeToCamelKeys(result) : result;
     case "sessions.v1.pendingInput":
     case "sessions.v1.showPendingInput":
+    case "tickets.v1.summary":
+    case "tickets.v1.list":
     case "navigation.v1.newSession":
     case "navigation.v1.openSession":
     case "navigation.v1.newAutomation":
@@ -799,6 +867,7 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge 
     actionProgress,
     onSelection,
     listSessions,
+    tickets,
     pendingInput,
     watchCache,
     onRevisionChanged,
@@ -889,10 +958,12 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge 
     return true;
   }
 
-  // A call's deadline. A session call's deadline does not run while the viewer decides whether the
-  // space may see their sessions: the call waits for that decision, as it would for an answer.
+  // A call's deadline. A session or ticket call's deadline does not run while the viewer decides
+  // whether the space may see their sessions or tickets: the call waits for that decision.
   function startDeadline(message: SpaceRequestMessage, controller: AbortController): CallDeadline {
-    const sessionCall = (SPACE_SESSION_METHODS as readonly string[]).includes(message.method);
+    const consentCall =
+      (SPACE_SESSION_METHODS as readonly string[]).includes(message.method) ||
+      isSpaceTicketMethod(message.method);
     let timer: ReturnType<typeof setTimeout> | undefined;
     let stopped = false;
     const disarm = () => {
@@ -912,8 +983,8 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge 
         sessionDeadlines.delete(deadline);
       },
     };
-    if (sessionCall) sessionDeadlines.add(deadline);
-    if (!(sessionCall && consentPending)) deadline.release();
+    if (consentCall) sessionDeadlines.add(deadline);
+    if (!(consentCall && consentPending)) deadline.release();
     return deadline;
   }
 
@@ -1035,6 +1106,24 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge 
             id: message.id,
             ok: true,
             result: { token: shown.token },
+          });
+        }
+        return;
+      }
+      if (isSpaceTicketMethod(message.method)) {
+        // Only the host can say which project a call may read; without a handler, refuse.
+        if (!tickets) {
+          throw new BridgeError("UNSUPPORTED", "Tickets are not available in this space.");
+        }
+        const request = toSpaceTicketRequest(message.method, message.params);
+        const result = await tickets.read(request, controller.signal);
+        if (stillCurrent()) {
+          respond({
+            v: SPACE_PROTOCOL_VERSION,
+            kind: "response",
+            id: message.id,
+            ok: true,
+            result,
           });
         }
         return;

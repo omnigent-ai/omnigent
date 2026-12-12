@@ -955,7 +955,6 @@ function ChangesReviewAt({
       tree: { appearance: "reference" },
       treeRowActions: true,
       filterCommands: true,
-      fileBadges: "icons",
       codeMetrics: { fontSizePx: 10.5, lineHeightPx: 18 },
       messages: {
         empty: typedHead
