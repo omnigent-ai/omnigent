@@ -378,8 +378,8 @@ export type SpaceWireErrorCode = SpaceErrorCode | (string & Record<never, never>
 ## Behaviour
 
 - **Watching a collection.** `watch` re-reads the first page when its collection changes. Outside changes show
-  within about 30 s while the page is idle and within about 3 s while an agent action is open or for two minutes
-  after a change, and each watch re-reads at least every 5 minutes. Your own writes to a collection re-read it at
+  within about 30 s while the page is idle and within about 3 s while an agent action the page watches is open or
+  for two minutes after a change, and each watch re-reads about every five minutes (with jitter) while visible. Your own writes to a collection re-read it at
   once. While the page is off screen or its tab is hidden, nothing is read; it catches up when shown again.
   `intervalMs` (default 2000, at least 1000) is the polling cadence on hosts without change checks. It calls the
   listener with `loading`, then `live`. A `live` snapshot marked `cached: true` is the page an earlier

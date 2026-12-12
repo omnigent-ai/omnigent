@@ -1260,7 +1260,8 @@ describe("omnigent SDK runtime", () => {
       });
 
       it("coalesces changes that arrive during an outstanding read into one follow-up read", async () => {
-        client.data.collection("cards").watch(() => undefined);
+        const cardSnapshots: { items: { id: string }[] }[] = [];
+        client.data.collection("cards").watch((snapshot) => cardSnapshots.push(snapshot));
         await answerChangeCheck(hostPort);
         await answerListReads(hostPort);
         const first = requestsWithMethod(hostPort, "data.v1.list").length;
@@ -1293,6 +1294,7 @@ describe("omnigent SDK runtime", () => {
 
         await answerListReads(hostPort);
         expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(first + 2);
+        expect(cardSnapshots.at(-1)?.items).toEqual([]);
         await answerListReads(hostPort);
         expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(first + 2);
       });
@@ -1599,8 +1601,25 @@ describe("omnigent SDK runtime", () => {
         expect(notesReads()).toBe(notesBefore + 1);
       });
 
+      it("waits on an initially hidden context until the host shows the page", async () => {
+        const runtime = loadRuntime();
+        const { client: hiddenAtConnect, hostPort: port } = await connected(runtime, {
+          ...CONTEXT,
+          hidden: true,
+        });
+        hiddenAtConnect.data.collection("cards").watch(() => undefined);
+
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(requestsWithMethod(port, "data.v1.changes")).toHaveLength(0);
+
+        port.postMessage({ v: 1, kind: "event", event: "ui.visibility", hidden: false });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(requestsWithMethod(port, "data.v1.changes")).toHaveLength(1);
+      });
+
       it("sends one change check the moment a write from this page lands, and re-reads only its collection", async () => {
-        client.data.collection("cards").watch(() => undefined);
+        const cardSnapshots: { items: { id: string }[] }[] = [];
+        client.data.collection("cards").watch((snapshot) => cardSnapshots.push(snapshot));
         client.data.collection("notes").watch(() => undefined);
         await answerChangeCheck(hostPort);
         await answerListReads(hostPort);
@@ -1623,6 +1642,16 @@ describe("omnigent SDK runtime", () => {
         });
         await write;
         await vi.advanceTimersByTimeAsync(0);
+        const latestCardsRead = requestsWithMethod(hostPort, "data.v1.list")
+          .filter((request) => (request.params as { collection: string }).collection === "cards")
+          .at(-1);
+        respond(hostPort, {
+          id: latestCardsRead?.id,
+          ok: true,
+          result: { items: [{ id: "card-1", version: "1", value: {} }], nextCursor: null },
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(cardSnapshots.at(-1)?.items.map((item) => item.id)).toEqual(["card-1"]);
 
         expect(cardsReads()).toBe(cardsBefore + 1);
         expect(notesReads()).toBe(notesBefore);
