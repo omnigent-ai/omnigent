@@ -613,12 +613,15 @@ def create_spaces_router(
     ownership.on_lost(_forget_acquisition)
     ownership.on_lost(owner_cache.drop_space)
 
-    def _effective_epoch(enabled: bool) -> int:
-        """The cache epoch this request should serve under: 0 while the feature is off."""
+    def _effective_epoch(enabled: bool) -> int | None:
+        """The cache epoch this request should serve under: 0 while the feature is off, and
+        ``None`` when a multi-process provider gives no epoch, so nothing may be cached."""
         if not enabled:
             return 0
         provided = ownership.cache_epoch()
-        return 1 if provided is None else provided
+        if provided is not None:
+            return provided
+        return 1 if isinstance(ownership, SingleProcessOwnership) else None
 
     def _decide(enabled: bool, space_id: str | None) -> _OwnerDecision:
         """How a space request meets the owner cache.
@@ -632,6 +635,14 @@ def create_spaces_router(
         if space_id is None or not is_space_id(space_id):
             return _OwnerDecision()
         current = _effective_epoch(enabled)
+        if current is None:
+            # Without an epoch another process's writes while this one was off go unseen, so
+            # nothing is served from or filled into the cache. Ownership still decides.
+            owns = ownership.owns(space_id)
+            drop = owner_cache.drop_space if owner_cache.holds_or_filling(space_id) else None
+            if owns is False:
+                return _OwnerDecision(drop=drop, routing_key=_routing_key(space_id))
+            return _OwnerDecision(drop=drop, unknown=owns is None)
         if current != owner_cache.epoch_value:
             if current == 0:
                 flag_on_since[0] = None

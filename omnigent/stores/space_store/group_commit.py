@@ -53,7 +53,11 @@ class GroupCommit:
         self._lock = threading.Lock()
         self._open: list[_Slot] | None = None
         self._flushing = 0
-        self._pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="space-commit")
+        # Created on the first batch that needs it, so a process with the feature off starts
+        # no threads.
+        self._workers = workers
+        self._pool: ThreadPoolExecutor | None = None
+        self._pool_lock = threading.Lock()
 
     def run(self, operation: Callable[[], _T]) -> _T:
         """Run *operation* in a batch and return its result, or raise its error."""
@@ -90,7 +94,15 @@ class GroupCommit:
         if len(batch) == 1:
             _run_slot(batch[0])
             return
-        list(self._pool.map(_run_slot, batch))
+        list(self._executor().map(_run_slot, batch))
+
+    def _executor(self) -> ThreadPoolExecutor:
+        with self._pool_lock:
+            if self._pool is None:
+                self._pool = ThreadPoolExecutor(
+                    max_workers=self._workers, thread_name_prefix="space-commit"
+                )
+            return self._pool
 
 
 def _run_slot(slot: _Slot) -> None:
