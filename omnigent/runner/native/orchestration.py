@@ -363,8 +363,15 @@ async def teardown_codex_native_app_server(
         return
     # Read synchronously, as the interrupt path does: an await here would let a
     # cancelled delete skip the forwarder cancel below and leave codex running.
-    if stop_mcp_servers_first and not _codex_turn_in_flight(bridge_dir):
-        app_server.stop_mcp_servers_on_close = True
+    if stop_mcp_servers_first:
+        if _codex_turn_in_flight(bridge_dir):
+            # Worded apart from the pre-stop's own lines: none of those may log here.
+            _logger.info(
+                "Codex session close keeps codex's own shutdown: work may be in flight",
+                extra={"session_id": session_id},
+            )
+        else:
+            app_server.stop_mcp_servers_on_close = True
     await _cancel_auto_forwarder_task(session_id)
     registered_server = _AUTO_CODEX_APP_SERVERS.get(session_id)
     if registered_server is app_server:

@@ -6192,41 +6192,59 @@ async def _stop_codex_mcp_servers(root_pid: int, listen_url: str) -> None:
 
     Codex's own shutdown signals these groups, then waits out a 2 s grace while the
     exited child is unreaped. A server that exits first is reaped on codex's normal
-    path, so the SIGTERM that follows ends codex promptly.
+    path, so the SIGTERM that follows ends codex promptly. Logs one line per close
+    with the path taken, so a slow close can be attributed.
 
     :param root_pid: The launched app-server process id.
     :param listen_url: The app-server's ``--listen`` argument.
     """
     loop = asyncio.get_running_loop()
-    deadline = loop.time() + _MCP_PRESTOP_TIMEOUT_SECONDS
+    started = loop.time()
+    deadline = started + _MCP_PRESTOP_TIMEOUT_SECONDS
     try:
         found = await _call_in_daemon_thread(
             lambda: _codex_child_group_leaders(root_pid, listen_url),
             timeout=_MCP_PRESTOP_TIMEOUT_SECONDS,
         )
     except TimeoutError:
-        _logger.debug("Codex MCP pre-stop timed out finding process groups")
+        _logger.info(
+            "Codex MCP pre-stop timed out finding process groups after %.2fs",
+            loop.time() - started,
+        )
         return
     except Exception:  # discovery is best effort; close() still signals codex
         _logger.debug("Codex MCP pre-stop could not list process groups", exc_info=True)
         found = None
     if found is None:
-        _logger.debug("Codex MCP pre-stop skipped: process groups unavailable")
+        _logger.info("Codex MCP pre-stop skipped: process groups unavailable")
         return
-    if loop.time() >= deadline:
-        _logger.debug("Codex MCP pre-stop skipped: discovery used the whole budget")
+    discovered = loop.time()
+    if discovered >= deadline:
+        _logger.info(
+            "Codex MCP pre-stop skipped: discovery used the whole budget (%.2fs)",
+            discovered - started,
+        )
         return
     codex_pids, leaders = found
     stopped = [leader for leader in leaders if _signal_codex_child_group(leader, codex_pids)]
-    while any(leader.is_running() for leader in stopped):
+    while running := [leader for leader in stopped if leader.is_running()]:
         if loop.time() >= deadline:
-            _logger.debug(
-                "Codex MCP pre-stop timed out; closing codex without it (%d group(s))",
+            _logger.info(
+                "Codex MCP pre-stop timed out after %.2fs (discovery %.2fs): codex reaped "
+                "%d of %d group(s); closing codex without it",
+                loop.time() - started,
+                discovered - started,
+                len(stopped) - len(running),
                 len(stopped),
             )
             return
         await asyncio.sleep(_MCP_PRESTOP_POLL_SECONDS)
-    _logger.debug("Codex MCP pre-stop reaped %d group(s) before SIGTERM", len(stopped))
+    _logger.info(
+        "Codex MCP pre-stop reaped %d group(s) in %.2fs (discovery %.2fs) before SIGTERM",
+        len(stopped),
+        loop.time() - started,
+        discovered - started,
+    )
 
 
 def _kill_process_tree(process: asyncio.subprocess.Process) -> None:
