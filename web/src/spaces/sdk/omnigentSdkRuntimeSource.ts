@@ -729,6 +729,9 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
 
   // Pulls the next check forward to the fast cadence, and never pushes a pending one back.
   function hastenChangeCheck() {
+    if (changeFeed.state === 'failing') {
+      return;
+    }
     if (changeFeed.timer === null || changeFeed.dueAt > Date.now() + CHANGE_CHECK_FAST_MS) {
       scheduleChangeCheck(CHANGE_CHECK_FAST_MS);
     }
@@ -782,7 +785,9 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
         record.poll();
       }
     });
-    scheduleChangeCheck(changeCheckDelay());
+    if (changeFeed.state !== 'failing') {
+      scheduleChangeCheck(changeCheckDelay());
+    }
   }
 
   // Passes a successful write's result on, after this frame's watches of its collection read it.
@@ -1359,6 +1364,10 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
           }
           failures += 1;
           var terminal = !error || TERMINAL_WATCH_CODES.indexOf(error.code) !== -1;
+          if (terminal) {
+            // A watch that stopped reading no longer holds the change checks at their fast cadence.
+            openAction = false;
+          }
           snapshot = {
             status: terminal || failures >= LIMITS.watchStaleAfterFailures ? 'stale' : 'reconnecting',
             items: snapshot.items,

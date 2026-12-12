@@ -1316,12 +1316,19 @@ describe("omnigent SDK runtime", () => {
         await answerListReads(hostPort);
         expect(requestsWithMethod(hostPort, "data.v1.list")).toHaveLength(2);
 
-        // A change for cards at 30 s starts a read that the host refuses for good.
+        // A change for cards at 30 s starts a read; a second change arrives while it is in flight.
         await vi.advanceTimersByTimeAsync(30_000);
         await answerChangeCheck(hostPort, {
           ...RESYNC_ANSWER,
           resync: false,
           cursor: "c1.app-1.1.0",
+          changed: ["cards"],
+        });
+        await vi.advanceTimersByTimeAsync(3_000);
+        await answerChangeCheck(hostPort, {
+          ...RESYNC_ANSWER,
+          resync: false,
+          cursor: "c1.app-1.2.0",
           changed: ["cards"],
         });
         const refused = requestsWithMethod(hostPort, "data.v1.list").find(
@@ -1452,17 +1459,23 @@ describe("omnigent SDK runtime", () => {
         expect(requestsWithMethod(hidden.hostPort, "data.v1.changes")).toHaveLength(1);
       });
 
-      it("spreads the idle check up to 10 % either way", async () => {
-        const early = await connected(loadRuntime({ random: () => 0 }));
-        early.client.data.collection("cards").watch(() => undefined);
-        await answerChangeCheck(early.hostPort);
-        await answerListReads(early.hostPort);
+      it.each([
+        [0, 27_000],
+        [0.999, 32_994],
+      ])(
+        "spreads the idle check with random %s to %s ms, within 10 % of 30 s",
+        async (random, dueMs) => {
+          const early = await connected(loadRuntime({ random: () => random }));
+          early.client.data.collection("cards").watch(() => undefined);
+          await answerChangeCheck(early.hostPort);
+          await answerListReads(early.hostPort);
 
-        await vi.advanceTimersByTimeAsync(26_999);
-        expect(requestsWithMethod(early.hostPort, "data.v1.changes")).toHaveLength(1);
-        await vi.advanceTimersByTimeAsync(1);
-        expect(requestsWithMethod(early.hostPort, "data.v1.changes")).toHaveLength(2);
-      });
+          await vi.advanceTimersByTimeAsync(dueMs - 1);
+          expect(requestsWithMethod(early.hostPort, "data.v1.changes")).toHaveLength(1);
+          await vi.advanceTimersByTimeAsync(1);
+          expect(requestsWithMethod(early.hostPort, "data.v1.changes")).toHaveLength(2);
+        },
+      );
 
       it("checks every 30 s while idle, and every 3 s for two minutes after a change", async () => {
         client.data.collection("cards").watch(() => undefined);
@@ -1529,6 +1542,34 @@ describe("omnigent SDK runtime", () => {
           });
         });
         expect(requestsWithMethod(hostPort, "data.v1.changes")).toHaveLength(beforeFast + 3);
+        progress.dispose();
+      });
+
+      it("returns checks to the idle cadence once an action watch is refused for good", async () => {
+        client.data.collection("cards").watch(() => undefined);
+        await answerChangeCheck(hostPort);
+        await answerListReads(hostPort);
+        const actionSnapshots: OmnigentWatchSnapshot<unknown>[] = [];
+        const progress = client.agent.watch((snapshot) => actionSnapshots.push(snapshot), {
+          actionIds: ["not-an-action"],
+        });
+        respond(hostPort, {
+          id: requestIdOf(hostPort, "agent.v1.progress"),
+          ok: false,
+          error: { code: "INVALID_ARGUMENT", message: "bad action id" },
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(actionSnapshots.at(-1)?.status).toBe("stale");
+        const before = requestsWithMethod(hostPort, "data.v1.changes").length;
+
+        // Only the idle cadence applies: a minute of 3 s ticks sees the checks at 30 s and 60 s only.
+        await tick(20, 3_000, () => {
+          answerLatest(hostPort, "data.v1.changes", {
+            ok: true,
+            result: { ...RESYNC_ANSWER, resync: false, changed: [] },
+          });
+        });
+        expect(requestsWithMethod(hostPort, "data.v1.changes")).toHaveLength(before + 2);
         progress.dispose();
       });
 
