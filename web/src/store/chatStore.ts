@@ -8041,11 +8041,10 @@ if (typeof window !== "undefined") {
  * `ensureBoundSession` doesn't see a dead binding and rebind redundantly
  * during a transient gap) and cleared only when this loop exits.
  *
- * On a re-connect — but not the first connect, whose snapshot `bindStream`
- * already hydrates — the loop drops the stale in-flight bubble and
- * reconciles the committed snapshot concurrently with the live pump, so
- * the server's replay rebuilds the streaming turn without duplication and
- * a gap-completed turn isn't lost.
+ * On a reconnect or after a stale bind snapshot, the loop drops the stale
+ * in-flight bubble and reconciles the committed snapshot alongside the live
+ * pump, so replay rebuilds the streaming turn without duplication and a
+ * gap-completed turn isn't lost.
  */
 export async function startStreamPump(
   id: string,
@@ -8058,7 +8057,7 @@ export async function startStreamPump(
   let failedOpens = 0;
   let statusReconcileInFlight = false;
   // Ordinary failed opens still use bindStream's initial snapshot; successful
-  // connections and host readdresses need reconnect reconciliation.
+  // connections and stale bind snapshots need reconnect reconciliation.
   let hasConnected = false;
   // The open currently live, so routing changes and missed events can recycle it.
   let liveAttempt: AbortController | null = null;
@@ -8136,16 +8135,16 @@ export async function startStreamPump(
   let nonSseAnswersSince: number | null = null;
   let previousStreamEpoch: string | null = null;
   const nativePreviewBaselines = new Map<string, string>();
-  // A host can be learned while an open is pending or backing off; the bind
-  // snapshot may predate that gap even without a successful open.
-  let hostReaddressed = false;
+  // Host changes and timed-out or aborted opens can leave the bind snapshot
+  // behind, even before a successful open.
+  let bindSnapshotStale = false;
   // The host the latest open was addressed to.
   let openedHost = getSessionHost(id);
   const unsubscribeHost = isDatabricksWorkspace()
     ? subscribeSessionHostChanges(() => {
         const host = getSessionHost(id);
         if (host !== null && host !== openedHost) {
-          hostReaddressed = true;
+          bindSnapshotStale = true;
           liveAttempt?.abort();
         }
       })
@@ -8197,6 +8196,13 @@ export async function startStreamPump(
       try {
         const idle = presenceIdle.idleNow();
         let streamRes: Response;
+        // An open the network never answers would otherwise park a visible tab
+        // here, since the wake fast-path runs only on visibility/online events.
+        let openTimedOut = false;
+        const openTimer = setTimeout(() => {
+          openTimedOut = true;
+          attempt.abort();
+        }, SSE_STALL_TIMEOUT_MS);
         try {
           streamRes = await openSessionStream(id, attempt.signal, { idle });
         } catch (err) {
@@ -8204,10 +8210,19 @@ export async function startStreamPump(
             if (controller.signal.aborted || isConversationDisposed(id)) break;
             // Only the attempt was aborted; reopen with current presence
             // and host routing without discarding the stream binding.
-            continue;
+            if (!openTimedOut) {
+              bindSnapshotStale = true;
+              continue;
+            }
           }
           if (isConversationDisposed(id)) break;
-          console.warn(`Session ${id}: stream connect failed, will retry`, err);
+          if (openTimedOut) bindSnapshotStale = true;
+          console.warn(
+            openTimedOut
+              ? `Session ${id}: stream open got no response in ${SSE_STALL_TIMEOUT_MS} ms, will retry`
+              : `Session ${id}: stream connect failed, will retry`,
+            err,
+          );
           failedOpens += 1;
           // Offline failures are the network, not the sign-in, so only probe while online.
           if (navigator.onLine && (await streamSignInExpired(id, failedOpens, controller.signal))) {
@@ -8216,6 +8231,8 @@ export async function startStreamPump(
             break;
           }
           continue;
+        } finally {
+          clearTimeout(openTimer);
         }
 
         if (controller.signal.aborted || isConversationDisposed(id)) break;
@@ -8285,13 +8302,13 @@ export async function startStreamPump(
           continue;
         }
 
-        const reconnecting = hasConnected || hostReaddressed;
+        const reconnecting = hasConnected || bindSnapshotStale;
         const streamEpoch = streamRes.headers.get("x-omnigent-stream-epoch");
         if (!hasConnected) clearSseLog(id);
         hasConnected = true;
         streamOpened = true;
         noteSessionStreamOpen(id, reconnecting);
-        hostReaddressed = false;
+        bindSnapshotStale = false;
         failedOpens = 0;
         consecutive404s = 0;
         nonSseAnswersSince = null;
