@@ -2662,6 +2662,21 @@ def _relay_hook_command(bridge_dir: Path, path: str, python_command: str) -> str
     )
 
 
+_WORKTREE_MOVE_TOOL_MATCHER = "EnterWorktree|ExitWorktree"
+_WORKTREE_MOVE_REFUSAL_REASON = "Worktree moves aren't available in sandboxed sessions yet."
+# Denies on stdout and with exit 2, so a JSON the host cannot parse still blocks the move.
+_WORKTREE_MOVE_REFUSAL_COMMAND = (
+    "printf '%s' "
+    + shlex.quote(
+        '{"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", '
+        f'"permissionDecisionReason": "{_WORKTREE_MOVE_REFUSAL_REASON}"}}}}'
+    )
+    + "; printf '%s' "
+    + shlex.quote(_WORKTREE_MOVE_REFUSAL_REASON)
+    + " >&2; exit 2"
+)
+
+
 def build_hook_settings(
     bridge_dir: Path,
     *,
@@ -3009,6 +3024,17 @@ def build_hook_settings(
         }
         hooks.setdefault("PreToolUse", []).append(
             {"matcher": CLAUDE_SUBAGENT_TOOL_MATCHER, "hooks": [router_hook]}
+        )
+    if sandboxed_transcript_root(bridge_dir) is not None:
+        # A worktree move relocates the transcript outside the sandbox's pinned folder,
+        # so a sandboxed session refuses it before the tool runs.
+        hooks.setdefault("PreToolUse", []).append(
+            {
+                "matcher": _WORKTREE_MOVE_TOOL_MATCHER,
+                # Claude Code 2.1.325 honors this; a hook that fails to run then still blocks.
+                "onFailure": "block",
+                "hooks": [{"type": "command", "command": _WORKTREE_MOVE_REFUSAL_COMMAND}],
+            }
         )
     settings: _JsonObject = {"hooks": hooks}
     if launch_model:

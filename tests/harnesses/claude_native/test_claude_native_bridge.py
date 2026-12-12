@@ -19466,6 +19466,45 @@ def _forget_transcript_roots(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(claude_native_bridge, name, {})
 
 
+def _worktree_move_hook_entries(settings: dict[str, Any]) -> list[dict[str, Any]]:
+    return [
+        entry
+        for entry in settings["hooks"].get("PreToolUse", [])
+        if entry.get("matcher") == "EnterWorktree|ExitWorktree"
+    ]
+
+
+def test_sandboxed_bridge_refuses_worktree_moves_before_the_tool_runs(tmp_path: Path) -> None:
+    # A worktree move would strand forwarding, so a sandboxed session is denied before it moves.
+    bridge_dir, _root, _outside = _sandboxed_bridge(tmp_path)
+
+    entries = _worktree_move_hook_entries(claude_native_bridge.build_hook_settings(bridge_dir))
+
+    assert len(entries) == 1
+    assert entries[0]["onFailure"] == "block"
+    result = subprocess.run(
+        ["sh", "-c", entries[0]["hooks"][0]["command"]],
+        capture_output=True,
+        text=True,
+    )
+    # Exit 2 blocks the tool even if the JSON decision were not read.
+    assert result.returncode == 2
+    assert "Worktree moves aren't available in sandboxed sessions yet." in result.stderr
+    decision = json.loads(result.stdout)["hookSpecificOutput"]
+    assert decision["hookEventName"] == "PreToolUse"
+    assert decision["permissionDecision"] == "deny"
+    assert (
+        "Worktree moves aren't available in sandboxed sessions yet."
+        in (decision["permissionDecisionReason"])
+    )
+
+
+def test_unsandboxed_bridge_worktree_moves_are_unchanged(tmp_path: Path) -> None:
+    bridge_dir, _root, _outside = _sandboxed_bridge(tmp_path, sandboxed=False)
+
+    assert _worktree_move_hook_entries(claude_native_bridge.build_hook_settings(bridge_dir)) == []
+
+
 def test_sandboxed_bridge_refuses_a_reported_transcript_outside_its_root(tmp_path: Path) -> None:
     bridge_dir, root, outside = _sandboxed_bridge(tmp_path)
 
