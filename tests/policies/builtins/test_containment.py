@@ -42,6 +42,11 @@ _OTHER_SESSION = "9a8b7c6d5e4f40302010a0b0c0d0e0f0"
         ("sys_reminder_set", {"message": "later"}, "allow_scheduled_task_changes"),
         ("sys_timer_set", {"seconds": 60, "repeat": True}, "allow_scheduled_task_changes"),
         ("mcp__omnigent__sys_timer_set", {"seconds": 60}, "allow_scheduled_task_changes"),
+        (
+            "sys_trigger_subscription_update",
+            {"muted_events": ["session.completed"]},
+            "allow_scheduled_task_changes",
+        ),
         ("sys_add_policy", {"name": "p"}, "allow_policy_changes"),
         ("memory_write", {"path": "/user/x"}, "allow_memory_writes"),
         ("mcp__omnigent__memory_delete", {"path": "/user/x"}, "allow_memory_writes"),

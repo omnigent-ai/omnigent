@@ -3,7 +3,8 @@
 :func:`contain_session` denies five groups of system tools through which one
 prompt could outlive its run or reach the rest of its owner's account:
 
-- creating, changing or deleting scheduled tasks, and setting reminders or timers;
+- creating, changing or deleting scheduled tasks, setting reminders or timers, and
+  changing a trigger's subscriptions;
 - adding a policy to the session;
 - writing or deleting long-term memory;
 - messaging a session this one did not create;
@@ -55,6 +56,8 @@ _SCHEDULED_TASK_TOOLS = frozenset(
         "sys_reminder_set",
         # A timer is a scheduled task that wakes the session later, once or repeatedly.
         "sys_timer_set",
+        # Changes which events keep triggering the automation that continues the session.
+        "sys_trigger_subscription_update",
     }
 )
 _POLICY_TOOLS = frozenset({"sys_add_policy"})
