@@ -987,14 +987,16 @@ archived; unarchive it first.
 Targets saved before retention ran are covered twice: a backfill pages the
 whole task table in bounded batches before this process's first sweep,
 marking every continue target it finds, and a continue task's first firing
-marks the session it adopts. Residuals, accepted: an older replica's
-continue save made after a newer replica's backfill is not marked, and a
-continue save made while the flag was briefly off is missed if the flag
-returns on before that replica's next poll re-runs the backfill. In both the
-target is protected again from its next firing, but it can be archived before
-then. Enable the flag only after every replica is upgraded, and leave it on;
-to re-enable it after turning it off, restart the replicas or leave it off
-for at least one poll interval so the backfill re-runs.
+marks the session it adopts. Residuals, accepted: a continue save is not marked when the replica
+handling it does not run retention (an older version, or a zero
+`automation_idle_archive_seconds`) after another replica's backfill, or when
+the flag was briefly off and returned on before that replica's next poll
+re-ran the backfill. If such a target goes idle and is archived before the
+task fires, the firing reports the session as archived and the task keeps
+failing until someone unarchives the session. Enable the flag only after every
+replica is upgraded with the same positive window, and leave it on; to
+re-enable it after turning it off, restart the replicas or leave it off for
+at least one poll interval so the backfill re-runs.
 
 ## Turning automations off for some callers
 
