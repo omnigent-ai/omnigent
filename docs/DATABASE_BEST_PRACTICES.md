@@ -475,11 +475,12 @@ column added to an existing table may need a default for existing rows and
 older code; the migration says so. An application enum default does not justify
 `server_default="0"`.
 
-**Required:** Store instants as integer epoch values, as the models'
-`created_at` and `updated_at` columns do, or as `TIMESTAMP`; not as `DATETIME`.
-MySQL `TIMESTAMP` ends in January 2038, so an instant that can fall later (an
-expiry, a scheduled time) uses an integer epoch. Never store or default
-`0000-00-00 00:00:00`, in a column default or in a migration's data.
+**Required:** Store instants as integer epoch values with a stated unit (seconds
+or milliseconds, in the column name or its comment), or as `TIMESTAMP`; not as
+`DATETIME`. MySQL `TIMESTAMP` and a 32-bit `Integer` of epoch seconds both end
+in January 2038, so an instant that can fall later (an expiry, a scheduled time)
+uses a `BigInteger` epoch. Never store or default `0000-00-00 00:00:00`, in a
+column default or in a migration's data.
 
 **Optional:** A last-updated column, set by application code. Its absence is
 never a finding.
