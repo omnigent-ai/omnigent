@@ -6,6 +6,7 @@ import contextlib
 import json
 import os
 import sqlite3
+import tracemalloc
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -2871,6 +2872,47 @@ def test_load_codex_session_skips_a_corrupt_line_before_real_history(tmp_path: P
     imported = load_codex_session(session_id, codex_home=tmp_path)
 
     assert imported.title == "real prompt"
+
+
+def test_load_codex_session_does_not_hold_ignored_records(tmp_path: Path) -> None:
+    """Records the import ignores are read past, so peak memory does not grow with them."""
+    session_id = "019e96aa-0be2-7343-8d3b-6f914d60936b"
+    rollout = tmp_path / "sessions" / "2026" / "07" / "15" / f"rollout-x-{session_id}.jsonl"
+    rollout.parent.mkdir(parents=True)
+    ignored = json.dumps(
+        {"type": "event_msg", "payload": {"type": "token_count", "info": "x" * 2000}}
+    )
+    with rollout.open("w", encoding="utf-8") as handle:
+        handle.write(
+            json.dumps({"type": "session_meta", "payload": {"id": session_id, "cwd": "/repo"}})
+            + "\n"
+        )
+        handle.write(
+            json.dumps(
+                {
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": "prompt"}],
+                    },
+                }
+            )
+            + "\n"
+        )
+        # About 8 MiB of records the import ignores.
+        handle.writelines(ignored + "\n" for _ in range(4000))
+
+    tracemalloc.start()
+    try:
+        imported = load_codex_session(session_id, codex_home=tmp_path)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert imported.title == "prompt"
+    # Holding every raw line would peak near the file size, which is several MiB here.
+    assert peak < 2 * 1024 * 1024
 
 
 def test_list_recent_codex_sessions_includes_archived_and_deduplicates(

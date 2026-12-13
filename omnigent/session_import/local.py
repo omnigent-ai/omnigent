@@ -10,7 +10,7 @@ import logging
 import os
 import re
 import tempfile
-from collections.abc import AsyncIterator, Coroutine, Iterable, Mapping, Sequence
+from collections.abc import AsyncIterator, Coroutine, Iterable, Iterator, Mapping, Sequence
 from hashlib import sha256
 from itertools import chain
 from pathlib import Path
@@ -1283,15 +1283,15 @@ def _raise_if_unreadable_transcript(path: Path) -> None:
         raise error
 
 
-def _first_codex_record(lines: Iterable[str]) -> dict[str, object] | None:
-    """The first line that decodes to a JSON object; blank and corrupt lines are skipped."""
+def _first_codex_record(lines: Iterable[str]) -> tuple[str, dict[str, object]] | None:
+    """The first line that decodes to a JSON object, with its record; others are skipped."""
     for line in lines:
         try:
             record = json.loads(line)
         except json.JSONDecodeError:
             continue
         if isinstance(record, dict):
-            return record
+            return line, record
     return None
 
 
@@ -1304,12 +1304,12 @@ def _codex_rollout_meta(path: Path) -> dict[str, object] | None:
     """
     try:
         with path.open(encoding="utf-8", errors="replace") as handle:
-            record = _first_codex_record(handle)
+            found = _first_codex_record(handle)
     except OSError:
         return None
-    if record is None or record.get("type") != "session_meta":
+    if found is None or found[1].get("type") != "session_meta":
         return None
-    payload = record.get("payload")
+    payload = found[1].get("payload")
     return payload if isinstance(payload, dict) else None
 
 
@@ -1347,16 +1347,15 @@ def _find_codex_rollout_by_rollout_id(homes: Sequence[Path], rollout_id: str) ->
 
 def _codex_inherited_lines(
     homes: Sequence[Path], meta: dict[str, object], *, seen: set[str]
-) -> list[str]:
+) -> Iterator[str]:
     """The rollout lines a forked or reverted rollout inherits, oldest first.
 
-    such a rollout can hold only
-    ``session_meta`` plus its new turns; the rest is the base rollout's records
-    before ``history_base.end_ordinal_exclusive``. ``history_base.thread_id``
-    names the base *rollout*: the id a rollout filename ends with. Bases are
-    looked up in ``homes`` in order, the fork's own home first; ``seen`` (rollout
-    ids) stops cycles, and each cutoff is capped by its descendant's. Lines are
-    kept (not records) because the 2 MiB trim measures them.
+    A forked or reverted rollout holds only its ``session_meta`` plus its new turns;
+    the rest is the base rollout's records before ``history_base.end_ordinal_exclusive``.
+    ``history_base.thread_id`` names the base *rollout*: the id a rollout filename ends
+    with. Bases are looked up in ``homes`` in order, the fork's own home first; ``seen``
+    (rollout ids) stops cycles, and each cutoff is capped by its descendant's. Yields
+    raw lines, so a long inherited history is never held whole.
     """
     # (base rollout, cutoff, ordinal of its first record), nearest base first.
     lineage: list[tuple[Path, int, int]] = []
@@ -1371,7 +1370,6 @@ def _codex_inherited_lines(
         # A fork numbers its own records from its cutoff, which a legacy line position omits.
         first_ordinal = base[1] if base is not None else 0
         lineage.append((path, min(end, lineage[-1][1]) if lineage else end, first_ordinal))
-    lines: list[str] = []
     for path, end, first_ordinal in reversed(lineage):
         position = first_ordinal
         with path.open(encoding="utf-8", errors="replace") as handle:
@@ -1385,9 +1383,8 @@ def _codex_inherited_lines(
                 # Paginated rollouts append records in ordinal order.
                 if _codex_record_ordinal(record, position) >= end:
                     break
-                lines.append(line)
+                yield line
                 position += 1
-    return lines
 
 
 def _codex_items_from_lines(
@@ -1533,21 +1530,22 @@ def load_codex_session(
     archived = _codex_thread_archived(home, thread_row, rollout_path)
 
     with rollout_path.open(encoding="utf-8", errors="replace") as handle:
-        own_lines = list(handle)
-    # A blank or corrupt leading line must not hide the metadata that names the base.
-    first = _first_codex_record(own_lines)
-    meta: dict[str, object] = {}
-    if first is not None and first.get("type") == "session_meta":
-        payload = first.get("payload")
-        meta = payload if isinstance(payload, dict) else {}
-    own_ids = _codex_rollout_ids(rollout_path)
-    own_rollout_id = own_ids[1] if own_ids is not None else thread_id
-    inherited_lines = _codex_inherited_lines(
-        _unique_paths((home, *homes)), meta, seen={own_rollout_id}
-    )
-    items, workspace = _codex_items_from_lines(
-        chain(inherited_lines, own_lines), trim_at_compaction=False
-    )
+        # A blank or corrupt leading line must not hide the metadata that names the base;
+        # the lines before the metadata are not kept, since they hold no history.
+        head = _first_codex_record(handle)
+        meta: dict[str, object] = {}
+        if head is not None and head[1].get("type") == "session_meta":
+            payload = head[1].get("payload")
+            meta = payload if isinstance(payload, dict) else {}
+        own_ids = _codex_rollout_ids(rollout_path)
+        own_rollout_id = own_ids[1] if own_ids is not None else thread_id
+        inherited_lines = _codex_inherited_lines(
+            _unique_paths((home, *homes)), meta, seen={own_rollout_id}
+        )
+        own_lines = chain([head[0]] if head is not None else [], handle)
+        items, workspace = _codex_items_from_lines(
+            chain(inherited_lines, own_lines), trim_at_compaction=False
+        )
     capped = _items_within_import_cap(items)
     if not _codex_has_visible_history(capped):
         _raise_if_unreadable_transcript(rollout_path)
