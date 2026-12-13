@@ -146,7 +146,8 @@ class FakeDatabricksFiles:
         for substring, arrived, resume in self._gates:
             if substring in path:
                 arrived.set()
-                resume.wait(10)
+                if not resume.wait(10):
+                    raise TimeoutError(f"a test gate held {path} for over 10 s")
 
     # ── test-side inspection and fault injection ─────────────
 
@@ -309,8 +310,12 @@ class _InProcessLease:
         self._locks = locks
         self._taken: list[tuple[str, bool]] = []
 
-    def acquire(self, requests: Sequence[tuple[str, bool]], *, timeout_s: float) -> bool:
-        # A zero timeout tries without waiting, as pg_try does.
+    def acquire(
+        self, requests: Sequence[tuple[str, bool]], *, timeout_s: float, nested: bool = False
+    ) -> bool:
+        # A zero timeout tries without waiting, as pg_try does. There is no
+        # transaction to abort in-process, so a failed nested take changes
+        # nothing the savepoint protects on Postgres.
         deadline = time.monotonic() + (0 if timeout_s <= 0 else timeout_s)
         gained: list[tuple[str, bool]] = []
         for key, exclusive in requests:
@@ -502,18 +507,24 @@ class SpaceStoreCase:
             return str(self.root / "spaces" / space_id / "files" / relative)
         return f"{VOLUME_ROOT}/spaces/{space_id}/files/{relative}"
 
-    def drain_to_completion(self) -> None:
-        """Run the backend's deferred cleanup, if it has one, until it is done."""
+    def drain_to_completion(self, *, attempts: int = 10_000) -> None:
+        """Run the backend's deferred cleanup, if it has one, until it is done.
+
+        A stalled cleanup fails with what it left pending rather than hanging.
+        """
         if self.kind == "volume":
             store = self.store
-            while True:
+            for _ in range(attempts):
                 store._drain_step()
                 tree = self.fake.tree() if self.fake is not None else {}
-                pending = any(
-                    "/.trash/" in path and not entry.is_directory for path, entry in tree.items()
-                )
+                pending = [path for path, entry in tree.items() if "/.trash/" in path]
                 if not pending:
                     break
+            else:
+                raise AssertionError(
+                    f"the deferred cleanup stalled, leaving {len(pending)} "
+                    f"pending entries, first: {pending[:3]}"
+                )
         else:
             from omnigent.stores.space_store.local import LocalSpaceStore
 

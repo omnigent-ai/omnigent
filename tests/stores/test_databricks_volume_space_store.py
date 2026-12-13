@@ -58,6 +58,25 @@ def _holder(
 # ── Construction ───────────────────────────────────────────
 
 
+def _real_lock_stores(db_uri: str, *, count: int = 1, maintain: bool = True):  # type: ignore[no-untyped-def]
+    """Stores over real advisory locks, one Files API fake shared; the
+    caller disposes the returned engine. Skips without Postgres."""
+    from tests.stores.fake_databricks_files import FakeDatabricksFiles, FakeWorkspaceClient
+
+    engine = _postgres_engine(db_uri)
+    files = FakeDatabricksFiles()
+    stores = [
+        volume_module.DatabricksVolumeSpaceStore(
+            VOLUME_URI,
+            engine=engine,
+            workspace_client=FakeWorkspaceClient(files),
+            maintain=maintain,
+        )
+        for _ in range(count)
+    ]
+    return (stores, files, engine) if count > 1 else (stores[0], files, engine)
+
+
 def test_construction_touches_no_storage() -> None:
     from sqlalchemy import create_engine
 
@@ -132,42 +151,45 @@ def test_a_logger_failure_that_left_no_file_is_retried() -> None:
 
 
 def test_a_file_and_a_directory_cannot_be_created_at_one_path_together(
-    monkeypatch: pytest.MonkeyPatch,
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # Both kinds of creation take the target's key exclusively, so a file
     # and a directory at one logical path serialize: whichever commits first
     # decides the path's kind, and the other is refused — never both.
     monkeypatch.setattr(volume_module, "_LOCK_WAIT_S", 0.2)
-    store, files, _ = make_volume_space_store(maintain=False)
-    space = store.create(ALICE, "Board")
-    handle = store.space_files(space.id)
-    handle.mkdirs("docs")
-    arrived, resume = threading.Event(), threading.Event()
-    real_upload = files.upload
-    target_path = f"{VOLUME_ROOT}/spaces/{space.id}/files/docs/item"
+    store, files, engine = _real_lock_stores(db_uri, maintain=False)
+    try:
+        space = store.create(ALICE, "Board")
+        handle = store.space_files(space.id)
+        handle.mkdirs("docs")
+        arrived, resume = threading.Event(), threading.Event()
+        real_upload = files.upload
+        target_path = f"{VOLUME_ROOT}/spaces/{space.id}/files/docs/item"
 
-    def gated_upload(file_path: str, contents: object, *, overwrite: bool = False) -> None:
-        if file_path == target_path:
-            arrived.set()  # The existence checks passed; the upload is held.
-            resume.wait(10)
-        real_upload(file_path, contents, overwrite=overwrite)
+        def gated_upload(file_path: str, contents: object, *, overwrite: bool = False) -> None:
+            if file_path == target_path:
+                arrived.set()  # The existence checks passed; the upload is held.
+                resume.wait(10)
+            real_upload(file_path, contents, overwrite=overwrite)
 
-    files.upload = gated_upload
+        files.upload = gated_upload
 
-    def creator() -> None:
-        handle.create_json("docs/item", {"kind": "file"})
+        def creator() -> None:
+            handle.create_json("docs/item", {"kind": "file"})
 
-    thread = threading.Thread(target=creator)
-    thread.start()
-    assert arrived.wait(10)
-    with pytest.raises(Conflict, match="busy"):
-        handle.mkdirs("docs/item")
-    resume.set()
-    thread.join(10)
-    files.upload = real_upload
-    assert handle.list_paths("docs") == ["item"]
-    with pytest.raises(InvalidInput, match="in the way"):
-        handle.mkdirs("docs/item")
+        thread = threading.Thread(target=creator)
+        thread.start()
+        assert arrived.wait(10)
+        with pytest.raises(Conflict, match="busy"):
+            handle.mkdirs("docs/item")
+        resume.set()
+        thread.join(10)
+        files.upload = real_upload
+        assert handle.list_paths("docs") == ["item"]
+        with pytest.raises(InvalidInput, match="in the way"):
+            handle.mkdirs("docs/item")
+    finally:
+        engine.dispose()
 
 
 def test_a_directory_in_the_way_matches_the_local_store() -> None:
@@ -408,40 +430,38 @@ def test_a_step_never_materializes_a_wide_directory(
     ]
 
 
-def test_drain_notes_are_held_one_instance_at_a_time() -> None:
+def test_drain_notes_are_held_one_instance_at_a_time(db_uri: str) -> None:
     # Replicas share the volume; a note one holds is skipped, not raced.
-    store, files, locks = make_volume_space_store(maintain=False)
-    from omnigent.stores.space_store.databricks_volume import DatabricksVolumeSpaceStore
+    (store, other), _files, engine = _real_lock_stores(db_uri, count=2, maintain=False)
+    try:
+        space_id = _space_with_files(store, 2)
+        assert store.delete(space_id) is True
+        notes = [name for name, _, _ in store._list_directory(store._join(".trash"))]
 
-    other = DatabricksVolumeSpaceStore(
-        VOLUME_URI, lock_coordinator=locks, workspace_client=FakeWorkspaceClient(files)
-    )
-    space_id = _space_with_files(store, 2)
-    assert store.delete(space_id) is True
-    notes = [name for name, _, _ in store._list_directory(store._join(".trash"))]
+        held = threading.Event()
+        release = threading.Event()
 
-    held = threading.Event()
-    release = threading.Event()
+        def holder() -> None:
+            with other._name_lock(
+                ".trash", f"note/{notes[0]}", query_name="drain_trash_note", timeout_s=0
+            ) as got:
+                assert got
+                held.set()
+                release.wait(10)
 
-    def holder() -> None:
-        with other._name_lock(
-            ".trash", f"note/{notes[0]}", query_name="drain_trash_note", timeout_s=0
-        ) as got:
-            assert got
-            held.set()
-            release.wait(10)
-
-    thread = threading.Thread(target=holder)
-    thread.start()
-    assert held.wait(10)
-    # The other store's step leaves the held note's files entirely alone.
-    left = list(store._list_directory(store._join(".trash")))
-    other._drain_step()
-    assert sorted(name for name, _, _ in store._list_directory(store._join(".trash"))) == sorted(
-        name for name, _, _ in left
-    )
-    release.set()
-    thread.join(10)
+        thread = threading.Thread(target=holder)
+        thread.start()
+        assert held.wait(10)
+        # The other store's step leaves the held note's files entirely alone.
+        left = list(store._list_directory(store._join(".trash")))
+        other._drain_step()
+        assert sorted(
+            name for name, _, _ in store._list_directory(store._join(".trash"))
+        ) == sorted(name for name, _, _ in left)
+        release.set()
+        thread.join(10)
+    finally:
+        engine.dispose()
 
 
 def test_incomplete_notes_do_not_starve_a_later_small_one() -> None:
@@ -566,62 +586,70 @@ def test_nested_holds_take_one_session_per_thread(
 
 
 def test_a_writer_locked_out_of_a_deleting_directory_answers_busy(
+    db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # Writers and deletions take the directory's key and answer busy when
     # another deletion holds it; reads hold no locks, so they answer from the
     # tree while the deletion is in flight.
     monkeypatch.setattr(volume_module, "_LOCK_WAIT_S", 0.2)
-    store, _, _ = make_volume_space_store(maintain=False)
-    handle = store.space_files(store.create(ALICE, "Board").id)
-    handle.mkdirs("data")
-    handle.create_json("data/x.json", {"n": 1})
-    release, thread = _holder(store, handle._scope, ("data",))
+    store, _, engine = _real_lock_stores(db_uri, maintain=False)
+    try:
+        handle = store.space_files(store.create(ALICE, "Board").id)
+        handle.mkdirs("data")
+        handle.create_json("data/x.json", {"n": 1})
+        release, thread = _holder(store, handle._scope, ("data",))
 
-    with pytest.raises(Conflict, match="busy"):
+        with pytest.raises(Conflict, match="busy"):
+            handle.create_json("data/y.json", {"n": 2})
+        with pytest.raises(Conflict, match="busy"):
+            handle.delete_tree("data")
+        assert handle.read_json("data/x.json") == {"n": 1}
+        assert handle.list_paths("data") == ["x.json"]
+        release.set()
+        thread.join(10)
         handle.create_json("data/y.json", {"n": 2})
-    with pytest.raises(Conflict, match="busy"):
-        handle.delete_tree("data")
-    assert handle.read_json("data/x.json") == {"n": 1}
-    assert handle.list_paths("data") == ["x.json"]
-    release.set()
-    thread.join(10)
-    handle.create_json("data/y.json", {"n": 2})
-    assert handle.read_json("data/y.json") == {"n": 2}
+        assert handle.read_json("data/y.json") == {"n": 2}
+    finally:
+        engine.dispose()
 
 
 def test_busy_deletions_answer_conflict_not_silence(
+    db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # A lock left untaken must fail the caller's answer, not report done work.
     monkeypatch.setattr(volume_module, "_LOCK_WAIT_S", 0.2)
-    store, _, _ = make_volume_space_store(maintain=False)
-    space_id = _space_with_files(store, 2)
-    handle = store.space_files(space_id)
-    # The scope root's key is what a space deletion takes.
-    release, thread = _holder(store, handle._scope, ())
-    with pytest.raises(Conflict, match="busy"):
-        store.delete(space_id)
-    assert store.get(space_id) is not None
-    release.set()
-    thread.join(10)
-    # A directory deletion takes that directory's key alone.
-    release, thread = _holder(store, handle._scope, ("data",))
-    with pytest.raises(Conflict, match="busy"):
-        handle.delete_tree("data")
-    release.set()
-    thread.join(10)
-    assert store.get(space_id) is not None
-    user = store.user_files(ALICE)
-    user.mkdirs("shelf")
-    user.create_json("shelf/pins.json", {"items": []})
-    release, thread = _holder(store, user._scope, ())
-    with pytest.raises(Conflict, match="busy"):
-        store.delete_user_files(ALICE)
-    release.set()
-    thread.join(10)
-    # Nothing was deleted while the lock was out.
-    assert user.read_json("shelf/pins.json") == {"items": []}
+    store, _, engine = _real_lock_stores(db_uri, maintain=False)
+    try:
+        space_id = _space_with_files(store, 2)
+        handle = store.space_files(space_id)
+        # The scope root's key is what a space deletion takes.
+        release, thread = _holder(store, handle._scope, ())
+        with pytest.raises(Conflict, match="busy"):
+            store.delete(space_id)
+        assert store.get(space_id) is not None
+        release.set()
+        thread.join(10)
+        # A directory deletion takes that directory's key alone.
+        release, thread = _holder(store, handle._scope, ("data",))
+        with pytest.raises(Conflict, match="busy"):
+            handle.delete_tree("data")
+        release.set()
+        thread.join(10)
+        assert store.get(space_id) is not None
+        user = store.user_files(ALICE)
+        user.mkdirs("shelf")
+        user.create_json("shelf/pins.json", {"items": []})
+        release, thread = _holder(store, user._scope, ())
+        with pytest.raises(Conflict, match="busy"):
+            store.delete_user_files(ALICE)
+        release.set()
+        thread.join(10)
+        # Nothing was deleted while the lock was out.
+        assert user.read_json("shelf/pins.json") == {"items": []}
+    finally:
+        engine.dispose()
 
 
 def test_delete_tree_holds_its_lock_session_for_its_commit_only() -> None:
@@ -742,6 +770,61 @@ def test_advisory_locks_exclude_and_release_on_a_real_postgres(db_uri: str) -> N
             thread.join(10)
         finally:
             lease.close()
+
+        # A timed-out nested acquisition keeps the outer critical section:
+        # the savepoint rolls the aborted statement back, so the session's
+        # earlier locks stay held and the session stays usable.
+        from omnigent.stores.space_store.databricks_volume import (
+            _LOCK_NS,
+            DatabricksVolumeSpaceStore,
+            _lock_material,
+        )
+        from tests.stores.fake_databricks_files import (
+            FakeDatabricksFiles,
+            FakeWorkspaceClient,
+        )
+
+        files = FakeDatabricksFiles()
+        store_a = DatabricksVolumeSpaceStore(
+            VOLUME_URI, engine=engine, workspace_client=FakeWorkspaceClient(files)
+        )
+        store_b = DatabricksVolumeSpaceStore(
+            VOLUME_URI, engine=engine, workspace_client=FakeWorkspaceClient(files)
+        )
+        key_a = _lock_material(store_a._root, _LOCK_NS, "test", "a")
+        key_b = _lock_material(store_a._root, _LOCK_NS, "test", "b")
+        held_b, release_b = threading.Event(), threading.Event()
+
+        def holder_b() -> None:
+            with store_b._hold([(key_b, True)], query_name="hold_b", timeout_s=10) as got:
+                assert got
+                held_b.set()
+                release_b.wait(10)
+
+        thread_b = threading.Thread(target=holder_b)
+        thread_b.start()
+        assert held_b.wait(10)
+
+        with store_a._hold([(key_a, True)], query_name="hold_a", timeout_s=10) as outer:
+            assert outer
+            with store_a._hold([(key_b, True)], query_name="try_b", timeout_s=0.2) as nested:
+                assert nested is False  # B holds it; the statement times out
+            # B cannot take A before A's scope ends: the savepoint kept the
+            # outer lock held through the aborted statement.
+            with store_b._hold([(key_a, True)], query_name="probe_a", timeout_s=0) as probe:
+                assert probe is False
+            # The cache answers for the still-held outer key, and a fresh
+            # acquisition in the same session works.
+            with store_a._hold([(key_a, True)], query_name="reenter_a", timeout_s=10) as again:
+                assert again is True
+            fresh_key = _lock_material(store_a._root, _LOCK_NS, "test", "c")
+            with store_a._hold([(fresh_key, True)], query_name="fresh_c", timeout_s=10) as fresh:
+                assert fresh is True
+        # With A's scope closed, B can take A.
+        with store_b._hold([(key_a, True)], query_name="take_a", timeout_s=10) as got:
+            assert got
+        release_b.set()
+        thread_b.join(10)
     finally:
         engine.dispose()
 
@@ -1067,50 +1150,47 @@ def test_a_failed_user_scope_delete_keeps_its_files_and_its_fence() -> None:
     assert not [path for path in files.tree() if "/.trash/" in path]
 
 
-def test_a_concurrent_drain_keeps_an_in_flight_space_deletes_note() -> None:
+def test_a_concurrent_drain_keeps_an_in_flight_space_deletes_note(db_uri: str) -> None:
     # A second instance drains between the note's creation and the metadata
     # removal: the delete holds the scope-root lock, so the drain's check
     # finds it busy and leaves the note pending — the committed delete still
     # cleans up, instead of losing its only note.
-    from omnigent.stores.space_store.databricks_volume import DatabricksVolumeSpaceStore
-    from tests.stores.fake_databricks_files import VOLUME_URI, FakeWorkspaceClient
+    (store, other), files, engine = _real_lock_stores(db_uri, count=2, maintain=False)
+    try:
+        space_id = _space_with_files(store, 2)
+        # Gate the metadata delete itself — after the note upload, before the
+        # commit — at the SDK boundary.
+        arrived, resume = threading.Event(), threading.Event()
+        metadata_path = store._join("spaces", space_id, "space.json")
+        real_delete = files.delete
 
-    store, files, locks = make_volume_space_store(maintain=False)
-    space_id = _space_with_files(store, 2)
-    other = DatabricksVolumeSpaceStore(
-        VOLUME_URI, lock_coordinator=locks, workspace_client=FakeWorkspaceClient(files)
-    )
-    # Gate the metadata delete itself — after the note upload, before the
-    # commit — at the SDK boundary.
-    arrived, resume = threading.Event(), threading.Event()
-    metadata_path = store._join("spaces", space_id, "space.json")
-    real_delete = files.delete
+        def gated_delete(file_path: str) -> None:
+            if file_path == metadata_path:
+                arrived.set()
+                resume.wait(10)
+            real_delete(file_path)
 
-    def gated_delete(file_path: str) -> None:
-        if file_path == metadata_path:
-            arrived.set()
-            resume.wait(10)
-        real_delete(file_path)
+        files.delete = gated_delete
+        outcome: dict[str, object] = {}
 
-    files.delete = gated_delete
-    outcome: dict[str, object] = {}
+        def deleter() -> None:
+            outcome["deleted"] = store.delete(space_id)
 
-    def deleter() -> None:
-        outcome["deleted"] = store.delete(space_id)
-
-    thread = threading.Thread(target=deleter)
-    thread.start()
-    assert arrived.wait(10)
-    assert other._drain_step() == 0  # the in-flight delete's note stays
-    assert [path for path in files.tree() if "/.trash/" in path]
-    resume.set()
-    thread.join(10)
-    files.delete = real_delete
-    assert outcome["deleted"] is True
-    while other._drain_step():
-        pass
-    assert not [path for path in files.tree() if f"/spaces/{space_id}/" in path]
-    assert not [path for path in files.tree() if "/.trash/" in path]
+        thread = threading.Thread(target=deleter)
+        thread.start()
+        assert arrived.wait(10)
+        assert other._drain_step() == 0  # the in-flight delete's note stays
+        assert [path for path in files.tree() if "/.trash/" in path]
+        resume.set()
+        thread.join(10)
+        files.delete = real_delete
+        assert outcome["deleted"] is True
+        while other._drain_step():
+            pass
+        assert not [path for path in files.tree() if f"/spaces/{space_id}/" in path]
+        assert not [path for path in files.tree() if "/.trash/" in path]
+    finally:
+        engine.dispose()
 
 
 def test_a_single_file_read_racing_a_space_delete_answers_nothing_stale() -> None:
@@ -1165,58 +1245,61 @@ def test_a_single_file_read_racing_a_space_delete_answers_nothing_stale() -> Non
     assert read[0][0] == "not_found"
 
 
-def test_a_descendant_delete_cannot_recreate_storage_after_the_space_is_gone() -> None:
+def test_a_descendant_delete_cannot_recreate_storage_after_the_space_is_gone(db_uri: str) -> None:
     # A child deletion holds the shared scope-root and ancestor locks with
     # its exclusive target, so a whole-space deletion waits for it: the
     # child's pointer cannot be published after that deletion's cleanup
     # already removed the scope's storage.
-    store, files, _ = make_volume_space_store(maintain=False)
-    space = store.create(ALICE, "Board")
-    handle = store.space_files(space.id)
-    handle.mkdirs("docs")
-    handle.create_json("docs/a.json", {"n": 1})
-    handle.create_json("keep.json", {"n": 2})
-    pointer_path = f"{VOLUME_ROOT}/spaces/{space.id}/.p/docs/.ptr"
-    paused, proceed = threading.Event(), threading.Event()
-    real_upload = files.upload
+    store, files, engine = _real_lock_stores(db_uri, maintain=False)
+    try:
+        space = store.create(ALICE, "Board")
+        handle = store.space_files(space.id)
+        handle.mkdirs("docs")
+        handle.create_json("docs/a.json", {"n": 1})
+        handle.create_json("keep.json", {"n": 2})
+        pointer_path = f"{VOLUME_ROOT}/spaces/{space.id}/.p/docs/.ptr"
+        paused, proceed = threading.Event(), threading.Event()
+        real_upload = files.upload
 
-    def gated_upload(file_path: str, contents: object, *, overwrite: bool = False) -> None:
-        if file_path == pointer_path:
-            paused.set()  # The intent is durable; the commit is not yet.
-            proceed.wait(10)
-        real_upload(file_path, contents, overwrite=overwrite)
+        def gated_upload(file_path: str, contents: object, *, overwrite: bool = False) -> None:
+            if file_path == pointer_path:
+                paused.set()  # The intent is durable; the commit is not yet.
+                proceed.wait(10)
+            real_upload(file_path, contents, overwrite=overwrite)
 
-    files.upload = gated_upload
+        files.upload = gated_upload
 
-    def child_deleter() -> None:
-        handle.delete_tree("docs")
+        def child_deleter() -> None:
+            handle.delete_tree("docs")
 
-    child_thread = threading.Thread(target=child_deleter)
-    child_thread.start()
-    assert paused.wait(10)
-    outcome: dict[str, object] = {}
+        child_thread = threading.Thread(target=child_deleter)
+        child_thread.start()
+        assert paused.wait(10)
+        outcome: dict[str, object] = {}
 
-    def space_deleter() -> None:
-        outcome["deleted"] = store.delete(space.id)
+        def space_deleter() -> None:
+            outcome["deleted"] = store.delete(space.id)
 
-    space_thread = threading.Thread(target=space_deleter)
-    space_thread.start()
-    space_thread.join(1.5)
-    # The whole-space delete waits: the child's shared scope-root hold
-    # excludes it, so nothing is removed while the child is uncommitted.
-    assert store.get(space.id) is not None
-    proceed.set()
-    child_thread.join(10)
-    space_thread.join(10)
-    files.upload = real_upload
-    assert outcome["deleted"] is True
-    guard = 0
-    while [p for p, e in files.tree().items() if "/.trash/" in p and not e.is_directory]:
-        store._drain_step()
-        guard += 1
-        assert guard < 100
-    # No physical storage for the space survives, pointer mirror included.
-    assert not [p for p, e in files.tree().items() if f"/spaces/{space.id}/" in p]
+        space_thread = threading.Thread(target=space_deleter)
+        space_thread.start()
+        space_thread.join(1.5)
+        # The whole-space delete waits: the child's shared scope-root hold
+        # excludes it, so nothing is removed while the child is uncommitted.
+        assert store.get(space.id) is not None
+        proceed.set()
+        child_thread.join(10)
+        space_thread.join(10)
+        files.upload = real_upload
+        assert outcome["deleted"] is True
+        guard = 0
+        while [p for p, e in files.tree().items() if "/.trash/" in p and not e.is_directory]:
+            store._drain_step()
+            guard += 1
+            assert guard < 100
+        # No physical storage for the space survives, pointer mirror included.
+        assert not [p for p, e in files.tree().items() if f"/spaces/{space.id}/" in p]
+    finally:
+        engine.dispose()
 
 
 def test_an_accepted_pointer_leaf_path_never_poisons_an_ancestor() -> None:

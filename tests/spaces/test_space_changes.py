@@ -490,8 +490,14 @@ def test_a_note_that_loses_every_slot_after_the_commit_does_not_fail_the_write(
 
     if spaces.layout.fake is not None:
         # The fault lands at the SDK: every change-note upload fails, after
-        # the record's own upload committed.
-        _fail_uploads(spaces, failure, "/.changes/")
+        # the record's own upload committed. A slot collision arrives as the
+        # SDK's own error, so the store's collision translation runs.
+        sdk_failure = failure
+        if isinstance(failure, Conflict):
+            from databricks.sdk.errors import AlreadyExists
+
+            sdk_failure = AlreadyExists("slot taken by another writer")
+        _fail_uploads(spaces, sdk_failure, "/.changes/")
         call(owner, app, "create", "catalog", id="c1", value={"title": "A"}, operation_id="o1")
     else:
 

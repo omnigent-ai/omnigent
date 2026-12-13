@@ -254,12 +254,21 @@ class _AdvisoryLease:
         self._session_cm = session_cm
         self._session = session
 
-    def acquire(self, requests: Sequence[tuple[str, bool]], *, timeout_s: float) -> bool:
+    def acquire(
+        self, requests: Sequence[tuple[str, bool]], *, timeout_s: float, nested: bool = False
+    ) -> bool:
         """Take each (key, exclusive) lock; whether all were held.
 
         A zero timeout tries without waiting: Postgres's ``lock_timeout=0``
         disables the timeout rather than skipping the wait, so that case uses
         the ``pg_try_`` variants and their Boolean results.
+
+        A waiting acquisition in a session that already holds locks runs
+        inside a savepoint. A timed-out statement aborts the whole
+        transaction, which would release the session's earlier
+        transaction-scoped locks at once; rolling back to the savepoint
+        keeps every lock taken before it held (ones taken after it are
+        released with it) and the session usable.
         """
         from sqlalchemy import text
 
@@ -288,13 +297,20 @@ class _AdvisoryLease:
             function = "pg_advisory_xact_lock" if exclusive else "pg_advisory_xact_lock_shared"
             columns.append(f"{function}(:key{index})")
             params[f"key{index}"] = AdvisoryLocks.lock_number(key)
+        if nested:
+            self._session.execute(text("SAVEPOINT omnigent_lock"))
         self._session.execute(
             text("SELECT set_config('lock_timeout', :ms, true)"),
             {"ms": str(int(timeout_s * 1000))},
         )
         try:
             self._session.execute(text("SELECT " + ", ".join(columns)), params)
+            if nested:
+                self._session.execute(text("RELEASE SAVEPOINT omnigent_lock"))
         except DBAPIError as error:
+            if nested:
+                with contextlib.suppress(DBAPIError):
+                    self._session.execute(text("ROLLBACK TO SAVEPOINT omnigent_lock"))
             if getattr(getattr(error, "orig", None), "sqlstate", None) == _LOCK_NOT_AVAILABLE:
                 return False
             raise
@@ -486,7 +502,7 @@ class DatabricksVolumeSpaceStore(SpaceStore):
             if lease is None:
                 lease = self._lock_source().open_lease(query_name)
                 state["lease"] = lease
-            got = lease.acquire(fresh, timeout_s=wait_s)
+            got = lease.acquire(fresh, timeout_s=wait_s, nested=bool(keys or sticky))
         except StoreError:
             self._release_covered(keys, covered)
             raise
@@ -1593,8 +1609,10 @@ class _VolumeSpaceFiles(SpaceFiles):
         # consult (module docstring). The download rides the wave against
         # the logical path; reuse it once resolution and liveness hold.
         logical = f"{self._store._join(self._scope)}/{'/'.join(parts)}"
+        # The covering pointers include the path's own slot, so a read sees
+        # a detached directory at its own logical path.
         snapshot, alive, optimistic, fast = self._probe_scope(
-            self._covering(parts, include_self=False),
+            self._covering(parts, include_self=True),
             liveness=self._alive_path(),
             optimistic=[
                 lambda: self._store._try_download(logical),
@@ -1604,6 +1622,7 @@ class _VolumeSpaceFiles(SpaceFiles):
         if not alive:
             raise NotFound("Space not found")
         reused = False
+        target = logical
         if fast:
             raw, is_directory = optimistic
             reused = True
@@ -1623,6 +1642,15 @@ class _VolumeSpaceFiles(SpaceFiles):
         if reused and raw is not None and not self._scope_alive_now(snapshot):
             raise NotFound("Space not found") from None
         if raw is None and is_directory:
+            # A directory at the path: a deleted one (its pointer advanced,
+            # the named generation not materialized) answers NotFound like
+            # its listing; a live or re-created one is corrupt data.
+            generation = snapshot.get("/".join(parts))
+            materialized = generation is not None and self._store._directory_exists(
+                f"{target}.g{generation}"
+            )
+            if generation is not None and not materialized:
+                raise NotFound("Space directory not found") from None
             raise CorruptData("Expected a space file, found a directory") from None
         if raw is None:
             raise NotFound("Space file not found") from None

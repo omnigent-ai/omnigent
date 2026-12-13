@@ -512,6 +512,22 @@ def test_delete_tree_removes_a_file_or_a_directory_at_once(
     files.mkdirs("data/cards/c1")
     files.create_json("data/cards/c1/00000001.json", {"n": 2})
     assert files.read_json("data/cards/c1/00000001.json") == {"n": 2}
+    # A deleted directory reads NotFound before any cleanup runs. The
+    # volume store also refuses an immediate file at its path until the
+    # drain frees the plain slot; the local store freed it at once.
+    files.mkdirs("data/swap")
+    files.create_json("data/swap/old.json", {"n": 1})
+    files.delete_tree("data/swap")
+    with pytest.raises(NotFound):
+        files.read_json("data/swap")
+    if case.fake is not None:
+        with pytest.raises(Conflict, match="already exists"):
+            files.create_json("data/swap", {"kind": "file"})
+    case.drain_to_completion()
+    # After the drain, the replacement file survives the cleanup.
+    files.create_json("data/swap", {"kind": "file"})
+    case.drain_to_completion()
+    assert files.read_json("data/swap") == {"kind": "file"}
     # A deleted directory leaves the path free for a file, and that file
     # then excludes a directory at the same logical path — whichever
     # physical representation either kind uses — so one logical path
