@@ -2376,6 +2376,11 @@ def create_runner_app(
         )
     app.state.session_resource_registry = resource_registry
 
+    def _session_turn_running(session_id: str) -> bool:
+        """Whether this runner is running the session's turn, including a terminal-typed one."""
+        assert resource_registry is not None
+        return session_id in _active_turns or resource_registry.session_turn_is_active(session_id)
+
     def _publish_terminal_activity(session_id: str, terminal_id: str) -> None:
         if process_manager is not None:
             process_manager.note_activity(session_id)
@@ -3381,9 +3386,7 @@ def create_runner_app(
         agent_id = cast(str, agent_id)
         initial_turn_epoch = _turn_bind_epoch.get(session_id)
         initial_native_activity = resource_registry.session_activity_epoch(session_id)
-        initially_active = session_id in _active_turns or resource_registry.session_turn_is_active(
-            session_id
-        )
+        initially_active = _session_turn_running(session_id)
 
         # Captured before init's first await: the legacy (no-envelope) context
         # load below probes the server's version over the network, so a reset
@@ -4210,6 +4213,8 @@ def create_runner_app(
                 "id": session_id,
                 "agent_id": agent_id,
                 "status": status,
+                # Explicit, so a server can tell a runner without the turn from an older one.
+                "turn_running": _session_turn_running(session_id),
                 "recovery_turn": recovery_turn,
                 "created_at": int(_session_start_cache[session_id]),
                 "title": None,
@@ -4388,7 +4393,7 @@ def create_runner_app(
                     "detail": (f"No session '{session_id}' on this runner."),
                 },
             )
-        has_turn = session_id in _active_turns or process_manager.has_active_turn(session_id)
+        has_turn = _session_turn_running(session_id) or process_manager.has_active_turn(session_id)
         status = "running" if has_turn else "idle"
         # A failed setup has no active turn; retain its failure in server status probes.
         if not has_turn and _native_pane_status.get(session_id) == "failed":

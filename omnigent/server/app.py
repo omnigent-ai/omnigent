@@ -6239,9 +6239,13 @@ def create_app(
         )
 
     def _runner_runs_no_turn(response: httpx.Response) -> bool:
-        """Whether a session-init reply says the runner has no turn running for it."""
+        """Whether a session-init reply says the runner has no turn running for it.
+
+        Only runners that report ``turn_running`` count; an older one's ``status``
+        misses a turn typed into the native terminal.
+        """
         try:
-            return response.json().get("status") == "idle"
+            return response.json().get("turn_running") is False
         except (ValueError, AttributeError):
             return False
 
@@ -6259,6 +6263,7 @@ def create_app(
         from omnigent.server.routes._sessions.common import (
             _next_status_intake,
             _session_last_applied_intake,
+            _session_last_running_intake,
             _session_sandbox_status_cache,
             _session_status_cache,
         )
@@ -6555,15 +6560,17 @@ def create_app(
                             return
                         response.raise_for_status()
                         # A fresh runner under the same id doesn't run the dead one's turn.
-                        # A status edge applied since it connected is newer work; keep it.
+                        # A status or turn edge applied since it connected is newer work.
                         if (
                             _runner_runs_no_turn(response)
                             and _session_status_cache.get(conv.id, conv.live_status) == "running"
                             and _session_last_applied_intake.get(conv.id, 0) <= connect_intake
+                            and _session_last_running_intake.get(conv.id, 0) <= connect_intake
                         ):
-                            await _fail_turn_lost_with_runner(
-                                conv.id, conversation_store, runner_id
-                            )
+                            async with store_slots:
+                                await _fail_turn_lost_with_runner(
+                                    conv.id, conversation_store, runner_id
+                                )
                     prefetch_session_routing_catalogs(conv.id, conv, client)
                     # Clear only a root's disconnect failure, after successful init.
                     # Children retain interruption evidence until continuation runs.

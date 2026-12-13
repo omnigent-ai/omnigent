@@ -658,6 +658,9 @@ _status_intake_sequence = count(1)
 
 _session_status_cache: WorkspaceScopedCache[str, str] = WorkspaceScopedCache()
 _session_last_applied_intake: WorkspaceScopedCache[str, int] = WorkspaceScopedCache()
+# Intake of the latest applied running or waiting edge, changed status or not, so a new
+# turn that starts on a stale cached running is still seen as newer.
+_session_last_running_intake: WorkspaceScopedCache[str, int] = WorkspaceScopedCache()
 _session_turn_end_notifications: WorkspaceScopedCache[str, tuple[int, deque[str]]] = (
     WorkspaceScopedCache()
 )

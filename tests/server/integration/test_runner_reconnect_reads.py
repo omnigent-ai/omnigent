@@ -62,21 +62,39 @@ def _roots(app: FastAPI, *, eager: bool = False) -> list[Conversation]:
 class _AnswerSessionInit(httpx.AsyncBaseTransport):
     """The runner process's session-init reply, naming whether it runs the session's turn."""
 
-    def __init__(self, inner: httpx.AsyncBaseTransport, status: str) -> None:
+    def __init__(
+        self,
+        inner: httpx.AsyncBaseTransport,
+        turn_running: bool | None,
+        new_turn_first: bool = False,
+    ) -> None:
         self._inner = inner
-        self._status = status
+        self._turn_running = turn_running
+        self._new_turn_first = new_turn_first
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         if request.method != "POST" or request.url.path != "/v1/sessions":
             return await self._inner.handle_async_request(request)
         body = json.loads(request.content)
-        reply = {"id": body["session_id"], "agent_id": body["agent_id"], "status": self._status}
+        if self._new_turn_first:
+            # A message's turn starts before this reply is read: its running edge arrives
+            # on the stale cached running, so the status itself doesn't change.
+            sessions._publish_status(body["session_id"], "running")
+        # An older runner sends only ``status``, which reads idle here either way.
+        reply = {"id": body["session_id"], "agent_id": body["agent_id"], "status": "idle"}
+        if self._turn_running is not None:
+            reply["turn_running"] = self._turn_running
         return httpx.Response(201, json={**reply, "recovery_turn": False, "created_at": 0})
 
 
 @asynccontextmanager
 async def _reconnect(
-    app: FastAPI, caplog: pytest.LogCaptureFixture, *, init_status: str | None = None
+    app: FastAPI,
+    caplog: pytest.LogCaptureFixture,
+    *,
+    fake_init: bool = False,
+    turn_running: bool | None = None,
+    new_turn_first: bool = False,
 ) -> AsyncIterator[httpx.AsyncClient]:
     caplog.set_level(logging.INFO, logger="omnigent.server.app")
     caplog.set_level(logging.INFO, logger="omnigent.server.runner_session_init")
@@ -86,8 +104,8 @@ async def _reconnect(
     )
     runner_app = create_runner_app(server_client=server_client)
     transport: httpx.AsyncBaseTransport = httpx.ASGITransport(app=runner_app)
-    if init_status is not None:
-        transport = _AnswerSessionInit(transport, init_status)
+    if fake_init:
+        transport = _AnswerSessionInit(transport, turn_running, new_turn_first)
     runner_client = httpx.AsyncClient(transport=transport, base_url="http://runner")
     app.state.runner_router._clients[_RUNNER] = runner_client
     communicator = None
@@ -310,23 +328,43 @@ def _running_root(app: FastAPI) -> Conversation:
     return root
 
 
-@pytest.mark.parametrize("runner_status", ["idle", "running"])
+@pytest.mark.parametrize(
+    "turn_running", [False, True, None], ids=["no_turn", "runs_turn", "older_runner"]
+)
 async def test_fresh_runner_under_the_same_id_settles_only_a_turn_it_does_not_run(
-    budget_app: FastAPI, caplog: pytest.LogCaptureFixture, runner_status: str
+    budget_app: FastAPI, caplog: pytest.LogCaptureFixture, turn_running: bool | None
 ) -> None:
     # The runner died mid-turn and one registers under its id: it runs the turn, or it doesn't.
     root = _running_root(budget_app)
     store = budget_app.state.runner_router._conversation_store
     [submitted] = store.list_pending_inputs(root.id)
-    async with _reconnect(budget_app, caplog, init_status=runner_status) as runner_client:
+    async with _reconnect(
+        budget_app, caplog, fake_init=True, turn_running=turn_running
+    ) as runner_client:
         assert budget_app.state.runner_session_initializer.is_initialized(root, runner_client)
-        if runner_status == "idle":
+        if turn_running is False:
             await poll_until_async(
                 lambda: store.get_conversation(root.id).live_status == "idle", timeout_s=10
             )
         else:
+            # A runner running the turn, or one too old to say, leaves it as it was.
             assert store.get_conversation(root.id).live_status == "running"
     # The submitted input is neither lost nor sent again.
     assert [(item.id, item.status) for item in store.list_pending_inputs(root.id)] == [
         (submitted.id, "incomplete")
     ]
+
+
+async def test_a_turn_started_after_the_reconnect_is_not_failed(
+    budget_app: FastAPI, caplog: pytest.LogCaptureFixture
+) -> None:
+    # The cache still says running from the dead turn; a new turn starts before init replies.
+    root = _running_root(budget_app)
+    store = budget_app.state.runner_router._conversation_store
+    sessions._session_status_cache[root.id] = "running"
+    async with _reconnect(
+        budget_app, caplog, fake_init=True, turn_running=False, new_turn_first=True
+    ) as runner_client:
+        assert budget_app.state.runner_session_initializer.is_initialized(root, runner_client)
+        assert sessions._session_status_cache.get(root.id) == "running"
+    assert store.get_conversation(root.id).live_status == "running"
