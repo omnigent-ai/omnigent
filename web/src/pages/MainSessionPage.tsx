@@ -34,7 +34,6 @@ function MainSessionSetup({
   setCreated: (sessionId: string | null) => void;
 }) {
   const navigate = useNavigate();
-  const queryClient = useQueryClient();
   const start = useSessionStart(MAIN_SESSION_SCOPE);
   const choose = useChooseMainSession();
   const [starting, setStarting] = useState(false);
@@ -53,18 +52,8 @@ function MainSessionSetup({
         await choose.mutateAsync(sessionId);
       } catch (refused) {
         if (!(refused instanceof MainSessionError) || refused.status !== 409) throw refused;
-        // Another tab made one first. This one isn't needed; the page opens that one once the
-        // refreshed Main state arrives.
-        setCreated(null);
-        // The page leaves for the other one, so a failed cleanup is reported where it stays seen.
-        try {
-          await archiveConversation(sessionId, true);
-        } catch {
-          toast.error(
-            "Another tab already made your Main session. Archive the extra “Main” session in your session list.",
-          );
-        }
-        void queryClient.invalidateQueries({ queryKey: ["conversations"] });
+        // Another tab made one first. The refreshed Main state names it, and the page then
+        // archives this one and opens that one.
         return;
       }
       setCreated(null);
@@ -140,6 +129,7 @@ function MainSessionSetup({
 
 export function MainSessionPage() {
   const navigate = useNavigate();
+  const queryClient = useQueryClient();
   // A cached Main session may since have been archived, or one made elsewhere: open it only once
   // a read of this visit's own succeeds. Each navigation, even to this same page (the logo while
   // setup shows), is a new visit that reads again without remounting the page.
@@ -161,14 +151,21 @@ export function MainSessionPage() {
 
   useEffect(() => {
     if (sessionId === null) return;
-    // Another session became Main meanwhile: the one this page started isn't needed.
+    // Another session became Main meanwhile: the one this page started isn't needed. The page
+    // leaves for the other one, so a failed cleanup is reported where it stays seen.
     if (created !== null && created !== sessionId) {
-      void archiveConversation(created, true).catch(() =>
-        toast.error("Archive the extra “Main” session in your session list."),
-      );
+      const extra = created;
+      setCreated(null);
+      void archiveConversation(extra, true)
+        .catch(() =>
+          toast.error(
+            "Another tab already made your Main session. Archive the extra “Main” session in your session list.",
+          ),
+        )
+        .finally(() => void queryClient.invalidateQueries({ queryKey: ["conversations"] }));
     }
     navigate(`/c/${encodeURIComponent(sessionId)}`, { replace: true });
-  }, [created, navigate, sessionId]);
+  }, [created, navigate, queryClient, sessionId]);
 
   let content;
   if (created !== null && sessionId === null) {

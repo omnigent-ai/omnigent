@@ -1,5 +1,6 @@
 import { SessionStateBadge } from "@/components/SessionStateBadge";
 import { useMainSession } from "@/hooks/useMainSession";
+import { useActiveRootSessionId } from "@/hooks/useSession";
 import { useSessionIndicatorState } from "@/hooks/useSessionIndicatorState";
 import { useLoadedConversation } from "@/hooks/useSidebarData";
 import type { Conversation } from "@/hooks/useConversations";
@@ -19,10 +20,11 @@ export function MainSessionStatusBadge() {
 
 function MainSessionState({ conversation }: { conversation: Conversation }) {
   const { conversationId } = useParams<{ conversationId: string }>();
-  const { sessionState } = useSessionIndicatorState(
-    conversation,
-    conversationId === conversation.id,
-  );
+  // Active as the sidebar decides it for Main's row: the open session's top-level session, so
+  // a child of Main counts. Until that resolves, the open session itself.
+  const activeRootId = useActiveRootSessionId(conversationId ?? null);
+  const isActive = (activeRootId ?? conversationId ?? null) === conversation.id;
+  const { sessionState } = useSessionIndicatorState(conversation, isActive);
   if (sessionState === null) return null;
   return (
     <span data-testid="main-session-status">

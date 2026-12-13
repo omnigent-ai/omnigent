@@ -2,17 +2,23 @@
 // hidden while it's idle, archived, not loaded, or Main isn't offered.
 import { cleanup, render, screen } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { TooltipProvider } from "@/components/ui/tooltip";
 import type { Conversation } from "@/hooks/useConversations";
 import { useMainSession } from "@/hooks/useMainSession";
+import { useActiveRootSessionId } from "@/hooks/useSession";
+import { seedRunUnreadBaseline } from "@/hooks/useUnseenConversations";
 
 import { MainSessionStatusBadge } from "./MainSessionStatusBadge";
 
 let rows: Conversation[] = [];
 vi.mock("@/hooks/useMainSession", () => ({ useMainSession: vi.fn() }));
+// A child of Main resolves to Main as its top-level session, as the sidebar resolves it.
+vi.mock("@/hooks/useSession", () => ({
+  useActiveRootSessionId: vi.fn((id: string | null) => (id === "conv_child" ? "conv_main" : id)),
+}));
 vi.mock("@/hooks/useSidebarData", async () => ({
   ...(await import("@/test/loadedRowsMock")).loadedRowsSelectorMocks(() => ({
     pages: [{ data: rows }],
@@ -39,12 +45,15 @@ function row(overrides: Partial<Conversation>): Conversation {
   } as Conversation;
 }
 
-function renderBadge() {
+function renderBadge(path = "/") {
   render(
     <QueryClientProvider client={new QueryClient()}>
       <TooltipProvider>
-        <MemoryRouter>
-          <MainSessionStatusBadge />
+        <MemoryRouter initialEntries={[path]}>
+          <Routes>
+            <Route path="/c/:conversationId" element={<MainSessionStatusBadge />} />
+            <Route path="*" element={<MainSessionStatusBadge />} />
+          </Routes>
         </MemoryRouter>
       </TooltipProvider>
     </QueryClientProvider>,
@@ -60,6 +69,20 @@ describe("MainSessionStatusBadge", () => {
     renderBadge();
 
     expect(screen.getByTestId("session-state-badge")).toHaveAttribute("data-state", "running");
+  });
+
+  it("hides new messages while a child of Main is open, as Main's row does", () => {
+    mainSession("conv_main");
+    // Main finished a turn since it was last open: new messages.
+    seedRunUnreadBaseline("conv_main", 5);
+    rows = [row({ status: "idle", updated_at: 5 })];
+    renderBadge("/c/conv_child");
+    expect(screen.queryByTestId("main-session-status")).toBeNull();
+    expect(useActiveRootSessionId).toHaveBeenCalledWith("conv_child");
+
+    cleanup();
+    renderBadge("/c/conv_other");
+    expect(screen.getByTestId("session-state-badge")).toHaveAttribute("data-state", "unseen");
   });
 
   it.each([
