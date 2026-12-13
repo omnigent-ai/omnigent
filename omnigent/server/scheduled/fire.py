@@ -3560,11 +3560,19 @@ def _make_managed_sandbox_start(deps: FireDeps) -> ManagedLaunchStart:
                     adopt_default_profile=True,
                 )
             except Exception as exc:
+                reason = f"managed sandbox failed to launch: {exc}"
+                # A failure before _run_managed_launch never reaches its own
+                # tracker.fail, so settle here; waiters would otherwise block on
+                # a launch that can no longer finish.
+                launch = tracker.get(conv.id)
+                if launch is not None and not launch.settled.is_set():
+                    tracker.fail(conv.id, reason)
+                    _publish_sandbox_status(conv.id, "failed", reason)
                 await _end_failed_first_start(
                     deps,
                     task,
                     conv.id,
-                    f"managed sandbox failed to launch: {exc}",
+                    reason,
                     _launch_error_code(tracker, conv.id, begun, error_codes),
                     launch=begun,
                 )
