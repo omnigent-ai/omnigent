@@ -152,7 +152,7 @@ class HostLivenessTest(ImportPatchTestCase):
     def test_silent_tunnel_is_unreachable_before_any_wait(self) -> None:
         async def scenario() -> None:
             pair = TunnelPair()
-            pair.conn.last_frame_at = time.time() - 200  # 60 s pings: dead for > 1.5 intervals
+            pair.conn.last_frame_monotonic = time.monotonic() - 200  # dead for > 1.5 x 60 s
             app = imports_app(
                 self.new_store(),
                 host_registry=pair.registry,
@@ -170,7 +170,9 @@ class HostLivenessTest(ImportPatchTestCase):
     def test_recently_heard_tunnel_is_not_flagged(self) -> None:
         async def scenario() -> None:
             pair = TunnelPair()
-            pair.conn.last_frame_at = time.time() - 70  # within 1.5 x 60 s
+            pair.conn.last_frame_monotonic = time.monotonic() - 70  # within 1.5 x 60 s
+            # A wall clock set forward since the last frame is not silence.
+            pair.conn.last_frame_at = time.time() - 10_000
             app = imports_app(
                 self.new_store(),
                 host_registry=pair.registry,

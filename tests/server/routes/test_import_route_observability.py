@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 import unittest
 from typing import Any
 
@@ -81,7 +82,7 @@ class ServerImportOutcomeTest(ImportPatchTestCase):
 
     def test_whole_import_error_is_recorded_with_its_code(self) -> None:
         pair = TunnelPair()
-        pair.conn.last_frame_at = 0.0  # silent for ages: host_unreachable
+        pair.conn.last_frame_monotonic = time.monotonic() - 10_000  # silent: host_unreachable
         app = imports_app(
             self.new_store(),
             host_registry=pair.registry,
@@ -97,7 +98,7 @@ class ServerImportOutcomeTest(ImportPatchTestCase):
 
     def test_buffered_route_puts_the_import_code_on_the_audit_envelope(self) -> None:
         pair = TunnelPair()
-        pair.conn.last_frame_at = 0.0
+        pair.conn.last_frame_monotonic = time.monotonic() - 10_000
         app = imports_app(
             self.new_store(),
             host_registry=pair.registry,

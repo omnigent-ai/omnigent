@@ -450,9 +450,10 @@ async def _stream_local_sessions_from_host(
         responding, or reports a read failure.
     """
     if ping_interval_s is not None:
-        last_frame_at = getattr(host_conn, "last_frame_at", None)
-        if isinstance(last_frame_at, (int, float)):
-            silent_for = time.time() - last_frame_at
+        # Monotonic, as the registry's own liveness checks: a wall-clock jump is not silence.
+        last_frame = getattr(host_conn, "last_frame_monotonic", None)
+        if isinstance(last_frame, (int, float)):
+            silent_for = time.monotonic() - last_frame
             if silent_for > ping_interval_s * _HOST_STALE_PING_MULTIPLE:
                 raise LocalImportError(
                     f"host '{host_conn.host_id}' has sent nothing for {silent_for:.0f}s",
