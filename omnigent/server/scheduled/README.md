@@ -529,12 +529,16 @@ edited:
 - `omnigent.trigger_check.since.<digest>`: `<fingerprint> <ISO 8601 UTC>`, the time of the last
   "nothing new" answer.
 - `omnigent.trigger_check.seen.<digest>`: `<fingerprint> <ISO 8601 UTC> <polls needed>
-  <acceptance base> <hash>...` — the time of the last check that sent a poll, how many accepted
-  polls cover its keys (one poll handles at most 10), the acceptance count that check measured
-  from, then the first 10 hex characters of the SHA-256 of each key it reported. The hashes that
-  fit the 256-character cap decide how many keys one label can hold; a window with more than that
-  is polled every time. While the debt is outstanding the label is left exactly as written, and
-  the window is clamped to that check's time so the unhandled keys stay inside it.
+  <acceptance base> <searched-from> <hash>...` — the time of the last check that sent a poll,
+  how many accepted polls cover its keys (one poll handles at most 10), the acceptance count
+  that check measured from, the lower bound that check's search actually started at, then the
+  first 10 hex characters of the SHA-256 of each key it reported. The hashes that fit the
+  256-character cap decide how many keys one label can hold; a window with more than that is
+  polled every time. While the debt is outstanding the label is left exactly as written, and
+  the window is clamped to that searched-from bound — never to the task's run time, which a
+  refused or failed fire also advances — so the unhandled keys cannot fall out of a later,
+  narrower search. A state without a recorded bound holds no trustworthy window: the check
+  polls instead of searching.
 - `omnigent.trigger_check.accepted.<digest>`: `<fingerprint> <run id> <start> <count>`, the run
   whose prompt the runner last accepted for this configuration and how many accepted polls of it
   have been counted. It is written only while the task's checks run and a seen label is pending,
@@ -556,7 +560,8 @@ items the search did not return stay inside the next window. The manager handles
 sessions per run, so a complete check with more than 10 unseen items sends its poll and records
 the whole burst as debt — every key the label can hold, with as many accepted polls as covering
 them needs. Until that many accepted polls are counted the keys stay unhandled, the next check
-still answers "new", and the window is clamped to the debt's own check time. A poll that handles
+still answers "new" — no answer, empty or not, may skip its poll — and the window is clamped to
+the bound the finding search covered. A poll that handles
 fewer items than it was sent (for example, after a refused call) is retried at the hourly safety
 net.
 

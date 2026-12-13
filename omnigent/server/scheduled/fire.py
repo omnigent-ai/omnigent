@@ -1044,15 +1044,7 @@ async def _runner_call(
 
 
 async def _record_prompt_accepted(deps: FireDeps, task: ScheduledTask, conv: Conversation) -> None:
-    """Name the run that took a prospective poll's prompt, in the check's own state.
-
-    The accepted label is the affirmative delivery evidence the next check reads:
-    it names the run (its id and its start). It is written only while the task's
-    checks run and a prospective seen label for this task is pending, so an
-    ordinary poll adds no write, and a flag-off fire records exactly what a
-    release without the feature recorded. A failure to write is swallowed: the
-    run then reads as no evidence, which only sends an extra poll.
-    """
+    """Count an accepted poll toward a seen state's outstanding debt, and only while it has one."""
     if not _checks_enabled_for(deps, task):
         return
     context = current_scheduled_run()
@@ -1063,12 +1055,18 @@ async def _record_prompt_accepted(deps: FireDeps, task: ScheduledTask, conv: Con
         return
     fingerprint = trigger_config_fingerprint(config)
     _since_key, seen_key = trigger_check_label_keys(task.id)
+    accepted_key = trigger_check_accepted_key(task.id)
     # The fire path already loaded this conversation, after the check wrote its
     # prospective seen label; its labels are the state to attribute the run to,
     # with no second read of the same conversation.
-    if parse_seen(conv.labels.get(seen_key), fingerprint) is None:
+    pending = parse_seen(conv.labels.get(seen_key), fingerprint)
+    if pending is None:
         # No prospective seen label is pending: an ordinary poll, or state written
         # under another configuration. Nothing to attribute the run to.
+        return
+    prior = parse_accepted(conv.labels.get(accepted_key), fingerprint)
+    if prior is not None and prior[2] - pending[3] >= pending[2]:
+        # The debt is already covered: a later accepted poll needs no credit.
         return
     get_run = getattr(deps.scheduled_task_store, "get_run", None)
     if get_run is None:
@@ -1080,10 +1078,8 @@ async def _record_prompt_accepted(deps: FireDeps, task: ScheduledTask, conv: Con
         return
     if run is None or run.fired_at is None:
         return
-    # Each accepted poll of this configuration counts once toward whatever deficit
+    # Each accepted poll of this configuration counts once toward the deficit
     # the pending seen state carries, from the count that state started at.
-    accepted_key = trigger_check_accepted_key(task.id)
-    prior = parse_accepted(conv.labels.get(accepted_key), fingerprint)
     count = (prior[2] + 1) if prior is not None else 1
     try:
         await asyncio.to_thread(
@@ -1261,6 +1257,13 @@ async def _run_trigger_check(
         # work stays bounded and this poll is sent without recording anything.
         return _inconclusive(task, "result_unknown")
     handled = seen_keys(labels.get(seen_key), accepted_label, fingerprint)
+    prior = parse_seen(labels.get(seen_key), fingerprint)
+    if prior is not None and prior[1] - handled:
+        # An uncovered debt keeps its keys, polls needed, base and searched
+        # bound until covered, and no answer — empty or not — may skip its poll:
+        # a rewrite could let a later acceptance earn credit it never delivered,
+        # and a later, narrower search could drop the items it still holds.
+        return False
     if decide_check(result, handled) == "nothing_new":
         if not _live_check_enabled(resolver, task, now):
             return _inconclusive(task, "disabled")
@@ -1273,13 +1276,13 @@ async def _run_trigger_check(
     if not result.complete:
         # A partial result may hide older, unreturned items, so it must not move the window.
         return False
-    prior = parse_seen(labels.get(seen_key), fingerprint)
-    if prior is not None and prior[1] - handled:
-        # An uncovered debt keeps its keys, polls needed and base until covered:
-        # a rewrite could let a later acceptance earn credit it never delivered.
-        return False
     unseen = {key for key in result.keys if item_key_hash(key) not in handled}
-    if len({item_key_hash(key) for key in result.keys}) > seen_label_room(fingerprint):
+    accepted = parse_accepted(accepted_label, fingerprint)
+    polls_needed = max(1, -(-len(unseen) // TRIGGER_CHECK_MAX_HANDLED_PER_POLL))
+    accepted_base = accepted[2] if accepted is not None else 0
+    if len({item_key_hash(key) for key in result.keys}) > seen_label_room(
+        fingerprint, polls_needed, accepted_base, searched_from=int(since.timestamp())
+    ):
         # The label cannot hold every key, so a partial record would hide some of them later.
         return False
     if not _live_check_enabled(resolver, task, now):
@@ -1287,9 +1290,9 @@ async def _run_trigger_check(
     # The poll is sent with these items, so the next check must not report them
     # again — once the manager has been polled often enough to handle them. One
     # poll handles at most ``TRIGGER_CHECK_MAX_HANDLED_PER_POLL``; a larger burst
-    # records the deficit and keeps answering "new" until it is covered.
-    accepted = parse_accepted(accepted_label, fingerprint)
-    polls_needed = max(1, -(-len(unseen) // TRIGGER_CHECK_MAX_HANDLED_PER_POLL))
+    # records the deficit and keeps answering "new" until it is covered. The
+    # label records the bound this check searched from, so while the debt is
+    # outstanding a later search cannot start after it.
     await asyncio.to_thread(
         deps.conversation_store.set_labels,
         conversation.id,
@@ -1299,7 +1302,8 @@ async def _run_trigger_check(
                 result.keys,
                 fingerprint,
                 polls_needed=polls_needed,
-                accepted_base=accepted[2] if accepted is not None else 0,
+                accepted_base=accepted_base,
+                searched_from=int(since.timestamp()),
             )
         },
     )

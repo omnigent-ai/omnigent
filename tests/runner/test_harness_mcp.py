@@ -282,14 +282,18 @@ async def test_a_duplicate_server_name_declines_the_listing(home, tmp_path, stub
 async def test_an_entry_that_cannot_be_configured_is_reported_not_started(
     home, tmp_path, stubs
 ) -> None:
+    # Both entries name a real stub server, so a start would be observable: one
+    # has a transport the connection layer does not support, the other a
+    # variable it cannot resolve. Neither process ever starts.
+    weird = stubs.make("github-weird")
+    missing = stubs.make("github-missing")
     _write_claude_servers(
         home,
         {
-            "github-weird": {"command": "stub-server", "args": [], "type": "weird"},
+            "github-weird": {**weird.stdio_entry(), "type": "weird"},
             "github-missing": {
-                "command": "stub-server",
-                "args": [],
-                "env": {"TOKEN": "${MISSING}"},
+                **missing.stdio_entry(),
+                "env": {**missing.stdio_entry()["env"], "TOKEN": "${MISSING}"},
             },
         },
     )
@@ -307,6 +311,11 @@ async def test_an_entry_that_cannot_be_configured_is_reported_not_started(
         "github-weird": "has an unsupported configuration",
         "github-missing": "has an unsupported configuration",
     }
+    # Nothing was started: no pid was recorded and no call was served.
+    assert weird.pid() is None
+    assert missing.pid() is None
+    assert not weird.log.exists()
+    assert not missing.log.exists()
 
 
 @pytest.mark.parametrize(
@@ -631,6 +640,8 @@ async def test_a_warm_connection_is_reused_and_a_changed_configuration_reconnect
     assert third_failures == {}
     assert [schema["name"] for schema in third] == GITHUB_SCHEMA_NAMES
     assert github.pid() not in (None, first_pid)
+    # The replaced connection's process was reaped, not left behind.
+    assert github.startups() == [first_pid, github.pid()]
     await pool.shutdown()
     await poll_until_async(lambda: not github.alive(), timeout_s=15)
 

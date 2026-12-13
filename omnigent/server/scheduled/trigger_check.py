@@ -435,8 +435,9 @@ def query_since(
     longer safety net must not let a short default window skip items newer than
     the last poll. Without a last-poll time either, there is no trustworthy
     window: the answer is ``None`` and the caller polls instead. A seen state
-    whose accepted polls are still owed clamps the start to its own check time:
-    its keys are unhandled, and the window must keep reaching them.
+    whose accepted polls are still owed clamps the start to the lower bound its
+    finding search covered — without a recorded bound there is no trustworthy
+    window, and the caller polls instead.
     """
     limit = datetime.fromtimestamp(now, tz=UTC)
     starts: list[datetime] = []
@@ -450,15 +451,21 @@ def query_since(
         if last_poll_at is None:
             return None
         starts.append(datetime.fromtimestamp(last_poll_at, tz=UTC))
-    start = max(starts)
+    start = max(starts) - TRIGGER_CHECK_OVERLAP
     pending = parse_seen(seen_label, fingerprint)
-    if pending is not None and (seen is None or pending[0] < seen[0]):
-        # A still-uncovered debt holds keys its own check found: the window may
-        # not start after that check, or those unhandled items would sit in an
-        # unsearched gap and an empty answer could skip them.
-        checked_at = pending[0]
-        start = min(start, checked_at if checked_at <= limit else limit)
-    return start - TRIGGER_CHECK_OVERLAP
+    if pending is not None and seen is None:
+        # A still-uncovered debt holds keys the search that recorded them covered:
+        # the window may not start after that search's own lower bound, or those
+        # unhandled items would fall out of a later, narrower search and an empty
+        # answer could skip them. A state that carries no trustworthy bound —
+        # one written before the bound was recorded — cannot keep the window
+        # conservative, so there is no window and the caller polls.
+        searched_from = pending[4]
+        if searched_from is None:
+            return None
+        if searched_from <= limit:
+            start = min(start, searched_from)
+    return start
 
 
 def trigger_check_wanted(
@@ -482,13 +489,31 @@ def item_key_hash(key: str) -> str:
     return hashlib.sha256(key.encode("utf-8")).hexdigest()[:TRIGGER_CHECK_HASH_CHARS]
 
 
-def seen_label_room(fingerprint: str, polls_needed: int = 1, accepted_base: int = 0) -> int:
+def _seen_prefix(
+    fingerprint: str,
+    now: int,
+    polls_needed: int,
+    accepted_base: int,
+    searched_from: int | None,
+) -> str:
+    """The seen label's head, before the key hashes."""
+    bound = "" if searched_from is None else f" {format_check_time(searched_from)}"
+    return f"{fingerprint} {format_check_time(now)} {polls_needed} {accepted_base}{bound}"
+
+
+def seen_label_room(
+    fingerprint: str,
+    polls_needed: int = 1,
+    accepted_base: int = 0,
+    *,
+    searched_from: int | None = None,
+) -> int:
     """How many key hashes a seen label with this prefix can hold.
 
     The fire path refuses to write a state whose hashes would not all fit, so the
     label is never silently cut: a cut record would hide the keys it dropped.
     """
-    prefix = f"{fingerprint} {format_check_time(0)} {polls_needed} {accepted_base}"
+    prefix = _seen_prefix(fingerprint, 0, polls_needed, accepted_base, searched_from)
     return (TRIGGER_CHECK_LABEL_MAX_LENGTH - len(prefix)) // (TRIGGER_CHECK_HASH_CHARS + 1)
 
 
@@ -499,16 +524,20 @@ def format_seen(
     *,
     polls_needed: int = 1,
     accepted_base: int = 0,
+    searched_from: int | None = None,
 ) -> str:
     """The ``seen`` label for a sent check: fingerprint, check time, the accepted-poll
-    deficit, the acceptance count it is measured from, then the keys' hashes.
+    deficit, the acceptance count it is measured from, the lower bound the check
+    actually searched from, then the keys' hashes.
 
     One poll handles at most ``TRIGGER_CHECK_MAX_HANDLED_PER_POLL`` items, so a
     check that finds more records how many accepted polls must follow before its
-    keys count as handled. The hash list is cut so the value stays within the
+    keys count as handled. While that debt is outstanding the search keeps
+    starting at the recorded bound, so nothing the finding search covered can
+    fall out of a later one. The hash list is cut so the value stays within the
     label cap, keeping the first keys.
     """
-    prefix = f"{fingerprint} {format_check_time(now)} {polls_needed} {accepted_base}"
+    prefix = _seen_prefix(fingerprint, now, polls_needed, accepted_base, searched_from)
     room = (TRIGGER_CHECK_LABEL_MAX_LENGTH - len(prefix)) // (TRIGGER_CHECK_HASH_CHARS + 1)
     hashes = list(dict.fromkeys(item_key_hash(key) for key in keys))[:room]
     return " ".join([prefix, *hashes])
@@ -516,23 +545,29 @@ def format_seen(
 
 def parse_seen(
     value: str | None, fingerprint: str
-) -> tuple[datetime, frozenset[str], int, int] | None:
-    """Read a ``seen`` label written under ``fingerprint``, or ``None`` when it is not usable."""
+) -> tuple[datetime, frozenset[str], int, int, datetime | None] | None:
+    """Read a ``seen`` label written under ``fingerprint``, or ``None`` when it is not usable.
+
+    The fifth field, when it parses as a time, is the lower bound the check that
+    wrote the state actually searched from. A label without it carries no
+    trustworthy bound: its debt cannot keep a search conservative.
+    """
     if not value or len(value) > TRIGGER_CHECK_LABEL_MAX_LENGTH:
         return None
     tokens = value.split(" ")
     if len(tokens) < 4 or tokens[0] != fingerprint:
         return None
-    stamp, polls, base, hashes = tokens[1], tokens[2], tokens[3], tokens[4:]
+    stamp, polls, base, rest = tokens[1], tokens[2], tokens[3], tokens[4:]
     moment = _check_time(stamp)
-    if (
-        moment is None
-        or not polls.isdigit()
-        or not base.isdigit()
-        or not all(_HASH.fullmatch(item) for item in hashes)
-    ):
+    if moment is None or not polls.isdigit() or not base.isdigit():
         return None
-    return moment, frozenset(hashes), int(polls), int(base)
+    searched_from = None
+    if rest and _check_time(rest[0]) is not None:
+        searched_from = _check_time(rest[0])
+        rest = rest[1:]
+    if not all(_HASH.fullmatch(item) for item in rest):
+        return None
+    return moment, frozenset(rest), int(polls), int(base), searched_from
 
 
 def valid_seen(
@@ -551,7 +586,7 @@ def valid_seen(
     accepted = parse_accepted(accepted_label, fingerprint)
     if parsed is None or accepted is None:
         return None
-    checked_at, hashes, polls_needed, accepted_base = parsed
+    checked_at, hashes, polls_needed, accepted_base, _searched_from = parsed
     _run_id, _started_at, count = accepted
     if count - accepted_base < polls_needed:
         return None

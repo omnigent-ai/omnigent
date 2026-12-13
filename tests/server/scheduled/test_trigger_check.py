@@ -477,18 +477,38 @@ def test_a_valid_seen_time_later_than_the_since_label_starts_the_window() -> Non
     ) == (seen_at - TRIGGER_CHECK_OVERLAP)
 
 
-def test_a_pending_poll_deficit_does_not_move_the_window() -> None:
+def test_a_pending_poll_deficit_keeps_the_searched_bound() -> None:
     since = datetime.fromtimestamp(NOW - 3000, tz=UTC)
     seen_at = since + timedelta(minutes=30)
+    # The debt's check searched from the since label less the overlap; a refused
+    # fire can advance the task's run time past it, so the bound — not the run
+    # time — must hold the window.
+    searched_from = int((since - TRIGGER_CHECK_OVERLAP).timestamp())
     # A burst of fifteen items needs two accepted polls; one has been counted.
-    seen_label = format_seen(int(seen_at.timestamp()), [ITEM_A, ITEM_B], FAKE_FP, polls_needed=2)
+    seen_label = format_seen(
+        int(seen_at.timestamp()),
+        [ITEM_A, ITEM_B],
+        FAKE_FP,
+        polls_needed=2,
+        searched_from=searched_from,
+    )
     accepted = format_accepted(FAKE_FP, "run-1", int(seen_at.timestamp()) + 600, 1)
 
-    # The deficit is not covered: the seen keys do not count and the window stays
-    # at the since label until the second accepted poll is counted.
-    assert query_since(
-        format_since(int(since.timestamp()), FAKE_FP), seen_label, accepted, NOW, FAKE_FP, None
-    ) == (since - TRIGGER_CHECK_OVERLAP)
+    # The deficit is not covered: the seen keys do not count and the window is
+    # clamped to the searched bound, whatever the task's run time says.
+    late_poll = int((seen_at + timedelta(minutes=20)).timestamp())
+    assert query_since(None, seen_label, accepted, NOW, FAKE_FP, late_poll) == (
+        since - TRIGGER_CHECK_OVERLAP
+    )
+    # A debt whose label carries no bound cannot hold a conservative window:
+    # there is none, and the caller polls.
+    unbounded = format_seen(int(seen_at.timestamp()), [ITEM_A, ITEM_B], FAKE_FP, polls_needed=2)
+    assert (
+        query_since(
+            format_since(int(since.timestamp()), FAKE_FP), unbounded, accepted, NOW, FAKE_FP, None
+        )
+        is None
+    )
     # The second acceptance covers it, and the window moves past the check.
     covered = format_accepted(FAKE_FP, "run-2", int(seen_at.timestamp()) + 1200, 2)
     assert query_since(
@@ -499,8 +519,14 @@ def test_a_pending_poll_deficit_does_not_move_the_window() -> None:
 def test_another_configurations_acceptance_is_no_evidence() -> None:
     since = datetime.fromtimestamp(NOW - 3000, tz=UTC)
     seen_at = since + timedelta(minutes=30)
-    seen_label = format_seen(int(seen_at.timestamp()), [ITEM_A], FAKE_FP)
-    # An edited scope's acceptance carries its own fingerprint: none of it counts.
+    seen_label = format_seen(
+        int(seen_at.timestamp()),
+        [ITEM_A],
+        FAKE_FP,
+        searched_from=int((since - TRIGGER_CHECK_OVERLAP).timestamp()),
+    )
+    # An edited scope's acceptance carries its own fingerprint: none of it
+    # counts, so the debt stays uncovered and the window holds the bound.
     accepted = format_accepted("other-fp", "run-1", int(seen_at.timestamp()) + 600, 5)
 
     assert query_since(
@@ -946,6 +972,7 @@ async def test_reported_items_are_not_reported_again_after_their_poll(
         frozenset({item_key_hash(ITEM_A)}),
         1,
         0,
+        datetime.fromtimestamp(NOW - 600 - 300, tz=UTC),
     )
 
     # The poll went out after that check, so A counts as reported: nothing new.
@@ -974,6 +1001,7 @@ async def test_reported_items_are_not_reported_again_after_their_poll(
         frozenset({item_key_hash(ITEM_A), item_key_hash(ITEM_B)}),
         1,
         2,
+        datetime.fromtimestamp(NOW + 120 - 300, tz=UTC),
     )
 
     # Both were reported by a poll sent after their check: skipped.
@@ -1098,7 +1126,7 @@ async def test_an_item_created_during_a_long_run_is_reported_by_the_next_check(
     saved = conversation_store.get_conversation(
         conversation_id, label_keys=(SINCE_LABEL, SEEN_LABEL)
     ).labels
-    _, hashes, polls_needed, _base = parse_seen(saved[SEEN_LABEL], GITHUB_FP)
+    _, hashes, polls_needed, _base, _bound = parse_seen(saved[SEEN_LABEL], GITHUB_FP)
     assert hashes == {item_key_hash(ITEM_A)} and polls_needed == 1
 
     # The run starts at T+60 and only then finishes at T+600: a long run, with its
@@ -1213,17 +1241,22 @@ def _review_runner(*items: dict) -> _Runner:
 async def test_a_failed_dispatch_does_not_make_seen_keys_count(
     store, monkeypatch, github_builtin, db_uri: str
 ) -> None:
-    # The check finds A and records it; the fire's dispatch fails before the runner
-    # accepts the prompt, which still stamps last_run_at. After reconnection, the
-    # same complete result answers "new": the poll is sent, not skipped.
+    # The review's sequence: the last poll went out ten minutes ago; X arrived
+    # after it; the check finds X and records it; the fire's dispatch fails
+    # before the runner accepts the prompt, which still stamps last_run_at
+    # later than X. The next check's window is clamped to the bound the finding
+    # search covered, so its query still includes X, and the outstanding debt
+    # keeps the poll going: an empty answer never skips.
     conversation_store, conversation_id = _real_conversation(db_uri)
-    runner = _github_runner(_search(ITEM_A), conversation_id)
+    arrived = NOW - 480  # X exists before the finding check, after the last poll
+    runner = _WindowRunner([(ITEM_A, arrived)], conversation_id, now=NOW)
     _connect(monkeypatch, runner)
     task_id = _task(store, prompt=GITHUB_PROMPT, session_id=conversation_id).id
     check = build_trigger_check(_deps(conversation_store, task_store=store))
 
     assert await check(store.get(task_id), NOW) is False
-    # The failed dispatch records a failed run and stamps the task's run time.
+    # The failed dispatch records a failed run and stamps the task's run time —
+    # past X, which a window anchored there would drop.
     store.create_run(
         uuid.uuid4().hex,
         task_id,
@@ -1235,13 +1268,22 @@ async def test_a_failed_dispatch_does_not_make_seen_keys_count(
     )
     store.update(task_id, last_run_at=NOW + 60)
 
+    runner.now = NOW + 120
     assert await check(store.get(task_id), NOW + 120) is False
 
-    # The check re-answered "new", keeping A recorded as seen and the window unmoved.
+    # The second check's query still reaches X: the window kept the finding
+    # search's bound, not the failed fire's later stamp.
+    query = runner.calls[-1]["params"]["arguments"]["query"]
+    bound = datetime.strptime(query.rsplit("created:>=", 1)[1], "%Y-%m-%dT%H:%M:%SZ").replace(
+        tzinfo=UTC
+    )
+    assert bound <= datetime.fromtimestamp(arrived, tz=UTC)
+
+    # The check re-answered "new", keeping X recorded and the window unmoved.
     saved = conversation_store.get_conversation(
         conversation_id, label_keys=(SINCE_LABEL, SEEN_LABEL)
     )
-    _, hashes, _polls, _base = parse_seen(saved.labels[SEEN_LABEL], GITHUB_FP)
+    _, hashes, _polls, _base, _bound = parse_seen(saved.labels[SEEN_LABEL], GITHUB_FP)
     assert hashes == {item_key_hash(ITEM_A)}
     assert SINCE_LABEL not in saved.labels
 
@@ -1309,7 +1351,7 @@ async def test_a_runner_refusing_the_prompt_does_not_make_seen_keys_count(
     saved = conversation_store.get_conversation(
         conversation_id, label_keys=(SINCE_LABEL, SEEN_LABEL)
     )
-    _, hashes, _polls, _base = parse_seen(saved.labels[SEEN_LABEL], GITHUB_FP)
+    _, hashes, _polls, _base, _bound = parse_seen(saved.labels[SEEN_LABEL], GITHUB_FP)
     assert hashes == {item_key_hash(ITEM_A)}
     assert SINCE_LABEL not in saved.labels
 
@@ -1743,8 +1785,9 @@ async def test_a_check_with_more_unseen_items_than_one_poll_handles_records_noth
         # The poll cannot handle them all, so the state records the deficit: every
         # key is held, with as many accepted polls as covering them needs. Until
         # those are counted, an identical check still answers "new".
-        assert parse_seen(conversations.labels[SEEN_LABEL], GITHUB_FP) is not None
-        _, hashes, polls_needed, _base = parse_seen(conversations.labels[SEEN_LABEL], GITHUB_FP)
+        state = parse_seen(conversations.labels[SEEN_LABEL], GITHUB_FP)
+        assert state is not None
+        _, hashes, polls_needed, _base, _bound = state
         assert len(hashes) == unseen
         assert polls_needed == -(-unseen // TRIGGER_CHECK_MAX_HANDLED_PER_POLL)
         store.update(task_id, last_run_at=NOW + 60)
@@ -2861,7 +2904,7 @@ async def test_a_multi_channel_check_records_the_keys_of_every_channel(
 
     # One channel has a new message: the poll is sent, and that channel's key is recorded.
     assert await _check_stored(store, conversations, task_id, NOW) is False
-    _, hashes, _polls, _base = parse_seen(conversations.labels[SEEN_LABEL], fingerprint)
+    _, hashes, _polls, _base, _bound = parse_seen(conversations.labels[SEEN_LABEL], fingerprint)
     assert hashes == {item_key_hash(f"{SLACK_CHANNEL}:1800000100.000100")}
     searched = [
         c["params"]["arguments"]["filters"] for c in runner.calls if c["method"] == "tools/call"
@@ -2878,7 +2921,7 @@ async def test_a_multi_channel_check_records_the_keys_of_every_channel(
     )
     _record_poll(store, task_id, NOW + 180, conversation=conversations)
     assert await _check_stored(store, conversations, task_id, NOW + 240) is False
-    _, hashes, _polls, _base = parse_seen(conversations.labels[SEEN_LABEL], fingerprint)
+    _, hashes, _polls, _base, _bound = parse_seen(conversations.labels[SEEN_LABEL], fingerprint)
     assert hashes == {
         item_key_hash(f"{SLACK_CHANNEL}:1800000100.000100"),
         item_key_hash(f"{SLACK_OTHER_CHANNEL}:1800000200.000100"),
@@ -2917,7 +2960,7 @@ async def test_an_older_run_finishing_later_does_not_validate_seen_keys(
     saved = conversation_store.get_conversation(
         conversation_id, label_keys=(SINCE_LABEL, SEEN_LABEL)
     ).labels
-    _, hashes, _polls, _base = parse_seen(saved[SEEN_LABEL], GITHUB_FP)
+    _, hashes, _polls, _base, _bound = parse_seen(saved[SEEN_LABEL], GITHUB_FP)
     assert hashes == {item_key_hash(ITEM_A)}
 
     # The next prompt is refused: a failed run, started after the check.
@@ -2948,7 +2991,7 @@ async def test_an_older_run_finishing_later_does_not_validate_seen_keys(
     saved = conversation_store.get_conversation(
         conversation_id, label_keys=(SINCE_LABEL, SEEN_LABEL)
     ).labels
-    _, still, _polls, _base = parse_seen(saved[SEEN_LABEL], GITHUB_FP)
+    _, still, _polls, _base, _bound = parse_seen(saved[SEEN_LABEL], GITHUB_FP)
     assert still == {item_key_hash(ITEM_A)}
     assert all("harness_tools" not in call for call in runner.calls)
 
@@ -3021,7 +3064,7 @@ async def test_a_burst_past_one_polls_keys_needs_enough_accepted_polls(
         saved = conversation_store.get_conversation(
             conversation_id, label_keys=(SEEN_LABEL,)
         ).labels
-        _, hashes, polls_needed, base = parse_seen(saved[SEEN_LABEL], GITHUB_FP)
+        _, hashes, polls_needed, base, _bound = parse_seen(saved[SEEN_LABEL], GITHUB_FP)
         return len(hashes), polls_needed, base
 
     # The burst answers "new": the poll is sent, and the state holds every key
@@ -3030,10 +3073,17 @@ async def test_a_burst_past_one_polls_keys_needs_enough_accepted_polls(
     assert seen_state() == (15, 2, 0)
 
     # One accepted poll: still one short. The next check answers "new" again and
-    # polls, and the uncovered debt is left exactly as it was.
+    # polls, and the uncovered debt is left exactly as it was. Its query still
+    # reaches every burst item: the window is clamped to the bound the finding
+    # search covered, not to the accepted fire's later time.
     fired = await _deliver_accepted_prompt(store, conversation_store, conversation_id, task_id)
     runner.now = fired + 60
     assert await check(store.get(task_id), fired + 60) is False
+    query = runner.calls[-1]["params"]["arguments"]["query"]
+    bound = datetime.strptime(query.rsplit("created:>=", 1)[1], "%Y-%m-%dT%H:%M:%SZ").replace(
+        tzinfo=UTC
+    )
+    assert bound <= datetime.fromtimestamp(NOW - 60, tz=UTC)
     assert seen_state() == (15, 2, 0)
 
     # The second accepted poll covers the deficit: with nothing new, the next
@@ -3137,7 +3187,7 @@ async def test_a_flag_off_refused_prompt_never_validates_seen_keys_after_reenabl
     saved = conversation_store.get_conversation(
         conversation_id, label_keys=(SINCE_LABEL, SEEN_LABEL)
     ).labels
-    _, hashes, _polls, _base = parse_seen(saved[SEEN_LABEL], GITHUB_FP)
+    _, hashes, _polls, _base, _bound = parse_seen(saved[SEEN_LABEL], GITHUB_FP)
     assert hashes == {item_key_hash(ITEM_A)}
 
     # The flag turns off, the runner refuses the prompt, and the off path records
@@ -3187,7 +3237,7 @@ async def test_a_flag_off_refused_prompt_never_validates_seen_keys_after_reenabl
     saved = conversation_store.get_conversation(
         conversation_id, label_keys=(SINCE_LABEL, SEEN_LABEL)
     ).labels
-    _, still, _polls, _base = parse_seen(saved[SEEN_LABEL], GITHUB_FP)
+    _, still, _polls, _base, _bound = parse_seen(saved[SEEN_LABEL], GITHUB_FP)
     assert still == {item_key_hash(ITEM_A)}
     assert SINCE_LABEL not in saved
 
@@ -3372,6 +3422,8 @@ async def test_an_oversized_reply_is_never_parsed_and_writes_no_labels(
     empty = {"result": {"output": '{"total_count": 0, "items": []}'}}
     oversized = (json.dumps(empty) + " " * (TRIGGER_CHECK_RESPONSE_MAX_BYTES + 1)).encode()
     runner = _github_runner("", conversation_id)
+    runner.reply = empty  # parsed, this reply would answer "nothing new" and skip
+    runner.reply_unparsable = True  # the parse-failure sentinel: json() must never run
     runner.reply_content = oversized
     _connect(monkeypatch, runner)
     task_id = _task(store, prompt=GITHUB_PROMPT, session_id=conversation_id).id
