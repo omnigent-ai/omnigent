@@ -1089,11 +1089,15 @@ def _live_check_enabled(resolver: TriggerPollResolver, task: ScheduledTask, now:
 def _checks_enabled_for(deps: FireDeps, task: ScheduledTask) -> bool:
     """Whether this task's trigger checks run, read live at each use.
 
-    Read through the same resolver the check uses, so a flag flip between runs is
-    honored without a restart. Without a resolver the origin behavior stands: the
-    flag-dependent fire-path behaviors (recording a refused prompt as a failed run,
-    recording the runner's acceptance) do not happen.
+    Only a trigger automation qualifies: a non-trigger continued automation keeps
+    the origin behavior even with the flag on. The read goes through the same
+    resolver the check uses, so a flag flip between runs is honored without a
+    restart. Without a resolver the origin behavior stands: the flag-dependent
+    fire-path behaviors (recording a refused prompt as a failed run, naming the
+    accepted run) do not happen.
     """
+    if not is_trigger_automation(task):
+        return False
     resolver = deps.trigger_poll_resolver
     if resolver is None:
         return False
@@ -3960,11 +3964,7 @@ def _make_reuse_dispatch(deps: FireDeps) -> LaunchDispatch:
                 raise RuntimeError(f"no runner can be reached or woken for session {conv.id}")
         accepted = await _send_prompt(deps, conv, runner_client, task)
         if not accepted and _checks_enabled_for(deps, task):
-            # The continued run must say its prompt never went in: a `succeeded`
-            # run is the accepted-delivery evidence a later trigger check relies
-            # on, and this refusal is not a delivery. Only a task whose checks
-            # run needs that evidence; with the feature off, the run records as
-            # before and nothing changes for existing automations.
+            # A refused prompt must not record delivery for a later trigger check.
             raise PromptNotAcceptedError(
                 f"session {conv.id} did not accept the prompt for task {task.id}"
             )

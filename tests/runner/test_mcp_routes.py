@@ -9,7 +9,10 @@ summarizer, harness forwarding — is driven through the real HTTP handler.
 
 from __future__ import annotations
 
+import contextlib
 import json
+import os
+import subprocess
 import sys
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -39,6 +42,9 @@ SESSION = "conv_mcp"
 pytestmark_procfs = pytest.mark.skipif(
     sys.platform != "linux", reason="the pane-process walk reads Linux procfs"
 )
+
+# Wrapper processes this module spawned; the autouse reaper owns their groups.
+_CLAUDE_TERMINALS: list = []
 EXECUTE = f"/v1/sessions/{SESSION}/mcp/execute"
 
 
@@ -631,6 +637,28 @@ async def test_retained_operation_with_changed_params_is_a_conflict() -> None:
 
 
 # ── /mcp/execute: the harness-tools branch, used by trigger checks only ────
+
+
+@pytest.fixture(autouse=True)
+def _reap_spawned_processes():
+    """Own every process this module spawns: wrapper groups and stubs, after each test."""
+    import signal
+
+    from tests.runner.harness_mcp_stub import reap_spawned_stubs
+
+    yield
+    while _CLAUDE_TERMINALS:
+        process = _CLAUDE_TERMINALS.pop()
+        with contextlib.suppress(OSError, ProcessLookupError):
+            os.killpg(process.pid, signal.SIGTERM)
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            with contextlib.suppress(OSError, ProcessLookupError):
+                os.killpg(process.pid, signal.SIGKILL)
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                process.wait(timeout=5)
+    reap_spawned_stubs()
 
 
 @pytest.fixture
@@ -1681,6 +1709,7 @@ def _claude_terminal(
         cwd=cwd if cwd is not None else tmp_path,
         start_new_session=True,
     )
+    _CLAUDE_TERMINALS.append(process)
 
     def _cli_descendants() -> int:
         """Claude-named carriers of this session id below the wrapper, for readiness."""

@@ -501,29 +501,27 @@ async def test_a_deployment_adapter_returning_an_oversized_part_declines(
     assert not any(key.startswith("omnigent.trigger") for key in saved)
 
 
-async def test_nothing_new_skips_and_advances_the_cursor(store, monkeypatch, db_uri: str) -> None:
+async def test_nothing_new_skips_and_advances_the_cursor(
+    store, monkeypatch, github_builtin, db_uri: str
+) -> None:
+    # The real adapter and store decide; only the runner transport is fake.
     conversation_store, conversation_id = _real_conversation(db_uri)
-    runner = _Runner(session_id=conversation_id)
+    runner = _github_runner('{"total_count": 0, "items": []}', conversation_id)
     _connect(monkeypatch, runner)
-    adapter = _FakeAdapter(False)
-    register_trigger_check_adapter("fake", adapter)
+    task = _task(store, prompt=GITHUB_PROMPT, session_id=conversation_id)
 
     assert (
-        await build_trigger_check(_deps(conversation_store))(
-            _task(store, session_id=conversation_id), NOW
-        )
-        is True
+        await build_trigger_check(_deps(conversation_store, task_store=store))(task, NOW) is True
     )
 
-    saved = conversation_store.get_conversation(conversation_id, label_keys=(SINCE_LABEL,))
-    assert saved.labels == {SINCE_LABEL: format_since(NOW, FAKE_FP)}
+    since_key, _ = trigger_check_label_keys(task.id)
+    saved = conversation_store.get_conversation(conversation_id, label_keys=(since_key,))
+    assert saved.labels == {since_key: format_since(NOW, GITHUB_FP)}
     # With no check time stored, the window starts an hour back.
-    assert adapter.since == [datetime.fromtimestamp(NOW, tz=UTC) - TRIGGER_CHECK_LOOKBACK]
     assert [call["method"] for call in runner.calls] == ["tools/list", "tools/call"]
-    assert runner.calls[1]["params"] == {
-        "name": TOOL,
-        "arguments": {"since": adapter.since[0].isoformat()},
-    }
+    window_start = datetime.fromtimestamp(NOW, tz=UTC) - TRIGGER_CHECK_LOOKBACK
+    expected = window_start.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    assert runner.calls[1]["params"]["arguments"]["query"].endswith(f"created:>={expected}")
 
 
 # The harness fallback: a check whose session tools serve nothing asks the runner for the
@@ -754,16 +752,16 @@ async def test_no_registered_source_polls_at_once_without_a_check(store) -> None
 
 async def test_a_busy_session_wins_over_the_check(store, monkeypatch, db_uri: str) -> None:
     # The real check would skip; a busy session defers its occurrence before the check
-    # is even asked, so no run is recorded and no source is read.
-    register_trigger_check_adapter("fake", _FakeAdapter(False))
+    # is even asked, so no run is recorded and no source is read. The real github
+    # adapter is registered, so the outcome does not depend on a scripted answer.
     conversation_store, conversation_id = _real_conversation(db_uri)
-    runner = _Runner(session_id=conversation_id)
+    runner = _github_runner('{"total_count": 0, "items": []}', conversation_id)
     lookup = _connect(monkeypatch, runner)
-    task = _task(store, session_id=conversation_id)
+    task = _task(store, prompt=GITHUB_PROMPT, session_id=conversation_id)
     busy = AsyncMock(return_value=task.next_run_at + 90)
     scheduler, clock = _scheduler(
         store,
-        trigger_check=build_trigger_check(_deps(conversation_store)),
+        trigger_check=build_trigger_check(_deps(conversation_store, task_store=store)),
         busy_until=busy,
     )
     fire = AsyncMock()
@@ -959,36 +957,79 @@ def test_the_seen_label_stays_within_its_cap_and_keeps_the_first_keys() -> None:
     assert len(hashes) == 20
 
 
+class _WindowRunner(_Runner):
+    """A github runner whose search answers only items created inside the query window.
+
+    The item list carries each item's creation time, and the reply filters by the
+    ``created:>=`` bound the check asked for, the way the real source does — so an
+    item outside the window is genuinely not returned.
+    """
+
+    def __init__(self, items: list[tuple[str, int]], session_id: str) -> None:
+        probe = _github_runner("", session_id)
+        super().__init__(schemas=probe.schemas, session_id=session_id)
+        self.items = items
+
+    async def post(self, path: str, *, json: dict, timeout: float) -> _Response:
+        if json.get("method") != "tools/call":
+            return await super().post(path, json=json, timeout=timeout)
+        self.calls.append(json)
+        query = json["params"]["arguments"]["query"]
+        bound = datetime.fromtimestamp(0, tz=UTC)
+        marker = "created:>="
+        if marker in query:
+            bound = datetime.strptime(query.rsplit(marker, 1)[1], "%Y-%m-%dT%H:%M:%SZ").replace(
+                tzinfo=UTC
+            )
+        kept = [
+            {"html_url": url, "created_at": datetime.fromtimestamp(at, tz=UTC).isoformat()}
+            for url, at in self.items
+            if datetime.fromtimestamp(at, tz=UTC) >= bound
+        ]
+        return _Response(
+            {"result": {"output": json.dumps({"total_count": len(kept), "items": kept})}},
+            self.status,
+        )
+
+
 async def test_an_item_created_during_a_long_run_is_reported_by_the_next_check(
     store, monkeypatch, github_builtin, db_uri: str
 ) -> None:
     conversation_store, conversation_id = _real_conversation(db_uri)
-    runner = _github_runner(_search(ITEM_A), conversation_id)
+    runner = _WindowRunner([(ITEM_A, NOW - 60), (ITEM_B, NOW + 300)], conversation_id)
     _connect(monkeypatch, runner)
     task_id = _task(store, prompt=GITHUB_PROMPT, session_id=conversation_id).id
     check = build_trigger_check(_deps(conversation_store, task_store=store))
 
-    # The check at T finds A and sends. B is created at T+300, while the run is still going.
+    # The check at T finds A — the window reaches an hour back — and sends.
     assert await check(store.get(task_id), NOW) is False
-    # The run ends at T+600, and that end time is stamped as last_run_at.
-    _record_poll(
-        store,
+    # The run starts at T+60 and only then finishes at T+600: a long run, with its
+    # start and end recorded separately, and the end stamped as last_run_at.
+    run_id = uuid.uuid4().hex
+    store.create_run(
+        run_id,
         task_id,
-        NOW + 600,
-        conversation=conversation_store,
-        conversation_id=conversation_id,
+        "succeeded",
+        scheduled_at=NOW + 60,
+        fired_at=NOW + 60,
+        finished_at=NOW + 600,
     )
-    runner.reply = {"result": {"output": _search(ITEM_A, ITEM_B)}}
+    conversation_store.set_labels(
+        conversation_id, {ACCEPTED_LABEL: format_accepted(run_id, NOW + 60)}
+    )
+    store.update(task_id, last_run_at=NOW + 600)
 
-    # The window starts at the accepted poll's start less the overlap: the run
-    # that began there handled everything before it, and B, created before that
-    # start, sits inside the window's edge and is still unseen.
+    # The window starts at the accepted run's start less the overlap, so B — created
+    # during the run, before its start plus the overlap — is inside it, is returned
+    # by the source, is unseen, and answers "new".
     assert await check(store.get(task_id), NOW + 700) is False
     query = runner.calls[-1]["params"]["arguments"]["query"]
     window_start = datetime.fromtimestamp(
-        NOW + 600 - int(TRIGGER_CHECK_OVERLAP.total_seconds()), tz=UTC
+        NOW + 60 - int(TRIGGER_CHECK_OVERLAP.total_seconds()), tz=UTC
     ).strftime("%Y-%m-%dT%H:%M:%SZ")
     assert query.endswith(f"created:>={window_start}")
+    # The fake honoured the window: both items fall inside it (A's hash is already
+    # handled), and B — created during the run — answers "new" above.
     # An item indexed a minute after B's creation is still inside that window.
     start = datetime.strptime(query.rsplit("created:>=", 1)[1], "%Y-%m-%dT%H:%M:%SZ").replace(
         tzinfo=UTC
@@ -1827,11 +1868,12 @@ async def test_disabling_while_the_call_is_held_writes_no_label(
 
 
 async def test_an_authorized_owner_gets_the_check_unchanged(
-    store, monkeypatch, github_builtin
+    store, monkeypatch, github_builtin, db_uri: str
 ) -> None:
     permissions = _Permissions()
     observed_owner: list[str | None] = []
-    runner = _github_runner('{"total_count": 0, "items": []}')
+    conversation_store, conversation_id = _real_conversation(db_uri)
+    runner = _github_runner('{"total_count": 0, "items": []}', conversation_id)
     real_post = runner.post
 
     async def observing_post(path, *, json, timeout):
@@ -1841,16 +1883,16 @@ async def test_an_authorized_owner_gets_the_check_unchanged(
 
     runner.post = observing_post
     lookup = _connect(monkeypatch, runner)
-    task = _task(store, prompt=GITHUB_PROMPT, user_id="owner-1")
-    conversations = _Conversations()
+    task = _task(store, prompt=GITHUB_PROMPT, user_id="owner-1", session_id=conversation_id)
     result = await build_trigger_check(
-        _deps(conversations, permission_store=permissions), _resolver(True)
+        _deps(conversation_store, task_store=store, permission_store=permissions),
+        _resolver(True),
     )(task, NOW)
 
     assert result is True
     lookup.assert_awaited_once()
     assert permissions.user_lookups == ["owner-1"]
-    assert permissions.access_checks == [("owner-1", SESSION_ID, LEVEL_OWNER)]
+    assert permissions.access_checks == [("owner-1", conversation_id, LEVEL_OWNER)]
     assert [call["method"] for call in runner.calls] == ["tools/list", "tools/call"]
     assert observed_owner == ["owner-1"]
 
@@ -3032,3 +3074,112 @@ async def test_an_accepted_poll_without_a_pending_seen_label_writes_nothing(
         conversation_id, label_keys=(ACCEPTED_LABEL,)
     ).labels
     assert ACCEPTED_LABEL not in saved
+
+
+async def test_a_non_trigger_automation_keeps_the_origin_refusal_behavior(
+    store, monkeypatch, db_uri: str
+) -> None:
+    # A continued automation without a trigger header never runs a check, so a
+    # refused prompt keeps the origin outcome even with the flag on: the run
+    # records succeeded, and no accepted label exists.
+    from omnigent.server.routes import sessions as route_sessions
+
+    conversation_store, conversation_id = _real_conversation(db_uri)
+    _connect(monkeypatch, _Runner(session_id=conversation_id))
+    task_id = _task(store, prompt="Send the weekly status digest.", session_id=conversation_id).id
+
+    refused = route_sessions._SessionEventDispatchResult(
+        item_id=None, pending_id=None, accepted=False
+    )
+    monkeypatch.setattr(
+        route_sessions, "_dispatch_session_event_to_runner", AsyncMock(return_value=refused)
+    )
+    monkeypatch.setattr(route_sessions, "_ensure_runner_session_initialized", AsyncMock())
+    monkeypatch.setattr(fire_mod, "_agent_revision", AsyncMock(return_value=None))
+    monkeypatch.setattr(fire_mod, "_check_timer_wake", AsyncMock())
+    monkeypatch.setattr(
+        route_sessions,
+        "ensure_runner_connected",
+        AsyncMock(side_effect=lambda **kwargs: (object(), kwargs["conv"])),
+    )
+    from omnigent.server.scheduled.dispatch_scheduler import StartupLease
+
+    task = store.get(task_id)
+    run = store.claim_scheduled_run(
+        task,
+        now=task.next_run_at,
+        next_run_at=task.next_run_at + 600,
+        host_id=uuid.uuid4().hex,
+        lease_seconds=600,
+    )
+    assert run is not None
+    lease = StartupLease(store, run, now=lambda: task.next_run_at, lease_seconds=600)
+    fire_deps = _deps(conversation_store, task_store=store)
+    fire_deps.trigger_poll_resolver = _resolver(enabled=True)
+    await fire_mod.ClaimedRunExecutor(fire_deps).fire(task, lease)
+
+    runs, _ = store.list_runs(scheduled_task_id=task_id, limit=10)
+    [fire_run] = runs
+    assert fire_run.status == "succeeded"
+    assert fire_run.error_code is None
+    saved = conversation_store.get_conversation(
+        conversation_id, label_keys=(ACCEPTED_LABEL,)
+    ).labels
+    assert ACCEPTED_LABEL not in saved
+
+
+async def test_an_oversized_reply_is_never_parsed_and_writes_no_labels(
+    store, monkeypatch, github_builtin, db_uri: str
+) -> None:
+    # The runner's reply is larger than the response bound: it is never parsed, the
+    # check is inconclusive, its poll is sent, and no label moves — an oversized
+    # answer must not certify anything.
+    from omnigent.server.scheduled.trigger_check import TRIGGER_CHECK_RESPONSE_MAX_BYTES
+
+    conversation_store, conversation_id = _real_conversation(db_uri)
+    runner = _github_runner("", conversation_id)
+    runner.reply_content = b"x" * (TRIGGER_CHECK_RESPONSE_MAX_BYTES + 1)
+    _connect(monkeypatch, runner)
+    task_id = _task(store, prompt=GITHUB_PROMPT, session_id=conversation_id).id
+    check = build_trigger_check(_deps(conversation_store, task_store=store))
+
+    assert await check(store.get(task_id), NOW) is False
+    saved = conversation_store.get_conversation(
+        conversation_id, label_keys=(SINCE_LABEL, SEEN_LABEL, ACCEPTED_LABEL)
+    ).labels
+    assert saved == {}
+
+
+async def test_an_old_runner_answers_the_harness_fallback_with_its_own_listing(
+    store, monkeypatch, github_builtin, db_uri: str
+) -> None:
+    # A runner from before the harness bridge ignores the ``harness_tools`` field
+    # and answers with its session's own listing: the search tool the session
+    # itself serves answers the check, exactly as the session's tools always did.
+    conversation_store, conversation_id = _real_conversation(db_uri)
+    runner = _Runner(
+        session_id=conversation_id,
+        schemas=[
+            {
+                "name": "github__search_issues",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"query": {"type": "string"}, "perPage": {"type": "number"}},
+                    "required": ["query"],
+                },
+            }
+        ],
+        reply={"result": {"output": '{"total_count": 0, "items": []}'}},
+        harness_schemas=None,
+    )
+    _connect(monkeypatch, runner)
+    task_id = _task(store, prompt=GITHUB_PROMPT, session_id=conversation_id).id
+    check = build_trigger_check(_deps(conversation_store, task_store=store))
+
+    assert await check(store.get(task_id), NOW) is True
+    since_key, _ = trigger_check_label_keys(task_id)
+    saved = conversation_store.get_conversation(conversation_id, label_keys=(since_key,)).labels
+    assert saved == {since_key: format_since(NOW, GITHUB_FP)}
+    # The old runner answered the harness request with its session listing: one
+    # listing per check, never two.
+    assert [call["method"] for call in runner.calls] == ["tools/list", "tools/call"]

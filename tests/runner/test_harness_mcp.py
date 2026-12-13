@@ -28,6 +28,15 @@ GITHUB_SCHEMA_NAMES = HARNESS_TOOL_NAMES
 HARNESS_KEY_ENV = "OMNIGENT_RUNNER_MCP_DISABLED_SERVERS_ACTIVE_HARNESSES"
 
 
+@pytest.fixture(autouse=True)
+def _reap_spawned_stubs():
+    """Own every stub this module spawns: stop and reap them after each test."""
+    from tests.runner.harness_mcp_stub import reap_spawned_stubs
+
+    yield
+    reap_spawned_stubs()
+
+
 @pytest.fixture
 def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """An isolated home, config root and admission state the test writes."""
@@ -898,4 +907,22 @@ async def test_a_tool_beyond_the_discovery_limit_refuses_the_server(
 
     assert schemas == []
     assert failures == {"github": "lists more tools than a check can read"}
+    await harness_mcp.shutdown_harness_mcp()
+
+    # With the limit above both pages, the same server's second page is read and
+    # the search tool is discovered: pagination is followed, not truncated.
+    monkeypatch.setattr(harness_mcp, "MAX_TOOLS_PER_SERVER", 2)
+    schemas, failures = await harness_mcp.list_harness_tools(
+        "github",
+        harness="claude-native",
+        cwd=project,
+        codex_home=None,
+        claude_launch_env=_launch_env(home),
+    )
+
+    assert [schema["name"] for schema in schemas] == [
+        harness_mcp.harness_tool_name("github", "page_one_tool"),
+        harness_mcp.harness_tool_name("github", "search_issues"),
+    ]
+    assert failures == {}
     await harness_mcp.shutdown_harness_mcp()

@@ -151,8 +151,15 @@ def write_stub_script(root: Path) -> Path:
     return script
 
 
+_SPAWNED_STUBS: list = []
+
+
 def spawn_http_stub(stub: StubMcpServer, port: int):
-    """Start the stub as a Streamable HTTP server on *port*; test teardown stops it."""
+    """Start the stub as a Streamable HTTP server on *port*; test teardown stops it.
+
+    Every spawn is registered, so :func:`reap_spawned_stubs` reaps a stub its test
+    never stopped — a readiness failure or an assertion failure — the same way.
+    """
     import subprocess
 
     process = subprocess.Popen(
@@ -166,6 +173,7 @@ def spawn_http_stub(stub: StubMcpServer, port: int):
             "STUB_CALL_LOG": str(stub.log),
         },
     )
+    _SPAWNED_STUBS.append(process)
     import socket
     import time as _time
 
@@ -176,8 +184,29 @@ def spawn_http_stub(stub: StubMcpServer, port: int):
                 return process
         except OSError:
             _time.sleep(0.1)
-    process.terminate()
+    _terminate_and_reap(process)
     raise AssertionError("the HTTP stub never started")
+
+
+def _terminate_and_reap(process) -> None:
+    """Stop one stub process and wait for it, so no test leaves a child behind."""
+    import contextlib
+    import subprocess
+
+    with contextlib.suppress(OSError):
+        process.terminate()
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            process.wait(timeout=5)
+
+
+def reap_spawned_stubs() -> None:
+    """Terminate and reap every stub this module spawned; a test teardown calls it."""
+    while _SPAWNED_STUBS:
+        _terminate_and_reap(_SPAWNED_STUBS.pop())
 
 
 PAGINATING_SERVER_SOURCE = '''
