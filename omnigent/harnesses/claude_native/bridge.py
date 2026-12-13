@@ -5799,7 +5799,7 @@ def _verify_submit_accepted(
                 _SUBMIT_SLOW_ACCEPT_WARN_S,
                 _SUBMIT_VERIFY_TIMEOUT_S,
             )
-        if _subagent_view_shown(pane):
+        if _subagent_view_shown(pane, draft_typed=True):
             # The view opened before the Enter landed; the draft it kept would go to that agent.
             delivery_diagnostics.record_details(verification="subagent_view")
             if bridge_dir is not None:
@@ -7807,7 +7807,7 @@ def _occupying_surface(pane: str) -> str | None:
     return _SHELL_MODE_SURFACE
 
 
-def _subagent_view_shown(pane: str) -> bool:
+def _subagent_view_shown(pane: str, *, draft_typed: bool = False) -> bool:
     """
     Return whether the input box sends to a background agent instead of main.
 
@@ -7817,6 +7817,8 @@ def _subagent_view_shown(pane: str) -> bool:
     box's ``Message @<agent>…`` placeholder.
 
     :param pane: Captured pane text from :func:`_capture_pane`.
+    :param draft_typed: Whether the bridge typed into the box. Its draft replaces
+        the placeholder and may read like one, so only the panel tells.
     :returns: ``True`` when the framed input box belongs to a background agent's view.
     """
     lines = pane.splitlines()
@@ -7828,6 +7830,8 @@ def _subagent_view_shown(pane: str) -> bool:
         main_row = _AGENT_PANEL_MAIN_ROW.match(line)
         if main_row is not None:
             return main_row.group(1) == "◯"
+    if draft_typed:
+        return False
     return _SUBAGENT_COMPOSER_PLACEHOLDER.match(box.rows[0].strip()) is not None
 
 
@@ -7855,7 +7859,7 @@ def _refuse_if_subagent_view_opened(
 
     :raises ClaudeInputBoxOccupied: A fresh capture shows the view; its Enter sends to that agent.
     """
-    if _subagent_view_shown(_capture_pane(socket_path, tmux_target)):
+    if _subagent_view_shown(_capture_pane(socket_path, tmux_target), draft_typed=True):
         _clear_composer(socket_path, tmux_target, bridge_dir=bridge_dir)
         raise _subagent_view_refusal()
 

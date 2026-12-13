@@ -35,7 +35,7 @@ class _FakeClaudeFooter:
     box's rule, shows ``Message @<agent>…`` in the empty box and sends Enter's
     draft to that agent. The view and main share one draft. *person_opens_agent_view_at*
     opens agent 1's view at the next ``"paste"``, swallowed ``"Enter"``, or right
-    after a ``"capture"`` that shows a draft.
+    after a ``"capture"`` that shows a draft. The first *enters_lost* Enters do nothing.
     """
 
     focus: str = "input"
@@ -46,6 +46,7 @@ class _FakeClaudeFooter:
     sent_to_agent: list[str] = field(default_factory=list)
     keys: list[str] = field(default_factory=list)
     person_opens_agent_view_at: str | None = None
+    enters_lost: int = 0
 
     def pane(self) -> str:
         """
@@ -98,6 +99,9 @@ class _FakeClaudeFooter:
         elif key == _CLEAR_ONE_ROW_COMPOSER:
             self.draft = ""
         elif key == "Enter":
+            if self.enters_lost:
+                self.enters_lost -= 1
+                return
             if self.person_opens_agent_view_at == "Enter":
                 self.person_opens_agent_view_at, self.viewing = None, 1
                 return
@@ -284,6 +288,22 @@ def test_an_agent_view_cut_off_above_its_panel_gets_nothing(
         inject_user_message(bridge_dir, content="hello")
 
     assert tui.keys == []
+
+
+@pytest.mark.parametrize("enters_lost", [0, 1], ids=["first-enter", "retried-enter"])
+def test_a_message_that_reads_like_the_agent_placeholder_reaches_main(
+    enters_lost: int, bridge_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With no agent panel on screen, a pasted draft is not taken for the view's placeholder."""
+    monkeypatch.setattr(claude_native_bridge, "_SUBMIT_RETRY_INTERVAL_S", 0.02)
+    tui = _FakeClaudeFooter(enters_lost=enters_lost)
+    _drive(monkeypatch, tui)
+    render = tui.pane
+    monkeypatch.setattr(tui, "pane", lambda: render().rsplit(_RULE, 1)[0] + _RULE)
+
+    inject_user_message(bridge_dir, content="Message @team: deploying now…")
+
+    assert tui.submitted == ["Message @team: deploying now…"]
 
 
 @pytest.mark.parametrize(
