@@ -864,6 +864,10 @@ describe("Factory during project creation", () => {
     if (screen.queryByTestId("new-project-workspace") === null) {
       fireEvent.click(screen.getByRole("button", { name: /Working directory/ }));
     }
+    const fromName = screen.getByRole("checkbox", {
+      name: "Create a folder using the project name",
+    });
+    if (fromName.getAttribute("aria-checked") === "true") fireEvent.click(fromName);
     fireEvent.click(screen.getByRole("button", { name: "Working directory: Not selected" }));
     fireEvent.click(screen.getByRole("button", { name: "Select test folder" }));
   }
@@ -881,7 +885,7 @@ describe("Factory during project creation", () => {
     ).toBeVisible();
   });
 
-  it("opens a connected-host working directory, still optional, whenever Factory is on", async () => {
+  it("opens a connected-host working directory whenever Factory makes it required", async () => {
     mocks.serverInfo = {
       ...projectServerInfo,
       features: { ...projectServerInfo.features, factory: true },
@@ -889,13 +893,13 @@ describe("Factory during project creation", () => {
     renderButton([laptop]);
 
     const workingDirectory = screen.getByRole("button", {
-      name: "Working directory (optional)",
+      name: "Working directory (required)",
     });
     const factory = screen.getByRole("switch", { name: "Factory" });
-    expect(workingDirectory).toHaveTextContent("Working directory (optional)");
+    expect(workingDirectory).toHaveTextContent("Working directory (required)");
     expect(
       screen.getByRole("checkbox", { name: "Create a folder using the project name" }),
-    ).toBeVisible();
+    ).toBeChecked();
 
     fireEvent.click(workingDirectory);
     expect(
@@ -906,7 +910,7 @@ describe("Factory during project creation", () => {
     expect(workingDirectory).toHaveTextContent("Working directory (optional)");
 
     fireEvent.click(factory);
-    expect(workingDirectory).toHaveTextContent("Working directory (optional)");
+    expect(workingDirectory).toHaveTextContent("Working directory (required)");
     expect(
       screen.getByRole("checkbox", { name: "Create a folder using the project name" }),
     ).toBeVisible();
@@ -1248,6 +1252,9 @@ describe("Factory during project creation", () => {
         });
         fireEvent.click(screen.getByRole("option", { name: "Desktop" }));
       }
+      expect(screen.getByTestId("new-project-workspace")).toHaveTextContent(
+        "~/omnigent-projects/garden",
+      );
       fireEvent.click(screen.getByTestId("new-project-confirm"));
 
       const host = selectDesktop ? desktop.host_id : laptop.host_id;
