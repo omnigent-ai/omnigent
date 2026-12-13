@@ -11,6 +11,17 @@ from omnigent.entities.conversation import synthesize_conversation_title
 
 ImportSource = Literal["claude", "codex", "kimi", "kiro", "opencode", "pi", "qwen"]
 
+# How messages name each harness ("Codex session '…' was not found").
+IMPORT_SOURCE_LABELS: dict[str, str] = {
+    "claude": "Claude Code",
+    "codex": "Codex",
+    "kimi": "Kimi",
+    "kiro": "Kiro",
+    "opencode": "OpenCode",
+    "pi": "Pi",
+    "qwen": "Qwen Code",
+}
+
 # Upper bound on items in one imported session. The import API rejects a larger
 # session; the Codex loader may first trim it to its last compaction.
 MAX_IMPORT_ITEMS = 100_000
@@ -53,6 +64,16 @@ class SessionImportNotFoundError(FileNotFoundError):
     """Raised when a requested local harness session cannot be found."""
 
 
+class SessionImportEmptyError(SessionImportNotFoundError):
+    """Raised when a local session exists but holds no history to import.
+
+    Typically a harness opened and closed without a prompt. Nothing is lost by
+    not importing it, so callers report it as skipped rather than failed. It
+    subclasses :class:`SessionImportNotFoundError` so callers that predate it
+    still treat it as an unimportable session.
+    """
+
+
 @dataclass(frozen=True)
 class LocalSessionImport:
     """One local transcript normalized for the import API."""
@@ -70,6 +91,9 @@ class LocalSessionImport:
     archived: bool = False
     # Whether the loader cut the history to its last compaction to fit the import caps.
     trimmed: bool = False
+    # Latest items the loader left out because the history was over the import
+    # item cap (0 when nothing was trimmed); see ``omnigent.session_import.local``.
+    trimmed_item_count: int = 0
 
     @property
     def title(self) -> str | None:

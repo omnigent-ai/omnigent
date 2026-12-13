@@ -8,7 +8,6 @@ import json
 import logging
 import os
 import re
-import sqlite3
 import tempfile
 from collections.abc import AsyncIterator, Coroutine, Iterable, Iterator, Mapping, Sequence
 from hashlib import sha256
@@ -18,7 +17,7 @@ from typing import Any, NamedTuple, TypeVar, cast, get_args
 
 import httpx
 
-from omnigent.entities import NewConversationItem, parse_item_data
+from omnigent.entities import MessageData, NewConversationItem, parse_item_data
 from omnigent.harnesses.claude_native.bridge import (
     RESUME_COPY_MARKER_SUFFIX,
     ClaudeTranscriptItem,
@@ -59,6 +58,7 @@ from omnigent.session_import.models import (
     MAX_IMPORT_ITEMS,
     ImportSource,
     LocalSessionImport,
+    SessionImportEmptyError,
     SessionImportNotFoundError,
     from_last_compaction,
     import_item_payload,
@@ -88,6 +88,30 @@ def _exceeds_compaction_trim_size(path: Path) -> bool:
         return path.stat().st_size > _IMPORT_COMPACT_TRIM_BYTES
     except OSError:
         return False
+
+
+def _str_in(value: object, choices: frozenset[str] | set[str]) -> bool:
+    """``value in choices`` for a JSON field that may hold a list or dict.
+
+    A malformed record's list/dict field would raise ``unhashable type`` and
+    fail the whole session; it only skips that record instead.
+    """
+    return isinstance(value, str) and value in choices
+
+
+def _codex_has_visible_history(items: Sequence[NewConversationItem]) -> bool:
+    """Whether a Codex session has anything beyond its injected context.
+
+    Codex records hidden context (AGENTS.md, environment) as user messages
+    before the first prompt, so a session closed without one holds only those
+    and would import as a blank session. A compaction baseline counts as
+    history even when its summary is hidden.
+    """
+    return any(
+        item.response_id == "codex:compaction"
+        or not (isinstance(item.data, MessageData) and item.data.is_meta)
+        for item in items
+    )
 
 
 def _bounded_response_id(response_id: str) -> str:
@@ -147,7 +171,7 @@ def _recent_unique_session_ids(
 def _pi_session_id_from_path(path: Path) -> str | None:
     """Read a safe native session id from a Pi transcript header."""
     try:
-        with path.open(encoding="utf-8") as handle:
+        with path.open(encoding="utf-8", errors="replace") as handle:
             header = json.loads(handle.readline())
     except (OSError, ValueError):
         return None
@@ -184,6 +208,10 @@ def _opencode_store_is_v1(db: Path) -> bool:
 
     Read-only and best effort: an unreadable store reports ``False``.
     """
+    try:
+        import sqlite3
+    except ImportError:
+        return False
     try:
         with contextlib.closing(
             sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True, timeout=1.0)
@@ -287,8 +315,11 @@ def _codex_rollout_meta(path: Path) -> dict[str, object] | None:
     read. ``None`` when the file is unreadable or does not start with one.
     """
     try:
-        with path.open(encoding="utf-8") as handle:
-            first = handle.readline()
+        with path.open("rb") as handle:
+            # Bytes, not text: a text read decodes ahead of the first line, so
+            # one bad byte later in the file used to raise here and fail the
+            # whole Codex listing.
+            first = handle.readline().decode("utf-8", errors="replace")
     except OSError:
         return None
     try:
@@ -484,28 +515,49 @@ def _normalize_recency(recency: float) -> float:
     return recency / 1000.0 if recency > 1e12 else recency
 
 
-def list_recent_sessions_across_harnesses(*, limit: int) -> list[tuple[ImportSource, str]]:
+class RecentLocalSessions(list[tuple[ImportSource, str]]):
+    """``(source, session_id)`` pairs, plus the harnesses whose listing failed.
+
+    A list subclass so callers (and test doubles returning a plain list) keep
+    working; read the extra field with ``getattr(result, "skipped_harnesses", ())``.
+    """
+
+    skipped_harnesses: tuple[tuple[ImportSource, str], ...] = ()
+
+
+def list_recent_sessions_across_harnesses(*, limit: int) -> RecentLocalSessions:
     """Return the ``limit`` most recent sessions across every harness, newest first.
 
     Unlike calling :func:`list_recent_local_session_ids` per harness (which would
     yield ``limit`` *each*), this merges all harnesses into one global recency
     order and keeps the top ``limit`` — so "last N" means N total. A harness with
-    no history or an unavailable CLI is skipped.
+    no history or an unavailable CLI is skipped quietly; one whose listing
+    fails is skipped too and named in ``skipped_harnesses`` as ``(source,
+    exception class name)`` so the caller can say so.
     """
     scored: list[tuple[float, ImportSource, str]] = []
+    skipped_harnesses: list[tuple[ImportSource, str]] = []
     for source in get_args(ImportSource):
         try:
             recent = _recent_local_sessions_with_recency(source, limit=limit)
-        except (SessionImportNotFoundError, OSError, ValueError, TypeError):
+        except SessionImportNotFoundError:
+            continue
+        except Exception as exc:
+            # One harness's broken reader (a missing optional module, a corrupt
+            # index) must not hide every other harness's sessions.
+            _logger.warning("Skipping %s sessions: listing them failed", source, exc_info=True)
+            skipped_harnesses.append((source, type(exc).__name__))
             continue
         scored.extend((_normalize_recency(recency), source, sid) for sid, recency in recent)
     scored.sort(key=lambda entry: (entry[0], entry[2]), reverse=True)
-    return [(source, sid) for _, source, sid in scored[:limit]]
+    result = RecentLocalSessions((source, sid) for _, source, sid in scored[:limit])
+    result.skipped_harnesses = tuple(skipped_harnesses)
+    return result
 
 
 def _claude_workspace(transcript_path: Path) -> str | None:
     """Read the first usable cwd recorded in a Claude transcript."""
-    with transcript_path.open(encoding="utf-8") as handle:
+    with transcript_path.open(encoding="utf-8", errors="replace") as handle:
         for line in handle:
             try:
                 record = json.loads(line)
@@ -529,7 +581,7 @@ def _claude_native_title(transcript_path: Path) -> str | None:
     custom: str | None = None
     ai: str | None = None
     try:
-        with transcript_path.open(encoding="utf-8") as handle:
+        with transcript_path.open(encoding="utf-8", errors="replace") as handle:
             for line in handle:
                 if "-title" not in line:  # cheap prefilter; the type is custom-title / ai-title
                     continue
@@ -780,7 +832,7 @@ def load_claude_session(
     ]
     capped = _items_within_import_cap(items) if full_history else items
     if not capped:
-        raise SessionImportNotFoundError(
+        raise SessionImportEmptyError(
             f"Claude Code session {session_id!r} has no importable history"
         )
     return LocalSessionImport(
@@ -796,7 +848,7 @@ def load_claude_session(
 def _codex_message_data(payload: dict[str, object]) -> dict[str, object] | None:
     """Convert a visible Codex message payload to Omnigent message data."""
     role = payload.get("role")
-    if role not in {"user", "assistant"}:
+    if not isinstance(role, str) or role not in {"user", "assistant"}:
         return None
     expected_type = "input_text" if role == "user" else "output_text"
     raw_content = payload.get("content")
@@ -809,7 +861,7 @@ def _codex_message_data(payload: dict[str, object]) -> dict[str, object] | None:
         text = block.get("text")
         if isinstance(text, str) and text:
             content.append({"type": expected_type, "text": text})
-        elif role == "user" and block.get("type") in {"input_image", "input_file"}:
+        elif role == "user" and _str_in(block.get("type"), {"input_image", "input_file"}):
             content.append(dict(block))
     if not content:
         return None
@@ -869,7 +921,7 @@ def _codex_response_item(
     data: dict[str, object] | None = None
     if item_type == "message":
         data = _codex_message_data(payload)
-    elif item_type in {"function_call", "custom_tool_call"}:
+    elif _str_in(item_type, {"function_call", "custom_tool_call"}):
         name = payload.get("name")
         arguments = payload.get("arguments" if item_type == "function_call" else "input")
         call_id = payload.get("call_id")
@@ -884,7 +936,7 @@ def _codex_response_item(
             if isinstance(namespace, str) and namespace:
                 data["namespace"] = namespace
             normalized_type = "function_call"
-    elif item_type in {"function_call_output", "custom_tool_call_output"}:
+    elif _str_in(item_type, {"function_call_output", "custom_tool_call_output"}):
         call_id = payload.get("call_id")
         output = _codex_tool_output(payload.get("output"))
         if isinstance(call_id, str) and output is not None:
@@ -942,7 +994,7 @@ def _codex_thread_name_from_index(home: Path, session_id: str) -> str | None:
     index = home / "session_index.jsonl"
     name: str | None = None
     try:
-        with index.open(encoding="utf-8") as handle:
+        with index.open(encoding="utf-8", errors="replace") as handle:
             for line in handle:
                 if session_id not in line:  # cheap prefilter before JSON parse
                     continue
@@ -970,6 +1022,10 @@ def _codex_thread_row(home: Path, session_id: str) -> dict[str, object] | None:
     Older stores answer only for a thread the newer, readable ones lack, such as one
     recorded before a store upgrade. An unreadable store yields no row instead.
     """
+    try:
+        import sqlite3
+    except ImportError:
+        return None
     dbs = sorted(home.glob("state_*.sqlite"), key=_codex_state_db_version, reverse=True)
     for db in dbs:
         try:
@@ -1064,7 +1120,7 @@ def _codex_thread_archived(
 
 def _codex_rollout_records(path: Path) -> Iterator[dict[str, object]]:
     """Yield a rollout's records that carry a dict ``payload``, skipping malformed lines."""
-    with path.open(encoding="utf-8") as handle:
+    with path.open(encoding="utf-8", errors="replace") as handle:
         for line in handle:
             try:
                 record = json.loads(line)
@@ -1263,8 +1319,8 @@ def load_codex_session(
         chain(inherited, [] if first is None else [first], own_records)
     )
     capped = _items_within_import_cap(items)
-    if not capped:
-        raise SessionImportNotFoundError(f"Codex session {session_id!r} has no importable history")
+    if not _codex_has_visible_history(capped):
+        raise SessionImportEmptyError(f"Codex session {session_id!r} has no importable history")
     return LocalSessionImport(
         source="codex",
         external_session_id=session_id,
@@ -1357,7 +1413,7 @@ def load_qwen_session(
     transcript_path = matches[0]
 
     records: list[dict[str, object]] = []
-    with transcript_path.open(encoding="utf-8") as handle:
+    with transcript_path.open(encoding="utf-8", errors="replace") as handle:
         for line in handle:
             try:
                 record = json.loads(line)
@@ -1391,7 +1447,7 @@ def load_qwen_session(
             )
         )
     if not items:
-        raise SessionImportNotFoundError(
+        raise SessionImportEmptyError(
             f"Qwen Code session {session_id!r} has no importable history"
         )
     return LocalSessionImport(
@@ -1419,7 +1475,7 @@ def load_kiro_session(
     if not metadata_path.is_file():
         raise SessionImportNotFoundError(f"Kiro session {session_id!r} was not found")
     try:
-        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+        metadata = json.loads(metadata_path.read_text(encoding="utf-8", errors="replace"))
     except (OSError, ValueError) as exc:
         raise SessionImportNotFoundError(
             f"Kiro session {session_id!r} has unreadable metadata"
@@ -1429,7 +1485,7 @@ def load_kiro_session(
     try:
         messages = [
             message
-            for line in transcript_path.read_text(encoding="utf-8").splitlines()
+            for line in transcript_path.read_text(encoding="utf-8", errors="replace").splitlines()
             if (message := parse_kiro_jsonl_line(line)) is not None
         ]
     except OSError as exc:
@@ -1457,7 +1513,7 @@ def load_kiro_session(
         for message in messages
     )
     if not items:
-        raise SessionImportNotFoundError(f"Kiro session {session_id!r} has no importable history")
+        raise SessionImportEmptyError(f"Kiro session {session_id!r} has no importable history")
     return LocalSessionImport(
         source="kiro",
         external_session_id=session_id,
@@ -1617,7 +1673,7 @@ def _pi_message_items(
                 ),
             ),
         )
-    if role not in {"user", "assistant"}:
+    if not isinstance(role, str) or role not in {"user", "assistant"}:
         return ()
 
     items: list[NewConversationItem] = []
@@ -1782,7 +1838,7 @@ def load_pi_session(
         raise SessionImportNotFoundError(f"Pi session {session_id!r} is ambiguous across projects")
     transcript_path = matches[0]
     records: list[dict[str, object]] = []
-    with transcript_path.open(encoding="utf-8") as handle:
+    with transcript_path.open(encoding="utf-8", errors="replace") as handle:
         for line in handle:
             try:
                 record = json.loads(line)
@@ -1808,7 +1864,7 @@ def load_pi_session(
         )
     )
     if not items:
-        raise SessionImportNotFoundError(f"Pi session {session_id!r} has no importable history")
+        raise SessionImportEmptyError(f"Pi session {session_id!r} has no importable history")
     return LocalSessionImport(
         source="pi",
         external_session_id=session_id,
@@ -1862,7 +1918,7 @@ def load_kimi_session(
         if item.kind == "message"
     )
     if not items:
-        raise SessionImportNotFoundError(f"Kimi session {session_id!r} has no importable history")
+        raise SessionImportEmptyError(f"Kimi session {session_id!r} has no importable history")
     return LocalSessionImport(
         source="kimi",
         external_session_id=session_id,
@@ -2061,9 +2117,7 @@ def load_opencode_session(session_id: str) -> LocalSessionImport:
         for item in _opencode_message_items(message, message_number=message_number)
     )
     if not items:
-        raise SessionImportNotFoundError(
-            f"OpenCode session {session_id!r} has no importable history"
-        )
+        raise SessionImportEmptyError(f"OpenCode session {session_id!r} has no importable history")
     workspace = session.directory.strip() if session.directory else None
     native_title = session.title.strip() if session.title and session.title.strip() else None
     return LocalSessionImport(
@@ -2075,6 +2129,16 @@ def load_opencode_session(session_id: str) -> LocalSessionImport:
     )
 
 
+OMNIGENT_SESSION_ID_HINT = (
+    "That looks like an Omnigent session id; import takes the harness's own session id."
+)
+
+
+# A 32-hex conversation id, or the long numeric id some stores assign: never a
+# harness session id.
+_OMNIGENT_SESSION_ID_RE = re.compile(r"[0-9a-f]{32}|[0-9]{10,}")
+
+
 def load_local_session(
     source: ImportSource, session_id: str, *, full_history: bool = False
 ) -> LocalSessionImport:
@@ -2082,6 +2146,23 @@ def load_local_session(
 
     ``full_history`` keeps a large Claude Code session whole; other harnesses ignore it.
     """
+    try:
+        return _load_uncapped_local_session(source, session_id, full_history=full_history)
+    except SessionImportEmptyError:
+        raise
+    except SessionImportNotFoundError as exc:
+        # People paste the id from an Omnigent URL; say which id is wanted.
+        if str(exc).endswith("was not found") and _OMNIGENT_SESSION_ID_RE.fullmatch(
+            session_id.strip().lower()
+        ):
+            raise SessionImportNotFoundError(f"{exc}. {OMNIGENT_SESSION_ID_HINT}") from exc
+        raise
+
+
+def _load_uncapped_local_session(
+    source: ImportSource, session_id: str, *, full_history: bool = False
+) -> LocalSessionImport:
+    """Load one local session; see :func:`load_local_session`."""
     if source == "claude":
         return load_claude_session(session_id, full_history=full_history)
     if source == "codex":
@@ -2100,6 +2181,8 @@ def load_local_session(
 
 
 __all__ = [
+    "OMNIGENT_SESSION_ID_HINT",
+    "RecentLocalSessions",
     "list_recent_local_session_ids",
     "load_claude_session",
     "load_codex_session",
