@@ -338,7 +338,7 @@ async def test_an_unapproved_project_file_server_is_not_started(
                 }
             )
         )
-    elif approval_metadata == "map":
+    elif approval_metadata == "no-map":
         (home / ".claude.json").write_text(json.dumps({"other": {}}))
 
     schemas, failures = await harness_mcp.list_harness_tools(

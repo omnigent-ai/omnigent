@@ -420,6 +420,15 @@ class _Conversations:
     def delete_label(self, conversation_id: str, key: str) -> None:
         self.labels.pop(key, None)
 
+    def resolve_label_if(
+        self, conversation_id: str, key: str, expected: str, updates: dict[str, str]
+    ) -> bool:
+        matched = self.labels.get(key) == expected
+        if matched:
+            self.labels.pop(key, None)
+        self.labels.update(updates)
+        return matched
+
 
 def _deps(
     conversation_store, runner_router=None, permission_store=None, task_store=None
@@ -463,16 +472,6 @@ async def _check_stored(store, conversations, task_id: str, at: int, enabled=Non
 
 def _search(*urls: str) -> str:
     return json.dumps({"total_count": len(urls), "items": [{"html_url": url} for url in urls]})
-
-
-def _held_check(gate: asyncio.Event):
-    """A check that answers "nothing new" only once ``gate`` is set."""
-
-    async def held(task, now):
-        await gate.wait()
-        return True
-
-    return held
 
 
 class _NoRunnerRouter:
@@ -2485,8 +2484,10 @@ async def test_an_incomplete_page_moves_no_state_and_repeats_its_query(
         datetime.fromtimestamp(NOW - 300, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     )
     if already_seen:
-        # A recorded debt stands; the incomplete page changes nothing.
-        assert later == state
+        # The seeded debt is covered by its acceptance, so the incomplete page
+        # takes a marker — its bound is this check's clamped window, and the
+        # recovery below still holds: the next queries share the marker's bound.
+        assert SEEN_LABEL in later and parse_seen(later[SEEN_LABEL], GITHUB_FP) is not None
     else:
         # Without a recorded state the incomplete search leaves the unresolved
         # marker: the since label stands, and the marker carries the window the
@@ -3092,8 +3093,22 @@ async def test_combined_keys_over_the_label_capacity_send_without_state(
     task = store.get(task.id)
 
     assert await build_trigger_check(_deps(conversations, task_store=store))(task, NOW) is False
-    # The seeded debt stands unchanged; the marker is only for a stateless search.
-    assert conversations.writes == []
+    # The seeded debt is covered, so the over-capacity answer replaces it with
+    # its own marker (known-n debt), and the burst can resolve once the polls
+    # are counted instead of defeating the optimization for good.
+    assert conversations.writes, "a covered state yields to the new marker"
+    marker = parse_seen(conversations.labels[SEEN_LABEL], fingerprint)
+    # Nine keys are unseen after the seeded coverage, so the marker owes one poll.
+    assert marker is not None and marker[1] == frozenset() and marker[2] == 1
+
+    # The marker's debt (three polls for the 22 stateless keys) is covered, the
+    # scope goes quiet, and the check skips again.
+    _record_poll(store, task.id, NOW + 60, conversation=conversations)
+    runner.replies = {"a": _scope_reply(()), "b": _scope_reply(())}
+    quiet = await build_trigger_check(_deps(conversations, task_store=store))(
+        store.get(task.id), NOW + 120
+    )
+    assert quiet is True, "the recovery resumes after the covered state yields"
 
 
 # Slack: a multi-channel check searches each channel once, and records the keys of both.
@@ -4166,3 +4181,64 @@ async def test_enabling_after_a_refused_poll_polls_until_an_accepted_one(
         tzinfo=UTC
     )
     assert bound == datetime.fromtimestamp(run.fired_at, tz=UTC) - TRIGGER_CHECK_OVERLAP
+
+
+async def test_a_cancelled_check_cannot_delete_a_successors_marker(
+    store, monkeypatch, github_builtin, db_uri: str
+) -> None:
+    # Check A answers "nothing new" over an incomplete marker's bound, and its
+    # single resolution write is delayed before it lands. Check B records a
+    # newer marker while A's write is still in flight; A is then released.
+    # The write is conditional — it deletes only the marker value A read — so
+    # B's marker survives, and the join means the write cannot land after A's
+    # task ends.
+    conversation_store, conversation_id = _real_conversation(db_uri)
+    task_id = _task(store, prompt=GITHUB_PROMPT, session_id=conversation_id).id
+    since_key, seen_key = trigger_check_label_keys(task_id)
+    fingerprint = GITHUB_FP
+
+    # The standing incomplete marker A resolves, with the accepted poll that
+    # anchors the window.
+    marker_value = format_seen(NOW - 60, (), fingerprint, polls_needed=0, searched_from=NOW - 600)
+    conversation_store.set_labels(
+        conversation_id,
+        {
+            seen_key: marker_value,
+            trigger_check_accepted_key(task_id): format_accepted(
+                fingerprint, "run-a", NOW - 180, 1
+            ),
+        },
+    )
+    store.update(task_id, last_run_at=NOW - 120)
+
+    write_started = threading.Event()
+    release = threading.Event()
+    real_resolve = conversation_store.resolve_label_if
+
+    def gated_resolve(conversation_id_, key, expected, updates):
+        write_started.set()
+        release.wait(5)
+        return real_resolve(conversation_id_, key, expected, updates)
+
+    monkeypatch.setattr(conversation_store, "resolve_label_if", gated_resolve)
+    _connect(monkeypatch, _github_runner('{"total_count": 0, "items": []}', conversation_id))
+    deps = _deps(conversation_store, task_store=store)
+    check_a = _build_trigger_check_real(deps)
+    pending = asyncio.create_task(check_a(store.get(task_id), NOW))
+    await asyncio.wait_for(asyncio.to_thread(write_started.wait), timeout=5)
+
+    # A's write is in flight: check B records a newer marker meanwhile.
+    b_marker = format_seen(NOW, (), fingerprint, polls_needed=0, searched_from=NOW - 300)
+    await asyncio.to_thread(conversation_store.set_labels, conversation_id, {seen_key: b_marker})
+
+    # Release A: its conditional delete runs against B's marker and does not
+    # match, so B's marker survives and A's anchor does not land either.
+    release.set()
+    assert await pending is True
+    saved = conversation_store.get_conversation(
+        conversation_id, label_keys=(since_key, seen_key)
+    ).labels
+    assert saved[seen_key] == b_marker, "B's marker survived A's stale resolution"
+    # A's own proof may land — its nothing-new answer is real — but it cannot
+    # move the window past B's marker: the marker's bound still clamps it.
+    assert since_key in saved, "A's proof anchor still recorded"

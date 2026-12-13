@@ -285,6 +285,34 @@ class _PromptSendProgress:
 
 # Set around a run's dispatch; ``_send_prompt`` marks it just before sending.
 # A shared object rather than a flag, so a mark made in a child task is still seen.
+class _JoinedWrites:
+    """Offloaded label writes that never outlive their check.
+
+    Each write runs shielded, so cancelling the check does not abort it; when the
+    cancellation arrives while a write is in flight, the write is awaited to
+    completion before the check ends. A check cancelled at its deadline
+    therefore finishes its writes before it finishes, and a successor that waits
+    for the check's task — as the scheduler does — cannot have its own writes
+    overtaken by a stale one.
+    """
+
+    def __init__(self) -> None:
+        self._pending: set[asyncio.Task] = set()
+
+    async def run(self, call: Callable[..., Any], /, *args: Any) -> Any:
+        task = asyncio.create_task(asyncio.to_thread(call, *args))
+        self._pending.add(task)
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            # Join the in-flight write: it completes before this check ends.
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
+            raise
+        finally:
+            self._pending.discard(task)
+
+
 _PROMPT_SEND_PROGRESS: ContextVar[_PromptSendProgress | None] = ContextVar(
     "scheduled_prompt_send_progress", default=None
 )
@@ -1164,6 +1192,7 @@ async def _record_unresolved(
     now: int,
     fingerprint: str,
     polls_needed: int,
+    writes: _JoinedWrites | None = None,
 ) -> None:
     """Mark a search whose new result could not be recorded as unresolved.
 
@@ -1176,29 +1205,54 @@ async def _record_unresolved(
     nothing exists since the bound and may skip. While the marker stands the
     window keeps starting at that bound — never at the task's run time, which a
     refused or failed fire also advances — and no answer may skip. A state with
-    recorded hashes is left alone; only a stateless search or a standing marker
-    is written.
+    recorded hashes stands only while its debt is outstanding: uncovered debt is
+    left untouched, and covered state yields to a new marker.
     """
     _since_key, seen_key = trigger_check_label_keys(task.id)
     standing = parse_seen(labels.get(seen_key), fingerprint)
-    if standing is not None and standing[1]:
-        return
     accepted = parse_accepted(labels.get(trigger_check_accepted_key(task.id)), fingerprint)
+    if standing is not None and standing[1]:
+        # Recorded hashes stand only while their debt is outstanding: uncovered
+        # debt is left untouched (a rewrite could shrink it), but covered state
+        # is done, and a later burst takes its marker so the window can resolve.
+        if (
+            valid_seen(
+                labels.get(seen_key), labels.get(trigger_check_accepted_key(task.id)), fingerprint
+            )
+            is None
+        ):
+            return
     try:
-        await asyncio.to_thread(
-            deps.conversation_store.set_labels,
-            conversation.id,
-            {
-                seen_key: format_seen(
-                    now,
-                    (),
-                    fingerprint,
-                    polls_needed=polls_needed,
-                    accepted_base=accepted[2] if accepted is not None else 0,
-                    searched_from=int(since.timestamp()),
-                )
-            },
-        )
+        if writes is not None:
+            await writes.run(
+                deps.conversation_store.set_labels,
+                conversation.id,
+                {
+                    seen_key: format_seen(
+                        now,
+                        (),
+                        fingerprint,
+                        polls_needed=polls_needed,
+                        accepted_base=accepted[2] if accepted is not None else 0,
+                        searched_from=int(since.timestamp()),
+                    )
+                },
+            )
+        else:
+            await asyncio.to_thread(
+                deps.conversation_store.set_labels,
+                conversation.id,
+                {
+                    seen_key: format_seen(
+                        now,
+                        (),
+                        fingerprint,
+                        polls_needed=polls_needed,
+                        accepted_base=accepted[2] if accepted is not None else 0,
+                        searched_from=int(since.timestamp()),
+                    )
+                },
+            )
     except Exception:  # noqa: BLE001 — evidence only; a write failure skips it
         return
 
@@ -1224,6 +1278,11 @@ async def _run_trigger_check_once(
     deps: FireDeps, task: ScheduledTask, now: int, resolver: TriggerPollResolver
 ) -> bool:
     from omnigent.server.routes.sessions import _get_runner_client
+
+    # Every label write below is joined to this check's lifetime: a check
+    # cancelled at its deadline completes its in-flight write before it ends,
+    # and the scheduler waits for that before starting a successor.
+    writes = _JoinedWrites()
 
     if not _live_check_enabled(resolver, task, now):
         return _inconclusive(task, "disabled")
@@ -1392,11 +1451,33 @@ async def _run_trigger_check_once(
             return _inconclusive(task, "disabled")
         if prior is not None and not prior[1] and prior[2] == 0:
             # The empty answer proved nothing exists since the marker's bound:
-            # the since anchor takes over, and the marker's job is done.
-            await asyncio.to_thread(
-                deps.conversation_store.delete_label, conversation.id, seen_key
+            # the since anchor takes over, and the marker's job is done. One
+            # conditional transaction removes the marker only if it is still the
+            # one this check read, so a successor's marker survives a write
+            # delayed past this check's cancellation.
+            marker = labels.get(seen_key)
+            resolve = getattr(deps.conversation_store, "resolve_label_if", None)
+            if resolve is not None:
+                await writes.run(
+                    resolve,
+                    conversation.id,
+                    seen_key,
+                    marker if marker is not None else "",
+                    {since_key: format_since(now, fingerprint)},
+                )
+                return True
+            await writes.run(
+                deps.conversation_store.delete_label,
+                conversation.id,
+                seen_key,
             )
-        await asyncio.to_thread(
+            await writes.run(
+                deps.conversation_store.set_labels,
+                conversation.id,
+                {since_key: format_since(now, fingerprint)},
+            )
+            return True
+        await writes.run(
             deps.conversation_store.set_labels,
             conversation.id,
             {since_key: format_since(now, fingerprint)},
@@ -1407,7 +1488,15 @@ async def _run_trigger_check_once(
         if not _live_check_enabled(resolver, task, now):
             return _inconclusive(task, "disabled")
         await _record_unresolved(
-            deps, conversation, task, labels, since, now, fingerprint, polls_needed=0
+            deps,
+            conversation,
+            task,
+            labels,
+            since,
+            now,
+            fingerprint,
+            polls_needed=0,
+            writes=writes,
         )
         return False
     unseen = {key for key in result.keys if item_key_hash(key) not in handled}
@@ -1423,14 +1512,22 @@ async def _run_trigger_check_once(
         if not _live_check_enabled(resolver, task, now):
             return _inconclusive(task, "disabled")
         await _record_unresolved(
-            deps, conversation, task, labels, since, now, fingerprint, polls_needed=polls_needed
+            deps,
+            conversation,
+            task,
+            labels,
+            since,
+            now,
+            fingerprint,
+            polls_needed=polls_needed,
+            writes=writes,
         )
         return False
     if not _live_check_enabled(resolver, task, now):
         return _inconclusive(task, "disabled")
     # The label records the poll debt and the bound this check searched from,
     # so a later search cannot start after items the debt still holds.
-    await asyncio.to_thread(
+    await writes.run(
         deps.conversation_store.set_labels,
         conversation.id,
         {

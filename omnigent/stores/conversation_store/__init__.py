@@ -1701,6 +1701,22 @@ class ConversationStore(ABC):
         ...
 
     @abstractmethod
+    @abstractmethod
+    def resolve_label_if(
+        self,
+        conversation_id: str,
+        key: str,
+        expected: str,
+        updates: dict[str, str],
+    ) -> bool:
+        """Upsert ``updates`` and delete ``key`` when it still holds ``expected``.
+
+        One transaction: a stale caller whose expected value no longer matches
+        cannot delete a successor's label. ``True`` when the delete matched.
+        """
+        ...
+
+    @abstractmethod
     def delete_label(
         self,
         conversation_id: str,

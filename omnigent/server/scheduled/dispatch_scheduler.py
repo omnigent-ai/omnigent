@@ -817,6 +817,17 @@ class PersistentTaskScheduler:
                 run.check.cancel()
                 self._trigger_checks.pop(key, None)
 
+    async def _join_cancelled_check(self, run: _TriggerCheckRun) -> None:
+        """Wait out a cancelled check's in-flight label write.
+
+        A cancelled check joins its own writes before it ends, so awaiting its
+        task here bounds the wait to that write; without this, a successor's
+        state could be overtaken by a write delayed past the deadline.
+        """
+        run.check.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await run.check
+
     def _forget_trigger_check(self, task: ScheduledTask) -> None:
         """Cancel and forget a task's pending check, if it has one."""
         run = self._trigger_checks.pop((task.workspace_id, task.id), None)
@@ -846,8 +857,8 @@ class PersistentTaskScheduler:
             # pending one and send this poll at once, at the trigger's normal
             # cadence, rather than deferring behind checks that cannot answer.
             if run is not None:
-                run.check.cancel()
                 self._trigger_checks.pop(key, None)
+                await self._join_cancelled_check(run)
             _log_event(
                 _logger.info,
                 "Trigger check for task %s was inconclusive (%s); sending its prompt",
@@ -868,8 +879,8 @@ class PersistentTaskScheduler:
             or run.session_id != task.session_id
         ):
             if run is not None:
-                run.check.cancel()
                 self._trigger_checks.pop(key, None)
+                await self._join_cancelled_check(run)
             in_flight = sum(not pending.check.done() for pending in self._trigger_checks.values())
             if in_flight >= TRIGGER_CHECK_MAX_IN_FLIGHT:
                 _log_event(
@@ -901,8 +912,8 @@ class PersistentTaskScheduler:
                 < TRIGGER_CHECK_TIMEOUT_SECONDS + TRIGGER_CHECK_BACKSTOP_MARGIN_SECONDS
             ):
                 return "defer"
-            run.check.cancel()
             self._trigger_checks.pop(key, None)
+            await self._join_cancelled_check(run)
             _log_event(
                 _logger.info,
                 "Trigger check for task %s was inconclusive (%s); sending its prompt",
