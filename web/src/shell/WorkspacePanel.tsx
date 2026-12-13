@@ -1792,7 +1792,6 @@ function WorkspacePanelImpl({
       setContentSearchFocusSession(null);
       return;
     }
-    if (!open || inert) return;
     // A reopening rail may not take focus on its first frame, so retry for a few frames.
     let frame = 0;
     let attempts = 0;
@@ -1818,7 +1817,8 @@ function WorkspacePanelImpl({
       }
       frame = requestAnimationFrame(focusSearch);
     };
-    focusSearch();
+    // A rail that is closed or inert, such as a narrow window still widening, waits to try.
+    if (open && !inert) focusSearch();
     return () => {
       cancelAnimationFrame(frame);
       for (const type of SEARCH_FOCUS_ABANDON_EVENTS) {

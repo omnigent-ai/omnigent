@@ -886,7 +886,7 @@ describe("WorkspacePanel surface presentation", () => {
       frames.delete(id);
       act(() => callback(0));
     };
-    const { view } = renderWorkspace({
+    const { view, rerender } = renderWorkspace({
       showContentSearch: true,
       rightRailTab: "content-search",
       open: true,
@@ -912,6 +912,30 @@ describe("WorkspacePanel surface presentation", () => {
     press(chord);
     press(chord);
     runFrame();
+    expect(input).toHaveFocus();
+
+    // Inert: acting in the composer while the rail is inert, as after a resize, keeps focus there.
+    const composer = document.createElement("textarea");
+    document.body.append(composer);
+    act(() => input.blur());
+    focus.mockImplementationOnce(() => {});
+    press(chord);
+    rerender({ inert: true });
+    act(() => {
+      fireEvent.pointerDown(composer);
+      composer.focus();
+    });
+    rerender({ inert: false });
+    runFrame();
+    expect(composer).toHaveFocus();
+    composer.remove();
+
+    // Narrow window: a request made while the rail is inert focuses search once it is usable.
+    act(() => document.body.focus());
+    rerender({ inert: true });
+    press(chord);
+    expect(frames.size).toBe(0);
+    rerender({ inert: false });
     expect(input).toHaveFocus();
 
     // Abandonment: a click away, and a window-capture shortcut that stops propagation elsewhere.
