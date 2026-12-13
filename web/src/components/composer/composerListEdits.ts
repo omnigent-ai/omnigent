@@ -358,13 +358,13 @@ function parentLevelDestination(
  */
 function moveItems(
   lines: string[],
+  parsed: ParsedLines,
   index: number,
   lastSelected: number,
   outdent: boolean,
 ): number | null {
   const item = listItemPrefix(lines[index]!);
   if (!item) return null;
-  const parsed = parseLines(lines);
   const placed = listItemOn(lines, parsed, index);
   if (!placed) return null;
   const destination = outdent
@@ -469,11 +469,15 @@ export function composerListIndentEdit(
   const lines = [...before];
   let moved = false;
   let movedThrough = -1;
+  // Parsed once, and again only after a move changes the lines.
+  let parsed: ParsedLines | null = null;
   for (let index = start.line; index <= lastSelected; index += 1) {
     // A selected child already moved with its parent.
-    if (index <= movedThrough) continue;
-    const last = moveItems(lines, index, lastSelected, outdent);
+    if (index <= movedThrough || !listItemPrefix(lines[index]!)) continue;
+    parsed ??= parseLines(lines);
+    const last = moveItems(lines, parsed, index, lastSelected, outdent);
     if (last === null) continue;
+    parsed = null;
     moved = true;
     movedThrough = last;
   }

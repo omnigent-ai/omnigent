@@ -137,19 +137,20 @@ describe("composerListIndentEdit", () => {
   });
 
   it.each([
-    ["the list it left", "1. a\n2. b|\n3. c\n4. d", "1. a\n   1. b|\n2. c\n3. d"],
+    ["the list it left", "1. a\n2. b|\n3. c\n4. d", false, "1. a\n   1. b|\n2. c\n3. d"],
     [
       "the list it joined and the list it left",
       "1. a\n   1. x|\n   2. y\n2. b\n3. c",
+      true,
       "1. a\n2. x|\n   1. y\n3. b\n4. c",
     ],
     [
       "a later item whose marker widens, moving its child",
       "8. a\n   1. x|\n9. b\n   - c",
+      true,
       "8. a\n9. x|\n10. b\n    - c",
     ],
-  ])("renumbers %s", (_case, draft, expected) => {
-    const outdent = draft.includes("   1. x|");
+  ])("renumbers %s", (_case, draft, outdent, expected) => {
     expect(press(draft, outdent)).toBe(expected);
   });
 
@@ -173,6 +174,8 @@ describe("composerListIndentEdit", () => {
     const draft = items.join("\n");
     const edit = composerListIndentEdit(draft, draft.indexOf("\n") + 1, draft.length, false)!;
     expect(draft.slice(0, edit.start) + edit.text + draft.slice(edit.end)).toBe(nested.join("\n"));
+    // No item of a top-level list can move out.
+    expect(composerListIndentEdit(draft, 0, draft.length, true)).toBeNull();
   });
 
   it.each([
