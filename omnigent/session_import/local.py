@@ -4,23 +4,27 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import json
 import logging
 import os
 import re
 import tempfile
-from collections.abc import AsyncIterator, Coroutine, Iterable, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Coroutine, Iterable, Mapping, Sequence
 from hashlib import sha256
 from itertools import chain
 from pathlib import Path
-from typing import Any, NamedTuple, TypeVar, cast, get_args
+from typing import Any, BinaryIO, TypeVar, get_args
 
 import httpx
 
-from omnigent.entities import MessageData, NewConversationItem, parse_item_data
+from omnigent.entities import ErrorData, MessageData, NewConversationItem, parse_item_data
+from omnigent.entities.conversation import synthesize_conversation_title
 from omnigent.harnesses.claude_native.bridge import (
     RESUME_COPY_MARKER_SUFFIX,
     ClaudeTranscriptItem,
+    _dedupe_compact_noop_echo,
+    _transcript_items_from_entry,
     read_transcript_items_from_offset,
 )
 from omnigent.harnesses.claude_native.compaction_snapshot import (
@@ -30,9 +34,12 @@ from omnigent.harnesses.claude_native.compaction_snapshot import (
     preserved_compaction_snapshot,
     read_transcript_records,
 )
-from omnigent.harnesses.codex_native.bridge import bridge_root
+from omnigent.harnesses.codex_native.bridge import bridge_root, read_bridge_state
+from omnigent.harnesses.codex_native.main import _CODEX_THREAD_ID_RE
 from omnigent.harnesses.kimi_native.credentials import resolve_user_kimi_home
 from omnigent.harnesses.kimi_native.forwarder import (
+    KimiWireItem,
+    _row_to_item,
     read_kimi_wire_items,
     workdirs_for_kimi_sessions,
 )
@@ -73,9 +80,151 @@ _MAX_RESPONSE_ID_LENGTH = 64
 _OPENCODE_IMPORT_START_TIMEOUT_SECONDS = 120.0
 _T = TypeVar("_T")
 
-# Claude transcript size above which import keeps only the last compaction onward.
-# See docs/session-compaction.md.
+# Transcript size past which an import is trimmed to its last compaction, since
+# the live agent no longer sees the earlier records. Shared by the Claude and
+# Codex paths; see docs/session-compaction.md.
 _IMPORT_COMPACT_TRIM_BYTES = 2 * 1024 * 1024
+
+# an imported Codex compaction's
+# last_item_id until the import route points it at the item stored before it.
+_CODEX_COMPACTION_PLACEHOLDER_ITEM_ID = "codex:compaction"
+_CODEX_COMPACTION_FALLBACK_SUMMARY = "[Codex compaction — context was compacted in Codex]"
+
+# Most items one imported session keeps, counting the notice that says the rest
+# was left out: the server's own ``session_import.models.MAX_IMPORT_ITEMS``. A
+# longer history keeps its first items instead of failing.
+IMPORT_MAX_ITEMS = 100_000
+IMPORT_TRIMMED_NOTICE_CODE = "import_history_trimmed"
+_IMPORT_TRIMMED_NOTICE_RESPONSE_ID = "import:trimmed"
+
+# Read budget for a Claude or Codex transcript: parsing stops once the kept
+# records reach this many bytes. ``None`` reads every transcript whole; a
+# deployment that bounds import time sets it at startup.
+IMPORT_READ_BUDGET_BYTES: int | None = None
+
+
+def _trimmed_history_notice(dropped: int | None, kept: int) -> NewConversationItem:
+    """The visible last item of a trimmed import, saying what was left out.
+
+    ``dropped`` is ``None`` when reading stopped early, so the rest was never
+    counted and the notice doesn't claim a number.
+    """
+    imported = "item was" if kept == 1 else "items were"
+    if dropped is None:
+        left_out = "later history was left out"
+    else:
+        left_out = f"the {dropped:,} later {'item was' if dropped == 1 else 'items were'} left out"
+    return NewConversationItem(
+        type="error",
+        response_id=_IMPORT_TRIMMED_NOTICE_RESPONSE_ID,
+        data=ErrorData(
+            source="execution",
+            code=IMPORT_TRIMMED_NOTICE_CODE,
+            level="info",
+            title="Later history not imported",
+            message=(
+                f"This session was too long to import in full, so only its first "
+                f"{kept:,} {imported} imported; {left_out}."
+            ),
+        ),
+    )
+
+
+def cap_import_items(
+    items: Sequence[NewConversationItem],
+    *,
+    max_items: int = IMPORT_MAX_ITEMS,
+) -> tuple[tuple[NewConversationItem, ...], int]:
+    """Keep the first history that fits in ``max_items``.
+
+    Returns ``(items, dropped)``. Under the cap the items are returned unchanged
+    with ``dropped == 0``. Over it, the first ``max_items - 1`` items are kept
+    and a notice item naming the number of dropped items is appended.
+    """
+    if len(items) <= max_items:
+        return tuple(items), 0
+    kept = tuple(items[: max_items - 1])
+    dropped = len(items) - len(kept)
+    return (*kept, _trimmed_history_notice(dropped, len(kept))), dropped
+
+
+def _cap_session_items(session: LocalSessionImport) -> LocalSessionImport:
+    """Apply :func:`cap_import_items`.
+
+    A session from a budgeted read (:func:`_read_claude_head`,
+    :func:`_read_codex_head`) is already within the cap and passes through.
+    """
+    items, dropped = cap_import_items(session.items, max_items=IMPORT_MAX_ITEMS)
+    if dropped == 0:
+        return session
+    return dataclasses.replace(session, items=items, trimmed_item_count=dropped)
+
+
+def _budgeted_session(session: LocalSessionImport, *, stopped_early: bool) -> LocalSessionImport:
+    """Close a budgeted read: the notice goes last when reading stopped early."""
+    if not stopped_early:
+        return session
+    # Loaders without their own item stop (Qwen, Pi, Kiro, Kimi) can read more
+    # than the cap within the byte budget; keep the first ones, as Claude/Codex do.
+    kept = session.items[: IMPORT_MAX_ITEMS - 1]
+    notice = _trimmed_history_notice(None, len(kept))
+    return dataclasses.replace(session, items=(*kept, notice), later_history_omitted=True)
+
+
+def _size_over_read_budget(path: Path) -> int | None:
+    """A transcript's size when it is read under the byte budget, else ``None``.
+
+    An unreadable size reads whole, which reports the fault as it always has.
+    """
+    if IMPORT_READ_BUDGET_BYTES is None:
+        return None
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return None
+    return size if size > IMPORT_READ_BUDGET_BYTES else None
+
+
+def _next_budgeted_line(handle: BinaryIO, *, used: int, have_items: bool) -> bytes | None:
+    """The next raw JSONL line of a budgeted read, or ``None`` to stop before it.
+
+    Until the first importable record, a line is read whole however long (so a
+    giant first record still imports). After that, a line that would take the
+    read past :data:`IMPORT_READ_BUDGET_BYTES` ends it, read only far enough to
+    know.
+    """
+    if not have_items:
+        return handle.readline()
+    remaining = max(0, IMPORT_READ_BUDGET_BYTES - used)
+    raw = handle.readline(remaining + 1)
+    return None if len(raw) > remaining else raw
+
+
+def _read_transcript_lines(path: Path) -> tuple[list[str], bool]:
+    """A JSONL transcript's lines, read no further than the byte budget.
+
+    Returns ``(lines, stopped_early)``. A file within
+    :data:`IMPORT_READ_BUDGET_BYTES` is read whole; a larger one stops before
+    the line that would pass the budget (the first non-empty line is always
+    read whole), so time and memory don't grow with the file. Invalid UTF-8 is
+    replaced rather than failing the session.
+    """
+    if _size_over_read_budget(path) is None:
+        with path.open(encoding="utf-8", errors="replace") as handle:
+            return list(handle), False
+    lines: list[str] = []
+    used = 0
+    have_record = False
+    with path.open("rb") as handle:
+        while True:
+            raw = _next_budgeted_line(handle, used=used, have_items=have_record)
+            if raw is None:
+                return lines, True
+            if not raw:
+                return lines, False
+            used += len(raw)
+            have_record = have_record or bool(raw.strip())
+            lines.append(raw.decode("utf-8", errors="replace"))
 
 
 def _exceeds_compaction_trim_size(path: Path) -> bool:
@@ -97,21 +246,6 @@ def _str_in(value: object, choices: frozenset[str] | set[str]) -> bool:
     fail the whole session; it only skips that record instead.
     """
     return isinstance(value, str) and value in choices
-
-
-def _codex_has_visible_history(items: Sequence[NewConversationItem]) -> bool:
-    """Whether a Codex session has anything beyond its injected context.
-
-    Codex records hidden context (AGENTS.md, environment) as user messages
-    before the first prompt, so a session closed without one holds only those
-    and would import as a blank session. A compaction baseline counts as
-    history even when its summary is hidden.
-    """
-    return any(
-        item.response_id == "codex:compaction"
-        or not (isinstance(item.data, MessageData) and item.data.is_meta)
-        for item in items
-    )
 
 
 def _bounded_response_id(response_id: str) -> str:
@@ -209,6 +343,7 @@ def _opencode_store_is_v1(db: Path) -> bool:
     Read-only and best effort: an unreadable store reports ``False``.
     """
     try:
+        # Lazy import: some Python builds lack ``_sqlite3``.
         import sqlite3
     except ImportError:
         return False
@@ -308,11 +443,13 @@ def _qwen_session_locator(path: Path) -> str:
 _CODEX_INTERACTIVE_SOURCES = frozenset({"cli", "vscode"})
 
 
-def _codex_rollout_meta(path: Path) -> dict[str, object] | None:
-    """Return a Codex rollout's ``session_meta`` payload, if present.
+def _codex_rollout_source(path: Path) -> object | None:
+    """Return a Codex rollout's recorded ``session_meta.source``, if present.
 
     ``session_meta`` is the first record in a rollout, so only the first line is
-    read. ``None`` when the file is unreadable or does not start with one.
+    read. Returns the raw value (a string like ``"cli"`` / ``"exec"`` for
+    top-level sources, or a dict for sub-agent / internal ones), or ``None`` when
+    the file is unreadable or predates the ``source`` field.
     """
     try:
         with path.open("rb") as handle:
@@ -329,7 +466,7 @@ def _codex_rollout_meta(path: Path) -> dict[str, object] | None:
     if not isinstance(record, dict) or record.get("type") != "session_meta":
         return None
     payload = record.get("payload")
-    return payload if isinstance(payload, dict) else None
+    return payload.get("source") if isinstance(payload, dict) else None
 
 
 def _codex_source_is_interactive(source: object) -> bool:
@@ -398,23 +535,38 @@ def _codex_rollout_paths(home: Path) -> list[Path]:
     return rollouts
 
 
-class _CodexRolloutFile(NamedTuple):
-    """One rollout file, with the home holding it and the ids its filename carries."""
+def _codex_rollout_ids(path: Path) -> tuple[str, str] | None:
+    """``(thread id, rollout id)`` from a rollout filename.
 
-    path: Path
-    home: Path
-    thread_id: str
-    rollout_id: str
+    a reverted thread's new rollout is
+    ``rollout-<ts>-<thread>_<rollout>.jsonl``; elsewhere the two ids are equal.
+    """
+    stem = path.stem
+    rollout_id = stem[-36:]
+    if not _CODEX_THREAD_ID_RE.fullmatch(rollout_id):
+        return None
+    thread_id = stem[-73:-37]
+    if stem[-37:-36] == "_" and _CODEX_THREAD_ID_RE.fullmatch(thread_id):
+        return thread_id, rollout_id
+    return rollout_id, rollout_id
 
 
-def _codex_rollout_candidates(homes: Sequence[Path]) -> list[_CodexRolloutFile]:
-    """Return rollout files with the thread and rollout ids parsed from their filenames."""
-    candidates: list[_CodexRolloutFile] = []
+def _codex_rollout_session_id(path: Path) -> str | None:
+    """Return the safe thread id encoded in a rollout filename."""
+    ids = _codex_rollout_ids(path)
+    return ids[0] if ids is not None else None
+
+
+def _codex_rollout_candidates(
+    homes: Sequence[Path],
+) -> list[tuple[Path, Path, str]]:
+    """Return ``(rollout, home, thread_id)`` candidates across Codex homes."""
+    candidates: list[tuple[Path, Path, str]] = []
     for home in homes:
         for path in _codex_rollout_paths(home):
-            ids = _codex_rollout_ids(path)
-            if ids is not None:
-                candidates.append(_CodexRolloutFile(path, home, *ids))
+            session_id = _codex_rollout_session_id(path)
+            if session_id is not None:
+                candidates.append((path, home, session_id))
     return candidates
 
 
@@ -484,11 +636,10 @@ def _recent_local_sessions_with_recency(
 
     if source == "codex":
         candidates = []
-        for path, _, session_id, _ in _codex_rollout_candidates(_codex_storage_homes()):
-            meta = _codex_rollout_meta(path)
-            # Skip non-interactive runs (exec / mcp / sub-agent / internal)
-            # that Codex itself hides.
-            if not _codex_source_is_interactive(meta.get("source") if meta else None):
+        for path, _, session_id in _codex_rollout_candidates(_codex_storage_homes()):
+            # Read the rollout's source (one line) and skip non-interactive
+            # runs (exec / mcp / sub-agent / internal) that Codex itself hides.
+            if not _codex_source_is_interactive(_codex_rollout_source(path)):
                 continue
             candidates.append((path, session_id))
         return _recent_unique_sessions_with_recency(candidates, limit=limit)
@@ -542,7 +693,7 @@ def list_recent_sessions_across_harnesses(*, limit: int) -> RecentLocalSessions:
             recent = _recent_local_sessions_with_recency(source, limit=limit)
         except SessionImportNotFoundError:
             continue
-        except Exception as exc:
+        except Exception as exc:  # one harness must not hide the rest
             # One harness's broken reader (a missing optional module, a corrupt
             # index) must not hide every other harness's sessions.
             _logger.warning("Skipping %s sessions: listing them failed", source, exc_info=True)
@@ -787,6 +938,114 @@ def _claude_compaction_item(
     )
 
 
+_CLAUDE_COMPACT_SUMMARY_MARKERS = (b'"isCompactSummary":true', b'"isCompactSummary": true')
+
+
+def _last_claude_compaction_offset(transcript_path: Path) -> int:
+    """Byte offset of the last compaction summary record, ``0`` when none.
+
+    The same boundary :func:`_items_from_last_compaction` finds, without a full
+    parse: only lines carrying the flag are decoded.
+    """
+    last = 0
+    offset = 0
+    with transcript_path.open("rb") as handle:
+        for raw in handle:
+            if raw.endswith(b"\n") and any(m in raw for m in _CLAUDE_COMPACT_SUMMARY_MARKERS):
+                try:
+                    entry = json.loads(raw.decode("utf-8", errors="replace"))
+                except ValueError:
+                    entry = None
+                if (
+                    isinstance(entry, dict)
+                    and entry.get("type") == "user"
+                    and entry.get("isCompactSummary") is True
+                    and entry.get("isSidechain") is not True
+                    and entry.get("isMeta") is not True
+                ):
+                    last = offset
+            offset += len(raw)
+    return last
+
+
+def _read_claude_head(
+    transcript_path: Path, start: int
+) -> tuple[list[ClaudeTranscriptItem], bool]:
+    """Parse a transcript from byte ``start`` until the cap or the byte budget.
+
+    Returns ``(items, stopped_early)``: at most ``IMPORT_MAX_ITEMS - 1`` items
+    (room for the notice), and whether reading stopped with importable history
+    (or unread bytes) still ahead. Parses like
+    :func:`read_transcript_items_from_offset` (complete records only), but
+    never past the stop.
+    """
+    limit = IMPORT_MAX_ITEMS - 1
+    items: list[ClaudeTranscriptItem] = []
+    response_id: str | None = None
+    used = 0
+    offset = start
+    line_number = 0
+    with transcript_path.open("rb") as handle:
+        handle.seek(start)
+        while True:
+            raw = _next_budgeted_line(handle, used=used, have_items=bool(items))
+            if raw is None:
+                return _dedupe_compact_noop_echo(items), True
+            if not raw.endswith(b"\n"):
+                # End of file, or a record still being written.
+                return _dedupe_compact_noop_echo(items), False
+            record_offset = offset
+            offset += len(raw)
+            used += len(raw)
+            line_number += 1
+            try:
+                entry = json.loads(raw.decode("utf-8", errors="replace"))
+            except ValueError:
+                continue
+            if not isinstance(entry, dict):
+                continue
+            response_id, parsed = _transcript_items_from_entry(
+                entry,
+                line_number=line_number,
+                record_offset=record_offset,
+                agent_name="claude-native-ui",
+                current_response_id=response_id,
+            )
+            if not parsed:
+                continue
+            if len(items) >= limit:
+                return _dedupe_compact_noop_echo(items), True
+            items.extend(parsed)
+            if len(items) > limit:
+                del items[limit:]
+                return _dedupe_compact_noop_echo(items), True
+
+
+def _load_claude_budgeted(session_id: str, transcript_path: Path, size: int) -> LocalSessionImport:
+    """:func:`load_claude_session` for a transcript past the read budget.
+
+    Starts at the last compaction boundary as the full read does, then keeps
+    the first items that fit.
+    """
+    start = 0
+    if size > _IMPORT_COMPACT_TRIM_BYTES:
+        start = _last_claude_compaction_offset(transcript_path)
+    parsed, stopped_early = _read_claude_head(transcript_path, start)
+    items = tuple(_claude_import_item(item) for item in parsed)
+    if not items:
+        raise SessionImportEmptyError(
+            f"Claude Code session {session_id!r} has no importable history"
+        )
+    session = LocalSessionImport(
+        source="claude",
+        external_session_id=session_id,
+        workspace=_claude_workspace(transcript_path),
+        items=items,
+        native_title=_claude_native_title(transcript_path),
+    )
+    return _budgeted_session(session, stopped_early=stopped_early)
+
+
 def load_claude_session(
     session_id: str,
     *,
@@ -808,6 +1067,9 @@ def load_claude_session(
         raise SessionImportNotFoundError(
             f"Claude Code session {session_id!r} is an Omnigent resume copy"
         )
+    budgeted_size = _size_over_read_budget(transcript_path)
+    if budgeted_size is not None:
+        return _load_claude_budgeted(session_id, transcript_path, budgeted_size)
 
     parsed = read_transcript_items_from_offset(
         transcript_path,
@@ -951,35 +1213,21 @@ def _codex_response_item(
     )
 
 
-_CODEX_UUID = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
-# rollout-<timestamp>-<thread id>.jsonl; a reverted thread's new rollout adds _<rollout id>.
-_CODEX_ROLLOUT_NAME_RE = re.compile(rf"^rollout-.+-({_CODEX_UUID})(?:_({_CODEX_UUID}))?\.jsonl$")
-
-
-def _codex_rollout_ids(path: Path) -> tuple[str, str] | None:
-    """``(thread id, rollout id)`` from a rollout filename; they differ only after a revert.
-
-    Codex names every rollout for its thread, so a reverted thread's ``<thread>_<rollout>``
-    file lists under the thread id.
-    """
-    match = _CODEX_ROLLOUT_NAME_RE.match(path.name)
-    if match is None:
-        return None
-    thread_id, rollout_id = match.groups()
-    return thread_id, rollout_id or thread_id
-
-
-def _newest_codex_rollout(paths: Iterable[Path]) -> Path | None:
-    """Return the most recently modified of ``paths``, skipping files that cannot be read."""
-    selected: Path | None = None
+def _find_codex_rollout_in_homes(
+    homes: Sequence[Path], session_id: str
+) -> tuple[Path, Path] | None:
+    """Return the newest matching Codex rollout and its containing home."""
+    selected: tuple[Path, Path] | None = None
     selected_mtime = 0.0
-    for path in paths:
+    for path, home, candidate_id in _codex_rollout_candidates(homes):
+        if candidate_id != session_id:
+            continue
         try:
             modified_at = path.stat().st_mtime
         except OSError:
             continue
         if selected is None or modified_at > selected_mtime:
-            selected = path
+            selected = (path, home)
             selected_mtime = modified_at
     return selected
 
@@ -1011,41 +1259,8 @@ def _codex_thread_name_from_index(home: Path, session_id: str) -> str | None:
     return name
 
 
-def _codex_state_db_version(path: Path) -> int:
-    match = re.search(r"state_(\d+)\.sqlite$", path.name)
-    return int(match.group(1)) if match else -1
-
-
-def _codex_thread_row(home: Path, session_id: str) -> dict[str, object] | None:
-    """Thread row from the newest ``state_<n>.sqlite``; its columns vary by Codex version.
-
-    Older stores answer only for a thread the newer, readable ones lack, such as one
-    recorded before a store upgrade. An unreadable store yields no row instead.
-    """
-    try:
-        import sqlite3
-    except ImportError:
-        return None
-    dbs = sorted(home.glob("state_*.sqlite"), key=_codex_state_db_version, reverse=True)
-    for db in dbs:
-        try:
-            # as_uri() percent-encodes path characters such as ? and # that a raw URI misparses.
-            con = sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True)
-            try:
-                con.row_factory = sqlite3.Row
-                row = con.execute("SELECT * FROM threads WHERE id = ?", (session_id,)).fetchone()
-            finally:
-                con.close()
-        except sqlite3.Error as exc:
-            _logger.warning("Codex thread store %s could not be read: %s", db, exc)
-            return None
-        if row is not None:
-            return dict(row)
-    return None
-
-
 def _codex_native_title(
-    home: Path, session_id: str, thread_row: dict[str, object] | None
+    home: Path, session_id: str, thread_row: dict[str, object] | None = None
 ) -> str | None:
     """Return the user's custom Codex thread title, or None if auto-derived.
 
@@ -1065,6 +1280,202 @@ def _codex_native_title(
     return title if title and title != first_message else None
 
 
+def _codex_compacted_baseline_items(payload: dict[str, object]) -> list[NewConversationItem]:
+    """Convert a Codex ``compacted`` record's replacement_history into items.
+
+    Codex appends ``{type: "compacted", payload: {replacement_history: [...]}}``
+    after compacting; ``replacement_history`` is the post-compaction context
+    baseline it resumes from (the summary plus any retained messages), each entry
+    response-item shaped. Unsupported entries (e.g. reasoning) parse to ``None``
+    and are skipped, mirroring the ordinary response-item path.
+    """
+    history = payload.get("replacement_history")
+    if not isinstance(history, list):
+        return []
+    baseline: list[NewConversationItem] = []
+    for entry in history:
+        if not isinstance(entry, dict):
+            continue
+        item = _codex_response_item(entry, response_id="codex:compaction")
+        if item is not None:
+            baseline.append(item)
+    return baseline
+
+
+def _codex_has_visible_history(items: Sequence[NewConversationItem]) -> bool:
+    """Whether a Codex session has anything beyond its injected context.
+
+    Codex records hidden context (AGENTS.md, environment) as user messages
+    before the first prompt, so a session closed without one holds only those
+    and would import as a blank session. A compaction baseline counts as
+    history even when its summary is hidden.
+    """
+    return any(
+        item.response_id == "codex:compaction"
+        or not (isinstance(item.data, MessageData) and item.data.is_meta)
+        for item in items
+    )
+
+
+def _scan_codex_rollout(rollout_path: Path) -> tuple[int, str, str | None]:
+    """Where a budgeted Codex read starts, without a full parse.
+
+    Returns ``(offset, turn_id, workspace)``: the byte offset of the last
+    ``compacted`` record with a usable baseline (``0`` when none), the turn id
+    in effect there, and the last ``session_meta`` cwd — what the full read in
+    :func:`load_codex_session` ends up with. Only lines naming one of those
+    record types are decoded.
+    """
+    offset = 0
+    last = 0
+    turn_id = "history"
+    turn_at_last = turn_id
+    workspace: str | None = None
+    with rollout_path.open("rb") as handle:
+        for raw in handle:
+            record_offset = offset
+            offset += len(raw)
+            if (
+                b'"compacted"' not in raw
+                and b'"turn_context"' not in raw
+                and b'"session_meta"' not in raw
+            ):
+                continue
+            try:
+                record = json.loads(raw.decode("utf-8", errors="replace"))
+            except ValueError:
+                continue
+            if not isinstance(record, dict) or not isinstance(record.get("payload"), dict):
+                continue
+            payload = record["payload"]
+            kind = record.get("type")
+            if kind == "session_meta":
+                cwd = payload.get("cwd")
+                if isinstance(cwd, str) and cwd.strip():
+                    workspace = cwd.strip()
+            elif kind == "turn_context":
+                candidate = payload.get("turn_id")
+                if isinstance(candidate, str) and candidate:
+                    turn_id = candidate
+            elif kind == "compacted" and _codex_compacted_baseline_items(payload):
+                last = record_offset
+                turn_at_last = turn_id
+    return last, turn_at_last, workspace
+
+
+def _read_codex_head(
+    rollout_path: Path, start: int, *, turn_id: str, trim_at_compaction: bool
+) -> tuple[list[NewConversationItem], bool, str | None]:
+    """Parse a rollout from byte ``start`` until the cap or the byte budget.
+
+    Returns ``(items, stopped_early, workspace)`` with the record handling of
+    :func:`load_codex_session`: at most ``IMPORT_MAX_ITEMS - 1`` items (room
+    for the notice), whether reading stopped with importable history (or
+    unread bytes) still ahead, and the last ``session_meta`` cwd read.
+    """
+    limit = IMPORT_MAX_ITEMS - 1
+    items: list[NewConversationItem] = []
+    workspace: str | None = None
+    used = 0
+    with rollout_path.open("rb") as handle:
+        handle.seek(start)
+        while True:
+            raw = _next_budgeted_line(handle, used=used, have_items=bool(items))
+            if raw is None:
+                return items, True, workspace
+            if not raw:
+                return items, False, workspace
+            used += len(raw)
+            try:
+                record = json.loads(raw.decode("utf-8", errors="replace"))
+            except ValueError:
+                continue
+            if not isinstance(record, dict) or not isinstance(record.get("payload"), dict):
+                continue
+            payload = record["payload"]
+            kind = record.get("type")
+            if kind == "session_meta":
+                cwd = payload.get("cwd")
+                if isinstance(cwd, str) and cwd.strip():
+                    workspace = cwd.strip()
+            elif kind == "turn_context":
+                candidate = payload.get("turn_id")
+                if isinstance(candidate, str) and candidate:
+                    turn_id = candidate
+            elif kind == "compacted":
+                compaction = _codex_compaction_item(payload)
+                if compaction is not None:
+                    if trim_at_compaction:
+                        items = [compaction]
+                    else:
+                        items.append(compaction)
+            elif kind == "response_item":
+                item = _codex_response_item(payload, response_id=f"codex:{turn_id}")
+                if item is None:
+                    continue
+                if len(items) >= limit:
+                    return items, True, workspace
+                items.append(item)
+
+
+def _load_codex_budgeted(session_id: str, home: Path, rollout_path: Path) -> LocalSessionImport:
+    """:func:`load_codex_session` for a rollout past the read budget.
+
+    Such a rollout cannot import whole, so it starts at the last compaction
+    boundary, as a thread past the import caps does, then keeps the first items
+    that fit.
+    """
+    start, turn_id, scanned_workspace = _scan_codex_rollout(rollout_path)
+    items, stopped_early, read_workspace = _read_codex_head(
+        rollout_path, start, turn_id=turn_id, trim_at_compaction=True
+    )
+    if not _codex_has_visible_history(items):
+        raise SessionImportEmptyError(f"Codex session {session_id!r} has no importable history")
+    session = LocalSessionImport(
+        source="codex",
+        external_session_id=session_id,
+        workspace=scanned_workspace or read_workspace,
+        items=tuple(items),
+        native_title=_codex_native_title(home, session_id),
+    )
+    return _budgeted_session(session, stopped_early=stopped_early)
+
+
+def _codex_state_db_version(path: Path) -> int:
+    match = re.search(r"state_(\d+)\.sqlite$", path.name)
+    return int(match.group(1)) if match else -1
+
+
+def _codex_thread_row(home: Path, thread_id: str) -> dict[str, object] | None:
+    """Thread row from the newest ``state_<n>.sqlite``; its columns vary by Codex version.
+
+    Older stores answer only for a thread the newer, readable ones lack, such as one
+    recorded before a store upgrade. An unreadable store yields no row instead.
+    """
+    try:
+        # Lazy import: some Python builds lack ``_sqlite3``; without it the
+        # rollout is found by filename.
+        import sqlite3
+    except ImportError:
+        return None
+    dbs = sorted(home.glob("state_*.sqlite"), key=_codex_state_db_version, reverse=True)
+    for db in dbs:
+        try:
+            # as_uri() percent-encodes path characters such as ? and # that a raw URI misparses.
+            con = sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True)
+            try:
+                con.row_factory = sqlite3.Row
+                row = con.execute("SELECT * FROM threads WHERE id = ?", (thread_id,)).fetchone()
+            finally:
+                con.close()
+        except sqlite3.Error as exc:
+            _logger.warning("Codex thread store %s could not be read: %s", db, exc)
+            return None
+        if row is not None:
+            return dict(row)
+    return None
+
+
 def _codex_recorded_rollout(home: Path, thread_row: dict[str, object] | None) -> Path | None:
     """Return the rollout the thread store names, if it is a file under this home's rollouts.
 
@@ -1082,21 +1493,23 @@ def _codex_recorded_rollout(home: Path, thread_row: dict[str, object] | None) ->
 
 
 def _codex_thread_location(
-    homes: Sequence[Path], session_id: str, rollouts: Sequence[_CodexRolloutFile]
+    homes: Sequence[Path], thread_id: str
 ) -> tuple[Path, Path, dict[str, object] | None] | None:
-    """Resolve the thread's newest rollout across Codex homes, preferring ``threads.rollout_path``.
+    """A thread's current rollout, its home, and its thread-store row.
 
-    Returns that rollout, its home, and the home's thread row.
+     a revert starts a new rollout
+     (``rollout-<ts>-<thread>_<rollout>.jsonl``) and can leave the old one newer
+     by mtime, so the thread store's ``rollout_path`` wins over a filename match
+    . Across homes the newest rollout wins.
     """
     selected: tuple[Path, Path, dict[str, object] | None] | None = None
     selected_mtime = 0.0
     for home in homes:
-        thread_row = _codex_thread_row(home, session_id)
-        rollout_path = _codex_recorded_rollout(home, thread_row) or _newest_codex_rollout(
-            rollout.path
-            for rollout in rollouts
-            if rollout.home == home and rollout.thread_id == session_id
-        )
+        thread_row = _codex_thread_row(home, thread_id)
+        rollout_path = _codex_recorded_rollout(home, thread_row)
+        if rollout_path is None:
+            located = _find_codex_rollout_in_homes((home,), thread_id)
+            rollout_path = located[0] if located is not None else None
         if rollout_path is None:
             continue
         try:
@@ -1118,24 +1531,118 @@ def _codex_thread_archived(
     return (home / "archived_sessions").resolve() in rollout_path.resolve().parents
 
 
-def _codex_rollout_records(path: Path) -> Iterator[dict[str, object]]:
-    """Yield a rollout's records that carry a dict ``payload``, skipping malformed lines."""
-    with path.open(encoding="utf-8", errors="replace") as handle:
-        for line in handle:
-            try:
-                record = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if isinstance(record, dict) and isinstance(record.get("payload"), dict):
-                yield record
-
-
 def _codex_record_ordinal(record: dict[str, object], position: int) -> int:
-    """A paginated record's ``ordinal``; legacy rollouts fall back to ``position``."""
+    """A record's ``ordinal``; rollouts written before ordinals fall back to the line position."""
     ordinal = record.get("ordinal")
     if isinstance(ordinal, int) and not isinstance(ordinal, bool):
         return ordinal
     return position
+
+
+# The model-input keys a compaction carries per replacement_history entry type;
+# anything else (Codex ids and metadata) stays out of the resumed context.
+_CODEX_COMPACTED_MESSAGE_KEYS: dict[object, tuple[str, ...]] = {
+    "message": ("type", "role", "content"),
+    "function_call": ("type", "name", "arguments", "call_id", "namespace"),
+    "custom_tool_call": ("type", "name", "input", "call_id"),
+    "function_call_output": ("type", "call_id", "output"),
+    "custom_tool_call_output": ("type", "call_id", "output"),
+}
+
+
+def _codex_compaction_item(payload: dict[str, object]) -> NewConversationItem | None:
+    """A ``compacted`` record as a compaction item, the shape a live session stores.
+
+    ``replacement_history`` is the
+    context Codex resumes from. Entries the import can't map (reasoning,
+    encrypted content) are dropped. ``None`` when nothing usable remains.
+    """
+    history = payload.get("replacement_history")
+    if not isinstance(history, list):
+        return None
+    messages: list[dict[str, object]] = []
+    for entry in history:
+        if (
+            not isinstance(entry, dict)
+            or _codex_response_item(entry, response_id="codex:compaction") is None
+        ):
+            continue
+        keys = _CODEX_COMPACTED_MESSAGE_KEYS.get(entry.get("type"))
+        if keys is not None:
+            messages.append({key: entry[key] for key in keys if key in entry})
+    if not messages:
+        return None
+    summary = payload.get("message")
+    data: dict[str, object] = {
+        "summary": summary.strip()
+        if isinstance(summary, str) and summary.strip()
+        else _CODEX_COMPACTION_FALLBACK_SUMMARY,
+        "last_item_id": _CODEX_COMPACTION_PLACEHOLDER_ITEM_ID,
+        "token_count": 0,
+        "compacted_messages": messages,
+    }
+    window_id = payload.get("window_id")
+    if isinstance(window_id, (int, str)) and not isinstance(window_id, bool):
+        data["window_id"] = window_id
+    return NewConversationItem(
+        type="compaction", response_id="codex:compaction", data=parse_item_data("compaction", data)
+    )
+
+
+def _codex_native_bridge_dirs() -> tuple[Path, ...]:
+    """Return real bridge directories under the producer's bridge root."""
+    root = bridge_root()
+    try:
+        entries = tuple(root.iterdir())
+    except OSError:
+        return ()
+    bridge_dirs: list[Path] = []
+    for entry in entries:
+        try:
+            if entry.is_dir() and not entry.is_symlink():
+                bridge_dirs.append(entry)
+        except OSError:
+            continue
+    return tuple(bridge_dirs)
+
+
+def _codex_native_thread_ids(omnigent_session_id: str) -> frozenset[str]:
+    """Return the Codex thread ids that native bridges record for an Omnigent session id.
+
+    the web UI shows Omnigent's session
+    id, which "Session by ID" import used to reject.
+    """
+    thread_ids: set[str] = set()
+    for bridge_dir in _codex_native_bridge_dirs():
+        try:
+            state = read_bridge_state(bridge_dir)
+        except (ValueError, RecursionError):
+            # The JSON decoder rejects oversized integers and deep nesting this way.
+            continue
+        if state is not None and state.session_id == omnigent_session_id:
+            thread_ids.add(state.thread_id)
+    return frozenset(thread_ids)
+
+
+def _codex_rollout_meta(path: Path) -> dict[str, object] | None:
+    """Return a Codex rollout's ``session_meta`` payload, if present.
+
+    ``session_meta`` is the first record in a rollout, so only the first line is
+    read. ``None`` when the file is unreadable or does not start with one.
+    """
+    try:
+        with path.open(encoding="utf-8", errors="replace") as handle:
+            first = handle.readline()
+    except OSError:
+        return None
+    try:
+        record = json.loads(first)
+    except ValueError:
+        return None
+    if not isinstance(record, dict) or record.get("type") != "session_meta":
+        return None
+    payload = record.get("payload")
+    return payload if isinstance(payload, dict) else None
 
 
 def _codex_history_base(meta: dict[str, object] | None) -> tuple[str, int] | None:
@@ -1150,32 +1657,38 @@ def _codex_history_base(meta: dict[str, object] | None) -> tuple[str, int] | Non
     return (base_id, end) if end > 0 else None
 
 
-def _codex_base_rollout(
-    homes: Sequence[Path], rollouts: Sequence[_CodexRolloutFile], rollout_id: str
-) -> Path | None:
-    """Return a fork base's newest rollout from the first home, in order, that holds it."""
+def _find_codex_rollout_by_rollout_id(homes: Sequence[Path], rollout_id: str) -> Path | None:
+    """A fork base's newest rollout from the first home, in order, that holds it."""
     for home in homes:
-        path = _newest_codex_rollout(
-            rollout.path
-            for rollout in rollouts
-            if rollout.home == home and rollout.rollout_id == rollout_id
-        )
-        if path is not None:
-            return path
+        selected: Path | None = None
+        selected_mtime = 0.0
+        for path in _codex_rollout_paths(home):
+            ids = _codex_rollout_ids(path)
+            if ids is None or ids[1] != rollout_id:
+                continue
+            try:
+                modified_at = path.stat().st_mtime
+            except OSError:
+                continue
+            if selected is None or modified_at > selected_mtime:
+                selected, selected_mtime = path, modified_at
+        if selected is not None:
+            return selected
     return None
 
 
-def _codex_inherited_records(
-    homes: Sequence[Path],
-    rollouts: Sequence[_CodexRolloutFile],
-    meta: dict[str, object],
-    *,
-    seen: set[str],
-) -> Iterator[dict[str, object]]:
-    """Yield inherited rollout records oldest first; each cutoff is capped by its descendant's.
+def _codex_inherited_lines(
+    homes: Sequence[Path], meta: dict[str, object], *, seen: set[str]
+) -> list[str]:
+    """The rollout lines a forked or reverted rollout inherits, oldest first.
 
-    ``history_base.thread_id`` names the base rollout, and ``seen`` holds rollout ids so a
-    cycle stops. Bases are looked up in ``homes`` in order, the fork's own home first.
+    such a rollout can hold only
+    ``session_meta`` plus its new turns; the rest is the base rollout's records
+    before ``history_base.end_ordinal_exclusive``. ``history_base.thread_id``
+    names the base *rollout*: the id a rollout filename ends with. Bases are
+    looked up in ``homes`` in order, the fork's own home first; ``seen`` (rollout
+    ids) stops cycles, and each cutoff is capped by its descendant's. Lines are
+    kept (not records) because the 2 MiB trim measures them.
     """
     # (base rollout, cutoff, ordinal of its first record), nearest base first.
     lineage: list[tuple[Path, int, int]] = []
@@ -1183,63 +1696,53 @@ def _codex_inherited_records(
     while base is not None and base[0] not in seen:
         base_id, end = base
         seen.add(base_id)
-        path = _codex_base_rollout(homes, rollouts, base_id)
+        path = _find_codex_rollout_by_rollout_id(homes, base_id)
         if path is None:
             break
         base = _codex_history_base(_codex_rollout_meta(path))
         # A fork numbers its own records from its cutoff, which a legacy line position omits.
         first_ordinal = base[1] if base is not None else 0
         lineage.append((path, min(end, lineage[-1][1]) if lineage else end, first_ordinal))
+    lines: list[str] = []
     for path, end, first_ordinal in reversed(lineage):
-        for position, record in enumerate(_codex_rollout_records(path), start=first_ordinal):
-            # Paginated rollouts append records in ordinal order.
-            if _codex_record_ordinal(record, position) >= end:
-                break
-            yield record
+        position = first_ordinal
+        with path.open(encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                try:
+                    record = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(record, dict) or not isinstance(record.get("payload"), dict):
+                    continue
+                # Paginated rollouts append records in ordinal order.
+                if _codex_record_ordinal(record, position) >= end:
+                    break
+                lines.append(line)
+                position += 1
+    return lines
 
 
-_CODEX_COMPACTION_FALLBACK_SUMMARY = "[Codex compaction — context was compacted in Codex]"
-
-
-def _codex_compaction_item(payload: dict[str, object]) -> NewConversationItem | None:
-    """Carry a ``compacted`` record as a compaction item, as a live codex-native session does."""
-    history = payload.get("replacement_history")
-    if not isinstance(history, list):
-        return None
-    messages = [entry for entry in history if isinstance(entry, dict)]
-    if not messages:
-        return None
-    summary = payload.get("message")
-    data: dict[str, object] = {
-        "summary": (
-            summary.strip()
-            if isinstance(summary, str) and summary.strip()
-            else _CODEX_COMPACTION_FALLBACK_SUMMARY
-        ),
-        # Placeholder; the import route anchors it to the item stored before it.
-        "last_item_id": "codex:compaction",
-        "token_count": 0,
-        "compacted_messages": messages,
-    }
-    window_id = payload.get("window_id")
-    if isinstance(window_id, (int, str)) and not isinstance(window_id, bool):
-        data["window_id"] = window_id
-    return NewConversationItem(
-        type="compaction",
-        response_id="codex:compaction",
-        data=parse_item_data("compaction", data),
-    )
-
-
-def _codex_items_from_records(
-    records: Iterable[dict[str, object]],
+def _codex_items_from_lines(
+    lines: Iterable[str], *, trim_at_compaction: bool
 ) -> tuple[list[NewConversationItem], str | None]:
-    """Convert rollout records to items; also returns the last recorded cwd."""
+    """Rollout lines to items, with the last ``session_meta`` cwd.
+
+    Each usable ``compacted`` record becomes a compaction item. Past the size
+    threshold the import restarts at each one, so it matches what the agent
+    resumes with and drops the records it no longer sees. See
+    docs/session-compaction.md.
+    """
     workspace: str | None = None
     turn_id = "history"
     items: list[NewConversationItem] = []
-    for record in records:
-        payload = cast(dict[str, object], record["payload"])
+    for line in lines:
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(record, dict) or not isinstance(record.get("payload"), dict):
+            continue
+        payload = record["payload"]
         kind = record.get("type")
         if kind == "session_meta":
             cwd = payload.get("cwd")
@@ -1252,12 +1755,67 @@ def _codex_items_from_records(
         elif kind == "compacted":
             compaction = _codex_compaction_item(payload)
             if compaction is not None:
-                items.append(compaction)
+                items = [compaction] if trim_at_compaction else [*items, compaction]
         elif kind == "response_item":
             item = _codex_response_item(payload, response_id=f"codex:{turn_id}")
             if item is not None:
                 items.append(item)
     return items, workspace
+
+
+def _codex_import_title(
+    home: Path,
+    thread_id: str,
+    thread_row: dict[str, object] | None,
+    items: Sequence[NewConversationItem],
+) -> str | None:
+    """The thread's custom title, or its thread-store title when no visible prompt was imported.
+
+    a thread trimmed to its last
+    compaction can hold no user message to name it.
+    """
+    custom = _codex_native_title(home, thread_id, thread_row)
+    if custom or thread_row is None:
+        return custom
+    if any(
+        isinstance(item.data, MessageData) and item.data.role == "user" and not item.data.is_meta
+        for item in items
+    ):
+        return None
+    title = thread_row.get("title")
+    if not isinstance(title, str):
+        return None
+    return synthesize_conversation_title([{"type": "input_text", "text": title}])
+
+
+def _codex_located_thread(
+    homes: Sequence[Path], session_id: str, *, explicit_home: bool
+) -> tuple[str, Path, Path, dict[str, object] | None] | None:
+    """``(thread_id, rollout, home, thread_row)`` for a Codex thread id or a native Omnigent id.
+
+     the web UI shows Omnigent's session
+     id; a codex-native bridge records which thread serves it
+    .
+    """
+    located = _codex_thread_location(homes, session_id)
+    if located is not None:
+        return (session_id, *located)
+    if explicit_home:
+        return None
+    selected: tuple[str, Path, Path, dict[str, object] | None] | None = None
+    selected_mtime = 0.0
+    for thread_id in sorted(_codex_native_thread_ids(session_id)):
+        location = _codex_thread_location(homes, thread_id)
+        if location is None:
+            continue
+        try:
+            modified_at = location[0].stat().st_mtime
+        except OSError:
+            continue
+        if selected is None or modified_at > selected_mtime:
+            selected = (thread_id, *location)
+            selected_mtime = modified_at
+    return selected
 
 
 # Session JSON the server reassembles for one import, less room for its fields besides items.
@@ -1293,41 +1851,57 @@ def load_codex_session(
     *,
     codex_home: Path | None = None,
 ) -> LocalSessionImport:
-    """Load one Codex thread: thread-store rollout, inherited fork history, compaction items."""
-    homes = _codex_storage_homes(codex_home)
-    rollouts = _codex_rollout_candidates(homes)
-    selected = _codex_thread_location(homes, session_id, rollouts)
-    if selected is None:
-        raise SessionImportNotFoundError(f"Codex session {session_id!r} was not found")
-    rollout_path, home, thread_row = selected
+    """Load one Codex thread by thread id, or by the Omnigent id of a native session.
 
-    own_records = _codex_rollout_records(rollout_path)
-    first = next(own_records, None)
-    meta: dict[str, object] = (
-        cast(dict[str, object], first["payload"])
-        if first is not None and first.get("type") == "session_meta"
-        else {}
-    )
+    reads the rollout the thread store
+    names plus the history it inherits through ``history_base``; each
+    ``compacted`` record becomes a compaction item.
+    """
+    homes = _codex_storage_homes(codex_home)
+    located = _codex_located_thread(homes, session_id, explicit_home=codex_home is not None)
+    if located is None:
+        raise SessionImportNotFoundError(f"Codex session {session_id!r} was not found")
+    thread_id, rollout_path, home, thread_row = located
+    archived = _codex_thread_archived(home, thread_row, rollout_path)
+    budgeted_size = _size_over_read_budget(rollout_path)
+    if budgeted_size is not None:
+        # The baseline at the last compaction stands in for inherited history.
+        session = _load_codex_budgeted(thread_id, home, rollout_path)
+        return dataclasses.replace(
+            session,
+            archived=archived,
+            native_title=_codex_import_title(home, thread_id, thread_row, session.items),
+        )
+
+    with rollout_path.open(encoding="utf-8", errors="replace") as handle:
+        own_lines = list(handle)
+    meta: dict[str, object] = {}
+    if own_lines:
+        try:
+            first = json.loads(own_lines[0])
+        except json.JSONDecodeError:
+            first = None
+        if isinstance(first, dict) and first.get("type") == "session_meta":
+            payload = first.get("payload")
+            meta = payload if isinstance(payload, dict) else {}
     own_ids = _codex_rollout_ids(rollout_path)
-    inherited = _codex_inherited_records(
-        _unique_paths((home, *homes)),
-        rollouts,
-        meta,
-        seen={own_ids[1] if own_ids is not None else session_id},
+    own_rollout_id = own_ids[1] if own_ids is not None else thread_id
+    inherited_lines = _codex_inherited_lines(
+        _unique_paths((home, *homes)), meta, seen={own_rollout_id}
     )
-    items, workspace = _codex_items_from_records(
-        chain(inherited, [] if first is None else [first], own_records)
+    items, workspace = _codex_items_from_lines(
+        chain(inherited_lines, own_lines), trim_at_compaction=False
     )
     capped = _items_within_import_cap(items)
     if not _codex_has_visible_history(capped):
         raise SessionImportEmptyError(f"Codex session {session_id!r} has no importable history")
     return LocalSessionImport(
         source="codex",
-        external_session_id=session_id,
+        external_session_id=thread_id,
         workspace=workspace,
         items=tuple(capped),
-        native_title=_codex_native_title(home, session_id, thread_row),
-        archived=_codex_thread_archived(home, thread_row, rollout_path),
+        native_title=_codex_import_title(home, thread_id, thread_row, capped),
+        archived=archived,
         trimmed=len(capped) < len(items),
     )
 
@@ -1412,16 +1986,16 @@ def load_qwen_session(
         )
     transcript_path = matches[0]
 
+    lines, stopped_early = _read_transcript_lines(transcript_path)
     records: list[dict[str, object]] = []
-    with transcript_path.open(encoding="utf-8", errors="replace") as handle:
-        for line in handle:
-            try:
-                record = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(record, dict):
-                continue
-            records.append(record)
+    for line in lines:
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(record, dict):
+            continue
+        records.append(record)
 
     workspace: str | None = None
     items: list[NewConversationItem] = []
@@ -1450,12 +2024,13 @@ def load_qwen_session(
         raise SessionImportEmptyError(
             f"Qwen Code session {session_id!r} has no importable history"
         )
-    return LocalSessionImport(
+    session = LocalSessionImport(
         source="qwen",
         external_session_id=_qwen_session_locator(transcript_path),
         workspace=workspace,
         items=tuple(items),
     )
+    return _budgeted_session(session, stopped_early=stopped_early)
 
 
 def load_kiro_session(
@@ -1483,10 +2058,9 @@ def load_kiro_session(
     workspace_value = metadata.get("cwd") if isinstance(metadata, dict) else None
     workspace = workspace_value.strip() if isinstance(workspace_value, str) else None
     try:
+        lines, stopped_early = _read_transcript_lines(transcript_path)
         messages = [
-            message
-            for line in transcript_path.read_text(encoding="utf-8", errors="replace").splitlines()
-            if (message := parse_kiro_jsonl_line(line)) is not None
+            message for line in lines if (message := parse_kiro_jsonl_line(line)) is not None
         ]
     except OSError as exc:
         raise SessionImportNotFoundError(
@@ -1514,12 +2088,13 @@ def load_kiro_session(
     )
     if not items:
         raise SessionImportEmptyError(f"Kiro session {session_id!r} has no importable history")
-    return LocalSessionImport(
+    session = LocalSessionImport(
         source="kiro",
         external_session_id=session_id,
         workspace=workspace or None,
         items=items,
     )
+    return _budgeted_session(session, stopped_early=stopped_early)
 
 
 def _pi_text(content: object) -> str:
@@ -1837,15 +2412,15 @@ def load_pi_session(
     if len(matches) > 1:
         raise SessionImportNotFoundError(f"Pi session {session_id!r} is ambiguous across projects")
     transcript_path = matches[0]
+    lines, stopped_early = _read_transcript_lines(transcript_path)
     records: list[dict[str, object]] = []
-    with transcript_path.open(encoding="utf-8", errors="replace") as handle:
-        for line in handle:
-            try:
-                record = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if isinstance(record, dict):
-                records.append(record)
+    for line in lines:
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(record, dict):
+            records.append(record)
     header = next((record for record in records if record.get("type") == "session"), {})
     if header.get("id") != session_id:
         raise SessionImportNotFoundError(
@@ -1865,12 +2440,37 @@ def load_pi_session(
     )
     if not items:
         raise SessionImportEmptyError(f"Pi session {session_id!r} has no importable history")
-    return LocalSessionImport(
+    session = LocalSessionImport(
         source="pi",
         external_session_id=session_id,
         workspace=workspace or None,
         items=items,
     )
+    return _budgeted_session(session, stopped_early=stopped_early)
+
+
+def _read_kimi_wire_items_budgeted(wire_path: Path) -> tuple[list[KimiWireItem], bool]:
+    """:func:`read_kimi_wire_items` from line 0, read no further than the byte budget.
+
+    A wire log within the budget takes the forwarder's own reader unchanged;
+    a larger one is parsed line by line until the budget, with the same row
+    mapping. Returns ``(items, stopped_early)``.
+    """
+    if _size_over_read_budget(wire_path) is None:
+        return read_kimi_wire_items(wire_path, 0), False
+    lines, stopped_early = _read_transcript_lines(wire_path)
+    items: list[KimiWireItem] = []
+    for line_no, line in enumerate(lines):
+        stripped = line.strip()
+        if not stripped.startswith("{"):
+            continue
+        try:
+            row = json.loads(stripped)
+        except ValueError:
+            continue
+        if isinstance(row, dict) and (item := _row_to_item(line_no, row)) is not None:
+            items.append(item)
+    return items, stopped_early
 
 
 def load_kimi_session(
@@ -1895,7 +2495,7 @@ def load_kimi_session(
     session_dir = wire_path.parent.parent.parent
     workspace_value = workdirs_for_kimi_sessions(home).get(str(session_dir))
     workspace = workspace_value.strip() if isinstance(workspace_value, str) else None
-    mirrored = read_kimi_wire_items(wire_path, 0)
+    mirrored, stopped_early = _read_kimi_wire_items_budgeted(wire_path)
     items = tuple(
         NewConversationItem(
             type="message",
@@ -1919,12 +2519,13 @@ def load_kimi_session(
     )
     if not items:
         raise SessionImportEmptyError(f"Kimi session {session_id!r} has no importable history")
-    return LocalSessionImport(
+    session = LocalSessionImport(
         source="kimi",
         external_session_id=session_id,
         workspace=workspace or None,
         items=items,
     )
+    return _budgeted_session(session, stopped_early=stopped_early)
 
 
 def _opencode_user_file_content(attachment: dict[str, object]) -> dict[str, object]:
@@ -2025,7 +2626,7 @@ def _opencode_message_items(
 ) -> tuple[NewConversationItem, ...]:
     """Normalize one v2 ``Session.Message.Info`` while preserving content order."""
     message_type = message.get("type")
-    if message_type not in {"user", "assistant"}:
+    if not isinstance(message_type, str) or message_type not in {"user", "assistant"}:
         return ()
     message_id = message.get("id")
     native_id = message_id if isinstance(message_id, str) and message_id else str(message_number)
@@ -2129,14 +2730,11 @@ def load_opencode_session(session_id: str) -> LocalSessionImport:
     )
 
 
+# A 32-hex conversation id or a numeric Omnigent one: never a harness session id.
+_OMNIGENT_SESSION_ID_RE = re.compile(r"[0-9a-f]{32}|[0-9]{10,}")
 OMNIGENT_SESSION_ID_HINT = (
     "That looks like an Omnigent session id; import takes the harness's own session id."
 )
-
-
-# A 32-hex conversation id, or the long numeric id some stores assign: never a
-# harness session id.
-_OMNIGENT_SESSION_ID_RE = re.compile(r"[0-9a-f]{32}|[0-9]{10,}")
 
 
 def load_local_session(
@@ -2144,10 +2742,16 @@ def load_local_session(
 ) -> LocalSessionImport:
     """Load one local session from the selected first-party harness.
 
+    Shared by ``omnigent import`` and the host's import handler. A history over
+    :data:`IMPORT_MAX_ITEMS` keeps its first items (after any compaction trim
+    the harness loader applied); a Claude, Codex, Qwen, Pi, Kiro or Kimi
+    transcript over :data:`IMPORT_READ_BUDGET_BYTES` is parsed only that far.
     ``full_history`` keeps a large Claude Code session whole; other harnesses ignore it.
     """
     try:
-        return _load_uncapped_local_session(source, session_id, full_history=full_history)
+        return _cap_session_items(
+            _load_uncapped_local_session(source, session_id, full_history=full_history)
+        )
     except SessionImportEmptyError:
         raise
     except SessionImportNotFoundError as exc:
@@ -2162,7 +2766,6 @@ def load_local_session(
 def _load_uncapped_local_session(
     source: ImportSource, session_id: str, *, full_history: bool = False
 ) -> LocalSessionImport:
-    """Load one local session; see :func:`load_local_session`."""
     if source == "claude":
         return load_claude_session(session_id, full_history=full_history)
     if source == "codex":
@@ -2181,8 +2784,11 @@ def _load_uncapped_local_session(
 
 
 __all__ = [
+    "IMPORT_MAX_ITEMS",
+    "IMPORT_READ_BUDGET_BYTES",
+    "IMPORT_TRIMMED_NOTICE_CODE",
     "OMNIGENT_SESSION_ID_HINT",
-    "RecentLocalSessions",
+    "cap_import_items",
     "list_recent_local_session_ids",
     "load_claude_session",
     "load_codex_session",
