@@ -602,7 +602,11 @@ def test_the_header_and_toolbar_fit_a_narrowing_rail(
 
     # The review's commands go from ⌘K while the rail is hidden, and come back with it.
     assert _palette_offers(page, "Search changed files")
-    page.locator("header.chat-header").get_by_role("button", name="Collapse right panel").click()
+    # The header's toggle, or, while the tabs sidebar has room for it, the sidebar's own.
+    page.locator(
+        'header.chat-header button[aria-label="Collapse right panel"], '
+        'aside[aria-label="Workspace"] button[aria-label="Collapse right panel"]'
+    ).filter(visible=True).first.click()
     expect(review).to_be_hidden()
     assert not _palette_offers(page, "Search changed files")
     open_right_rail(page)

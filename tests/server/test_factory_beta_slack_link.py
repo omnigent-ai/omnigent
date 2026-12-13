@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import re
 import uuid
 from contextlib import contextmanager
@@ -76,6 +77,9 @@ async def make(
 
 CHANNEL = "C0FACTORY"
 BOB_HEADERS = {"X-Forwarded-Email": BOB}
+CAROL = "carol@example.com"
+DANA = "dana@example.com"
+EVE = "eve@example.com"
 
 
 def _connect_manager_host(
@@ -196,6 +200,16 @@ def _factory_tables(statements: list[str]) -> set[str]:
     }
 
 
+def test_the_saved_manager_prompt_keeps_its_exact_bytes() -> None:
+    """Saved watchers must match every release, so the stored prompt text must not drift."""
+    from omnigent.factory.beta.slack_manager import manager_configuration
+
+    prompt = manager_configuration("1" * 32, "2" * 32, "C0FORWARD")["prompt"]
+    assert hashlib.sha256(prompt.encode()).hexdigest() == (
+        "b6ae09f4ff23272691a369381b8a35c3666483b3c8ba95780ff2a27c1530c10c"
+    )
+
+
 def test_a_link_s_slack_ids_are_tidied_and_checked() -> None:
     """Slack identifiers normalize case and whitespace and reject invalid destinations."""
     body = SlackLinkBody(channel_id=" c0factory ", team_id="t0team", channel_name="#ops")
@@ -300,6 +314,73 @@ async def test_only_the_owner_reaches_the_link_routes_and_a_manager_is_refused(
     assert (await _link(client, project, "C0NOAGENT")).status_code == 400
     assert _claim(app, "C0NOAGENT") is None
     assert app.state.scheduled_task_store.list(owner_user_id=ALICE) == before
+
+
+@pytest.mark.asyncio
+async def test_pilot_hook_refuses_new_shares_and_links_for_its_owner_but_keeps_existing_ones(
+    make: Any, db_uri: str
+) -> None:
+    """Bob's pilot seat ends: his new shares and links are refused, including a Manager's
+    share on his project, while his existing share and link still list and revoke."""
+    pilot = {ALICE, BOB}
+    app, alice, alice_project, _ = await make("factory", opted_in=True, people=True)
+    app.state.factory_sharing_allowed = lambda owner_id: owner_id in pilot
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test", headers=BOB_HEADERS
+    ) as bob:
+        bob_project = (await bob.post("/v1/projects", json={"name": "Bob board"})).json()["id"]
+        SqlAlchemyFactorySettingsStore(db_uri).update(
+            bob_project, actor_user_id=BOB, changes={"enabled": True}
+        )
+        bob_shares = f"/v1/projects/{bob_project}/factory/shares"
+        bob_links = _links(bob_project)
+        # While Bob is in the pilot, his share, a Manager's share and his link all succeed.
+        assert (
+            await bob.put(f"{bob_shares}/{CAROL}", json={"level": "viewer"})
+        ).status_code == 200
+        assert (
+            await bob.put(f"{bob_shares}/{ALICE}", json={"level": "manager"})
+        ).status_code == 200
+        linked = await bob.post(bob_links, json={"channel_id": "C0BOB"})
+        assert linked.status_code == 200, linked.text
+        link_id = linked.json()["id"]
+        # The owner's own pilot project is allowed too.
+        assert (
+            await alice.put(
+                f"/v1/projects/{alice_project}/factory/shares/{BOB}", json={"level": "viewer"}
+            )
+        ).status_code == 200
+        assert (
+            await alice.post(_links(alice_project), json={"channel_id": "C0ALICE"})
+        ).status_code == 200
+        # A Manager may share Bob's project while he is in the pilot.
+        assert (
+            await alice.put(f"{bob_shares}/{EVE}", json={"level": "viewer"})
+        ).status_code == 200
+
+        pilot.discard(BOB)
+        # Bob's new share and link are refused, and so is Alice's Manager share on his project.
+        assert (await bob.put(f"{bob_shares}/{DANA}", json={"level": "viewer"})).status_code == 403
+        assert (await bob.post(bob_links, json={"channel_id": "C0NEW"})).status_code == 403
+        # Retrying a link that already exists returns it, not a refusal.
+        retried = await bob.post(bob_links, json={"channel_id": "C0BOB"})
+        assert retried.status_code == 200 and retried.json()["id"] == link_id
+        assert (
+            await alice.put(f"{bob_shares}/{DANA}", json={"level": "viewer"})
+        ).status_code == 403
+        assert _claim(app, "C0NEW") is None
+
+        # Existing grants and links still read, list and revoke, and stay listed as Bob's.
+        carol = {"X-Forwarded-Email": CAROL}
+        shared = (await bob.get("/v1/factory/shared-with-me", headers=carol)).json()["data"]
+        assert [project["id"] for project in shared] == [bob_project]
+        listed = (await bob.get(bob_shares)).json()["data"]
+        assert CAROL in {grant["user_id"] for grant in listed}
+        assert [link["id"] for link in (await bob.get(bob_links)).json()["data"]] == [link_id]
+        assert (await bob.post(f"{bob_links}/{link_id}/pause")).status_code == 200
+        assert (await bob.post(f"{bob_links}/{link_id}/resume")).status_code == 200
+        assert (await bob.delete(f"{bob_shares}/{CAROL}")).status_code == 204
+        assert (await bob.delete(f"{bob_links}/{link_id}")).json()["deleted"] is True
 
 
 @pytest.mark.asyncio
@@ -549,7 +630,8 @@ async def test_generated_watcher_mutations_belong_to_settings(
             mode == "missing-binding" and operation == "run"
         )
         if mode == "scoped-agent":
-            assert (response.status_code, len(reads)) == (403, 0), response.text
+            # The watcher's continuation is unfiled, so a project agent sees it as missing.
+            assert (response.status_code, len(reads)) == (404, 0), response.text
             assert tasks.get(task.id) == task
         elif guarded:
             assert response.status_code == 409, response.text

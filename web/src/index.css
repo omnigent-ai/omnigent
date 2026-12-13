@@ -1338,6 +1338,23 @@ aside[aria-label="Workspace"][data-maximized] {
   /* The extra room a card keeps inside its slot. */
   --pane-cell-gap: 3px;
   --pane-card-border: color-mix(in srgb, var(--border) 60%, transparent);
+  /* The focused card's border: a step above a plain card's, in the theme's own neutral. */
+  --pane-active-border: color-mix(in oklab, var(--foreground) 22%, transparent);
+  /* Over a split's unfocused panes, so the focused one reads as the lit one. */
+  --pane-unfocused-dim: rgb(0 0 0 / 0.1);
+}
+.dark {
+  --pane-unfocused-dim: rgb(0 0 0 / 0.4);
+}
+
+/* A split's unfocused pane, darkened over its toolbar and content alike; clicks pass through. */
+[data-pane-unfocused]::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 31;
+  background: var(--pane-unfocused-dim);
+  pointer-events: none;
 }
 
 /* Every floating rule shares one gate: windows 48rem and wider, in a browser or the desktop app. */

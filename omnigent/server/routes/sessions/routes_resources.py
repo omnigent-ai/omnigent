@@ -68,7 +68,7 @@ from omnigent.server.auth import (
     LEVEL_READ,
     AuthProvider,
 )
-from omnigent.server.feature_flags import Feature, FeatureFlags
+from omnigent.server.feature_flags import Feature, FeatureFlags, github_read_budget_stamp
 from omnigent.server.host_registry import HostConnection, HostRegistry
 from omnigent.server.permissions import check_session_access
 from omnigent.server.pull_request_viewers import (
@@ -121,10 +121,12 @@ from omnigent.server.routes._sessions.helpers import (
     _get_runner_client_for_resource_access,
     _if_none_match_matches,
     _load_agent_spec_for_session,
+    _persist_resource_event,
     _proxy_get_session_resources_to_runner,
     _publish_and_persist_resource_event,
     _publish_and_persist_resource_event_off_loop,
     _publish_changed_files_invalidated,
+    _publish_resource_event,
     _raise_if_runner_session_agent_missing,
     _raise_if_session_agent_missing_payload,
     _read_upload_capped,
@@ -217,6 +219,55 @@ class _RunnerStreamResponse(StreamingResponse):
             await self._upstream.aclose()
 
 
+class _RunnerJSONResponse(Response):
+    """A runner's JSON object, sent on in the bytes the runner rendered.
+
+    The runner renders with the same ``JSONResponse`` the server does, so parsing
+    a body here only to render it again sends the same bytes. For a whole file
+    inline (up to the runner's 10 MiB read cap, or a diff's before and after)
+    that round trip holds the GIL for hundreds of milliseconds, and with it the
+    event loop, in whichever thread it runs.
+    """
+
+    media_type = "application/json"
+
+
+class _RunnerJSONForwarded(Exception):
+    """Hands a runner's JSON object from :func:`_proxy_get_to_runner` to the route, unparsed.
+
+    Raised only for ``forward_json=True``, so the proxy helpers keep returning
+    parsed dicts to every caller that reads fields from them.
+
+    :param body: The runner's response body, a JSON object.
+    """
+
+    def __init__(self, body: bytes) -> None:
+        super().__init__()
+        self.response = _RunnerJSONResponse(body)
+
+
+def _forwardable_runner_json(resp: httpx.Response) -> bytes | None:
+    """Return the body of a runner's 200 JSON object, or ``None`` for anything else.
+
+    :param resp: The runner's response, read in full.
+    :returns: The body to forward as it is; ``None`` when it needs the parsing path.
+    """
+    body = resp.content
+    if (
+        resp.status_code == 200
+        and resp.headers.get("content-type") == "application/json"
+        and body.startswith(b"{")
+        and body.endswith(b"}")
+    ):
+        return body
+    return None
+
+
+# A forwarded binary file read. JSON escapes every quote inside a string, so these
+# bytes can only be an ``encoding`` member, and a read is the only object with one.
+_BASE64_ENCODING_MEMBER = b'"encoding":"base64"'
+
+
 # Runner wait for a PR label, reviewer, or merge request, above the runner's 15-second
 # budget for all of its ``gh`` calls, so a slow edit that GitHub applied is not
 # reported as failed.
@@ -234,6 +285,62 @@ _PR_ATTACHMENT_PROXY_TIMEOUT_S = 120.0
 _MAX_PR_ATTACHMENT_BYTES = 70 * 1024 * 1024
 # Room in a workspace API upload's body for its URL, name and protobuf framing.
 _UPLOAD_FIELDS_MARGIN_BYTES = 64 * 1024
+# The runner's typed filesystem refusals, which reach the caller with the runner's status
+# instead of a 502. Callers other than the owner get this text, never the runner's, which
+# can name host paths such as a link's target.
+_RUNNER_FILESYSTEM_REFUSALS = {
+    (400, "invalid_path"): "This path leads outside the session's workspace.",
+    (403, "path_unreachable"): "This folder is outside what this session can open.",
+    (403, "permission_denied"): "This path can't be opened in this session.",
+    (409, "directory_not_empty"): "This folder isn't empty.",
+    (413, "file_too_large"): "This file is too large to open here.",
+    (415, "unsupported_media_type"): "This file type can't be opened here.",
+}
+# A runner error code or exception name as logged; anything else is logged as "unrecognized",
+# so no path gets in.
+_RUNNER_ERROR_CODE_RE = re.compile(r"[a-z][a-z0-9_]{0,63}")
+_EXCEPTION_NAME_RE = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,63}")
+_RUNNER_READ_FAILURE_CODES = frozenset({"non-JSON", "untyped", "no_runner", "transport"})
+
+
+def _log_runner_read_failure(
+    session_id: str,
+    runner_status: int,
+    runner_error_code: str,
+    *,
+    transport_error: str | None = None,
+) -> None:
+    """Record a runner read the server answers with a 502, by its status and code alone.
+
+    :param session_id: The session whose runner was asked.
+    :param runner_status: The runner's HTTP status, e.g. ``500``; ``0`` when no runner answered.
+    :param runner_error_code: The runner's error code, e.g. ``"git_status_failed"``;
+        ``"non-JSON"`` for a body that isn't JSON, ``"untyped"`` for one without a code,
+        ``"no_runner"`` when no runner client was found and ``"transport"`` when the request
+        to the runner failed.
+    :param transport_error: For ``"transport"``, the exception's class name, e.g.
+        ``"ConnectError"``.
+    """
+    if runner_error_code not in _RUNNER_READ_FAILURE_CODES and not _RUNNER_ERROR_CODE_RE.fullmatch(
+        runner_error_code
+    ):
+        runner_error_code = "unrecognized"
+    transport: dict[str, str] = {}
+    if transport_error is not None:
+        transport["transport_error"] = (
+            transport_error if _EXCEPTION_NAME_RE.fullmatch(transport_error) else "unrecognized"
+        )
+    _logger.warning(
+        "Runner resource read failed; answering 502",
+        extra=debug_event(
+            "runner_resource_read_failed",
+            session_id=session_id,
+            http_status=runner_status,
+            runner_error_code=runner_error_code,
+            **transport,
+        ),
+    )
+
 
 # Automatic previews can require this acknowledgement when talking to older servers.
 _WORKSPACE_FILE_SCOPE_HEADERS = {
@@ -279,6 +386,120 @@ def _attachment_upload_lock(session_id: str) -> asyncio.Lock:
     return lock
 
 
+def _load_copy_sources(
+    file_store: FileStore,
+    artifact_store: ArtifactStore,
+    source_session_id: str,
+    file_ids: Sequence[str],
+    max_total_bytes: int,
+) -> list[StoredFile]:
+    """
+    Resolve a copy request's source files without reading any blob.
+
+    Only metadata and blob-existence probes run here, so an over-limit request
+    is rejected before a single blob is buffered.
+
+    :param file_store: Store holding the source file rows.
+    :param artifact_store: Store probed for each source blob.
+    :param source_session_id: Session that must own every source file.
+    :param file_ids: Source file identifiers to copy.
+    :param max_total_bytes: Limit on the summed ``StoredFile.bytes``.
+    :returns: The source rows, in request order.
+    :raises OmnigentError: ``NOT_FOUND`` for a missing source file, or
+        ``INVALID_INPUT`` when the summed size exceeds ``max_total_bytes``.
+    """
+    sources: list[StoredFile] = []
+    total_bytes = 0
+    for file_id in file_ids:
+        stored = file_store.get(file_id, session_id=source_session_id)
+        # The source row may itself share a blob (blob_key != id), so probe
+        # existence under the effective blob key, not the row id.
+        if stored is None or not artifact_store.exists(stored.blob_key or stored.id):
+            raise OmnigentError(
+                f"File '{file_id}' not found in source session",
+                code=ErrorCode.NOT_FOUND,
+            )
+        total_bytes += stored.bytes
+        if total_bytes > max_total_bytes:
+            raise OmnigentError(
+                f"Cannot copy files: total size exceeds limit of {max_total_bytes} bytes",
+                code=ErrorCode.INVALID_INPUT,
+            )
+        sources.append(stored)
+    return sources
+
+
+def _copy_file_blobs(
+    file_store: FileStore,
+    artifact_store: ArtifactStore,
+    session_id: str,
+    sources: Sequence[StoredFile],
+) -> tuple[dict[str, CopiedFile], list[StoredFile]]:
+    """
+    Re-store each source file as a new row owned by ``session_id``.
+
+    Files are copied one at a time (read → create → put) so peak memory is a
+    single blob. If any step fails, the rows and blobs already created are
+    rolled back before the error is raised.
+
+    :param file_store: Store that receives the new file rows.
+    :param artifact_store: Store that holds and receives the blobs.
+    :param session_id: Destination session that owns the copies.
+    :param sources: Validated source files, from :func:`_load_copy_sources`.
+    :returns: ``({source_file_id: CopiedFile}, copied_rows)``.
+    :raises OmnigentError: ``INTERNAL_ERROR`` after rollback when a copy step fails.
+    """
+    mapping: dict[str, CopiedFile] = {}
+    created: list[str] = []
+    copied: list[StoredFile] = []
+    try:
+        for stored in sources:
+            content = artifact_store.get(stored.blob_key or stored.id)
+            new = file_store.create(
+                session_id=session_id,
+                filename=stored.filename,
+                bytes=stored.bytes,
+                content_type=stored.content_type,
+                # Preserve transform metadata on copies.
+                source_metadata=stored.source_metadata,
+            )
+            created.append(new.id)
+            artifact_store.put(new.id, content)
+            # Carry the preserved filename + content_type back so the
+            # caller can attach the copy without a follow-up metadata GET.
+            mapping[stored.id] = CopiedFile(
+                new_id=new.id,
+                filename=new.filename,
+                content_type=new.content_type,
+            )
+            copied.append(new)
+    except Exception as exc:
+        for new_id in created:
+            try:
+                file_store.delete(new_id, session_id=session_id)
+            except Exception:
+                _logger.warning(
+                    "Failed to delete copied file row during rollback: session=%s file_id=%s",
+                    session_id,
+                    new_id,
+                    exc_info=True,
+                )
+            try:
+                artifact_store.delete(new_id)
+            except Exception:
+                _logger.warning(
+                    "Failed to delete copied file blob during rollback: session=%s file_id=%s",
+                    session_id,
+                    new_id,
+                    exc_info=True,
+                )
+        raise OmnigentError(
+            "Failed to copy files into destination session",
+            code=ErrorCode.INTERNAL_ERROR,
+        ) from exc
+    return mapping, copied
+
+
 def _unsupported_attachment_detail(content_type: str, policy: FilesystemAttachmentPolicy) -> str:
     """Explain a refused upload in terms of the types this server accepts."""
     from omnigent.inner.native_attachments import DEFAULT_FILESYSTEM_ATTACHMENT_POLICY
@@ -295,6 +516,24 @@ def _unsupported_attachment_detail(content_type: str, policy: FilesystemAttachme
         extensions = ", ".join(sorted(policy.extensions))
         return f"{detail}, or use a supported native coding agent for {extensions} files."
     return f"{detail}."
+
+
+async def _json_object_body(request: Request) -> dict[str, Any]:
+    """Read a request body that must be a JSON object, refusing anything else.
+
+    :param request: The incoming request.
+    :returns: The parsed object.
+    :raises HTTPException: 400 when the body is empty, isn't valid JSON or isn't an object.
+    """
+    try:
+        body = await request.json()
+    except (ValueError, RecursionError) as exc:  # ValueError: invalid JSON or text encoding
+        raise HTTPException(
+            status_code=400, detail=f"Request body must be a JSON object: {exc}"
+        ) from exc
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="Request body must be a JSON object.")
+    return body
 
 
 def register_resources_routes(
@@ -645,7 +884,9 @@ def register_resources_routes(
         timeout: float = 10.0,
         unsupported_endpoint_message: str | None = None,
         *,
+        forward_json: bool = False,
         for_control: bool = False,
+        filesystem_refusals: Literal["runner_message", "generic_message"] | None = None,
     ) -> dict[str, Any]:
         """Proxy a GET request to the runner and return parsed JSON.
 
@@ -656,7 +897,12 @@ def register_resources_routes(
             e.g. ``{"order": "asc"}``. ``None`` sends no query string.
         :param timeout: Seconds to wait for the runner response.
         :param unsupported_endpoint_message: Upgrade guidance for an unregistered runner route.
+        :param forward_json: Raise :class:`_RunnerJSONForwarded` with a 200 JSON object
+            instead of parsing it, for a route that returns the payload untouched.
         :param for_control: Read registry metadata without admitting execution.
+        :param filesystem_refusals: Relay the runner's typed filesystem refusals
+            (:data:`_RUNNER_FILESYSTEM_REFUSALS`) with their status, carrying the
+            runner's message or a generic one. ``None`` reports them as 502.
         :returns: Parsed JSON response body.
         :raises OmnigentError: ``runner_unavailable`` (503) for an unsupported endpoint;
             typed ``not_found`` (404) or
@@ -673,6 +919,7 @@ def register_resources_routes(
                 session_id, conversation=conversation
             )
         if runner_client is None:
+            _log_runner_read_failure(session_id, 0, "no_runner")
             raise HTTPException(
                 status_code=502,
                 detail="no runner available for resource access",
@@ -680,13 +927,20 @@ def register_resources_routes(
         try:
             resp = await runner_client.get(path, params=params, timeout=timeout)
         except (httpx.HTTPError, ConnectionError) as exc:
+            _log_runner_read_failure(
+                session_id, 0, "transport", transport_error=type(exc).__name__
+            )
             raise HTTPException(
                 status_code=502,
                 detail="runner resource endpoint unavailable",
             ) from exc
+        if forward_json and (body := _forwardable_runner_json(resp)) is not None:
+            raise _RunnerJSONForwarded(body)
         try:
             response_payload = resp.json()
         except ValueError as exc:
+            if not resp.is_success:
+                _log_runner_read_failure(session_id, resp.status_code, "non-JSON")
             raise HTTPException(
                 status_code=502, detail="runner resource endpoint returned invalid JSON"
             ) from exc
@@ -717,10 +971,19 @@ def register_resources_routes(
             ):
                 raise HTTPException(status_code=400, detail=response_payload["detail"])
             msg = "runner resource endpoint failed"
+            code = "untyped"
+            refusal = None
             if isinstance(response_payload, dict):
                 error = response_payload.get("error")
                 if isinstance(error, dict) and isinstance(error.get("message"), str):
                     msg = error["message"] or msg
+                if isinstance(error, dict) and isinstance(error.get("code"), str):
+                    code = error["code"]
+                    refusal = _RUNNER_FILESYSTEM_REFUSALS.get((resp.status_code, code))
+            if filesystem_refusals is not None and refusal is not None:
+                detail = msg if filesystem_refusals == "runner_message" else refusal
+                raise HTTPException(status_code=resp.status_code, detail=detail)
+            _log_runner_read_failure(session_id, resp.status_code, code)
             raise HTTPException(status_code=502, detail=msg)
         if not isinstance(response_payload, dict):
             raise HTTPException(
@@ -732,12 +995,14 @@ def register_resources_routes(
         session_id: str,
         conversation: Conversation,
         *,
+        forward_json: bool = False,
         op: str,
         host_params: dict[str, Any],
         runner_path: str,
         runner_params: dict[str, str] | None = None,
         host_workspace_resolver: Callable[[], Awaitable[str]] | None = None,
         runner_timeout: float = 10.0,
+        filesystem_refusals: Literal["runner_message", "generic_message"] | None = None,
     ) -> dict[str, Any]:
         """Serve a filesystem read, falling back to the host when offline.
 
@@ -751,6 +1016,7 @@ def register_resources_routes(
 
         :param session_id: Session/conversation identifier.
         :param conversation: Conversation loaded during authorization.
+        :param forward_json: See :func:`_proxy_get_to_runner`.
         :param op: Host-side op name — ``"list_or_read"`` / ``"changes"``
             / ``"diff"`` / ``"search"`` / ``"github_info"`` /
             ``"github_changes"`` / ``"github_diff"`` / ``"github_pr_diff"`` /
@@ -770,6 +1036,8 @@ def register_resources_routes(
             would refuse absolute browsing on exactly those sessions even
             though the online runner can serve them.
         :param runner_timeout: Seconds to wait for the runner's response.
+        :param filesystem_refusals: How the runner's typed filesystem refusals reach
+            the caller; see :func:`_proxy_get_to_runner`.
         :returns: The runner-shaped filesystem result.
         :raises OmnigentError: Re-raised runner-offline error when the
             host cannot serve the read either.
@@ -780,8 +1048,10 @@ def register_resources_routes(
                 session_id,
                 runner_path,
                 conversation,
+                forward_json=forward_json,
                 params=runner_params,
                 timeout=runner_timeout,
+                filesystem_refusals=filesystem_refusals,
             )
         except OmnigentError as exc:
             # Only the runner-offline case is a candidate for the host
@@ -804,6 +1074,28 @@ def register_resources_routes(
             # error (503) so the client shows its reconnect affordance.
             raise runner_offline
         return payload
+
+    async def _fs_get_forwarding_json(
+        session_id: str, conversation: Conversation, **kwargs: Any
+    ) -> dict[str, Any] | _RunnerJSONResponse:
+        """Serve a read whose route returns the payload untouched.
+
+        As :func:`_fs_get_with_host_fallback`, except that the runner's JSON
+        object comes back as a :class:`_RunnerJSONResponse` carrying its own
+        bytes, neither parsed nor rendered again here. A host-served read and
+        every runner error take the usual path.
+
+        :param session_id: Session/conversation identifier.
+        :param conversation: Conversation loaded during authorization.
+        :param kwargs: Keyword arguments for :func:`_fs_get_with_host_fallback`.
+        :returns: The runner's response, or the host's parsed result.
+        """
+        try:
+            return await _fs_get_with_host_fallback(
+                session_id, conversation, forward_json=True, **kwargs
+            )
+        except _RunnerJSONForwarded as forwarded:
+            return forwarded.response
 
     async def _session_host(
         conv: Conversation, request: Request
@@ -1434,6 +1726,10 @@ def register_resources_routes(
                 status_code=502,
                 detail="no runner available for resource access",
             )
+        # The runner reads a GitHub request's read-budget stamp from its query, for every method.
+        stamp = Feature.GITHUB_READ_BUDGET.value
+        if isinstance(body.get(stamp), bool):
+            path = f"{path}?{stamp}={'true' if body[stamp] else 'false'}"
         try:
             resp = await runner_client.post(
                 path,
@@ -1844,7 +2140,9 @@ def register_resources_routes(
                 and host_registry is not None
                 and native_coding_agent_for_agent_name(spec.name) is not None
             ):
-                reported = host_interactive_shells_for_request(
+                # A host on another replica is detected from the host store, a DB read.
+                reported = await asyncio.to_thread(
+                    host_interactive_shells_for_request,
                     conv.host_id,
                     host_registry=host_registry,
                     runner_router=runner_router or get_server_runner_router(),
@@ -1908,7 +2206,7 @@ def register_resources_routes(
                 error.get("message", f"Terminal launch failed (runner returned HTTP {status})"),
                 code=error.get("code", ErrorCode.INTERNAL_ERROR),
             )
-        _publish_and_persist_resource_event(
+        await _publish_and_persist_resource_event_off_loop(
             session_id,
             "session.resource.created",
             resource_id=payload.get("id", ""),
@@ -2129,21 +2427,26 @@ def register_resources_routes(
                 conv.git_branch,
             )
 
-        _publish_and_persist_resource_event(
-            session_id,
-            "session.resource.deleted",
-            resource_id=terminal_id,
-            resource_type="terminal",
-            conversation_store=conversation_store,
+        # Announce both sides back to back on the loop, as the synchronous calls
+        # did, so no other request's event can land between them. Then append both
+        # in one joined worker call: a request cancelled during the appends still
+        # records the transfer on both sessions.
+        source_item = _publish_resource_event(
+            session_id, "session.resource.deleted", terminal_id, "terminal", None
         )
-        _publish_and_persist_resource_event(
+        target_item = _publish_resource_event(
             target_session_id,
             "session.resource.created",
-            resource_id=payload.get("id", ""),
-            resource_type="terminal",
-            conversation_store=conversation_store,
-            resource=payload,
+            payload.get("id", ""),
+            "terminal",
+            payload,
         )
+
+        def _persist_transfer() -> None:
+            _persist_resource_event(session_id, source_item, conversation_store)
+            _persist_resource_event(target_session_id, target_item, conversation_store)
+
+        await to_thread_joined(_persist_transfer)
         return payload
 
     @router.delete(
@@ -2185,7 +2488,7 @@ def register_resources_routes(
                 status_code=502,
                 detail="runner terminal delete failed",
             )
-        _publish_and_persist_resource_event(
+        await _publish_and_persist_resource_event_off_loop(
             session_id,
             "session.resource.deleted",
             resource_id=terminal_id,
@@ -2227,7 +2530,8 @@ def register_resources_routes(
                 status_code=501,
                 detail="file store not configured",
             )
-        page = file_store.list(
+        page = await asyncio.to_thread(
+            file_store.list,
             session_id=session_id,
             limit=limit,
             after=after,
@@ -2492,7 +2796,7 @@ def register_resources_routes(
                 status_code=501,
                 detail="file store not configured",
             )
-        stored = file_store.get(file_id, session_id=session_id)
+        stored = await asyncio.to_thread(file_store.get, file_id, session_id=session_id)
         if stored is None:
             raise OmnigentError(
                 "File not found",
@@ -2609,7 +2913,7 @@ def register_resources_routes(
         # 404 after the source deletes its copy.
         if await asyncio.to_thread(file_store.is_blob_key_orphaned, blob_key):
             await asyncio.to_thread(artifact_store.delete, blob_key)
-        _publish_and_persist_resource_event(
+        await _publish_and_persist_resource_event_off_loop(
             session_id,
             "session.resource.deleted",
             resource_id=file_id,
@@ -2673,9 +2977,8 @@ def register_resources_routes(
         # as the source — the contract is "copy files down from a parent",
         # and a top-level session has no lineage to copy from.
         await require_session_scope(request, body.source_session_id, "read")
-        if body.source_session_id not in set(
-            _ancestor_session_ids(conversation_store, session_id)
-        ):
+        ancestors = await asyncio.to_thread(_ancestor_session_ids, conversation_store, session_id)
+        if body.source_session_id not in set(ancestors):
             raise OmnigentError(
                 "Source session is not an ancestor of this session",
                 code=ErrorCode.FORBIDDEN,
@@ -2702,24 +3005,14 @@ def register_resources_routes(
                 "file_ids must not contain duplicates",
                 code=ErrorCode.INVALID_INPUT,
             )
-        sources: list[StoredFile] = []
-        total_bytes = 0
-        for file_id in body.file_ids:
-            stored = file_store.get(file_id, session_id=body.source_session_id)
-            # The source row may itself share a blob (blob_key != id), so probe
-            # existence under the effective blob key, not the row id.
-            if stored is None or not artifact_store.exists(stored.blob_key or stored.id):
-                raise OmnigentError(
-                    f"File '{file_id}' not found in source session",
-                    code=ErrorCode.NOT_FOUND,
-                )
-            total_bytes += stored.bytes
-            if total_bytes > max_total_bytes:
-                raise OmnigentError(
-                    f"Cannot copy files: total size exceeds limit of {max_total_bytes} bytes",
-                    code=ErrorCode.INVALID_INPUT,
-                )
-            sources.append(stored)
+        sources = await asyncio.to_thread(
+            _load_copy_sources,
+            file_store,
+            artifact_store,
+            body.source_session_id,
+            body.file_ids,
+            max_total_bytes,
+        )
 
         # Files requiring filesystem tools entering a session pass the same checks as an upload,
         # held under the same lock, so a copy can't skip the harness or quotas.
@@ -2746,79 +3039,38 @@ def register_resources_routes(
         )
         async with attachment_lock:
             if filesystem_sources:
-                _enforce_filesystem_attachment_policy(
+                await to_thread_joined(
+                    _enforce_filesystem_attachment_policy,
                     [stored.filename or "" for stored in filesystem_sources],
                     session_id=session_id,
                     file_store=file_store,
                     sizes=[stored.bytes for stored in filesystem_sources],
                 )
-            # Commit the copies one file at a time (read → create → put) so peak
-            # memory is a single blob, not the whole batch. If any step fails
-            # mid-batch, roll back the rows/blobs already created.
-            mapping: dict[str, CopiedFile] = {}
-            created: list[str] = []
-            copied: list[StoredFile] = []
-            try:
-                for stored in sources:
-                    content = artifact_store.get(stored.blob_key or stored.id)
-                    new = file_store.create(
-                        session_id=session_id,
-                        filename=stored.filename,
-                        bytes=stored.bytes,
-                        content_type=stored.content_type,
-                        # Preserve transform metadata on copies.
-                        source_metadata=stored.source_metadata,
-                    )
-                    created.append(new.id)
-                    artifact_store.put(new.id, content)
-                    # Carry the preserved filename + content_type back so the
-                    # caller can attach the copy without a follow-up metadata GET.
-                    mapping[stored.id] = CopiedFile(
-                        new_id=new.id,
-                        filename=new.filename,
-                        content_type=new.content_type,
-                    )
-                    copied.append(new)
-            except Exception as exc:
-                for new_id in created:
-                    try:
-                        file_store.delete(new_id, session_id=session_id)
-                    except Exception:
-                        _logger.warning(
-                            "Failed to delete copied file row during rollback: session=%s file_id=%s",
-                            session_id,
-                            new_id,
-                            exc_info=True,
-                        )
-                    try:
-                        artifact_store.delete(new_id)
-                    except Exception:
-                        _logger.warning(
-                            "Failed to delete copied file blob during rollback: session=%s file_id=%s",
-                            session_id,
-                            new_id,
-                            exc_info=True,
-                        )
-                raise OmnigentError(
-                    "Failed to copy files into destination session",
-                    code=ErrorCode.INTERNAL_ERROR,
-                ) from exc
 
-        # Resource events fire only after every write lands. Publishing them
-        # inside the copy loop would emit (and persist as transcript items)
-        # ``session.resource.created`` for early files, then a later write
-        # failure would roll back the file rows/blobs without compensating
-        # those events — clients would see phantom files that no longer
-        # exist. Keep the create + event all-or-nothing together.
-        for new in copied:
-            _publish_and_persist_resource_event(
-                session_id,
-                "session.resource.created",
-                resource_id=new.id,
-                resource_type="file",
-                conversation_store=conversation_store,
-                resource=_stored_file_to_resource(session_id, new),
-            )
+            async def _copy_and_announce(
+                files: FileStore, blobs: ArtifactStore
+            ) -> dict[str, CopiedFile]:
+                # Commit the copies one file at a time (read → create → put) so peak
+                # memory is a single blob, not the whole batch. If any step fails
+                # mid-batch, roll back the rows/blobs already created before any
+                # resource event fires.
+                mapping, copied = await asyncio.to_thread(
+                    _copy_file_blobs, files, blobs, session_id, sources
+                )
+                for new in copied:
+                    await _publish_and_persist_resource_event_off_loop(
+                        session_id,
+                        "session.resource.created",
+                        resource_id=new.id,
+                        resource_type="file",
+                        conversation_store=conversation_store,
+                        resource=_stored_file_to_resource(session_id, new),
+                    )
+                return mapping
+
+            # Joined as one unit so cancellation can't separate copied files from
+            # their resource events or release the quota lock before both land.
+            mapping = await await_joined(_copy_and_announce(file_store, artifact_store))
 
         return CopyFilesResponse(
             session_id=session_id,
@@ -2926,7 +3178,11 @@ def register_resources_routes(
     # Included into ``router`` at the end of this function.
     file_read_router = APIRouter(route_class=GZipFileContentRoute)
 
-    def _skip_gzip_for_binary(request: Request, payload: dict[str, Any]) -> dict[str, Any]:
+    def _skip_gzip_for_binary(
+        request: Request,
+        response: Response,
+        payload: dict[str, Any] | _RunnerJSONResponse,
+    ) -> dict[str, Any] | _RunnerJSONResponse:
         """
         Opt a base64 (binary) file read out of gzip, and return the payload.
 
@@ -2937,11 +3193,19 @@ def register_resources_routes(
         layer cannot tell binary from text without re-parsing the body.
 
         :param request: The active request, carrying the flag to the route class.
+        :param response: The route's injected response. FastAPI adds its headers
+            to a returned dict but not to a returned response, so they are copied
+            onto the runner's forwarded one here.
         :param payload: The read result, either a file-content object or a
-            directory listing.
-        :returns: *payload*, unchanged, for direct return by the caller.
+            directory listing, parsed or as the runner's forwarded response.
+        :returns: *payload*, for direct return by the caller.
         """
-        if payload.get("encoding") == "base64":
+        if isinstance(payload, _RunnerJSONResponse):
+            payload.headers.raw.extend(response.headers.raw)
+            binary = _BASE64_ENCODING_MEMBER in payload.body
+        else:
+            binary = payload.get("encoding") == "base64"
+        if binary:
             skip_gzip(request)
         return payload
 
@@ -3010,7 +3274,8 @@ def register_resources_routes(
             response.headers.update(_WORKSPACE_FILE_SCOPE_HEADERS)
         return _skip_gzip_for_binary(
             request,
-            await _fs_get_with_host_fallback(
+            response,
+            await _fs_get_forwarding_json(
                 session_id,
                 conv,
                 op="list_or_read",
@@ -3380,7 +3645,7 @@ def register_resources_routes(
             f"/{_runner_environment_segment(environment_id)}/changes"
         )
         conv = await _authorize_browse_read(session_id, request)
-        return await _fs_get_with_host_fallback(
+        return await _fs_get_forwarding_json(
             session_id,
             conv,
             op="changes",
@@ -3419,7 +3684,7 @@ def register_resources_routes(
             f"/{_runner_environment_segment(environment_id)}/diff/{encoded}"
         )
         conv = await _authorize_browse_read(session_id, request, relative_path)
-        return await _fs_get_with_host_fallback(
+        return await _fs_get_forwarding_json(
             session_id,
             conv,
             op="diff",
@@ -3457,7 +3722,7 @@ def register_resources_routes(
             params["head_sha"] = head_sha
         if base_sha:
             params["base_sha"] = base_sha
-        return await _fs_get_with_host_fallback(
+        return await _fs_get_forwarding_json(
             session_id,
             conv,
             op="github_pr_diff",
@@ -3494,7 +3759,7 @@ def register_resources_routes(
         params = await _github_params(session_id, {"pr_url": pr_url} if pr_url else {})
         if commit_sha is not None:
             params["commit_sha"] = commit_sha
-        return await _fs_get_with_host_fallback(
+        return await _fs_get_forwarding_json(
             session_id,
             conv,
             op="github_commit_diff",
@@ -3533,7 +3798,7 @@ def register_resources_routes(
             params["head_sha"] = head_sha
         if from_sha is not None:
             params["from_sha"] = from_sha
-        return await _fs_get_with_host_fallback(
+        return await _fs_get_forwarding_json(
             session_id,
             conv,
             op="github_compare_diff",
@@ -3592,7 +3857,7 @@ def register_resources_routes(
         }
         encoded = _runner_path_segment(relative_path, absolute=relative_path.startswith("/"))
         params = await _github_params(session_id, params)
-        return await _fs_get_with_host_fallback(
+        return await _fs_get_forwarding_json(
             session_id,
             conv,
             op="github_diff",
@@ -3742,7 +4007,8 @@ def register_resources_routes(
         # stricter than main's plain LEVEL_READ for an absolute path.
         return _skip_gzip_for_binary(
             request,
-            await _fs_get_with_host_fallback(
+            response,
+            await _fs_get_forwarding_json(
                 session_id,
                 conv,
                 op="list_or_read",
@@ -3755,6 +4021,8 @@ def register_resources_routes(
                 },
                 runner_path=path,
                 host_workspace_resolver=resolver,
+                # The runner's text can name the owner's host paths; others get a generic one.
+                filesystem_refusals="runner_message" if owner else "generic_message",
             ),
         )
 
@@ -3778,7 +4046,7 @@ def register_resources_routes(
         :param request: JSON body with ``content``.
         :returns: Write result.
         """
-        body = await request.json()
+        body = await _json_object_body(request)
         _, relative_path = _resolve_browse_path(request, relative_path)
         path = _mutating_runner_path(session_id, environment_id, relative_path)
         return await _proxy_fs_response(
@@ -3811,7 +4079,7 @@ def register_resources_routes(
         :param request: JSON body with ``old_text`` and ``new_text``.
         :returns: Edit result.
         """
-        body = await request.json()
+        body = await _json_object_body(request)
         _, relative_path = _resolve_browse_path(request, relative_path)
         path = _mutating_runner_path(session_id, environment_id, relative_path)
         return await _proxy_fs_response(
@@ -3906,10 +4174,16 @@ def register_resources_routes(
     # keeps the list and last states so the tab shows them while both are offline.
 
     async def _github_params(session_id: str, params: dict[str, Any]) -> dict[str, Any]:
-        """Vouch for the PR a GitHub request targets, so the runner or host serves it.
+        """Vouch for the PR a GitHub request targets, so the runner or host serves it, and
+        stamp whether ``github_read_budget`` is on, so it reads GitHub sparingly.
 
         :raises HTTPException: 400 when the request names a PR the session doesn't link.
         """
+        vouched = await _vouched_github_params(session_id, params)
+        budget = github_read_budget_stamp()
+        return vouched if budget is None else {**vouched, Feature.GITHUB_READ_BUDGET.value: budget}
+
+    async def _vouched_github_params(session_id: str, params: dict[str, Any]) -> dict[str, Any]:
         if pull_request_store is None:
             return params
         try:
