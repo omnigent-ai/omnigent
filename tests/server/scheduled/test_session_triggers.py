@@ -1193,13 +1193,15 @@ def test_only_the_first_listed_tasks_sessions_wake_the_scheduler(
 
 
 def test_tickets_of_one_project_read_it_once_per_render(stores: _Stores, db_uri: str) -> None:
+    import sqlalchemy as sa
+
+    from omnigent.db.utils import get_or_create_engine
     from omnigent.factory import tickets
     from omnigent.factory.access import FactoryCaller
     from omnigent.factory.runtime import FactoryRuntime
     from omnigent.factory.share_provider import SqlProjectShareProvider
     from omnigent.server.scheduled.session_triggers import render_events_prompt
     from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
-    from tests._helpers.statements import recorded_statements
 
     created = SqlAlchemyProjectStore(db_uri).create(uuid.uuid4().hex, "Board", ALICE)
     factory = FactoryRuntime(
@@ -1234,16 +1236,28 @@ def test_tickets_of_one_project_read_it_once_per_render(stores: _Stores, db_uri:
             factory_runtime=factory,
             is_enabled=lambda: True,
         )
-        with recorded_statements(db_uri) as statements:
+        # Only the render's own reads: Factory work in other threads can read the project
+        # meanwhile, as it can on a slow run.
+        reads: list[tuple[str, str]] = []
+
+        def record(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+            if re.search(r"FROM projects\b", statement):
+                reads.append((threading.current_thread().name, statement))
+
+        engine = get_or_create_engine(db_uri)
+        sa.event.listen(engine, "before_cursor_execute", record)
+        try:
             rendered, _ = render_events_prompt("Watch tickets.", keys, owner_user_id=ALICE)
+        finally:
+            sa.event.remove(engine, "before_cursor_execute", record)
     finally:
         session_triggers.configure(None)
         factory.close()
     # Both tickets' details, from one read of their project.
     assert '"ticket_title": "Fix the flake"' in rendered
     assert '"ticket_title": "Ship the docs"' in rendered
-    project_reads = [sql for sql in statements if re.search(r"FROM projects\b", sql)]
-    assert len(project_reads) == 1, project_reads
+    rendering = threading.current_thread().name
+    assert [name for name, _ in reads].count(rendering) == 1, reads
 
 
 @pytest.mark.parametrize(
