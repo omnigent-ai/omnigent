@@ -36,7 +36,7 @@ from omnigent.host.frames import (
 from omnigent.native.native_coding_agents import native_coding_agent_for_harness
 from omnigent.server.agent_session_scope import agent_scope_enabled, require_session_scope
 from omnigent.server.auth import LEVEL_OWNER, AuthProvider
-from omnigent.server.feature_flags import import_progress_enabled
+from omnigent.server.feature_flags import import_concurrent_saves_enabled, import_progress_enabled
 from omnigent.server.host_registry import HostConnection, HostRegistry
 from omnigent.server.routes._auth_helpers import require_access, require_user
 from omnigent.server.routes._content_type import require_json_content_type
@@ -1413,7 +1413,10 @@ def create_imports_router(
 
         Read per request, inside its request context, so a deployment can tune
         it per workspace; any failure of that read falls back to the default.
+        Off while the import_concurrent_saves gate is off, whatever is configured.
         """
+        if not import_concurrent_saves_enabled():
+            return LOCAL_IMPORT_CONCURRENCY
         concurrency_fn = getattr(request.app.state, "import_save_concurrency", None)
         if concurrency_fn is None:
             return LOCAL_IMPORT_CONCURRENCY
@@ -1679,6 +1682,22 @@ def create_imports_router(
         loop = asyncio.get_running_loop()
         # Each save task and the estimated memory of the session it holds.
         in_flight: dict[asyncio.Task[ImportedSessionRef | None], int] = {}
+
+        def _may_start_save(cost: int | None) -> bool:
+            """Whether the waiting session may start a save now.
+
+            A save starts beside others only while the live import_concurrent_saves
+            gate is on, read at each such admission, so turning it off admits nothing
+            new beside the saves already running.
+            """
+            if not in_flight:
+                return True
+            return (
+                max_saves > 1
+                and import_concurrent_saves_enabled()
+                and _admits_save(in_flight.values(), cost)
+            )
+
         next_frame: asyncio.Task[Any] | None = None
         # A session read but not yet admitted, and its cost (None: undecoded).
         waiting_session: Any = None
@@ -1697,9 +1716,7 @@ def create_imports_router(
         )
         try:
             while streaming or in_flight or waiting_session is not None:
-                if waiting_session is not None and (
-                    max_saves == 1 or _admits_save(in_flight.values(), waiting_cost)
-                ):
+                if waiting_session is not None and _may_start_save(waiting_cost):
                     session, waiting_session = waiting_session, None
                     if isinstance(session, LazyImportSessionPayload):
                         session = await asyncio.to_thread(session.take)

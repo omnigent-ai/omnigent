@@ -42,6 +42,7 @@ class Feature(StrEnum):
     CANVAS = "canvas"
     IMPORT_REVIEW = "import_review"
     IMPORT_PROGRESS = "import_progress"
+    IMPORT_CONCURRENT_SAVES = "import_concurrent_saves"
     SIDEBAR_GROUPING_UI = "sidebar_grouping_ui"
     CLAUDE_OSC_STATUS = "claude_osc_status"
     CLAUDE_EMPTY_STDIN_SHELL = "claude_empty_stdin_shell"
@@ -407,6 +408,15 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         ),
         owner="server",
         review_by_release="0.27.0",
+        frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.IMPORT_CONCURRENT_SAVES,
+        description=(
+            "Local session imports save several sessions at once, up to import_save_concurrency"
+        ),
+        owner="server",
+        review_by_release="0.32.0",
         frontend_visible=False,
     ),
     FeatureDefinition(
@@ -827,6 +837,25 @@ def import_progress_enabled() -> bool:
     except Exception:  # off is the legacy protocol, the safe side
         _logger.warning(
             "Couldn't read import_progress; asking hosts without progress", exc_info=True
+        )
+        return False
+
+
+def import_concurrent_saves_enabled() -> bool:
+    """
+    Whether a local import may save several sessions at once, right now.
+
+    Checked at each admission of a concurrent save, so turning it off ends new overlap
+    while saves already running finish. A failing provider answers off: one save at a time.
+    """
+    current = _serving_feature_flags
+    if current is None:
+        return False
+    try:
+        return current().enabled(Feature.IMPORT_CONCURRENT_SAVES)
+    except Exception:  # off is the serial import, the safe side
+        _logger.warning(
+            "Couldn't read import_concurrent_saves; saving one session at a time", exc_info=True
         )
         return False
 

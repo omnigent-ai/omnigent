@@ -16,6 +16,7 @@ from collections import defaultdict
 from collections.abc import Coroutine
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, cast
+from unittest import mock
 
 from fastapi import FastAPI
 
@@ -248,6 +249,11 @@ async def _until(predicate: Any, timeout: float = 5.0) -> None:
 
 
 class ImportConcurrencyTest(ImportPatchTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        # Overlap is the gated path; the off path has its own test below.
+        self.setattr(imports_module, "import_concurrent_saves_enabled", lambda: True)
+
     def test_default_is_serial_and_capped_at_thirty_two(self) -> None:
         assert imports_module.LOCAL_IMPORT_CONCURRENCY == 1
         assert imports_module._LOCAL_IMPORT_MAX_CONCURRENCY == 32
@@ -268,6 +274,66 @@ class ImportConcurrencyTest(ImportPatchTestCase):
         assert imports_module._admits_save([], None)
 
     # ── overlap and the two caps ─────────────────────────────────────────────
+
+    def test_concurrency_stays_serial_while_the_gate_is_off(self) -> None:
+        # The deployment asks for eight, but the gate is off: one save at a time. If the
+        # gate is removed, the saves overlap and this fails.
+        gate = mock.Mock(return_value=False)
+        self.setattr(imports_module, "import_concurrent_saves_enabled", gate)
+
+        async def scenario() -> None:
+            store = SlowStore(delay=0.05)
+            host = ScriptedHost()
+            events = await _stream(
+                _app(store, host, 8),
+                host,
+                [_session(f"s{i}", total=6) for i in range(6)] + [_done()],
+            )
+            assert events[-1]["imported"] == 6
+            assert store.max_active == 1
+
+        _run(scenario())
+        assert gate.call_count >= 1
+
+    def test_turning_the_gate_off_mid_import_admits_no_new_overlap(self) -> None:
+        # Four saves are running when the gate turns off. They finish; each session
+        # after them saves alone.
+        state = {"on": True}
+        self.setattr(imports_module, "import_concurrent_saves_enabled", lambda: state["on"])
+
+        async def scenario() -> None:
+            store = SlowStore()
+            held = [threading.Event() for _ in range(4)]
+            for number, gate in enumerate(held):
+                store.gates[_cid(f"s{number}")] = gate
+            host = ScriptedHost()
+            app = _app(store, host, 4)
+            feeder = asyncio.create_task(
+                host.serve([_session(f"s{i}", total=8) for i in range(8)] + [_done()])
+            )
+            try:
+                posted = asyncio.ensure_future(_post(app))
+                await _until(
+                    lambda: all(store.started[_cid(f"s{number}")].is_set() for number in range(4))
+                )
+                state["on"] = False
+                held[0].set()  # one of the four finishes; three are still saving
+                await asyncio.sleep(0.3)
+                assert len(store.overlaps) == 4
+                for gate in held[1:]:
+                    gate.set()
+                response = await posted
+            finally:
+                feeder.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await feeder
+            assert response.status_code == 200, response.text
+            events = ndjson(response)
+            assert (events[-1]["imported"], events[-1]["complete"]) == (8, True)
+            assert store.max_active == 4
+            assert [len(running) for running in store.overlaps[4:]] == [1, 1, 1, 1]
+
+        _run(scenario())
 
     def test_saves_overlap_up_to_the_concurrency(self) -> None:
         async def scenario() -> None:
