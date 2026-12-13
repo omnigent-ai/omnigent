@@ -213,6 +213,7 @@ class ProactiveProvisioner:
             agent_id=PROACTIVE_AGENT_ID,
             timezone=timezone,
             max_cost_usd=PROACTIVE_TASK_MAX_COST_USD,
+            overlap_mode="allow",
             session_mode="new",
             execution_target="managed_sandbox",
         )

@@ -6,9 +6,10 @@ import type { Conversation } from "@/hooks/useConversations";
 import type * as ConversationsModule from "@/hooks/useConversations";
 import type * as UnseenConversationsModule from "@/hooks/useUnseenConversations";
 import type * as UseFileContentModule from "@/hooks/useFileContent";
+import { scheduledTaskKey } from "@/hooks/useScheduledTasks";
 import type * as SessionsApiModule from "@/lib/sessionsApi";
 import type * as ScheduledTasksApiModule from "@/lib/scheduledTasksApi";
-import { deleteScheduledTask } from "@/lib/scheduledTasksApi";
+import { deleteScheduledTask, getScheduledTask } from "@/lib/scheduledTasksApi";
 import type { ServerInfo } from "@/lib/capabilities";
 import { setOmnigentHostConfig } from "@/lib/host";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
@@ -1144,9 +1145,13 @@ describe("HeaderConversationMenu desktop menu commands", () => {
 describe("automations started from this session", () => {
   const AGENT_SESSION: Conversation = { ...CONVERSATION, agent_id: "ag_1", git_branch: null };
 
-  function renderWithInfo(info: Partial<ServerInfo>, conversation = AGENT_SESSION) {
+  function renderWithInfo(
+    info: Partial<ServerInfo>,
+    conversation = AGENT_SESSION,
+    queryClient = new QueryClient(),
+  ) {
     return render(
-      <QueryClientProvider client={new QueryClient()}>
+      <QueryClientProvider client={queryClient}>
         <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, ...info }}>
           <MemoryRouter initialEntries={[`/c/${conversation.id}`]}>
             <HeaderConversationMenu
@@ -1185,6 +1190,45 @@ describe("automations started from this session", () => {
 
     expect(screen.getByTestId("header-fork-conversation")).toBeInTheDocument();
     expect(screen.queryByTestId("header-create-automation")).toBeNull();
+  });
+
+  it("links a session an automation run started to that automation", async () => {
+    renderWithInfo(
+      {
+        automations_enabled: true,
+        features: { ...FALLBACK_SERVER_INFO.features, automations_v2: true },
+      },
+      {
+        ...AGENT_SESSION,
+        labels: {
+          "omnigent.scheduled_task_origin": "st_1",
+          "omnigent.scheduled_task_initial_run": "run_1",
+        },
+      },
+    );
+    openMenu();
+
+    await waitFor(() => expect(document.querySelector('a[href="/tasks/st_1"]')).not.toBeNull());
+  });
+
+  it("offers no automation link when its owner can't open the automation", async () => {
+    vi.mocked(getScheduledTask).mockRejectedValueOnce(new Error("Not found"));
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    renderWithInfo(
+      {
+        automations_enabled: true,
+        features: { ...FALLBACK_SERVER_INFO.features, automations_v2: true },
+      },
+      { ...AGENT_SESSION, labels: { "omnigent.scheduled_task_origin": "st_hidden" } },
+      queryClient,
+    );
+    openMenu();
+
+    await waitFor(() =>
+      expect(queryClient.getQueryState(scheduledTaskKey("st_hidden"))?.status).toBe("error"),
+    );
+    expect(screen.getByTestId("header-fork-conversation")).toBeInTheDocument();
+    expect(screen.queryByTestId("header-open-automation")).toBeNull();
   });
 
   it("deletes the automation that runs from a session before the session", async () => {

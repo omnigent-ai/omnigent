@@ -21,6 +21,7 @@ from omnigent.server.scheduled.dispatch_scheduler import (
     StartupLeaseLost,
 )
 from omnigent.server.scheduled.schedule import (
+    MAX_CONSECUTIVE_FAILED_RUNS,
     next_scheduled_time,
     occurrence_host_id,
     sandbox_host_id,
@@ -29,6 +30,7 @@ from omnigent.server.scheduled.schedule import (
 )
 from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
 from tests._helpers.polling import poll_until_async
+from tests._helpers.statements import recorded_statements
 from tests.server.scheduled.test_scheduler import FakeClock
 
 _SCHEDULER_LOGGER = "omnigent.server.scheduled.dispatch_scheduler"
@@ -1639,7 +1641,12 @@ async def test_debug_events_cover_fire_success_delays_and_recovery(store, caplog
     from omnigent.db.db_models import SqlScheduledTask
 
     caplog.set_level(logging.INFO, logger=_SCHEDULER_LOGGER)
-    pinned = {"execution_target": "connected_host", "host_id": uuid.uuid4().hex}
+    # Runs may overlap, so the revisited occurrence reaches the claim.
+    pinned = {
+        "execution_target": "connected_host",
+        "host_id": uuid.uuid4().hex,
+        "overlap_mode": "allow",
+    }
     tasks = {
         seed: _task(store, seed, **pinned)
         for seed in ("delivered", "failed", "skipped", "unfinished", "interrupted", "duplicate")
@@ -2368,6 +2375,112 @@ async def test_a_due_occurrence_follows_the_overlap_mode(
     assert session_busy.await_count == asked
 
 
+async def test_a_task_saved_with_defaults_starts_no_run_beside_one_still_going(
+    store, monkeypatch
+) -> None:
+    _create_tasks_half_past_the_hour(monkeypatch)
+    task = _task(store)
+    clock = FakeClock(task.next_run_at)
+    fire = AsyncMock(side_effect=_start_running)
+    scheduler = PersistentTaskScheduler(store, fire, AsyncMock(), now=clock.now)
+    for _ in range(3):
+        await scheduler.poll_once()
+        await _drain(scheduler)
+        clock.advance(3600)
+
+    statuses = [run.status for run in store.list_runs(task.id)[0]]
+    assert statuses.count("running") == 1, statuses
+    assert fire.await_count == 1
+
+
+async def test_a_task_whose_runs_keep_failing_pauses_itself(store, monkeypatch) -> None:
+    _create_tasks_half_past_the_hour(monkeypatch)
+    task = _task(store)
+    clock = FakeClock(task.next_run_at)
+    fire = AsyncMock(side_effect=_start_running)
+    scheduler = PersistentTaskScheduler(store, fire, AsyncMock(), now=clock.now)
+    for _ in range(4):
+        await scheduler.poll_once()
+        await _drain(scheduler)
+        clock.advance(120)
+        # The turn errors after the prompt was delivered, as the completion hook records it.
+        for run in store.list_runs(task.id)[0]:
+            if run.status == "running":
+                store.update_run(
+                    run.id,
+                    status="failed",
+                    finished_at=int(clock.now()),
+                    error="This content was flagged for possible cybersecurity risk.",
+                    error_code="codex_turn_error",
+                )
+        clock.advance(3600 - 120)
+
+    assert fire.await_count == 3
+    assert store.get(task.id).state == "paused"
+
+
+_STREAK_READ = (
+    "SELECT scheduled_task_runs.status, scheduled_task_runs.trigger_kind, "
+    "scheduled_task_runs.error_code"
+)
+
+
+async def test_failing_automations_pause_only_while_the_feature_is_on(
+    store, db_uri, monkeypatch
+) -> None:
+    from omnigent.server.proactive_agent import PROACTIVE_AGENT_ID
+    from omnigent.stores.scheduled_task_store import sqlalchemy_store
+
+    _create_tasks_half_past_the_hour(monkeypatch)
+    task = _task(store, overlap_mode="allow")
+    proactive = store.create(
+        uuid.uuid4().hex, "proactive", "prompt", "FREQ=HOURLY", None, PROACTIVE_AGENT_ID, "UTC"
+    )
+    clock = FakeClock(task.next_run_at)
+    pausing = False
+
+    async def fail(snapshot, lease):
+        await lease.finish("failed", error_code="runner_start_failed")
+
+    scheduler = PersistentTaskScheduler(
+        store, fail, AsyncMock(), pause_failing_automations=lambda: pausing, now=clock.now
+    )
+
+    async def run_occurrences(count: int) -> None:
+        for _ in range(count):
+            await scheduler.poll_once()
+            await _drain(scheduler)
+            clock.advance(3600)
+
+    def streak_reads(statements: list[str]) -> list[str]:
+        return [statement for statement in statements if statement.startswith(_STREAK_READ)]
+
+    with recorded_statements(db_uri) as statements:
+        await run_occurrences(MAX_CONSECUTIVE_FAILED_RUNS + 1)
+    assert streak_reads(statements) == []
+    assert store.get(task.id).state == "active"
+
+    pausing = True
+    with recorded_statements(db_uri) as statements:
+        await run_occurrences(1)
+    assert streak_reads(statements) != []
+    assert store.get(task.id).state == "paused"
+    # The proactive agent's hidden task keeps its schedule.
+    assert store.get(proactive.id).state == "active"
+    assert len(store.list_runs(proactive.id, limit=100)[0]) == MAX_CONSECUTIVE_FAILED_RUNS + 2
+
+    pausing = False
+    # Resumed with its next occurrence due at once.
+    monkeypatch.setattr(sqlalchemy_store, "now_epoch", lambda: int(clock.now()) - 60)
+    store.update(task.id, state="active")
+    with recorded_statements(db_uri) as statements:
+        await run_occurrences(MAX_CONSECUTIVE_FAILED_RUNS + 1)
+    assert streak_reads(statements) == []
+    runs = store.list_runs(task.id, limit=100)[0]
+    assert [run.status for run in runs].count("failed") == 2 * (MAX_CONSECUTIVE_FAILED_RUNS + 1)
+    assert store.get(task.id).state == "active"
+
+
 async def test_stale_runs_do_not_keep_a_skip_automation_from_running(store, monkeypatch) -> None:
     from omnigent.stores.scheduled_task_store.sqlalchemy_store import _RUNNING_RUN_READ_LIMIT
 
@@ -2377,6 +2490,8 @@ async def test_stale_runs_do_not_keep_a_skip_automation_from_running(store, monk
     # Left ``running`` by runners that died, long past the stale-run age.
     for index in range(2 * _RUNNING_RUN_READ_LIMIT):
         store.create_run(uuid.uuid4().hex, task.id, "running", task.next_run_at - 30_000 - index)
+    # A later success, so the stale runs once failed don't pause the task as failures in a row.
+    store.create_run(uuid.uuid4().hex, task.id, "succeeded", task.next_run_at - 60)
     fire = AsyncMock(side_effect=_start_running)
     scheduler = PersistentTaskScheduler(store, fire, AsyncMock(), now=clock.now)
 
@@ -2392,7 +2507,10 @@ async def test_stale_runs_do_not_keep_a_skip_automation_from_running(store, monk
     runs = store.list_runs(task.id, limit=100)[0]
     assert fire.await_count == 1
     assert [run.status for run in runs if run.trigger_key is not None] == ["running"]
-    assert {run.error_code for run in runs if run.trigger_key is None} == {"incomplete"}
+    assert {(run.status, run.error_code) for run in runs if run.trigger_key is None} == {
+        ("failed", "incomplete"),
+        ("succeeded", None),
+    }
 
 
 async def test_a_run_that_ends_during_the_overlap_check_does_not_skip_its_successor(
@@ -2967,7 +3085,8 @@ _DISPATCH_READS = (
 async def test_paused_dispatch_reads_nothing_and_resumes_without_catching_up(
     store, monkeypatch, caplog, check
 ) -> None:
-    task = _task(store)
+    # The waiting Run now request doesn't hold back the occurrence.
+    task = _task(store, overlap_mode="allow")
     clock = FakeClock(task.next_run_at + 7200)
     enabled = False
     fired = []
@@ -3078,6 +3197,8 @@ async def test_ten_minute_persisted_schedule_by_execution(store, session_mode, e
         rrule="FREQ=MINUTELY;INTERVAL=10",
         session_mode=session_mode,
         execution_target=execution_target,
+        # Each run is left running.
+        overlap_mode="allow",
     )
     store.configure_dispatch(True)
     clock = FakeClock(task.created_at)

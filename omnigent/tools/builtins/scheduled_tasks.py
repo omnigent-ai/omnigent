@@ -75,10 +75,12 @@ _OVERLAP_MODE_PROPERTY: dict[str, Any] = {
     "enum": ["allow", "skip", "queue"],
     "description": (
         "Optional. What a scheduled run does while the previous run is still going (its "
-        "session busy or waiting on an approval): 'allow' (default) starts it anyway, "
-        "'skip' records it as skipped, 'queue' starts it once the previous run finishes, "
+        "session busy or waiting on an approval): 'allow' starts it anyway, 'skip' "
+        "records it as skipped, 'queue' starts it once the previous run finishes, "
         "keeping at most one queued (later runs are skipped meanwhile). Run now always "
-        "starts."
+        "starts. Left out, a new automation gets 'skip' where the server supports "
+        "overlap modes, unless it is a trigger, and 'allow' elsewhere; an update keeps "
+        "the saved mode."
     ),
 }
 _RRULE_DESC = (
