@@ -63,6 +63,7 @@ function task(overrides: Partial<api.ScheduledTask> = {}): api.ScheduledTask {
     ownerUserId: "alice@example.com",
     agentId: "ag_1",
     timezone: "UTC",
+    idleArchive: false,
     createdAt: 1,
     updatedAt: 2,
     modelOverride: null,

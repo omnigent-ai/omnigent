@@ -10831,3 +10831,53 @@ async def test_uncertain_loop_activation_is_reported_and_can_be_stopped(
     stopped = await auth_client.delete(url, params={"origin": "loop"}, headers=_headers())
     assert stopped.json() == {"timer_id": timer_id, "status": "cancelled"}
     assert tasks.get(timer_id) is None
+
+
+async def test_task_options_round_trip_and_validation(
+    auth_client: httpx.AsyncClient, db_uri: str
+) -> None:
+    """The per-task options save, echo, clear and reject unknown keys."""
+    _make_user(db_uri)
+    created = await auth_client.post(
+        "/v1/scheduled-tasks",
+        json=_create_body(task_options={"idle_archive": True}),
+        headers=_headers(),
+    )
+    assert created.status_code == 200, created.text
+    task_id = created.json()["id"]
+    assert created.json()["task_options"] == {"idle_archive": True}
+
+    listed = await auth_client.get("/v1/scheduled-tasks", headers=_headers())
+    [row] = listed.json()["scheduled_tasks"]
+    assert row["task_options"] == {"idle_archive": True}
+
+    # Turn the option off by clearing the options.
+    patched = await auth_client.patch(
+        f"/v1/scheduled-tasks/{task_id}",
+        json={"task_options": None},
+        headers=_headers(),
+    )
+    assert patched.status_code == 200, patched.text
+    assert patched.json()["task_options"] is None
+
+    # Turning it back on updates in place.
+    reenabled = await auth_client.patch(
+        f"/v1/scheduled-tasks/{task_id}",
+        json={"task_options": {"idle_archive": True}},
+        headers=_headers(),
+    )
+    assert reenabled.status_code == 200, reenabled.text
+    assert reenabled.json()["task_options"] == {"idle_archive": True}
+
+    # Only known options are accepted, on create and update alike.
+    for method, path, body in (
+        ("post", "/v1/scheduled-tasks", _create_body(task_options={"unknown": True})),
+        (
+            "patch",
+            f"/v1/scheduled-tasks/{task_id}",
+            {"task_options": {"unknown": True}},
+        ),
+    ):
+        response = await getattr(auth_client, method)(path, json=body, headers=_headers())
+        assert response.status_code == 422, response.text
+        assert "unknown" in response.text

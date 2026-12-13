@@ -291,6 +291,8 @@ export interface ServerInfo {
   scheduled_task_worktrees?: boolean;
   /** True when scheduled tasks accept ``notifications``; older servers reject it. */
   scheduled_task_notifications?: boolean;
+  /** True when scheduled tasks accept ``task_options``; older servers reject it. */
+  scheduled_task_options?: boolean;
   /**
    * True when ``GET /v1/sessions`` accepts ``search_scope``. Older servers
    * ignore it, so the palette lists one mixed search group there. Fails to
@@ -654,6 +656,7 @@ export const FALLBACK_SERVER_INFO: ServerInfo = {
   dictation_available: false,
   scheduled_task_worktrees: false,
   scheduled_task_notifications: false,
+  scheduled_task_options: false,
   archive_worktree_cleanup: false,
   automations_enabled: true,
   session_search_scope: false,
@@ -931,6 +934,7 @@ async function readServerInfo(failures: number): Promise<ServerInfo> {
         dictation_available: data.dictation_available === true,
         scheduled_task_worktrees: data.scheduled_task_worktrees === true,
         scheduled_task_notifications: data.scheduled_task_notifications === true,
+        scheduled_task_options: data.scheduled_task_options === true,
         archive_worktree_cleanup: data.archive_worktree_cleanup === true,
         automations_enabled: data.automations_enabled !== false,
         session_search_scope: data.session_search_scope === true,

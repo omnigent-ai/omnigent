@@ -535,6 +535,7 @@ function scheduledTask(overrides: Partial<ScheduledTasksApiModule.ScheduledTask>
     lastRunStatus: null,
     lastRunConversationId: null,
     nextRunAt: null,
+    idleArchive: false,
     ...overrides,
   } satisfies ScheduledTasksApiModule.ScheduledTask;
 }

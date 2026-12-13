@@ -378,6 +378,8 @@ class ServerInfoResponse(BaseModel):
     scheduled_task_worktrees: bool = True
     # Scheduled tasks accept ``notifications``; older servers reject the field.
     scheduled_task_notifications: bool = True
+    # Scheduled tasks accept ``task_options``; older servers reject the field.
+    scheduled_task_options: bool = True
     # The archive PATCH accepts ``delete_worktree``; older servers reject it.
     archive_worktree_cleanup: bool = True
     # GET /v1/sessions accepts ``search_scope``; older servers ignore it.
@@ -4976,6 +4978,7 @@ def create_app(
                 "dictation_available": dictation_available,
                 "scheduled_task_worktrees": True,
                 "scheduled_task_notifications": True,
+                "scheduled_task_options": True,
                 "archive_worktree_cleanup": True,
                 "session_search_scope": True,
                 "session_mute": True,

@@ -183,6 +183,8 @@ const AUTOMATION_COST_LIMIT_HELP =
   "Each run gets a fresh budget, including when continuing an existing session: its recorded spend at the start of the run plus this amount. Reaching that threshold blocks further model requests and tool calls, but an in-progress response can overshoot it. Leave blank for no automation cost limit. Changes apply to future runs.";
 const AUTOMATION_NOTIFICATIONS_HELP =
   "Turn off to mute the sessions this automation starts: no notifications or unread badges for you. Approval requests still show. A change applies to new sessions and to the session the automation continues; other existing sessions keep their setting.";
+const AUTOMATION_IDLE_ARCHIVE_HELP =
+  "Turn on to archive the sessions this automation starts once they have been idle for the server's configured window, freeing their family slots. Pinned, busy and recently active sessions are kept, and nothing archives while the server sets no idle window.";
 const KEPT_SESSION_MUTE_FAILED =
   "Saved, but couldn't update the notifications of the session this automation keeps. Save again to retry.";
 // True when sending `body` would leave `task` as it is.
@@ -356,6 +358,7 @@ function ScheduledTaskDialogContent({
   const resolveProjectId = useResolveOrCreateProjectId();
   const worktreesSupported = info !== "loading" && info.scheduled_task_worktrees === true;
   const notificationsSupported = info !== "loading" && info.scheduled_task_notifications === true;
+  const idleArchiveSupported = info !== "loading" && info.scheduled_task_options === true;
   const sessionModesSupported = info !== "loading" && info.scheduled_task_session_modes === true;
   const retriesSupported = info !== "loading" && info.scheduled_task_retries === true;
   const overlapModes = OVERLAP_MODES.filter(
@@ -598,6 +601,7 @@ function ScheduledTaskDialogContent({
   const [workspace, setWorkspace] = useState<string>("");
   const [baseBranch, setBaseBranch] = useState<string | null>(null);
   const [notifications, setNotifications] = useState(true);
+  const [idleArchive, setIdleArchive] = useState(false);
   const [maxRetries, setMaxRetries] = useState(DEFAULT_SCHEDULED_TASK_RETRIES);
   const [overlapMode, setOverlapMode] = useState<ScheduledTaskOverlapMode>("allow");
   // When on, each fire runs in a FRESH managed sandbox (execution_target =
@@ -749,6 +753,7 @@ function ScheduledTaskDialogContent({
         setWorkspace(savedWorkspace);
         setBaseBranch(editingTask.baseBranch ?? null);
         setNotifications(editingTask.notifications ?? true);
+        setIdleArchive(editingTask.idleArchive ?? false);
         setSandboxMode(editingTask.executionTarget === "managed_sandbox");
         setProjectChoice(null);
         setPickedProjectId(null);
@@ -1832,6 +1837,7 @@ function ScheduledTaskDialogContent({
     setHostId("");
     setWorkspace("");
     setNotifications(true);
+    setIdleArchive(false);
     setSavedTask(null);
     resetMenus();
     setSandboxMode(false);
@@ -1895,6 +1901,9 @@ function ScheduledTaskDialogContent({
           : {}),
         ...(notificationsSupported && notifications !== (editingTask?.notifications ?? true)
           ? { notifications }
+          : {}),
+        ...(idleArchiveSupported && idleArchive !== (editingTask?.idleArchive ?? false)
+          ? { idleArchive }
           : {}),
         ...(!sandboxMode && hostId !== "" ? { hostId } : {}),
         ...workspacePatch,
@@ -2963,6 +2972,39 @@ function ScheduledTaskDialogContent({
                               </Tooltip>
                               <span id="task-notifications-help" className="sr-only">
                                 {AUTOMATION_NOTIFICATIONS_HELP}
+                              </span>
+                            </div>
+                          )}
+                          {idleArchiveSupported && (
+                            <div
+                              className="flex min-h-9 items-center justify-between gap-4 py-px"
+                              data-testid="task-idle-archive-field"
+                            >
+                              <label
+                                htmlFor="task-idle-archive"
+                                className="text-ui text-muted-foreground"
+                              >
+                                Archive idle sessions
+                              </label>
+                              <Tooltip>
+                                <TooltipTrigger asChild>
+                                  <span className="inline-flex pr-2.5">
+                                    <Switch
+                                      id="task-idle-archive"
+                                      checked={idleArchive}
+                                      onCheckedChange={setIdleArchive}
+                                      aria-describedby="task-idle-archive-help"
+                                      componentId="tasks.scheduled.idleArchive"
+                                      data-testid="task-idle-archive"
+                                    />
+                                  </span>
+                                </TooltipTrigger>
+                                <TooltipContent className="max-w-xs">
+                                  {AUTOMATION_IDLE_ARCHIVE_HELP}
+                                </TooltipContent>
+                              </Tooltip>
+                              <span id="task-idle-archive-help" className="sr-only">
+                                {AUTOMATION_IDLE_ARCHIVE_HELP}
                               </span>
                             </div>
                           )}

@@ -168,6 +168,7 @@ from omnigent.stores.conversation_store import (
 from omnigent.stores.permission_store import MAX_SHARED_SCHEDULED_TASKS_PAGE_SIZE
 from omnigent.stores.project_store import ProjectStore
 from omnigent.stores.scheduled_task_store import (
+    KNOWN_TASK_OPTIONS,
     MAX_TRIGGER_CONFIG_CHARS,
     AutomationFailure,
     ScheduledTaskFirstRunMismatchError,
@@ -280,6 +281,14 @@ _TRIGGER_WITH_RRULE_MSG = (
 )
 
 
+def _validate_task_options(options: dict[str, bool] | None) -> dict[str, bool] | None:
+    """Allow only the options this server knows, each a boolean."""
+    unknown = sorted(set(options or ()) - set(KNOWN_TASK_OPTIONS))
+    if unknown:
+        raise ValueError(f"unknown task options: {', '.join(unknown)}")
+    return options
+
+
 class CreateScheduledTaskRequest(BaseModel):
     """Body for ``POST /v1/scheduled-tasks``."""
 
@@ -313,6 +322,10 @@ class CreateScheduledTaskRequest(BaseModel):
     # What a due occurrence does while the previous run is still going; a mode must
     # be in ``scheduled_task_overlap_modes`` in ``/v1/info``.
     overlap_mode: ScheduledTaskOverlapMode = "allow"
+    # Per-task options; null keeps none. ``idle_archive`` lets each firing archive
+    # the idle sessions the automation itself started, once the server also sets an
+    # idle window.
+    task_options: dict[str, bool] | None = None
     # "continue" sends every run's prompt into one session: ``session_id`` when
     # given, else the session the first run creates. A prompt that runs a saved
     # workflow needs "new" (see ``workflow_session_reuse_error``).
@@ -345,6 +358,7 @@ class CreateScheduledTaskRequest(BaseModel):
     def _validate_create(self) -> CreateScheduledTaskRequest:
         if self.prompt is not None and reserves_event_trigger_header(self.prompt):
             raise ValueError(_RESERVED_PROMPT_MSG)
+        self.task_options = _validate_task_options(self.task_options)
         if self.trigger_config is not None:
             if self.rrule is not None and self.rrule != EVENT_TRIGGER_RULE:
                 raise ValueError(_TRIGGER_WITH_RRULE_MSG)
@@ -413,6 +427,8 @@ class UpdateScheduledTaskRequest(BaseModel):
     notifications: bool | None = None
     max_retries: int | None = Field(default=None, ge=0, le=MAX_SCHEDULED_TASK_RETRIES)
     overlap_mode: ScheduledTaskOverlapMode | None = None
+    # Per-task options; null clears them (``idle_archive`` off).
+    task_options: dict[str, bool] | None = None
     session_mode: Literal["new", "continue"] | None = None
     # Null makes a continue-mode task's next run start a new session.
     session_id: str | None = Field(default=None, min_length=1)
@@ -431,6 +447,7 @@ class UpdateScheduledTaskRequest(BaseModel):
     @model_validator(mode="after")
     def _validate_patch(self) -> UpdateScheduledTaskRequest:
         """Keep the public update surface to active/paused connected-host runs."""
+        self.task_options = _validate_task_options(self.task_options)
         if self.state is not None and self.state not in {"active", "paused"}:
             raise ValueError("state must be 'active' or 'paused'; use DELETE to delete a task")
         if "host_id" in self.model_fields_set and self.host_id is None:
@@ -627,6 +644,7 @@ def _to_response(
         "prompt": task.prompt,
         "rrule": None if hide_trigger_rrule and is_trigger_automation(task) else task.rrule,
         "trigger_config": task.trigger_config,
+        "task_options": task.task_options,
         # JSON key preserved for API/UI stability; the DB column + entity
         # attribute are now ``user_id``.
         "owner_user_id": task.user_id,
@@ -992,6 +1010,7 @@ def _clone_request(task: ScheduledTask) -> CreateScheduledTaskRequest:
         max_retries=task.max_retries,
         # The request model rejects a mode this release doesn't accept.
         overlap_mode=cast(ScheduledTaskOverlapMode, task.overlap_mode),
+        task_options=cast(dict[str, bool] | None, task.task_options),
         session_mode="continue" if task.session_mode == "continue" else "new",
         workspace=task.workspace,
         base_branch=task.base_branch,
@@ -2080,6 +2099,7 @@ def create_scheduled_tasks_router(
                         project_id=project_id,
                         execution_target=execution_target,
                         trigger_config=trigger_config,
+                        task_options=body.task_options,
                         first_run_at=body.first_run_at,
                         kind=body.kind,
                         # A clone of a paused automation stays paused, so it can't run unasked.

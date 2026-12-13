@@ -1261,6 +1261,8 @@ async def _run_fire_for_task(
         app_state=deps.app_state,
         host_registry=deps.host_registry,
     )
+    # Retention rides the fire itself, so no server job sweeps for it.
+    await archive_idle_launched_sessions(deps, effective, conv)
 
     await recorder.check()
     try:
@@ -1490,6 +1492,11 @@ async def _sandbox_never_started(deps: FireDeps, task: ScheduledTask, conv: Conv
     return problem is None
 
 
+# Runs whose sessions one firing reads to reach the workers they spawned;
+# workers of older runs stay until a later firing reaches them.
+IDLE_ARCHIVE_RUNS_READ = 20
+
+
 def _idle_archive_protected(member: Conversation) -> bool:
     """Whether a pin or in-flight work keeps an idle session in the list."""
     if any(is_pin_label_key(key) for key in member.labels):
@@ -1505,24 +1512,28 @@ async def archive_idle_launched_sessions(
     deps: FireDeps, task: ScheduledTask, conv: Conversation
 ) -> None:
     """
-    Archive idle sessions an automation started, from its continued session.
+    Archive idle sessions an automation started, from its own firing.
 
-    No server background job runs this: each firing of a trigger automation
-    does it, over the one family its polling session anchors. The family read
-    is one bounded, indexed read (at most the family cap's members); only
-    members carrying this automation's launch label are archived, never the
-    polling session itself, members other automations or the owner started,
-    or a person's fork (a fork drops the launch label). Pinned or busy
-    members are kept, and each archive is one conditional write, so a member
-    that resumed after the read stays open. Failures are logged and never
-    fail the run. Off entirely — no statements — while the idle window is
-    unset.
+    No server background job runs this: each firing of an opted-in automation
+    does it. A trigger's firing reads the one family its polling session
+    anchors; a firing that starts its own session reads the families of its
+    task's most recent runs, whose sessions the agents it spawned workers
+    from (:external ``sys_session_create``) keyed. Both reads are bounded and
+    indexed (at most the family cap's members each). Only members carrying
+    this automation's launch label are archived, never the run or polling
+    sessions themselves, members other automations or the owner started, or a
+    person's fork (a fork drops the launch label). Pinned or busy members are
+    kept, and each archive is one conditional write, so a member that resumed
+    after the read stays open. Failures are logged and never fail the run.
+    Off entirely — no statements — while the idle window is unset or the
+    automation's ``idle_archive`` option is off.
 
     :param deps: The fire's stores and lifecycle handles.
     :param task: The automation being fired.
-    :param conv: The session it continues, e.g. a Slack trigger's polling session.
+    :param conv: The session this firing runs in: the trigger's polling
+        session, or the one this run just started.
     """
-    if deps.automation_idle_archive_s <= 0 or conv.family_id is None:
+    if deps.automation_idle_archive_s <= 0 or not task.idle_archive_enabled:
         return
     from omnigent.server.routes._sessions.helpers import (
         _prune_session_read_state,
@@ -1532,43 +1543,71 @@ async def archive_idle_launched_sessions(
 
     store = deps.conversation_store
     cutoff = int(time.time()) - deps.automation_idle_archive_s
+    family_ids: list[str] = []
+    if conv.family_id is not None:
+        family_ids.append(conv.family_id)
+    if task.session_mode != "continue":
+        # Each run starts its own session, and the workers its agent created
+        # joined that session's family. One indexed, bounded read of the runs;
+        # workers of runs older than this many stay until a later firing
+        # reaches them.
+        try:
+            runs, _cursor = await asyncio.to_thread(
+                deps.scheduled_task_store.list_runs, task.id, limit=IDLE_ARCHIVE_RUNS_READ
+            )
+        except Exception:
+            _logger.exception("scheduled fire: task %s could not read its runs", task.id)
+        else:
+            family_ids.extend(
+                run.conversation_id
+                for run in runs
+                if run.conversation_id is not None and run.conversation_id != conv.id
+            )
+    family_ids = list(dict.fromkeys(family_ids))
+    if not family_ids:
+        return
     try:
-        families = await asyncio.to_thread(store.get_session_families, [conv.family_id])
+        families = await asyncio.to_thread(store.get_session_families, family_ids)
     except Exception:
         _logger.exception("scheduled fire: task %s could not read its sessions", task.id)
         return
-    for member in families.get(conv.family_id, []):
-        try:
-            if member.id == conv.id or member.archived:
-                # Archived members keep their slot until the family needs it;
-                # admission of a new member frees the oldest archived ones.
-                continue
-            if (
-                member.updated_at > cutoff
-                or member.labels.get(SCHEDULED_TASK_LAUNCH_LABEL_KEY) != task.id
-                or _idle_archive_protected(member)
-            ):
-                continue
-            # Only the replica holding the session's host tunnel can stop its runner.
-            if await asyncio.to_thread(
-                archive_teardown_is_elsewhere, member, store, deps.host_registry, deps.host_store
-            ):
-                continue
-            if not await asyncio.to_thread(store.archive_if_idle, member.id, cutoff):
-                continue
-            _prune_session_read_state(member.id)
-            _spawn_archive_stop(
-                member.id,
-                store,
-                deps.runner_router,
-                deps.host_registry,
-                host_store=deps.host_store,
-                sandbox_config=deps.sandbox_config,
-            )
-        except Exception:
-            _logger.exception(
-                "scheduled fire: task %s could not archive idle session %s", task.id, member.id
-            )
+    for family_id in family_ids:
+        for member in families.get(family_id, []):
+            try:
+                if member.id == conv.id or member.archived:
+                    # Archived members keep their slot until the family needs it;
+                    # admission of a new member frees the oldest archived ones.
+                    continue
+                if (
+                    member.updated_at > cutoff
+                    or member.labels.get(SCHEDULED_TASK_LAUNCH_LABEL_KEY) != task.id
+                    or _idle_archive_protected(member)
+                ):
+                    continue
+                # Only the replica holding the session's host tunnel can stop its runner.
+                if await asyncio.to_thread(
+                    archive_teardown_is_elsewhere,
+                    member,
+                    store,
+                    deps.host_registry,
+                    deps.host_store,
+                ):
+                    continue
+                if not await asyncio.to_thread(store.archive_if_idle, member.id, cutoff):
+                    continue
+                _prune_session_read_state(member.id)
+                _spawn_archive_stop(
+                    member.id,
+                    store,
+                    deps.runner_router,
+                    deps.host_registry,
+                    host_store=deps.host_store,
+                    sandbox_config=deps.sandbox_config,
+                )
+            except Exception:
+                _logger.exception(
+                    "scheduled fire: task %s could not archive idle session %s", task.id, member.id
+                )
 
 
 async def _continue_session(

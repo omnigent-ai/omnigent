@@ -6464,11 +6464,18 @@ async def test_a_trigger_firing_archives_only_its_own_idle_launched_family_membe
         host_registry=None,
         host_store=None,
         sandbox_config=None,
+        scheduled_task_store=SimpleNamespace(
+            list_runs=lambda *a, **k: (_ for _ in ()).throw(
+                AssertionError("continue fires read no runs")
+            )
+        ),
         automation_idle_archive_s=window,
     )
 
     await fire_mod.archive_idle_launched_sessions(
-        deps, SimpleNamespace(id="task"), store.get_conversation(monitor.id)
+        deps,
+        SimpleNamespace(id="task", session_mode="continue", idle_archive_enabled=True),
+        store.get_conversation(monitor.id),
     )
 
     assert stopped == [sessions["idle"].id]
@@ -6506,11 +6513,14 @@ async def test_an_unset_idle_window_runs_no_archive_statements(tmp_path, monkeyp
         host_registry=None,
         host_store=None,
         sandbox_config=None,
+        scheduled_task_store=SimpleNamespace(list_runs=no_statements),
         automation_idle_archive_s=0,
     )
 
     await fire_mod.archive_idle_launched_sessions(
-        deps, SimpleNamespace(id="task"), store.get_conversation(monitor.id)
+        deps,
+        SimpleNamespace(id="task", session_mode="new", idle_archive_enabled=True),
+        store.get_conversation(monitor.id),
     )
 
     assert not store.get_conversation(sibling.id).archived
@@ -6547,10 +6557,17 @@ async def test_archiving_idle_members_frees_the_family_slots(tmp_path, monkeypat
         host_registry=None,
         host_store=None,
         sandbox_config=None,
+        scheduled_task_store=SimpleNamespace(
+            list_runs=lambda *a, **k: (_ for _ in ()).throw(
+                AssertionError("continue fires read no runs")
+            )
+        ),
         automation_idle_archive_s=window,
     )
     await fire_mod.archive_idle_launched_sessions(
-        deps, SimpleNamespace(id="task"), store.get_conversation(monitor.id)
+        deps,
+        SimpleNamespace(id="task", session_mode="continue", idle_archive_enabled=True),
+        store.get_conversation(monitor.id),
     )
 
     assert all(store.get_conversation(member.id).archived for member in members)
@@ -6563,3 +6580,131 @@ async def test_archiving_idle_members_frees_the_family_slots(tmp_path, monkeypat
     assert {member.id for member in admitted} <= family
     assert monitor.id in family
     assert store.get_conversation(rejected.id).family_id is None
+
+
+@pytest.mark.asyncio
+async def test_an_idle_archive_toggle_left_off_runs_no_archive_statements(
+    tmp_path, monkeypatch
+) -> None:
+    """An automation that did not opt in reads and writes nothing, window or not."""
+    from omnigent.stores.conversation_store import SCHEDULED_TASK_LAUNCH_LABEL_KEY
+
+    window = 60
+    store = _idle_archive_store(tmp_path)
+    monitor = store.create_conversation(title="Slack trigger")
+    sibling = store.create_conversation(title="launched")
+    store.add_new_sibling(monitor.id, sibling.id, user_id="alice")
+    store.set_labels(sibling.id, {SCHEDULED_TASK_LAUNCH_LABEL_KEY: "task"})
+    _age_session(store, sibling.id, int(time.time()) - window - 60)
+
+    def no_statements(*args, **kwargs):
+        raise AssertionError("an opted-out automation's fire must not read or write")
+
+    monkeypatch.setattr(store, "get_session_families", no_statements)
+    monkeypatch.setattr(store, "archive_if_idle", no_statements)
+    deps = SimpleNamespace(
+        conversation_store=store,
+        runner_router=None,
+        host_registry=None,
+        host_store=None,
+        sandbox_config=None,
+        scheduled_task_store=SimpleNamespace(list_runs=no_statements),
+        automation_idle_archive_s=window,
+    )
+
+    # A trigger's continued session and a new session's own run both stay quiet.
+    for conv, session_mode in (
+        (store.get_conversation(monitor.id), "continue"),
+        (store.create_conversation(title="this run"), "new"),
+    ):
+        await fire_mod.archive_idle_launched_sessions(
+            deps,
+            SimpleNamespace(id="task", session_mode=session_mode, idle_archive_enabled=False),
+            conv,
+        )
+
+    assert not store.get_conversation(sibling.id).archived
+
+
+@pytest.mark.asyncio
+async def test_a_firing_archives_the_idle_workers_its_previous_runs_created(
+    tmp_path, monkeypatch
+) -> None:
+    """A run-session firing reaches the sys_session_create workers of earlier runs."""
+    from omnigent.stores.conversation_store import (
+        SCHEDULED_TASK_LAUNCH_LABEL_KEY,
+        pinned_label_key,
+    )
+
+    window = 60
+    store = _idle_archive_store(tmp_path)
+    # Two earlier runs, each with its own family of workers the run's agent created.
+    runs = {name: store.create_conversation(title=f"run {name}") for name in ("older", "newer")}
+    worker_specs = (
+        ("idle", "older", "task"),
+        ("active", "older", "task"),
+        ("pinned", "older", "task"),
+        ("busy", "older", "task"),
+        ("other", "older", "other-task"),
+        ("owner_added", "older", None),
+        ("second_run_idle", "newer", "task"),
+    )
+    workers = {}
+    for name, run_name, launched_by in worker_specs:
+        worker = store.create_conversation(title=name)
+        workers[name] = worker
+        store.add_new_sibling(runs[run_name].id, worker.id, user_id="alice")
+        if launched_by is not None:
+            store.set_labels(worker.id, {SCHEDULED_TASK_LAUNCH_LABEL_KEY: launched_by})
+    # A person's fork of a worker drops the launch label, so it is never archived.
+    fork = store.fork_conversation(workers["idle"].id, title="fork of a worker")
+    store.add_new_sibling(runs["older"].id, fork.id, user_id="alice")
+    store.set_labels(workers["pinned"].id, {pinned_label_key("alice"): "1"})
+    stale = int(time.time()) - window - 60
+    stale_names = ("idle", "pinned", "busy", "other", "second_run_idle")
+    for target in (*[workers[name] for name in stale_names], fork):
+        _age_session(store, target.id, stale)
+    _age_session(store, workers["busy"].id, stale, live_status="running")
+
+    read_limits = []
+
+    def list_runs(task_id, *, limit, **kwargs):
+        read_limits.append(limit)
+        return (
+            [SimpleNamespace(conversation_id=runs[name].id) for name in ("newer", "older")],
+            None,
+        )
+
+    monkeypatch.setattr(
+        "omnigent.server.routes._sessions.orchestration._spawn_archive_stop",
+        lambda session_id, *args, **kwargs: stopped.append(session_id),
+    )
+    stopped = []
+    deps = SimpleNamespace(
+        conversation_store=store,
+        runner_router=None,
+        host_registry=None,
+        host_store=None,
+        sandbox_config=None,
+        scheduled_task_store=SimpleNamespace(list_runs=list_runs),
+        automation_idle_archive_s=window,
+    )
+
+    # This firing just started its own run session, which has no workers yet.
+    current = store.create_conversation(title="this run")
+    await fire_mod.archive_idle_launched_sessions(
+        deps,
+        SimpleNamespace(id="task", session_mode="new", idle_archive_enabled=True),
+        current,
+    )
+
+    assert read_limits == [fire_mod.IDLE_ARCHIVE_RUNS_READ]
+    # The newer run's family is read first, per the runs' most-recent-first order.
+    assert stopped == [workers["second_run_idle"].id, workers["idle"].id]
+    archived = {name for name, w in workers.items() if store.get_conversation(w.id).archived}
+    assert archived == {"idle", "second_run_idle"}
+    # The run sessions themselves, protected workers and the fork are kept.
+    for run in runs.values():
+        assert not store.get_conversation(run.id).archived
+    assert not store.get_conversation(fork.id).archived
+    assert not store.get_conversation(current.id).archived
