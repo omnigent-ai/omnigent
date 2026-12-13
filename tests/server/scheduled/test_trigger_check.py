@@ -426,7 +426,7 @@ class _Conversations:
         matched = self.labels.get(key) == expected
         if matched:
             self.labels.pop(key, None)
-        self.labels.update(updates)
+            self.labels.update(updates)
         return matched
 
 
@@ -4282,3 +4282,71 @@ async def test_a_store_without_the_atomic_resolution_never_skips(
     ).labels
     assert saved[seen_key] == marker_value, "the marker stands unchanged"
     assert since_key not in saved, "no anchor was written"
+
+
+async def test_a_cancelled_check_writes_before_its_successor(
+    store, monkeypatch, github_builtin, db_uri: str
+) -> None:
+    # The fence: a check whose unconditional seen write is already running in
+    # its thread is cancelled at its deadline; its entry drains the write, so
+    # the successor the scheduler then starts cannot overtake it — the
+    # successor's write lands after the old one and survives.
+    from omnigent.server.routes import sessions as route_sessions
+
+    conversation_store, conversation_id = _real_conversation(db_uri)
+    task_id = _task(store, prompt=GITHUB_PROMPT, session_id=conversation_id).id
+    since_key, seen_key = trigger_check_label_keys(task_id)
+    accepted_key = trigger_check_accepted_key(task_id)
+    fingerprint = GITHUB_FP
+
+    write_started = threading.Event()
+    release = threading.Event()
+    order: list[str] = []
+    real_set = conversation_store.set_labels
+
+    def gated_set(conversation_id_, updates):
+        if write_started.is_set():
+            order.append("successor")
+            return real_set(conversation_id_, updates)
+        write_started.set()
+        release.wait(5)
+        order.append("cancelled-check")
+        return real_set(conversation_id_, updates)
+
+    monkeypatch.setattr(conversation_store, "set_labels", gated_set)
+    _connect(monkeypatch, _github_runner(_search(ITEM_A), conversation_id))
+    # The accepted poll that anchors A's window, so A reaches its seen write.
+    conversation_store.set_labels(
+        conversation_id, {accepted_key: format_accepted(fingerprint, "run-a", NOW - 180, 1)}
+    )
+    store.update(task_id, last_run_at=NOW - 120)
+    deps = _deps(conversation_store, task_store=store)
+    check_a = _build_trigger_check_real(deps)
+    pending = asyncio.create_task(check_a(store.get(task_id), NOW))
+
+    # A's seen write is in flight when A is cancelled; A's entry drains it
+    # before the task the scheduler awaits finishes.
+    await asyncio.wait_for(asyncio.to_thread(write_started.wait), timeout=5)
+    pending.cancel()
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await pending
+    assert order == ["cancelled-check"], "the cancelled check's write completed first"
+
+    # The successor's write lands after the old one and survives.
+    monkeypatch.setattr(
+        route_sessions, "_dispatch_session_event_to_runner", AsyncMock(return_value=None)
+    )
+    runner = _github_runner(_search(ITEM_A), conversation_id)
+    _connect(monkeypatch, runner)
+    store.update(task_id, last_run_at=NOW - 60)
+    check_b = _build_trigger_check_real(deps)
+    assert await check_b(store.get(task_id), NOW + 60) is False
+    saved = conversation_store.get_conversation(
+        conversation_id, label_keys=(since_key, seen_key)
+    ).labels
+    assert order == ["cancelled-check", "successor"], "the successor wrote after"
+    parsed = parse_seen(saved[seen_key], GITHUB_FP)
+    assert parsed is not None and parsed[1] == {item_key_hash(ITEM_A)}, (
+        "the successor's write survived"
+    )

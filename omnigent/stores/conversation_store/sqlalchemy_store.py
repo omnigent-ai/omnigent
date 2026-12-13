@@ -4866,17 +4866,21 @@ class SqlAlchemyConversationStore(ConversationStore):
         stamp = now_epoch()
 
         def write(session: Session) -> bool:
-            matched = bool(
-                session.execute(
-                    delete(SqlConversationLabel)
-                    .where(
-                        SqlConversationLabel.workspace_id == current_workspace_id(),
-                        SqlConversationLabel.conversation_id == conversation_id,
-                        SqlConversationLabel.key == key,
-                        SqlConversationLabel.value == expected,
-                    )
-                    .returning(SqlConversationLabel.key)
-                ).first()
+            # The affected-row count is portable (no DELETE ... RETURNING on
+            # MySQL); the store's other conditional writes use it the same way.
+            matched = (
+                cast(
+                    _RowCountResult,
+                    session.execute(
+                        delete(SqlConversationLabel).where(
+                            SqlConversationLabel.workspace_id == current_workspace_id(),
+                            SqlConversationLabel.conversation_id == conversation_id,
+                            SqlConversationLabel.key == key,
+                            SqlConversationLabel.value == expected,
+                        )
+                    ),
+                ).rowcount
+                > 0
             )
             if matched and updates:
                 _upsert_labels(session, conversation_id, updates, stamp)

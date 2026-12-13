@@ -306,11 +306,22 @@ class _JoinedWrites:
             return await asyncio.shield(task)
         except asyncio.CancelledError:
             # Join the in-flight write: it completes before this check ends.
+            # Shielded, so a second cancellation cannot detach the join.
             with contextlib.suppress(asyncio.CancelledError, Exception):
-                await task
+                await asyncio.shield(task)
             raise
         finally:
             self._pending.discard(task)
+
+    async def drain(self) -> None:
+        """Await every in-flight write, whatever happened to the check.
+
+        The non-abandonable fence: called by the check's outermost entry, so
+        the task the scheduler awaits cannot finish while a write is running.
+        """
+        while self._pending:
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await asyncio.shield(next(iter(self._pending)))
 
 
 _PROMPT_SEND_PROGRESS: ContextVar[_PromptSendProgress | None] = ContextVar(
@@ -924,25 +935,34 @@ class TriggerCheckRunner:
         self._abandoned: set[asyncio.Task[bool]] = set()
 
     async def __call__(self, task: ScheduledTask, now: int) -> bool:
-        lifecycle = asyncio.create_task(self._lifecycle(task, now))
+        # The write fence lives here, above the lifecycle child that a
+        # deadline abandons: the task the scheduler awaits cannot finish while
+        # one of this check's label writes is still running. The drain runs
+        # on every exit path, cancellation included.
+        writes = _JoinedWrites()
+        lifecycle = asyncio.create_task(self._lifecycle(task, now, writes))
         try:
-            done, _ = await asyncio.wait({lifecycle}, timeout=TRIGGER_CHECK_TIMEOUT_SECONDS)
-        except asyncio.CancelledError:
-            # The caller is going away; the child is kept until it finishes, as on a timeout.
-            self._abandon(lifecycle)
-            raise
-        if lifecycle not in done:
-            self._abandon(lifecycle)
-            return _inconclusive(task, "timeout")
-        if lifecycle.cancelled():
-            # Cancelled by something other than this call, so the check did not answer.
-            return _inconclusive(task, "error")
-        try:
-            return lifecycle.result()
-        except Exception:  # noqa: BLE001
-            return _inconclusive(task, "error")
+            try:
+                done, _ = await asyncio.wait({lifecycle}, timeout=TRIGGER_CHECK_TIMEOUT_SECONDS)
+            except asyncio.CancelledError:
+                # The caller is going away; the child is kept until it
+                # finishes, as on a timeout.
+                self._abandon(lifecycle)
+                raise
+            if lifecycle not in done:
+                self._abandon(lifecycle)
+                return _inconclusive(task, "timeout")
+            if lifecycle.cancelled():
+                # Cancelled by something other than this call; no answer.
+                return _inconclusive(task, "error")
+            try:
+                return lifecycle.result()
+            except Exception:  # noqa: BLE001
+                return _inconclusive(task, "error")
+        finally:
+            await writes.drain()
 
-    async def _lifecycle(self, task: ScheduledTask, now: int) -> bool:
+    async def _lifecycle(self, task: ScheduledTask, now: int, writes: _JoinedWrites) -> bool:
         # Bound here, so the conversation read, runner routing and label writes all act in the
         # task's workspace. The owner's identity is entered first, as a fire enters it.
         with workspace_scope(task.workspace_id):
@@ -951,7 +971,7 @@ class TriggerCheckRunner:
                     await enter_owner_identity(stack, task, self._fire_identity)
                 except FireIdentityRevoked:
                     return _inconclusive(task, "not_authorized")
-                return await _run_trigger_check(self._deps, task, now, self._settings)
+                return await _run_trigger_check(self._deps, task, now, self._settings, writes)
 
     def _abandon(self, lifecycle: asyncio.Task[bool]) -> None:
         """Cancel a lifecycle task that has not answered, and keep it until it finishes."""
@@ -1258,7 +1278,11 @@ async def _record_unresolved(
 
 
 async def _run_trigger_check(
-    deps: FireDeps, task: ScheduledTask, now: int, resolver: TriggerPollResolver
+    deps: FireDeps,
+    task: ScheduledTask,
+    now: int,
+    resolver: TriggerPollResolver,
+    writes: _JoinedWrites | None = None,
 ) -> bool:
     """Whether a trigger automation's source has nothing new since its last check.
 
@@ -1271,18 +1295,23 @@ async def _run_trigger_check(
     runtime-compatibility read of the same agent row are one read.
     """
     with agent_read_scope():
-        return await _run_trigger_check_once(deps, task, now, resolver)
+        return await _run_trigger_check_once(deps, task, now, resolver, writes)
 
 
 async def _run_trigger_check_once(
-    deps: FireDeps, task: ScheduledTask, now: int, resolver: TriggerPollResolver
+    deps: FireDeps,
+    task: ScheduledTask,
+    now: int,
+    resolver: TriggerPollResolver,
+    writes: _JoinedWrites | None = None,
 ) -> bool:
     from omnigent.server.routes.sessions import _get_runner_client
 
-    # Every label write below is joined to this check's lifetime: a check
-    # cancelled at its deadline completes its in-flight write before it ends,
-    # and the scheduler waits for that before starting a successor.
-    writes = _JoinedWrites()
+    # Every label write below is joined to this check's fence: the check's
+    # entry drains it on every exit path, so no write can land after the
+    # task the scheduler awaits has finished.
+    if writes is None:
+        writes = _JoinedWrites()
 
     if not _live_check_enabled(resolver, task, now):
         return _inconclusive(task, "disabled")
@@ -1450,13 +1479,8 @@ async def _run_trigger_check_once(
         if not _live_check_enabled(resolver, task, now):
             return _inconclusive(task, "disabled")
         if prior is not None and not prior[1] and prior[2] == 0:
-            # The empty answer proved nothing exists since the marker's bound:
-            # the since anchor takes over, and the marker's job is done. One
-            # conditional transaction removes the marker only if it is still the
-            # one this check read, so a successor's marker survives a write
-            # delayed past this check's cancellation — and without the atomic
-            # primitive nothing resolves: the marker stands and the poll goes
-            # out, so no store without it ever sees a partial resolution.
+            # Resolve only the marker this search read; preserve a
+            # successor's state.
             marker = labels.get(seen_key)
             resolve = getattr(deps.conversation_store, "resolve_label_if", None)
             try:

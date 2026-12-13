@@ -574,8 +574,12 @@ anchors the window. `last_run_at` is not an anchor at all, since failed and refu
 also stamp it. A poll is sent once
 the safety-net window (one hour by default, configurable up to 24 hours) has passed since
 `last_run_at`, whatever the check says.
-An incomplete result writes neither label: the poll is sent and the window does not move, so older
-items the search did not return stay inside the next window. The manager handles at most 10
+An incomplete result never advances the since cursor: the poll is sent and the window does
+not move, so older items the search did not return stay inside the next window. It can
+persist an unresolved marker — the bound it searched from, with no debt a poll count
+covers — which holds the window there until a complete answer about that window resolves
+it; the text above describes the covered states, and an incomplete result keeps none of
+them. The manager handles at most 10
 sessions per run, so a complete check with more than 10 unseen items sends its poll and records
 the whole burst as debt — every key the label can hold, with as many accepted polls as covering
 them needs. Until that many accepted polls are counted the keys stay unhandled, the next check
