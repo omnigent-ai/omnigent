@@ -349,6 +349,11 @@ async def test_an_idle_session_on_an_old_runner_is_reset_once_and_a_repeat_edit_
         assert _resets(requests) == [session_id]
         await _edit_mandate(client, project_id, "Ship daily.")
         assert _resets(requests) == [session_id]
+        # It relaunches, then its tunnel is replaced and keeps the terminal: an edit resets again.
+        await _initialize(app, db_uri, session_id)
+        register_test_runner(app, RUNNER_ID, capabilities=[])
+        await _edit_mandate(client, project_id, "Ship hourly.")
+        assert _resets(requests) == [session_id, session_id]
     # An old runner never gets the text pushed into the session.
     assert _pushed(requests) == []
 
@@ -367,6 +372,13 @@ async def test_a_busy_session_on_an_old_runner_is_not_reset_until_an_edit_finds_
         await _edit_mandate(client, project_id, "Ship weekly.")
         await _edit_mandate(client, project_id, "Ship daily.")
         assert _resets(requests) == []
+    # A background shell reported without a count leaves the turn idle and the tally empty.
+    store = SqlAlchemyConversationStore(db_uri)
+    store.set_background_work_running(session_id, True, runner_id=RUNNER_ID)
+    with _status(session_id, "idle"):
+        await _edit_mandate(client, project_id, "Ship weekly.")
+        assert _resets(requests) == []
+    store.set_background_work_running(session_id, False, runner_id=RUNNER_ID)
 
     with _status(session_id, "idle"):
         await _edit_mandate(client, project_id, "Ship hourly.")

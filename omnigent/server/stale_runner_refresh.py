@@ -32,11 +32,12 @@ class _RelaunchState:
     """The sessions this server process is resetting or has reset.
 
     :param reserved: Sessions whose reset is in flight; released whether it succeeds or not.
-    :param relaunched: Sessions whose reset succeeded; each stays until its re-initialization.
+    :param relaunched: Sessions whose reset succeeded, with the tunnel generation it ran on.
+        Each is dropped once the session initializes there, or its tunnel is replaced.
     """
 
     reserved: set[str] = field(default_factory=set)
-    relaunched: set[str] = field(default_factory=set)
+    relaunched: dict[str, int] = field(default_factory=dict)
     tasks: set[asyncio.Task[Any]] = field(default_factory=set)
 
 
@@ -58,6 +59,9 @@ def _idle(session_id: str, conversation: Conversation) -> bool:
 
     status = _session_status_cache.get(session_id, conversation.live_status)
     if status in _MID_TURN_STATUSES or _session_is_starting(session_id):
+        return False
+    # A reported background shell may come without a count, or outlive this process's tally.
+    if conversation.background_work_running:
         return False
     return not _session_background_task_count_cache.get(session_id)
 
@@ -90,10 +94,13 @@ async def relaunch_once(
             )
         except (LookupError, RuntimeError):
             return False
-        if session_id in state.relaunched and not initializer.is_initialized(
-            conversation, routed.client
-        ):
-            return False
+        current = initializer.generation_for(conversation.runner_id, routed.client)
+        if (reset_on := state.relaunched.get(session_id)) is not None:
+            if reset_on == current and not initializer.is_initialized(conversation, routed.client):
+                # Still waiting for its first init after the reset, which reads the new text.
+                return False
+            # It has relaunched since, or its tunnel was replaced and its terminal kept.
+            del state.relaunched[session_id]
         if not _idle(session_id, conversation):
             return False
         extensions = {"runner_tunnel_generation": generation} if generation is not None else {}
@@ -116,7 +123,7 @@ async def relaunch_once(
                 "Could not relaunch session %s on its runner", session_id, exc_info=True
             )
         else:
-            state.relaunched.add(session_id)
+            state.relaunched[session_id] = current
         return True
     finally:
         state.reserved.discard(session_id)
