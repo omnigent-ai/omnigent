@@ -26,12 +26,25 @@ from omnigent.server.routes.imports import (
     create_imports_router,
 )
 from omnigent.server.seeded_agents import SEEDED_AGENTS_ENV
-from omnigent.session_import.errors import LocalImportError
+from omnigent.session_import.errors import ImportErrorCode, LocalImportError
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.host_store import HostStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+
+
+def _render_omnigent_errors(app: FastAPI) -> FastAPI:
+    """Send ``OmnigentError`` as the server does, so status and body are what's asserted."""
+
+    @app.exception_handler(OmnigentError)
+    async def _handle(_request: Request, exc: OmnigentError) -> JSONResponse:
+        return JSONResponse(
+            status_code=exc.http_status,
+            content={"error": {**exc.details, "code": exc.code, "message": exc.message}},
+        )
+
+    return app
 
 
 def _seed_claude_agent(db_uri: str) -> str:
@@ -53,9 +66,19 @@ def _seed_claude_agent(db_uri: str) -> str:
         (None, "alice@example.com", 404),
     ],
 )
+@pytest.mark.parametrize("wrapper", ["", "example-cli omni"], ids=["no-wrapper", "wrapper"])
 async def test_import_checks_host_ownership_before_persisting(
-    db_uri: str, owner: str | None, caller: str, expected_status: int
+    db_uri: str,
+    owner: str | None,
+    caller: str,
+    expected_status: int,
+    wrapper: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    if wrapper:
+        monkeypatch.setenv("OMNIGENT_WRAPPER_COMMAND", wrapper)
+    else:
+        monkeypatch.delenv("OMNIGENT_WRAPPER_COMMAND", raising=False)
     _seed_claude_agent(db_uri)
     host_id = "0123456789abcdef0123456789abcdef"
     host_store = HostStore(db_uri)
@@ -72,6 +95,7 @@ async def test_import_checks_host_ownership_before_persisting(
         ),
         prefix="/v1",
     )
+    _render_omnigent_errors(app)
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
     ) as import_client:
@@ -96,6 +120,11 @@ async def test_import_checks_host_ownership_before_persisting(
             },
         )
     assert response.status_code == expected_status, response.text
+    if expected_status == 404:
+        # An unregistered host is refused with the connect hint, not a bare "host not found".
+        assert response.json()["error"]["import_code"] == ImportErrorCode.HOST_NOT_CONNECTED
+        # The hint names the CLI as this deployment spells it.
+        assert f"Run `{wrapper or 'omnigent'} host --server" in response.json()["error"]["message"]
     conversation = conversation_store.find_conversation_by_external_session_id("owned-host-import")
     if expected_status == 201:
         assert conversation is not None
@@ -506,8 +535,10 @@ async def test_failed_delete_of_replaced_session_leaves_the_import_matched(
     payload["force"] = True
     clock["now"] = 3000
 
-    with pytest.raises(RuntimeError, match="database unavailable"):
-        await client.post("/v1/imports", json=payload)
+    # The storage failure is classified as an internal error, not propagated.
+    failed = await client.post("/v1/imports", json=payload)
+    assert failed.status_code == 500, failed.text
+    assert failed.json()["error"]["import_code"] == ImportErrorCode.INTERNAL
     assert store.get_conversation(native.id) is not None
 
     payload["force"] = False
@@ -546,6 +577,7 @@ async def test_rejected_force_import_preserves_existing_session(
         ),
         prefix="/v1",
     )
+    _render_omnigent_errors(app)
     payload = {
         "source": "claude",
         "external_session_id": "claude-force-rejected",
@@ -798,16 +830,28 @@ async def test_stream_local_sessions_surfaces_host_failed_count() -> None:
     assert conn.pending_import_local == {}
 
 
-async def test_stream_local_sessions_raises_on_failed_done() -> None:
-    """A ``done`` frame with status='failed' surfaces the host's error, not a hang."""
+@pytest.mark.parametrize(
+    "done, expected_message",
+    [
+        # Unclassified text (a legacy host's str(exc)) can name local paths: not shown.
+        (
+            {"status": "failed", "error": "host blew up at /home/x/.codex"},
+            "The machine couldn't read its local sessions.",
+        ),
+    ],
+)
+async def test_stream_local_sessions_raises_on_failed_done(
+    done: dict[str, object], expected_message: str
+) -> None:
+    """A ``done`` frame with status='failed' ends the import instead of hanging."""
     conn = SimpleNamespace(host_id="h1", pending_import_local={})
 
     class _Reg:
         def send_text(self, host_conn: object, frame: str) -> None:
             (queue,) = conn.pending_import_local.values()
-            queue.put_nowait(("done", {"status": "failed", "error": "host blew up"}))
+            queue.put_nowait(("done", done))
 
-    with pytest.raises(OmnigentError, match="host blew up"):
+    with pytest.raises(LocalImportError) as raised:
         _ = [
             session
             async for session in _stream_local_sessions_from_host(
@@ -817,6 +861,8 @@ async def test_stream_local_sessions_raises_on_failed_done() -> None:
                 limit=5,
             )
         ]
+    assert raised.value.message == expected_message
+    assert raised.value.import_code == ImportErrorCode.HOST_READ_FAILED
     assert conn.pending_import_local == {}
 
 
@@ -990,13 +1036,16 @@ async def test_local_import_stream_emits_ndjson_session_then_done(
     events = [json.loads(line) for line in resp.text.splitlines() if line.strip()]
     session_events = [e for e in events if e["event"] == "session"]
     assert [e["title"] for e in session_events] == ["Streamed 1", "Streamed 2"]
-    # The terminal line carries the tally plus the (here empty) failures list.
+    # The terminal line carries the tally, the (here empty) failures list, and
+    # whether the batch finished; the host reported no total, so it is null.
     assert events[-1] == {
         "event": "done",
         "imported": 2,
         "already_imported": 0,
         "failed": 0,
         "failures": [],
+        "total": None,
+        "complete": True,
     }
     # Each streamed session was actually persisted.
     for e in session_events:

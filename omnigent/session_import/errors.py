@@ -26,12 +26,16 @@ class ImportErrorCode:
     HOST_DISCONNECTED = "host_disconnected"
     HOST_UNRESPONSIVE = "host_unresponsive"
     SESSION_UNREADABLE = "session_unreadable"
+    SESSION_SAVE_TIMEOUT = "session_save_timeout"
     # The host couldn't list or read its local sessions (it says why).
     HOST_READ_FAILED = "host_read_failed"
+    ENCRYPTION_UNAVAILABLE = "encryption_unavailable"
     # Client-side only: the response stream broke before its terminal event.
     STREAM_INTERRUPTED = "stream_interrupted"
     INVALID_REQUEST = "invalid_request"
     INTERNAL = "internal"
+    # The session store denied the caller permission to save the session (e.g. its folder).
+    SESSION_SAVE_DENIED = "session_save_denied"
     # The machine hasn't been connected to this Omnigent server; user must run a connect
     # command first.
     HOST_NOT_CONNECTED = "host_not_connected"
@@ -47,11 +51,15 @@ _RETRYABLE: Mapping[str, bool] = {
     ImportErrorCode.HOST_DISCONNECTED: True,
     ImportErrorCode.HOST_UNRESPONSIVE: True,
     ImportErrorCode.SESSION_UNREADABLE: False,
+    ImportErrorCode.SESSION_SAVE_TIMEOUT: True,
     # The same transcripts fail the same way until something on the machine changes.
     ImportErrorCode.HOST_READ_FAILED: False,
+    # Key-service denials are usually transient.
+    ImportErrorCode.ENCRYPTION_UNAVAILABLE: True,
     ImportErrorCode.STREAM_INTERRUPTED: True,
     ImportErrorCode.INVALID_REQUEST: False,
     ImportErrorCode.INTERNAL: True,
+    ImportErrorCode.SESSION_SAVE_DENIED: False,
     ImportErrorCode.HOST_NOT_CONNECTED: False,
 }
 

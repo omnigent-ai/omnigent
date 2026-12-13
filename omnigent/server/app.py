@@ -4187,14 +4187,13 @@ def create_app(
                     error_phase=exc.phase.value,
                 ),
             )
-        error = (
-            _wrong_replica_error_body(request, exc)
-            if isinstance(exc, WrongReplicaError)
-            else {"code": exc.code, "message": exc.message}
-        )
         # ``details`` only adds fields: ``code``/``message`` keep the shape
         # every existing client parses.
-        error = {**exc.details, **error}
+        error = (
+            {**exc.details, **_wrong_replica_error_body(request, exc)}
+            if isinstance(exc, WrongReplicaError)
+            else {**exc.details, "code": exc.code, "message": exc.message}
+        )
         # A rate limit says when to retry, as the server's own 429s do. It relays a
         # limit that work for this request hit, not a server budget, so it names no
         # ``error.limit``.
