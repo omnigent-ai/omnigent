@@ -4657,6 +4657,55 @@ async def test_role_start_distinguishes_an_absent_agent_from_a_deleted_selection
         assert session.agent_id == (PROJECT_AGENT_ID if project_default else NATIVE_AGENT_ID)
 
 
+# Guards that a sandbox project's role launches its own sandbox; missed because role starts
+# build their create fields apart from the project create that already does this.
+@pytest.mark.parametrize("placement", ["sandbox", "connected-host"])
+async def test_a_role_in_a_sandbox_project_launches_its_own_sandbox(
+    client_for: Any, monkeypatch: pytest.MonkeyPatch, placement: str
+) -> None:
+    from omnigent.server.managed_hosts import parse_sandbox_config
+    from omnigent.server.routes.sessions import routes_core
+
+    client = client_for("factory")
+    app = client._transport.app
+    app.state.sandbox_config = parse_sandbox_config(
+        {
+            "server_url": "https://managed-test.example.com",
+            "providers": [{"provider": "modal"}, {"provider": "daytona"}],
+        }
+    )
+    launches: list[dict[str, Any]] = []
+
+    async def record_launch(**kwargs: Any) -> None:
+        launches.append(kwargs)
+
+    monkeypatch.setattr(routes_core, "_run_managed_launch", record_launch)
+    repository = {"url": "https://git.example.com/team/app.git", "branch": "main"}
+    config: dict[str, Any] = {"agent_id": PROJECT_AGENT_ID, "repository": repository}
+    if placement == "sandbox":
+        config.update(host_id="__sandbox__", sandbox_provider="daytona")
+    else:
+        config.update(host_id=_online_host(app, monkeypatch), workspace="/work/app")
+    pid = (
+        await client.post("/v1/projects", json={"name": "P", "config": config}, headers=HEADERS)
+    ).json()["id"]
+    enabled = await client.put(
+        f"/v1/projects/{pid}/factory", json={"enabled": True}, headers=HEADERS
+    )
+    assert enabled.status_code == 200, enabled.text
+    started = await _start(client, pid, "orchestrator")
+    assert started.status_code == 200, started.text
+    if placement == "sandbox":
+        await poll_until_async(lambda: launches, timeout_s=5)
+        (launch,) = launches
+        assert [(repo.url, repo.branch) for repo in launch["repos"]] == [
+            tuple(repository.values())
+        ]
+        assert launch["provider"] == "daytona"
+    else:
+        assert launches == []
+
+
 async def _filed_session(client: httpx.AsyncClient, project_id: str, **fields: Any) -> str:
     response = await client.post(
         "/v1/sessions", json={"project_id": project_id, **fields}, headers=HEADERS
