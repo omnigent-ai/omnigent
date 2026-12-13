@@ -3370,9 +3370,7 @@ async def test_an_oversized_reply_is_never_parsed_and_writes_no_labels(
 
     conversation_store, conversation_id = _real_conversation(db_uri)
     empty = {"result": {"output": '{"total_count": 0, "items": []}'}}
-    oversized = (
-        json.dumps(empty) + " " * (TRIGGER_CHECK_RESPONSE_MAX_BYTES + 1)
-    ).encode()
+    oversized = (json.dumps(empty) + " " * (TRIGGER_CHECK_RESPONSE_MAX_BYTES + 1)).encode()
     runner = _github_runner("", conversation_id)
     runner.reply_content = oversized
     _connect(monkeypatch, runner)
