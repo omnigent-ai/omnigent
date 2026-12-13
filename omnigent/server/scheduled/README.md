@@ -667,10 +667,15 @@ and `comment.created`; and, when Factory runs, on project ticket activity:
   session any event automation created or continues are ignored too, so two
   orchestrators cannot keep waking each other; `input.requested`, `turn.failed`
   and `ticket.ask` from such a session still fire.
-- A task records a run only while it has fewer than 60 event runs from the last
-  minute (`MAX_EVENT_RUNS_PER_MINUTE`), a guard against a runaway loop. The check
-  reads at most the task's 120 newest runs of that minute through the scheduled-at
-  index, and 120 runs of any kind in a minute count as over the cap. A batch
+- A task records a run only while it has fewer event runs from the last minute
+  than its cap, a guard against a runaway loop. A task whose events go out
+  together gets 60 (`MAX_EVENT_RUNS_PER_MINUTE`). One whose events each start a
+  run of their own gets 10 (`MAX_UNGROUPED_EVENT_RUNS_PER_MINUTE`), as before
+  batching: a task that gets a fresh sandbox per event, and every task on a server
+  whose executor doesn't deliver groups (`install_scheduler_wake(...,
+  groups_events=...)` passes that to the worker). The check reads at most twice
+  the cap of the task's newest runs of that minute through the scheduled-at
+  index, and that many runs of any kind in a minute count as over the cap. A batch
   records events up to the cap; the rest are dropped, and one `skipped` run
   (`rate_limited`) per minute records the drop.
 - A task that continues one session holds its event runs while that session is

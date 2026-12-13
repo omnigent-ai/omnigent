@@ -3140,7 +3140,9 @@ def create_app(
                     recovery_seconds=dispatch_config.recovery_seconds,
                 )
                 # Events recorded, or a continued session gone idle, start a poll at once.
-                session_triggers.install_scheduler_wake(scheduled_task_scheduler.wake)
+                session_triggers.install_scheduler_wake(
+                    scheduled_task_scheduler.wake, groups_events=dispatch_hooks.groups_events
+                )
             app_inst.state.scheduled_task_scheduler = None
 
             async def start_scheduled_tasks() -> None:

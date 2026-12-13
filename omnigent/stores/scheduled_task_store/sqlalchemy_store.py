@@ -93,6 +93,7 @@ from omnigent.server.scheduled.schedule import (
     deferred_start_delay_s,
     earlier_trigger_keys,
     encode_event_trigger,
+    events_share_hosts,
     fits_reminder,
     is_event_trigger_key,
     is_queued_trigger_key,
@@ -682,7 +683,7 @@ def _claim_pending_in(
         behind_event_retry
         and attempt == 0
         and is_event_trigger_key(row.trigger_key)
-        and _events_share_hosts(snapshot)
+        and events_share_hosts(snapshot)
         and _waiting_event_retry(session, task, host_id) is not None
     ):
         return None
@@ -704,11 +705,6 @@ def _claim_pending_in(
     row.lease_expires_at = now + lease_seconds
     row.prompt_dispatch = _NOT_DISPATCHED
     return snapshot, _run_to_entity(row)
-
-
-def _events_share_hosts(task: ScheduledTask) -> bool:
-    """Whether the task's events can run on one host: all but a fresh sandbox per event."""
-    return not (task.execution_target == "managed_sandbox" and task.session_mode != "continue")
 
 
 def _waiting_event_retry(
@@ -3355,7 +3351,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             task, leader = claimed
             followers = (
                 _claim_event_followers(session, leader, now=now, limit=limit - 1)
-                if _events_share_hosts(task)
+                if events_share_hosts(task)
                 else []
             )
             return task, leader, followers

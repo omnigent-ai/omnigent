@@ -47,6 +47,7 @@ from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.server.scheduled.schedule import (
     EVENT_TRIGGER_KEY_PREFIX,
     event_trigger_key,
+    events_share_hosts,
     original_trigger_key,
 )
 from omnigent.stores.conversation_store import (
@@ -143,7 +144,11 @@ _OCCURRENCE_ID_FIELDS: dict[str, str] = {
 }
 
 # Limits new event runs per task over a rolling minute: a guard against a runaway loop.
+# Events the scheduler delivers together, in one prompt, are capped at this many.
 MAX_EVENT_RUNS_PER_MINUTE = 60
+# The cap for a task whose events each start a run of their own: one that gets a fresh
+# sandbox per event, or any task on a server whose executor doesn't deliver groups.
+MAX_UNGROUPED_EVENT_RUNS_PER_MINUTE = 10
 # Events matched within this many seconds of the first are recorded together, one write
 # per task.
 BATCH_SECONDS = 3.0
@@ -566,6 +571,8 @@ _pending: collections.deque[None] = collections.deque()
 # Asks the scheduler to poll now, after a batch recorded runs or a continued session went
 # idle; set by the server once its scheduler runs. Safe from any thread.
 _scheduler_wake: Callable[[], None] | None = None
+# Whether that scheduler delivers a task's events together; see install_scheduler_wake.
+_groups_events = False
 # (loaded_at, tasks) per workspace; the workspace scope keys it.
 _task_lists: WorkspaceScopedCache[str, tuple[float, list[ScheduledTask]]] = WorkspaceScopedCache()
 _TASK_LIST_KEY = "session_triggered_tasks"
@@ -637,10 +644,25 @@ def configure(
     )
 
 
-def install_scheduler_wake(wake: Callable[[], None] | None) -> None:
-    """Let recorded events and idle sessions ask the scheduler to poll now, or stop that."""
-    global _scheduler_wake
+def install_scheduler_wake(
+    wake: Callable[[], None] | None, *, groups_events: bool = False
+) -> None:
+    """Let recorded events and idle sessions ask the scheduler to poll now, or stop that.
+
+    :param groups_events: Whether the scheduler's executor delivers a task's events
+        together, which allows those tasks :data:`MAX_EVENT_RUNS_PER_MINUTE`; without
+        it every task gets :data:`MAX_UNGROUPED_EVENT_RUNS_PER_MINUTE`.
+    """
+    global _scheduler_wake, _groups_events
     _scheduler_wake = wake
+    _groups_events = wake is not None and groups_events
+
+
+def max_event_runs_per_minute(task: ScheduledTask) -> int:
+    """The per-minute cap on *task*'s event runs on this server."""
+    if _groups_events and events_share_hosts(task):
+        return MAX_EVENT_RUNS_PER_MINUTE
+    return MAX_UNGROUPED_EVENT_RUNS_PER_MINUTE
 
 
 def flush(timeout: float = SHUTDOWN_FLUSH_SECONDS) -> None:
@@ -1013,7 +1035,7 @@ def _record_held(events: list[_Held]) -> bool:
             task,
             events=[(held.trigger_key, held.matched_at) for held in pending],
             now=int(time.time()),
-            max_runs_per_minute=MAX_EVENT_RUNS_PER_MINUTE,
+            max_runs_per_minute=max_event_runs_per_minute(task),
         )
         if not any(outcome == "stale" for outcome in outcomes.values()):
             for held in pending:

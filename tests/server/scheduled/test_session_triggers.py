@@ -1244,3 +1244,44 @@ def test_tickets_of_one_project_read_it_once_per_render(stores: _Stores, db_uri:
     assert '"ticket_title": "Ship the docs"' in rendered
     project_reads = [sql for sql in statements if re.search(r"FROM projects\b", sql)]
     assert len(project_reads) == 1, project_reads
+
+
+@pytest.mark.parametrize(
+    ("target", "groups_events", "recorded"),
+    [
+        # Its events go out together: the cap leaves room for a burst.
+        ("connected_host", True, 11),
+        # Each event gets a fresh sandbox of its own, so each is a run to start.
+        ("managed_sandbox", True, 10),
+        # The server's executor sends one event per run, so none go out together.
+        ("connected_host", False, 10),
+    ],
+    ids=["grouped", "fresh-sandbox", "executor-without-groups"],
+)
+def test_a_task_whose_events_go_out_alone_keeps_the_lower_cap(
+    stores: _Stores, target: str, groups_events: bool, recorded: int
+) -> None:
+    task = stores.tasks.create(
+        uuid.uuid4().hex,
+        "watcher",
+        "Review the session.",
+        EVENT_TRIGGER_RULE,
+        ALICE,
+        AGENT,
+        "UTC",
+        execution_target=target,
+        **({"host_id": uuid.uuid4().hex} if target == "connected_host" else {}),
+        trigger_config={"provider": "omnigent", "events": ["turn.completed"]},
+    )
+    session_triggers.invalidate_tasks()
+    conv = stores.session()
+    session_triggers.install_scheduler_wake(lambda: None, groups_events=groups_events)
+    try:
+        for index in range(11):
+            _notify("turn.completed", conv.id, occurrence=f"r{index}")
+    finally:
+        session_triggers.install_scheduler_wake(None)
+    runs, _ = stores.tasks.list_runs(task.id)
+    assert len([run for run in runs if run.status == "scheduled"]) == recorded
+    skips = [run.error_code for run in runs if run.status == "skipped"]
+    assert skips == ([] if recorded == 11 else ["rate_limited"])
