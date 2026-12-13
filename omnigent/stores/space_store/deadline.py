@@ -24,6 +24,7 @@ __all__ = [
     "WRITE_DEADLINE_MARGIN_SECONDS",
     "WriteDeadlineExceeded",
     "check_write_fence",
+    "unfenced",
     "write_fence",
 ]
 
@@ -53,6 +54,17 @@ _fence: contextvars.ContextVar[_Fence | None] = contextvars.ContextVar(
 def write_fence(seconds: float, still_owned: Callable[[], bool] | None = None) -> Iterator[None]:
     """Run the enclosed write under a deadline *seconds* from now, and the ownership check."""
     token = _fence.set(_Fence(time.monotonic() + seconds, still_owned))
+    try:
+        yield
+    finally:
+        _fence.reset(token)
+
+
+@contextlib.contextmanager
+def unfenced() -> Iterator[None]:
+    """Run the enclosed cleanup with no deadline or ownership check. Used only for deletions that
+    undo a failed write, so the cleanup can finish even after the deadline has passed."""
+    token = _fence.set(None)
     try:
         yield
     finally:

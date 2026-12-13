@@ -716,7 +716,12 @@ def create_spaces_router(
                 _display_names,
                 cache=cache,
                 on_repair=owner_cache.drop_space,
+                on_gone=owner_cache.drop_space,
             )
+            if not space_owner_cache_enabled(request.app.state):
+                # With the feature off there is no deadline and no fence: the write runs as it
+                # did before the feature.
+                return operation(service)
             app_id = request.path_params.get("app_id")
             still_owned = (
                 (lambda: ownership.owns(app_id) is not False)

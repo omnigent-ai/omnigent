@@ -100,6 +100,7 @@ from omnigent.stores.space_store import (
     is_space_id,
 )
 from omnigent.stores.space_store.cache import SpaceCache
+from omnigent.stores.space_store.deadline import unfenced
 
 _log = logging.getLogger(__name__)
 
@@ -836,6 +837,7 @@ class SpaceService:
         display_names: Callable[[Sequence[str]], dict[str, str]] | None = None,
         cache: SpaceCache | None = None,
         on_repair: Callable[[str], None] | None = None,
+        on_gone: Callable[[str], None] | None = None,
     ) -> None:
         """
         :param store: Where spaces are kept.
@@ -857,6 +859,8 @@ class SpaceService:
         # Called with a space ID after this request repaired its settings, so any process
         # cache that holds the old settings drops them. Reads with no cache still repair.
         self._on_repair = on_repair
+        # Called with a space ID when this request deletes it, so its cached state is dropped.
+        self._on_gone = on_gone
         self._salts: dict[str, str] = {}
 
     # -- resolving spaces and permissions ------------------------------------
@@ -891,6 +895,8 @@ class SpaceService:
         """Drop the owner cache's state for a space this request deleted."""
         if self._cache is not None:
             self._cache.drop_space(space_id)
+        if self._on_gone is not None:
+            self._on_gone(space_id)
 
     def _cached(self, space: Space, files: SpaceFiles, scope: str) -> SpaceFiles:
         if self._cache is None:
@@ -1563,14 +1569,18 @@ class SpaceService:
         except BaseException:
             # Best effort, each step on its own: a copy that failed half-way is not left
             # for the viewer to find, even when its grant cleanup fails too.
-            try:
-                self.access.forget(copied.id)
-            except Exception:  # noqa: BLE001 - logged; the original error is re-raised
-                _log.warning("could not forget the grants of a failed space copy", exc_info=True)
-            try:
-                self.store.delete(copied.id)
-            except Exception:  # noqa: BLE001 - logged; the original error is re-raised
-                _log.warning("could not delete a failed space copy", exc_info=True)
+            # Unfenced: deletions only, so the cleanup finishes even past the write deadline.
+            with unfenced():
+                try:
+                    self.access.forget(copied.id)
+                except Exception:  # noqa: BLE001 - logged; the original error is re-raised
+                    _log.warning(
+                        "could not forget the grants of a failed space copy", exc_info=True
+                    )
+                try:
+                    self.store.delete(copied.id)
+                except Exception:  # noqa: BLE001 - logged; the original error is re-raised
+                    _log.warning("could not delete a failed space copy", exc_info=True)
             raise
 
     def _records_of(self, space: Space, collections: Iterable[str]) -> list[tuple[str, str, Any]]:
