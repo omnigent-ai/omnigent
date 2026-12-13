@@ -262,7 +262,7 @@ A server or client without event triggers sees an ordinary weekly automation who
 - Each event records one run, a few seconds after it happens: a server records the events it sees together, about every 3 seconds. The run stores no event data; its trigger key names the event.
 - The task's waiting event runs start together, usually within seconds, and at most 50 in one prompt. The prompt lists the events after the task's prompt inside `<omnigent-trigger-events>`, one line each, oldest first, with the session title, status, failure or question summary, or ticket title and stage the owner can read when the runs start. They all end the same way; an event that moved out of the automation's projects is left out and its run skipped.
 - A task that continues one session waits while that session is busy (a turn running, or an approval or question waiting), up to 5 minutes from each event, and then sends its events as one message. After 5 minutes the message goes in even while the session is busy, and the session takes it when its turn allows.
-- A task records at most 60 event runs a minute, a guard against a loop; dropped events are recorded as one `skipped` run (`rate_limited`) per minute. A task keeps its newest 500 finished event runs; older ones are deleted as new events are recorded.
+- A task records at most 60 event runs a minute, a guard against a loop; dropped events are recorded as one `skipped` run (`rate_limited`) per minute. Finished event runs older than a task's newest 500 runs are deleted, a page at a time, as new events are recorded.
 
 Agents create such a task with `sys_scheduled_task_create` and its `trigger_config` argument.
 

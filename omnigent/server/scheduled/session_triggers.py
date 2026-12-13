@@ -570,6 +570,11 @@ _TASK_LIST_KEY = "session_triggered_tasks"
 # the worker discards a list loaded before it.
 # custom-lint: disable-next=workspace-scoped-cache -- keyed by the workspace id itself
 _invalidated_at: dict[int, float] = {}
+# The sessions each workspace's cached tasks continue, rebuilt with the list and dropped
+# when it is invalidated. The worker replaces a set whole and the event loop reads it
+# with one lookup, so neither takes a lock.
+# custom-lint: disable-next=workspace-scoped-cache -- keyed by the workspace id itself
+_continued_sessions: dict[int, frozenset[str]] = {}
 # Tracks (ancestor_session_id, elicitation_id) pairs that were mirrored from a child
 # so their resolved events are not emitted a second time on the ancestor.
 _mirrored_lock = threading.Lock()
@@ -599,6 +604,7 @@ def configure(
         previous.unsubscribe_tickets()
     _task_lists.clear()
     _invalidated_at.clear()
+    _continued_sessions.clear()
     with _mirrored_lock:
         _mirrored_elicitations.clear()
     if _worker is not None:
@@ -647,16 +653,13 @@ def notify_session_idle(session_id: str) -> None:
     """Wake the scheduler when an automation continues *session_id*, which just went idle.
 
     Its events may have been held while the session was busy. Called on the event loop,
-    it reads only this replica's cached task list, so it costs no query; without a
-    cached list it does nothing and the next poll delivers them.
+    it reads one set this replica keeps with its cached task list: no query, no lock,
+    and no walk over the tasks. Without a cached list it does nothing, and the next
+    poll delivers them.
     """
-    wake = _scheduler_wake
-    if wake is None or not enabled():
+    if _scheduler_wake is None or not enabled():
         return
-    cached = _task_lists.get(_TASK_LIST_KEY)
-    if cached is not None and any(
-        task.session_mode == "continue" and task.session_id == session_id for task in cached[1]
-    ):
+    if session_id in _continued_sessions.get(current_workspace_id(), frozenset()):
         _wake_scheduler()
 
 
@@ -684,7 +687,9 @@ def invalidate_tasks() -> None:
 
     Called on the event loop, so it only stamps the time; the worker drops the list.
     """
-    _invalidated_at[current_workspace_id()] = time.monotonic()
+    workspace_id = current_workspace_id()
+    _invalidated_at[workspace_id] = time.monotonic()
+    _continued_sessions.pop(workspace_id, None)
 
 
 def notify(
@@ -918,16 +923,24 @@ class _Worker:
                 self._flush()
                 return
             job: _Job = item
+            held_before = self._held_count
             try:
                 job.ctx.run(job.fn, *job.args)
             except Exception:
                 _logger.exception("Could not record omnigent-triggered runs")
             finally:
                 _done()
-            self._waiting.append(job.future)
+            if self._held_count == held_before:
+                # Nothing of it waits for the batch.
+                job.future.set_result(None)
+            else:
+                self._waiting.append(job.future)
+            # Checked after every job: a steady stream of events that match nothing keeps
+            # the queue from ever running empty.
             if (
                 self._deadline is None
                 or BATCH_SECONDS <= 0
+                or time.monotonic() >= self._deadline
                 or self._held_count >= _MAX_QUEUED_EVENTS
             ):
                 self._flush()
@@ -1038,6 +1051,11 @@ def _session_triggered_tasks(wiring: _Wiring) -> list[ScheduledTask]:
         if after is None:
             break
     _task_lists[_TASK_LIST_KEY] = (now, tasks)
+    _continued_sessions[current_workspace_id()] = frozenset(
+        task.session_id
+        for task in tasks
+        if task.session_mode == "continue" and task.session_id is not None
+    )
     return tasks
 
 

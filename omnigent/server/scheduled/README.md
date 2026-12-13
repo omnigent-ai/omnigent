@@ -541,25 +541,37 @@ once, the per-minute cap across the batch, and one multi-row insert that skips a
 key already recorded (`ON CONFLICT DO NOTHING`; a no-op `ON DUPLICATE KEY UPDATE`
 on MySQL), in chunks under the bind-parameter limit. Batch runs get time-ordered
 ids, so events matched within the same second keep their order. A write that
-records a run also deletes up to 100 of the task's finished event runs beyond its
-newest 500 (`EVENT_RUN_HISTORY_KEEP`): a bounded read of their ids, then a delete
-by id. A deleted run frees its key, so an event replayed after that many newer
-ones could be recorded again.
+records a run also prunes the task's history, through the
+`(workspace, task, scheduled_at, id)` index: one read finds the run 500 places from
+the newest (`EVENT_RUN_HISTORY_KEEP`), then one page of at most 100 older runs is
+read, from where the store's previous page for the task ended, and its finished
+event runs are deleted by id. Other runs, such as Run now requests, stay and count
+toward the newest 500. A deleted run frees its key, so an event replayed after that
+many newer ones could be recorded again.
 
 The host owner claims the runs on a later poll like a Run now request (within
 `poll_seconds`, 15 s by default). A batch that recorded runs wakes this replica's
-scheduler to poll at once (`PersistentTaskScheduler.wake`). Claiming one of a
-task's event runs takes the task's other pending first tries of events for the
-same host with it, up to `EVENT_GROUP_LIMIT` (50) oldest first, under one lease
-(`claim_pending_event_runs`). Those runs are `starting` with the claimed run's
-`lease_expires_at`; the lease passes their ids as `followers` to every renewal
-and transition, which gives them the same lease, session and outcome. A prompt
+scheduler to poll at once (`PersistentTaskScheduler.wake`). While
+`session_triggers` is on, claiming one of a task's event runs takes the task's
+other pending first tries of events for the same host with it, up to
+`EVENT_GROUP_LIMIT` (50) oldest first, under one lease
+(`claim_pending_event_runs`). It reads the task's 50 oldest pending first tries
+through the `(workspace, task, status, trigger_kind, scheduled_at, id)` index and
+keeps those for that host. A task whose events each get a fresh sandbox has no
+shared host, so its runs are claimed alone, without that read. Those runs are
+`starting` with the claimed run's `lease_expires_at`; the lease passes their ids as
+`followers` to every renewal and transition, which gives them the same lease,
+session and outcome, and leaving some out happens under the lease lock. A prompt
 that starts a session keeps only the claimed run `running`, since a session has
 at most one, and finishes the others `succeeded`. After a retryable failure the
-claimed run gets its retry as usual and the others are pending again; a first try
-waits while a retry of another of the task's events waits for the same host, and
-that retry takes it along. If a lease expires, recovery checks each run on its
-own, as every one carries the session and dispatch state.
+claimed run gets its retry as usual, and if one now waits the others are pending
+again; a first try waits while a retry of another of the task's events waits for
+the same host (one read of the task's 20 oldest waiting retries), and that retry
+takes it along. With no retry left, they fail with it. If a lease expires,
+recovery checks each run on its own, as every one carries the session and dispatch
+state; a run it finds `running` in a session that already has a `running` run
+finishes `succeeded`. While `session_triggers` is off, an event run is claimed
+alone, as before, and its fire skips it.
 
 When the runs fire, `render_events_prompt` rebuilds each event from its key, a
 retry's from the key it retries, and appends them to the task's prompt in one
@@ -654,7 +666,9 @@ and `comment.created`; and, when Factory runs, on project ticket activity:
   queue ahead of what the user types next. The scheduler reads the session once
   per task per poll. When a session goes idle or fails, a replica whose cached
   task list has a task continuing it wakes its scheduler
-  (`notify_session_idle`), which reads no database. After the hold, the prompt
+  (`notify_session_idle`). That reads one set of continued sessions, kept with the
+  cached list and dropped when it is invalidated: no database, no lock, and no walk
+  over the tasks. After the hold, the prompt
   goes in even while the session is busy, as before.
 
 ## Run states and interruptions

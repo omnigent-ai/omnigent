@@ -209,33 +209,41 @@ class StartupLease:
         """Finish *runs*, some of this startup's runs but not all of them, as ``skipped``.
 
         When the run the lease is for is among them, the first remaining one takes its
-        place, so the startup goes on for the rest.
+        place, so the startup goes on for the rest. All of it happens under the lease
+        lock, against the runs' snapshots as the latest renewal left them.
 
         :raises StartupLeaseLost: If the lease no longer matches.
         """
         dropped = {run.id for run in runs}
-        remaining = [run for run in self.followers if run.id not in dropped]
-        if self.run.id in dropped:
+
+        async def apply() -> None:
+            group = [self.run, *self.followers]
+            leaving = [run for run in group if run.id in dropped]
+            remaining = [run for run in group if run.id not in dropped]
             if not remaining:
                 raise ValueError("leave_out must leave at least one of the startup's runs")
-            leaving, self.run = self.run, remaining.pop(0)
-        else:
-            leaving = None
-        skipped = [run for run in self.followers if run.id in dropped]
-        if leaving is not None:
-            skipped.append(leaving)
-        self.followers = remaining
-        for run in skipped:
-            await self._write(
-                lambda run=run: self._store.transition_starting_run(
-                    run,
-                    now=self._now,
-                    status="skipped",
-                    error=error,
-                    error_code=error_code,
-                ),
-                snapshot=False,
-            )
+
+            def skip_all() -> list[ScheduledTaskRun | None]:
+                return [
+                    self._store.transition_starting_run(
+                        run, now=self._now, status="skipped", error=error, error_code=error_code
+                    )
+                    for run in leaving
+                ]
+
+            with workspace_scope(self.run.workspace_id):
+                results = await asyncio.to_thread(skip_all)
+            for run, result in zip(leaving, results, strict=True):
+                if run.id == self.run.id and (result is None or result.status != "skipped"):
+                    # The lease moved on; recovery checks the runs.
+                    raise StartupLeaseLost(
+                        f"Cannot leave run {run.id} out of its startup: its lease has "
+                        "changed or expired."
+                    )
+                # A run claimed with it that recovery already took is no longer this one's.
+            self.run, self.followers = remaining[0], remaining[1:]
+
+        await self._locked(apply)
 
     async def attach_session(self, conversation_id: str) -> None:
         """Persist the session before dispatch so crash recovery can inspect it."""
@@ -399,51 +407,49 @@ class StartupLease:
         *,
         renewing: bool = False,
         committed: Callable[[ScheduledTaskRun], None] | None = None,
-        snapshot: bool = True,
     ) -> None:
-        """Apply one lease write under the lock.
+        async def apply() -> None:
+            previous = self.run
+            with workspace_scope(self.run.workspace_id):
+                run = await asyncio.to_thread(operation)
+            if run is None or (
+                renewing
+                and (
+                    run.status != "starting"
+                    or run.lease_expires_at is None
+                    or run.lease_expires_at <= self._now()
+                )
+            ):
+                raise StartupLeaseLost(
+                    f"Cannot update startup for run {self.run.id}: the run or its lease "
+                    "has changed or expired. Stop further startup actions and let recovery "
+                    "check the run."
+                )
+            self.run = run
+            if run.status != "starting":
+                self.followers = []
+            elif self.followers:
+                # They share its lease and session.
+                self.followers = [
+                    replace(
+                        follower,
+                        lease_expires_at=run.lease_expires_at,
+                        conversation_id=run.conversation_id,
+                    )
+                    for follower in self.followers
+                ]
+            # Runs even if the caller was cancelled, so committed outcomes are logged.
+            if committed is not None:
+                _log_safely(lambda: committed(previous))
 
-        :param snapshot: Whether the result is this lease's run; ``False`` for a write
-            that finishes one of the runs claimed with it.
-        """
+        await self._locked(apply)
+
+    async def _locked(self, body: Callable[[], Awaitable[None]]) -> None:
+        """Run *body* under the lease lock, to the end even if the caller is cancelled."""
 
         async def apply() -> None:
             try:
-                previous = self.run
-                with workspace_scope(self.run.workspace_id):
-                    run = await asyncio.to_thread(operation)
-                if not snapshot:
-                    # A run claimed with this one that recovery already took is its own.
-                    return
-                if run is None or (
-                    renewing
-                    and (
-                        run.status != "starting"
-                        or run.lease_expires_at is None
-                        or run.lease_expires_at <= self._now()
-                    )
-                ):
-                    raise StartupLeaseLost(
-                        f"Cannot update startup for run {self.run.id}: the run or its lease "
-                        "has changed or expired. Stop further startup actions and let recovery "
-                        "check the run."
-                    )
-                self.run = run
-                if run.status != "starting":
-                    self.followers = []
-                elif self.followers:
-                    # They share its lease and session.
-                    self.followers = [
-                        replace(
-                            follower,
-                            lease_expires_at=run.lease_expires_at,
-                            conversation_id=run.conversation_id,
-                        )
-                        for follower in self.followers
-                    ]
-                # Runs even if the caller was cancelled, so committed outcomes are logged.
-                if committed is not None:
-                    _log_safely(lambda: committed(previous))
+                await body()
             finally:
                 self._lock.release()
 
@@ -784,10 +790,12 @@ class PersistentTaskScheduler:
                 # it retries, a deferred one after its backoff. So it starts once due, not early.
                 if retry_attempt(run.trigger_key) > 0 and run.scheduled_at > self._now() + 1:
                     continue
-                if is_event_trigger_key(run.trigger_key):
+                if is_event_trigger_key(run.trigger_key) and session_triggers.enabled():
                     if not await self._event_run_held(run, busy):
                         await self._start_events(run)
                     continue
+                # With triggers off, an event run left pending is claimed alone, as
+                # before, and its fire skips it (session_triggers_off).
                 waits, queued_task = False, None
                 if is_queued_trigger_key(run.trigger_key):
                     waits, queued_task = await self._queued_run_waits(run)
@@ -836,9 +844,6 @@ class PersistentTaskScheduler:
         queue ahead of what its user types next.
         """
         if self._session_busy is None or run.scheduled_at <= self._now() - EVENT_HOLD_MAX_SECONDS:
-            return False
-        if not session_triggers.enabled():
-            # Off, the claim skips it at once; reading the session would only add load.
             return False
         key = (run.workspace_id, run.scheduled_task_id)
         if key not in busy:

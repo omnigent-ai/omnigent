@@ -3519,9 +3519,10 @@ async def test_events_wait_while_the_continued_session_is_busy_then_go_out_toget
 
 
 async def test_events_left_pending_while_triggers_are_off_go_to_their_skip_unread(
-    store, monkeypatch: pytest.MonkeyPatch
+    store, db_uri, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from omnigent.server.scheduled import session_triggers
+    from tests._helpers.statements import recorded_statements
 
     monkeypatch.setattr(session_triggers, "enabled", lambda: False)
     clock = FakeClock(1_800_000_000)
@@ -3531,13 +3532,19 @@ async def test_events_left_pending_while_triggers_are_off_go_to_their_skip_unrea
     scheduler = PersistentTaskScheduler(
         store, fire, AsyncMock(), session_busy=session_busy, now=clock.now
     )
-    _record_events(store, task, ["s1"], int(clock.now()))
+    _record_events(store, task, ["s1", "s2"], int(clock.now()))
 
-    await scheduler.poll_once()
-    await _drain(scheduler)
-    # Claimed at once for the fire to skip, without reading the session.
+    with recorded_statements(db_uri) as statements:
+        await scheduler.poll_once()
+        await _drain(scheduler)
+    # Each is claimed alone, at once, for its fire to skip, without reading the session.
     session_busy.assert_not_awaited()
-    fire.assert_awaited_once()
+    leases = [call.args[1] for call in fire.await_args_list]
+    assert [lease.followers for lease in leases] == [[], []]
+    assert sorted(run.status for run in store.list_runs(task.id)[0]) == ["starting"] * 2
+    # Nothing looked for runs to claim together: no read of the task's waiting retries
+    # or of its other pending runs.
+    assert not [sql for sql in statements if "trigger_kind" in sql.split("WHERE", 1)[-1]]
 
 
 async def test_a_wake_polls_before_the_interval(store) -> None:
@@ -3558,3 +3565,63 @@ async def test_a_wake_polls_before_the_interval(store) -> None:
         await poll_until_async(lambda: fire.await_count == 1, timeout_s=10)
     finally:
         await scheduler.stop()
+    [run] = store.list_runs(task.id)[0]
+    assert run.status == "starting"
+
+
+def _claimed_group(store, clock, occurrences):
+    task = _continuing_event_task(store)
+    _record_events(store, task, occurrences, int(clock.now()))
+    first = sorted(store.list_pending_runs(), key=lambda run: (run.scheduled_at, run.id))[0]
+    claimed = store.claim_pending_event_runs(
+        first, now=int(clock.now()), lease_seconds=120, limit=50
+    )
+    assert claimed is not None
+    return claimed
+
+
+async def test_leaving_the_leading_run_out_waits_for_a_renewal_under_way(store) -> None:
+    clock = FakeClock(1_800_000_000)
+    task, leader, followers = _claimed_group(store, clock, ["s1", "s2", "s3"])
+    lease = StartupLease(store, leader, now=clock.now, lease_seconds=120, followers=followers)
+    renew = store.renew_starting_run
+    entered, release = threading.Event(), threading.Event()
+
+    def slow_renew(*args, **kwargs):
+        entered.set()
+        release.wait(10)
+        return renew(*args, **kwargs)
+
+    store.renew_starting_run = slow_renew
+    clock.advance(30)
+    renewal = asyncio.create_task(lease.check())
+    await asyncio.to_thread(entered.wait, 10)
+    left_out = asyncio.create_task(
+        lease.leave_out([leader], error="moved", error_code="event_out_of_scope")
+    )
+    await asyncio.sleep(0.05)
+    assert not left_out.done()
+    release.set()
+    await asyncio.gather(renewal, left_out)
+
+    # The run that took over is the one the lease now renews, with the renewed lease.
+    assert lease.run.id == followers[0].id
+    assert [run.id for run in lease.followers] == [followers[1].id]
+    runs = {run.id: run for run in store.list_runs(task.id)[0]}
+    assert (runs[leader.id].status, runs[leader.id].error_code) == (
+        "skipped",
+        "event_out_of_scope",
+    )
+    assert lease.run.lease_expires_at == runs[followers[0].id].lease_expires_at
+    await lease.check()
+
+
+async def test_a_lost_lease_stops_leaving_the_leading_run_out(store) -> None:
+    clock = FakeClock(1_800_000_000)
+    _, leader, followers = _claimed_group(store, clock, ["s1", "s2"])
+    lease = StartupLease(store, leader, now=clock.now, lease_seconds=120, followers=followers)
+    # Recovery took the run after its lease expired.
+    clock.advance(200)
+    store.transition_starting_run(leader, now=clock.now, status="failed", expired=True)
+    with pytest.raises(StartupLeaseLost):
+        await lease.leave_out([leader], error="moved", error_code="event_out_of_scope")

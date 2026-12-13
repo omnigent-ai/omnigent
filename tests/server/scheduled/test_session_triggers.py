@@ -1059,7 +1059,7 @@ def test_a_shutdown_records_the_events_the_worker_holds(
 def test_a_continued_session_going_idle_wakes_the_scheduler(stores: _Stores) -> None:
     watched = stores.session()
     other = stores.session()
-    stores.task(session_mode="continue", session_id=watched.id)
+    task = stores.task(session_mode="continue", session_id=watched.id)
     wakes: list[None] = []
     session_triggers.install_scheduler_wake(lambda: wakes.append(None))
     try:
@@ -1068,6 +1068,7 @@ def test_a_continued_session_going_idle_wakes_the_scheduler(stores: _Stores) -> 
         assert wakes == []
         # Recording the event's run wakes it too, so the run goes out without a wait.
         _notify("turn.completed", other.id, occurrence="r1")
+        assert [e["session_id"] for e in stores.events(task)] == [other.id]
         assert wakes == [None]
         wakes.clear()
         # Now the task list is cached: only the session the task continues wakes it.
@@ -1075,5 +1076,47 @@ def test_a_continued_session_going_idle_wakes_the_scheduler(stores: _Stores) -> 
         assert wakes == []
         session_triggers.notify_session_idle(watched.id)
         assert wakes == [None]
+        # A task edit drops what this replica knew, until the list is read again.
+        session_triggers.invalidate_tasks()
+        session_triggers.notify_session_idle(watched.id)
+        assert wakes == [None]
     finally:
         session_triggers.install_scheduler_wake(None)
+
+
+def test_the_batch_is_written_on_time_while_other_events_keep_coming(
+    monkeypatch: pytest.MonkeyPatch, stores: _Stores
+) -> None:
+    monkeypatch.setattr(session_triggers, "BATCH_SECONDS", 0.2)
+    task = stores.task()
+    conv = stores.session()
+    matched = session_triggers.notify("turn.completed", conv.id, occurrence="r1")
+    assert matched is not None
+    # Events that match nothing keep the worker's queue from running empty for a while.
+    unmatched = [
+        session_triggers._submit(time.sleep, 0.05)  # type: ignore[arg-type]
+        for _ in range(40)
+    ]
+    matched.result(timeout=10)
+    # The batch went out at its deadline, with most of them still queued.
+    assert len(stores.events(task)) == 1
+    assert sum(1 for future in unmatched if future is not None and not future.done()) > 10
+    # A job that held nothing is done at once, not with the batch.
+    for future in unmatched:
+        assert future is not None
+        future.result(timeout=10)
+
+
+def test_an_event_that_matches_nothing_is_done_before_the_batch(
+    monkeypatch: pytest.MonkeyPatch, stores: _Stores
+) -> None:
+    monkeypatch.setattr(session_triggers, "BATCH_SECONDS", 600)
+    stores.task()
+    conv = stores.session()
+    held = session_triggers.notify("turn.completed", conv.id, occurrence="r1")
+    other = session_triggers.notify("session.renamed", conv.id)
+    assert held is not None and other is not None
+    other.result(timeout=10)
+    assert not held.done()
+    session_triggers.flush(timeout=10)
+    assert held.done()
