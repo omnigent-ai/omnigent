@@ -1051,24 +1051,21 @@ scheduled_task_scheduler:
   `sys_session_create` live. Pinned, busy, recently active, human-forked
   and other automations' sessions are kept; a session with sub-agents or
   side chats is never auto-archived — running or finished — so retention
-  never stops work beneath a session, and its checks re-run under the
-  archive's locks so a dependent landing after the read restores the session.
-  Each archive is one conditional write, and sessions whose host another
-  replica holds are skipped. The teardown is bounded and non-cascading: it
-  stops only the session's own runner, relay and opted-in sandbox, and a
-  host runner it does not clearly own is left to its owner's own lifecycle
-  rather than reaped here. Bounded
+  never stops work beneath a session. Each archive is one conditional write,
+  and right after it commits a fresh read re-validates pins and dependents —
+  each its own transaction, so it sees a pin or dependent any writer
+  committed, on any replica or with the flag off — and restores the session
+  if one is there. Pin writers need no coordination with retention at all.
+  Sessions whose host another replica holds are skipped. The teardown is
+  bounded and non-cascading: it stops only the session's own runner,
+  relay and opted-in sandbox — never the host runner, which is left to its
+  existing lifecycle (a host disconnect, the owner's Stop, or a person
+  archiving the session) — and it re-checks pins and dependents with a
+  fresh read first, skipping entirely if one appeared. Bounded
   coverage: workers that could not join a run session's family (a different
   project or host, or sibling sessions off), sessions those workers
   themselves created, and runs older than the 20-read window are not archived
   by this path.
-
-  Known limit of the pin coordination: pin writers take the conversation-row
-  lock only on replicas where the flag is on and the window is set. A pin
-  written by an older replica, or by one with the flag off, can land between
-  an archive's locked read and its commit; the pinned session is then archived
-  anyway, and Unarchive restores it. Turn the flag on only after every replica
-  runs this version with the same window, and leave it on.
 
 ## Turning automations off for some callers
 

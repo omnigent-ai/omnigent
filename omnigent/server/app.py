@@ -3105,14 +3105,7 @@ def create_app(
                 host_reconnect_grace_s=dispatch_config.host_reconnect_grace_seconds,
                 automation_idle_archive_s=dispatch_config.automation_idle_archive_seconds,
             )
-            # Evaluated at each use, so pin writes take their extra coordination
-            # only while retention may actually run: the live flag is on and the
-            # window is set. With either off, the pin path's statements are
-            # unchanged from a server without this feature.
-            conversation_store.idle_archive_gate = lambda: (
-                app_inst.state.feature_flags.enabled(Feature.AUTOMATION_IDLE_ARCHIVE)
-                and dispatch_config.automation_idle_archive_seconds > 0
-            )
+
             if not automations_v2_enabled:
                 # Legacy Run now uses this fire path, including for paused tasks.
                 # The database scheduler handles Run now itself.

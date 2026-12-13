@@ -11446,105 +11446,6 @@ def _assert_conditional_idle_archive(store) -> None:
     assert not store.archive_if_idle(busy.id, cutoff)
 
 
-def _holds_conversation_row(store, session_id: str):
-    """A live transaction holding the conversation row lock an archive takes."""
-    import sqlalchemy as sa
-
-    from omnigent.db.db_models import SqlConversation, current_workspace_id
-
-    connection = store._conv_engine.connect()
-    transaction = connection.begin()
-    connection.execute(
-        sa.select(SqlConversation.id)
-        .where(
-            SqlConversation.workspace_id == current_workspace_id(),
-            SqlConversation.id == session_id,
-        )
-        .with_for_update()
-    )
-    return connection, transaction
-
-
-def test_idle_archive_and_pin_writers_serialize_on_the_conversation_row(
-    conversation_store, db_uri
-) -> None:
-    """A pin cannot commit between the idle archive's protection read and write.
-
-    On the row-locking databases the CI shards run, the archive and pin
-    writers both take the conversation row lock while the retention gate is
-    on, so each waits for the other instead of racing. SQLite serializes
-    whole writers, and CockroachDB restarts the loser rather than blocking,
-    so both skip.
-    """
-    import threading
-
-    from omnigent.db.utils import now_epoch
-    from omnigent.stores.conversation_store import pinned_label_key
-
-    store = conversation_store
-    if store._conv_engine.dialect.name not in ("postgresql", "mysql"):
-        pytest.skip("row-lock serialization needs a blocking row-locking database")
-    store.idle_archive_gate = lambda: True
-    cutoff = now_epoch() - 60
-    session = store.create_conversation()
-    with store._conv_engine.begin() as connection:
-        from sqlalchemy import update
-
-        from omnigent.db.db_models import SqlConversation
-
-        connection.execute(
-            update(SqlConversation)
-            .where(SqlConversation.id == session.id)
-            .values(updated_at=cutoff - 1)
-        )
-
-    def run_blocked(work):
-        """Start *work* off-thread; under the held lock it must still be running."""
-        outcome = {}
-
-        def runner():
-            try:
-                work()
-            except BaseException as exc:  # reported to the main thread
-                outcome["error"] = exc
-
-        thread = threading.Thread(target=runner)
-        thread.start()
-        thread.join(1.0)
-        assert thread.is_alive(), "the writer did not block on the held row lock"
-        return thread, outcome
-
-    def settle(thread: threading.Thread, outcome: dict) -> None:
-        """After the lock releases, the writer finishes without an error."""
-        thread.join(30)
-        assert not thread.is_alive()
-        assert "error" not in outcome, outcome.get("error")
-
-    # The archive write takes the conversation row lock: it waits for the
-    # holder, then finishes once the holder commits.
-    connection, transaction = _holds_conversation_row(store, session.id)
-    try:
-        thread, outcome = run_blocked(lambda: store.archive_if_idle(session.id, cutoff))
-    finally:
-        transaction.commit()
-        connection.close()
-    settle(thread, outcome)
-    assert store.get_conversation(session.id).archived
-
-    # A pin write takes the same lock while retention runs, on the same row.
-    second = store.create_conversation()
-    connection, transaction = _holds_conversation_row(store, second.id)
-    try:
-        thread, outcome = run_blocked(
-            lambda: store.set_labels(second.id, {pinned_label_key("alice"): "1"})
-        )
-    finally:
-        transaction.commit()
-        connection.close()
-    settle(thread, outcome)
-    assert store.get_conversation(second.id).labels[pinned_label_key("alice")] == "1"
-
-
 def test_conditional_idle_archive_refuses_activity_pins_and_in_flight_work(
     conversation_store, split_db_conversation_store
 ) -> None:
@@ -11851,3 +11752,21 @@ def test_family_membership_is_independent_of_labels(conversation_store) -> None:
         source.id,
         sibling.id,
     }
+
+
+def test_has_pin_label_reads_a_session_s_pins(conversation_store) -> None:
+    """The bounded pin read sees per-user and family pins, and caps out safely."""
+    from omnigent.stores.conversation_store import pinned_label_key
+
+    store = conversation_store
+    session = store.create_conversation()
+    assert store.has_pin_label(session.id) is False
+    store.set_labels(session.id, {pinned_label_key("alice"): "1"})
+    assert store.has_pin_label(session.id) is True
+    store.update_conversation(session.id, archived=False)
+    # Cap-out reads as pinned: a protection could sit past the read.
+    from omnigent.stores.conversation_store.sqlalchemy_store import _PIN_LABEL_READ_CAP
+
+    keys = {f"omnigent.padded.{i:03d}": "1" for i in range(_PIN_LABEL_READ_CAP + 1)}
+    store.set_labels(session.id, keys)
+    assert store.has_pin_label(session.id) is True

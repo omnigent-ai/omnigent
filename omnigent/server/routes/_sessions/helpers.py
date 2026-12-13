@@ -8972,16 +8972,22 @@ async def _forward_session_change_to_runner_impl(
     return _RunnerForwardResult(status_code=resp.status_code, body=resp.text)
 
 
-async def _stop_session_via_runner(*args: Any, **kwargs: Any) -> bool:
+async def _stop_session_via_runner(
+    session_id: str, runner_router: Any, *, conversation: Conversation | None = None
+) -> bool:
     """Call-time proxy so a facade patch of this symbol is honored here."""
     from omnigent.server.routes import sessions as _facade
 
-    return await _facade._stop_session_via_runner(*args, **kwargs)
+    return await _facade._stop_session_via_runner(
+        session_id, runner_router, conversation=conversation
+    )
 
 
 async def _stop_session_via_runner_impl(
     session_id: str,
     runner_router: Any,
+    *,
+    conversation: Conversation | None = None,
 ) -> bool:
     """
     Forward a ``stop_session`` request to the bound runner, surfacing
@@ -9020,7 +9026,10 @@ async def _stop_session_via_runner_impl(
     """
     from omnigent.runtime import get_runner_client
 
-    runner_client = await _get_runner_client(session_id, runner_router, for_control=True)
+    # The caller's loaded row, when it has one, so resolution reads it once.
+    runner_client = await _get_runner_client(
+        session_id, runner_router, conversation=conversation, for_control=True
+    )
     if runner_client is None:
         runner_client = cast("httpx.AsyncClient | None", get_runner_client())
     if runner_client is None:

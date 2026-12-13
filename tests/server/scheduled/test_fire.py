@@ -6872,3 +6872,119 @@ async def test_a_child_landing_after_the_write_undoes_the_archive(tmp_path, monk
     assert checks["count"] == 2
     assert not store.get_conversation(worker.id).archived
     assert stopped == []
+
+
+@pytest.mark.asyncio
+async def test_a_pin_from_a_non_cooperating_writer_undoes_the_archive(
+    tmp_path, monkeypatch
+) -> None:
+    """A pin any writer commits around the archive restores the session.
+
+    Pin writers no longer coordinate with retention — the guarantee comes from
+    the fresh post-commit read — so a plain label write (an older replica, or
+    one with the flag off) that lands right after the archive commits is caught
+    and undone before teardown is ever scheduled.
+    """
+    from omnigent.stores.conversation_store import (
+        SCHEDULED_TASK_LAUNCH_LABEL_KEY,
+        pinned_label_key,
+    )
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+
+    window = 60
+    store = SqlAlchemyConversationStore(f"sqlite:///{tmp_path / 'chat.db'}")
+    monitor = store.create_conversation(title="Slack trigger")
+    worker = store.create_conversation(title="launched")
+    store.add_new_sibling(monitor.id, worker.id, user_id="alice")
+    store.set_labels(worker.id, {SCHEDULED_TASK_LAUNCH_LABEL_KEY: "task"})
+    _age_session(store, worker.id, int(time.time()) - window - 60)
+
+    stopped = []
+    monkeypatch.setattr(
+        "omnigent.server.routes._sessions.orchestration._spawn_retention_archive_stop",
+        lambda session_id, *args, **kwargs: stopped.append(session_id),
+    )
+    # The writer every deployment has: an ordinary label write with no
+    # retention coordination, landing between the archive commit and the
+    # post-commit read.
+    real_archive = store.archive_if_idle
+
+    def archive_then_pin(conversation_id, idle_before):
+        archived = real_archive(conversation_id, idle_before)
+        if archived:
+            store.set_labels(conversation_id, {pinned_label_key("alice"): "1"})
+        return archived
+
+    monkeypatch.setattr(store, "archive_if_idle", archive_then_pin)
+
+    deps = _idle_archive_deps(store, window=window)
+    await fire_mod.archive_idle_launched_sessions(
+        deps,
+        SimpleNamespace(id="task", session_mode="continue", idle_archive_enabled=True),
+        store.get_conversation(monitor.id),
+    )
+
+    assert store.get_conversation(worker.id).archived is False
+    assert store.get_conversation(worker.id).labels[pinned_label_key("alice")] == "1"
+    assert stopped == []
+
+
+@pytest.mark.asyncio
+async def test_retention_teardown_stops_only_the_sessions_own_runner(
+    tmp_path, monkeypatch
+) -> None:
+    """The retention teardown never stops a host runner, and skips on dependents.
+
+    With a pin or dependent present it stops nothing; without one it stops the
+    session's runner session (with the row it already loaded) and cancels its
+    relay — and never the host runner, even one the session owns.
+    """
+    from omnigent.stores.conversation_store import (
+        SCHEDULED_TASK_LAUNCH_LABEL_KEY,
+        pinned_label_key,
+    )
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+
+    store = SqlAlchemyConversationStore(f"sqlite:///{tmp_path / 'chat.db'}")
+    worker = store.create_conversation(
+        title="host-launched", host_id="b" * 32, runner_id="r1", workspace="/repo"
+    )
+    store.set_labels(worker.id, {SCHEDULED_TASK_LAUNCH_LABEL_KEY: "task"})
+    store.update_conversation(worker.id, archived=True)
+
+    calls = {"stopped": [], "host": [], "sandbox": [], "deleted": [], "convs": []}
+    monkeypatch.setattr(
+        "omnigent.server.routes.sessions._stop_session_via_runner",
+        lambda session_id, runner_router, *, conversation=None: (
+            calls["stopped"].append((session_id, conversation)) or True
+        ),
+    )
+    monkeypatch.setattr(
+        "omnigent.server.routes.sessions._stop_session_host_runner",
+        lambda *a, **k: calls["host"].append(a) or True,
+    )
+    monkeypatch.setattr(
+        "omnigent.server.routes.sessions._get_runner_client",
+        lambda *a, **k: None,
+    )
+    from omnigent.server import managed_hosts
+
+    monkeypatch.setattr(
+        managed_hosts,
+        "stop_archived_session_sandbox",
+        lambda *a, **k: calls["sandbox"].append(a) or True,
+    )
+    import omnigent.server.routes._sessions.orchestration as orchestration
+
+    # A pinned session: the teardown stops nothing at all.
+    store.set_labels(worker.id, {pinned_label_key("alice"): "1"})
+    await orchestration._retention_archive_stop(worker.id, store, None)
+    assert calls == {"stopped": [], "host": [], "sandbox": [], "deleted": [], "convs": []}
+
+    # Unpinned: the session's own runner stops with the loaded row, and the
+    # host runner and sandbox stay untouched.
+    store.delete_label(worker.id, pinned_label_key("alice"))
+    await orchestration._retention_archive_stop(worker.id, store, None)
+    assert calls["stopped"] == [(worker.id, store.get_conversation(worker.id))]
+    assert calls["host"] == []
+    assert calls["sandbox"] == []

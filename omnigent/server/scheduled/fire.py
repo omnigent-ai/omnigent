@@ -1504,6 +1504,21 @@ IDLE_ARCHIVE_RUNS_READ = 20
 IDLE_ARCHIVE_LABEL_KEYS = (SCHEDULED_TASK_LAUNCH_LABEL_KEY, PINNED_LABEL_KEY)
 
 
+async def _idle_archive_dependent_or_pinned(store: Any, session_id: str) -> bool:
+    """Whether a fresh, current read finds a pin or dependent on the session.
+
+    Each check is one bounded, indexed read in its own transaction, so the
+    result observes every commit that landed before the archive's — the
+    guarantee a non-cooperating writer (an older replica, a live-disabled
+    flag, or a REPEATABLE READ snapshot the archive could not see) cannot
+    escape.
+    """
+    return await asyncio.to_thread(store.has_pin_label, session_id) or (
+        await asyncio.to_thread(store.has_child_conversation, session_id)
+        or await asyncio.to_thread(store.has_side_chat_dependent, session_id)
+    )
+
+
 def _idle_archive_protected(member: Conversation) -> bool:
     """Whether a pin or in-flight work keeps an idle session in the list."""
     if any(is_pin_label_key(key) for key in member.labels):
@@ -1535,8 +1550,10 @@ async def archive_idle_launched_sessions(
     kept, and so is any member with children — running or finished — or with a
     side chat, which shares its runner: retention never stops work beneath a
     session, and its teardown stops only the session's own runner. Each
-    archive is one conditional write, so a member that resumed, gained a
-    child, sourced a side chat or was pinned after the read stays open.
+    archive is one conditional write, and after it commits a fresh read
+    re-validates pins and dependents — restoring the session if any writer,
+    cooperating or not, landed one — so a member that resumed, gained a
+    child, sourced a side chat or was pinned around the archive stays open.
     Failures are logged and never fail the run.
     Off entirely — no statements — unless the live automation_idle_archive
     flag is on, the idle window is set, and the automation opted in with
@@ -1629,19 +1646,16 @@ async def archive_idle_launched_sessions(
 
                     if not await asyncio.to_thread(store.archive_if_idle, member_id, cutoff):
                         return
-                    # Undo, never a partial archive: a child or side chat that
-                    # lands in the vanishing window after the write is back on
-                    # the session, and its runner was never stopped — the next
-                    # firing re-evaluates it.
-                    if await asyncio.to_thread(store.has_child_conversation, member_id) or (
-                        await asyncio.to_thread(store.has_side_chat_dependent, member_id)
-                    ):
+                    # Fresh post-commit validation, then undo — never a partial
+                    # archive: the session is back on the list, its runner was
+                    # never stopped, and the next firing re-evaluates it.
+                    if await _idle_archive_dependent_or_pinned(store, member_id):
                         await asyncio.to_thread(
                             store.update_conversation, member_id, archived=False
                         )
                         _logger.warning(
-                            "scheduled fire: session %s gained a dependent after its archive; "
-                            "restoring it",
+                            "scheduled fire: session %s gained a pin or dependent around its "
+                            "archive; restoring it",
                             member_id,
                         )
                         return
@@ -1649,7 +1663,6 @@ async def archive_idle_launched_sessions(
                         member_id,
                         store,
                         deps.runner_router,
-                        deps.host_registry,
                         host_store=deps.host_store,
                         sandbox_config=deps.sandbox_config,
                     )

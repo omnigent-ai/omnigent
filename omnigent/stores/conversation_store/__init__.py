@@ -662,13 +662,6 @@ class ConversationStore(ABC):
     updates, and deletion.
     """
 
-    # The live gate for idle-archive coordination, set once the retention flag
-    # is wired: it is evaluated at each use, so pin writes take their extra
-    # conversation-row lock only while retention may actually run — flipped
-    # live with the feature flag — and a deployment with it off keeps its
-    # previous pin-path statements. ``None`` never coordinates.
-    idle_archive_gate: Callable[[], bool] | None = None
-
     def sessions_with_pending_inputs(self, session_ids: list[str]) -> list[str]:
         """Find saved inputs among at most 200 sessions in the current workspace."""
         del session_ids
@@ -1569,6 +1562,15 @@ class ConversationStore(ABC):
         Side chats share their source's runner, so a source with one is not a
         retention candidate. One bounded existence read over the side-chat
         index; never hydrates the side chats.
+        """
+        raise NotImplementedError
+
+    def has_pin_label(self, conversation_id: str) -> bool:
+        """
+        Whether any user's pin label is set on the session.
+
+        One bounded read of the session's label keys, checked in application
+        code because pin keys are dynamic per-user suffixes.
         """
         raise NotImplementedError
 

@@ -536,7 +536,6 @@ from omnigent.server.routes._sessions.helpers import (
     _spec_harness as _spec_harness,
     _start_managed_launch_task as _start_managed_launch_task,
     _stop_session_host_runner as _stop_session_host_runner,
-    _owns_host_runner as _owns_host_runner,
     _stored_file_to_resource as _stored_file_to_resource,
     _stream_live_events as _stream_live_events,
     _structured_ask_user_question as _structured_ask_user_question,
