@@ -308,7 +308,8 @@ class ClaudeNativeExecutor(Executor):
         The person left the box in shell mode, the prompt-history search or a
         background agent's view in the embedded terminal, often while still
         typing there, and the reclaim could not take it back. Nothing was
-        typed, so the message can go once the box takes chat input again
+        sent (a draft typed just before an agent's view opened is cleared), so
+        the message can go once the box takes chat input again
         (:func:`claude_pane_ready`). Nothing is typed while the message is held.
 
         :param surface: What kept the box, e.g. ``"shell mode"``.

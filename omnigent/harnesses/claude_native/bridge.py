@@ -5578,10 +5578,6 @@ def _paste_and_submit(
         raise ClaudeUserPromptPending(
             "Claude is waiting for an explicit answer; message not sent."
         )
-    if _subagent_view_shown(pane):
-        # The view opened after the readiness gate; Enter would send the draft to that agent.
-        _clear_composer(socket_path, tmux_target, bridge_dir=bridge_dir)
-        raise _subagent_view_refusal()
     delivery_diagnostics.set_stage("submitting")
     transcript_path = read_transcript_path(bridge_dir)
     native_session_id = read_claude_session_id(bridge_dir)
@@ -5590,6 +5586,7 @@ def _paste_and_submit(
         if transcript_path is not None and native_session_id is not None
         else None
     )
+    _refuse_if_subagent_view_opened(socket_path, tmux_target, bridge_dir=bridge_dir)
     _run_tmux(socket_path, "send-keys", "-t", tmux_target, "Enter")
     delivery_diagnostics.record_details(submit_sent=True)
     if not draft_seen:
@@ -5734,6 +5731,8 @@ def _verify_submit_accepted(
         ``False`` when it is still there after the full window.
     :raises ClaudeSubmitBlockedUnconfirmed: A fresh matching refusal appeared;
         ownership of the web input remains unconfirmed.
+    :raises ClaudeInputBoxOccupied: A background agent's view opened with the draft
+        still unsent; the draft was cleared.
     :raises RuntimeError: Pane capture remains unavailable after submitting;
         delivery cannot be confirmed safely.
     """
@@ -5800,8 +5799,13 @@ def _verify_submit_accepted(
                 _SUBMIT_SLOW_ACCEPT_WARN_S,
                 _SUBMIT_VERIFY_TIMEOUT_S,
             )
-        # A background agent's view keeps the draft, but its Enter sends it to that agent.
-        if now - last_enter >= retry_interval and not _subagent_view_shown(pane):
+        if _subagent_view_shown(pane):
+            # The view opened before the Enter landed; the draft it kept would go to that agent.
+            delivery_diagnostics.record_details(verification="subagent_view")
+            if bridge_dir is not None:
+                _clear_composer(socket_path, tmux_target, bridge_dir=bridge_dir)
+            raise _subagent_view_refusal()
+        if now - last_enter >= retry_interval:
             _raise_if_user_prompt_pending(bridge_dir, pane)
             _run_tmux(socket_path, "send-keys", "-t", tmux_target, "Enter")
             retries += 1
@@ -6193,6 +6197,7 @@ def inject_slash_command(
         raise ClaudeUserPromptPending(
             "Claude is waiting for an explicit answer; settings command not sent."
         )
+    _refuse_if_subagent_view_opened(socket_path, tmux_target, bridge_dir=bridge_dir)
     _run_tmux(socket_path, "send-keys", "-t", tmux_target, "Enter")
     if draft_seen:
         # Retry only while the command remains drafted and no user decision
@@ -7840,6 +7845,19 @@ def _subagent_view_refusal() -> ClaudeInputBoxOccupied:
         f"sent. Open the terminal, {_occupied_input_remedy(_SUBAGENT_VIEW_SURFACE)}, then retry.",
         surface=_SUBAGENT_VIEW_SURFACE,
     )
+
+
+def _refuse_if_subagent_view_opened(
+    socket_path: str, tmux_target: str, *, bridge_dir: Path
+) -> None:
+    """
+    Clear the draft and refuse it if a background agent's view opened since the readiness gate.
+
+    :raises ClaudeInputBoxOccupied: A fresh capture shows the view; its Enter sends to that agent.
+    """
+    if _subagent_view_shown(_capture_pane(socket_path, tmux_target)):
+        _clear_composer(socket_path, tmux_target, bridge_dir=bridge_dir)
+        raise _subagent_view_refusal()
 
 
 def _shell_mode_draft(pane: str) -> bool:

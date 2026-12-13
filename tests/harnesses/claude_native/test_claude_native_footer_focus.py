@@ -11,7 +11,6 @@ import pytest
 from omnigent.harnesses.claude_native import bridge as claude_native_bridge
 from omnigent.harnesses.claude_native.bridge import (
     ClaudeInputBoxOccupied,
-    ClaudeMessageNotAccepted,
     claude_pane_ready,
     inject_user_message,
     write_tmux_target,
@@ -34,8 +33,9 @@ class _FakeClaudeFooter:
 
     Viewing a background agent (2.1.283) empties main's circle, titles the
     box's rule, shows ``Message @<agent>…`` in the empty box and sends Enter's
-    draft to that agent. *person_opens_agent_view_at* opens agent 1's view at
-    the next ``"paste"`` or swallowed ``"Enter"``.
+    draft to that agent. The view and main share one draft. *person_opens_agent_view_at*
+    opens agent 1's view at the next ``"paste"``, swallowed ``"Enter"``, or right
+    after a ``"capture"`` that shows a draft.
     """
 
     focus: str = "input"
@@ -66,7 +66,7 @@ class _FakeClaudeFooter:
             opening_rule = f"{_RULE} Sleep and monitor {self.viewing} ─"
             if not self.draft:
                 composer = f"❯\xa0Message @{_AGENTS[self.viewing]}…"
-        return "\n".join(
+        frame = "\n".join(
             [
                 "● I started 2 general-purpose agents in the background.",
                 opening_rule,
@@ -77,6 +77,9 @@ class _FakeClaudeFooter:
                 *rows,
             ]
         )
+        if self.person_opens_agent_view_at == "capture" and self.draft.strip():
+            self.person_opens_agent_view_at, self.viewing = None, 1
+        return frame
 
     def press(self, key: str) -> None:
         """
@@ -283,11 +286,14 @@ def test_an_agent_view_cut_off_above_its_panel_gets_nothing(
     assert tui.keys == []
 
 
-def test_an_agent_view_opened_during_the_paste_gets_nothing(
-    bridge_dir: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    "opens_at", ["paste", "capture"], ids=["during-the-paste", "after-the-draft-shows"]
+)
+def test_an_agent_view_opened_before_enter_gets_nothing(
+    opens_at: str, bridge_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A view the person opens after the readiness gate has the pasted draft cleared, not sent."""
-    tui = _FakeClaudeFooter(person_opens_agent_view_at="paste")
+    tui = _FakeClaudeFooter(person_opens_agent_view_at=opens_at)
     _drive(monkeypatch, tui)
 
     with pytest.raises(ClaudeInputBoxOccupied):
@@ -298,17 +304,33 @@ def test_an_agent_view_opened_during_the_paste_gets_nothing(
     assert tui.sent_to_agent == []
 
 
-def test_no_submit_retry_reaches_an_agent_view_opened_after_enter(
+def test_an_agent_view_that_swallows_the_enter_gets_nothing(
     bridge_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A swallowed Enter is not retried once the box sends to a background agent."""
+    """The draft left in the view is cleared and refused at once, not retried or left behind."""
     monkeypatch.setattr(claude_native_bridge, "_SUBMIT_VERIFY_TIMEOUT_S", 0.3)
     monkeypatch.setattr(claude_native_bridge, "_SUBMIT_RETRY_INTERVAL_S", 0.02)
     tui = _FakeClaudeFooter(person_opens_agent_view_at="Enter")
     _drive(monkeypatch, tui)
 
-    with pytest.raises(ClaudeMessageNotAccepted):
+    with pytest.raises(ClaudeInputBoxOccupied, match="select main"):
         inject_user_message(bridge_dir, content="hello")
 
     assert tui.keys.count("Enter") == 1
+    assert tui.draft == ""
+    assert tui.sent_to_agent == []
+
+
+def test_a_slash_command_typed_as_an_agent_view_opens_gets_nothing(
+    bridge_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A settings command is cleared from a view opened after it was typed, not submitted."""
+    tui = _FakeClaudeFooter(person_opens_agent_view_at="capture")
+    _drive(monkeypatch, tui)
+
+    with pytest.raises(ClaudeInputBoxOccupied, match="select main"):
+        claude_native_bridge.inject_slash_command(bridge_dir, command="/effort high")
+
+    assert "Enter" not in tui.keys
+    assert tui.draft == ""
     assert tui.sent_to_agent == []
