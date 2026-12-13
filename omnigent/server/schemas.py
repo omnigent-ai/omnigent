@@ -2414,10 +2414,11 @@ class SessionResponse(BaseModel):
     :param host_online: Whether the session's host tunnel is live
         (status online and fresh within the host liveness TTL).
         ``None`` when the session has no ``host_id`` (CLI/local).
-        Used only to choose what the open view shows when
+        Used to choose what the open view shows when
         ``runner_online`` is ``False`` — host alive ⇒ "send a
         message to wake the runner"; host dead ⇒ "reconnect /
-        fork". Never participates in the reachability decision.
+        fork". The web client also uses it to time releasing sends held
+        for an offline host. Never participates in the reachability decision.
     :param host_resumable: Whether this session is bound to a dormant
         managed host the server can wake in place (its provider sets
         :attr:`SandboxLauncher.can_resume`). The open view reads it only

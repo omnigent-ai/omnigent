@@ -118,6 +118,7 @@ import { provesNotDelivered } from "@/lib/sendRefusal";
 import { awaitReconnectDelay } from "@/lib/reconnectBackoff";
 import { rateLimitWaitMs } from "@/lib/throttleWindow";
 import { describeSendFailure } from "@/lib/sendFailure";
+import { HOST_HOLD_RECHECK_MS, hostHoldRelease } from "@/lib/hostHeldSends";
 import {
   RATE_LIMITED_WAIT_MAX_MS,
   rateLimitedRetryAt,
@@ -2192,6 +2193,15 @@ const workspaceInvalidationTimers = new Map<string, ReturnType<typeof setTimeout
 const BACKGROUND_FLUSH_COOLDOWN_MS = 5_000;
 const backgroundFlushInFlight = new Set<string>();
 const backgroundFlushCooldownUntil = new Map<string, number>();
+// Per background conversation with host-held sends: whether its host was seen offline, and
+// when to retry a held send anyway. The timer runs that retry, since a quiet sidebar may
+// trigger no flush.
+const backgroundHostSeenOffline = new Set<string>();
+const backgroundHostRecheckAt = new Map<string, number>();
+const backgroundHostRecheckTimers = new Map<
+  string,
+  { at: number; timer: ReturnType<typeof setTimeout> }
+>();
 
 // Remembers each File's successful upload so a retry reuses the server-assigned
 // file_id instead of re-uploading the blob (which would orphan the prior one).
@@ -2452,6 +2462,10 @@ export function initChatStore(client: QueryClient): void {
   workspaceInvalidationTimers.clear();
   backgroundFlushInFlight.clear();
   backgroundFlushCooldownUntil.clear();
+  backgroundHostSeenOffline.clear();
+  backgroundHostRecheckAt.clear();
+  for (const { timer } of backgroundHostRecheckTimers.values()) clearTimeout(timer);
+  backgroundHostRecheckTimers.clear();
   // Drop every live conversation: their streams must not outlive the app (or,
   // in tests, leak into the next case).
   conversationRegistry.clear();
@@ -3046,6 +3060,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
 
   flushBackgroundQueues: () => {
     const s = get();
+    forgetStaleBackgroundHostHolds(s.queuedMessages, s.conversationId);
     if (queryClient === null || s.queuedMessages.length === 0) return;
 
     // Conversations (other than the active one) that have a queued message.
@@ -3063,6 +3078,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     // scrolled past the loaded pages has no row here → treated as not-idle and
     // left for the foreground flush when the user navigates back to it.
     const statusById = new Map<string, string | undefined>();
+    const hostOnlineById = new Map<string, boolean | null | undefined>();
     for (const [, data] of queryClient.getQueriesData<ConversationsInfiniteData>({
       queryKey: ["conversations"],
     })) {
@@ -3070,6 +3086,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         for (const row of page.data) {
           if (candidateIds.has(row.id) && !statusById.has(row.id)) {
             statusById.set(row.id, row.status);
+            hostOnlineById.set(row.id, row.host_online);
           }
         }
       }
@@ -3080,6 +3097,9 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     const now = Date.now();
     for (const conversationId of candidateIds) {
       if (sideChatSettingsPending(conversationId)) continue;
+      if (!releaseBackgroundHostHold(conversationId, hostOnlineById.get(conversationId), now)) {
+        continue;
+      }
       if (statusById.get(conversationId) !== "idle") continue;
       // The sidebar can still say idle while a compact control starts.
       const local = setterForState(conversationId);
@@ -3169,12 +3189,19 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
             type: "message",
             data: { role: "user", content, stable_id: head.stableId },
           },
-          { retryRateLimited: false },
+          { holdWhenHostOffline: true, retryRateLimited: false },
         );
       })()
         .catch((err: unknown) => {
           if (err instanceof QueueHeldError) {
             queueBehindHold(head);
+            return;
+          }
+          // Host still offline: hold again and retry after HOST_HOLD_RECHECK_MS, not on the
+          // flush cooldown.
+          if (err instanceof ApiError && err.code === HOST_OFFLINE_CODE) {
+            scheduleBackgroundHostRecheck(conversationId, Date.now() + HOST_HOLD_RECHECK_MS);
+            holdSendForHost(conversationId, describeSendFailure(err).message, head);
             return;
           }
           if (err instanceof RateLimitBudgetSpentError) {
@@ -5249,8 +5276,95 @@ function holdSendForHost(
   setterFor(conversationId)((s) => {
     const last = s.blocks[s.blocks.length - 1];
     if (last?.type === "error" && last.code === HOST_OFFLINE_CODE) return {};
-    return { blocks: [...s.blocks, makeClientErrorBlock(notice, HOST_OFFLINE_CODE)] };
+    // A held send is waiting, not failed.
+    return {
+      blocks: [
+        ...s.blocks,
+        { ...makeClientErrorBlock(notice, HOST_OFFLINE_CODE), level: "info", title: notice },
+      ],
+    };
   });
+}
+
+/**
+ * Release a background conversation's host-held sends once the sidebar row shows the host
+ * back (same rules as `useReleaseHostHeldSends` for the open session). Returns false while
+ * the queue must keep waiting.
+ */
+function releaseBackgroundHostHold(
+  conversationId: string,
+  hostOnline: boolean | null | undefined,
+  now: number,
+): boolean {
+  const { queuedMessages, releaseHostHeldMessages } = useChatStore.getState();
+  if (!waitsForHost(queuedMessages, conversationId)) {
+    forgetBackgroundHostHold(conversationId);
+    return true;
+  }
+  if (hostOnline === false) backgroundHostSeenOffline.add(conversationId);
+  const release = hostHoldRelease(hostOnline, backgroundHostSeenOffline.has(conversationId));
+  if (release === "hold") return false;
+  if (release === "recheck") {
+    const recheckAt = backgroundHostRecheckAt.get(conversationId) ?? now + HOST_HOLD_RECHECK_MS;
+    if (recheckAt > now) {
+      scheduleBackgroundHostRecheck(conversationId, recheckAt);
+      return false;
+    }
+  }
+  forgetBackgroundHostHold(conversationId);
+  releaseHostHeldMessages(conversationId);
+  return true;
+}
+
+/**
+ * Drop hold state for conversations that no longer have background held sends: opened, held
+ * sends removed, or now drained by their entry. A later hold there must start fresh.
+ */
+function forgetStaleBackgroundHostHolds(
+  queuedMessages: QueuedMessage[],
+  activeConversationId: string | null,
+): void {
+  const tracked = new Set([
+    ...backgroundHostSeenOffline,
+    ...backgroundHostRecheckAt.keys(),
+    ...backgroundHostRecheckTimers.keys(),
+  ]);
+  for (const id of tracked) {
+    if (
+      id === activeConversationId ||
+      entryDrainedQueues.has(id) ||
+      !waitsForHost(queuedMessages, id)
+    ) {
+      forgetBackgroundHostHold(id);
+    }
+  }
+}
+
+/**
+ * Re-run the whole background flush at `recheckAt`. One timer per conversation; any
+ * conversation it finds ready may send.
+ */
+function scheduleBackgroundHostRecheck(conversationId: string, recheckAt: number): void {
+  backgroundHostRecheckAt.set(conversationId, recheckAt);
+  const armed = backgroundHostRecheckTimers.get(conversationId);
+  if (armed?.at === recheckAt) return;
+  if (armed !== undefined) clearTimeout(armed.timer);
+  const timer = setTimeout(
+    () => {
+      backgroundHostRecheckTimers.delete(conversationId);
+      useChatStore.getState().flushBackgroundQueues();
+    },
+    Math.max(0, recheckAt - Date.now()),
+  );
+  backgroundHostRecheckTimers.set(conversationId, { at: recheckAt, timer });
+}
+
+function forgetBackgroundHostHold(conversationId: string): void {
+  backgroundHostSeenOffline.delete(conversationId);
+  backgroundHostRecheckAt.delete(conversationId);
+  const armed = backgroundHostRecheckTimers.get(conversationId);
+  if (armed !== undefined) clearTimeout(armed.timer);
+  backgroundHostRecheckTimers.delete(conversationId);
 }
 
 /** Queue a refused message ahead of the conversation's others, behind those refused before it. */
@@ -5880,7 +5994,25 @@ useChatStore.subscribe((state, previous) => {
   }
 });
 // Without a live entry there's no status to watch; the queue waits until the side chat reopens.
-conversationRegistry.subscribeDisposed((id) => entryDrainedQueues.delete(id));
+conversationRegistry.subscribeDisposed((id) => {
+  entryDrainedQueues.delete(id);
+  // Eviction can drop the entry of a background conversation whose held sends still wait
+  // in the root queue; their recheck must outlive it.
+  if (!waitsForHost(useChatStore.getState().queuedMessages, id)) forgetBackgroundHostHold(id);
+});
+// The open session's held sends belong to `useReleaseHostHeldSends`; a background hold
+// starting later must not inherit this one's offline sighting or retry time.
+useChatStore.subscribe((state, previous) => {
+  if (state.conversationId === previous.conversationId) return;
+  if (state.conversationId !== null) forgetBackgroundHostHold(state.conversationId);
+  // A session left with held sends needs the background flush to arm its recheck; nothing
+  // else may flush until the next queue or sidebar change. Deferred so the flush's own
+  // writes don't interleave with the other subscribers of this change.
+  const left = previous.conversationId;
+  if (left !== null && waitsForHost(state.queuedMessages, left)) {
+    queueMicrotask(() => useChatStore.getState().flushBackgroundQueues());
+  }
+});
 
 type NativeModelFamily = "claude" | "codex";
 

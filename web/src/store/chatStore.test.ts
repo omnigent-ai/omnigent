@@ -6,6 +6,7 @@ import * as capabilities from "@/lib/capabilities";
 import type * as IdentityModule from "@/lib/identity";
 import { sideChatSettingsMutationKey } from "@/lib/sideChat";
 import { RATE_LIMITED_WAIT_MAX_MS } from "@/lib/rateLimitedRetry";
+import { HOST_HOLD_RECHECK_MS } from "@/lib/hostHeldSends";
 
 import { withUncommittedUserBubbles } from "@/components/chat/chatBubbleParts";
 import { childSessionsQueryKey, type ChildSessionInfo } from "@/hooks/useChildSessions";
@@ -15388,26 +15389,368 @@ describe("chatStore — background cross-session flush", () => {
     expect(useChatStore.getState().queuedMessages.map((m) => m.text)).toEqual(["bg-second"]);
   });
 
-  it("does not flush a non-active conversation while one of its messages waits for the host", async () => {
-    seedConversationsCache([conv("conv_active", "running"), conv("conv_bg", "idle")]);
+  /** A sidebar row whose host reads `hostOnline` (`undefined` leaves it unknown). */
+  const hostRow = (id: string, hostOnline: boolean | null | undefined): Conversation => ({
+    ...conv(id, "idle"),
+    ...(hostOnline === undefined ? {} : { host_online: hostOnline }),
+  });
+  /** The background /events POSTs: their stable id and hold header. */
+  const backgroundPosts = (): { stableId: string; hold: string | null }[] =>
+    fetchMock.mock.calls
+      .filter(
+        ([u, init]) =>
+          typeof u === "string" &&
+          /\/v1\/sessions\/conv_bg\/events$/.test(u) &&
+          (init as RequestInit | undefined)?.method === "POST",
+      )
+      .map(([, init]) => ({
+        stableId: JSON.parse((init as RequestInit).body as string).data.stable_id,
+        hold: new Headers((init as RequestInit).headers).get("x-omnigent-hold-when-host-offline"),
+      }));
+
+  it("does not flush a non-active conversation while its host reads offline or unknown", async () => {
+    for (const hostOnline of [false, undefined, null]) {
+      seedConversationsCache([conv("conv_active", "running"), hostRow("conv_bg", hostOnline)]);
+      useChatStore.setState({
+        conversationId: "conv_active",
+        queuedMessages: [
+          { queueId: "q_1", text: "before", conversationId: "conv_bg" },
+          { queueId: "q_2", text: "held", conversationId: "conv_bg", waitingForHost: true },
+          { queueId: "q_3", text: "after", conversationId: "conv_bg" },
+        ],
+      });
+
+      useChatStore.getState().flushBackgroundQueues();
+      // eslint-disable-next-line no-await-in-loop -- each host reading is checked on its own.
+      await tick();
+
+      expect(eventPosts()).toEqual([]);
+      expect(useChatStore.getState().queuedMessages.map((m) => m.text)).toEqual([
+        "before",
+        "held",
+        "after",
+      ]);
+    }
+  });
+
+  it("sends a non-active conversation's held messages in order once its host is back", async () => {
+    seedConversationsCache([conv("conv_active", "running"), hostRow("conv_bg", false)]);
     useChatStore.setState({
       conversationId: "conv_active",
       queuedMessages: [
-        { queueId: "q_1", text: "before", conversationId: "conv_bg" },
-        { queueId: "q_2", text: "held", conversationId: "conv_bg", waitingForHost: true },
-        { queueId: "q_3", text: "after", conversationId: "conv_bg" },
+        {
+          queueId: "q_1",
+          text: "one",
+          stableId: "s1",
+          conversationId: "conv_bg",
+          waitingForHost: true,
+        },
+        {
+          queueId: "q_2",
+          text: "two",
+          stableId: "s2",
+          conversationId: "conv_bg",
+          waitingForHost: true,
+        },
+        { queueId: "q_3", text: "three", stableId: "s3", conversationId: "conv_bg" },
+      ],
+    });
+    useChatStore.getState().flushBackgroundQueues();
+    await tick();
+    expect(backgroundPosts()).toEqual([]);
+
+    seedConversationsCache([conv("conv_active", "running"), hostRow("conv_bg", true)]);
+    for (let i = 0; i < 4; i += 1) {
+      useChatStore.getState().flushBackgroundQueues();
+      useChatStore.getState().flushBackgroundQueues();
+      // eslint-disable-next-line no-await-in-loop -- each POST settles before the next flush.
+      await tick();
+    }
+
+    expect(backgroundPosts()).toEqual([
+      { stableId: "s1", hold: "on" },
+      { stableId: "s2", hold: "on" },
+      { stableId: "s3", hold: "on" },
+    ]);
+    expect(useChatStore.getState().queuedMessages).toEqual([]);
+  });
+
+  it("sends a held background message after the recheck when its host read online all along", async () => {
+    const now = vi.spyOn(Date, "now");
+    onTestFinished(() => now.mockRestore());
+    const start = Date.now();
+    now.mockReturnValue(start);
+    seedConversationsCache([conv("conv_active", "running"), hostRow("conv_bg", true)]);
+    useChatStore.setState({
+      conversationId: "conv_active",
+      queuedMessages: [
+        {
+          queueId: "q_1",
+          text: "held",
+          stableId: "s1",
+          conversationId: "conv_bg",
+          waitingForHost: true,
+        },
       ],
     });
 
     useChatStore.getState().flushBackgroundQueues();
     await tick();
+    now.mockReturnValue(start + HOST_HOLD_RECHECK_MS - 1);
+    useChatStore.getState().flushBackgroundQueues();
+    await tick();
+    expect(backgroundPosts()).toEqual([]);
 
-    expect(eventPosts()).toEqual([]);
-    expect(useChatStore.getState().queuedMessages.map((m) => m.text)).toEqual([
-      "before",
-      "held",
-      "after",
+    now.mockReturnValue(start + HOST_HOLD_RECHECK_MS);
+    useChatStore.getState().flushBackgroundQueues();
+    await tick();
+    expect(backgroundPosts()).toEqual([{ stableId: "s1", hold: "on" }]);
+  });
+
+  it("holds a background send its still-offline host refuses again, under the same stable id", async () => {
+    const now = vi.spyOn(Date, "now");
+    onTestFinished(() => now.mockRestore());
+    const start = Date.now();
+    now.mockReturnValue(start);
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      if (/\/v1\/sessions\/conv_bg\/events$/.test(String(input)) && init?.method === "POST") {
+        return mockResponse(
+          { error: { code: "host_offline", message: "The host for this session is offline." } },
+          { ok: false, status: 503 },
+        );
+      }
+      return defaultFetchHandler(input, init);
+    });
+    conversationRegistry.acquire("conv_bg");
+    seedConversationsCache([conv("conv_active", "running"), hostRow("conv_bg", false)]);
+    useChatStore.setState({
+      conversationId: "conv_active",
+      queuedMessages: [
+        {
+          queueId: "q_1",
+          text: "one",
+          stableId: "s1",
+          conversationId: "conv_bg",
+          waitingForHost: true,
+        },
+        { queueId: "q_2", text: "two", stableId: "s2", conversationId: "conv_bg" },
+      ],
+    });
+    useChatStore.getState().flushBackgroundQueues();
+    // The sidebar reads the host online, but its connection is still down.
+    seedConversationsCache([conv("conv_active", "running"), hostRow("conv_bg", true)]);
+    useChatStore.getState().flushBackgroundQueues();
+    await tick();
+    await tick();
+
+    expect(backgroundPosts()).toEqual([{ stableId: "s1", hold: "on" }]);
+    expect(
+      useChatStore.getState().queuedMessages.map((m) => [m.stableId, m.waitingForHost === true]),
+    ).toEqual([
+      ["s1", true],
+      ["s2", false],
     ]);
+    const notices = conversationRegistry
+      .peek("conv_bg")!
+      .getState()
+      .blocks.filter((b) => b.type === "error");
+    expect(notices).toMatchObject([{ code: "host_offline", level: "info" }]);
+
+    // Every later trigger before the recheck leaves it held: no requeue loop.
+    for (let i = 0; i < 5; i += 1) {
+      now.mockReturnValue(start + i * 10_000);
+      useChatStore.getState().flushBackgroundQueues();
+      // eslint-disable-next-line no-await-in-loop -- each trigger settles before the next.
+      await tick();
+    }
+    expect(backgroundPosts()).toHaveLength(1);
+  });
+
+  it("retries a refused background send on its own after the recheck, with no other flush", async () => {
+    vi.useFakeTimers();
+    let refusals = 1;
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      if (
+        refusals > 0 &&
+        /\/v1\/sessions\/conv_bg\/events$/.test(String(input)) &&
+        init?.method === "POST"
+      ) {
+        refusals -= 1;
+        return mockResponse(
+          { error: { code: "host_offline", message: "The host for this session is offline." } },
+          { ok: false, status: 503 },
+        );
+      }
+      return defaultFetchHandler(input, init);
+    });
+    seedConversationsCache([conv("conv_active", "running"), hostRow("conv_bg", false)]);
+    useChatStore.setState({
+      conversationId: "conv_active",
+      queuedMessages: [
+        {
+          queueId: "q_1",
+          text: "one",
+          stableId: "s1",
+          conversationId: "conv_bg",
+          waitingForHost: true,
+        },
+      ],
+    });
+    useChatStore.getState().flushBackgroundQueues();
+    seedConversationsCache([conv("conv_active", "running"), hostRow("conv_bg", true)]);
+    useChatStore.getState().flushBackgroundQueues();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(backgroundPosts()).toHaveLength(1);
+    expect(useChatStore.getState().queuedMessages[0]?.waitingForHost).toBe(true);
+
+    await vi.advanceTimersByTimeAsync(HOST_HOLD_RECHECK_MS);
+    expect(backgroundPosts()).toEqual([
+      { stableId: "s1", hold: "on" },
+      { stableId: "s1", hold: "on" },
+    ]);
+    expect(useChatStore.getState().queuedMessages).toEqual([]);
+
+    await vi.advanceTimersByTimeAsync(3 * HOST_HOLD_RECHECK_MS);
+    expect(backgroundPosts()).toHaveLength(2);
+  });
+
+  it("does not carry a background hold's offline sighting across opening the session", async () => {
+    const now = vi.spyOn(Date, "now");
+    onTestFinished(() => now.mockRestore());
+    now.mockReturnValue(Date.now());
+    seedConversationsCache([conv("conv_active", "running"), hostRow("conv_bg", false)]);
+    useChatStore.setState({
+      conversationId: "conv_active",
+      queuedMessages: [
+        {
+          queueId: "q_1",
+          text: "held",
+          stableId: "s1",
+          conversationId: "conv_bg",
+          waitingForHost: true,
+        },
+      ],
+    });
+    useChatStore.getState().flushBackgroundQueues();
+    useChatStore.setState({ conversationId: "conv_bg" });
+    useChatStore.setState({ conversationId: "conv_active" });
+
+    // Read online since the user left: a recheck, not a release on the earlier sighting.
+    seedConversationsCache([conv("conv_active", "running"), hostRow("conv_bg", true)]);
+    useChatStore.getState().flushBackgroundQueues();
+    await tick();
+    expect(backgroundPosts()).toEqual([]);
+  });
+
+  /** A held background send for conv_bg. */
+  const heldBg = (stableId: string) => ({
+    queueId: `q_${stableId}`,
+    text: stableId,
+    stableId,
+    conversationId: "conv_bg",
+    waitingForHost: true,
+  });
+
+  it("does not carry an offline sighting to a later hold once the held send was removed", async () => {
+    const now = vi.spyOn(Date, "now");
+    onTestFinished(() => now.mockRestore());
+    now.mockReturnValue(Date.now());
+    seedConversationsCache([conv("conv_active", "running"), hostRow("conv_bg", false)]);
+    useChatStore.setState({ conversationId: "conv_active", queuedMessages: [heldBg("s1")] });
+    useChatStore.getState().flushBackgroundQueues();
+    // The user deletes the held send while the session stays in the background.
+    useChatStore.setState({ queuedMessages: [] });
+    useChatStore.getState().flushBackgroundQueues();
+
+    seedConversationsCache([conv("conv_active", "running"), hostRow("conv_bg", true)]);
+    useChatStore.setState({ queuedMessages: [heldBg("s2")] });
+    useChatStore.getState().flushBackgroundQueues();
+    await tick();
+    expect(backgroundPosts()).toEqual([]);
+  });
+
+  it("waits a fresh recheck after a refusal that landed while the session was open", async () => {
+    vi.useFakeTimers();
+    let refuse: (() => void) | null = null;
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      if (/\/v1\/sessions\/conv_bg\/events$/.test(String(input)) && init?.method === "POST") {
+        if (refuse !== null) return defaultFetchHandler(input, init);
+        return new Promise<Response>((resolve) => {
+          refuse = () =>
+            resolve(
+              mockResponse(
+                {
+                  error: { code: "host_offline", message: "The host for this session is offline." },
+                },
+                { ok: false, status: 503 },
+              ),
+            );
+        });
+      }
+      return defaultFetchHandler(input, init);
+    });
+    seedConversationsCache([conv("conv_active", "running"), hostRow("conv_bg", false)]);
+    useChatStore.setState({ conversationId: "conv_active", queuedMessages: [heldBg("s1")] });
+    useChatStore.getState().flushBackgroundQueues();
+    seedConversationsCache([conv("conv_active", "running"), hostRow("conv_bg", true)]);
+    useChatStore.getState().flushBackgroundQueues();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(backgroundPosts()).toHaveLength(1);
+
+    // The user opens the session; the refusal lands there, and its recheck passes while open.
+    useChatStore.setState({ conversationId: "conv_bg" });
+    refuse!();
+    await vi.advanceTimersByTimeAsync(HOST_HOLD_RECHECK_MS);
+    useChatStore.setState({ conversationId: "conv_active" });
+
+    useChatStore.getState().flushBackgroundQueues();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(backgroundPosts()).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(HOST_HOLD_RECHECK_MS);
+    expect(backgroundPosts()).toHaveLength(2);
+  });
+
+  it("keeps a background recheck alive when the session's entry is evicted", async () => {
+    vi.useFakeTimers();
+    conversationRegistry.acquire("conv_bg");
+    seedConversationsCache([conv("conv_active", "running"), hostRow("conv_bg", true)]);
+    useChatStore.setState({ conversationId: "conv_active", queuedMessages: [heldBg("s1")] });
+    useChatStore.getState().flushBackgroundQueues();
+    conversationRegistry.release("conv_bg");
+
+    await vi.advanceTimersByTimeAsync(HOST_HOLD_RECHECK_MS);
+    expect(backgroundPosts()).toEqual([{ stableId: "s1", hold: "on" }]);
+  });
+
+  it("arms a background recheck when the user leaves a session with held sends", async () => {
+    vi.useFakeTimers();
+    seedConversationsCache([conv("conv_active", "running"), hostRow("conv_bg", true)]);
+    useChatStore.setState({ conversationId: "conv_bg", queuedMessages: [heldBg("s1")] });
+    // Leaving is the only trigger: no queue or sidebar change follows.
+    useChatStore.setState({ conversationId: "conv_active" });
+
+    await vi.advanceTimersByTimeAsync(HOST_HOLD_RECHECK_MS);
+    expect(backgroundPosts()).toEqual([{ stableId: "s1", hold: "on" }]);
+  });
+
+  it("starts a fresh recheck for a hold that was drained as a side chat meanwhile", async () => {
+    vi.useFakeTimers();
+    conversationRegistry.acquire("conv_bg");
+    seedConversationsCache([conv("conv_active", "running"), hostRow("conv_bg", true)]);
+    useChatStore.setState({ conversationId: "conv_active", queuedMessages: [heldBg("s1")] });
+    useChatStore.getState().flushBackgroundQueues();
+    await vi.advanceTimersByTimeAsync(HOST_HOLD_RECHECK_MS / 2);
+
+    // The session opens as a side chat, which drains its queue off its own entry, then closes.
+    useChatStore.getState().maybeFlushQueuedHead("conv_bg");
+    useChatStore.getState().flushBackgroundQueues();
+    conversationRegistry.release("conv_bg");
+    useChatStore.getState().flushBackgroundQueues();
+
+    await vi.advanceTimersByTimeAsync(HOST_HOLD_RECHECK_MS / 2);
+    expect(backgroundPosts()).toEqual([]);
+    await vi.advanceTimersByTimeAsync(HOST_HOLD_RECHECK_MS / 2);
+    expect(backgroundPosts()).toEqual([{ stableId: "s1", hold: "on" }]);
   });
 
   it("does not flush a non-active conversation whose first message is still held", async () => {
