@@ -17,13 +17,15 @@ _URL = "https://ghe.example.com/example/app/pull/7"
 def conversation_reads(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
     reads: list[list[str]] = []
 
-    def gh(argv: list[str], **_kwargs: object) -> tuple[int, str, str]:
+    def gh(argv: list[str], **kwargs: object) -> tuple[int, str, str]:
         reads.append(argv)
         node = {"id": f"IC_{len(reads)}", "body": f"Read {len(reads)}", "author": {"login": "o"}}
+        # Who GitHub answered as: the token given, else gh's active account at this moment.
+        viewer = kwargs.get("token") or _ACTIVE[0]
         pull_request = {
             "comments": {"nodes": [node]},
             "timelineItems": {
-                "nodes": [{"id": f"Read {len(reads)}"}],
+                "nodes": [{"id": f"Read {len(reads)}", "viewer": viewer}],
                 "pageInfo": {"hasPreviousPage": False},
             },
         }
@@ -172,3 +174,32 @@ def test_accounts_keep_their_own_conversations(
     _ACTIVE[0] = None
     assert _bodies(_refresh()) == ["Read 5"]
     assert _bodies(_refresh()) == ["Read 6"]
+
+
+def test_a_conversation_is_read_as_the_account_it_is_kept_for(
+    conversation_reads: list[list[str]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def _viewer(data: dict[str, Any]) -> str:
+        return data["timelineItems"]["nodes"][0]["viewer"]
+
+    # gh's active account switches from token-a to token-b just after it was looked up.
+    def looked_up_then_switched(_root: str, _host: str) -> str | None:
+        looked_up, _ACTIVE[0] = _ACTIVE[0], "token-b"
+        return looked_up
+
+    _ACTIVE[0] = "token-a"
+    monkeypatch.setattr(github_resource, "_gh_active_token", looked_up_then_switched)
+    assert _viewer(_refresh()) == "token-a"
+    # Back on token-a, its kept copy is token-a's own answer.
+    _ACTIVE[0] = "token-a"
+    monkeypatch.setattr(github_resource, "_gh_active_token", lambda _root, _host: _ACTIVE[0])
+    assert _viewer(_refresh()) == "token-a"
+    assert len(conversation_reads) == 1
+
+    # A sandbox has a single identity: it reads with no token, as its writes do, and keeps it.
+    github_resource._kept_conversations.clear()
+    monkeypatch.setattr(github_resource, "_in_sandbox", lambda: True)
+    monkeypatch.setattr(github_resource, "_gh_active_token", lambda _root, _host: pytest.fail())
+    _refresh()
+    _refresh()
+    assert len(conversation_reads) == 2

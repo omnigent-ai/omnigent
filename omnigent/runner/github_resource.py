@@ -1614,11 +1614,14 @@ def _refresh_conversation(
         and bool(updated_at)
         and pr_resource.github_read_budget_on()
     )
-    # Comments carry the viewer's rights and reactions, so each copy is one account's: gh's
-    # active one when no token is given, and none kept when gh can't say which that is.
-    account = token or (_gh_active_token(cwd, reference.host) if reuse else None)
-    kept_key = (reference.url, hashlib.sha256(account.encode()).hexdigest() if account else "")
-    reuse = reuse and account is not None
+    # Comments carry the viewer's rights and reactions, so each copy is one account's, read
+    # as that account: gh's active one is pinned by its token when none is given, and nothing
+    # is kept when gh can't name it. A sandbox has one identity and reads without a token.
+    sandbox = token is None and _in_sandbox()
+    if reuse and token is None and not sandbox:
+        token = _gh_active_token(cwd, reference.host)
+        reuse = token is not None
+    kept_key = (reference.url, hashlib.sha256(token.encode()).hexdigest() if token else "")
     conversation = _kept_conversation(kept_key, updated_at) if reuse else None
     if conversation is None:
         with _kept_conversations_lock:
