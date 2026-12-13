@@ -546,8 +546,11 @@ records a run also prunes the task's history, through the
 the newest (`EVENT_RUN_HISTORY_KEEP`), then one page of at most 100 older runs is
 read, from where the store's previous page for the task ended, and its finished
 event runs are deleted by id. Other runs, such as Run now requests, stay and count
-toward the newest 500. A deleted run frees its key, so an event replayed after that
-many newer ones could be recorded again.
+toward the newest 500. So does every run of an occurrence whose retry is still to
+start or finish, since that retry reads the first run's due time and its earlier
+tries: one read of at most 200 of the task's unfinished retries names them, and with
+more the page deletes nothing. A deleted run frees its key, so an event replayed
+after that many newer ones could be recorded again.
 
 The host owner claims the runs on a later poll like a Run now request (within
 `poll_seconds`, 15 s by default). A batch that recorded runs wakes this replica's
@@ -672,9 +675,10 @@ and `comment.created`; and, when Factory runs, on project ticket activity:
   queue ahead of what the user types next. The scheduler reads the session once
   per task per poll. When a session goes idle or fails, a replica whose cached
   task list has a task continuing it wakes its scheduler
-  (`notify_session_idle`). That reads one set of continued sessions, kept with the
-  cached list and dropped when it is invalidated: no database, no lock, and no walk
-  over the tasks. After the hold, the prompt
+  (`notify_session_idle`). That reads one set of continued sessions, built from
+  the first 256 tasks of the cached list and dropped when it is invalidated: no
+  database, no lock, and no walk over the tasks. A session continued by a task past
+  those waits for the next poll. After the hold, the prompt
   goes in even while the session is busy, as before.
 
 ## Run states and interruptions

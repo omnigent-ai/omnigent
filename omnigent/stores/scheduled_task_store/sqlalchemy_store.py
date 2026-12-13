@@ -162,6 +162,9 @@ _RATE_LIMIT_KEY_PREFIX = "rate_limited:"
 _EVENT_RETRY_READ_LIMIT = 20
 # Event tasks whose pruning position a store remembers; a forgotten one starts over.
 _PRUNE_CURSOR_TASKS = 4_096
+# How many of a task's unfinished retries pruning reads to keep their occurrences' runs;
+# past that many it deletes nothing.
+_PRUNE_RETRY_READ_LIMIT = 200
 
 
 def _joined_prompt(trigger_config: dict[str, Any] | None, prompt: str) -> str:
@@ -210,6 +213,7 @@ _NOT_SKIPPED_STATUSES = tuple(
 _SCHEDULE_KIND, _MANUAL_KIND, _RETRY_KIND = (
     encode_scheduled_task_run_trigger_kind(kind) for kind in ("schedule", "manual", "retry")
 )
+_UNFINISHED_RETRY_STATUSES = (_PENDING, _STARTING)
 _NOT_DISPATCHED, _DISPATCHED = (
     encode_scheduled_task_run_prompt_dispatch(state) for state in ("not_started", "started")
 )
@@ -523,8 +527,12 @@ def _prune_event_runs(
     run that many places from the newest, then one page of at most
     :data:`_EVENT_RUN_PRUNE_LIMIT` runs older than it, from *after* on, is read and its
     finished event runs are deleted by id. Other runs, such as Run now requests, are
-    kept and count toward the newest ones. A deleted run frees its key, so an event
-    replayed after that many newer ones could be recorded again.
+    kept and count toward the newest ones. So is every run of an occurrence whose retry
+    has yet to start or finish: that retry reads the first run's due time and the
+    earlier tries. One read of at most :data:`_PRUNE_RETRY_READ_LIMIT` of the task's
+    unfinished retries, by the ``(workspace, task, status, trigger_kind, ...)`` index,
+    names them; with more, the page deletes nothing. A deleted run frees its key, so
+    an event replayed after that many newer ones could be recorded again.
 
     :param after: Where the previous call's page ended, or ``None`` to start from the
         task's oldest run.
@@ -550,8 +558,8 @@ def _prune_event_runs(
     if after is not None:
         page = page.where(keyset_after(dialect, order, after))
     rows = session.execute(page.order_by(*order).limit(_EVENT_RUN_PRUNE_LIMIT)).all()
-    stale = [
-        row.id
+    candidates = [
+        row
         for row in rows
         if row.status in _FINISHED_RUN_STATUSES
         and row.trigger_key is not None
@@ -559,6 +567,30 @@ def _prune_event_runs(
             is_event_trigger_key(row.trigger_key)
             or row.trigger_key.startswith(_RATE_LIMIT_KEY_PREFIX)
         )
+    ]
+    # A retry still to start needs its occurrence's first run (its due time) and its
+    # earlier tries (how many were deferred), so an occurrence with one keeps them all.
+    unfinished = (
+        session.scalars(
+            select(SqlScheduledTaskRun.trigger_key)
+            .where(
+                *task_runs,
+                SqlScheduledTaskRun.status.in_(_UNFINISHED_RETRY_STATUSES),
+                SqlScheduledTaskRun.trigger_kind == _RETRY_KIND,
+            )
+            .limit(_PRUNE_RETRY_READ_LIMIT + 1)
+        ).all()
+        if candidates
+        else []
+    )
+    if len(unfinished) > _PRUNE_RETRY_READ_LIMIT:
+        # Too many to tell which occurrences they keep: delete nothing this time.
+        candidates = []
+    kept = {original_trigger_key(key) for key in unfinished if key is not None}
+    stale = [
+        row.id
+        for row in candidates
+        if original_trigger_key(row.trigger_key or "") not in kept
     ]
     if stale:
         session.execute(

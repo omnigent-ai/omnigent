@@ -16,6 +16,7 @@ import collections
 import contextlib
 import contextvars
 import hashlib
+import itertools
 import json
 import logging
 import queue
@@ -159,6 +160,9 @@ _MAX_QUEUED_EVENTS = 1_000
 # How long a replica reuses its list of a workspace's event-triggered tasks.
 # A task created on another replica starts receiving events within this time.
 _TASK_LIST_TTL_SECONDS = 15.0
+# Event-triggered tasks of a workspace whose continued sessions wake the scheduler when
+# they go idle; the rest are delivered at the next poll.
+_MAX_WAKE_TASKS = 256
 # Bounds the in-process mirror tracker for ancestor-mirrored elicitations.
 _MAX_MIRRORED_ELICITATIONS = 2_048
 # Bounds on enriched fire-time display fields appended to the continuation prompt.
@@ -1051,9 +1055,11 @@ def _session_triggered_tasks(wiring: _Wiring) -> list[ScheduledTask]:
         if after is None:
             break
     _task_lists[_TASK_LIST_KEY] = (now, tasks)
+    # From the first tasks only, so a refill does a bounded amount of work for it; a
+    # session past them waits for the next poll instead of waking it.
     _continued_sessions[current_workspace_id()] = frozenset(
         task.session_id
-        for task in tasks
+        for task in itertools.islice(tasks, _MAX_WAKE_TASKS)
         if task.session_mode == "continue" and task.session_id is not None
     )
     return tasks
@@ -1453,7 +1459,10 @@ def _enrich_session_entry(
     owner_user_id: str | None,
     status_lookup: Callable[[str, str | None], str | None] | None,
     conv_cache: dict[str, Conversation | None],
+    grant_cache: dict[tuple[str, str], bool] | None = None,
 ) -> dict[str, Any]:
+    """:param grant_cache: Whether the owner holds a grant on each access root, read
+    once per render and shared by its events, missing grants included."""
     session_id = entry.get("session_id")
     if not isinstance(session_id, str) or not session_id:
         return entry
@@ -1462,8 +1471,11 @@ def _enrich_session_entry(
         return entry
     if permission_store is not None:
         owner = owner_user_id or RESERVED_USER_LOCAL
-        root_id = _access_root_id(conv)
-        if permission_store.get(owner, root_id) is None:
+        key = (owner, _access_root_id(conv))
+        grants = {} if grant_cache is None else grant_cache
+        if key not in grants:
+            grants[key] = permission_store.get(*key) is not None
+        if not grants[key]:
             return entry
     root = None
     if conv.project_id is None and (root_id := _access_root_id(conv)) != conv.id:
@@ -1676,6 +1688,7 @@ def render_events_prompt(
     wiring = _wiring
     conv_cache: dict[str, Conversation | None] = {}
     ticket_cache: dict[tuple[str, str], dict[str, Any] | None] = {}
+    grant_cache: dict[tuple[str, str], bool] = {}
     lines: list[str] = []
     left_out: list[tuple[int, EventOutOfScope]] = []
     for position, trigger_key in enumerate(trigger_keys):
@@ -1707,6 +1720,7 @@ def render_events_prompt(
                     owner_user_id=owner_user_id,
                     status_lookup=status_lookup,
                     conv_cache=conv_cache,
+                    grant_cache=grant_cache,
                 )
             elif "ticket_id" in entry:
                 entry = _enrich_ticket_entry(

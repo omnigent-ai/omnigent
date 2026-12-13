@@ -1020,27 +1020,28 @@ def test_an_oversized_raw_collection_is_refused_before_its_items_are_validated()
 
 
 def test_events_matched_together_are_recorded_in_one_write_per_task(
-    monkeypatch: pytest.MonkeyPatch, stores: _Stores
+    monkeypatch: pytest.MonkeyPatch, stores: _Stores, db_uri: str
 ) -> None:
+    from tests._helpers.statements import recorded_statements
+
     monkeypatch.setattr(session_triggers, "BATCH_SECONDS", 0.5)
     first, second = stores.task(), stores.task()
     conv = stores.session()
-    writes: list[tuple[str, int]] = []
-    record = stores.tasks.record_event_runs
-
-    def counting(task: ScheduledTask, **kwargs: Any) -> Any:
-        writes.append((task.id, len(kwargs["events"])))
-        return record(task, **kwargs)
-
-    monkeypatch.setattr(stores.tasks, "record_event_runs", counting)
-    futures = [
-        session_triggers.notify("turn.completed", conv.id, occurrence=f"r{i}") for i in range(3)
+    with recorded_statements(db_uri) as statements:
+        futures = [
+            session_triggers.notify("turn.completed", conv.id, occurrence=f"r{i}")
+            for i in range(3)
+        ]
+        for future in futures:
+            assert future is not None
+            future.result(timeout=10)
+    # One insert per task, each of its three events, and a run for every event.
+    inserts = [
+        sql
+        for sql in statements
+        if sql.lstrip().upper().startswith("INSERT INTO SCHEDULED_TASK_RUNS")
     ]
-    for future in futures:
-        assert future is not None
-        future.result(timeout=10)
-    # One write per task, each with its three events, and a run for every event.
-    assert sorted(writes) == sorted([(first.id, 3), (second.id, 3)])
+    assert len(inserts) == 2, inserts
     assert len(stores.events(first)) == len(stores.events(second)) == 3
 
 
@@ -1129,3 +1130,62 @@ def test_an_event_that_matches_nothing_is_done_before_the_batch(
     assert not held.done()
     session_triggers.flush(timeout=10)
     assert held.done()
+
+
+def test_events_of_one_session_read_its_grant_once_per_render(
+    stores: _Stores, db_uri: str
+) -> None:
+    from omnigent.server.scheduled.session_triggers import render_events_prompt
+    from tests._helpers.statements import recorded_statements
+
+    conv = stores.session(title="Deploy")
+    child = stores.conversations.create_conversation(
+        agent_id=AGENT, parent_conversation_id=conv.id
+    )
+    keys = [
+        f"event:omnigent:{conv.id}:turn.completed:r1",
+        f"event:omnigent:{child.id}:turn.failed:r2",
+        f"event:omnigent:{conv.id}:turn.completed:r3",
+    ]
+    with recorded_statements(db_uri) as statements:
+        rendered, left_out = render_events_prompt("Review.", keys, owner_user_id=ALICE)
+    # The session and its sub-agent share one access root: its grant is read once.
+    grant_reads = [sql for sql in statements if "FROM session_permissions" in sql]
+    assert len(grant_reads) == 1, grant_reads
+    # Each event reads as it would alone.
+    alone = [
+        render_events_prompt("Review.", [key], owner_user_id=ALICE)[0].split("\n")[-2]
+        for key in keys
+    ]
+    assert rendered.split("\n")[-4:-1] == alone
+    # The grant was found, so the details the owner can read are there.
+    assert rendered.count('"title": "Deploy"') == 2
+    assert left_out == []
+
+
+def test_only_the_first_listed_tasks_sessions_wake_the_scheduler(
+    monkeypatch: pytest.MonkeyPatch, stores: _Stores
+) -> None:
+    monkeypatch.setattr(session_triggers, "_MAX_WAKE_TASKS", 1)
+    first, second = stores.session(), stores.session()
+    tasks = sorted(
+        (
+            stores.task(session_mode="continue", session_id=conv.id, events=["session.renamed"])
+            for conv in (first, second)
+        ),
+        key=lambda task: task.id,
+    )
+    wakes: list[None] = []
+    session_triggers.install_scheduler_wake(lambda: wakes.append(None))
+    try:
+        # Any event lists the tasks; this one matches neither.
+        _notify("turn.completed", stores.session().id, occurrence="r1")
+        listed_first = {first.id: first, second.id: second}[tasks[0].session_id or ""]
+        listed_second = second if listed_first is first else first
+        # Past the bound, a session doesn't wake the scheduler; the next poll delivers.
+        session_triggers.notify_session_idle(listed_second.id)
+        assert wakes == []
+        session_triggers.notify_session_idle(listed_first.id)
+        assert wakes == [None]
+    finally:
+        session_triggers.install_scheduler_wake(None)

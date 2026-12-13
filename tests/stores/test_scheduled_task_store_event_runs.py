@@ -453,6 +453,22 @@ def test_recording_deletes_finished_event_runs_past_the_newest_ones(
     # A deleted run frees its key: that event could be recorded again.
     assert _record_batch(store, task, ["old0"], now=1_500) == {"old0": "recorded"}
 
+    # An event whose retry is still to start keeps its first run, which the retry
+    # reads its due time from, however much newer history follows.
+    _record_batch(store, task, ["waits"], now=1_600)
+    waits = event_trigger_key("omnigent", "waits")
+    with store._session_immediate("finish_waits") as session:
+        session.execute(
+            update(SqlScheduledTaskRun)
+            .where(SqlScheduledTaskRun.trigger_key == waits)
+            .values(status=5, finished_at=1_600, error_code="rate_limited")
+        )
+        session.commit()
+    store.request_manual_run(task, now=1_601, trigger_key=f"retry:1:{waits}", host_id=None)
+    for index in range(8):
+        _record_batch(store, task, [f"later{index}"], now=1_700 + index)
+    assert {"waits", f"retry:1:{waits}"} <= kept()
+
 
 def _pending_by_occurrence(store: SqlAlchemyScheduledTaskStore) -> dict[str, Any]:
     return {
@@ -533,8 +549,11 @@ def test_runs_claimed_together_share_the_lease_and_the_outcome(
 
 
 def test_a_retryable_failure_returns_the_others_to_wait_for_the_retry(
-    store: SqlAlchemyScheduledTaskStore,
+    store: SqlAlchemyScheduledTaskStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from omnigent.server.scheduled.schedule import RATE_LIMITED_STARTUP_ERROR_CODE
+    from omnigent.stores.scheduled_task_store import sqlalchemy_store
+
     task = store.update(_event_task(store).id, max_retries=1)
     _record_batch(store, task, ["s1", "s2", "s3"])
     pending = _pending_by_occurrence(store)
@@ -566,6 +585,39 @@ def test_a_retryable_failure_returns_the_others_to_wait_for_the_retry(
     assert sorted(run.trigger_key for run in claimed[2]) == sorted(
         waiting[o].trigger_key for o in ("s2", "s3")
     )
+
+    # The retry is rate-limited: its next start is deferred, and they wait for it again.
+    store.transition_starting_run(
+        claimed[1],
+        now=lambda: 1_020,
+        status="failed",
+        error_code=RATE_LIMITED_STARTUP_ERROR_CODE,
+        retryable=True,
+        followers=[run.id for run in claimed[2]],
+    )
+    deferred = _pending_by_occurrence(store)[f"retry:2:{leader.trigger_key}"]
+    assert deferred.scheduled_at > 1_020
+    # Many newer events arrive meanwhile, and history is pruned past the newest one.
+    monkeypatch.setattr(sqlalchemy_store, "EVENT_RUN_HISTORY_KEEP", 1)
+    for index in range(4):
+        _record_batch(store, task, [f"later{index}"], now=1_030 + index)
+    # The tries the deferred retry counts, and the first run its due time comes from, stay.
+    keys = {run.trigger_key for run in store.list_runs(task.id)[0]}
+    assert {leader.trigger_key, retry_key} <= keys
+    # So when it is limited again, it still gets the next deferred start.
+    again = store.claim_pending_event_runs(
+        deferred, now=deferred.scheduled_at, lease_seconds=120, limit=50
+    )
+    assert again is not None
+    store.transition_starting_run(
+        again[1],
+        now=lambda: deferred.scheduled_at + 1,
+        status="failed",
+        error_code=RATE_LIMITED_STARTUP_ERROR_CODE,
+        retryable=True,
+        followers=[run.id for run in again[2]],
+    )
+    assert f"retry:3:{leader.trigger_key}" in _pending_by_occurrence(store)
 
 
 def test_a_retryable_failure_without_a_retry_left_fails_the_whole_group(

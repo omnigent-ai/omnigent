@@ -3529,32 +3529,39 @@ async def test_events_wait_while_the_continued_session_is_busy_then_go_out_toget
 
 
 async def test_events_left_pending_while_triggers_are_off_go_to_their_skip_unread(
-    store, db_uri, monkeypatch: pytest.MonkeyPatch
+    store, db_uri
 ) -> None:
     from omnigent.server.scheduled import session_triggers
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
     from tests._helpers.statements import recorded_statements
 
-    monkeypatch.setattr(session_triggers, "enabled", lambda: False)
-    clock = FakeClock(1_800_000_000)
-    task = _continuing_event_task(store)
-    session_busy = AsyncMock(return_value=True)
-    fire = AsyncMock()
-    scheduler = PersistentTaskScheduler(
-        store, fire, AsyncMock(), session_busy=session_busy, now=clock.now
+    # The server's own switch, turned off after the events were recorded.
+    session_triggers.configure(
+        store, SqlAlchemyConversationStore(db_uri), None, is_enabled=lambda: False
     )
-    _record_events(store, task, ["s1", "s2"], int(clock.now()))
+    try:
+        clock = FakeClock(1_800_000_000)
+        task = _continuing_event_task(store)
+        session_busy = AsyncMock(return_value=True)
+        fire = AsyncMock()
+        scheduler = PersistentTaskScheduler(
+            store, fire, AsyncMock(), session_busy=session_busy, now=clock.now
+        )
+        _record_events(store, task, ["s1", "s2"], int(clock.now()))
 
-    with recorded_statements(db_uri) as statements:
-        await scheduler.poll_once()
-        await _drain(scheduler)
-    # Each is claimed alone, at once, for its fire to skip, without reading the session.
-    session_busy.assert_not_awaited()
-    leases = [call.args[1] for call in fire.await_args_list]
-    assert [lease.followers for lease in leases] == [[], []]
-    assert sorted(run.status for run in store.list_runs(task.id)[0]) == ["starting"] * 2
-    # Nothing looked for runs to claim together: no read of the task's waiting retries
-    # or of its other pending runs.
-    assert not [sql for sql in statements if "trigger_kind" in sql.split("WHERE", 1)[-1]]
+        with recorded_statements(db_uri) as statements:
+            await scheduler.poll_once()
+            await _drain(scheduler)
+        # Each is claimed alone, at once, for its fire to skip, without reading the session.
+        session_busy.assert_not_awaited()
+        leases = [call.args[1] for call in fire.await_args_list]
+        assert [lease.followers for lease in leases] == [[], []]
+        assert sorted(run.status for run in store.list_runs(task.id)[0]) == ["starting"] * 2
+        # Nothing looked for runs to claim together: no read of the task's waiting retries
+        # or of its other pending runs.
+        assert not [sql for sql in statements if "trigger_kind" in sql.split("WHERE", 1)[-1]]
+    finally:
+        session_triggers.configure(None)
 
 
 async def test_a_wake_polls_before_the_interval(store) -> None:
