@@ -41,6 +41,18 @@ class DailyCostDelta:
     delta_usd: float
 
 
+class ConcurrentLabelInsert(Exception):
+    """A concurrent writer created the label after the input transaction read its absence."""
+
+
+@dataclass(frozen=True)
+class LabelChange:
+    """Transform a label in the same transaction as an input save or claim."""
+
+    key: str
+    apply: Callable[[str | None], str | None]
+
+
 @dataclass(frozen=True)
 class DeliveryClaim:
     """Complete a pinned receipt atomically with its destination input."""
@@ -695,9 +707,13 @@ class ConversationStore(ABC):
         status: str | None,
         expired_since: int | None = None,
         created_at: int | None = None,
+        label_change: LabelChange | None = None,
     ) -> bool:
         """
         Compare-and-set delivery state; None discards a canceled, unsent input.
+
+        A winning transition applies ``label_change`` under the conversation lock; an
+        exception from the transform rolls back the transition.
 
         With ``expired_since``, a discard also counts the input in the automatic
         expiry ledger in the same write, so a failed count leaves the input in place.
@@ -1239,6 +1255,7 @@ class ConversationStore(ABC):
         items: list[NewConversationItem],
         *,
         delivery_claim: DeliveryClaim | None = None,
+        label_change: LabelChange | None = None,
     ) -> list[ConversationItem]:
         """
         Append items to a conversation. Assigns a globally unique
@@ -1249,6 +1266,9 @@ class ConversationStore(ABC):
         item is returned in its place — flagged ``deduplicated`` — instead
         of inserting a duplicate. The existence check rides the append's
         own transaction, so idempotency costs no extra query.
+
+        For a single stable pending input, ``label_change`` is applied in the same
+        transaction as the initial insert. A duplicate leaves the label untouched.
 
         Implementations should fold the inserted items into the
         ``LATEST_ACTIVITY_ERROR_LABEL_KEY`` label with

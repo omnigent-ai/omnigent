@@ -12,7 +12,6 @@ import os
 import re
 import shlex
 import socket
-import sqlite3
 import sys
 import tempfile
 import uuid
@@ -2427,6 +2426,12 @@ def _backfill_lease_is_running(db_path: Path) -> bool:
         proceeds unchanged.
     """
     try:
+        # Lazy import: some Python builds lack ``_sqlite3``, and the host still
+        # imports this module; without it the lease check is skipped.
+        import sqlite3
+    except ImportError:
+        return False
+    try:
         with contextlib.closing(sqlite3.connect(db_path, timeout=1.0)) as conn:
             row = conn.execute(
                 "select count(*) from backfill_state where status = 'running'"
@@ -2471,6 +2476,8 @@ def _recover_orphaned_codex_backfill_lease(codex_home: Path, state_dir: Path) ->
         return False
     if not leased:
         return False
+    import sqlite3  # Importable: the lease check above needed it.
+
     if codex_native_process_alive_for_state_dir(state_dir):
         _logger.info(
             "Codex state-db backfill lease in %s is held by a live app-server; leaving it",
