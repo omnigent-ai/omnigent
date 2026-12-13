@@ -1680,6 +1680,10 @@ def create_spaces_router(
                 remaining = warmup_seconds - (clock() - started) if started is not None else 0.0
                 await asyncio.sleep(max(remaining, SPACE_UPDATES_READY_CHECK_SECONDS))
                 continue
+            if decision.unknown:
+                # Ownership moved under the decision; wait until it is known again.
+                await asyncio.sleep(SPACE_UPDATES_READY_CHECK_SECONDS)
+                continue
             if not decision.warming:
                 return decision.cache
             await asyncio.sleep(SPACE_UPDATES_READY_CHECK_SECONDS)
