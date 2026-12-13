@@ -1131,8 +1131,8 @@ async def test_a_connected_repair_carries_the_checkpoint_into_the_first_prompt(
     assert stored() == checked
 
 
-# Queries, without connection PRAGMAs, measured before Factory became the only gate.
-BOUND_CONNECTED_POLL_STATEMENTS = 46
+# Queries one bound connected poll runs, excluding connection PRAGMAs.
+BOUND_CONNECTED_POLL_STATEMENTS = 47
 
 
 # Guards the connected-host poll's cost; a reviewer would miss an added per-poll read because
@@ -1141,6 +1141,8 @@ BOUND_CONNECTED_POLL_STATEMENTS = 46
 async def test_a_bound_connected_watcher_poll_runs_the_same_statements(make: Any) -> None:
     app, _client, _project, _binding, task = await _manager(make)
     await _fire(app, task)
+    # Real polls are minutes apart, so each one writes its last_run_at stamp.
+    app.state.scheduled_task_store.update(task.id, last_run_at=1)
     with recorded_statements(engines=[sa.Engine]) as statements:
         delivered, _run = await _fire(app, task)
     assert len(delivered) == 1
