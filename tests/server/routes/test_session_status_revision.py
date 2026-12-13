@@ -256,6 +256,10 @@ async def _status_waiting(
                 original_record(*args, **kwargs)
 
             patch.setattr(orchestration.session_live_state, "record_recovery_turn", paused_record)
+            # The relay awaits recovery bookkeeping only when an integration is configured.
+            patch.setattr(
+                orchestration.session_live_state, "records_recovery_turns", lambda _store: True
+            )
         else:
             name = (
                 "_enrich_terminal_status_with_subagent_output"

@@ -24,6 +24,7 @@ These routes are only mounted when ``OMNIGENT_AUTH_PROVIDER=oidc``.
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 import html
 import json
@@ -42,6 +43,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from starlette.datastructures import URL
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 
+from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.server.accounts_store import SqlAlchemyAccountStore
 from omnigent.server.admin_list import AdminList, promote_if_listed
 from omnigent.server.auth import (
@@ -154,6 +156,7 @@ class _CliTicket:
     :param code_challenge: PKCE S256 challenge supplied by the CLI.
     :param user_code: Human-readable code shown on the browser consent page.
     :param denied: Whether the browser denied this login request.
+    :param approving: True while an approval's refresh-grant write is in flight.
     """
 
     created_at: float = field(default_factory=time.time)
@@ -163,6 +166,7 @@ class _CliTicket:
     code_challenge: str = ""
     user_code: str = ""
     denied: bool = False
+    approving: bool = False
 
 
 @dataclass
@@ -561,14 +565,17 @@ def create_auth_router(
         if invite_store is not None:
             invite_token = state_payload.get("invite")
             if invite_token:
-                invite_store.redeem_oidc_invite(
-                    str(invite_token), email, now_epoch_seconds=int(time.time())
+                await to_thread_joined(
+                    invite_store.redeem_oidc_invite,
+                    str(invite_token),
+                    email,
+                    now_epoch_seconds=int(time.time()),
                 )
 
         # Admission control: domain allowlist (env ∪ file) plus the
         # admin-list / invite bypasses. An empty effective allowlist
         # means "no restriction" (admit any IdP user) — the OSS default.
-        if not admission.is_admitted(email):
+        if not await asyncio.to_thread(admission.is_admitted, email):
             domain = email.rsplit("@", 1)[-1] if "@" in email else ""
             return fail(403, f"Email domain {domain!r} is not permitted on this server")
 
@@ -582,8 +589,8 @@ def create_auth_router(
         # who is an operator. ensure_user must run first so the
         # set_admin UPDATE inside promote_if_listed matches a row.
         if permission_store is not None:
-            permission_store.ensure_user(email)
-            promote_if_listed(admin_list, permission_store, email)
+            await asyncio.to_thread(permission_store.ensure_user, email)
+            await asyncio.to_thread(promote_if_listed, admin_list, permission_store, email)
 
         # A native sign-in gets a one-time code at its redirect URI;
         # the session is minted when the app exchanges it with its verifier.
@@ -694,14 +701,16 @@ def create_auth_router(
             if caller is None:
                 return JSONResponse(status_code=401, content={"error": "not authenticated"})
             is_admin = (
-                permission_store is not None and permission_store.is_admin(caller)
+                permission_store is not None
+                and await asyncio.to_thread(permission_store.is_admin, caller)
             ) or admin_list.is_admin(caller)
             if not effective_admin(is_admin):
                 return JSONResponse(status_code=403, content={"error": "admin only"})
 
             token_id = secrets.token_urlsafe(32)
             now = int(time.time())
-            invite_store.create_token(
+            await to_thread_joined(
+                invite_store.create_token,
                 token_id,
                 kind="invite",
                 user_id=None,
@@ -861,7 +870,7 @@ def create_auth_router(
             return _bounce_to_login(request, ticket_id, reauth=True)
 
         ticket = _cli_ticket(ticket_id)
-        if ticket is None or ticket.token is not None or ticket.denied:
+        if ticket is None or ticket.token is not None or ticket.denied or ticket.approving:
             return HTMLResponse(
                 _cli_consent_html(error="This login request is invalid or has expired."),
                 status_code=200,
@@ -906,7 +915,7 @@ def create_auth_router(
         form = await request.form()
         ticket_id = (str(form.get("ticket") or "")).strip()
         ticket = _cli_ticket(ticket_id)
-        if ticket is None or ticket.token is not None or ticket.denied:
+        if ticket is None or ticket.token is not None or ticket.denied or ticket.approving:
             return HTMLResponse(
                 _cli_consent_html(error="This login request is invalid or has expired."),
                 status_code=200,
@@ -924,22 +933,34 @@ def create_auth_router(
                 headers=_CLI_BROWSER_HEADERS,
             )
 
-        ticket.token = mint_session_cookie(
+        token = mint_session_cookie(
             user_id=user_id,
             cookie_secret=config.cookie_secret,
             ttl_hours=config.session_ttl_hours,
             provider=config.provider_type,
         )
-        ticket.user_id = user_id
+        ticket.approving = True
+
+        def _issue_grant_and_fulfill(target_ticket: _CliTicket, target_user: str) -> None:
+            refresh_token: str | None = None
+            if device_grant_store is not None:
+                try:
+                    refresh_token = issue_login_grant(
+                        device_grant_store,
+                        user_id=target_user,
+                        cookie_secret=config.cookie_secret,
+                    )
+                except Exception:
+                    _logger.exception("cli-login: refresh grant issuance failed")
+            # Publish token last so cli_poll never returns 200 without refresh_token.
+            target_ticket.user_id = target_user
+            target_ticket.refresh_token = refresh_token
+            target_ticket.token = token
+
         if device_grant_store is not None:
-            try:
-                ticket.refresh_token = issue_login_grant(
-                    device_grant_store,
-                    user_id=user_id,
-                    cookie_secret=config.cookie_secret,
-                )
-            except Exception:
-                _logger.exception("cli-login: refresh grant issuance failed")
+            await to_thread_joined(_issue_grant_and_fulfill, ticket, user_id)
+        else:
+            _issue_grant_and_fulfill(ticket, user_id)
         _logger.info("cli-approve: %s approved CLI login", user_id)
         return HTMLResponse(
             _cli_consent_html(approved_as=user_id),
@@ -959,7 +980,7 @@ def create_auth_router(
         form = await request.form()
         ticket_id = (str(form.get("ticket") or "")).strip()
         ticket = _cli_ticket(ticket_id)
-        if ticket is None or ticket.token is not None or ticket.denied:
+        if ticket is None or ticket.token is not None or ticket.denied or ticket.approving:
             return HTMLResponse(
                 _cli_consent_html(error="This login request is invalid or has expired."),
                 status_code=200,
@@ -1123,7 +1144,8 @@ def create_auth_router(
         # browser when the session expires. Best-effort, as for CLI logins.
         if device_grant_store is not None:
             try:
-                content["refresh_token"] = issue_login_grant(
+                content["refresh_token"] = await to_thread_joined(
+                    issue_login_grant,
                     device_grant_store,
                     user_id=pending.user_id,
                     cookie_secret=config.cookie_secret,
@@ -1164,12 +1186,17 @@ def create_auth_router(
         if caller is None:
             return JSONResponse(status_code=401, content={"error": "not authenticated"})
         is_admin = (
-            permission_store is not None and permission_store.is_admin(caller)
+            permission_store is not None
+            and await asyncio.to_thread(permission_store.is_admin, caller)
         ) or admin_list.is_admin(caller)
         if not effective_admin(is_admin):
             return JSONResponse(status_code=403, content={"error": "admin only"})
 
-        users = permission_store.list_users(limit=limit) if permission_store is not None else []
+        users = (
+            await asyncio.to_thread(permission_store.list_users, limit=limit)
+            if permission_store is not None
+            else []
+        )
         return JSONResponse(
             status_code=200,
             content={

@@ -189,6 +189,31 @@ async def test_the_servers_vouch_reaches_the_read_on_its_worker_thread(
     assert provider_reads == [_PR]
 
 
+@pytest.mark.parametrize(
+    ("stamp", "on"),
+    [(None, True), (True, True), (False, False)],
+    ids=["older-server", "on", "off"],
+)
+async def test_the_servers_read_budget_reaches_the_read_on_its_worker_thread(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stamp: bool | None, on: bool
+) -> None:
+    seen: list[bool] = []
+    monkeypatch.setattr(
+        pr_resource, "_serving_facet", lambda *_a: seen.append(pr_resource.github_read_budget_on())
+    )
+    frame = _frame(
+        tmp_path,
+        "ListPullRequestFiles",
+        _files_request(),
+        vouch=PullRequestVouch(server_tracked=True),
+    )
+    frame.github_read_budget = stamp
+    _messages, code, _ = await _answer(frame)
+
+    assert code is None
+    assert seen == [on]
+
+
 async def test_the_servers_default_pr_is_read_when_a_call_names_none(
     tmp_path: Path, provider_reads: list[str | None]
 ) -> None:

@@ -31,6 +31,7 @@ from omnigent.entities.pagination import PagedList
 from omnigent.harnesses.opencode_native.app_server import OpenCodeNativeServer
 from omnigent.runner import create_runner_app
 from omnigent.server.routes import sessions as sessions_module
+from omnigent.server.startup_inputs import SENT_AT_LABEL
 from omnigent.spec.types import AgentSpec
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.conversation_store import SIDE_CHAT_LABEL_KEY
@@ -1774,6 +1775,37 @@ async def test_native_clear_replacement_of_a_muted_session_stays_muted(
     assert "omnigent.muted" not in replacement.labels
 
 
+async def test_native_clear_replacement_drops_the_send_time_label(
+    client: httpx.AsyncClient,
+    db_uri: str,
+) -> None:
+    """A ``/clear`` snapshot hides the send time; a create still carrying one succeeds."""
+    from omnigent.native._native_supersession import clear_replacement_create_body
+
+    store = SqlAlchemyConversationStore(db_uri)
+    agent = await create_test_agent(client, name="clear-send-time")
+    source_id = agent["_session_id"]
+    store.set_labels(source_id, {SENT_AT_LABEL: f"item_1:{time.time()}"})
+    old = (await client.get(f"/v1/sessions/{source_id}")).json()
+    assert SENT_AT_LABEL not in old["labels"]
+
+    body = clear_replacement_create_body(old, agent_id=agent["id"], labels=dict(old["labels"]))
+    response = await client.post("/v1/sessions", json=body)
+    assert response.status_code == 201, response.text
+    replacement = store.get_conversation(response.json()["id"])
+    assert replacement is not None
+    assert SENT_AT_LABEL not in replacement.labels
+
+    # A snapshot from a server that still exposed the key copies it into the create body.
+    stale = {**old, "labels": {**old["labels"], SENT_AT_LABEL: f"item_2:{time.time()}"}}
+    body = clear_replacement_create_body(stale, agent_id=agent["id"], labels=dict(stale["labels"]))
+    response = await client.post("/v1/sessions", json=body)
+    assert response.status_code == 201, response.text
+    stale_replacement = store.get_conversation(response.json()["id"])
+    assert stale_replacement is not None
+    assert SENT_AT_LABEL not in stale_replacement.labels
+
+
 async def test_create_rejects_client_supplied_per_user_mute_key(
     client: httpx.AsyncClient,
 ) -> None:
@@ -1838,6 +1870,27 @@ async def test_patch_rejects_client_supplied_side_chat_thread_id_label(
     conv = conv_store.get_conversation(session_id)
     assert conv is not None
     assert "omnigent.codex_native.subagent_thread_id" not in conv.labels
+
+
+async def test_patch_rejects_client_supplied_startup_send_time_label(
+    client: httpx.AsyncClient,
+    session_id: str,
+    db_uri: str,
+) -> None:
+    """``omnigent.startup.sent`` records when a saved input was last sent, and the drain
+    holds later inputs behind it. A client seed could hold a session's queue, so the
+    label must be rejected and nothing persisted."""
+    conv_store = SqlAlchemyConversationStore(db_uri)
+
+    resp = await client.patch(
+        f"/v1/sessions/{session_id}",
+        json={"labels": {SENT_AT_LABEL: "item:1797028163"}},
+        headers={"Content-Type": "application/json"},
+    )
+    assert resp.status_code == 400
+    conv = conv_store.get_conversation(session_id)
+    assert conv is not None
+    assert SENT_AT_LABEL not in conv.labels
 
 
 async def test_patch_rejects_client_supplied_archived_at_label(
