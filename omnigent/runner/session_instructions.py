@@ -15,13 +15,13 @@ Terminal-only users receive edits on the next routed message or relaunch.
 from __future__ import annotations
 
 from omnigent.runtime.project_instructions_notice import (
-    PROJECT_INSTRUCTIONS_REMOVED_NOTICE,
-    PROJECT_INSTRUCTIONS_UPDATED_NOTICE,
+    compose_project_instructions_update,
 )
 
 _latest: dict[str, str] = {}
 _latest_skills: dict[str, frozenset[str]] = {}
 _given: dict[str, str | None] = {}
+_pending: dict[str, str | None] = {}
 _GIVEN_MAX = 4096
 
 
@@ -33,10 +33,7 @@ def remember_session_instructions(session_id: str, text: str | None) -> None:
     """
     if text is None:
         return
-    if text:
-        _latest[session_id] = text
-    else:
-        _latest.pop(session_id, None)
+    _latest[session_id] = text
 
 
 def remember_session_skills(session_id: str, names: list[str] | None) -> None:
@@ -58,11 +55,12 @@ def forget_session_instructions(session_id: str) -> None:
     _latest.pop(session_id, None)
     _latest_skills.pop(session_id, None)
     _given.pop(session_id, None)
+    _pending.pop(session_id, None)
 
 
 def latest_session_instructions(session_id: str) -> str | None:
     """Return the saved text that each native launch of *session_id* adds, or ``None``."""
-    return _latest.get(session_id)
+    return _latest.get(session_id) or None
 
 
 def latest_session_skills(session_id: str) -> frozenset[str]:
@@ -73,16 +71,26 @@ def latest_session_skills(session_id: str) -> frozenset[str]:
 def remember_given_instructions(session_id: str, text: str | None) -> None:
     """Record launch or completed delivery text with bounded session memory."""
     if len(_given) >= _GIVEN_MAX and session_id not in _given:
-        _given.pop(next(iter(_given)))
+        evicted = next(iter(_given))
+        _given.pop(evicted)
+        _pending.pop(evicted, None)
     _given[session_id] = text
+    _pending.pop(session_id, None)
 
 
 def transfer_session_instructions(source_session_id: str, target_session_id: str) -> None:
     """Carry the launch record when the same Claude process changes sessions."""
+    if target_session_id not in _latest and source_session_id in _latest:
+        _latest[target_session_id] = _latest[source_session_id]
     if source_session_id in _given:
+        pending_known = source_session_id in _pending
+        pending = _pending.get(source_session_id)
         remember_given_instructions(target_session_id, _given[source_session_id])
+        if pending_known:
+            _pending[target_session_id] = pending
     else:
         _given.pop(target_session_id, None)
+        _pending.pop(target_session_id, None)
 
 
 def session_instructions_update(session_id: str) -> str | None:
@@ -92,8 +100,19 @@ def session_instructions_update(session_id: str) -> str | None:
     current = latest_session_instructions(session_id)
     if current == _given[session_id]:
         return None
+    return compose_project_instructions_update(current)
+
+
+def remember_pending_instructions(session_id: str, text: str | None) -> None:
+    """Record the text written to a launched session's hidden context files."""
+    if session_id in _given:
+        _pending[session_id] = text
+
+
+def pending_instructions_changed(session_id: str) -> bool:
+    """Reconcile stale files even when an edit returns to the last given text."""
     return (
-        PROJECT_INSTRUCTIONS_UPDATED_NOTICE + current
-        if current
-        else PROJECT_INSTRUCTIONS_REMOVED_NOTICE
+        session_id in _given
+        and session_id in _pending
+        and _pending[session_id] != latest_session_instructions(session_id)
     )

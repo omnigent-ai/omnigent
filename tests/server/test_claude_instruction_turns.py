@@ -3,6 +3,7 @@
 import io
 import json
 import sys
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -20,7 +21,20 @@ from tests.runner.conftest import _FakeProcessManager, _ScriptedHarnessClient, _
 from tests.runner.helpers import make_test_terminal_instance
 
 
-@pytest.mark.parametrize("mode", ["edit", "undelivered", "restart", "clear", "relaunch", "delete"])
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "edit",
+        "undelivered",
+        "restart",
+        "clear",
+        "relaunch",
+        "delete",
+        "revert",
+        "replace",
+        "clear-missing",
+    ],
+)
 async def test_hidden_update_lifecycle(
     app: Any, db_uri: str, tmp_path: Any, monkeypatch: Any, capsys: Any, mode: str
 ) -> None:
@@ -28,6 +42,7 @@ async def test_hidden_update_lifecycle(
     monkeypatch.setattr("omnigent.harnesses.devin_native.bridge._BRIDGE_ROOT", tmp_path / "devin")
     monkeypatch.setattr(instructions, "_latest", {})
     monkeypatch.setattr(instructions, "_given", {}, raising=False)
+    monkeypatch.setattr(instructions, "_pending", {}, raising=False)
     store = SqlAlchemyConversationStore(db_uri)
     session_id = store.create_conversation(agent_id="a" * 32).id
     bridge_id = session_id
@@ -82,7 +97,7 @@ async def test_hidden_update_lifecycle(
 
             instructions.remember_session_instructions(session_id, "Old mandate.")
             instructions.remember_given_instructions(session_id, "Old mandate.")
-            if mode == "clear":
+            if mode in {"clear", "clear-missing"}:
                 registry.terminal_registry._by_conversation[session_id] = {
                     ("claude", "main"): make_test_terminal_instance("claude", "main", tmp_path)
                 }
@@ -97,6 +112,10 @@ async def test_hidden_update_lifecycle(
                 assert moved.status_code == 200
                 session_id = target
                 bridge.write_active_session_id(bridge_dir, target)
+                if mode == "clear-missing":
+                    await turn()
+                    assert context("instructions-update") == context("startup-context") == ""
+                    return
             refreshed = await client.post(
                 f"/v1/sessions/{session_id}/instructions",
                 json={"session_instructions": "New mandate. 日本語 <guidance>✓</guidance>"},
@@ -120,12 +139,38 @@ async def test_hidden_update_lifecycle(
                     json={"session_instructions": "Newest mandate."},
                 )
                 assert refreshed.status_code == 200
+            if mode == "revert":
+                await turn(failed=True)
+                reverted = await client.post(
+                    f"/v1/sessions/{session_id}/instructions",
+                    json={"session_instructions": "Old mandate."},
+                )
+                assert reverted.status_code == 200
+                await turn()
+                assert context("instructions-update") == ""
+                startup = context("startup-context")
+                assert "Old mandate." in startup and "New mandate." not in startup
+                return
             if mode == "undelivered":
                 await turn(failed=True)
                 assert instructions.session_instructions_update(session_id) is not None
             await turn()
             expected = "Newest mandate." if mode in {"restart", "relaunch"} else "New mandate."
-            assert expected in context("instructions-update")
+            if mode == "replace":
+                read_text = Path.read_text
+
+                def replace_after_read(path: Path, *args: Any, **kwargs: Any) -> str:
+                    text = read_text(path, *args, **kwargs)
+                    if path.name.startswith(bridge.CLAUDE_INSTRUCTIONS_UPDATE_FILE):
+                        bridge.write_instructions_update(bridge_dir, "Replacement guidance.")
+                    return text
+
+                with monkeypatch.context() as race:
+                    race.setattr(Path, "read_text", replace_after_read)
+                    assert expected in context("instructions-update")
+                assert "Replacement guidance." in context("instructions-update")
+            else:
+                assert expected in context("instructions-update")
             assert context("instructions-update") == ""
             assert expected in context("startup-context")
             assert expected in context("startup-context")

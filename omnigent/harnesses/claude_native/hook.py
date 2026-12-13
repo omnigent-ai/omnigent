@@ -1368,7 +1368,12 @@ def _main_framework_context(
         filename = CLAUDE_INSTRUCTIONS_UPDATE_FILE
     path = Path(args.bridge_dir) / filename
     prompt_path = Path(args.bridge_dir) / CLAUDE_FRAMEWORK_CONTEXT_PROMPT_FILE
+    claimed_path = None
     try:
+        if instructions_update:
+            claimed = path.with_name(f"{path.name}.{secrets.token_hex(16)}.claimed")
+            os.rename(path, claimed)
+            claimed_path = path = claimed
         if startup:
             text = ""
             with contextlib.suppress(FileNotFoundError):
@@ -1384,11 +1389,15 @@ def _main_framework_context(
             if not instructions_update and not _context_matches_prompt(prompt_path, payload):
                 # Another prompt's context, e.g. one written after Claude queued this prompt.
                 return 0
-            path.unlink(missing_ok=True)
             if not instructions_update:
+                path.unlink(missing_ok=True)
                 prompt_path.unlink(missing_ok=True)
     except OSError:
         return 0
+    finally:
+        if claimed_path is not None:
+            with contextlib.suppress(OSError):
+                claimed_path.unlink(missing_ok=True)
     if text:
         sys.stdout.write(
             json.dumps(
