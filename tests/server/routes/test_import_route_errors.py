@@ -34,6 +34,7 @@ from unittest import mock
 import httpx
 from fastapi.testclient import TestClient
 
+from omnigent.cli_auth import OMNIGENT_SLICE_KEY_HEADER
 from omnigent.db.utils import clear_engine_cache
 from omnigent.errors import ErrorCode
 from omnigent.host import connect as host_connect
@@ -43,6 +44,7 @@ from omnigent.server import app as app_module
 from omnigent.server.app import create_app
 from omnigent.server.auth import UnifiedAuthProvider
 from omnigent.server.host_registry import HostRegistry
+from omnigent.server.routes import _host_launch
 from omnigent.server.routes import imports as imports_module
 from omnigent.session_import.errors import (
     SESSION_READ_FAILURE_REASONS,
@@ -567,6 +569,24 @@ class AuditRowTest(ImportPatchTestCase):
         assert attrs["import_code"] == ImportErrorCode.HOST_OFFLINE
         assert attrs["host_id"] == HOST_ID
         assert attrs["status"] == "409"
+
+    def test_wrong_replica_keeps_the_routing_fields_and_names_the_import_code(self) -> None:
+        # A live host on another replica: the body must still name the slice key
+        # a keyless request re-addresses with, as every wrong_replica refusal does.
+        self.setattr(_host_launch, "_deployment_is_sharded", lambda: True)
+        self.hosts.upsert_on_connect(HOST_ID, "studio-mac", "u@x.com")
+        response = self.client.post("/v1/imports/local/stream", json=_stream_body())
+        assert response.status_code == 400, response.text
+        error = response.json()["error"]
+        assert error["code"] == ErrorCode.WRONG_REPLICA
+        assert error["slice_key_header"] == OMNIGENT_SLICE_KEY_HEADER
+        assert error["slice_key"] == HOST_ID
+        assert error["import_code"] == ImportErrorCode.HOST_UNREACHABLE
+        assert error["retryable"] is True
+        assert error["host_name"] == "studio-mac"
+        assert self._final("import_local_sessions_stream")["import_code"] == (
+            ImportErrorCode.HOST_UNREACHABLE
+        )
 
     def test_validation_422_names_the_rejected_field(self) -> None:
         response = self.client.post(

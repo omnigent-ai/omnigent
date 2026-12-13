@@ -23,7 +23,7 @@ from omnigent.db.utils import builtin_agent_id, generate_item_id, now_epoch
 from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.debug_logging import add_audit_attrs, debug_event
 from omnigent.entities import CompactionData, Conversation, NewConversationItem, parse_item_data
-from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
 from omnigent.host.frames import (
     CAP_IMPORT_SKIP_KNOWN,
     MAX_IMPORT_SKIP_IDS,
@@ -544,23 +544,27 @@ def _host_offline_error(host: Host) -> LocalImportError:
     )
 
 
-def _host_wrong_replica_error(host: Host, absent: OmnigentError) -> LocalImportError:
+def _host_wrong_replica_error(host: Host, absent: WrongReplicaError) -> WrongReplicaError:
     """The 400 for a live host whose tunnel is on another replica.
 
-    Keeps the global ``wrong_replica`` code the client's keyless re-address
-    matches on; the import code and message are for when that retry also
-    lands elsewhere (the tunnel is moving between replicas).
+    A :class:`WrongReplicaError`, so the global handler still names the slice
+    key a keyless request re-addresses with. The import code and message say
+    what to do when that retry also lands elsewhere (the tunnel is moving).
     """
     name = getattr(host, "name", None)
     has_name = isinstance(name, str) and bool(name.strip())
     whose = f"“{name}”'s" if has_name else "your machine's"
-    return LocalImportError(
+    error = WrongReplicaError(
         f"Couldn't reach {whose} connection. Try again in a few seconds.",
-        import_code=ImportErrorCode.HOST_UNREACHABLE,
-        code=absent.code,
-        http_status=absent.http_status,
-        details={"host_name": name} if has_name else None,
+        host_id=absent.host_id,
+        replay_safe=absent.replay_safe,
     )
+    error.details.update(
+        import_code=ImportErrorCode.HOST_UNREACHABLE,
+        retryable=import_code_is_retryable(ImportErrorCode.HOST_UNREACHABLE),
+        **({"host_name": name} if has_name else {}),
+    )
+    return error
 
 
 async def _stream_local_sessions_from_host(
@@ -1349,7 +1353,7 @@ def create_imports_router(
             absent = host_absent_error(host)
             if absent.code == ErrorCode.CONFLICT:
                 raise _host_offline_error(host)
-            if absent.code == ErrorCode.WRONG_REPLICA:
+            if isinstance(absent, WrongReplicaError):
                 raise _host_wrong_replica_error(host, absent)
             raise absent
         return user_id, host_conn, host
