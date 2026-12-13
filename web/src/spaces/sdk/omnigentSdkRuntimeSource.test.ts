@@ -1422,6 +1422,54 @@ describe("omnigent SDK runtime", () => {
       expect(snapshots.at(-1)?.items.map((item) => [item.id, item.version])).toEqual([["a", "5"]]);
     });
 
+    it("keeps a newer read sent before a write's answer, whichever side of the settlement it returns on", async () => {
+      await pushEvent({ event: "space.push", live: true });
+      client.data.collection("cards").watch((snapshot) => snapshots.push(snapshot));
+      answerLatestList([{ id: "a", value: { title: "A" }, version: "1" }]);
+      await vi.advanceTimersByTimeAsync(0);
+
+      // Before the answer, a change makes the watch read, and that read is sent before the write is acknowledged.
+      const write = client.data
+        .collection("cards")
+        .replace("a", { title: "B" }, { ifVersion: "1" });
+      await pushEvent({
+        event: "space.changes",
+        changed: ["cards"],
+        resync: false,
+        entries: { cards: [{ id: "a", version: "3", deleted: false }] },
+      });
+      // The read returns a peer's version 3 first; the write's answer (version 2) arrives after it.
+      answerLatestList([{ id: "a", value: { title: "peer" }, version: "3" }]);
+      await vi.advanceTimersByTimeAsync(0);
+      answerLast("data.v1.replace", {
+        ok: true,
+        result: { id: "a", version: "2", value: { title: "B" } },
+      });
+      await write;
+      await vi.advanceTimersByTimeAsync(0);
+      expect(snapshots.at(-1)?.items.map((item) => [item.id, item.version])).toEqual([["a", "3"]]);
+
+      // The same ordering with the answer settled first; the read returns the peer's version 3 afterwards.
+      const second = client.data
+        .collection("cards")
+        .replace("a", { title: "C" }, { ifVersion: "3" });
+      await pushEvent({
+        event: "space.changes",
+        changed: ["cards"],
+        resync: false,
+        entries: { cards: [{ id: "a", version: "5", deleted: false }] },
+      });
+      answerLast("data.v1.replace", {
+        ok: true,
+        result: { id: "a", version: "4", value: { title: "C" } },
+      });
+      await second;
+      await vi.advanceTimersByTimeAsync(0);
+      answerLatestList([{ id: "a", value: { title: "peer2" }, version: "5" }]);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(snapshots.at(-1)?.items.map((item) => [item.id, item.version])).toEqual([["a", "5"]]);
+    });
+
     it("keeps a full first page at its limit when a create settles into it", async () => {
       await pushEvent({ event: "space.push", live: true });
       client.data.collection("cards").watch((snapshot) => snapshots.push(snapshot), { limit: 1 });
@@ -1856,6 +1904,28 @@ describe("omnigent SDK runtime", () => {
       );
       await vi.advanceTimersByTimeAsync(150);
       expect(await outcome).toEqual(["DEADLINE_EXCEEDED", false]);
+      expect(requestsWithMethod(hostPort, "data.v1.replace")).toHaveLength(0);
+
+      // The create answers with less than the minimum deadline left: the edit is refused, not extended.
+      void client.data
+        .collection("cards")
+        .create({ title: "Near" }, { timeoutMs: 60_000 })
+        .catch(() => undefined);
+      const nearId = snapshots.at(-1)?.pending?.at(-1)?.id ?? "";
+      const near = client.data
+        .collection("cards")
+        .replace(nearId, { title: "Edited" }, { ifVersion: "ignored", timeoutMs: 100 });
+      const nearOutcome = near.then(
+        () => "ok",
+        (error: { code?: string; retryable?: boolean }) => [error.code, error.retryable],
+      );
+      await vi.advanceTimersByTimeAsync(90);
+      answerLast("data.v1.create", {
+        ok: true,
+        result: { id: "near-1", version: "1", value: { title: "Near" } },
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(await nearOutcome).toEqual(["DEADLINE_EXCEEDED", false]);
       expect(requestsWithMethod(hostPort, "data.v1.replace")).toHaveLength(0);
     });
     it("keeps a newer record a read returned before a delayed create answer", async () => {

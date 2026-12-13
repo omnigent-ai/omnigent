@@ -963,6 +963,22 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     });
   }
 
+  // Applies a settled write from the server. A settled replace or delete applies only over the record version
+  // it was based on: a different version is a later commit that a read has already returned, so it stays.
+  // Versions are opaque, so they are compared for equality only.
+  function applySettled(items, settled) {
+    if (settled.kind === 'create') {
+      return applyWriteToItems(items, settled);
+    }
+    var held = items.filter(function (item) {
+      return item.id === settled.id;
+    })[0];
+    if (held === undefined || held.version !== settled.ifVersion) {
+      return items;
+    }
+    return applyWriteToItems(items, settled);
+  }
+
   // Dependent writes queued behind this one take the record's settled identity, however deep they sit.
   // Waits for a pending create, under the edit's own cancellation and deadline. The create itself is left running.
   // Resolves with the create's answer and the options for the edit's request, with the time left.
@@ -991,8 +1007,13 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
         }, deadline);
       }
       creating.done.promise.then(function (created) {
-        var left = Object.assign({}, options, { timeoutMs: Math.max(LIMITS.minDeadlineMs, deadline - (Date.now() - startedAt)) });
-        finish(resolve, { created: created, options: left });
+        var left = deadline - (Date.now() - startedAt);
+        // Less than the minimum deadline is left: the edit cannot be sent within its own deadline, so it is not sent.
+        if (left < LIMITS.minDeadlineMs) {
+          finish(reject, new OmnigentError('DEADLINE_EXCEEDED', 'The call did not finish within ' + deadline + ' ms.', false, operationId));
+          return;
+        }
+        finish(resolve, { created: created, options: Object.assign({}, options, { timeoutMs: left }) });
       }, function (error) {
         finish(reject, error);
       });
@@ -1009,7 +1030,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     beginOptimistic(name, write);
     return pending.then(function (result) {
       var answeredAt = ++operationSeq;
-      var settled = write.kind === 'delete' ? { kind: 'delete', id: write.id } : { kind: write.kind, id: write.kind === 'create' ? result.id : write.id, item: result, settled: true };
+      var settled = write.kind === 'delete' ? { kind: 'delete', id: write.id, ifVersion: write.ifVersion } : { kind: write.kind, id: write.kind === 'create' ? result.id : write.id, item: result, settled: true, ifVersion: write.ifVersion };
       // Watches show the answer after the caller has it, so the caller can act on it before a watch does.
       setTimeout(function () {
         settleOptimistic(name, write, settled, answeredAt);
@@ -1188,7 +1209,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
             ifVersion: requireString(options && options.ifVersion, 'ifVersion', 4096),
             operationId: operationId,
           };
-          return sendOptimistic(name, { kind: 'replace', id: targetId, item: pendingItem(targetId, value) }, function () {
+          return sendOptimistic(name, { kind: 'replace', id: targetId, item: pendingItem(targetId, value), ifVersion: params.ifVersion }, function () {
             return call('data.v1.replace', params, options, operationId);
           });
         });
@@ -1214,7 +1235,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
             ifVersion: requireString(options && options.ifVersion, 'ifVersion', 4096),
             operationId: operationId,
           };
-          return sendOptimistic(name, { kind: 'delete', id: targetId }, function () {
+          return sendOptimistic(name, { kind: 'delete', id: targetId, ifVersion: params.ifVersion }, function () {
             return call('data.v1.delete', params, options, operationId);
           });
         });
@@ -1366,7 +1387,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
                   dirty = true;
                   return;
                 }
-                pageItems = applyWriteToItems(pageItems, entry.settled);
+                pageItems = applySettled(pageItems, entry.settled);
               });
               unreconciled = unreconciled.filter(function (entry) {
                 return entry.answeredAt > sentAt;
@@ -1513,7 +1534,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
                 // under way after this answer does that.
                 reread = !(inFlight && inFlightSent > answeredAt);
               } else {
-                baseItems = applyWriteToItems(baseItems, settled);
+                baseItems = applySettled(baseItems, settled);
                 unreconciled.push({ settled: settled, answeredAt: answeredAt });
               }
             }
