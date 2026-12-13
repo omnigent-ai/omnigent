@@ -2774,6 +2774,48 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         run_write_transaction(self._session_immediate, "move_session_nest", write)
 
+    def unarchive_if_archived(self, conversation_id: str) -> bool:
+        """
+        Undo a retention archive in one bounded write.
+
+        The same visible change an ordinary unarchive makes — the flag off,
+        ``updated_at`` bumped, the archive-time labels cleared — in a
+        conditional UPDATE plus a two-key DELETE. The conversation row is
+        never hydrated, so the session's labels bound nothing here.
+
+        :param conversation_id: The session to restore, e.g. ``"9f2c..."``.
+        :returns: ``True`` when this call unarchived the session.
+        """
+        now = now_epoch()
+
+        def write(session: Session) -> bool:
+            result = cast(
+                _RowCountResult,
+                session.execute(
+                    update(SqlConversation)
+                    .where(
+                        SqlConversation.workspace_id == current_workspace_id(),
+                        SqlConversation.id == conversation_id,
+                        SqlConversation.archived.is_(True),
+                    )
+                    .values(archived=False, updated_at=now)
+                ),
+            )
+            if not result.rowcount:
+                return False
+            session.execute(
+                delete(SqlConversationLabel).where(
+                    SqlConversationLabel.workspace_id == current_workspace_id(),
+                    SqlConversationLabel.conversation_id == conversation_id,
+                    SqlConversationLabel.key.in_(
+                        (ARCHIVED_AT_LABEL_KEY, FACTORY_STOPPED_BY_LABEL_KEY)
+                    ),
+                )
+            )
+            return True
+
+        return run_write_transaction(self._conv_session_immediate, "unarchive_if_archived", write)
+
     def set_family_pin(self, session_id: str, value: str, *, user_id: str | None) -> None:
         value = _prepare_label_updates({PINNED_LABEL_KEY: value})[PINNED_LABEL_KEY]
         source = self.get_conversation(session_id)

@@ -911,6 +911,10 @@ _pending_archive_stops: dict[str, asyncio.Task[None]] = {}
 _ARCHIVE_STOP_LOOKUP_ATTEMPTS = 3
 _ARCHIVE_STOP_LOOKUP_RETRY_S = 0.2
 _ARCHIVE_SESSION_TEARDOWN_TIMEOUT_S = 30.0
+# The initial stop request's own deadline. Tunnel transports await a head
+# future without enforcing HTTPX timeouts, so this enclosing timeout is what
+# actually bounds it; the teardown continues best-effort when it expires.
+_RETENTION_STOP_REQUEST_TIMEOUT_S = 10.0
 # The only label keys the retention teardown reads: routing (side chats) for
 # client resolution, and the sandbox provenance pair for the sandbox stop.
 # Pins are NOT read here — they stay in the bounded pin query — so the
@@ -1396,9 +1400,18 @@ async def _retention_archive_stop(
         )
         return
     # Stop only this session's runner session; the loaded row is passed
-    # through so client resolution never reads the session a second time.
+    # through so client resolution never reads the session a second time. The
+    # stop's own deadline lets a silent runner still reach the cleanup below.
     try:
-        await _facade._stop_session_via_runner(session_id, runner_router, conversation=conv)
+        async with asyncio.timeout(_RETENTION_STOP_REQUEST_TIMEOUT_S):
+            await _facade._stop_session_via_runner(session_id, runner_router, conversation=conv)
+    except TimeoutError:
+        _logger.warning(
+            "Retention stop for %s did not answer in %ss; continuing cleanup",
+            session_id,
+            _RETENTION_STOP_REQUEST_TIMEOUT_S,
+            extra={"session_id": session_id},
+        )
     except Exception:  # noqa: BLE001
         _logger.debug(
             "Retention stop failed for %s; proceeding anyway",

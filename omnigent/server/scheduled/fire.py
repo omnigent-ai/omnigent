@@ -1551,9 +1551,10 @@ async def archive_idle_launched_sessions(
     side chat, which shares its runner: retention never stops work beneath a
     session, and its teardown stops only the session's own runner. Each
     archive is one conditional write, and after it commits a fresh read
-    re-validates pins and dependents — restoring the session if any writer,
-    cooperating or not, landed one — so a member that resumed, gained a
-    child, sourced a side chat or was pinned around the archive stays open.
+    re-validates pins and dependents — restoring the session, in one more
+    bounded write, if any writer landed one — so a member that resumed,
+    gained a child, sourced a side chat or was pinned around the archive
+    stays open.
     Failures are logged and never fail the run.
     Off entirely — no statements — unless the live automation_idle_archive
     flag is on, the idle window is set, and the automation opted in with
@@ -1650,9 +1651,7 @@ async def archive_idle_launched_sessions(
                     # archive: the session is back on the list, its runner was
                     # never stopped, and the next firing re-evaluates it.
                     if await _idle_archive_dependent_or_pinned(store, member_id):
-                        await asyncio.to_thread(
-                            store.update_conversation, member_id, archived=False
-                        )
+                        await asyncio.to_thread(store.unarchive_if_archived, member_id)
                         _logger.warning(
                             "scheduled fire: session %s gained a pin or dependent around its "
                             "archive; restoring it",

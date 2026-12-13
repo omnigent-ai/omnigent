@@ -1565,6 +1565,20 @@ class ConversationStore(ABC):
         """
         raise NotImplementedError
 
+    def unarchive_if_archived(self, conversation_id: str) -> bool:
+        """
+        Undo a retention archive in one bounded write.
+
+        Flips ``archived`` off and bumps ``updated_at`` like an ordinary
+        unarchive, and clears the labels an ordinary unarchive clears, but
+        never reads or returns the conversation — so the session's label
+        history bounds nothing here.
+
+        :param conversation_id: The session to restore, e.g. ``"9f2c..."``.
+        :returns: ``True`` when this call unarchived the session.
+        """
+        raise NotImplementedError
+
     def has_pin_label(self, conversation_id: str) -> bool:
         """
         Whether any user's pin label is set on the session.

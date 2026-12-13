@@ -7040,3 +7040,128 @@ async def test_retention_teardown_reads_a_projected_row(tmp_path, monkeypatch) -
     ]
     assert label_reads, statements
     assert all("omnigent.unrelated" not in statement for statement in label_reads)
+
+
+@pytest.mark.asyncio
+async def test_retention_teardown_finishes_after_a_silent_runner_stop(
+    tmp_path, monkeypatch
+) -> None:
+    """A runner that never answers the stop request cannot stall the teardown.
+
+    Tunnel transports can await a head future indefinitely, so the stop has
+    its own deadline: when it expires, the cleanup still releases the runner
+    session and cancels the relay.
+    """
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+
+    store = SqlAlchemyConversationStore(f"sqlite:///{tmp_path / 'chat.db'}")
+    worker = store.create_conversation(title="silent", runner_id="r1")
+    store.update_conversation(worker.id, archived=True)
+
+    class NeverAnswers:
+        """A runner client whose stop request hangs but cleanup succeeds."""
+
+        def __init__(self) -> None:
+            self.requests = []
+
+        async def post(self, path, **kwargs):
+            self.requests.append(("post", path))
+            await asyncio.Event().wait()  # never answers
+
+        async def delete(self, path, **kwargs):
+            self.requests.append(("delete", path))
+            return SimpleNamespace(status_code=200, raise_for_status=lambda: None)
+
+    silent = NeverAnswers()
+
+    async def fake_stop(session_id, runner_router, *, conversation=None):
+        return True
+
+    async def fake_get_runner_client(session_id, runner_router, **kwargs):
+        return silent
+
+    monkeypatch.setattr(
+        "omnigent.server.routes.sessions._stop_session_via_runner",
+        fake_stop,
+    )
+    monkeypatch.setattr(
+        "omnigent.server.routes.sessions._get_runner_client",
+        fake_get_runner_client,
+    )
+    # The deadline is short so the test itself does not wait.
+    import omnigent.server.routes._sessions.orchestration as orchestration
+
+    monkeypatch.setattr(orchestration, "_RETENTION_STOP_REQUEST_TIMEOUT_S", 0.05)
+    import time as time_module
+
+    started = time_module.monotonic()
+    await orchestration._retention_archive_stop(worker.id, store, None)
+    waited = time_module.monotonic() - started
+
+    # The cleanup ran: the runner-session release was reached and completed.
+    assert ("delete", f"/v1/sessions/{worker.id}") in silent.requests
+    assert waited < 10  # bounded, not the 30s teardown timeout
+
+
+@pytest.mark.asyncio
+async def test_the_archive_undo_issues_no_label_read(tmp_path, monkeypatch) -> None:
+    """Restoring an over-archived session never reads its label history.
+
+    The undo is a conditional UPDATE plus a two-key DELETE, so however many
+    labels a session has, none is ever SELECTed by the restore.
+    """
+    from omnigent.stores.conversation_store import SCHEDULED_TASK_LAUNCH_LABEL_KEY
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+    from tests._helpers.statements import recorded_statements
+
+    uri = f"sqlite:///{tmp_path / 'chat.db'}"
+    store = SqlAlchemyConversationStore(uri)
+    monitor = store.create_conversation(title="Slack trigger")
+    worker = store.create_conversation(title="launched")
+    store.add_new_sibling(monitor.id, worker.id, user_id="alice")
+    store.set_labels(worker.id, {SCHEDULED_TASK_LAUNCH_LABEL_KEY: "task"})
+    # A long, irrelevant label history the undo must never read.
+    for index in range(60):
+        store.set_labels(worker.id, {f"omnigent.unrelated.{index}": "x"})
+    _age_session(store, worker.id, int(time.time()) - 4_200)
+
+    # The post-commit check sees a dependent that landed after the write.
+    checks = {"count": 0}
+
+    def late_dependent(conversation_id):
+        checks["count"] += 1
+        return checks["count"] > 1
+
+    monkeypatch.setattr(store, "has_child_conversation", late_dependent)
+    monkeypatch.setattr(store, "has_side_chat_dependent", lambda conversation_id: False)
+    monkeypatch.setattr(store, "has_pin_label", lambda conversation_id: False)
+    monkeypatch.setattr(
+        "omnigent.server.routes._sessions.orchestration._spawn_retention_archive_stop",
+        lambda session_id, *args, **kwargs: None,
+    )
+    deps = _idle_archive_deps(store, window=60)
+
+    with recorded_statements(db_uri=uri) as statements:
+        await fire_mod.archive_idle_launched_sessions(
+            deps,
+            SimpleNamespace(id="task", session_mode="continue", idle_archive_enabled=True),
+            store.get_conversation(monitor.id),
+        )
+
+    assert store.get_conversation(worker.id).archived is False
+    # The undo itself: one UPDATE and a two-key DELETE; no label SELECT at all
+    # in the whole undo window (the firing's reads are all projected already).
+    undo_writes = [
+        statement
+        for statement in statements
+        if "UPDATE conversations" in statement or "DELETE FROM conversation_labels" in statement
+    ]
+    assert any("archived" in statement for statement in undo_writes)
+    label_selects = [
+        statement
+        for statement in statements
+        if "FROM conversation_labels" in statement
+        and "unrelated" in statement
+        and '"key" IN' not in statement
+    ]
+    assert label_selects == [], label_selects[:1]
