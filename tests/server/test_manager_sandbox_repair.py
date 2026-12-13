@@ -253,7 +253,9 @@ def _lead_inputs(app: Any, project: str) -> list[str]:
     ]
 
 
-def _assert_full_record(prompt: str, residual: str, facts: dict[str, str]) -> None:
+def _assert_full_record(
+    prompt: str, residual: str, facts: dict[str, str], *, resent: bool = False
+) -> None:
     """The checkpoint, one valid thread and both delivery lists reach the first prompt."""
     lines = prompt.splitlines()
     assert f"CHECKED_THROUGH: {facts['checked']}" in prompt
@@ -262,21 +264,29 @@ def _assert_full_record(prompt: str, residual: str, facts: dict[str, str]) -> No
         {"thread_ts": facts["thread"], "through": facts["through"]}
     ]
     sent = next(line for line in lines if line.startswith("Already forwarded"))
-    assert sent.endswith(f"Slack {CHANNEL} {facts['sent']}")
+    assert f"Slack {CHANNEL} {facts['sent']}" in sent
     unknown = next(line for line in lines if line.startswith("Outcome unknown"))
     assert f"Slack {CHANNEL} {facts['pending']}" in unknown
     assert f"Slack {CHANNEL} {facts['unknown']}" in unknown
-    # A queued-but-rejected send is a refusal; a title refused and then sent is forwarded only.
-    failed = next(line for line in lines if line.startswith("Refused"))
-    assert f"Slack {CHANNEL} {facts['failed']}" in failed
-    assert f"Slack {CHANNEL} {facts['rejected']}" in failed
-    assert facts["sent"] not in failed
+    if resent:
+        # The replacement's later sends replace the earlier record's refusals.
+        failed = next(line for line in lines if line.startswith("Refused"))
+        assert facts["failed"] not in failed and facts["rejected"] not in failed
+        assert f"Slack {CHANNEL} {facts['failed']}" in sent
+        assert f"Slack {CHANNEL} {facts['rejected']}" in unknown
+    else:
+        # A queued-but-rejected send is a refusal; a title refused and then sent is forwarded.
+        failed = next(line for line in lines if line.startswith("Refused"))
+        assert f"Slack {CHANNEL} {facts['failed']}" in failed
+        assert f"Slack {CHANNEL} {facts['rejected']}" in failed
+        assert facts["sent"] not in failed
     # Strict: the wrong channel, a bad timestamp, free text, sender facts and quotes are dropped.
     for dropped in ("C0X", "free text", "U0SENDER", "U0BOT", QUOTED_TS):
         assert dropped not in prompt
     assert "unknown outcome and are not resent" in residual
-    assert f"Slack {CHANNEL} {facts['unknown']}" in residual.split("refused")[0]
-    assert f"Slack {CHANNEL} {facts['failed']}" in residual.split("refused")[1]
+    if not resent:
+        assert f"Slack {CHANNEL} {facts['unknown']}" in residual.split("refused")[0]
+        assert f"Slack {CHANNEL} {facts['failed']}" in residual.split("refused")[1]
 
 
 async def _old_watcher(
@@ -396,6 +406,14 @@ async def test_after_a_crash_a_later_repair_restores_one_watcher_from_the_saved_
         tasks.update(first.id, state="paused")
     elif crash == "bound_never_replied":
         first, _prompt = await _deliver(app, first.id, fake, monkeypatch)
+        # It never replies, but resends the record's refusals: one is sent, one is unknown.
+        app.state.factory.conversation_store.append(
+            first.session_id,
+            [
+                *_send("call_resent", facts["failed"], json.dumps({"queued": True})),
+                *_send("call_resent_unknown", facts["rejected"], None),
+            ],
+        )
         _finish_runs(app, first.id)
     elif crash == "replacement_gone":
         # The replacement is gone, so the next Repair can only reuse the first watcher's record.
@@ -424,7 +442,7 @@ async def test_after_a_crash_a_later_repair_restores_one_watcher_from_the_saved_
         assert residual.startswith("This is not a full recovery")
         assert "Slack threads:" not in prompt.split("<omnigent-slack-recovery>")[1]
     else:
-        _assert_full_record(prompt, residual, facts)
+        _assert_full_record(prompt, residual, facts, resent=crash == "bound_never_replied")
     if crash in ("bound_never_replied", "replacement_gone"):
         assert "may be forwarded again" in residual
     # Bound: the marker is cleared, so later polls carry no record.

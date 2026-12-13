@@ -177,9 +177,13 @@ def read_recovery_record(
         sends = _deliveries(items, "", channel_id, now)
         if not any(sends.values()):
             return None
-        # Sends from a turn that never wrote its record are still never resent.
+        # Sends from a turn that never wrote its record are still never resent; a title's
+        # newer outcome replaces the earlier record's.
+        newer = {ts for values in sends.values() for ts in values}
         merged = {
-            name: list(dict.fromkeys([*fallback.get(name, []), *values]))
+            name: list(
+                dict.fromkeys([*(ts for ts in fallback.get(name, []) if ts not in newer), *values])
+            )
             for name, values in sends.items()
         }
         return _capped({**fallback, **merged})
