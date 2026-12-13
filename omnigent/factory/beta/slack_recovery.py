@@ -160,7 +160,17 @@ def read_recovery_record(
     page = conversations.list_items(session_id, limit=RECOVERY_PAGE_ITEMS, order="desc")
     items = page.data
     texts = [_reply_text(item.data) for item in items]
-    reply = next((index for index, text in enumerate(texts) if text is not None), None)
+    reply = None
+    called = False
+    for index, item in enumerate(items):
+        # Newest first: text followed by a tool call in its own turn was progress, not a reply.
+        if isinstance(item.data, MessageData) and item.data.role == "user":
+            called = False
+        elif isinstance(item.data, FunctionCallData):
+            called = True
+        elif texts[index] is not None and not called:
+            reply = index
+            break
     if reply is None:
         if page.has_more:
             raise RecoveryUnreadable("its last complete reply is too far back to read")

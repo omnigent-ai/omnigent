@@ -126,8 +126,8 @@ def _seed_record(app: Any, session_id: str, *, threads: Any = None) -> dict[str,
     # A reply cut off after a newer CHECKED_THROUGH is not a completed record.
     interrupted = _message("assistant", f"CHECKED_THROUGH: {_iso(30)}\nSlack thr")
     interrupted.data.interrupted = True
+    # Relay-flushed progress has no phase; a tool call after it shows it isn't a reply.
     progress = _message("assistant", "Checking the channel.")
-    progress.data.phase = "commentary"
     app.state.factory.conversation_store.append(
         session_id,
         [
