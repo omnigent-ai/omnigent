@@ -656,3 +656,150 @@ def test_a_batched_write_runs_under_its_callers_deadline() -> None:
 
     assert isinstance(expired.error, WriteDeadlineExceeded)
     assert open_slot.result == "written"
+
+
+class FakeClock:
+    """Monotonic seconds that only move when a test advances them."""
+
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+
+def _replace_behind_the_owners_back(scope: LocalSpaceFiles, path: str, value: dict) -> None:
+    """A write that bypasses the owner's cache: the store itself changes the file."""
+    scope.delete_tree(path)
+    scope.create_json(path, value)
+
+
+def test_a_file_written_behind_the_owners_back_is_served_from_cache_until_the_max_age(
+    scope: LocalSpaceFiles,
+) -> None:
+    _write(scope, "data/cards/one.json", {"title": "v1"})
+    clock = FakeClock()
+    counting = CountingFiles(scope)
+    files = _cache(max_age_seconds=60, clock=clock).files(counting, SPACE, SHARED)
+    assert files.read_json("data/cards/one.json") == {"title": "v1"}
+    _replace_behind_the_owners_back(scope, "data/cards/one.json", {"title": "v2"})
+
+    clock.advance(59)
+    assert files.read_json("data/cards/one.json") == {"title": "v1"}
+    assert counting.reads == 1  # the warm read inside the max age made no store read
+
+    clock.advance(1)
+    assert files.read_json("data/cards/one.json") == {"title": "v2"}
+    assert counting.reads == 2
+
+
+def test_a_file_created_behind_the_owners_back_is_absent_only_until_the_max_age(
+    scope: LocalSpaceFiles,
+) -> None:
+    _write(scope, "data/cards/placeholder.json", {"title": "x"})
+    clock = FakeClock()
+    counting = CountingFiles(scope)
+    files = _cache(max_age_seconds=60, clock=clock).files(counting, SPACE, SHARED)
+    with pytest.raises(NotFound):
+        files.read_json("data/cards/two.json")  # the absent answer is cached
+    scope.create_json("data/cards/two.json", {"title": "new"})
+
+    clock.advance(59)
+    with pytest.raises(NotFound):
+        files.read_json("data/cards/two.json")
+    assert counting.reads == 1
+
+    clock.advance(1)
+    assert files.read_json("data/cards/two.json") == {"title": "new"}
+
+
+def test_a_listing_written_behind_the_owners_back_is_seen_after_the_max_age(
+    scope: LocalSpaceFiles,
+) -> None:
+    _write(scope, "data/cards/one.json", {"title": "v1"})
+    clock = FakeClock()
+    counting = CountingFiles(scope)
+    files = _cache(max_age_seconds=60, clock=clock).files(counting, SPACE, SHARED)
+    assert files.list_paths("data/cards") == ["one.json"]
+    scope.create_json("data/cards/two.json", {"title": "v2"})
+
+    clock.advance(59)
+    assert files.list_paths("data/cards") == ["one.json"]
+    assert counting.listings == 1
+
+    clock.advance(1)
+    assert files.list_paths("data/cards") == ["one.json", "two.json"]
+
+
+def test_a_per_viewer_entry_expires_with_the_same_max_age(scope: LocalSpaceFiles) -> None:
+    _write(scope, "data/cards/one.json", {"title": "v1"})
+    clock = FakeClock()
+    cache = _cache(max_age_seconds=60, clock=clock)
+    viewer = cache.files(CountingFiles(scope), SPACE, "viewer:bob")
+    viewer.read_json("data/cards/one.json")
+    _replace_behind_the_owners_back(scope, "data/cards/one.json", {"title": "v2"})
+
+    clock.advance(59)
+    assert viewer.read_json("data/cards/one.json") == {"title": "v1"}
+    clock.advance(1)
+    assert viewer.read_json("data/cards/one.json") == {"title": "v2"}
+
+
+def test_a_cached_record_expires_with_the_same_max_age() -> None:
+    clock = FakeClock()
+    cache = _cache(max_age_seconds=60, clock=clock)
+    cache.put_record(SPACE, {"id": SPACE, "version": 1}, cache.epoch(SPACE))
+
+    clock.advance(59)
+    assert cache.record(SPACE) == {"id": SPACE, "version": 1}
+    clock.advance(1)
+    assert cache.record(SPACE) is None
+
+
+def test_a_refill_after_expiry_that_finds_a_different_value_reports_it(
+    scope: LocalSpaceFiles,
+) -> None:
+    _write(scope, "data/cards/one.json", {"title": "v1"})
+    clock = FakeClock()
+    changed: list[tuple[str, str, str, str, str]] = []
+    files = _cache(max_age_seconds=60, clock=clock, on_refill_changed=changed.append).files(
+        CountingFiles(scope), SPACE, SHARED
+    )
+    files.read_json("data/cards/one.json")
+
+    clock.advance(60)
+    _replace_behind_the_owners_back(scope, "data/cards/one.json", {"title": "v2"})
+    assert files.read_json("data/cards/one.json") == {"title": "v2"}
+    assert changed == [(SPACE, SHARED, "data/cards", "f", "one.json")]
+
+
+def test_a_refill_after_expiry_with_the_same_value_reports_nothing(scope: LocalSpaceFiles) -> None:
+    _write(scope, "data/cards/one.json", {"title": "v1"})
+    clock = FakeClock()
+    changed: list[tuple] = []
+    files = _cache(max_age_seconds=60, clock=clock, on_refill_changed=changed.append).files(
+        CountingFiles(scope), SPACE, SHARED
+    )
+    files.read_json("data/cards/one.json")
+
+    clock.advance(60)
+    assert files.read_json("data/cards/one.json") == {"title": "v1"}
+    assert changed == []
+
+
+def test_a_fill_that_is_not_a_refill_reports_nothing(scope: LocalSpaceFiles) -> None:
+    _write(scope, "data/cards/one.json", {"title": "v1"})
+    changed: list[tuple] = []
+    files = _cache(on_refill_changed=changed.append).files(CountingFiles(scope), SPACE, SHARED)
+    files.read_json("data/cards/one.json")
+    _replace_behind_the_owners_back(scope, "data/cards/one.json", {"title": "v2"})
+    assert files.read_json("data/cards/one.json") == {"title": "v1"}
+    assert changed == []
+
+
+def test_the_max_age_must_be_positive() -> None:
+    with pytest.raises(ValueError, match="max_age_seconds"):
+        SpaceCache(max_age_seconds=0)

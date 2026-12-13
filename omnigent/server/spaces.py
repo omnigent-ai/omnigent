@@ -631,6 +631,9 @@ SPACE_OWNER_DRAIN_SECONDS = 300.0
 # The longest a Space write may run after it is accepted. The owner's grace period must exceed
 # this by the margin, so a former owner's writes have stopped before a new owner trusts its cache.
 SPACE_WRITE_DEADLINE_SECONDS = 20.0
+# The longest the owner serves a cached entry after filling it. A write this process missed (one
+# from another process, or a former owner's write that paused past the grace) is seen within it.
+SPACE_OWNER_CACHE_MAX_AGE_SECONDS = 60.0
 # Push sockets one space may hold in this process; a socket past it is closed with 4429 on
 # subscribe. Set by ``OMNIGENT_SPACES_MAX_SOCKETS_PER_SPACE`` unless the router is given a value.
 SPACE_MAX_SOCKETS_PER_SPACE_ENV = "OMNIGENT_SPACES_MAX_SOCKETS_PER_SPACE"
@@ -686,6 +689,7 @@ def create_spaces_router(
     max_subscribers_per_space: int | None = None,
     socket_lifetime_seconds: float | None = None,
     user_invalidations: list[Callable[[str], None]] | None = None,
+    owner_cache_max_age_seconds: float | None = None,
 ) -> APIRouter:
     """Build the spaces router, mounted under ``/v1``.
 
@@ -700,6 +704,8 @@ def create_spaces_router(
         cache is loaded.
     :param flag_warmup_seconds: How long the feature must have been on in this process before
         the cache is filled or served.
+    :param owner_cache_max_age_seconds: The longest a cached entry is served after it was filled;
+        an older entry is refilled from the store. Defaults to the module's value.
     """
     if owner_grace_seconds is None:
         owner_grace_seconds = SPACE_OWNER_GRACE_SECONDS
@@ -714,7 +720,13 @@ def create_spaces_router(
     warmup_seconds = (
         SPACE_OWNER_FLAG_WARMUP_SECONDS if flag_warmup_seconds is None else flag_warmup_seconds
     )
-    owner_cache = SpaceCache()
+    owner_cache = SpaceCache(
+        max_age_seconds=(
+            SPACE_OWNER_CACHE_MAX_AGE_SECONDS
+            if owner_cache_max_age_seconds is None
+            else owner_cache_max_age_seconds
+        )
+    )
     hub = SpaceUpdateHub(
         max_subscribers_per_space=_max_subscribers_per_space(max_subscribers_per_space)
     )
