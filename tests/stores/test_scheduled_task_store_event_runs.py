@@ -620,6 +620,21 @@ def test_a_retryable_failure_returns_the_others_to_wait_for_the_retry(
     assert f"retry:3:{leader.trigger_key}" in _pending_by_occurrence(store)
 
 
+def test_a_run_now_retry_leaves_the_tasks_events_claimable(
+    store: SqlAlchemyScheduledTaskStore,
+) -> None:
+    task = _event_task(store)
+    # A Run now that failed and waits for its retry on the task's host.
+    store.request_manual_run(task, now=1_000, trigger_key="retry:1:manual:1", host_id=task.host_id)
+    _record_batch(store, task, ["s1"], now=1_001)
+
+    # That retry can't take the event along, so the event is claimed now.
+    claimed = store.claim_pending_event_runs(
+        _pending_by_occurrence(store)["s1"], now=1_002, lease_seconds=120, limit=50
+    )
+    assert claimed is not None
+
+
 def test_a_retryable_failure_without_a_retry_left_fails_the_whole_group(
     store: SqlAlchemyScheduledTaskStore,
 ) -> None:

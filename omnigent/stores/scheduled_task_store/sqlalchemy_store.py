@@ -721,7 +721,9 @@ def _waiting_event_retry(
     events share one host, so the first is nearly always it.
     """
     rows = session.execute(
-        select(SqlScheduledTaskRun.id, SqlScheduledTaskRun.host_id)
+        select(
+            SqlScheduledTaskRun.id, SqlScheduledTaskRun.host_id, SqlScheduledTaskRun.trigger_key
+        )
         .where(
             SqlScheduledTaskRun.workspace_id == task.workspace_id,
             SqlScheduledTaskRun.scheduled_task_id == task.id,
@@ -731,7 +733,15 @@ def _waiting_event_retry(
         .order_by(SqlScheduledTaskRun.scheduled_at, SqlScheduledTaskRun.id)
         .limit(_EVENT_RETRY_READ_LIMIT)
     ).all()
-    return next((row.id for row in rows if row.host_id == host_id), None)
+    # Only an event's retry can take the waiting events along; a Run now retry can't.
+    return next(
+        (
+            row.id
+            for row in rows
+            if row.host_id == host_id and is_event_trigger_key(row.trigger_key or "")
+        ),
+        None,
+    )
 
 
 def _claim_event_followers(
