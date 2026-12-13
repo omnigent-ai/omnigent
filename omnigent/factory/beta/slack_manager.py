@@ -1076,17 +1076,6 @@ def ensure_manager(
             # The target is committed: the prepared session is the watcher's,
             # and nothing after this point may discard it.
             attached = True
-            # The watcher continues the prepared session: mark it as a
-            # continue target so idle retention keeps the manager's session.
-            # Best-effort after the durable attachment: a factory without
-            # the store skips it, the firing marks the session anyway, and a
-            # failed write must not pause the watcher or drop its session.
-            conversations = factory.conversation_store
-            if conversations is not None and prepared_session is not None:
-                try:
-                    conversations.note_continuation_target(prepared_session.session_id, None)
-                except Exception:
-                    _logger.exception("Could not mark the Slack watcher's session as continued")
             if pending is not None:
                 cleanup_pending_manager(
                     factory,
