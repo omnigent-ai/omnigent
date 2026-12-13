@@ -1522,7 +1522,10 @@ def _enrich_ticket_entry(
     *,
     owner_user_id: str | None,
     ticket_cache: dict[tuple[str, str], dict[str, Any] | None],
+    project_cache: dict[str, bool] | None = None,
 ) -> dict[str, Any]:
+    """:param project_cache: Whether each project exists and the owner can read it,
+    decided once per render and shared by its tickets, refusals included."""
     wiring = _wiring
     if wiring is None or wiring.factory_runtime is None:
         return entry
@@ -1533,11 +1536,13 @@ def _enrich_ticket_entry(
     cache_key = (project_id, ticket_id)
     if cache_key not in ticket_cache:
         factory = wiring.factory_runtime
-        project = factory.project(project_id)
-        if project is None or (
-            wiring.permission_store is not None
-            and not _reads_project(factory, project, owner_user_id)
-        ):
+        readable = {} if project_cache is None else project_cache
+        if project_id not in readable:
+            project = factory.project(project_id)
+            readable[project_id] = project is not None and (
+                wiring.permission_store is None or _reads_project(factory, project, owner_user_id)
+            )
+        if not readable[project_id]:
             ticket_cache[cache_key] = None
         else:
             ticket = factory.tickets.get_ticket(project_id, ticket_id)
@@ -1689,6 +1694,7 @@ def render_events_prompt(
     conv_cache: dict[str, Conversation | None] = {}
     ticket_cache: dict[tuple[str, str], dict[str, Any] | None] = {}
     grant_cache: dict[tuple[str, str], bool] = {}
+    project_cache: dict[str, bool] = {}
     lines: list[str] = []
     left_out: list[tuple[int, EventOutOfScope]] = []
     for position, trigger_key in enumerate(trigger_keys):
@@ -1724,7 +1730,10 @@ def render_events_prompt(
                 )
             elif "ticket_id" in entry:
                 entry = _enrich_ticket_entry(
-                    entry, owner_user_id=owner_user_id, ticket_cache=ticket_cache
+                    entry,
+                    owner_user_id=owner_user_id,
+                    ticket_cache=ticket_cache,
+                    project_cache=project_cache,
                 )
         except Exception:
             _logger.debug("Could not read details of an omnigent trigger event", exc_info=True)

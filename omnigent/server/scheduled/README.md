@@ -555,7 +555,9 @@ after that many newer ones could be recorded again.
 The host owner claims the runs on a later poll like a Run now request (within
 `poll_seconds`, 15 s by default). A batch that recorded runs wakes this replica's
 scheduler to poll at once (`PersistentTaskScheduler.wake`). While
-`session_triggers` is on, claiming one of a task's event runs takes the task's
+`session_triggers` is on, and the fire callback delivers groups (the built-in
+executor, or a custom `on_fire` whose `ScheduledTaskDispatchHooks` sets
+`delivers_event_groups`), claiming one of a task's event runs takes the task's
 other pending first tries of events for the same host with it, up to
 `EVENT_GROUP_LIMIT` (50) oldest first, under one lease
 (`claim_pending_event_runs`). It reads the task's 50 oldest pending first tries
@@ -578,8 +580,8 @@ never began and `failed` after. So after a crash before the prompt went out, eac
 event gets its own retry; after it went out, the claimed run is decided from its
 session as usual and the others are recorded `failed`, though their events were
 delivered, as a single run that crashed before recording its session is. None of
-them can be found `running` beside it, on an older release either. While
-`session_triggers` is off, an event run is claimed alone, as before, and its fire
+them can be found `running` beside it, on an older release either. While `session_triggers` is off, or the fire callback sends
+one run's event, an event run is claimed alone, as before; while off, its fire
 skips it.
 
 When the runs fire, `render_events_prompt` rebuilds each event from its key, a

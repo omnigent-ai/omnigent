@@ -536,6 +536,11 @@ class ScheduledTaskDispatchHooks:
 
     Leave ``on_fire`` and ``on_expired`` unset to use the built-in executor,
     which acts as the owner through ``fire_identity`` when one is given.
+
+    The built-in executor delivers a task's pending events together: a claim takes the
+    others with the claimed run (``StartupLease.followers``), and they get its outcome.
+    A custom ``on_fire`` gets one event run per claim, as before, unless it sets
+    ``delivers_event_groups`` to say it sends every follower's event too.
     """
 
     on_fire: ClaimedFire | None = None
@@ -545,6 +550,12 @@ class ScheduledTaskDispatchHooks:
     dispatch_enabled: DispatchEnabled = _always_enabled
     poll_interval: PollInterval | None = None
     fire_stagger: FireStagger | None = None
+    delivers_event_groups: bool = False
+
+    @property
+    def groups_events(self) -> bool:
+        """Whether the scheduler may claim a task's events together for this executor."""
+        return self.on_fire is None or self.delivers_event_groups
 
     def __post_init__(self) -> None:
         if (self.on_fire is None) != (self.on_expired is None):
@@ -574,6 +585,7 @@ class PersistentTaskScheduler:
         fire_stagger: FireStagger | None = None,
         busy_until: BusyUntil | None = None,
         session_busy: SessionBusy | None = None,
+        groups_events: bool = False,
         now: Callable[[], float] = time.time,
         poll_seconds: float = DEFAULT_SCHEDULER_CONFIG.poll_seconds,
         renewal_seconds: float = DEFAULT_SCHEDULER_CONFIG.renewal_seconds,
@@ -602,6 +614,9 @@ class PersistentTaskScheduler:
         self._fire_stagger = fire_stagger
         self._busy_until = busy_until
         self._session_busy = session_busy
+        # Whether *on_fire* delivers the events claimed with a run (its lease's followers);
+        # otherwise each event run is claimed alone.
+        self._groups_events = groups_events
         self._now = now
         self._poll_seconds = config.poll_seconds
         self._renewal_seconds = config.renewal_seconds
@@ -788,7 +803,11 @@ class PersistentTaskScheduler:
                 # it retries, a deferred one after its backoff. So it starts once due, not early.
                 if retry_attempt(run.trigger_key) > 0 and run.scheduled_at > self._now() + 1:
                     continue
-                if is_event_trigger_key(run.trigger_key) and session_triggers.enabled():
+                if (
+                    self._groups_events
+                    and is_event_trigger_key(run.trigger_key)
+                    and session_triggers.enabled()
+                ):
                     if (run.workspace_id, run.id) in grouped:
                         continue
                     if not await self._event_run_held(run, busy):
@@ -797,8 +816,8 @@ class PersistentTaskScheduler:
                             for follower in await self._start_events(run)
                         )
                     continue
-                # With triggers off, an event run left pending is claimed alone, as
-                # before, and its fire skips it (session_triggers_off).
+                # With triggers off, or a fire that sends one run's event, an event run
+                # is claimed alone, as before; while off, its fire skips it.
                 waits, queued_task = False, None
                 if is_queued_trigger_key(run.trigger_key):
                     waits, queued_task = await self._queued_run_waits(run)

@@ -8,6 +8,7 @@ IDs-only prompt a run sends.
 from __future__ import annotations
 
 import hashlib
+import re
 import threading
 import time
 import uuid
@@ -1189,3 +1190,54 @@ def test_only_the_first_listed_tasks_sessions_wake_the_scheduler(
         assert wakes == [None]
     finally:
         session_triggers.install_scheduler_wake(None)
+
+
+def test_tickets_of_one_project_read_it_once_per_render(stores: _Stores, db_uri: str) -> None:
+    from omnigent.factory import tickets
+    from omnigent.factory.access import FactoryCaller
+    from omnigent.factory.runtime import FactoryRuntime
+    from omnigent.factory.share_provider import SqlProjectShareProvider
+    from omnigent.server.scheduled.session_triggers import render_events_prompt
+    from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+    from tests._helpers.statements import recorded_statements
+
+    created = SqlAlchemyProjectStore(db_uri).create(uuid.uuid4().hex, "Board", ALICE)
+    factory = FactoryRuntime(
+        db_uri,
+        enabled_for=lambda _owner: True,
+        access_provider=SqlProjectShareProvider(db_uri),
+        project_store=SqlAlchemyProjectStore(db_uri),
+        conversation_store=stores.conversations,
+    )
+    try:
+        project = factory.settings.update(
+            created.id, actor_user_id=ALICE, changes={"enabled": True}
+        )
+        assert project is not None
+        level = factory.project_level(project, ALICE)
+        assert level is not None
+        caller = FactoryCaller(ALICE, project, level, None)
+        ids = [
+            tickets.create_ticket(factory, caller, title=title)["id"]
+            for title in ("Fix the flake", "Ship the docs")
+        ]
+        keys = [
+            f"event:omnigent:ticket:{project.id}:{ticket_id}:1:ticket.created" for ticket_id in ids
+        ]
+        session_triggers.configure(
+            stores.tasks,
+            stores.conversations,
+            stores.permissions,
+            factory_runtime=factory,
+            is_enabled=lambda: True,
+        )
+        with recorded_statements(db_uri) as statements:
+            rendered, _ = render_events_prompt("Watch tickets.", keys, owner_user_id=ALICE)
+    finally:
+        session_triggers.configure(None)
+        factory.close()
+    # Both tickets' details, from one read of their project.
+    assert '"ticket_title": "Fix the flake"' in rendered
+    assert '"ticket_title": "Ship the docs"' in rendered
+    project_reads = [sql for sql in statements if re.search(r"FROM projects\b", sql)]
+    assert len(project_reads) == 1, project_reads

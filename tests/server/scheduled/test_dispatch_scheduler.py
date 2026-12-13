@@ -3485,7 +3485,7 @@ async def test_events_wait_while_the_continued_session_is_busy_then_go_out_toget
     session_busy = AsyncMock(side_effect=lambda _task: busy)
     fire = AsyncMock()
     scheduler = PersistentTaskScheduler(
-        store, fire, AsyncMock(), session_busy=session_busy, now=clock.now
+        store, fire, AsyncMock(), session_busy=session_busy, groups_events=True, now=clock.now
     )
     _record_events(store, task, ["s1", "s2", "s3"], int(clock.now()))
     claim = store.claim_pending_event_runs
@@ -3545,7 +3545,12 @@ async def test_events_left_pending_while_triggers_are_off_go_to_their_skip_unrea
         session_busy = AsyncMock(return_value=True)
         fire = AsyncMock()
         scheduler = PersistentTaskScheduler(
-            store, fire, AsyncMock(), session_busy=session_busy, now=clock.now
+            store,
+            fire,
+            AsyncMock(),
+            session_busy=session_busy,
+            groups_events=True,
+            now=clock.now,
         )
         _record_events(store, task, ["s1", "s2"], int(clock.now()))
 
@@ -3642,3 +3647,48 @@ async def test_a_lost_lease_stops_leaving_the_leading_run_out(store) -> None:
     store.transition_starting_run(leader, now=clock.now, status="failed", expired=True)
     with pytest.raises(StartupLeaseLost):
         await lease.leave_out([leader], error="moved", error_code="event_out_of_scope")
+
+
+async def test_a_fire_that_sends_one_event_gets_each_event_run_alone(store, db_uri) -> None:
+    from omnigent.server.scheduled import session_triggers
+    from omnigent.server.scheduled.dispatch_scheduler import ScheduledTaskDispatchHooks
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+
+    clock = FakeClock(1_800_000_000)
+    task = _continuing_event_task(store)
+    delivered: list[str] = []
+
+    async def send_one(_task, lease) -> None:
+        # A custom executor from before groups: it sends the run it was given.
+        assert lease.followers == []
+        others = [r for r in store.list_runs(task.id)[0] if r.id != lease.run.id]
+        # The other event isn't finished before its own delivery.
+        assert all(r.status in ("scheduled", "starting") for r in others)
+        delivered.append(lease.run.trigger_key)
+        await lease.finish("succeeded", conversation_id=task.session_id)
+
+    hooks = ScheduledTaskDispatchHooks(send_one, AsyncMock())
+    session_triggers.configure(
+        store, SqlAlchemyConversationStore(db_uri), None, is_enabled=lambda: True
+    )
+    try:
+        scheduler = PersistentTaskScheduler(
+            store,
+            hooks.on_fire,
+            hooks.on_expired,
+            session_busy=AsyncMock(return_value=False),
+            groups_events=hooks.groups_events,
+            now=clock.now,
+        )
+        _record_events(store, task, ["s1", "s2"], int(clock.now()))
+        await scheduler.poll_once()
+        await _drain(scheduler)
+    finally:
+        session_triggers.configure(None)
+    runs = store.list_runs(task.id)[0]
+    assert sorted(delivered) == sorted(r.trigger_key for r in runs)
+    assert [r.status for r in runs] == ["succeeded", "succeeded"]
+    assert ScheduledTaskDispatchHooks().groups_events
+    assert ScheduledTaskDispatchHooks(
+        send_one, AsyncMock(), delivers_event_groups=True
+    ).groups_events
