@@ -6,9 +6,11 @@ the session list trust that row, so the UI shows "Working…" until Stop clears 
 reaches the runner with no turn to cancel. ``test_orphaned_running_session_stop`` covers the
 same symptom when the runner is gone; this covers it with the runner still connected.
 
-Journey: run one in-process turn to completion, persist ``running`` on the row, restart the
-server so its status cache is cold, then send ``interrupt`` or ``stop_session`` and expect the
-snapshot, session list, and stored row to report ``idle``.
+Journey: run one in-process turn to completion, persist ``running`` on the row, and restart
+the server so its status cache is cold. The runner's reconnect reports no turn running, so the
+server settles the row to ``idle`` itself. Restart again on the idle row, persist ``running``
+once the runner is back, then send ``interrupt`` or ``stop_session`` and expect the snapshot,
+session list, and stored row to report ``idle``.
 
 Excluded from default ``pytest`` runs via ``--ignore=tests/e2e``. Invoke with::
 
@@ -49,6 +51,16 @@ def _snapshot_status(client: httpx.Client, session_id: str) -> str | None:
     except httpx.HTTPError:
         return None
     return response.json().get("status")
+
+
+def _runner_online(client: httpx.Client, session_id: str) -> bool:
+    """Whether the session's runner is connected to the current server."""
+    try:
+        response = client.get("/health", params={"session_id": session_id})
+        response.raise_for_status()
+    except httpx.HTTPError:
+        return False
+    return bool((response.json().get("session") or {}).get("runner_online"))
 
 
 def _listed_status(client: httpx.Client, session_id: str) -> str | None:
@@ -110,11 +122,24 @@ def test_stop_clears_a_stale_running_session(
             )
 
             # A lost idle edge: running on the row, then a restart so no cache contradicts it.
+            # The runner's reconnect re-initializes the session and reports no turn running,
+            # so the server settles the stale row itself.
             store = SqlAlchemyConversationStore(stack.database_uri)
             store.set_session_live_status(session_id, "running")
-            stored = store.get_conversation(session_id)
-            assert stored is not None and stored.live_status == "running", "precondition"
             stack.restart_server()
+            poll_until(
+                lambda: (
+                    (stored := store.get_conversation(session_id)) is not None
+                    and stored.live_status == "idle"
+                ),
+                timeout_s=60,
+            )
+
+            # Restart on the idle row, which the reconnect leaves alone; a row going stale
+            # after that, with the cache still cold, has nothing to settle it but Stop.
+            stack.restart_server()
+            poll_until(lambda: _runner_online(client, session_id), timeout_s=60)
+            store.set_session_live_status(session_id, "running")
             assert _snapshot_status(client, session_id) == "running", "precondition"
             assert _listed_status(client, session_id) == "running", "precondition"
 

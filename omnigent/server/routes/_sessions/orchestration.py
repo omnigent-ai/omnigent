@@ -530,6 +530,7 @@ if TYPE_CHECKING:
     from omnigent.entities.workflow import Workflow
     from omnigent.factory.runtime import FactoryRuntime
     from omnigent.server.host_session_recovery import HostSessionRecoverer
+    from omnigent.session_recovery import SessionRecovery
 
 
 def _harness_elicitation_request_fingerprint(params: ElicitationRequestParams) -> str:
@@ -5141,6 +5142,7 @@ async def _publish_runner_recovered_status_impl(
     conversation_store: ConversationStore,
     *,
     require_disconnect_code: bool = False,
+    status_intake: int | None = None,
 ) -> None:
     """
     Clear a stale failed session status after runner recovery.
@@ -5179,9 +5181,12 @@ async def _publish_runner_recovered_status_impl(
         rebind/handshake), clear any stale ``failed`` state. Error labels are
         cleared in both cases; a passive reconnect keeps the run-interruption
         marker so the Inbox can still offer to resume the lost turn.
+    :param status_intake: The recovery's observation intake, so newer edges still win;
+        a fresh intake when omitted.
     :returns: None.
     """
-    status_intake = _next_status_intake()
+    if status_intake is None:
+        status_intake = _next_status_intake()
     if _session_status_cache.get(session_id) != "failed":
         return
     # A passive reconnect must distinguish a benign runner disconnect
@@ -5453,12 +5458,7 @@ async def _mark_runner_sessions_offline_once(
                 conv.id,
             )
             continue
-        if (
-            recovery is not None
-            and recovery.host_id == conv.host_id
-            and recovery.runner_id == conv.runner_id
-            and recovery.phase in {"pending", "launching", "dispatching", "submitted"}
-        ):
+        if _host_recovery_owns_turn(recovery, conv):
             continue
         _publish_status(
             conv.id,
@@ -11218,37 +11218,79 @@ async def _relay_runner_stream(
             return
 
 
-async def _fail_turn_lost_with_runner(
-    session_id: str, conversation_store: ConversationStore, runner_id: str | None
-) -> None:
-    """
-    Fail a turn whose runner is gone, as a runner disconnect.
+_RUNNER_DISCONNECT_ERROR = ErrorDetail(
+    code="runner_disconnected",
+    message="Runner disconnected unexpectedly.",
+)
 
-    Publish a failed status so the client's SSE stream sees a clean error event
-    instead of silent truncation (#1114). The cause is also persisted as durable
-    labels, so snapshots and child summaries can tell a benign disconnect from a
-    real task failure; the next ``running`` edge clears them like other failures.
-    """
-    disconnect_error = ErrorDetail(
-        code="runner_disconnected",
-        message="Runner disconnected unexpectedly.",
+
+def _host_recovery_owns_turn(recovery: SessionRecovery | None, conv: Conversation) -> bool:
+    """Whether host recovery is still resuming this session's turn on its runner."""
+    return (
+        recovery is not None
+        and recovery.host_id == conv.host_id
+        and recovery.runner_id == conv.runner_id
+        and recovery.phase in {"pending", "launching", "dispatching", "submitted"}
     )
+
+
+def _publish_turn_lost_with_runner(
+    session_id: str, *, status_intake: int | None = None
+) -> tuple[bool, str | None]:
+    """
+    Publish a failed status for a turn whose runner is gone, as a runner disconnect.
+
+    The client's SSE stream then sees a clean error event instead of silent
+    truncation (#1114).
+
+    :param status_intake: The observation's intake, so newer edges still win.
+    :returns: Whether the failure applied, and the turn it ended.
+    """
     turn_id = _session_active_response_cache.get(session_id)
     _publish_status(
         session_id,
         "failed",
-        disconnect_error,
+        _RUNNER_DISCONNECT_ERROR,
         failure_origin="runner_disconnected_mid_turn",
+        status_intake=status_intake,
     )
-    await record_subagent_activity(
-        session_id, "returned", conversation_store, turn_id=turn_id, status="failed"
-    )
+    return _session_status_cache.get(session_id) == "failed", turn_id
+
+
+async def _record_turn_lost_with_runner(
+    session_id: str,
+    conversation_store: ConversationStore,
+    runner_id: str | None,
+    turn_id: str | None,
+    *,
+    conversation: Conversation | None = None,
+) -> None:
+    """
+    Record a published disconnect failure for the parent and in durable labels.
+
+    The labels let snapshots and child summaries tell a benign disconnect from a
+    real task failure; the next ``running`` edge clears them like other failures.
+
+    :param conversation: The session, when loaded; a root has no parent to tell.
+    """
+    if conversation is None or conversation.parent_conversation_id is not None:
+        await record_subagent_activity(
+            session_id, "returned", conversation_store, turn_id=turn_id, status="failed"
+        )
     await _persist_session_status_error_labels(
         session_id,
-        disconnect_error,
+        _RUNNER_DISCONNECT_ERROR,
         conversation_store,
         owner_runner_id=runner_id,
     )
+
+
+async def _fail_turn_lost_with_runner(
+    session_id: str, conversation_store: ConversationStore, runner_id: str | None
+) -> None:
+    """Fail a turn whose runner is gone, as a runner disconnect."""
+    _, turn_id = _publish_turn_lost_with_runner(session_id)
+    await _record_turn_lost_with_runner(session_id, conversation_store, runner_id, turn_id)
 
 
 async def _relay_runner_stream_once(
