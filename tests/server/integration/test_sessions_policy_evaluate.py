@@ -564,6 +564,77 @@ async def test_cost_gate_judges_each_sub_agent_flush_once_it_returns(
     await poll_until_async(lambda: root_badge() == 3.0, timeout_s=budget(10))
 
 
+async def test_cost_gate_judges_a_solo_sessions_flush_once_it_returns(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A session with no sub-agents is gated on its own latest spend, and its badge shows it.
+
+    Its subtree is itself, so the gate, which reads the stored usage, and the
+    badge, which the post's roll-up publishes, must agree on every report.
+    """
+    from omnigent.server.feature_flags import resolve_feature_flags
+    from tests._helpers.polling import poll_until_async
+    from tests.budgets import budget
+
+    # The solo-session roll-up follows serving_capacity.
+    flags = resolve_feature_flags({"OMNIGENT_FEATURES": "serving_capacity"})
+    monkeypatch.setattr("omnigent.server.feature_flags._serving_feature_flags", lambda: flags)
+    published: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        "omnigent.server.routes.sessions.session_stream.publish",
+        lambda session_id, event: published.append(event),
+    )
+    agent = await create_test_agent(
+        client,
+        guardrails={
+            "policies": {
+                "session_cost_guard": {
+                    "type": "function",
+                    "function": {
+                        "path": "omnigent.policies.builtins.cost.cost_budget",
+                        "arguments": {"max_cost_usd": 1.0},
+                    },
+                }
+            }
+        },
+    )
+    session_id = await _create_session(client, agent["id"])
+
+    async def flush(cost: float) -> None:
+        resp = await client.post(
+            f"/v1/sessions/{session_id}/events",
+            json={"type": "external_session_usage", "data": {"cumulative_cost_usd": cost}},
+        )
+        assert resp.status_code == 202, resp.text
+
+    async def verdict() -> str:
+        resp = await client.post(
+            f"/v1/sessions/{session_id}/policies/evaluate",
+            json=_tool_call_request("Bash"),
+        )
+        assert resp.status_code == 200, resp.text
+        return resp.json()["result"]
+
+    def badge() -> float | None:
+        costs = [
+            event["total_cost_usd"]
+            for event in published
+            if event.get("type") == "session.usage"
+            and event.get("conversation_id") == session_id
+            and "total_cost_usd" in event
+        ]
+        return costs[-1] if costs else None
+
+    await flush(0.5)
+    assert await verdict() == "POLICY_ACTION_ALLOW"
+    assert badge() == 0.5
+    await flush(3.0)
+    assert await verdict() == "POLICY_ACTION_DENY"
+    await poll_until_async(lambda: badge() == 3.0, timeout_s=budget(10))
+
+
 async def test_missing_session_returns_404(
     client: httpx.AsyncClient,
 ) -> None:
