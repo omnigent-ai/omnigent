@@ -16,6 +16,7 @@ import asyncio
 import base64
 import binascii
 import contextlib
+import json
 import logging
 import math
 import os
@@ -24,7 +25,7 @@ import sys
 import time
 import uuid
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import TypeAlias, TypedDict, cast
 from urllib.parse import quote, urlsplit, urlunsplit
 
@@ -49,8 +50,11 @@ from omnigent.runner.identity import (
 from omnigent.runner.transports.ws_tunnel.diagnostics import TunnelDiagnostics
 from omnigent.runner.transports.ws_tunnel.event_delivery import RunnerEventDispatcher
 from omnigent.runner.transports.ws_tunnel.frames import (
+    CAP_REQUEST_BODY_CHUNKS,
+    CHUNKED_BODY_ENCODING,
     EVENT_INGEST_CAPABILITY,
     RUNNER_IDLE_SHUTDOWN_CLOSE_REASON,
+    BodyChunk,
     EventAckFrame,
     EventReadyFrame,
     HelloFrame,
@@ -65,6 +69,7 @@ from omnigent.runner.transports.ws_tunnel.frames import (
     WSFrame,
     WSOpenFrame,
     decode_body,
+    decode_body_chunk,
     decode_frame,
     encode_body,
     encode_frame,
@@ -266,6 +271,7 @@ async def dispatch_via_asgi(
     app: _ASGIApp,
     frame: RequestFrame,
     send_text: Callable[[str], Awaitable[None]],
+    body: bytes | None = None,
 ) -> None:
     """Run a tunneled ``request`` frame through the runner's ASGI app
     and stream the response back as frames via ``send_text``.
@@ -274,8 +280,13 @@ async def dispatch_via_asgi(
     :param frame: The incoming ``request`` frame the server sent.
     :param send_text: Async callback that writes a frame onto the
         WebSocket back to the server (typically ``ws.send_text``).
+    :param body: The request body reassembled from its chunks, for a frame
+        whose body didn't ride inside it.
     """
-    body_bytes = decode_body(frame.body, frame.encoding) if frame.body is not None else b""
+    if body is not None:
+        body_bytes = body
+    else:
+        body_bytes = decode_body(frame.body, frame.encoding) if frame.body is not None else b""
     from omnigent.runner.session_instructions_refresh import refresh_only
 
     app = refresh_only(app)
@@ -1307,6 +1318,8 @@ async def _serve_tunnel_once(
     dispatch_tasks: dict[str, asyncio.Task[None]] = {}
     passive_dispatch_tasks: set[asyncio.Task[None]] = set()
     ws_channels: dict[str, _RunnerWSChannel] = {}
+    # Requests whose body is still arriving as chunks; they die with the connection.
+    pending_bodies: dict[str, PendingRequestBody] = {}
     # Identify as a first-party client so the server's WebSocket origin
     # guard (CSWSH protection) allows the handshake — this runner is not a
     # browser and would otherwise rely on the permissive missing-origin
@@ -1404,6 +1417,7 @@ async def _serve_tunnel_once(
                 event_dispatcher=event_dispatcher,
                 diagnostics=diagnostics,
                 passive_dispatch_tasks=passive_dispatch_tasks,
+                pending_bodies=pending_bodies,
             )
 
         async def receive_frame() -> None:
@@ -1666,6 +1680,7 @@ async def _serve_tunnel_once(
                 await suspend_task
             await _cancel_dispatch_tasks(dispatch_tasks)
             await _cancel_ws_channels(ws_channels)
+            pending_bodies.clear()
     # Read after the context closed the socket: a clean 1000/1001 close ends
     # the iteration without an exception, and only the connection knows its frames.
     details = _CloseDetails.from_connection(ws)
@@ -1779,6 +1794,7 @@ async def _send_hello(
                 runner_version=runner_version,
                 frame_protocol_version=1,
                 capabilities=[
+                    CAP_REQUEST_BODY_CHUNKS,
                     CAP_FILESYSTEM_ATTACHMENTS,
                     CAP_FILESYSTEM_ATTACHMENT_DELIVERY,
                     CAP_MCP_REGISTRY,
@@ -1820,6 +1836,7 @@ async def _handle_tunnel_frame(
     event_dispatcher: RunnerEventDispatcher | None = None,
     diagnostics: TunnelDiagnostics | None = None,
     passive_dispatch_tasks: set[asyncio.Task[None]] | None = None,
+    pending_bodies: dict[str, PendingRequestBody] | None = None,
 ) -> None:
     """Handle one server-to-runner tunnel frame.
 
@@ -1838,10 +1855,17 @@ async def _handle_tunnel_frame(
         see :func:`serve_tunnel`.
     :param diagnostics: Connection-local application frame and heartbeat observations.
     :param passive_dispatch_tasks: Connection-owned subscriptions that can safely reconnect.
+    :param pending_bodies: Connection-owned requests waiting for their body chunks;
+        ``None`` when this connection doesn't accept chunked bodies.
     :returns: None.
     """
     if diagnostics is not None:
         diagnostics.frame_received()
+    if isinstance(raw, bytes) and pending_bodies is not None:
+        chunk = decode_body_chunk(raw)
+        if chunk is not None:
+            await _receive_body_chunk(app, chunk, send_text, dispatch_tasks, pending_bodies)
+            return
     try:
         text = raw.decode("utf-8") if isinstance(raw, bytes) else raw
         frame = decode_frame(text)
@@ -1868,11 +1892,10 @@ async def _handle_tunnel_frame(
     elif isinstance(frame, RequestFrame):
         if on_activity is not None:
             on_activity()
-        task = asyncio.create_task(
-            dispatch_via_asgi(app, frame, send_text),
-            name=f"ws-tunnel-dispatch:{frame.id}",
-        )
-        dispatch_tasks[frame.id] = task
+        if frame.encoding == CHUNKED_BODY_ENCODING:
+            await _expect_body_chunks(app, frame, send_text, dispatch_tasks, pending_bodies)
+            return
+        task = _start_dispatch(app, frame, send_text, dispatch_tasks)
         path = frame.path.split("?", 1)[0].split("/")
         if (
             passive_dispatch_tasks is not None
@@ -1884,10 +1907,12 @@ async def _handle_tunnel_frame(
         ):
             passive_dispatch_tasks.add(task)
             task.add_done_callback(passive_dispatch_tasks.discard)
-        task.add_done_callback(_forget_dispatch_task(dispatch_tasks, frame.id))
     elif isinstance(frame, RequestCancelFrame):
         if on_activity is not None:
             on_activity()
+        if pending_bodies is not None:
+            # Cancelled before its body was complete: drop what arrived.
+            pending_bodies.pop(frame.id, None)
         dispatch_task = dispatch_tasks.get(frame.id)
         if dispatch_task is not None:
             dispatch_task.cancel()
@@ -2148,6 +2173,128 @@ def _forget_ws_channel(
             )
 
     return _callback
+
+
+@dataclass
+class PendingRequestBody:
+    """A request whose body is still arriving as chunks.
+
+    :param frame: The request frame, which announced ``body_length`` bytes.
+    :param data: The body bytes received so far.
+    """
+
+    frame: RequestFrame
+    data: bytearray = field(default_factory=bytearray)
+
+
+def _start_dispatch(
+    app: _ASGIApp,
+    frame: RequestFrame,
+    send_text: Callable[[str], Awaitable[None]],
+    dispatch_tasks: dict[str, asyncio.Task[None]],
+    body: bytes | None = None,
+) -> asyncio.Task[None]:
+    """Dispatch a request frame on its own task, tracked until it completes.
+
+    :param app: Runner ASGI application.
+    :param frame: The request frame.
+    :param send_text: Async WebSocket text sender.
+    :param dispatch_tasks: Mutable request-id-to-task map.
+    :param body: A body reassembled from chunks, if the frame didn't carry it.
+    :returns: The dispatch task.
+    """
+    task = asyncio.create_task(
+        dispatch_via_asgi(app, frame, send_text, body),
+        name=f"ws-tunnel-dispatch:{frame.id}",
+    )
+    dispatch_tasks[frame.id] = task
+    task.add_done_callback(_forget_dispatch_task(dispatch_tasks, frame.id))
+    return task
+
+
+async def _expect_body_chunks(
+    app: _ASGIApp,
+    frame: RequestFrame,
+    send_text: Callable[[str], Awaitable[None]],
+    dispatch_tasks: dict[str, asyncio.Task[None]],
+    pending_bodies: dict[str, PendingRequestBody] | None,
+) -> None:
+    """Hold a request frame until the body chunks it announced arrive.
+
+    :param app: Runner ASGI application.
+    :param frame: A request frame with ``encoding="chunks"``.
+    :param send_text: Async WebSocket text sender.
+    :param dispatch_tasks: Mutable request-id-to-task map.
+    :param pending_bodies: Connection-owned requests waiting for chunks.
+    """
+    if pending_bodies is None or frame.body_length is None:
+        await _send_invalid_body_response(send_text, frame.id, "chunked request body not accepted")
+        return
+    if frame.body_length == 0:
+        _start_dispatch(app, frame, send_text, dispatch_tasks, body=b"")
+        return
+    pending_bodies[frame.id] = PendingRequestBody(frame)
+
+
+async def _receive_body_chunk(
+    app: _ASGIApp,
+    chunk: BodyChunk,
+    send_text: Callable[[str], Awaitable[None]],
+    dispatch_tasks: dict[str, asyncio.Task[None]],
+    pending_bodies: dict[str, PendingRequestBody],
+) -> None:
+    """Add a body chunk to its request, and dispatch the request once it is whole.
+
+    :param app: Runner ASGI application.
+    :param chunk: The decoded chunk.
+    :param send_text: Async WebSocket text sender.
+    :param dispatch_tasks: Mutable request-id-to-task map.
+    :param pending_bodies: Connection-owned requests waiting for chunks.
+    """
+    pending = pending_bodies.get(chunk.request_id)
+    if pending is None:
+        # Its request was cancelled, or the frame announcing it never came.
+        _logger.debug(
+            "runner: dropping a body chunk for unknown request %r",
+            chunk.request_id,
+            extra={"session_id": runner_primary_session_id()},
+        )
+        return
+    pending.data += chunk.data
+    expected = pending.frame.body_length or 0
+    received = len(pending.data)
+    if received > expected or (chunk.last and received != expected):
+        del pending_bodies[chunk.request_id]
+        await _send_invalid_body_response(
+            send_text,
+            chunk.request_id,
+            f"request body length mismatch: announced {expected} bytes, received {received}",
+        )
+        return
+    if chunk.last:
+        del pending_bodies[chunk.request_id]
+        _start_dispatch(app, pending.frame, send_text, dispatch_tasks, body=bytes(pending.data))
+
+
+async def _send_invalid_body_response(
+    send_text: Callable[[str], Awaitable[None]], request_id: str, message: str
+) -> None:
+    """Answer a request whose body didn't arrive as announced with a 400.
+
+    :param send_text: Async WebSocket text sender.
+    :param request_id: Tunnel request id.
+    :param message: The reason.
+    """
+    body = json.dumps({"error": {"code": "invalid_input", "message": message}})
+    await send_text(
+        encode_frame(
+            ResponseHeadFrame(
+                id=request_id, status=400, headers=[["content-type", "application/json"]]
+            )
+        )
+    )
+    await send_text(encode_frame(ResponseBodyFrame(id=request_id, body=body, encoding="utf-8")))
+    await send_text(encode_frame(ResponseEndFrame(id=request_id)))
 
 
 def _forget_dispatch_task(

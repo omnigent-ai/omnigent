@@ -26,8 +26,10 @@ from omnigent.runner.transports.ws_tunnel.frames import (
     ResponseEndFrame,
     ResponseHeadFrame,
     decode_body,
+    decode_body_chunk,
     decode_frame,
     encode_body,
+    encode_body_chunks,
     encode_frame,
     is_text_content_type,
 )
@@ -188,6 +190,47 @@ def test_request_round_trip_with_body_and_query_string() -> None:
     assert decoded.body == '{"agent_id": "agent_x"}'
     assert decoded.encoding == "utf-8"
     assert decoded.stream is True
+
+
+def test_request_body_length_round_trips_and_is_omitted_when_unset() -> None:
+    chunked = RequestFrame(id="r", method="PUT", path="/p", encoding="chunks", body_length=5)
+    decoded = decode_frame(encode_frame(chunked))
+    assert isinstance(decoded, RequestFrame)
+    assert (decoded.encoding, decoded.body, decoded.body_length) == ("chunks", None, 5)
+    # Older runners see the same keys as before for every other request.
+    assert "body_length" not in json.loads(
+        encode_frame(RequestFrame(id="r", method="GET", path="/p"))
+    )
+
+
+@pytest.mark.parametrize("value", [-1, "5", True, 1.5])
+def test_request_body_length_must_be_a_non_negative_integer(value: object) -> None:
+    raw = json.dumps(
+        {"kind": "request", "id": "r", "method": "PUT", "path": "/p", "body_length": value}
+    )
+    with pytest.raises(ValueError, match="body_length"):
+        decode_frame(raw)
+
+
+def test_body_chunks_split_a_body_and_join_back_exactly() -> None:
+    request_id = "0123456789abcdef0123456789abcdef"
+    body = bytes(range(256)) * 2500  # 640,000 bytes: three chunks
+    messages = encode_body_chunks(request_id, body)
+    chunks = [decode_body_chunk(message) for message in messages]
+    assert [chunk.last for chunk in chunks if chunk] == [False, False, True]
+    assert all(chunk and chunk.request_id == request_id for chunk in chunks)
+    assert b"".join(bytes(chunk.data) for chunk in chunks if chunk) == body
+
+
+@pytest.mark.parametrize("message", [b"", b"OGRB", b'{"kind": "ping"}', b"XXXX" + b"a" * 40])
+def test_a_binary_message_that_is_not_a_body_chunk_decodes_as_none(message: bytes) -> None:
+    assert decode_body_chunk(message) is None
+
+
+@pytest.mark.parametrize(("request_id", "body"), [("short", b"x"), ("a" * 32, b"")])
+def test_body_chunks_need_a_full_request_id_and_a_body(request_id: str, body: bytes) -> None:
+    with pytest.raises(ValueError):
+        encode_body_chunks(request_id, body)
 
 
 def test_request_round_trip_with_null_body() -> None:

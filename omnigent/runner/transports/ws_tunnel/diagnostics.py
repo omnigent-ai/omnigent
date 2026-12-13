@@ -13,7 +13,7 @@ import logging
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, replace
-from typing import TypedDict, cast
+from typing import TypedDict, TypeVar, cast
 
 _logger = logging.getLogger(__name__)
 
@@ -79,6 +79,10 @@ class TunnelDiagnosticAttrs(TunnelKeepaliveSettings, total=False):
     last_app_pong_sent_age_s: float | None
 
 
+# A WebSocket message: JSON text, or binary (a request-body chunk).
+_Payload = TypeVar("_Payload", str, bytes)
+
+
 @dataclass(slots=True)
 class OutboundFrame:
     """An unchanged wire payload timestamped with its diagnostics' monotonic clock.
@@ -87,7 +91,8 @@ class OutboundFrame:
     abandoned upload's bytes leave memory at once and the sender skips the frame.
     """
 
-    data: str
+    # JSON text frame, or a binary request-body chunk.
+    data: str | bytes
     queued_at: float
     app_ping_ts: int | None = None
 
@@ -270,8 +275,8 @@ class TunnelDiagnostics:
 
     async def send(
         self,
-        send_text: Callable[[str], Awaitable[None]],
-        data: str,
+        send_text: Callable[[_Payload], Awaitable[None]],
+        data: _Payload,
         *,
         app_ping_ts: int | None = None,
     ) -> None:
