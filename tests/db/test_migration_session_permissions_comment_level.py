@@ -15,6 +15,7 @@ from omnigent.db.utils import _build_alembic_config, get_or_create_engine
 
 _TABLE = "session_permissions"
 _CHECK = "ck_session_permissions_level"
+_TEMP_TABLE = f"_alembic_tmp_{_TABLE}"
 _PREVIOUS = "oe1a2b3c4d5f"
 _REVISION = "mn1a2b3c4d5e"
 _MIGRATION = "omnigent.db.migrations.versions.mn1a2b3c4d5e_session_permissions_comment_level"
@@ -146,7 +147,9 @@ def test_upgrade_resumes_after_the_constraint_was_dropped(db_uri: str) -> None:
     """A nontransactional backend can stop between the drop and the re-add."""
     engine = get_or_create_engine(db_uri)
     if engine.dialect.name == "sqlite":
-        pytest.skip("SQLite rebuilds the table atomically")
+        pytest.skip(
+            "SQLite replaces the table with a temporary copy; the interruption tests cover it"
+        )
     try:
         _migrate(engine, _PREVIOUS, downgrade=True)
         with engine.connect() as connection:
@@ -209,6 +212,88 @@ def test_interrupted_downgrade_resumes_without_touching_other_grants(db_uri: str
 
         _migrate(engine, _PREVIOUS, downgrade=True)
 
+        expected = {
+            (ws, user, _CONVERSATION): 1 if level == 5 else level for ws, user, level in seeded
+        }
+        assert _levels(engine) == expected
+        with pytest.raises(_CHECK_VIOLATION):
+            _insert(engine, [(0, "rejected@example.com", 5)])
+    finally:
+        _migrate(engine, "head")
+
+
+def _revision(engine: sa.Engine) -> str:
+    with engine.connect() as connection:
+        return connection.execute(sa.text("SELECT version_num FROM alembic_version")).scalar_one()
+
+
+def test_upgrade_retries_after_interruption_before_rename(db_uri: str) -> None:
+    engine = get_or_create_engine(db_uri)
+    if engine.dialect.name != "sqlite":
+        pytest.skip("Only SQLite rebuilds the table through a temporary copy")
+    seeded = [
+        (0, "owner@example.com", 4),
+        (17, "reader@example.com", 1),
+        (0, "editor@example.com", 2),
+    ]
+    try:
+        _migrate(engine, _PREVIOUS, downgrade=True)
+        _insert(engine, seeded)
+
+        def interrupt_before_rename(conn, cursor, statement, parameters, context, executemany):
+            if statement.startswith(f"ALTER TABLE {_TEMP_TABLE} RENAME"):
+                raise RuntimeError("interrupted before rename")
+
+        sa.event.listen(engine, "before_cursor_execute", interrupt_before_rename)
+        try:
+            with pytest.raises(RuntimeError, match="interrupted before rename"):
+                _migrate(engine, _REVISION)
+        finally:
+            sa.event.remove(engine, "before_cursor_execute", interrupt_before_rename)
+        # The rollback must discard the temporary copy, or the retry collides with it.
+        assert _TEMP_TABLE not in sa.inspect(engine).get_table_names()
+        assert _revision(engine) == _PREVIOUS
+
+        _migrate(engine, _REVISION)
+
+        assert _revision(engine) == _REVISION
+        assert _levels(engine) == {(ws, user, _CONVERSATION): level for ws, user, level in seeded}
+        _insert(engine, [(0, "commenter@example.com", 5)])
+        with pytest.raises(_CHECK_VIOLATION):
+            _insert(engine, [(0, "unknown@example.com", 6)])
+    finally:
+        _migrate(engine, "head")
+
+
+def test_downgrade_retries_after_interruption_before_rename(db_uri: str) -> None:
+    engine = get_or_create_engine(db_uri)
+    if engine.dialect.name != "sqlite":
+        pytest.skip("Only SQLite rebuilds the table through a temporary copy")
+    seeded = [
+        (0, "owner@example.com", 4),
+        (0, "commenter@example.com", 5),
+        (17, "editor@example.com", 2),
+    ]
+    try:
+        _insert(engine, seeded)
+
+        def interrupt_before_rename(conn, cursor, statement, parameters, context, executemany):
+            if statement.startswith(f"ALTER TABLE {_TEMP_TABLE} RENAME"):
+                raise RuntimeError("interrupted before rename")
+
+        sa.event.listen(engine, "before_cursor_execute", interrupt_before_rename)
+        try:
+            with pytest.raises(RuntimeError, match="interrupted before rename"):
+                _migrate(engine, _PREVIOUS, downgrade=True)
+        finally:
+            sa.event.remove(engine, "before_cursor_execute", interrupt_before_rename)
+        # The rollback must discard the temporary copy, or the retry collides with it.
+        assert _TEMP_TABLE not in sa.inspect(engine).get_table_names()
+        assert _revision(engine) == _REVISION
+
+        _migrate(engine, _PREVIOUS, downgrade=True)
+
+        assert _revision(engine) == _PREVIOUS
         expected = {
             (ws, user, _CONVERSATION): 1 if level == 5 else level for ws, user, level in seeded
         }

@@ -129,8 +129,17 @@ def _demote_comment_grants(bind: sa.Connection) -> None:
         _commit_batch(bind)
 
 
+def _begin_sqlite_transaction(bind: sa.Connection) -> None:
+    if bind.dialect.name == "sqlite" and not getattr(
+        bind.connection.driver_connection, "in_transaction", False
+    ):
+        # Legacy sqlite3 transaction control otherwise commits DDL and outermost savepoints.
+        bind.exec_driver_sql("BEGIN")
+
+
 def _replace_check(sqltext: str) -> None:
     bind = op.get_bind()
+    _begin_sqlite_transaction(bind)
     if bind.dialect.name == "sqlite":
         with op.batch_alter_table(_TABLE, recreate="always") as batch_op:
             batch_op.drop_constraint(_CHECK, type_="check")
