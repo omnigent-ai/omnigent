@@ -194,7 +194,6 @@ from omnigent.runner.session_instructions import (
     forget_session_instructions,
     latest_session_instructions,
     latest_session_skills,
-    pending_instructions_changed,
     remember_given_instructions,
     remember_pending_instructions,
     remember_session_instructions,
@@ -7714,7 +7713,7 @@ def create_runner_app(
             if harness_name == "claude-native" and body.get("role", "user") == "user":
                 given_instructions = latest_session_instructions(conv_id)
                 instructions_update = session_instructions_update(conv_id)
-                if instructions_update or pending_instructions_changed(conv_id):
+                if instructions_update:
                     from omnigent.harnesses.claude_native.bridge import (
                         BRIDGE_DIR_ENV_VAR,
                         bridge_dir_for_bridge_id,
@@ -7728,7 +7727,6 @@ def create_runner_app(
                         deliver_claude_instructions_update,
                         bridge_dir,
                         given_instructions,
-                        notify=bool(instructions_update),
                     )
                     remember_pending_instructions(conv_id, given_instructions)
             _inject_mcp_schemas(event_body, _mcp_schemas)

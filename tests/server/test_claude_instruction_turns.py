@@ -31,6 +31,7 @@ from tests.runner.helpers import make_test_terminal_instance
         "relaunch",
         "delete",
         "revert",
+        "revert-after-consumed",
         "replace",
         "clear-missing",
     ],
@@ -71,8 +72,8 @@ async def test_hidden_update_lifecycle(
                     json.loads(output)["hookSpecificOutput"]["additionalContext"] if output else ""
                 )
 
-            async def turn(failed: bool = False) -> None:
-                outcome = "failed" if failed else "completed"
+            async def turn(failed: bool = False, cancelled: bool = False) -> None:
+                outcome = "failed" if failed else "cancelled" if cancelled else "completed"
                 response = {"id": "response", "status": outcome}
                 if failed:
                     response["error"] = {"message": "Not submitted.", "undelivered": True}
@@ -139,14 +140,29 @@ async def test_hidden_update_lifecycle(
                     json={"session_instructions": "Newest mandate."},
                 )
                 assert refreshed.status_code == 200
-            if mode == "revert":
-                await turn(failed=True)
+            if mode in {"revert", "revert-after-consumed"}:
+                if mode == "revert-after-consumed":
+                    stream = terminal.stream
+
+                    def consume_before_cancel(*args: Any, **kwargs: Any) -> Any:
+                        assert "New mandate." in context("instructions-update")
+                        return stream(*args, **kwargs)
+
+                    with monkeypatch.context() as cancelled_turn:
+                        cancelled_turn.setattr(terminal, "stream", consume_before_cancel)
+                        await turn(cancelled=True)
+                else:
+                    await turn(failed=True)
+                assert instructions._given[session_id] == "Old mandate."
                 reverted = await client.post(
                     f"/v1/sessions/{session_id}/instructions",
                     json={"session_instructions": "Old mandate."},
                 )
                 assert reverted.status_code == 200
                 await turn()
+                notice = context("instructions-update")
+                assert "Old mandate." in notice and "New mandate." not in notice
+                assert session_id not in instructions._pending
                 assert context("instructions-update") == ""
                 startup = context("startup-context")
                 assert "Old mandate." in startup and "New mandate." not in startup

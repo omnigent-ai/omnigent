@@ -30,21 +30,15 @@ def compose_project_instructions_update(text: str | None) -> str:
     )
 
 
-def deliver_claude_instructions_update(
-    bridge_dir: Path, text: str | None, *, notify: bool = True
-) -> None:
+def deliver_claude_instructions_update(bridge_dir: Path, text: str | None) -> None:
     """Reconcile hidden prompt guidance and retain the current version for SessionStart."""
     from omnigent.harnesses.claude_native.bridge import (
-        CLAUDE_INSTRUCTIONS_UPDATE_FILE,
         write_instructions_update,
         write_startup_instructions_update,
     )
 
     update = compose_project_instructions_update(text)
-    if notify:
-        write_instructions_update(bridge_dir, update)
-    else:
-        (bridge_dir / CLAUDE_INSTRUCTIONS_UPDATE_FILE).unlink(missing_ok=True)
+    write_instructions_update(bridge_dir, update)
     startup = PROJECT_INSTRUCTIONS_SESSION_START_NOTICE + update.removeprefix(
         PROJECT_INSTRUCTIONS_UPDATED_NOTICE
     )

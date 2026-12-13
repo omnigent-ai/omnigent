@@ -98,7 +98,8 @@ def session_instructions_update(session_id: str) -> str | None:
     if session_id not in _given:
         return None
     current = latest_session_instructions(session_id)
-    if current == _given[session_id]:
+    # A cancelled turn may have consumed an edit that has since been reverted.
+    if current == _given[session_id] and current == _pending.get(session_id, current):
         return None
     return compose_project_instructions_update(current)
 
@@ -107,12 +108,3 @@ def remember_pending_instructions(session_id: str, text: str | None) -> None:
     """Record the text written to a launched session's hidden context files."""
     if session_id in _given:
         _pending[session_id] = text
-
-
-def pending_instructions_changed(session_id: str) -> bool:
-    """Reconcile stale files even when an edit returns to the last given text."""
-    return (
-        session_id in _given
-        and session_id in _pending
-        and _pending[session_id] != latest_session_instructions(session_id)
-    )
