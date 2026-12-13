@@ -161,6 +161,12 @@ function EnabledSlackLinksSettings({ projectId }: { projectId: string }) {
     getNextPageParam: (page) => page.next_cursor ?? undefined,
     retry: false,
     refetchOnWindowFocus: false,
+    refetchInterval: (query) =>
+      query.state.data?.pages.some((page) =>
+        page.data.some((link) => link.manager_state === "starting"),
+      )
+        ? 5000
+        : false,
   });
   const refresh = () =>
     Promise.all([

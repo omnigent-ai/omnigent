@@ -347,10 +347,15 @@ async def test_after_a_crash_a_later_repair_restores_one_watcher_from_the_saved_
         assert _binding_payload(app, project, binding["id"])["slack_recovery"]["complete"]
         assert tasks.get(watcher.id) is not None
     elif crash == "after_delete":
+        monkeypatch.setattr(tasks, "_deleted_task_purge_batch_size", 2)
+        for index in range(5):
+            tasks.create_run(uuid.uuid4().hex, watcher.id, "succeeded", index)
+        old_runs = len(tasks.list_runs(watcher.id)[0])
         stopped = OmnigentError("the server stopped", code=ErrorCode.CONFLICT)
         _crash_once(monkeypatch, tasks, "create", stopped)
         assert (await _repair(client, project, binding)).status_code == 409
-        assert tasks.get(watcher.id) is None
+        assert tasks.get(watcher.id).state == "deleted"
+        assert len(tasks.list_runs(watcher.id)[0]) == old_runs - 2
         assert _watchers(app, project, binding["id"], owner) == []
     else:
         repaired = await _repair(client, project, binding)
@@ -390,7 +395,8 @@ async def test_after_a_crash_a_later_repair_restores_one_watcher_from_the_saved_
     await _drain_managed_launches()
     assert [task.id for task in _watchers(app, project, binding["id"], owner)] == [current.id]
     for old in [watcher] + ([first] if first is not None else []):
-        assert tasks.get(old.id) is None
+        retired = tasks.get(old.id)
+        assert retired is None or retired.state == "deleted"
         assert _sandbox_id_under(app, old) in (None, *fake.terminated)
     assert "sb-lead" not in fake.terminated
     assert _sandbox_id_under(app, replacement) not in fake.terminated

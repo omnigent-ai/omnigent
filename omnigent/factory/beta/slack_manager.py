@@ -625,6 +625,7 @@ def stop_manager(
     *,
     actor: str | None,
     bounded: bool = False,
+    wait_for_history: bool = True,
     permissions: PermissionStore | None = None,
     snapshot: ScheduledTask | None = None,
     target: tuple[str, str] | None = None,
@@ -661,7 +662,7 @@ def stop_manager(
     except _ManagerTargetChanged:
         return "manager_reference_cleared"
     grants_done = _cleanup_manager_grants(permissions, task_id, bounded=bounded)
-    if bounded and (not grants_done or tasks.get(task_id) is not None):
+    if bounded and (not grants_done or (wait_for_history and tasks.get(task_id) is not None)):
         raise OmnigentError("Slack manager cleanup is pending", code=ErrorCode.CONFLICT)
     return "manager_removed" if grants_done else "manager_removed_grant_cleanup_failed"
 
@@ -672,6 +673,7 @@ def retire_manager(
     binding: dict[str, Any],
     *,
     actor: str | None,
+    defer_history: bool = False,
     permissions: PermissionStore | None,
     snapshot: ScheduledTask | None = None,
     target: tuple[str, str] | None = None,
@@ -683,6 +685,8 @@ def retire_manager(
             project_id,
             binding,
             actor=actor,
+            bounded=defer_history,
+            wait_for_history=not defer_history,
             permissions=permissions,
             snapshot=snapshot,
             target=target,
@@ -1420,6 +1424,7 @@ def _delete_watcher(
         project_id,
         linked,
         actor=owner,
+        defer_history=True,
         permissions=factory.slack_manager_permissions,
         snapshot=tasks.get(task_id),
         target=target,
