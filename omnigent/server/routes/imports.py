@@ -37,6 +37,13 @@ from omnigent.session_import import (
     ImportSource,
     title_from_items,
 )
+from omnigent.session_import.errors import (
+    ImportErrorCode,
+    LocalImportError,
+    mentions_missing_sqlite,
+    missing_sqlite_error,
+    reports_empty_session,
+)
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.conversation_store import ConversationAlreadyExistsError
 from omnigent.stores.host_store import HostStore
@@ -199,6 +206,9 @@ class LocalImportResponse(BaseModel):
     sessions: list[ImportedSessionRef]
     # One entry per failed session (with a reason); its length equals ``failed``.
     failures: list[ImportFailureRef] = Field(default_factory=list)
+    # Sessions with no history to import (not failures); length equals ``skipped``.
+    skipped: int = 0
+    skipped_sessions: list[ImportFailureRef] = Field(default_factory=list)
 
 
 @dataclass
@@ -301,19 +311,32 @@ async def _stream_local_sessions_from_host(
             try:
                 kind, data = await asyncio.wait_for(queue.get(), timeout=_HOST_IMPORT_TIMEOUT_S)
             except TimeoutError as exc:
-                raise OmnigentError(
+                raise LocalImportError(
                     f"host '{host_conn.host_id}' stalled mid-import "
                     f"(no session within {_HOST_IMPORT_TIMEOUT_S:.0f}s)",
-                    code=ErrorCode.CONFLICT,
+                    import_code=ImportErrorCode.HOST_UNRESPONSIVE,
+                    details={"silent_seconds": int(_HOST_IMPORT_TIMEOUT_S)},
                 ) from exc
+            if kind == "disconnected":
+                raise LocalImportError(
+                    f"host '{host_conn.host_id}' disconnected mid-import",
+                    import_code=ImportErrorCode.HOST_DISCONNECTED,
+                )
             if kind == "progress":
                 continue
             if kind == "session":
                 yield data
             else:  # "done"
                 if data.get("status") != "ok":
-                    raise OmnigentError(
-                        data.get("error") or "host failed to read local sessions",
+                    if mentions_missing_sqlite(data.get("error")):
+                        # An older host imports sqlite3 eagerly; say how to fix it.
+                        raise missing_sqlite_error()
+                    host_error = data.get("error")
+                    raise LocalImportError(
+                        host_error
+                        if isinstance(host_error, str) and host_error.strip()
+                        else "The machine couldn't read its local sessions.",
+                        import_code=ImportErrorCode.HOST_READ_FAILED,
                         code=ErrorCode.INTERNAL_ERROR,
                     )
                 # Sessions the host enumerated but couldn't read send no frame;
@@ -352,6 +375,16 @@ def _anchor_compactions(items: list[NewConversationItem]) -> list[NewConversatio
             update={"data": item.data.model_copy(update={"last_item_id": boundary_id})}
         )
     return anchored
+
+
+def _already_imported_error(message: str, session_id: str) -> LocalImportError:
+    """The 409 for a duplicate import, naming the session that already exists."""
+    return LocalImportError(
+        message,
+        import_code=ImportErrorCode.ALREADY_IMPORTED,
+        code=ErrorCode.CONFLICT,
+        details={"session_id": session_id},
+    )
 
 
 def create_imports_router(
@@ -475,16 +508,15 @@ def create_imports_router(
                 project_id=resolved_create.project_id,
             )
         except ConversationAlreadyExistsError as exc:
-            raise OmnigentError(
+            # Name the row that holds the import: a store may assign its own id.
+            existing = await asyncio.to_thread(
+                conversation_store.find_conversation_by_external_session_id, external_session_id
+            )
+            raise _already_imported_error(
                 "This source session has already been imported",
-                code=ErrorCode.CONFLICT,
+                existing.id if existing is not None else conversation_id,
             ) from exc
         try:
-            await asyncio.to_thread(
-                conversation_store.set_external_session_id,
-                conversation.id,
-                external_session_id,
-            )
             await asyncio.to_thread(
                 conversation_store.append, conversation.id, _anchor_compactions(items)
             )
@@ -509,6 +541,13 @@ def create_imports_router(
                     conversation.id,
                     LEVEL_OWNER,
                 )
+            # Last: the external id is the dedupe key, so the source session only
+            # counts as imported once everything above has landed.
+            await asyncio.to_thread(
+                conversation_store.set_external_session_id,
+                conversation.id,
+                external_session_id,
+            )
         except Exception:
             await conversation_store.delete_conversation(conversation.id)
             raise
@@ -615,6 +654,7 @@ def create_imports_router(
         host_conn: HostConnection,
         counts: dict[str, int],
         failures: list[ImportFailureRef],
+        skipped: list[ImportFailureRef],
         request_headers: Mapping[str, str],
         project_id: str | None = None,
     ) -> AsyncIterator[ImportedSessionRef]:
@@ -636,18 +676,25 @@ def create_imports_router(
         counts["imported"] = 0
         counts["already_imported"] = 0
         counts["failed"] = 0
+        counts["skipped"] = 0
+
+        def _ref(external_session_id: object, source: object, reason: str) -> ImportFailureRef:
+            return ImportFailureRef(
+                external_session_id=(
+                    external_session_id if isinstance(external_session_id, str) else None
+                ),
+                source=source if isinstance(source, str) else None,
+                reason=reason,
+            )
 
         def _fail(external_session_id: object, source: object, reason: str) -> None:
             counts["failed"] += 1
-            failures.append(
-                ImportFailureRef(
-                    external_session_id=(
-                        external_session_id if isinstance(external_session_id, str) else None
-                    ),
-                    source=source if isinstance(source, str) else None,
-                    reason=reason,
-                )
-            )
+            failures.append(_ref(external_session_id, source, reason))
+
+        def _skip(external_session_id: object, source: object, reason: str) -> None:
+            # Nothing to import, not a failure: reported on its own list.
+            counts["skipped"] += 1
+            skipped.append(_ref(external_session_id, source, reason))
 
         # Set by the stream to the sessions the host couldn't read (no frame
         # arrives for them): a count (every host) plus per-session reasons (newer
@@ -732,6 +779,16 @@ def create_imports_router(
                     "This session's host is no longer available to you.",
                 )
                 continue
+            except Exception:
+                # One session's storage failure must not end the batch; the
+                # details stay in the server log, not in the user's message.
+                _logger.exception("import_local: saving a session failed source=%r", source)
+                _fail(
+                    external_session_id,
+                    source,
+                    "This session could not be saved. Import again to retry it.",
+                )
+                continue
             counts["imported"] += 1
             yield ImportedSessionRef(session_id=session_id, title=title)
         # Fold in sessions the host enumerated but couldn't read. Newer hosts send
@@ -740,6 +797,15 @@ def create_imports_router(
         host_failures = stats.get("host_failures") or []
         if host_failures:
             for entry in host_failures:
+                if entry.get("code") == ImportErrorCode.SESSION_EMPTY or reports_empty_session(
+                    entry.get("reason")
+                ):
+                    _skip(
+                        entry.get("external_session_id"),
+                        entry.get("source"),
+                        str(entry.get("reason") or "This session has no history to import."),
+                    )
+                    continue
                 _fail(
                     entry.get("external_session_id"),
                     entry.get("source"),
@@ -784,9 +850,10 @@ def create_imports_router(
         counts: dict[str, int] = {}
         sessions: list[ImportedSessionRef] = []
         failures: list[ImportFailureRef] = []
+        skipped: list[ImportFailureRef] = []
         try:
             async for ref in _import_local_core(
-                body, user_id, host_conn, counts, failures, request.headers, project_id
+                body, user_id, host_conn, counts, failures, skipped, request.headers, project_id
             ):
                 sessions.append(ref)
         except OmnigentError as exc:
@@ -807,6 +874,8 @@ def create_imports_router(
             failed=counts.get("failed", 0),
             sessions=sessions,
             failures=failures,
+            skipped=counts.get("skipped", 0),
+            skipped_sessions=skipped,
         )
 
     @router.post(
@@ -848,10 +917,18 @@ def create_imports_router(
         async def _events() -> AsyncIterator[bytes]:
             counts: dict[str, int] = {}
             failures: list[ImportFailureRef] = []
+            skipped: list[ImportFailureRef] = []
             error: tuple[str, str] | None = None
             try:
                 async for ref in _import_local_core(
-                    body, user_id, host_conn, counts, failures, request.headers, project_id
+                    body,
+                    user_id,
+                    host_conn,
+                    counts,
+                    failures,
+                    skipped,
+                    request.headers,
+                    project_id,
                 ):
                     yield _import_event_line(
                         {"event": "session", "session_id": ref.session_id, "title": ref.title}
@@ -864,6 +941,8 @@ def create_imports_router(
             # caller can name each one, not just count them.
             for failure in failures:
                 yield _import_event_line({"event": "failed", **failure.model_dump()})
+            for entry in skipped:
+                yield _import_event_line({"event": "skipped", **entry.model_dump()})
             if error is not None:
                 error_id, message = error
                 yield _import_event_line(
@@ -880,6 +959,8 @@ def create_imports_router(
                     "already_imported": counts.get("already_imported", 0),
                     "failed": counts.get("failed", 0),
                     "failures": [failure.model_dump() for failure in failures],
+                    "skipped": counts.get("skipped", 0),
+                    "skipped_sessions": [entry.model_dump() for entry in skipped],
                 }
             )
 

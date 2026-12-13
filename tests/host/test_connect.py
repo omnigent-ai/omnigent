@@ -13087,7 +13087,11 @@ async def test_handle_import_local_reports_unreadable_sessions_as_failed(
         {
             "external_session_id": "corrupt",
             "source": "claude",
-            "reason": "This session's transcript could not be read.",
+            "reason": (
+                "This session's transcript is in a format this version of Omnigent can't read. "
+                "Updating Omnigent on that machine may fix it."
+            ),
+            "read_failure": "unsupported_format",
         }
     ]
 
@@ -13161,7 +13165,11 @@ async def test_handle_import_local_unexpected_error_skips_only_that_session(
         {
             "external_session_id": "bad",
             "source": "claude",
-            "reason": "This session could not be read.",
+            "reason": (
+                "This session's transcript is in a format this version of Omnigent can't read. "
+                "Updating Omnigent on that machine may fix it."
+            ),
+            "read_failure": "unsupported_format",
         }
     ]
 
@@ -13418,6 +13426,7 @@ async def test_handle_import_local_legacy_server_skips_only_unsafe_session(
             "reason": (
                 "This session is too large for the connected server. Upgrade the server and retry."
             ),
+            "code": "session_too_large",
         }
     ]
 

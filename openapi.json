@@ -5258,6 +5258,19 @@
             },
             "title": "Sessions",
             "type": "array"
+          },
+          "skipped": {
+            "default": 0,
+            "format": "int64",
+            "title": "Skipped",
+            "type": "integer"
+          },
+          "skipped_sessions": {
+            "items": {
+              "$ref": "#/components/schemas/ImportFailureRef"
+            },
+            "title": "Skipped Sessions",
+            "type": "array"
           }
         },
         "required": [
