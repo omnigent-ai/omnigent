@@ -125,6 +125,7 @@ from omnigent.host.frames import (
     HostHelloFrame,
     HostImportedLocalSession,
     HostImportLocalByIdFrame,
+    HostImportLocalCancelFrame,
     HostImportLocalDoneFrame,
     HostImportLocalFrame,
     HostImportLocalProgressFrame,
@@ -310,8 +311,6 @@ _FS_READER_CACHE_SIZE = 8
 # Import heartbeat cadence: keeps the server's per-frame timeout from firing
 # during a slow transcript read and drives its progress readout.
 _IMPORT_PROGRESS_INTERVAL_S = 10.0
-
-
 # Older servers omit a create's timeout_s and wait 150 s for its reply; finish inside that.
 _LEGACY_SERVER_CREATE_BUDGET_S = 140.0
 
@@ -1721,6 +1720,9 @@ class HostProcess:
         # Workspace calls in progress, by tunnel connection and request id, so the server can
         # stop a streaming read whose caller left.
         self._workspace_calls: dict[tuple[int, str], tuple[str, asyncio.Task[object]]] = {}
+        # In-flight import handlers by request id, so a server cancel frame can
+        # stop the one it names.
+        self._import_tasks: dict[str, asyncio.Task[object]] = {}
         # Background watcher that force-drops a stale tunnel on wake from system
         # suspend (laptop sleep) so the reconnect loop reattaches at once
         # instead of waiting out the ~90s keepalive timeout. See run() /
@@ -3450,6 +3452,7 @@ class HostProcess:
                 ImportSource,
                 SessionImportEmptyError,
                 SessionImportNotFoundError,
+                import_item_payload,
             )
 
             try:
@@ -3471,14 +3474,7 @@ class HostProcess:
                 HostImportedLocalSession(
                     external_session_id=local.external_session_id,
                     workspace=local.workspace,
-                    items=[
-                        {
-                            "type": item.type,
-                            "response_id": item.response_id,
-                            "data": item.data.model_dump(mode="json", exclude_none=True),
-                        }
-                        for item in local.items
-                    ],
+                    items=[import_item_payload(item) for item in local.items],
                     title=local.title,
                     source=local.source,
                     archived=local.archived,
@@ -3489,6 +3485,15 @@ class HostProcess:
         # Read by the heartbeat closure, so always the latest counts.
         progress_done = 0
         progress_total: int | None = None
+        progress_skipped = 0
+        # Sessions the server already has (a re-run of an interrupted batch):
+        # counted as skipped without reading, so the re-run spends its time on
+        # the rest. Exact-id imports always read their one session.
+        skip_ids = (
+            frozenset(frame.skip_external_session_ids)
+            if isinstance(frame, HostImportLocalFrame)
+            else frozenset()
+        )
 
         async def _send_progress() -> None:
             # Only a server that asked for heartbeats gets them; an older one
@@ -3496,11 +3501,12 @@ class HostProcess:
             if frame.progress:
                 await self._send_text(
                     ws,
-                    self._encode_frame(
+                    encode_host_frame(
                         HostImportLocalProgressFrame(
                             request_id=frame.request_id,
                             done=progress_done,
                             total=progress_total,
+                            skipped=progress_skipped,
                         )
                     ),
                 )
@@ -3513,9 +3519,12 @@ class HostProcess:
                     await _send_progress()
                 except ConnectionClosed:
                     return  # dead tunnel: the import handler owns recovery
-                except Exception:
+                except Exception:  # a heartbeat must not end the import
                     _logger.debug("import heartbeat send failed", exc_info=True)
 
+        current = asyncio.current_task()
+        if current is not None:
+            self._import_tasks[frame.request_id] = current
         heartbeat = asyncio.create_task(_heartbeat()) if frame.progress else None
         # Summary for the import_local_finished event (the server only sees
         # what arrives, not why the host stopped).
@@ -3534,6 +3543,7 @@ class HostProcess:
                 exact=isinstance(frame, HostImportLocalByIdFrame),
                 progress=frame.progress,
                 allow_session_chunks=frame.allow_session_chunks,
+                skip_known=len(skip_ids),
             ),
         )
         try:
@@ -3558,6 +3568,9 @@ class HostProcess:
                 # Before each session so a failed one advances the count too.
                 await _send_progress()
                 try:
+                    if session_id in skip_ids:
+                        progress_skipped += 1
+                        continue
                     session, failure = await asyncio.to_thread(_load, source, session_id)
                     if session is None:
                         # No frame to send: report it with a reason on the done
@@ -3628,6 +3641,7 @@ class HostProcess:
                         status="ok",
                         failed=len(failures),
                         failures=failures,
+                        skipped=progress_skipped,
                     )
                 ),
             )
@@ -3635,6 +3649,9 @@ class HostProcess:
         except ConnectionClosed:
             outcome = "connection_closed"
             raise  # tunnel died mid-stream; _run_frame_handler owns recovery
+        except asyncio.CancelledError:
+            outcome = "cancelled"  # the server sent host.import_local_cancel
+            raise
         except Exception as exc:
             # Send a terminal failure so the server fails fast instead of waiting
             # out its per-frame timeout on an unanswered request.
@@ -3651,6 +3668,8 @@ class HostProcess:
         finally:
             if heartbeat is not None:
                 heartbeat.cancel()
+            if self._import_tasks.get(frame.request_id) is current:
+                self._import_tasks.pop(frame.request_id, None)
             _logger.info(
                 "import_local finished (%s)",
                 outcome,
@@ -3668,6 +3687,7 @@ class HostProcess:
                         for entry in failures
                         if entry.get("code") == ImportErrorCode.SESSION_EMPTY
                     ),
+                    skipped=progress_skipped,
                     total=progress_total,
                 ),
             )
@@ -7488,6 +7508,10 @@ class HostProcess:
             # Streams one host.import_local_session per session (reads run off the
             # event loop inside), then a terminal host.import_local_done.
             await self._handle_import_local(ws, frame)
+        elif isinstance(frame, HostImportLocalCancelFrame):
+            import_task = self._import_tasks.get(frame.request_id)
+            if import_task is not None:
+                import_task.cancel()
 
 
 def _generate_ucode_configs() -> None:
