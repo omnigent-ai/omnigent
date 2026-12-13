@@ -84,6 +84,10 @@ QWEN_NATIVE_WRAPPER_VALUE = "qwen-native-ui"
 # ``conversations.labels[WRAPPER_LABEL_KEY]``.
 KIMI_NATIVE_WRAPPER_VALUE = "kimi-native-ui"
 
+# Value the ``omnigent omp`` wrapper (oh-my-pi, a pi-RPC-compatible
+# TUI) writes into ``conversations.labels[WRAPPER_LABEL_KEY]``.
+OMP_NATIVE_WRAPPER_VALUE = "omp-native-ui"
+
 # Value the ``omnigent devin`` wrapper writes into
 # ``conversations.labels[WRAPPER_LABEL_KEY]``.
 DEVIN_NATIVE_WRAPPER_VALUE = "devin-native-ui"
