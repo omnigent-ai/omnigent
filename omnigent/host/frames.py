@@ -343,6 +343,7 @@ class HostFrameKind(str, Enum):
     IMPORT_LOCAL_SESSION = "host.import_local_session"
     IMPORT_LOCAL_SESSION_CHUNK = "host.import_local_session_chunk"
     IMPORT_LOCAL_DONE = "host.import_local_done"
+    IMPORT_LOCAL_PROGRESS = "host.import_local_progress"
     CHROME_PROFILE_SETUP_SETTINGS = "host.chrome_profile_setup_settings"
     CHROME_PROFILE_SETUP = "host.chrome_profile_setup"
     CHROME_PROFILE_SETUP_RESULT = "host.chrome_profile_setup_result"
@@ -1711,6 +1712,7 @@ class HostImportLocalFrame:
     source: str
     limit: int = 10
     allow_session_chunks: bool = False
+    progress: bool = False
 
 
 @dataclass
@@ -1728,6 +1730,7 @@ class HostImportLocalByIdFrame:
     source: str
     session_id: str
     allow_session_chunks: bool = False
+    progress: bool = False
 
 
 @dataclass
@@ -1792,6 +1795,25 @@ class HostImportLocalDoneFrame:
     error: str | None = None
     failed: int = 0
     failures: list[_JsonObject] = field(default_factory=list)
+
+
+@dataclass
+class HostImportLocalProgressFrame:
+    """Host → server: import heartbeat with the sessions processed so far.
+
+    Sent about every 10 s while the host enumerates or reads a slow transcript,
+    and after each session, only when the request set ``progress``. It tells the
+    server the host is alive, so a silent host is caught quickly, and drives the
+    UI's "Importing 7 of 20".
+
+    :param request_id: Correlates to the :class:`HostImportLocalFrame`.
+    :param done: Sessions finished so far (sent or failed on the host).
+    :param total: Sessions the host will process, or ``None`` while enumerating.
+    """
+
+    request_id: str
+    done: int
+    total: int | None = None
 
 
 @dataclass
@@ -2107,6 +2129,7 @@ HostFrame = (
     | HostImportLocalSessionFrame
     | HostImportLocalSessionChunkFrame
     | HostImportLocalDoneFrame
+    | HostImportLocalProgressFrame
     | HostChromeProfileSetupSettingsFrame
     | HostChromeProfileSetupFrame
     | HostChromeProfileSetupResultFrame
@@ -2901,6 +2924,7 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "source": frame.source,
                 "limit": frame.limit,
                 "allow_session_chunks": frame.allow_session_chunks,
+                "progress": frame.progress,
             }
         )
     if isinstance(frame, HostImportLocalByIdFrame):
@@ -2911,6 +2935,7 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "source": frame.source,
                 "session_id": frame.session_id,
                 "allow_session_chunks": frame.allow_session_chunks,
+                "progress": frame.progress,
             }
         )
     if isinstance(frame, HostImportLocalSessionFrame):
@@ -2931,6 +2956,15 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "seq": frame.seq,
                 "last": frame.last,
                 "data": frame.data,
+            }
+        )
+    if isinstance(frame, HostImportLocalProgressFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.IMPORT_LOCAL_PROGRESS.value,
+                "request_id": frame.request_id,
+                "done": frame.done,
+                "total": frame.total,
             }
         )
     if isinstance(frame, HostImportLocalDoneFrame):
@@ -3608,6 +3642,13 @@ def _decode_known_host_frame(
             return _decode_import_local_session_chunk(msg)
         case HostFrameKind.IMPORT_LOCAL_DONE:
             return _decode_import_local_done(msg)
+        case HostFrameKind.IMPORT_LOCAL_PROGRESS:
+            total = msg.get("total")
+            return HostImportLocalProgressFrame(
+                request_id=_required_str(msg, "request_id"),
+                done=_required_int(msg, "done"),
+                total=total if isinstance(total, int) and not isinstance(total, bool) else None,
+            )
         case HostFrameKind.CHROME_PROFILE_SETUP_SETTINGS:
             profile_setup = msg.get("profile_setup")
             if not isinstance(profile_setup, dict):
@@ -4580,6 +4621,7 @@ def _decode_import_local(msg: _JsonObject) -> HostImportLocalFrame:
         allow_session_chunks=(
             _required_bool(msg, "allow_session_chunks") if "allow_session_chunks" in msg else False
         ),
+        progress=_required_bool(msg, "progress") if "progress" in msg else False,
     )
 
 
@@ -4592,6 +4634,7 @@ def _decode_import_local_by_id(msg: _JsonObject) -> HostImportLocalByIdFrame:
         allow_session_chunks=(
             _required_bool(msg, "allow_session_chunks") if "allow_session_chunks" in msg else False
         ),
+        progress=_required_bool(msg, "progress") if "progress" in msg else False,
     )
 
 
