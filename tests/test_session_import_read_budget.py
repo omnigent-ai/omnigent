@@ -237,6 +237,24 @@ class ReadBudgetTest(HomeTestCase):
         assert _texts(session) == ["pi 0"]
         assert session.later_history_omitted is False
 
+    def test_pi_record_with_an_unhashable_type_is_skipped_under_the_budget(self) -> None:
+        # A record whose "type" is a list is malformed: the budgeted read must skip it,
+        # not raise, and the messages around it still import.
+        records: list[dict[str, Any]] = [
+            {"type": "session", "version": 3, "id": "pi-odd", "cwd": "/w"},
+            {"type": ["message"], "id": "e-odd", "parentId": None},
+            {
+                "type": "message",
+                "id": "e0",
+                "parentId": None,
+                "message": {"role": "user", "content": [{"type": "text", "text": "pi 0"}]},
+            },
+        ]
+        path = self.jsonl(self.home / ".pi" / "agent" / "sessions" / "p" / "pi-odd.jsonl", records)
+        with mock.patch.object(local_module, "IMPORT_READ_BUDGET_BYTES", path.stat().st_size - 1):
+            session = load_local_session("pi", "pi-odd")
+        assert _texts(session) == ["pi 0"]
+
     def test_pi_budget_ended_by_a_first_record_with_no_items_is_not_empty(self) -> None:
         # The first importable record yields no item, so the budget can end the read
         # before any message; that is a long session, not an empty one.

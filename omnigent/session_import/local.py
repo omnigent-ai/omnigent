@@ -2470,7 +2470,8 @@ def _pi_imports_line(raw: bytes) -> bool:
         record = json.loads(raw)
     except ValueError:
         return False
-    return isinstance(record, dict) and record.get("type") in _PI_IMPORTABLE_RECORD_TYPES
+    kind = record.get("type") if isinstance(record, dict) else None
+    return isinstance(kind, str) and kind in _PI_IMPORTABLE_RECORD_TYPES
 
 
 def _pi_records(lines: Iterable[str]) -> list[dict[str, object]]:
