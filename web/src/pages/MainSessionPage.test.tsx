@@ -84,7 +84,9 @@ function serve(server: Server) {
     }
     if (init?.method === "PATCH" && url.includes("/v1/sessions/")) {
       if (server.archiveFails) return Response.json({}, { status: 500 });
-      server.archived.push(decodeURIComponent(url.split("/v1/sessions/")[1]!));
+      if (JSON.parse(String(init.body)).archived === true) {
+        server.archived.push(decodeURIComponent(url.split("/v1/sessions/")[1]!));
+      }
       return Response.json({ id: "conv_new", updated_at: 1 });
     }
     return Response.json({ data: [] });
@@ -327,6 +329,28 @@ describe("MainSessionPage", () => {
     );
     expect(server.archived).toEqual(["conv_new"]);
     expect(navigate.mock.calls.map(([to]) => to)).not.toContain("/c/conv_new");
+  });
+
+  it("archives its session even when the page is gone before naming it loses", async () => {
+    const server = newServer();
+    let releaseCreate: (session: { id: string }) => void = () => {};
+    vi.mocked(createSession).mockReturnValue(
+      new Promise((resolve) => {
+        releaseCreate = resolve as typeof releaseCreate;
+      }),
+    );
+    renderPage();
+    fireEvent.click(await screen.findByTestId("main-session-start"));
+    await waitFor(() => expect(createSession).toHaveBeenCalledOnce());
+    // Meanwhile another tab's session becomes Main, and the user leaves this page.
+    server.mainSessionId = "conv_other_tab";
+    server.putAnswers.push(Response.json({}, { status: 409 }));
+    cleanup();
+
+    releaseCreate({ id: "conv_new" });
+
+    await waitFor(() => expect(server.archived).toEqual(["conv_new"]));
+    expect(server.puts).toEqual(["conv_new"]);
   });
 
   it("says so when it can't archive its extra session, and still opens the other one", async () => {

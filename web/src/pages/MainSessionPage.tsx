@@ -1,7 +1,7 @@
 // The Main session's page: it opens the caller's Main session, or, before they have one, sets
 // it up. Its host, agent and model start as New session's do.
-import { useEffect, useState } from "react";
-import { useQueryClient } from "@tanstack/react-query";
+import { useEffect, useRef, useState } from "react";
+import { type QueryClient, useQueryClient } from "@tanstack/react-query";
 import { Loader2Icon } from "lucide-react";
 import { toast } from "sonner";
 
@@ -28,12 +28,16 @@ export const MAIN_SESSION_TITLE = "Main";
 function MainSessionSetup({
   created,
   setCreated,
+  naming,
 }: {
   /** A session made by a Start whose naming failed: trying again names it, not a new one. */
   created: string | null;
   setCreated: (sessionId: string | null) => void;
+  /** The session a Start is naming now, which that Start cleans up if it loses. */
+  naming: { current: string | null };
 }) {
   const navigate = useNavigate();
+  const queryClient = useQueryClient();
   const start = useSessionStart(MAIN_SESSION_SCOPE);
   const choose = useChooseMainSession();
   const [starting, setStarting] = useState(false);
@@ -48,13 +52,18 @@ function MainSessionSetup({
         (await start.create({ text: "", title: MAIN_SESSION_TITLE, sendsTextOnOpen: false }))
           .session.id;
       setCreated(sessionId);
+      naming.current = sessionId;
       try {
         await choose.mutateAsync(sessionId);
       } catch (refused) {
         if (!(refused instanceof MainSessionError) || refused.status !== 409) throw refused;
-        // Another tab made one first. The refreshed Main state names it, and the page then
-        // archives this one and opens that one.
+        // Another tab made one first. This Start archives its own session, even if the page
+        // has since gone, and the page opens the other one once the refreshed state names it.
+        setCreated(null);
+        await archiveExtraSession(queryClient, sessionId);
         return;
+      } finally {
+        naming.current = null;
       }
       setCreated(null);
       // Back from the new session skips this page, which would only open it again.
@@ -127,6 +136,19 @@ function MainSessionSetup({
   );
 }
 
+/** Archives a session that lost the race to be Main, saying so where it can't. */
+async function archiveExtraSession(queryClient: QueryClient, sessionId: string): Promise<void> {
+  try {
+    await archiveConversation(sessionId, true);
+  } catch {
+    toast.error(
+      "Another tab already made your Main session. Archive the extra “Main” session in your session list.",
+    );
+  } finally {
+    void queryClient.invalidateQueries({ queryKey: ["conversations"] });
+  }
+}
+
 export function MainSessionPage() {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
@@ -141,6 +163,7 @@ export function MainSessionPage() {
   const sessionId = settled ? (state?.session_id ?? null) : null;
   // Kept here, not in the setup, which an error screen can replace while a read is failing.
   const [created, setCreated] = useState<string | null>(null);
+  const naming = useRef<string | null>(null);
 
   // An older server answered this visit's read: open New session, as the logo would there,
   // unless this page started a session that Try again still has to name.
@@ -151,18 +174,12 @@ export function MainSessionPage() {
 
   useEffect(() => {
     if (sessionId === null) return;
-    // Another session became Main meanwhile: the one this page started isn't needed. The page
-    // leaves for the other one, so a failed cleanup is reported where it stays seen.
-    if (created !== null && created !== sessionId) {
+    // Another session became Main while this page held one for Try again: that one isn't
+    // needed. One a Start is still naming is that Start's to clean up.
+    if (created !== null && created !== sessionId && created !== naming.current) {
       const extra = created;
       setCreated(null);
-      void archiveConversation(extra, true)
-        .catch(() =>
-          toast.error(
-            "Another tab already made your Main session. Archive the extra “Main” session in your session list.",
-          ),
-        )
-        .finally(() => void queryClient.invalidateQueries({ queryKey: ["conversations"] }));
+      void archiveExtraSession(queryClient, extra);
     }
     navigate(`/c/${encodeURIComponent(sessionId)}`, { replace: true });
   }, [created, navigate, queryClient, sessionId]);
@@ -170,7 +187,7 @@ export function MainSessionPage() {
   let content;
   if (created !== null && sessionId === null) {
     // A started session still has to be named: Try again stays, whatever the reads say.
-    content = <MainSessionSetup created={created} setCreated={setCreated} />;
+    content = <MainSessionSetup created={created} setCreated={setCreated} naming={naming} />;
   } else if (!available) {
     content = (
       <p className="text-sm text-muted-foreground" data-testid="main-session-unavailable">
@@ -186,7 +203,7 @@ export function MainSessionPage() {
   } else if (!settled || sessionId !== null) {
     content = <Loader2Icon className="size-5 animate-spin text-muted-foreground" aria-hidden />;
   } else {
-    content = <MainSessionSetup created={created} setCreated={setCreated} />;
+    content = <MainSessionSetup created={created} setCreated={setCreated} naming={naming} />;
   }
   return (
     <PageScroll maxWidthClassName="max-w-5xl">
