@@ -8511,6 +8511,96 @@ def session_create(
             _report(False)
             raise
     _report(text is not None)
+@session.command("send")
+@click.option(
+    "--server",
+    default=None,
+    help=(
+        "Omnigent server URL. "
+        "Defaults to the configured server, or a local server already running."
+    ),
+)
+@click.option(
+    "--wait/--no-wait",
+    "wait",
+    default=False,
+    help="Poll the session until the turn completes, then print the reply.",
+)
+@click.option(
+    "--timeout",
+    "timeout_s",
+    default=180,
+    metavar="SECONDS",
+    help="Max seconds to wait when --wait is set (default 180).",
+)
+@click.argument("session_id", metavar="SESSION_ID")
+@click.argument("text", metavar="TEXT", nargs=-1, required=True)
+def session_send(
+    server: str | None,
+    wait: bool,
+    timeout_s: int,
+    session_id: str,
+    text: tuple[str, ...],
+) -> None:
+    """Send a user message to a RUNNING session and steer its next turn.
+
+    The message is queued on the server (the same path the web UI uses),
+    so the session's harness picks it up on its next turn boundary. Use
+    --wait to block until the assistant's reply lands in the transcript.
+
+    \b
+    Examples:
+      omnigent session send conv_abc123 "run the tests and summarize"
+      omnigent session send --wait conv_abc123 "what changed?"
+    """
+    import httpx
+
+    from omnigent.chat import _remote_headers
+    from omnigent.session_create_cli import queue_message
+
+    import os as _os
+
+    message = " ".join(text)
+    resolved = (
+        server
+        or _os.environ.get("OMNIGENT_SERVER")
+        or _load_effective_config().get("server")
+    )
+    if not resolved:
+        raise click.ClickException(
+            "No Omnigent server configured. Pass --server, set OMNIGENT_SERVER, "
+            "or run `omnigent login <url>`."
+        )
+    base = str(resolved).rstrip("/")
+    headers = _remote_headers(base, host_id=None)
+    with httpx.Client(base_url=base, headers=headers, timeout=30) as client:
+        queue_message(client, session_id, message)
+    click.echo(f"queued: {session_id}")
+    if not wait:
+        return
+    import time as _time
+
+    deadline = _time.monotonic() + timeout_s
+    last_len = 0
+    while _time.monotonic() < deadline:
+        _time.sleep(3)
+        try:
+            resp = client.get(f"/v1/sessions/{session_id}/items", timeout=15)
+            resp.raise_for_status()
+            items = resp.json().get("data", [])
+            msgs = [i for i in items if i.get("type") == "message"]
+            if len(msgs) > last_len:
+                last = msgs[-1]
+                if last.get("role") == "assistant":
+                    for block in last.get("content") or []:
+                        if isinstance(block, dict) and block.get("text"):
+                            click.echo(block["text"])
+                    return
+                last_len = len(msgs)
+        except (httpx.HTTPError, KeyError, ValueError):
+            continue
+    raise click.ClickException(f"no assistant reply within {timeout_s}s")
+
 
 
 # Shared option help for ``run`` and the harness commands. These are the same
