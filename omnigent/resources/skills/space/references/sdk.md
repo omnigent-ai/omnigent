@@ -484,20 +484,19 @@ export type SpaceWireErrorCode = SpaceErrorCode | (string & Record<never, never>
 ### Showing a write before it is saved
 
 A `create` resolves only once the server has saved the record, and a watch's `items` change on its next read,
-so a page that renders only `items` shows nothing while the create runs. Keep each create the page has
-started in a map keyed by an id the page chooses, and render the watched `items` plus the pending entries,
-marked as saving (`omni-working`, per `references/design.md`):
+so a page that renders only `items` shows nothing while the create runs. Keep each create the page has started
+in a map keyed by an id the page chooses, and render `items` plus the pending entries, marked as saving
+(`omni-working`, per `references/design.md`):
 
 ```js
-const pending = new Map(); // key -> { value, saved, seen }
+const pending = new Map(); // key -> { value, saved, seen, reads }
 let latest = null;
 function render() {
   const rows = latest ? latest.items.map((doc) => ({ ...doc.value, id: doc.id })) : [];
   for (const [key, entry] of pending) {
-    // The record in items wins over the pending copy, so a record another viewer deleted while
-    // the create was in flight cannot come back as a stale pending row.
+    // Once the watch shows the record, its row comes from items.
     if (latest && latest.items.some((doc) => doc.id === key)) {
-      entry.seen = true; // the watch shows the record; drop the entry once the create resolved
+      entry.seen = true; // the entry is dropped once the create has resolved as well
       if (entry.saved) pending.delete(key);
       continue;
     }
@@ -505,12 +504,20 @@ function render() {
   }
   drawRows(rows);
 }
-ideas.watch((snapshot) => { latest = snapshot; render(); });
+ideas.watch((snapshot) => {
+  latest = snapshot;
+  // A saved entry the watch has not shown is dropped at the second live snapshot after the
+  // resolve: by then the SDK has re-read after the write, so the record is in items, gone, or outside the page.
+  if (snapshot.status === "live" && !snapshot.cached) {
+    for (const [key, entry] of pending) if (entry.saved && !entry.seen && ++entry.reads >= 2) pending.delete(key);
+  }
+  render();
+});
 async function addIdea(title) {
   const bytes = new Uint8Array(8);
   crypto.getRandomValues(bytes);
   const key = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
-  pending.set(key, { value: { title }, saved: false, seen: false });
+  pending.set(key, { value: { title }, saved: false, seen: false, reads: 0 });
   render();
   try {
     await ideas.create({ title }, { id: key });
@@ -526,23 +533,25 @@ async function addIdea(title) {
 ```
 
 - Pass that key as `id` on `create` so the saved record can be matched to its entry; without it the server
-  derives the record's id from the operation id, which the page cannot know in advance. The server keeps ids of
-  lowercase letters, digits, `_` and `-`, at most 64 characters, starting with a letter or digit. Build the key
-  from `crypto.getRandomValues`: `crypto.randomUUID()` is defined only in a secure context, and a space page
-  runs wherever the app does, including self-hosts over plain `http`.
+  derives the id from the operation id, so the page cannot know it in advance. The server keeps ids of lowercase
+  letters, digits, `_` and `-` (starting with a letter or digit), at most 64 characters. Build the key from
+  `crypto.getRandomValues`: `crypto.randomUUID()` is defined only in a secure context, and a space page runs
+  wherever the app does, including self-hosts over plain `http`.
 - The create resolves with the saved document, whose `version` later edits need; do not edit a record whose
-  create has not resolved. The example covers `create` only. For a `replace`, allow one pending write per
-  record: keep its row's edit controls disabled while it is pending, show the pending value in place of the
-  record's row, and drop the entry when the call fails, when the watched `version` differs from the one this
-  write started from, or when the watch no longer has the record. A record beyond the watch's first page (at
-  most 100 records) never enters `items`; drop its entry on resolve instead.
+  create has not resolved. The example covers `create` only. For a `replace`, allow one pending write per record:
+  keep its row's edit controls disabled while it is pending, show the pending value in place of the record's row,
+  and drop the entry when the call fails, when the watched `version` differs from the one this write started
+  from, or when the watch no longer has the record.
+- A saved entry the watch has not shown is dropped at the second `live` snapshot after the resolve, counted per
+  entry in the listener: the SDK re-reads the collection once its own write resolves, so by that second read the
+  record is either in `items`, gone, or outside the watched first page (at most 100 records).
 - On rejection, drop the entry and show the error (with a retry), so the page never shows a write that was not
   saved; to retry a write whose outcome is unknown, reuse `idempotencyKey: error.operationId`.
-- Do not seed records from the watch listener: a listener that calls `create` whenever `snapshot.items` is
-  empty creates over and over. The first snapshot is `loading` with empty `items`, a failed first read arrives
-  as `reconnecting` with empty `items`, and while a create is unresolved the watch keeps showing an empty list
-  until its next read. Seed once, after the first `live` snapshot without the `cached` flag — a cached page can
-  be out of date, so do not act on it — and never while a create is pending.
+- Do not seed records from the watch listener: a listener that calls `create` whenever `snapshot.items` is empty
+  creates over and over. The first snapshot is `loading` with empty `items`, a failed first read arrives as
+  `reconnecting` with empty `items`, and while a create is unresolved the watch keeps showing an empty list until
+  its next read. Seed once, after the first `live` snapshot without the `cached` flag (a cached page can be out
+  of date, so do not act on it), and never while a create is pending.
 - The client allows at most 8 calls in flight at once (reads and actions included) and refuses more with
-  `RESOURCE_EXHAUSTED`. A page that can start many writes at once — a bulk add, or fast repeated clicks —
-  should send them one after another or a few at a time, and treat that code as retry later.
+  `RESOURCE_EXHAUSTED`. A page that can start many writes at once — a bulk add, or fast repeated clicks — should
+  send them one after another or a few at a time, and treat that code as retry later.
