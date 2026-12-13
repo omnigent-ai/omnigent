@@ -1238,15 +1238,15 @@ def test_a_single_file_read_racing_a_space_delete_answers_nothing_stale() -> Non
 
     pointer_path = f"{VOLUME_ROOT}/spaces/{space.id}/.p/docs/.ptr"
     paused, proceed = threading.Event(), threading.Event()
-    real_get_metadata = files.get_metadata
+    real_download = files.download
 
-    def gated_get_metadata(file_path: str):  # type: ignore[no-untyped-def]
+    def gated_download(file_path: str):  # type: ignore[no-untyped-def]
         if file_path == pointer_path:
             paused.set()  # The wave's other answers are already in.
             proceed.wait(10)
-        return real_get_metadata(file_path)
+        return real_download(file_path)
 
-    files.get_metadata = gated_get_metadata
+    files.download = gated_download
     read: list = []
 
     def reader() -> None:
@@ -1258,7 +1258,7 @@ def test_a_single_file_read_racing_a_space_delete_answers_nothing_stale() -> Non
     thread = threading.Thread(target=reader)
     thread.start()
     assert paused.wait(10)
-    files.get_metadata = real_get_metadata
+    files.download = real_download
     assert store.delete(space.id) is True
     guard = 0
     while [p for p, e in files.tree().items() if "/.trash/" in p and not e.is_directory]:
@@ -1361,7 +1361,8 @@ def test_nested_deletes_then_recreation_keep_their_own_trees() -> None:
     # own pointer file sits beside it, so the ancestor's deletion still
     # commits, and each re-created directory lives in its own generation.
     store, files, _ = make_volume_space_store(maintain=False)
-    handle = store.space_files(store.create(ALICE, "Board").id)
+    space = store.create(ALICE, "Board")
+    handle = store.space_files(space.id)
     handle.mkdirs("docs/x")
     handle.create_json("docs/x/a.json", {"n": 1})
     handle.create_json("docs/other.json", {"n": 2})
@@ -1373,11 +1374,14 @@ def test_nested_deletes_then_recreation_keep_their_own_trees() -> None:
     assert handle.list_paths("docs") == ["other.json"]
     # A read of the unchanged sibling after a delete in the scope downloads
     # the file once: the optimistic result is reused when resolution picks
-    # the same physical path.
+    # the same physical path. The covering pointers download in the same
+    # wave, each read once; they are not the file's second read.
     files.reset_calls()
     assert handle.read_json("docs/other.json") == {"n": 2}
-    downloads = [call for call in files.calls if call.startswith("download:")]
-    assert len(downloads) == 1
+    downloads = [
+        call for call in files.calls if call.startswith("download:") and "/.p/" not in call
+    ]
+    assert downloads == [f"download:{VOLUME_ROOT}/spaces/{space.id}/files/docs/other.json"]
     # A re-created directory at the detached slot lists beside the
     # untouched file, and its own listing answers from its generation.
     handle.mkdirs("docs/x")
@@ -1602,6 +1606,36 @@ def test_a_backlog_of_notes_never_stalls_the_piggyback() -> None:
             break
         assert writes < 300, "the backlog never drained"
     assert writes > 1  # the piggyback budget really bounded each step
+
+
+def test_a_pointer_is_read_once_per_probe_with_read_outcomes_intact() -> None:
+    # After a delete and a re-creation, a scope's operations consult the
+    # covering pointers: each present pointer is read exactly once per
+    # snapshot — its download is both its presence and its generation — and
+    # the reads answer what the tree is, not what it was.
+    store, files, _ = make_volume_space_store(maintain=False)
+    space = store.create(ALICE, "Board")
+    handle = store.space_files(space.id)
+    handle.mkdirs("docs")
+    handle.create_json("docs/a.json", {"n": 1})
+    handle.delete_tree("docs")
+    with pytest.raises(NotFound):
+        handle.read_json("docs/a.json")
+    handle.mkdirs("docs")
+    handle.create_json("docs/a.json", {"n": 2})
+    assert handle.read_json("docs/a.json") == {"n": 2}
+
+    files.reset_calls()
+    assert handle.read_json("docs/a.json") == {"n": 2}
+    kinds = {"download", "get_metadata"}
+    pointer_calls = [
+        call for call in files.calls if "/.p/" in call and call.split(":", 1)[0] in kinds
+    ]
+    # The two covering slots — docs (present) and docs/a.json's own (absent)
+    # — are each read once, and never by a metadata probe.
+    assert len(pointer_calls) == 2
+    assert all(call.startswith("download:") for call in pointer_calls)
+    assert handle.list_paths("docs") == ["a.json"]
 
 
 def test_a_listing_costs_no_more_with_a_long_deletion_history(

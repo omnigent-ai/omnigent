@@ -802,37 +802,31 @@ class DatabricksVolumeSpaceStore(SpaceStore):
     ) -> tuple[dict[str, int | None], bool]:
         """Pointer files by logical key: the generation each names, absent as ``None``.
 
-        One existence wave (a metadata call per pointer, and the liveness
-        file's, when asked) and, for the rare hits, one download wave — all
-        independent, so probes for a whole path or a batch window run together.
+        One download wave — a pointer is read once, its presence the download
+        itself (a missing file, or anything not a file at the slot, is absent)
+        and its generation the parsed bytes. The scope's liveness file rides
+        the same wave. All calls are independent, so probes for a whole path or
+        a batch window run together.
         """
         if not paths and liveness is None:
             return {}, True
-        exists: dict[str, bool] = {}
+        generations: dict[str, int | None] = dict.fromkeys(paths, None)
         alive: list[bool] = []
         calls: list[Callable[[], None]] = []
 
-        def probe(logical: str) -> None:
-            exists[logical] = self._file_exists(paths[logical])
+        def read(logical: str) -> None:
+            raw = self._try_download(paths[logical])
+            try:
+                generations[logical] = int(raw or b"") if raw is not None else None
+            except ValueError:
+                generations[logical] = None
 
-        calls.extend(lambda logical=logical: probe(logical) for logical in paths)
+        calls.extend(lambda logical=logical: read(logical) for logical in paths)
         if liveness is not None:
             calls.append(lambda: alive.append(self._file_exists(liveness)))
         self._together(calls)
         if liveness is not None and not alive[0]:
             raise NotFound("Space not found")
-        generations: dict[str, int | None] = dict.fromkeys(paths, None)
-        hits = [logical for logical, present in exists.items() if present]
-        if hits:
-
-            def read(logical: str) -> None:
-                raw = self._try_download(paths[logical])
-                try:
-                    generations[logical] = int(raw or b"") if raw is not None else None
-                except ValueError:
-                    generations[logical] = None
-
-            self._together([lambda logical=logical: read(logical) for logical in hits])
         return generations, (alive[0] if liveness is not None else True)
 
     # ── SpaceFiles ──────────────────────────────────────────
@@ -962,7 +956,7 @@ class DatabricksVolumeSpaceStore(SpaceStore):
         self._delete_file(self._join(owner_dir, segment, space_id))
         # The delete has committed: a busy owner index only puts off retiring
         # the emptied segment, which a later delete or page does.
-        with contextlib.suppress(Conflict, NotFound):
+        with contextlib.suppress(Busy, Conflict, NotFound):
             if not self._list_directory(self._join(owner_dir, segment)):
                 self._drop_empty_segment(owner_dir, segment)
         self._drain_piggyback()

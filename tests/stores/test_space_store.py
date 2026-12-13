@@ -406,22 +406,49 @@ def test_a_create_succeeds_when_its_cleanup_of_an_old_note_finds_a_busy_index(
 
 
 def test_a_delete_succeeds_when_retiring_its_emptied_segment_finds_a_busy_index(
-    local_store: LocalSpaceStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    case: SpaceStoreCase, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from omnigent.stores.space_store import local
+    # The emptied segment's retirement happens after the deletion commits;
+    # a busy owner index defers it instead of failing the committed answer.
+    if case.fake is None:
+        from omnigent.stores.space_store import local
 
-    monkeypatch.setattr(local, "_OWNER_SEGMENT_SIZE", 1)
-    location = tmp_path / "spaces"
-    LocalSpaceStore(str(location))
-    first = local_store.create(ALICE, "First")
-    second = local_store.create(ALICE, "Second")
-    monkeypatch.setattr(local, "_OWNER_INDEX_WAIT_S", 0.05)
+        monkeypatch.setattr(local, "_OWNER_SEGMENT_SIZE", 1)
+        first = case.store.create(ALICE, "First")
+        second = case.store.create(ALICE, "Second")
+        monkeypatch.setattr(local, "_OWNER_INDEX_WAIT_S", 0.05)
+        with _hold_owner_index(case.store, case.root, ALICE):
+            assert case.store.delete(first.id) is True
+    else:
+        import threading
 
-    with _hold_owner_index(local_store, location, ALICE):
-        assert local_store.delete(first.id) is True
+        import omnigent.stores.space_store.databricks_volume as volume_module
 
-    assert local_store.get(first.id) is None
-    assert [space.id for space in local_store.iter_owned(ALICE)] == [second.id]
+        monkeypatch.setattr(volume_module, "_OWNER_SEGMENT_SIZE", 1)
+        monkeypatch.setattr(volume_module, "_LOCK_WAIT_S", 0.05)
+        first = case.store.create(ALICE, "First")
+        second = case.store.create(ALICE, "Second")
+        # Another thread holds Alice's owner index: the same thread's
+        # re-entrant hold must not mask the contention.
+        owner_dir = case.store._owner_dir(ALICE, None)
+        held, release = threading.Event(), threading.Event()
+
+        def holder() -> None:
+            with case.store._name_lock(owner_dir, "index", query_name="hold", timeout_s=10):
+                held.set()
+                release.wait(10)
+
+        thread = threading.Thread(target=holder)
+        thread.start()
+        assert held.wait(10)
+        try:
+            assert case.store.delete(first.id) is True
+        finally:
+            release.set()
+            thread.join(10)
+
+    assert case.store.get(first.id) is None
+    assert [space.id for space in case.store.iter_owned(ALICE)] == [second.id]
 
 
 def test_a_start_cleans_up_a_bounded_amount_and_never_lists_every_space(
