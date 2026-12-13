@@ -3569,7 +3569,12 @@ async def test_events_left_pending_while_triggers_are_off_go_to_their_skip_unrea
         session_triggers.configure(None)
 
 
-async def test_a_wake_claims_pending_runs_without_a_full_poll(store) -> None:
+async def test_a_wake_claims_pending_runs_without_a_full_poll(
+    store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.server.scheduled import session_triggers
+
+    monkeypatch.setattr(session_triggers, "enabled", lambda: True)
     clock = FakeClock(1_800_000_000)
     task = _continuing_event_task(store)
     # Due tasks on a host another server owns: only a full poll reads them.
@@ -3609,6 +3614,47 @@ async def test_a_wake_claims_pending_runs_without_a_full_poll(store) -> None:
         await scheduler.stop()
     [run] = store.list_runs(task.id)[0]
     assert run.status == "starting"
+
+
+async def test_a_wake_queued_before_triggers_were_turned_off_reads_nothing(store) -> None:
+    from omnigent.server.scheduled import session_triggers
+
+    clock = FakeClock(1_800_000_000)
+    task = _continuing_event_task(store)
+    enabled = True
+    session_triggers.configure(store, None, None, is_enabled=lambda: enabled)
+    pending_reads: list[None] = []
+    list_pending = store.list_pending_runs
+
+    def counting_list_pending(*args, **kwargs):
+        pending_reads.append(None)
+        return list_pending(*args, **kwargs)
+
+    fire = AsyncMock()
+    scheduler = PersistentTaskScheduler(
+        store, fire, AsyncMock(), now=clock.now, poll_seconds=3_600
+    )
+    try:
+        await scheduler.start()
+        # The first poll runs at start; the next is an hour away.
+        await poll_until_async(lambda: scheduler._wake_loop is not None)
+        await asyncio.sleep(0.2)
+        _record_events(store, task, ["s1"], int(clock.now()))
+        store.list_pending_runs = counting_list_pending
+        # A poll holds the lock while an event wakes the scheduler, and triggers are
+        # turned off before the wake's pass gets it.
+        async with scheduler._poll_lock:
+            await asyncio.to_thread(scheduler.wake)
+            await asyncio.sleep(0.2)
+            enabled = False
+        await asyncio.sleep(0.5)
+        assert pending_reads == []
+        fire.assert_not_awaited()
+    finally:
+        await scheduler.stop()
+        session_triggers.configure(None)
+    [run] = store.list_runs(task.id)[0]
+    assert run.status == "scheduled"
 
 
 def _claimed_group(store, clock, occurrences):

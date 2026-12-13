@@ -721,7 +721,9 @@ class PersistentTaskScheduler:
     async def _claim_pending_once(self) -> None:
         """A wake's pass: one page of pending runs, as a poll claims them, under its lock."""
         async with self._poll_lock:
-            if self._stopped or not self._dispatching():
+            # Only trigger events wake the scheduler; one queued before they were turned
+            # off reads nothing, and the periodic poll carries on as before.
+            if self._stopped or not self._dispatching() or not session_triggers.enabled():
                 return
             await self._claim_pending()
 
