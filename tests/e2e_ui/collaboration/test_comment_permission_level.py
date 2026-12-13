@@ -45,7 +45,7 @@ _LEVEL_COMMENT = 5
 
 _COMMENT_SHARING_FEATURE = {"OMNIGENT_FEATURES": "comment_sharing"}
 
-pytestmark = pytest.mark.min_server_version("0.19.0")
+pytestmark = pytest.mark.min_server_version("0.26.0")
 
 
 # ---------------------------------------------------------------------------
@@ -145,11 +145,16 @@ def _new_grant_level_select(dialog: Locator) -> Locator:
     return dialog.get_by_role("combobox", name="New user permission")
 
 
-def _open_option_labels(page: Page) -> list[str]:
-    """The labels of the currently open select's options, in display order."""
+def _expect_open_option_labels(page: Page, labels: list[str]) -> None:
+    """Assert the open select offers exactly *labels*, in display order.
+
+    Each option's accessible name is its role label; the description beneath it
+    isn't part of the name.
+    """
     options = page.get_by_role("option")
-    expect(options.first).to_be_visible()
-    return [label.strip() for label in options.all_inner_texts()]
+    expect(options).to_have_count(len(labels))
+    for index, label in enumerate(labels):
+        expect(options.nth(index)).to_have_accessible_name(label)
 
 
 def test_share_dialog_offers_and_grants_comment(
@@ -158,8 +163,8 @@ def test_share_dialog_offers_and_grants_comment(
 ) -> None:
     """With ``comment_sharing`` on, the owner can grant Commenter from the dialog.
 
-    The option sits between Read and Edit, the grant lands server-side as level
-    5, and the new grant row shows Commenter, including after a reload.
+    The option sits between Viewer and Editor, the grant lands server-side as
+    level 5, and the new grant row shows Commenter, including after a reload.
     """
     server = comment_sharing_server
     grantee = f"commenter-{uuid.uuid4().hex[:6]}@ui.test"
@@ -168,22 +173,22 @@ def test_share_dialog_offers_and_grants_comment(
     dialog = _open_share_modal(page)
 
     _new_grant_level_select(dialog).click()
-    assert _open_option_labels(page) == ["Read", "Commenter", "Edit"]
+    _expect_open_option_labels(page, ["Viewer", "Commenter", "Editor"])
     page.get_by_role("option", name="Commenter").click()
 
     dialog.get_by_placeholder("alice@example.com").fill(grantee)
-    dialog.get_by_role("button", name="Grant").click()
+    dialog.get_by_role("button", name="Invite").click()
     expect(dialog.get_by_title(grantee)).to_be_visible()
     _wait_for(lambda: _permissions(server.base_url, server.session_id).get(grantee) == 5)
 
     row_select = dialog.get_by_role("combobox", name=f"Permission level for {grantee}")
     expect(row_select).to_have_text("Commenter")
 
-    # The row's own select offers the same three levels, and Commenter → Read
+    # The row's own select offers the same three levels, and Commenter → Viewer
     # re-levels the grant.
     row_select.click()
-    assert _open_option_labels(page) == ["Read", "Commenter", "Edit"]
-    page.get_by_role("option", name="Read").click()
+    _expect_open_option_labels(page, ["Viewer", "Commenter", "Editor"])
+    page.get_by_role("option", name="Viewer").click()
     _wait_for(lambda: _permissions(server.base_url, server.session_id).get(grantee) == _LEVEL_READ)
 
     # Back to Commenter, then reload: the persisted grant renders as Commenter.
@@ -203,7 +208,7 @@ def test_read_only_sharing_offers_read_and_comment_only(
     browser: Browser,
     comment_sharing_read_only_server: MultiUserServer,
 ) -> None:
-    """Read-only sharing caps new grants at Read or Commenter: Edit is hidden.
+    """Read-only sharing caps new grants at Viewer or Commenter: Editor is hidden.
 
     Existing grants render as fixed labels in this mode, so the Commenter grant
     shows as text rather than a select.
@@ -213,13 +218,16 @@ def test_read_only_sharing_offers_read_and_comment_only(
     page = _admin_page(browser)
     page.goto(f"{server.public_url}/c/{server.session_id}")
     dialog = _open_share_modal(page)
-    expect(dialog).to_contain_text("invite others to view or comment on this session")
+    expect(dialog).to_contain_text(
+        "This server allows read-only sharing, so people can only be added as "
+        "Viewers or Commenters."
+    )
 
     _new_grant_level_select(dialog).click()
-    assert _open_option_labels(page) == ["Read", "Commenter"]
+    _expect_open_option_labels(page, ["Viewer", "Commenter"])
     page.get_by_role("option", name="Commenter").click()
     dialog.get_by_placeholder("alice@example.com").fill(grantee)
-    dialog.get_by_role("button", name="Grant").click()
+    dialog.get_by_role("button", name="Invite").click()
     _wait_for(
         lambda: _permissions(server.base_url, server.session_id).get(grantee) == _LEVEL_COMMENT
     )
@@ -258,13 +266,13 @@ def test_comment_sharing_off_hides_option_but_renders_existing_grant(
     page = _admin_page(browser)
     page.goto(f"{server.public_url}/c/{server.session_id}")
     dialog = _open_share_modal(page)
-    expect(dialog).to_contain_text("Invite others to view or collaborate on this session.")
+    expect(dialog).to_contain_text("Choose who can see this session and what they can do.")
 
     _new_grant_level_select(dialog).click()
-    assert _open_option_labels(page) == ["Read", "Edit"]
+    _expect_open_option_labels(page, ["Viewer", "Editor"])
     # Close the select by re-picking its current value; Escape can also
     # dismiss the dialog underneath.
-    page.get_by_role("option", name="Read").click()
+    page.get_by_role("option", name="Viewer").click()
     expect(dialog).to_be_visible()
 
     row_select = dialog.get_by_role("combobox", name=f"Permission level for {grantee}")
