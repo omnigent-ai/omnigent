@@ -18,6 +18,7 @@ import asyncio
 import contextlib
 import itertools
 import json
+import logging
 import os
 import random
 import threading
@@ -26,6 +27,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
+import anyio
 from fastapi import APIRouter, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
@@ -106,6 +108,8 @@ from omnigent.telemetry.events import (
 )
 from omnigent.telemetry.installation_id import get_installation_id as _get_installation_id
 from omnigent.util.uuid import InvalidUuidError, uuid_to_bytes
+
+_log = logging.getLogger(__name__)
 
 MAX_HTTP_BODY_BYTES = 2 * 1024 * 1024
 MAX_RPC_BYTES = 64 * 1024
@@ -300,6 +304,10 @@ SPACE_UPDATES_MAX_LIST = StoreLimits().max_list_limit
 SPACE_UPDATES_MAX_SNAPSHOT_ITEMS = 2000
 # Changed ids one collection may carry in a frame before the frame asks for a re-read.
 SPACE_UPDATES_MAX_IDS_PER_COLLECTION = 256
+# List pages one collection's snapshot walk may follow. A page can stop short (a byte or
+# scan budget, deleted entries), and a collection's order keeps deleted records' entries,
+# so the pages bound the walk however much history the collection has accumulated.
+SPACE_UPDATES_MAX_SNAPSHOT_LIST_PAGES = 8
 # Events a socket holds while its snapshot is computed; past this it closes and re-reads.
 SPACE_UPDATES_MAX_HELD_EVENTS = 1024
 
@@ -343,10 +351,10 @@ def _parse_subscribe(message: dict[str, Any]) -> tuple[str, list[tuple[str, int]
 
 def _coalesce(
     batch: Sequence[dict[str, Any]], names: frozenset[str], incarnation: str
-) -> list[dict[str, Any]]:
+) -> tuple[list[dict[str, Any]], set[str]]:
     """The ``changed`` frames for a batch of changes to the subscribed collections: one per scope,
-    the last version of each record, the highest sequence in each frame, and a resync flag where a
-    collection is too large."""
+    the last version of each record, the highest sequence in each frame. Answers the collections
+    with too many changed ids for one frame, which the caller reconciles another way."""
     by_scope: dict[str, dict[str, dict[str, dict[str, Any]]]] = {}
     highest: dict[str, int] = {}
     for event in batch:
@@ -361,15 +369,14 @@ def _coalesce(
         }
         highest[scope] = max(highest.get(scope, 0), event["seq"])
     frames: list[dict[str, Any]] = []
+    overflowed: set[str] = set()
     for scope, collections in by_scope.items():
-        resync = any(
-            len(records) > SPACE_UPDATES_MAX_IDS_PER_COLLECTION for records in collections.values()
-        )
-        changed = {
-            name: list(records.values())
-            for name, records in collections.items()
-            if len(records) <= SPACE_UPDATES_MAX_IDS_PER_COLLECTION
-        }
+        changed = {}
+        for name, records in collections.items():
+            if len(records) > SPACE_UPDATES_MAX_IDS_PER_COLLECTION:
+                overflowed.add(name)
+            else:
+                changed[name] = list(records.values())
         frames.append(
             {
                 "type": "changed",
@@ -377,18 +384,65 @@ def _coalesce(
                 "incarnation": incarnation,
                 "seq": highest[scope],
                 "changed": changed,
-                "resync": resync,
+                "resync": bool(overflowed),
             }
         )
-    return frames
+    return frames, overflowed
 
 
 def _frames_for(
     batch: list[dict[str, Any]], names: frozenset[str], incarnation: str
-) -> list[dict[str, Any]]:
-    """The change frames for a batch of captured log entries: sorted and coalesced off the loop."""
+) -> tuple[list[dict[str, Any]], set[str]]:
+    """The change frames for a batch of captured log entries, and its overflowing collections.
+
+    Sorted and coalesced off the event loop."""
     batch.sort(key=lambda event: event["seq"])
     return _coalesce(batch, names, incarnation)
+
+
+def _collection_records(
+    service: SpaceService,
+    app_id: str,
+    revision_id: str,
+    name: str,
+    limit: int,
+    feature_on: Callable[[], bool],
+) -> list[dict[str, Any]]:
+    """The collection's first *limit* records as ``{id, version}``, following short pages.
+
+    A page can stop before its limit (a byte or scan budget, deleted entries), so each page
+    asks for the remaining limit and the walk follows the page's cursor. The walk is bounded
+    by a page budget; past it the collection has more history than one snapshot may read.
+
+    :raises CapacityExceeded: Past the page budget.
+    :raises InvalidInput: The collection or its limit is not valid.
+    :raises _Close: 4404, when the feature turns off mid-walk.
+    """
+    records: list[dict[str, Any]] = []
+    page_cursor: str | None = None
+    pages = 0
+    while len(records) < limit:
+        if not feature_on():
+            raise _Close(4404)
+        pages += 1
+        if pages > SPACE_UPDATES_MAX_SNAPSHOT_LIST_PAGES:
+            raise CapacityExceeded(
+                f"This space's {name} collection has too much history to list in one go"
+            )
+        page = service.rpc(
+            app_id,
+            revision_id,
+            "data.v1.list",
+            {"collection": name, "limit": limit - len(records), "cursor": page_cursor},
+        )
+        room = limit - len(records)
+        records.extend(
+            {"id": item["id"], "version": item["version"]} for item in page["items"][:room]
+        )
+        page_cursor = page.get("next_cursor")
+        if page_cursor is None:
+            break
+    return records
 
 
 def _single_flight(
@@ -981,15 +1035,15 @@ def create_spaces_router(
         return SpaceViewer(user_id, registration)
 
     def _still_reads(space_id: str, user_id: str) -> bool:
-        """Whether *user_id* may still read *space_id*; False when their account cannot be told
-        to, so a check that cannot succeed reads as lost access."""
+        """Whether *user_id* may still read *space_id*. Any failure to establish it — a broken
+        account lookup, a storage error — reads as lost access, so the socket is closed."""
         try:
             viewer = _viewer(user_id)
             space = space_store.get(space_id)
             if space is None:
                 return False
             permissions = space_access.permissions(viewer.user_id, space)
-        except OmnigentError:
+        except Exception:  # noqa: BLE001 - unreadable means unverifiable: fail closed
             return False
         return permissions is not None and permissions.read
 
@@ -1006,11 +1060,17 @@ def create_spaces_router(
 
     access_checks: set[asyncio.Task[None]] = set()
 
+    def _access_check_done(check: asyncio.Task[None]) -> None:
+        access_checks.discard(check)
+        if not check.cancelled() and check.exception() is not None:
+            # A revoke's re-check failed: a watcher may still hold access it lost.
+            _log.warning("a space access re-check failed", exc_info=check.exception())
+
     def _access_revoked(space_id: str) -> None:
         # A revoke or a share-mode change: the affected viewers are found off the loop.
         check = asyncio.ensure_future(asyncio.to_thread(_revoke_lost_access, space_id))
         access_checks.add(check)
-        check.add_done_callback(access_checks.discard)
+        check.add_done_callback(_access_check_done)
 
     def _user_gone(user_id: str) -> None:
         # A deleted account or a revoked session on this process: the user's sockets are
@@ -1783,32 +1843,19 @@ def create_spaces_router(
             answers: dict[str, list[dict[str, Any]]] = {}
             errors: dict[str, str] = {}
             for name, limit in collections:
-                if not feature_on():
-                    raise _Close(4404)
                 if limit > SPACE_UPDATES_MAX_LIST:
                     errors[name] = InvalidInput.__name__
                     continue
-                records: list[dict[str, Any]] = []
-                page_cursor: str | None = None
                 try:
-                    while len(records) < limit:
-                        page = service.rpc(
-                            app_id,
-                            revision_id,
-                            "data.v1.list",
-                            {"collection": name, "limit": limit, "cursor": page_cursor},
-                        )
-                        records.extend(
-                            {"id": item["id"], "version": item["version"]}
-                            for item in page["items"]
-                        )
-                        page_cursor = page.get("next_cursor")
-                        if page_cursor is None:
-                            break
+                    answers[name] = _collection_records(
+                        service, app_id, revision_id, name, limit, feature_on
+                    )
                 except InvalidInput as error:
                     errors[name] = error.__class__.__name__
-                    continue
-                answers[name] = records
+                except CapacityExceeded:
+                    # More history than one snapshot may read: the client re-reads the
+                    # collection itself, which its own watch of it notices.
+                    errors[name] = CapacityExceeded.__name__
             return {"collections": answers, "errors": errors}, cursor
 
         if not shared:
@@ -1872,6 +1919,28 @@ def create_spaces_router(
             return spaces_enabled(websocket.app.state) and space_owner_cache_enabled(
                 websocket.app.state
             )
+
+        def current_records_of(name: str) -> dict[str, list[dict[str, Any]]]:
+            """The collection's current first records, as a snapshot frame's collections field.
+
+            Too much history answers an empty field: every watch of the collection then sees
+            a state unlike its own and reads it itself. Runs off the event loop."""
+            service = SpaceService(
+                space_store, space_access, viewer, None, _display_names, memoize_access=True
+            )
+            try:
+                return {
+                    name: _collection_records(
+                        service,
+                        app_id,
+                        state["revision_id"],
+                        name,
+                        dict(state["collections"])[name],
+                        feature_on,
+                    )
+                }
+            except (CapacityExceeded, InvalidInput):
+                return {}
 
         async def take_snapshot() -> None:
             if not feature_on():
@@ -2001,11 +2070,28 @@ def create_spaces_router(
                     for log in (cursor.space, cursor.viewer)
                     for event in _entries_after(log, cursor.seq)
                 ]
-                frames = await asyncio.to_thread(
+                frames, overflowed = await asyncio.to_thread(
                     _frames_for, batch, state["names"], cursor.space.incarnation
                 )
                 for frame in frames:
                     await raced(send(frame))
+                for name in sorted(overflowed):
+                    # A collection with too many changes for one frame is sent as the
+                    # snapshot every client already reconciles with; its resync flag alone
+                    # is ignored by the ones in the field.
+                    await raced(
+                        send(
+                            {
+                                "type": "snapshot",
+                                "incarnation": cursor.space.incarnation,
+                                "seq": head,
+                                "collections": await raced(
+                                    asyncio.to_thread(current_records_of, name)
+                                ),
+                                "errors": {},
+                            }
+                        )
+                    )
                 state["resynced"] = False
                 state["cursor"] = Cursor(space=cursor.space, viewer=cursor.viewer, seq=head)
 
@@ -2034,24 +2120,29 @@ def create_spaces_router(
         tasks = [
             asyncio.create_task(run()) for run in (reader, sender, keepalive, flag_watch, expire)
         ]
+        done: set[asyncio.Task[Any]] = set()
         try:
             done, _pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         finally:
-            for task in tasks:
-                task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-        for task in done:
-            failure = task.exception()
-            if isinstance(failure, _Close):
-                # A move names the routing key, so the client reconnects to the owner.
-                reason = failure.reason or (
-                    _routing_key(app_id) if failure.code == CLOSE_MOVED else None
-                )
-                await websocket.close(code=failure.code, reason=reason)
-            elif isinstance(failure, WebSocketDisconnect) or failure is None:
-                return
-            else:
-                raise failure
+            # The socket's own task can be cancelled at any point of this teardown, as the
+            # client's close races the connection's end: the children are stopped and the
+            # close is finished first, shielded from that cancellation.
+            with anyio.CancelScope(shield=True):
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                for task in done:
+                    failure = task.exception()
+                    if isinstance(failure, _Close):
+                        # A move names the routing key, so the client reconnects to the owner.
+                        reason = failure.reason or (
+                            _routing_key(app_id) if failure.code == CLOSE_MOVED else None
+                        )
+                        await websocket.close(code=failure.code, reason=reason)
+                    elif isinstance(failure, WebSocketDisconnect) or failure is None:
+                        return
+                    else:
+                        raise failure
 
     register_space_permissions_routes(
         router,

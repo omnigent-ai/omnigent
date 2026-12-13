@@ -52,14 +52,17 @@ def test_a_committed_create_is_reported_even_when_its_index_write_fails(
         committed=lambda collection, record_id, version, deleted: calls.append(record_id),
     )
 
-    def broken_index(path: str, value: dict) -> None:
-        if "/.creates/" in path:
-            # The create-index file's own write fails, after the record has committed.
-            raise OSError("index write stopped")
-        original_create(path, value)
+    import os
 
-    original_create = files.create_json
-    monkeypatch.setattr(files, "create_json", broken_index)
+    original_link = os.link
+
+    def broken_index(src: str, dst: str) -> None:
+        if "/.creates/" in str(dst):
+            # The create-index link fails at the filesystem, after the record committed.
+            raise OSError("index write stopped")
+        original_link(src, dst)
+
+    monkeypatch.setattr(os, "link", broken_index)
     with pytest.raises(OSError):
         store.create("cards", "c1", {"title": "Ship"}, "op-1", "alice")
 

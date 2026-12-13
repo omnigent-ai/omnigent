@@ -1073,6 +1073,169 @@ def accounts_app_fresh(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Itera
     yield from _build_accounts_app(tmp_path, monkeypatch, init_admin_password="admin-pw-12345")
 
 
+@contextmanager
+def _space_push_app(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, db_uri: str
+) -> Iterator[TestClient]:
+    """An accounts-mode app that also serves spaces with push, sharing real routes."""
+    from omnigent.db.utils import get_or_create_engine
+    from omnigent.runtime import init as init_runtime
+    from omnigent.runtime import telemetry
+    from omnigent.runtime.agent_cache import AgentCache
+    from omnigent.runtime.caps import RuntimeCaps
+    from omnigent.server.app import create_app
+    from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
+    from omnigent.stores.artifact_store.local import LocalArtifactStore
+    from omnigent.stores.conversation_store.sqlalchemy_store import (
+        SqlAlchemyConversationStore,
+    )
+    from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
+    from omnigent.stores.host_store import HostStore
+    from omnigent.stores.space_store.local import LocalSpaceStore
+    from tests.spaces.grant_store import SpaceGrantStore as _GrantStore
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / ".omnigent"))
+    monkeypatch.setenv("OMNIGENT_AUTH_PROVIDER", "accounts")
+    monkeypatch.setenv("OMNIGENT_ACCOUNTS_COOKIE_SECRET", secrets.token_hex(32))
+    monkeypatch.setenv("OMNIGENT_ACCOUNTS_BASE_URL", "http://localhost:8000")
+    monkeypatch.setenv("OMNIGENT_ACCOUNTS_INIT_ADMIN_PASSWORD", "admin-pw-12345")
+    monkeypatch.setenv("OMNIGENT_ACCOUNTS_INIT_ADMIN_USERNAME", "admin")
+    monkeypatch.setenv("OMNIGENT_ADMIN_CREDENTIALS_PATH", str(tmp_path / "admin-creds"))
+    monkeypatch.setenv("OMNIGENT_ACCOUNTS_AUTO_OPEN", "0")
+    monkeypatch.setenv("OMNIGENT_FEATURES", "spaces,space_owner_cache")
+
+    get_or_create_engine(db_uri)
+    telemetry.init()
+    artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
+    agent_cache = AgentCache(artifact_store=artifact_store, cache_dir=tmp_path / "cache")
+    init_runtime(
+        agent_cache=agent_cache,
+        caps=RuntimeCaps(),
+        agent_store=SqlAlchemyAgentStore(db_uri),
+        file_store=SqlAlchemyFileStore(db_uri),
+        conversation_store=SqlAlchemyConversationStore(db_uri),
+        artifact_store=artifact_store,
+    )
+    app = create_app(
+        agent_store=SqlAlchemyAgentStore(db_uri),
+        file_store=SqlAlchemyFileStore(db_uri),
+        conversation_store=SqlAlchemyConversationStore(db_uri),
+        artifact_store=artifact_store,
+        agent_cache=agent_cache,
+        permission_store=_GrantStore(db_uri),
+        host_store=HostStore(db_uri),
+        auth_provider=create_auth_provider(),
+        account_store=SqlAlchemyAccountStore(db_uri),
+        space_store=LocalSpaceStore(str(tmp_path / "spaces")),
+    )
+    with TestClient(app) as client:
+        yield client
+
+
+_CARDS = {"cards": {"type": "object", "properties": {"title": {"type": "string"}}}}
+
+
+def _published_space(client: TestClient) -> dict:
+    created = client.post("/v1/spaces", json={"name": "Board"})
+    assert created.status_code == 201, created.text
+    space = created.json()
+    revision = client.post(
+        f"/v1/spaces/{space['id']}/revisions",
+        json={
+            "html": "<main>Board</main>",
+            "sdk_version": 1,
+            "capabilities": ["data.read", "data.write"],
+            "collections": _CARDS,
+            "actions": [],
+        },
+    )
+    assert revision.status_code == 201, revision.text
+    published = client.post(
+        f"/v1/spaces/{space['id']}/publish",
+        json={"revision_id": revision.json()["id"], "if_version": None},
+    )
+    assert published.status_code == 200, published.text
+    return published.json()
+
+
+@pytest.mark.parametrize("ending", ["delete", "reset", "change"])
+def test_ending_a_user_s_account_or_sessions_closes_their_space_sockets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, db_uri: str, ending: str
+) -> None:
+    """A deleted account, an admin password reset or the user's own password change closes
+    that user's space push sockets on this process, with revocation semantics, while
+    another viewer's socket stays connected."""
+    from starlette.websockets import WebSocketDisconnect
+
+    from omnigent.server import spaces as spaces_routes
+
+    monkeypatch.setattr(spaces_routes, "SPACE_OWNER_FLAG_WARMUP_SECONDS", 0.0)
+    with _space_push_app(tmp_path, monkeypatch, db_uri) as client:
+        admin = _login(client, "admin", "admin-pw-12345")
+        for name in ("alice", "bob"):
+            invite = admin.post("/auth/invite", json={"is_admin": False}).json()["token"]
+            registered = TestClient(client.app).post(
+                "/auth/register",
+                json={"invite": invite, "username": name, "password": f"{name}-pw-1234"},
+            )
+            assert registered.status_code == 200, registered.text
+        alice = _login(TestClient(client.app), "alice", "alice-pw-1234")
+        bob = _login(TestClient(client.app), "bob", "bob-pw-1234")
+
+        space = _published_space(alice)
+        granted = alice.put(
+            f"/v1/spaces/{space['id']}/permissions",
+            json={"user_id": "bob", "level": 1},
+        )
+        assert granted.status_code == 200, granted.text
+
+        subscribe = {
+            "type": "subscribe",
+            "revision_id": space["published_revision"],
+            "collections": [{"name": "cards", "limit": 10}],
+        }
+        with bob.websocket_connect(f"/v1/spaces/{space['id']}/updates") as member:
+            member.send_json(subscribe)
+            assert member.receive_json()["type"] == "snapshot"
+            with alice.websocket_connect(f"/v1/spaces/{space['id']}/updates") as owner:
+                owner.send_json(subscribe)
+                assert owner.receive_json()["type"] == "snapshot"
+
+                if ending == "delete":
+                    ended = admin.delete("/auth/users/bob")
+                elif ending == "reset":
+                    ended = admin.post("/auth/users/bob/reset")
+                else:
+                    ended = bob.post(
+                        "/auth/users/me/password",
+                        json={"old_password": "bob-pw-1234", "new_password": "bob-pw-5678"},
+                    )
+                assert ended.status_code in (200, 204), ended.text
+
+                assert member.receive_json()["type"] == "revoked"
+                with pytest.raises(WebSocketDisconnect) as closed:
+                    member.receive_json()
+                assert closed.value.code == 4403
+                # The other viewer's socket is untouched and still pushes.
+                created = alice.post(
+                    f"/v1/spaces/{space['id']}/rpc",
+                    json={
+                        "protocol": 1,
+                        "request_id": "req-1",
+                        "revision_id": space["published_revision"],
+                        "method": "data.v1.create",
+                        "params": {
+                            "collection": "cards",
+                            "value": {"title": "Still shared"},
+                            "operation_id": "c9",
+                        },
+                    },
+                )
+                assert created.status_code == 200, created.text
+                assert owner.receive_json()["type"] == "changed"
+
+
 @pytest.fixture
 def accounts_app_needs_setup(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1524,28 +1687,6 @@ def test_admin_can_delete_former_admin_when_others_exist(
 
     resp = second.delete("/auth/users/admin")
     assert resp.status_code == 204, resp.text
-
-
-def test_deleting_a_user_closes_their_space_sockets(accounts_app: TestClient) -> None:
-    """Deleting an account runs the space-socket invalidations the spaces router registered.
-
-    The socket itself is authenticated once, so the process that handles the deletion must
-    close the user's push sockets here; other processes are bounded by the socket lifetime.
-    """
-    admin = _login(accounts_app, "admin", "admin-pw-12345")
-    invite = admin.post("/auth/invite", json={"is_admin": False}).json()["token"]
-    from fastapi.testclient import TestClient as _TC
-
-    _TC(accounts_app.app).post(
-        "/auth/register", json={"invite": invite, "username": "alice", "password": "alice-pw-1"}
-    )
-    invalidated: list[str] = []
-    accounts_app.app.state.space_socket_invalidations.append(invalidated.append)
-
-    resp = admin.delete("/auth/users/alice")
-
-    assert resp.status_code == 204, resp.text
-    assert invalidated == ["alice"]
 
 
 def test_admin_cannot_delete_last_admin(accounts_app: TestClient) -> None:

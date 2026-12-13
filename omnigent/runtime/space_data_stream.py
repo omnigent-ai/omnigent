@@ -18,6 +18,11 @@ behind what the log still retains, or whose log was evicted, asks for a fresh sn
 Waiters are woken in chunks of :data:`WAKE_CHUNK` per loop turn, with at most one pending wake
 pass per log. Closing or revoking a space's sockets is chunked the same way, so no callback
 touches every socket of a popular space at once.
+
+While push is on, a connected socket costs one in-memory readiness re-check every 250 ms
+while it waits, one feature-flag read per second, a heartbeat every 30 s and a reconnect
+with a fresh snapshot at its lifetime bound (ten minutes by default). While the feature is
+off no socket is accepted, so none of this runs.
 """
 
 from __future__ import annotations
@@ -52,6 +57,9 @@ MAX_SUBSCRIPTIONS_PER_VIEWER: Final = 64
 # Entries a log retains. A cursor that falls further behind than this is resynced.
 RING_SIZE: Final = 1024
 # Spaces (and viewer logs) that keep a log at once. Only watched spaces may hold one.
+# A space's log and each distinct viewer's log each take one slot, so the 257th distinct
+# watched (space, viewer) pair is refused (4429) even below the per-space socket cap: it is
+# the process-wide capacity a popular deployment reaches first.
 MAX_LOGGED_SPACES: Final = 256
 # Waiters woken, and sockets closed, per loop turn.
 WAKE_CHUNK: Final = 64
@@ -130,6 +138,8 @@ class SpaceUpdateHub:
         self._watchers: dict[str, int] = {}
         self._by_space: dict[str, set[Subscriber]] = {}
         self._by_user: dict[tuple[str, str], set[Subscriber]] = {}
+        # The spaces a user has a socket on, so one user's invalidation visits only those.
+        self._spaces_of_user: dict[str, set[str]] = {}
         self._per_user: dict[str, int] = {}
 
     # -- handing work to the loop (any thread) --------------------------------------------
@@ -183,8 +193,10 @@ class SpaceUpdateHub:
         return sorted({subscriber.user_id for subscriber in self._by_space.get(space_id, ())})
 
     def _revoke_user_sockets(self, user_id: str) -> None:
-        """Revoke the user's sockets on every space. Loop only."""
-        for space_id in {key[0] for key in self._by_user if key[1] == user_id}:
+        """Revoke the user's sockets on every space they hold, by the user's own index.
+
+        Loop only; the index holds at most the user's socket cap of spaces."""
+        for space_id in tuple(self._spaces_of_user.get(user_id, ())):
             self._revoke(space_id, user_id)
 
     def reconnect_space(self, space_id: str) -> None:
@@ -230,6 +242,7 @@ class SpaceUpdateHub:
         subscriber = Subscriber(space_id, user_id)
         self._by_space.setdefault(space_id, set()).add(subscriber)
         self._by_user.setdefault((space_id, user_id), set()).add(subscriber)
+        self._spaces_of_user.setdefault(user_id, set()).add(space_id)
         self._per_user[user_id] = self._per_user.get(user_id, 0) + 1
         self._watchers[space_id] = self._watchers.get(space_id, 0) + 1
         return subscriber
@@ -247,6 +260,12 @@ class SpaceUpdateHub:
             users.discard(subscriber)
             if not users:
                 del self._by_user[key]
+                # The user's last socket on the space left: nothing left to invalidate there.
+                spaces = self._spaces_of_user.get(subscriber.user_id)
+                if spaces is not None:
+                    spaces.discard(subscriber.space_id)
+                    if not spaces:
+                        del self._spaces_of_user[subscriber.user_id]
                 # The viewer's last socket on the space left: its viewer log is no longer used.
                 viewer = self._viewer_logs.pop(key, None)
                 if viewer is not None:

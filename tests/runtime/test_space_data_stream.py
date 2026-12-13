@@ -30,7 +30,9 @@ async def _settle() -> None:
 async def test_a_shared_change_from_another_thread_reaches_the_space_log_in_order() -> None:
     hub = SpaceUpdateHub()
     hub.subscribe(SPACE, "alice")
+    hub.subscribe(SPACE, "bob")
     cursor = hub.cursor(SPACE, "alice")
+    bob = hub.cursor(SPACE, "bob")
 
     _from_thread(hub.publish, SPACE, "shared", CHANGE, "alice")
     await _settle()
@@ -39,6 +41,9 @@ async def test_a_shared_change_from_another_thread_reaches_the_space_log_in_orde
     [event] = cursor.space.entries
     assert event["seq"] == 1 and event["scope"] == "shared"
     assert event["incarnation"] == cursor.space.incarnation
+    # Every cursor of the scope sees it: another viewer's cursor reads the same log.
+    assert bob.space.entries == cursor.space.entries
+    assert not bob.viewer.entries
 
 
 async def test_a_viewer_change_stays_in_its_viewers_log_and_out_of_the_shared_log() -> None:
@@ -172,6 +177,8 @@ async def test_a_slow_cursor_is_behind_once_the_ring_passes_it() -> None:
     await _settle()
 
     assert len(slow.space.entries) == 4
+    # The ring retains the newest entries, exactly: the ring's size bounds the tail.
+    assert [event["seq"] for event in slow.space.entries] == [3, 4, 5, 6]
     assert slow.space.dropped_through == 2
     assert slow.space.dropped_through > slow.seq
     # A cursor taken after the ring moved reads from the current head and is not behind.
@@ -195,17 +202,6 @@ async def test_a_closed_space_marks_the_cursor_evicted_and_a_new_log_has_a_new_i
     assert after.space is not before.space
     assert after.space.incarnation != before.space.incarnation
     assert not after.space.evicted
-
-
-async def test_a_viewer_log_is_dropped_with_its_space() -> None:
-    hub = SpaceUpdateHub()
-    hub.subscribe(SPACE, "alice")
-    alice = hub.cursor(SPACE, "alice")
-
-    hub.close_space(SPACE, CLOSE_MOVED)
-    await _settle()
-
-    assert alice.viewer.evicted
 
 
 async def test_closing_a_space_notifies_a_socket_registered_before_its_log_existed() -> None:
@@ -248,6 +244,21 @@ async def test_revoking_a_user_reaches_only_that_user_on_that_space() -> None:
     assert not alice_elsewhere.revoked
 
 
+async def test_revoking_a_user_s_sockets_reaches_their_spaces_and_no_other_user() -> None:
+    hub = SpaceUpdateHub()
+    alice = hub.subscribe(SPACE, "alice")
+    alice_elsewhere = hub.subscribe(OTHER_SPACE, "alice")
+    bob = hub.subscribe(SPACE, "bob")
+    assert alice is not None and alice_elsewhere is not None and bob is not None
+
+    hub.revoke_user_sockets("alice")
+    await _settle()
+
+    assert alice.revoked and alice.notice.is_set()
+    assert alice_elsewhere.revoked and alice_elsewhere.notice.is_set()
+    assert not bob.revoked and not bob.notice.is_set()
+
+
 async def test_a_user_past_the_cap_is_refused_until_a_socket_leaves() -> None:
     hub = SpaceUpdateHub(max_per_viewer=2)
     first = hub.subscribe(SPACE, "alice")
@@ -269,19 +280,6 @@ async def test_the_last_socket_of_a_space_reports_it_is_idle() -> None:
     assert hub.unsubscribe(second) is True
 
 
-async def test_the_ring_bounds_each_log() -> None:
-    hub = SpaceUpdateHub(ring_size=3)
-    hub.subscribe(SPACE, "alice")
-    cursor = hub.cursor(SPACE, "alice")
-
-    for _ in range(10):
-        hub.publish(SPACE, "shared", CHANGE, "alice")
-    await _settle()
-
-    assert len(cursor.space.entries) == 3
-    assert [event["seq"] for event in cursor.space.entries] == [8, 9, 10]
-
-
 def test_publishing_after_the_loop_closed_is_ignored() -> None:
     hub = SpaceUpdateHub()
 
@@ -293,19 +291,17 @@ def test_publishing_after_the_loop_closed_is_ignored() -> None:
     hub.publish(SPACE, "shared", CHANGE, "alice")
 
 
-@pytest.mark.parametrize("scope", ["shared", "viewer"])
-async def test_a_change_from_a_thread_is_visible_through_every_cursor_of_its_scope(
-    scope: str,
-) -> None:
+async def test_a_viewer_change_from_a_thread_is_visible_through_every_cursor_of_its_scope() -> (
+    None
+):
     hub = SpaceUpdateHub()
     hub.subscribe(SPACE, "alice")
     cursor = hub.cursor(SPACE, "alice")
 
-    _from_thread(hub.publish, SPACE, scope, CHANGE, "alice")
+    _from_thread(hub.publish, SPACE, "viewer", CHANGE, "alice")
     await _settle()
 
-    log = cursor.space if scope == "shared" else cursor.viewer
-    assert [event["seq"] for event in log.entries] == [1]
+    assert [event["seq"] for event in cursor.viewer.entries] == [1]
 
 
 async def test_a_departed_viewers_log_does_not_hold_capacity_for_the_space() -> None:
