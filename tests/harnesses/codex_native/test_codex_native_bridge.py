@@ -22,6 +22,7 @@ from omnigent.harnesses.codex_native.bridge import (
     clear_active_turn_id_if_matches,
     clear_bridge_state,
     codex_home_for_bridge_dir,
+    codex_hook_review_shown,
     codex_mcp_config_overrides,
     codex_terminal_interactive,
     fail_pending_mcp_startup,
@@ -80,6 +81,25 @@ def test_codex_terminal_interactive_requires_thread_and_enabled_composer(
     assert codex_terminal_interactive(bridge_dir, "› Input disabled.") is False
     assert codex_terminal_interactive(bridge_dir, "› Shutting down...") is False
     assert codex_terminal_interactive(bridge_dir, "Codex is starting") is False
+
+
+@pytest.mark.parametrize(
+    ("pane", "shown"),
+    [
+        ("", False),
+        ("  Hooks need review\n  4 hooks are new or changed.\n", False),
+        ("› 1. Review hooks\n  2. Trust all and continue\n", False),
+        ("Hooks need review before they run\n  2. Trust all and continue\n", False),
+        ("  Hooks need review\n› 2. Trust all and continue\n", True),
+        ("\tHooks need review  \r\n  2. Trust all and continue  \r\n", True),
+    ],
+    ids=["blank", "title-only", "choice-only", "title-in-prose", "choice-selected", "padded-rows"],
+)
+def test_codex_hook_review_shown_requires_the_title_row_and_trust_choice(
+    pane: str, shown: bool
+) -> None:
+    """Part of the review's text, or its title inside other prose, is not the review screen."""
+    assert codex_hook_review_shown(pane) is shown
 
 
 def test_codex_mcp_config_overrides_isolate_the_bridge_relay(tmp_path: Path) -> None:

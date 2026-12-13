@@ -4580,6 +4580,18 @@ async def test_codex_discover_thread_and_forward_records_accurate_startup_error(
     assert failure.code == "codex_thread_not_started"
 
 
+# Codex's startup review of untrusted hooks, as its TUI draws it.
+_HOOK_REVIEW_SCREEN = (
+    "  Hooks need review\n"
+    "  4 hooks are new or changed.\n"
+    "  Hooks can run outside the sandbox after you trust them.\n"
+    "› 1. Review hooks\n"
+    "  2. Trust all and continue\n"
+    "  3. Continue without trusting (hooks won't run)\n"
+    "  enter confirm · esc skip\n"
+)
+
+
 @pytest.mark.parametrize(
     ("screen", "expected_code", "expected_title"),
     [
@@ -4588,6 +4600,11 @@ async def test_codex_discover_thread_and_forward_records_accurate_startup_error(
             "  https://signin.example.com/device\n  code: HQ7M-2KPD\nwaiting for sign-in...\n",
             "databricks_sign_in_pending",
             "Codex can't start until you sign in to Databricks",
+        ),
+        (
+            _HOOK_REVIEW_SCREEN,
+            "codex_hook_review_pending",
+            "Codex can't start until its hooks are reviewed",
         ),
         ("Loading configuration...\n", "agent_startup_pending", "Codex is still starting"),
     ],
@@ -4707,9 +4724,13 @@ async def test_codex_discover_thread_and_forward_waits_while_terminal_alive(
     if expected_code == "databricks_sign_in_pending":
         assert pending.remediation.startswith("Open the sign-in link and sign in. Codex continues")
     else:
-        # A slow start with no prompt on screen must not send the user to sign in.
+        # Only a pane that shows a sign-in prompt sends the user to sign in.
         assert "sign-in" not in pending.message
         assert "sign-in" not in pending.remediation
+    if expected_code == "codex_hook_review_pending":
+        # The review is the person's to answer, so the turn names where to answer it.
+        assert pending.remediation.startswith("Open the session terminal and choose how Codex")
+    elif expected_code == "agent_startup_pending":
         assert pending.remediation.startswith("Your message is sent once Codex is ready.")
     # The backend outlived the deadline and closed only after forwarding ended.
     assert timeline == ["thread_started", "app_server_closed"]
@@ -4721,31 +4742,33 @@ async def test_codex_discover_thread_and_forward_waits_while_terminal_alive(
 
 
 @pytest.mark.parametrize(
-    ("screen", "expect_early"),
+    ("screen", "early_code"),
     [
         (
             "dbcert: Logging in via SSO...\n"
             "dbcert: If the browser does not open automatically, please open the following URL:\n"
             "https://databricks.okta.com/oauth2/v1/authorize?client_id=abc&state=xyz\n",
-            True,
+            "databricks_sign_in_pending",
         ),
-        ("Codex requirements updated at /etc/codex/requirements.toml\n", False),
+        (_HOOK_REVIEW_SCREEN, "codex_hook_review_pending"),
+        ("Codex requirements updated at /etc/codex/requirements.toml\n", None),
     ],
 )
 @pytest.mark.asyncio
-async def test_codex_discover_thread_and_forward_records_a_sign_in_prompt_before_the_budget(
+async def test_codex_discover_thread_and_forward_records_a_startup_prompt_before_the_budget(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     screen: str,
-    expect_early: bool,
+    early_code: str | None,
 ) -> None:
     """
-    A stable sign-in prompt on the pane is recorded as soon as it is seen, not at the budget.
+    A stable sign-in prompt or hook review on the pane is recorded as soon as it is seen.
 
-    The chat turn fails fast on the record, so the card with the sign-in step
-    appears seconds after the send instead of two minutes later. Ordinary
-    startup output is never mistaken for a prompt: that pane still waits for
-    the full budget before the generic pending cause is recorded.
+    The chat turn fails fast on the record, so the card with the next step
+    appears seconds after the send instead of two minutes later, or never when
+    a still-starting record holds the turn. Ordinary startup output is never
+    mistaken for a prompt: that pane still waits for the full budget before
+    the generic pending cause is recorded.
     """
     from omnigent.harnesses.codex_native import forwarder as codex_native_forwarder
     from omnigent.runner.app import (
@@ -4773,7 +4796,7 @@ async def test_codex_discover_thread_and_forward_records_a_sign_in_prompt_before
         if len(wait_calls) == 1:
             # The budgeted wait: a prompt must interrupt it, anything else runs
             # it out (shortened here) with no record made in the meantime.
-            await asyncio.sleep(3600.0 if expect_early else 0.2)
+            await asyncio.sleep(3600.0 if early_code else 0.2)
             at_deadline.append(codex_native_bridge.read_bridge_startup_failure(tmp_path))
             raise TimeoutError
         pending_seen.append(codex_native_bridge.read_bridge_startup_failure(tmp_path))
@@ -4804,7 +4827,7 @@ async def test_codex_discover_thread_and_forward_records_a_sign_in_prompt_before
             self.reads += 1
             return {"screen": screen}
 
-    monkeypatch.setattr(orchestration, "_CODEX_SIGN_IN_POLL_INTERVAL_S", 0.01)
+    monkeypatch.setattr(orchestration, "_CODEX_STARTUP_PROMPT_POLL_INTERVAL_S", 0.01)
     monkeypatch.setattr(codex_native_forwarder, "wait_for_thread_started", _fake_wait)
     monkeypatch.setattr(codex_native_forwarder, "supervise_forwarder", _fake_supervise)
     monkeypatch.setenv("RUNNER_SERVER_URL", "http://ap.example")
@@ -4838,11 +4861,11 @@ async def test_codex_discover_thread_and_forward_records_a_sign_in_prompt_before
     assert wait_calls == [{"timeout": 120.0}, {"timeout": None}]
     (pending,) = pending_seen
     assert pending is not None
-    if expect_early:
+    if early_code:
         # Two matching reads of the prompt, then the record's own read.
         assert terminal.reads >= 3
         assert at_deadline == []
-        assert pending.code == "databricks_sign_in_pending"
+        assert pending.code == early_code
     else:
         assert at_deadline == [None]
         assert pending.code == "agent_startup_pending"
@@ -4880,37 +4903,67 @@ _LATE_SIGN_IN_SCREEN = (
 
 
 @pytest.mark.parametrize(
-    ("late_screen", "records_while_waiting", "record_at_plan_setup", "state_published_at_clear"),
+    (
+        "login_required",
+        "late_screens",
+        "records_while_waiting",
+        "record_at_plan_setup",
+        "state_published_at_clear",
+    ),
     [
-        (None, ["agent_startup_pending"], "agent_startup_pending", [True]),
+        (False, (), ["agent_startup_pending"], "agent_startup_pending", [True]),
         (
-            _LATE_SIGN_IN_SCREEN,
+            False,
+            (_LATE_SIGN_IN_SCREEN,),
             ["agent_startup_pending", "databricks_sign_in_pending"],
             None,
             [False, True],
         ),
+        (
+            False,
+            (_HOOK_REVIEW_SCREEN,),
+            ["agent_startup_pending", "codex_hook_review_pending"],
+            None,
+            [False, True],
+        ),
+        (
+            False,
+            (_LATE_SIGN_IN_SCREEN, _HOOK_REVIEW_SCREEN),
+            ["agent_startup_pending", "databricks_sign_in_pending", "codex_hook_review_pending"],
+            None,
+            [False, True],
+        ),
+        (True, (_HOOK_REVIEW_SCREEN,), ["", "codex_hook_review_pending"], None, [False, True]),
     ],
-    ids=["still-starting", "late-sign-in"],
+    ids=[
+        "still-starting",
+        "late-sign-in",
+        "late-hook-review",
+        "sign-in-then-hook-review",
+        "login-wait-then-hook-review",
+    ],
 )
 @pytest.mark.asyncio
 async def test_codex_discover_thread_and_forward_hands_a_waiting_turn_over_at_thread_start(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
-    late_screen: str | None,
+    login_required: bool,
+    late_screens: tuple[str, ...],
     records_while_waiting: list[str],
     record_at_plan_setup: str | None,
     state_published_at_clear: list[bool],
 ) -> None:
     """
-    Past the budget the pane is still watched for a sign-in, and the thread start hands over.
+    Past the budget the pane is still watched for a prompt, and the thread start hands over.
 
     A chat turn waits on the still-starting record rather than failing, so a
-    launcher that only later asks for a sign-in must still replace the record
-    with the sign-in card. When the thread starts, what a turn arriving during
-    Plan setup sees depends on the record: a still-starting record stays until
-    the bridge state is up, so that turn keeps waiting; a sign-in record is
-    already resolved and is cleared first, so that turn waits for the state
-    instead of failing on it.
+    launcher that only later asks for a sign-in, or Codex reviewing its hooks
+    only later, must still replace the record with that prompt's card, and a
+    review after a completed sign-in or during a login wait replaces that card. When the
+    thread starts, what a turn arriving during Plan setup sees depends on the
+    record: a still-starting record stays until the bridge state is up, so that
+    turn keeps waiting; a prompt record is already resolved and is cleared
+    first, so that turn waits for the state instead of failing on it.
     """
     from omnigent.harnesses.codex_native import forwarder as codex_native_forwarder
     from omnigent.runner.app import (
@@ -4929,15 +4982,20 @@ async def test_codex_discover_thread_and_forward_hands_a_waiting_turn_over_at_th
 
     def _record_code() -> str | None:
         failure = codex_native_bridge.read_bridge_startup_failure(tmp_path)
-        return failure.code if failure is not None else None
+        # The login wait's up-front record has no code and reads as "".
+        return (failure.code or "") if failure is not None else None
 
     async def _fake_wait(*_args: object, **kwargs: object) -> str:
         wait_calls.append(kwargs)
-        if len(wait_calls) == 1:
+        if len(wait_calls) == 1 and not login_required:
             raise TimeoutError
         records_seen.append(_record_code())
-        if late_screen is not None and len(wait_calls) == 2:
-            pane.screen = late_screen
+        step = len(wait_calls) - (1 if login_required else 2)
+        if step < len(late_screens):
+            # The previous screen stays up for several polls first; a prompt already
+            # recorded is not recorded again.
+            await asyncio.sleep(0.1)
+            pane.screen = late_screens[step]
             await asyncio.sleep(3600.0)
         return thread_id
 
@@ -4961,7 +5019,7 @@ async def test_codex_discover_thread_and_forward_hands_a_waiting_turn_over_at_th
             **kwargs,
         )
 
-    monkeypatch.setattr(orchestration, "_CODEX_SIGN_IN_POLL_INTERVAL_S", 0.01)
+    monkeypatch.setattr(orchestration, "_CODEX_STARTUP_PROMPT_POLL_INTERVAL_S", 0.01)
     monkeypatch.setattr(codex_native_forwarder, "wait_for_thread_started", _fake_wait)
     monkeypatch.setattr(codex_native_forwarder, "supervise_forwarder", _fake_supervise)
     monkeypatch.setattr(codex_native_bridge, "clear_bridge_startup_error", _record_clear)
@@ -4986,13 +5044,15 @@ async def test_codex_discover_thread_and_forward_hands_a_waiting_turn_over_at_th
                 terminal_instance=pane,  # type: ignore[arg-type]
                 thread_start_timeout_seconds=120.0,
                 apply_plan_mode=_plan_setup,
+                login_required=login_required,
             ),
             timeout=10.0,
         )
     finally:
         _AUTO_CODEX_APP_SERVERS.pop(session_id, None)
 
-    expected_waits = [{"timeout": 120.0}] + [{"timeout": None}] * len(records_while_waiting)
+    budget_wait = [] if login_required else [{"timeout": 120.0}]
+    expected_waits = budget_wait + [{"timeout": None}] * len(records_while_waiting)
     assert wait_calls == expected_waits
     # The record each open-ended wait began with, then none once forwarding starts.
     assert records_seen == [*records_while_waiting, None]

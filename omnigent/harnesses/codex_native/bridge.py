@@ -52,6 +52,10 @@ CODEX_NATIVE_STARTUP_PUBLICATION_GRACE_SECONDS = 5.0
 # replaces it.
 CODEX_STARTUP_PENDING_CODE = "agent_startup_pending"
 
+# Title and trust choice of the Codex TUI's startup review of new or changed hooks.
+_CODEX_HOOK_REVIEW_TITLE = "Hooks need review"
+_CODEX_HOOK_REVIEW_TRUST_CHOICE = "Trust all and continue"
+
 _CODEX_COMPOSER_GLYPH = "›"
 _CODEX_DISABLED_COMPOSER_TEXT = frozenset(
     {
@@ -122,6 +126,21 @@ def _codex_composer_interactive(pane: str) -> bool:
         composer_text = row[len(_CODEX_COMPOSER_GLYPH) :].strip()
         return composer_text not in _CODEX_DISABLED_COMPOSER_TEXT
     return False
+
+
+def codex_hook_review_shown(pane: str) -> bool:
+    """Return whether the Codex TUI is parked on its startup review of untrusted hooks.
+
+    Codex asks before it runs hooks that are new or changed since they were
+    trusted, and starts no thread until someone answers in the terminal.
+
+    :param pane: ANSI-stripped tmux pane text.
+    :returns: ``True`` when the review's title and its trust choice are on screen.
+    """
+    rows = [line.strip() for line in pane.splitlines()]
+    return _CODEX_HOOK_REVIEW_TITLE in rows and any(
+        row.endswith(_CODEX_HOOK_REVIEW_TRUST_CHOICE) for row in rows
+    )
 
 
 def codex_terminal_interactive(bridge_dir: Path, pane: str) -> bool:
