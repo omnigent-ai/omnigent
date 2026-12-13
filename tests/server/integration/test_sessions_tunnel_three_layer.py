@@ -3250,11 +3250,13 @@ async def test_root_reconnect_requires_host_opt_in_before_suppressing_legacy_rec
 
 
 class _GatedInitTransport(httpx.AsyncBaseTransport):
-    """The runner's tunnel, except that session init gets a held reply naming its turn."""
+    """The runner's tunnel, except that session init gets a reply this test controls."""
 
     def __init__(self, tunnel: WSTunnelTransport) -> None:
         self._tunnel = tunnel
-        self.turn_running = True
+        # ``None`` answers as a runner too old to report it; a status code fails the init.
+        self.turn_running: bool | None = True
+        self.fail_with: int | None = None
         self.release_init: asyncio.Event | None = None
         self.inits = 0
 
@@ -3270,20 +3272,32 @@ class _GatedInitTransport(httpx.AsyncBaseTransport):
         self.inits += 1
         if self.release_init is not None:
             await self.release_init.wait()
+        if self.fail_with is not None:
+            return httpx.Response(self.fail_with, json={"error": "internal_error"})
         body = json.loads(request.content)
         reply = {"id": body["session_id"], "agent_id": body["agent_id"], "status": "idle"}
-        return httpx.Response(201, json={**reply, "turn_running": self.turn_running})
+        if self.turn_running is not None:
+            reply["turn_running"] = self.turn_running
+        return httpx.Response(201, json=reply)
 
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_isolated_session_status_cache")
-@pytest.mark.parametrize("reconnect_during_check", [True, False])
-async def test_relay_failure_after_a_reconnect_here_leaves_the_turn_to_it(
+@pytest.mark.parametrize(
+    "case",
+    ["failure_then_clear", "clear_then_failure", "older_runner", "init_fails", "no_reconnect"],
+)
+async def test_an_outage_late_relay_failure_is_ordered_before_the_reconnect(
     tunnel_three_layer_stack: _TunnelStack,
     monkeypatch: pytest.MonkeyPatch,
-    reconnect_during_check: bool,
+    case: str,
 ) -> None:
-    """An outage's late relay failure can't override a reconnect; without one it still fails."""
+    """The old relay's late failure loses to a reconnect's clear, yet still settles a lost turn.
+
+    The relay's outage check is held while the same runner reconnects. Its failure is ordered
+    as of the outage's start, so a reconnect that settles the turn wins whichever comes first,
+    and a reconnect that can't settle it (an older runner, a failed init) leaves it failed.
+    """
     import sqlalchemy as sa
 
     from omnigent.db.query_context import current_query_name
@@ -3310,12 +3324,10 @@ async def test_relay_failure_after_a_reconnect_here_leaves_the_turn_to_it(
     store.replace_runner_id(session_id, runner_id)
     store.set_session_live_status(session_id, "running")
     sessions_module._session_status_cache[session_id] = "running"
-    registry = ap_app.state.tunnel_registry
-    transport = _GatedInitTransport(WSTunnelTransport(registry, runner_id))
+    transport = _GatedInitTransport(WSTunnelTransport(ap_app.state.tunnel_registry, runner_id))
     client = httpx.AsyncClient(transport=transport, base_url="http://runner")
-    router = ap_app.state.runner_router
     monkeypatch.setattr(
-        router,
+        ap_app.state.runner_router,
         "client_for_session_resources",
         lambda conv_id, **_: RoutedRunner(runner_id=runner_id, client=client),
     )
@@ -3354,28 +3366,41 @@ async def test_relay_failure_after_a_reconnect_here_leaves_the_turn_to_it(
             if task.get_name() == f"runner-disconnect-grace-{runner_id}":
                 task.cancel()
         assert await asyncio.to_thread(check_started.wait, budget(5.0))
-        if reconnect_during_check:
-            transport.turn_running = False
+        if case != "no_reconnect":
+            transport.turn_running = None if case == "older_runner" else False
+            transport.fail_with = 500 if case == "init_fails" else None
             transport.release_init = asyncio.Event()
+            if case != "failure_then_clear":
+                transport.release_init.set()
             reconnect = await _connect_runner_tunnel(ap_app, runner_id)
             await _send_hello_and_wait(
                 reconnect, ap_app, runner_id, harnesses=[_TEST_HARNESS_NAME]
             )
             await poll_until_async(lambda: transport.inits == 2, timeout_s=budget(5.0))
+            if case != "failure_then_clear":
+                # The reconnect's recovery finishes before the old relay's late failure.
+                await poll_until_async(lambda: len(connected) == 2, timeout_s=budget(5.0))
         release_check.set()
         await asyncio.wait_for(asyncio.shield(handle.task), timeout=budget(5.0))
-        if reconnect_during_check:
-            assert transport.release_init is not None
+        if case == "failure_then_clear":
             transport.release_init.set()
             await poll_until_async(lambda: len(connected) == 2, timeout_s=budget(5.0))
+
+        settled = "idle" if case in ("failure_then_clear", "clear_then_failure") else "failed"
+        assert sessions_module._session_status_cache.get(session_id) == settled
+        await poll_until_async(
+            lambda: (
+                (conv := store.get_conversation(session_id)) is not None
+                and conv.live_status == settled
+            ),
+            timeout_s=budget(5.0),
+        )
         conv = store.get_conversation(session_id)
         assert conv is not None
         error = sessions_module._last_task_error_from_labels(conv.labels)
-        if reconnect_during_check:
-            assert sessions_module._session_status_cache.get(session_id) == "idle"
+        if settled == "idle":
             assert error is None
         else:
-            assert sessions_module._session_status_cache.get(session_id) == "failed"
             assert error is not None and error["code"] == "runner_disconnected"
     finally:
         release_check.set()
