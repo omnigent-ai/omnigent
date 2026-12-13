@@ -46,7 +46,7 @@ from omnigent.server.auth import (
     workspace_sharing_blocked,
 )
 from omnigent.server.client_capabilities import PERMISSION_LEVELS_HEADER
-from omnigent.server.feature_flags import resolve_feature_flags
+from omnigent.server.feature_flags import Feature, FeatureFlags, resolve_feature_flags
 from omnigent.server.sharing_settings import (
     SiblingSessionDestinations,
     read_public_sharing_override,
@@ -93,6 +93,7 @@ def _build_app(
     permission_store: SqlAlchemyPermissionStore | None = None,
     auth_provider: AuthProvider | None = None,
     comment_sharing: bool | Callable[[], bool] | None = None,
+    feature_flags: FeatureFlags | None = None,
 ) -> FastAPI:
     """Build a real ``create_app`` wired to per-test SQLite stores."""
     artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
@@ -108,6 +109,7 @@ def _build_app(
         public_sharing=public_sharing,
         public_sharing_max_level=public_sharing_max_level,
         comment_sharing=comment_sharing,
+        feature_flags=feature_flags,
     )
 
 
@@ -130,6 +132,7 @@ def _seed_owned_session(
     workspace: str | None = None,
     public_sharing_max_level: str | None = None,
     comment_sharing: bool | None = None,
+    feature_flags: FeatureFlags | None = None,
 ) -> tuple[FastAPI, str]:
     """Build an app whose ``_OWNER`` identity manages a real session.
 
@@ -154,6 +157,7 @@ def _seed_owned_session(
         permission_store=permission_store,
         auth_provider=UnifiedAuthProvider(source="header"),
         comment_sharing=comment_sharing,
+        feature_flags=feature_flags,
     )
     return app, conv.id
 
@@ -1270,6 +1274,33 @@ def test_comment_sharing_callable_is_resolved_per_request(db_uri: str, tmp_path:
     assert app.state.comment_sharing() is False
     enabled["value"] = True
     assert app.state.comment_sharing() is True
+
+
+async def test_comment_grants_follow_live_comment_sharing_flag(
+    db_uri: str, tmp_path: Path
+) -> None:
+    """A rollout flipping the release feature governs the next grant, with no restart."""
+    rollout = {"comment_sharing": False}
+
+    class RolloutFlags(FeatureFlags):
+        def enabled(self, feature: Feature) -> bool:
+            return feature is Feature.COMMENT_SHARING and rollout["comment_sharing"]
+
+    app, sid = _seed_owned_session(db_uri, tmp_path, feature_flags=RolloutFlags())
+    grant = {"user_id": _GRANTEE, "level": LEVEL_COMMENT}
+    capable = {PERMISSION_LEVELS_HEADER: "comment"}
+    async with _client(app, _OWNER) as c:
+        off = await c.put(f"/v1/sessions/{sid}/permissions", json=grant, headers=capable)
+        assert off.status_code == 403, off.text
+
+        rollout["comment_sharing"] = True
+        on = await c.put(f"/v1/sessions/{sid}/permissions", json=grant, headers=capable)
+        assert on.status_code == 200, on.text
+        assert on.json()["level"] == LEVEL_COMMENT
+
+        rollout["comment_sharing"] = False
+        rolled_back = await c.put(f"/v1/sessions/{sid}/permissions", json=grant, headers=capable)
+        assert rolled_back.status_code == 403, rolled_back.text
 
 
 async def test_comment_grant_rejected_when_comment_sharing_off(

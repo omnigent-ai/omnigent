@@ -4035,8 +4035,10 @@ def create_app(
         )
         app.state.filesystem_attachment_policy = lambda: _static_policy
     if comment_sharing is None:
-        _comment_static = resolved_feature_flags.enabled(Feature.COMMENT_SHARING)
-        app.state.comment_sharing = lambda: _comment_static
+        # Read per request: a rollout can turn the feature on or off without a restart.
+        app.state.comment_sharing = lambda: app.state.feature_flags.enabled(
+            Feature.COMMENT_SHARING
+        )
     elif callable(comment_sharing):
         _comment_callable = comment_sharing
         app.state.comment_sharing = lambda: bool(_comment_callable())
