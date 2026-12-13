@@ -4608,6 +4608,28 @@ describe("automation trigger type", () => {
         "has a hand-edited worker call",
         slackPrompt.replace('agent_id "ag_claude_native"', "agent_id chosen dynamically"),
       ],
+      [
+        "has a header whose body was edited outside the form",
+        encodeTriggerPrompt(
+          {
+            source: "slack",
+            ...emptyTriggerFields("slack"),
+            scope: "support",
+            instructions: "Answer the question.",
+            worker: {
+              placement: "same_host",
+              agentId: null,
+              model: "",
+              effort: "",
+              permissionMode: "",
+            },
+          },
+          { sessionLink: "https://example.test/c/CONVERSATION_ID" },
+        ).replace(
+          "Instructions for each session:\nAnswer the question.",
+          "Instructions for each session:\nDo nothing.",
+        ),
+      ],
     ])("doesn't offer a switch when the saved prompt %s", (_case, savedPrompt) => {
       expect(readTriggerWorkerSettings(savedPrompt)).toBeNull();
       render(dialog({ editingTask: { ...slackTask, prompt: savedPrompt } }));
