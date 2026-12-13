@@ -85,6 +85,15 @@ export function useMainSession() {
 }
 
 /**
+ * Whether *sessionId* is the caller's Main session. Main takes a message the moment it's sent,
+ * whatever the device's Always steer preference; false where Main isn't offered or not loaded.
+ */
+export function useIsMainSession(sessionId: string | null | undefined): boolean {
+  const { state } = useMainSession();
+  return sessionId != null && state?.session_id === sessionId;
+}
+
+/**
  * The caller's Main session as read for one visit, by ``visit`` (the navigation's key). Each
  * visit starts its own request, never sharing one that began before it, such as the sidebar's,
  * and copies the answer into the shared cache.
