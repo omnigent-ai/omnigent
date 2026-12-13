@@ -237,6 +237,44 @@ class ReadBudgetTest(HomeTestCase):
         assert _texts(session) == ["pi 0"]
         assert session.later_history_omitted is False
 
+    def test_pi_budget_keeps_the_active_branch_not_the_prefix_leaf(self) -> None:
+        # The active leaf is the transcript's last entry, which the budget does not reach.
+        # The prefix's last entry sits on an abandoned branch, and the import must not follow it.
+        header = {"type": "session", "version": 3, "id": "pi-fork", "cwd": "/w"}
+        root = {
+            "type": "message",
+            "id": "root",
+            "parentId": None,
+            "message": {"role": "user", "content": [{"type": "text", "text": "root"}]},
+        }
+        abandoned = [
+            {
+                "type": "message",
+                "id": f"x{n}",
+                "parentId": "root" if n == 1 else f"x{n - 1}",
+                "message": {"role": "assistant", "content": [{"type": "text", "text": f"x{n}"}]},
+            }
+            for n in range(1, 30)
+        ]
+        active = [
+            {
+                "type": "message",
+                "id": "kept-1",
+                "parentId": "root",
+                "message": {"role": "user", "content": [{"type": "text", "text": "kept-1"}]},
+            },
+        ]
+        records: list[dict[str, Any]] = [header, root, *abandoned, *active]
+        path = self.jsonl(
+            self.home / ".pi" / "agent" / "sessions" / "p" / "pi-fork.jsonl", records
+        )
+        budget = sum(len(json.dumps(r).encode()) + 1 for r in (header, root, abandoned[0]))
+        with mock.patch.object(local_module, "IMPORT_READ_BUDGET_BYTES", budget):
+            session = load_local_session("pi", "pi-fork")
+        assert _texts(session)[0] == "root"
+        assert not [text for text in _texts(session) if text.startswith("x")]
+        assert path.exists()
+
     def test_pi_record_with_an_unhashable_type_is_skipped_under_the_budget(self) -> None:
         # A record whose "type" is a list is malformed: the budgeted read must skip it,
         # not raise, and the messages around it still import.
@@ -285,9 +323,9 @@ class ReadBudgetTest(HomeTestCase):
             local_module, "IMPORT_READ_BUDGET_BYTES", len(header) + len(quiet) + 2
         ):
             session = load_local_session("pi", "pi-quiet")
-        assert _texts(session)[0] == "pi 0"
-        assert len(_texts(session)) == 200
-        assert session.later_history_omitted is False
+        # The budget covers the header and the quiet record, so only the first message is kept.
+        assert _texts(session) == ["pi 0"]
+        assert session.later_history_omitted is True
 
     def test_kiro(self) -> None:
         self._assert_budgeted("kiro", "k1", self.kiro("k1", 200), "kiro")

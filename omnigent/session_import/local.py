@@ -2220,8 +2220,8 @@ def _pi_message_content(content: object, *, role: str) -> list[dict[str, object]
     return normalized
 
 
-def _pi_active_branch(records: list[dict[str, object]]) -> list[dict[str, object]]:
-    """Return Pi entries on the current leaf's root-to-leaf path."""
+def _pi_entries(records: list[dict[str, object]]) -> list[dict[str, object]]:
+    """A Pi transcript's entries in file order; legacy (version < 2) transcripts get ids."""
     header = next((record for record in records if record.get("type") == "session"), {})
     version = header.get("version")
     if not isinstance(version, int) or version < 2:
@@ -2242,11 +2242,16 @@ def _pi_active_branch(records: list[dict[str, object]]) -> list[dict[str, object
             migrated.append(entry)
             legacy_parent_id = legacy_entry_id
         records = migrated
-    entries = [
+    return [
         record
         for record in records
         if record.get("type") != "session" and isinstance(record.get("id"), str)
     ]
+
+
+def _pi_active_branch(records: list[dict[str, object]]) -> list[dict[str, object]]:
+    """Return Pi entries on the current leaf's root-to-leaf path."""
+    entries = _pi_entries(records)
     if not entries:
         return []
     if all("parentId" not in entry for entry in entries):
@@ -2495,18 +2500,24 @@ def _pi_records(lines: Iterable[str]) -> list[dict[str, object]]:
     return records
 
 
-def _pi_branch_items(records: list[dict[str, object]]) -> tuple[NewConversationItem, ...]:
-    """The history items of a Pi transcript's active branch, in order."""
-    branch = _pi_active_branch(records)
-    return tuple(
-        item
-        for index, record in enumerate(branch)
-        for item in (
+def _pi_history_groups(
+    branch: list[dict[str, object]],
+) -> list[tuple[object, tuple[NewConversationItem, ...]]]:
+    """Each active-branch entry's history items, keyed by its id, in branch order."""
+    return [
+        (
+            record.get("id"),
             _pi_compaction_item(branch, index)
             if record.get("type") == "compaction"
-            else _pi_message_items(record)
+            else _pi_message_items(record),
         )
-    )
+        for index, record in enumerate(branch)
+    ]
+
+
+def _pi_entry_ids(records: list[dict[str, object]]) -> set[object]:
+    """The ids of a Pi transcript's entries, legacy ids included."""
+    return {entry.get("id") for entry in _pi_entries(records)}
 
 
 def load_pi_session(
@@ -2531,14 +2542,21 @@ def load_pi_session(
         raise SessionImportNotFoundError(f"Pi session {session_id!r} is ambiguous across projects")
     transcript_path = matches[0]
     lines, stopped_early = _read_transcript_lines(transcript_path, first_record=_pi_imports_line)
+    # The active branch ends at the transcript's last entry, which a budgeted read may not
+    # reach, so the branch comes from the whole transcript. The budget keeps the part of
+    # it that the read covered, and the first entry with history is always kept.
+    covered = _pi_entry_ids(_pi_records(lines)) if stopped_early else None
+    if stopped_early:
+        lines = _read_transcript_lines(transcript_path, budgeted=False)[0]
     records = _pi_records(lines)
-    items = _pi_branch_items(records)
-    if not items and stopped_early:
-        # The budget ended the read before the active branch's history, which can
-        # sit beyond it; only the whole transcript shows whether the session is empty.
-        lines, stopped_early = _read_transcript_lines(transcript_path, budgeted=False)
-        records = _pi_records(lines)
-        items = _pi_branch_items(records)
+    groups = _pi_history_groups(_pi_active_branch(records))
+    kept = [items for entry_id, items in groups if covered is None or entry_id in covered]
+    if covered is not None and not any(kept):
+        kept = [next((items for _entry_id, items in groups if items), ())]
+    items = tuple(item for group in kept for item in group)
+    stopped_early = covered is not None and len([g for g in kept if g]) < len(
+        [items for _entry_id, items in groups if items]
+    )
     header = next((record for record in records if record.get("type") == "session"), {})
     if header.get("id") != session_id:
         raise SessionImportNotFoundError(
