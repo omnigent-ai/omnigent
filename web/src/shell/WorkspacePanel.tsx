@@ -218,6 +218,11 @@ const SEARCH_FOCUS_FRAMES = 10;
 /** User actions that cancel a pending content-search focus request. */
 const SEARCH_FOCUS_ABANDON_EVENTS = ["pointerdown", "keydown", "focusin"] as const;
 
+/** Whether *event* is the content-search shortcut, Cmd/Ctrl+Shift+F. */
+function isContentSearchChord(event: globalThis.KeyboardEvent): boolean {
+  return event.code === "KeyF" && hasCommandModifier(event) && event.shiftKey && !event.altKey;
+}
+
 const OPEN_TAB_ACTIVE_CLASS =
   "bg-[color-mix(in_srgb,var(--muted-foreground)_15%,var(--card))] text-foreground";
 // Like browser tabs: labelled tabs shrink toward this floor, truncating their labels,
@@ -1757,15 +1762,7 @@ function WorkspacePanelImpl({
   useEffect(() => {
     if (!showContentSearch || !showFilesPanel || pending || isMobile) return;
     const handleKeyDown = (event: globalThis.KeyboardEvent) => {
-      if (
-        event.code !== "KeyF" ||
-        !hasCommandModifier(event) ||
-        !event.shiftKey ||
-        event.altKey ||
-        event.repeat ||
-        event.isComposing
-      )
-        return;
+      if (!isContentSearchChord(event) || event.repeat || event.isComposing) return;
       event.preventDefault();
       event.stopPropagation();
       onRightRailTabChange("content-search");
@@ -1803,6 +1800,8 @@ function WorkspacePanelImpl({
     // Window capture sees keys that other window-capture shortcuts stop from propagating.
     const abandon = (event: Event) => {
       if (event.type === "focusin" && event.target === contentSearchInputRef.current) return;
+      // Pressing or holding the shortcut again asks for the same focus, so it keeps the retry.
+      if (event instanceof globalThis.KeyboardEvent && isContentSearchChord(event)) return;
       cancelAnimationFrame(frame);
       setContentSearchFocusSession(null);
     };

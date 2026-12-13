@@ -906,6 +906,14 @@ describe("WorkspacePanel surface presentation", () => {
     runFrame();
     expect(input).toHaveFocus();
 
+    // Repeat: pressing the shortcut again mid-retry keeps the request instead of cancelling it.
+    act(() => input.blur());
+    focus.mockImplementationOnce(() => {});
+    press(chord);
+    press(chord);
+    runFrame();
+    expect(input).toHaveFocus();
+
     // Abandonment: a click away, and a window-capture shortcut that stops propagation elsewhere.
     const stopPropagation = (event: Event) => event.stopPropagation();
     window.addEventListener("keydown", stopPropagation, true);
