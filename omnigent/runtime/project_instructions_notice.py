@@ -7,10 +7,11 @@ from pathlib import Path
 CAP_PROJECT_INSTRUCTION_REFRESH = "project_instruction_refresh"
 
 _logger = logging.getLogger(__name__)
+SAVED_OUTPUT_PREVIEW_NOTICE = "If this is a saved-output preview, read the whole saved file now."
 PROJECT_INSTRUCTIONS_UPDATED_NOTICE = (
     "Omnigent: this session's project instructions changed after it launched. "
     "The current versions below replace the earlier mandate, role charter or persona, "
-    "and related guidance. Follow them from now on.\n\n"
+    "and related guidance. Follow them from now on. " + SAVED_OUTPUT_PREVIEW_NOTICE + "\n\n"
 )
 PROJECT_INSTRUCTIONS_REMOVED_NOTICE = (
     PROJECT_INSTRUCTIONS_UPDATED_NOTICE + "The project instructions have been removed."
@@ -19,7 +20,7 @@ PROJECT_INSTRUCTIONS_SESSION_START_NOTICE = (
     "Omnigent: this session's project instructions changed after it launched. The current "
     "versions below replace the matching mandate, role charter or persona, and related "
     "guidance in your system prompt and launch context; the rest still applies. Follow "
-    "them from now on. If this is a saved-output preview, read the whole saved file now.\n\n"
+    "them from now on. " + SAVED_OUTPUT_PREVIEW_NOTICE + "\n\n"
 )
 
 

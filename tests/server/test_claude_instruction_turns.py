@@ -1,8 +1,12 @@
 """Guards hidden Claude updates across delivery failures, restarts, rotation and relaunch."""
 
+import asyncio
+import contextlib
 import io
 import json
+import os
 import sys
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +18,10 @@ from omnigent.runner import create_runner_app
 from omnigent.runner import session_instructions as instructions
 from omnigent.runner.resource_registry import SessionResourceRegistry
 from omnigent.runner.session_instructions_refresh import refresh_only
+from omnigent.runtime.project_instructions_notice import (
+    PROJECT_INSTRUCTIONS_SESSION_START_NOTICE,
+    compose_project_instructions_update,
+)
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.terminals import TerminalRegistry
 from tests._helpers.native_bridge import isolate_native_bridge_roots
@@ -29,11 +37,11 @@ from tests.runner.helpers import make_test_terminal_instance
         "restart",
         "clear",
         "relaunch",
-        "delete",
         "revert",
         "revert-after-consumed",
         "replace",
-        "clear-missing",
+        "cancel-delivery",
+        "write-failure",
     ],
 )
 async def test_hidden_update_lifecycle(
@@ -41,9 +49,10 @@ async def test_hidden_update_lifecycle(
 ) -> None:
     isolate_native_bridge_roots(tmp_path / "bridges", monkeypatch)
     monkeypatch.setattr("omnigent.harnesses.devin_native.bridge._BRIDGE_ROOT", tmp_path / "devin")
-    monkeypatch.setattr(instructions, "_latest", {})
-    monkeypatch.setattr(instructions, "_given", {}, raising=False)
-    monkeypatch.setattr(instructions, "_pending", {}, raising=False)
+    for state in ("_latest", "_given", "_pending"):
+        monkeypatch.setattr(instructions, state, {})
+    old_text = "Old mandate. 日本語"
+    new_text = "New mandate. 日本語 <guidance>✓</guidance>" * 300
     store = SqlAlchemyConversationStore(db_uri)
     session_id = store.create_conversation(agent_id="a" * 32).id
     bridge_id = session_id
@@ -68,9 +77,15 @@ async def test_hidden_update_lifecycle(
                 capsys.readouterr()
                 assert hook.main([phase, "--bridge-dir", str(bridge_dir)]) == 0
                 output = capsys.readouterr().out
-                return (
-                    json.loads(output)["hookSpecificOutput"]["additionalContext"] if output else ""
+                return output and json.loads(output)["hookSpecificOutput"]["additionalContext"]
+
+            async def refresh(text: str) -> None:
+                response = await client.post(
+                    f"/v1/sessions/{session_id}/instructions", json={"session_instructions": text}
                 )
+                assert response.status_code == 200
+
+            person_content = [{"type": "input_text", "text": "Continue."}]
 
             async def turn(failed: bool = False, cancelled: bool = False) -> None:
                 outcome = "failed" if failed else "cancelled" if cancelled else "completed"
@@ -88,17 +103,15 @@ async def test_hidden_update_lifecycle(
                         "role": "user",
                         "harness": "claude-native",
                         "harness_override": "claude-native",
-                        "content": [{"type": "input_text", "text": "Continue."}],
+                        "content": person_content,
                     },
                 )
                 assert result.status_code == 200 and f"response.{outcome}" in result.text
-                assert terminal.posted_bodies[-1]["content"] == [
-                    {"type": "input_text", "text": "Continue."}
-                ]
+                assert terminal.posted_bodies[-1]["content"] == person_content
 
-            instructions.remember_session_instructions(session_id, "Old mandate.")
-            instructions.remember_given_instructions(session_id, "Old mandate.")
-            if mode in {"clear", "clear-missing"}:
+            instructions.remember_session_instructions(session_id, old_text)
+            instructions.remember_given_instructions(session_id, old_text)
+            if mode == "clear":
                 registry.terminal_registry._by_conversation[session_id] = {
                     ("claude", "main"): make_test_terminal_instance("claude", "main", tmp_path)
                 }
@@ -113,15 +126,34 @@ async def test_hidden_update_lifecycle(
                 assert moved.status_code == 200
                 session_id = target
                 bridge.write_active_session_id(bridge_dir, target)
-                if mode == "clear-missing":
-                    await turn()
-                    assert context("instructions-update") == context("startup-context") == ""
-                    return
-            refreshed = await client.post(
-                f"/v1/sessions/{session_id}/instructions",
-                json={"session_instructions": "New mandate. 日本語 <guidance>✓</guidance>"},
-            )
-            assert refreshed.status_code == 200
+                await turn()
+                assert context("instructions-update") == context("startup-context") == ""
+            await refresh(new_text)
+            if mode in {"cancel-delivery", "write-failure"}:
+                written = threading.Event()
+                loop = asyncio.get_running_loop()
+                replace = os.replace
+
+                def intercept_write(source: Any, target: Any) -> None:
+                    if Path(target).name == bridge.CLAUDE_INSTRUCTIONS_UPDATE_FILE:
+                        if mode == "write-failure":
+                            raise OSError("Context write failed.")
+                        loop.call_soon_threadsafe(task.cancel)
+                    replace(source, target)
+                    if Path(target).name == bridge.CLAUDE_STARTUP_INSTRUCTIONS_UPDATE_FILE:
+                        written.set()
+
+                with monkeypatch.context() as fault:
+                    fault.setattr(os, "replace", intercept_write)
+                    task = asyncio.create_task(turn())
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await task
+                    assert task.cancelled() == (mode == "cancel-delivery")
+                    if mode != "write-failure":
+                        assert await asyncio.to_thread(written.wait, 10)
+                        runner.state.on_proxy_stream_end(session_id, cancelled=True)
+                        assert not terminal.posted_bodies
+                assert session_id not in runner.state.active_turns
             if mode in {"restart", "relaunch"}:
                 if mode == "restart":
                     instructions._given.clear()
@@ -135,43 +167,36 @@ async def test_hidden_update_lifecycle(
                     session_id, instructions.latest_session_instructions(session_id)
                 )
                 assert context("instructions-update") == context("startup-context") == ""
-                refreshed = await client.post(
-                    f"/v1/sessions/{session_id}/instructions",
-                    json={"session_instructions": "Newest mandate."},
-                )
-                assert refreshed.status_code == 200
-            if mode in {"revert", "revert-after-consumed"}:
+                await refresh("Newest mandate.")
+            if mode in {"revert", "revert-after-consumed", "cancel-delivery"}:
                 if mode == "revert-after-consumed":
                     stream = terminal.stream
+                    current_update = compose_project_instructions_update(new_text)
 
                     def consume_before_cancel(*args: Any, **kwargs: Any) -> Any:
-                        assert "New mandate." in context("instructions-update")
+                        assert context("instructions-update") == current_update
                         return stream(*args, **kwargs)
 
                     with monkeypatch.context() as cancelled_turn:
                         cancelled_turn.setattr(terminal, "stream", consume_before_cancel)
                         await turn(cancelled=True)
-                else:
+                elif mode == "revert":
                     await turn(failed=True)
-                assert instructions._given[session_id] == "Old mandate."
-                reverted = await client.post(
-                    f"/v1/sessions/{session_id}/instructions",
-                    json={"session_instructions": "Old mandate."},
-                )
-                assert reverted.status_code == 200
+                assert instructions._given[session_id] == old_text
+                await refresh(old_text)
                 await turn()
                 notice = context("instructions-update")
-                assert "Old mandate." in notice and "New mandate." not in notice
+                assert notice == compose_project_instructions_update(old_text)
                 assert session_id not in instructions._pending
                 assert context("instructions-update") == ""
                 startup = context("startup-context")
-                assert "Old mandate." in startup and "New mandate." not in startup
+                assert startup == PROJECT_INSTRUCTIONS_SESSION_START_NOTICE + old_text
                 return
             if mode == "undelivered":
                 await turn(failed=True)
                 assert instructions.session_instructions_update(session_id) is not None
             await turn()
-            expected = "Newest mandate." if mode in {"restart", "relaunch"} else "New mandate."
+            expected = "Newest mandate." if mode in {"restart", "relaunch"} else new_text
             if mode == "replace":
                 read_text = Path.read_text
 
@@ -186,15 +211,17 @@ async def test_hidden_update_lifecycle(
                     assert expected in context("instructions-update")
                 assert "Replacement guidance." in context("instructions-update")
             else:
-                assert expected in context("instructions-update")
+                notice = context("instructions-update")
+                assert notice == compose_project_instructions_update(expected)
+                if mode == "edit":
+                    preview = PROJECT_INSTRUCTIONS_SESSION_START_NOTICE.rsplit(". ", 1)[-1].strip()
+                    assert preview in notice
             assert context("instructions-update") == ""
-            assert expected in context("startup-context")
             assert expected in context("startup-context")
             assert instructions.session_instructions_update(session_id) is None
             await turn()
             assert context("instructions-update") == ""
-            if mode == "delete":
-                deleted = await client.delete(f"/v1/sessions/{session_id}")
-                assert deleted.status_code == 200
-                assert session_id not in instructions._given
-                assert instructions.latest_session_instructions(session_id) is None
+            deleted = await client.delete(f"/v1/sessions/{session_id}")
+            assert deleted.status_code == 200
+            assert session_id not in instructions._given
+            assert instructions.latest_session_instructions(session_id) is None

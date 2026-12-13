@@ -7723,12 +7723,23 @@ def create_runner_app(
                         (spawn_env or {}).get(BRIDGE_DIR_ENV_VAR)
                         or bridge_dir_for_bridge_id(conv_id)
                     )
-                    await asyncio.to_thread(
-                        deliver_claude_instructions_update,
-                        bridge_dir,
-                        given_instructions,
-                    )
                     remember_pending_instructions(conv_id, given_instructions)
+                    try:
+                        await asyncio.to_thread(
+                            deliver_claude_instructions_update,
+                            bridge_dir,
+                            given_instructions,
+                        )
+                    except OSError:
+                        _logger.warning(
+                            "Could not deliver changed project instructions for session=%s",
+                            conv_id,
+                            exc_info=True,
+                            extra={"session_id": conv_id},
+                        )
+                        instructions_update = None
+            if not _owns_live_turn():
+                return
             _inject_mcp_schemas(event_body, _mcp_schemas)
             _response_data: _JsonObject = {}
             _terminal_response_type: str | None = None

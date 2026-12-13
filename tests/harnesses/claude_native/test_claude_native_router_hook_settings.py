@@ -108,12 +108,13 @@ def test_both_routing_hooks_coexist_with_the_policy_hooks(tmp_path: Path) -> Non
     )
 
     prompt_submit = _commands(settings, "UserPromptSubmit")
-    # Order is load-bearing: status, framework context, routing, then policy.
-    assert len(prompt_submit) == 4
+    # Order preserves status, both contexts, routing, and policy.
+    assert len(prompt_submit) == 5
     assert "omnigent.harnesses.claude_native.hook" in prompt_submit[0]
     assert "framework-context" in prompt_submit[1]
-    assert "route-turn" in prompt_submit[2]
-    assert "evaluate-policy" in prompt_submit[3]
+    assert "instructions-update" in prompt_submit[2]
+    assert "route-turn" in prompt_submit[3]
+    assert "evaluate-policy" in prompt_submit[4]
     # Neither routing hook leaks onto the other's event.
     assert not any("route-subagent" in c or "claude_router_hook" in c for c in prompt_submit)
 
