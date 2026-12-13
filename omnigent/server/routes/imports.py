@@ -1737,8 +1737,8 @@ def create_imports_router(
                     return None
                 except Exception as exc:  # noqa: BLE001 - one session's failure must not end the batch
                     # Storage errors (gRPC, DB driver, encryption) are not
-                    # OmnigentErrors. Left uncaught they ended the whole stream
-                    # mid-body, which the browser saw as a bare "network error".
+                    # OmnigentErrors. One that escapes ends the stream mid-body,
+                    # which the browser reports as a bare "network error".
                     failure = _session_store_error(conversation_store, exc)
                     error_id = failure.details.get("error_id")
                     _fail(

@@ -366,9 +366,8 @@ def _codex_rollout_source(path: Path) -> object | None:
     """
     try:
         with path.open("rb") as handle:
-            # Bytes, not text: a text read decodes ahead of the first line, so
-            # one bad byte later in the file used to raise here and fail the
-            # whole Codex listing.
+            # Bytes, not text: decoding only this line keeps a bad byte later in
+            # the file from failing the whole Codex listing.
             first = handle.readline().decode("utf-8", errors="replace")
     except OSError:
         return None
@@ -1246,8 +1245,7 @@ def _codex_native_bridge_dirs() -> tuple[Path, ...]:
 def _codex_native_thread_ids(omnigent_session_id: str) -> frozenset[str]:
     """Return the Codex thread ids that native bridges record for an Omnigent session id.
 
-    the web UI shows Omnigent's session
-    id, which "Session by ID" import used to reject.
+    The web UI shows Omnigent's session id, which "Session by ID" import also accepts.
     """
     thread_ids: set[str] = set()
     for bridge_dir in _codex_native_bridge_dirs():
