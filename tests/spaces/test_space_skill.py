@@ -319,7 +319,7 @@ const expect = (ok, message) => {
   creates[4].resolve({ id: ke, version: "v1" });
   await pe;
   await flush();
-  expect(rows(ke).length === 1 && rows(ke)[0].saving === false, "e: saved row before the snapshot");
+  expect(rows(ke).length === 1 && rows(ke)[0].saving === false, "e: saved row first");
   push([item(ka)]); // a live snapshot without ke; no further snapshot is needed
   expect(rows(ke).length === 0, "e: dropped at the first live snapshot");
   const ids = last().map((row) => row.id);
