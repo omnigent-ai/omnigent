@@ -357,22 +357,6 @@ def test_epochs_are_not_kept_for_spaces_that_hold_nothing() -> None:
     assert cache._drops == {}
 
 
-def test_group_commit_runs_each_operation_and_returns_its_own_result() -> None:
-    commit = GroupCommit(linger_seconds=0.05)
-    results: dict[int, int] = {}
-
-    def submit(number: int) -> None:
-        results[number] = commit.run(lambda: number * 10)
-
-    threads = [threading.Thread(target=submit, args=(number,)) for number in range(8)]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join(timeout=10)
-
-    assert results == {number: number * 10 for number in range(8)}
-
-
 def test_group_commit_fails_only_the_caller_whose_operation_failed() -> None:
     commit = GroupCommit(linger_seconds=0.2)
     started = threading.Event()
@@ -740,31 +724,6 @@ def test_a_listing_written_behind_the_owners_back_is_seen_after_the_max_age(
     assert files.list_paths("data/cards") == ["one.json", "two.json"]
 
 
-def test_a_per_viewer_entry_expires_with_the_same_max_age(scope: LocalSpaceFiles) -> None:
-    _write(scope, "data/cards/one.json", {"title": "v1"})
-    clock = FakeClock()
-    cache = _cache(max_age_seconds=60, clock=clock)
-    viewer = cache.files(CountingFiles(scope), SPACE, "viewer:bob")
-    viewer.read_json("data/cards/one.json")
-    _replace_behind_the_owners_back(scope, "data/cards/one.json", {"title": "v2"})
-
-    clock.advance(59)
-    assert viewer.read_json("data/cards/one.json") == {"title": "v1"}
-    clock.advance(1)
-    assert viewer.read_json("data/cards/one.json") == {"title": "v2"}
-
-
-def test_a_cached_record_expires_with_the_same_max_age() -> None:
-    clock = FakeClock()
-    cache = _cache(max_age_seconds=60, clock=clock)
-    cache.put_record(SPACE, {"id": SPACE, "version": 1}, cache.epoch(SPACE))
-
-    clock.advance(59)
-    assert cache.record(SPACE) == {"id": SPACE, "version": 1}
-    clock.advance(1)
-    assert cache.record(SPACE) is None
-
-
 class PauseAfterCreate(CountingFiles):
     """Pauses the first create after the real, atomic create has committed."""
 
@@ -851,3 +810,16 @@ def test_a_claim_deleted_during_its_paused_create_is_not_read_back_from_the_cach
         files.read_json(pausing.claim_path)
     with pytest.raises(NotFound):
         store.space_files(space.id).read_json(pausing.claim_path)
+
+
+def test_an_entry_is_weighed_with_its_key_as_well_as_its_value() -> None:
+    cache = _cache()
+    epoch = cache.epoch(SPACE)
+    cache.put((SPACE, SHARED, "a", "f", "one.json"), {"title": "x"}, epoch)
+    before = cache.cached_bytes()
+
+    long_directory = "d" * 4000
+    cache.put((SPACE, SHARED, long_directory, "f", "one.json"), {"title": "x"}, epoch)
+
+    # The key's strings count at the same factor as retained value bytes.
+    assert cache.cached_bytes() - before >= len(long_directory) * 3

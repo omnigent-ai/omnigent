@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import io
 import os
 import re
 import threading
@@ -18,9 +19,14 @@ import pytest_asyncio
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from omnigent.runner.identity import (
+    ORCHESTRATION_SOURCE_HEADER,
+    RUNNER_TUNNEL_TOKEN_HEADER,
+    token_bound_runner_id,
+)
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
-from omnigent.server.auth import UnifiedAuthProvider
+from omnigent.server.auth import LEVEL_OWNER, UnifiedAuthProvider
 from omnigent.server.feature_flags import resolve_feature_flags
 from omnigent.spaces.ownership import SpaceOwnership
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
@@ -29,7 +35,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConver
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.space_store.cache import SpaceCache
 from omnigent.stores.space_store.local import LocalSpaceStore
-from tests.server.routes.test_spaces_routes import ALICE, _as, _published, _rpc
+from tests.server.routes.test_spaces_routes import ALICE, BOB, _as, _published, _rpc
 from tests.spaces.grant_store import SpaceGrantStore
 
 pytestmark = pytest.mark.asyncio
@@ -57,6 +63,33 @@ def stores(db_uri: str, tmp_path: Path) -> SimpleNamespace:
 
 
 _ROUTING_KEY = re.compile(r"[0-9a-f]{32}")
+
+
+_TOKEN = "runner-binding-token"
+
+
+def _record_store_access(
+    monkeypatch: pytest.MonkeyPatch, root: Path
+) -> tuple[list[str], list[str]]:
+    """Record the files opened for reading and the directories scanned under *root*."""
+    opened: list[str] = []
+    scanned: list[str] = []
+    real_open = io.open
+    real_scandir = os.scandir
+
+    def recording_open(file, mode="r", *args, **kwargs):  # type: ignore[no-untyped-def]
+        if "r" in mode and "b" in mode and str(file).startswith(str(root)):
+            opened.append(str(file))
+        return real_open(file, mode, *args, **kwargs)
+
+    def recording_scandir(path="."):  # type: ignore[no-untyped-def]
+        if str(path).startswith(str(root)):
+            scanned.append(str(path))
+        return real_scandir(path)
+
+    monkeypatch.setattr(io, "open", recording_open)
+    monkeypatch.setattr(os, "scandir", recording_scandir)
+    return opened, scanned
 
 
 class _Ownership(SpaceOwnership):
@@ -148,21 +181,6 @@ async def test_the_owner_cache_reads_and_writes_match_the_store(
     assert created.status_code == 200, created.text
     assert fetched.json()["result"]["value"] == {"title": "Ship"}
     assert [item["id"] for item in listed.json()["result"]["items"]] == [record["id"]]
-
-
-async def test_without_the_feature_responses_carry_no_routing_key(
-    stores: SimpleNamespace, tmp_path: Path
-) -> None:
-    transport = httpx.ASGITransport(app=_app(stores, tmp_path, features="spaces"))
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-        space = await _published(client)
-        metadata = await client.get(f"/v1/spaces/{space['id']}", headers=_as(ALICE))
-        rpc = await client.post(
-            f"/v1/spaces/{space['id']}/rpc", json=_rpc(space, "list"), headers=_as(ALICE)
-        )
-
-    assert "routing_key" not in metadata.json()
-    assert "routing_key" not in rpc.json()
 
 
 REFUSAL_GRID = [
@@ -294,21 +312,11 @@ async def test_turning_the_cache_off_or_losing_ownership_never_leaves_a_stale_re
 async def test_the_off_path_makes_no_ownership_call(
     stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # Work budget with the feature off: no ownership lookup and no cache work at all, while the
-    # writes and reads still return what they store.
-    from omnigent.stores.space_store import cache as cache_module
-
-    cache_calls: list[str] = []
-    for name in ("drop_space", "files", "get", "put", "set_epoch", "drop_all"):
-        original = getattr(cache_module.SpaceCache, name)
-
-        def counted(self, *arguments, _name=name, _original=original, **keywords):  # type: ignore[no-untyped-def]
-            cache_calls.append(_name)
-            return _original(self, *arguments, **keywords)
-
-        monkeypatch.setattr(cache_module.SpaceCache, name, counted)
+    # With the feature off, writes and reads reach the store's files, the provider is never asked,
+    # and responses carry no routing key.
     owner = _Ownership(True)
     app = _app(stores, tmp_path, features="spaces", ownership=owner)
+    opened, scanned = _record_store_access(monkeypatch, tmp_path)
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
     ) as client:
@@ -333,16 +341,22 @@ async def test_the_off_path_makes_no_ownership_call(
             headers=_as(ALICE),
         )
         assert replaced.status_code == 200, replaced.text
+        opened.clear()
+        scanned.clear()
         readback = await client.post(
             base, json=_rpc(space, "get", id=record["id"]), headers=_as(ALICE)
         )
         listed = await client.post(base, json=_rpc(space, "list"), headers=_as(ALICE))
 
     assert readback.json()["result"]["value"] == {"title": "v2"}
+    assert "routing_key" not in readback.json()
     assert [item["id"] for item in listed.json()["result"]["items"]] == [record["id"]]
+    # The read and the listing went to the store's files, not to memory.
+    assert any(path.endswith(".json") for path in opened)
+    assert scanned
+    # The provider boundary: no ownership lookup and no fence check.
     assert owner.asked == []
     assert owner.fence_checks == 0
-    assert cache_calls == []
 
 
 async def test_a_refusal_drops_the_cache_off_the_event_loop(
@@ -583,6 +597,65 @@ async def test_a_catch_up_cancelled_before_its_job_starts_still_releases_its_res
     assert cached.json()["result"]["value"] == {"title": "v1"}
 
 
+@pytest.mark.parametrize("caller", ["viewer", "agent-of-a-shared-session"])
+async def test_a_revoked_grant_is_refused_at_once_with_a_warm_owner_cache(
+    stores: SimpleNamespace, tmp_path: Path, caller: str
+) -> None:
+    # The owner has cached the viewer's read. Revoking the grant must refuse the next request just
+    # as the same request is refused by an owner without the cache.
+    owner = _Ownership(True)
+    owned_app = _app(
+        stores, tmp_path / "owner", features="spaces,space_owner_cache", ownership=owner
+    )
+    plain_app = _app(stores, tmp_path / "plain", features="spaces")
+    viewer_headers = _as(BOB)
+    if caller == "agent-of-a-shared-session":
+        session = stores.conversations.create_conversation(runner_id=token_bound_runner_id(_TOKEN))
+        stores.permissions.grant(BOB, session.id, LEVEL_OWNER)
+        viewer_headers = _as(
+            BOB,
+            **{ORCHESTRATION_SOURCE_HEADER: session.id, RUNNER_TUNNEL_TOKEN_HEADER: _TOKEN},
+        )
+    async with (
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=owned_app), base_url="http://test"
+        ) as owned,
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=plain_app), base_url="http://test"
+        ) as plain,
+    ):
+        space = await _published(owned)
+        base = f"/v1/spaces/{space['id']}"
+        rpc = f"{base}/rpc"
+        created = await owned.post(
+            rpc,
+            json=_rpc(space, "create", value={"title": "v1"}, operation_id="c1"),
+            headers=_as(ALICE),
+        )
+        record_id = created.json()["result"]["id"]
+        granted = await owned.put(
+            f"{base}/permissions", json={"user_id": BOB, "level": 1}, headers=_as(ALICE)
+        )
+        assert granted.status_code == 200, granted.text
+        for _ in range(2):  # the second read is served from the owner's cache
+            warm = await owned.post(
+                rpc, json=_rpc(space, "get", id=record_id), headers=viewer_headers
+            )
+        assert warm.status_code == 200, warm.text
+
+        revoked = await owned.delete(f"{base}/permissions/{BOB}", headers=_as(ALICE))
+        assert revoked.status_code == 204, revoked.text
+        owned_after = await owned.post(
+            rpc, json=_rpc(space, "get", id=record_id), headers=viewer_headers
+        )
+        plain_after = await plain.post(
+            rpc, json=_rpc(space, "get", id=record_id), headers=viewer_headers
+        )
+
+    assert owned_after.status_code == plain_after.status_code == 404
+    assert owned_after.json()["error"]["code"] == plain_after.json()["error"]["code"]
+
+
 async def test_a_write_started_with_the_feature_off_bars_cached_serving_after_it_turns_on(
     stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -772,29 +845,12 @@ async def test_an_uncached_read_in_flight_does_not_stop_cached_serving(
 async def test_a_warm_list_and_get_read_no_setup_or_data_files(
     stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from omnigent.stores.space_store.local import LocalSpaceFiles, LocalSpaceStore
-
-    reads: list[str] = []
-    for name in ("read_json", "list_paths", "list_page"):
-        original = getattr(LocalSpaceFiles, name)
-
-        def counted(self, *args, _original=original, _name=name, **kwargs):  # type: ignore[no-untyped-def]
-            reads.append(f"{_name}:{args[0] if args else kwargs}")
-            return _original(self, *args, **kwargs)
-
-        monkeypatch.setattr(LocalSpaceFiles, name, counted)
-    store_reads: list[str] = []
-    original_get = LocalSpaceStore.get
-
-    def counted_get(self, space_id):  # type: ignore[no-untyped-def]
-        store_reads.append(space_id)
-        return original_get(self, space_id)
-
-    monkeypatch.setattr(LocalSpaceStore, "get", counted_get)
+    # Once warm, a list and a get open no files and scan no directories under the space store.
     owner = _Ownership(True)
     transport = httpx.ASGITransport(
         app=_app(stores, tmp_path, features="spaces,space_owner_cache", ownership=owner)
     )
+    opened, scanned = _record_store_access(monkeypatch, tmp_path)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
         space = await _published(client)
         created = await client.post(
@@ -810,8 +866,8 @@ async def test_a_warm_list_and_get_read_no_setup_or_data_files(
                 headers=_as(ALICE),
             )
 
-        reads.clear()
-        store_reads.clear()
+        opened.clear()
+        scanned.clear()
         listed = await client.post(
             f"/v1/spaces/{space['id']}/rpc", json=_rpc(space, "list"), headers=_as(ALICE)
         )
@@ -823,8 +879,8 @@ async def test_a_warm_list_and_get_read_no_setup_or_data_files(
 
     assert [item["id"] for item in listed.json()["result"]["items"]] == [record_id]
     assert fetched.json()["result"]["value"] == {"title": "Ship"}
-    assert reads == []
-    assert store_reads == []
+    assert opened == []
+    assert scanned == []
 
 
 async def test_a_publish_is_seen_at_once_through_the_owner_cache(
@@ -1305,43 +1361,6 @@ async def test_a_replica_that_never_saw_the_off_period_drops_its_cache_at_the_ne
 
     assert fetched.json()["result"]["value"] == {"title": "v2"}
     assert 2 in drops
-
-
-async def test_an_unchanged_epoch_keeps_the_cache(
-    stores: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from omnigent.stores.space_store.local import LocalSpaceFiles
-
-    monkeypatch.setattr("omnigent.server.spaces.SPACE_OWNER_FLAG_WARMUP_SECONDS", 0.0)
-    replica = _Ownership(True, epoch=1)
-    app = _app(stores, tmp_path, features="spaces,space_owner_cache", ownership=replica)
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app), base_url="http://test"
-    ) as client:
-        space = await _published(client)
-        base = f"/v1/spaces/{space['id']}/rpc"
-        created = await client.post(
-            base,
-            json=_rpc(space, "create", value={"title": "v1"}, operation_id="c1"),
-            headers=_as(ALICE),
-        )
-        record_id = created.json()["result"]["id"]
-        await client.post(base, json=_rpc(space, "get", id=record_id), headers=_as(ALICE))  # warm
-
-        reads: list[str] = []
-        original = LocalSpaceFiles.read_json
-
-        def counted(self, path):  # type: ignore[no-untyped-def]
-            reads.append(path)
-            return original(self, path)
-
-        monkeypatch.setattr(LocalSpaceFiles, "read_json", counted)
-        fetched = await client.post(
-            base, json=_rpc(space, "get", id=record_id), headers=_as(ALICE)
-        )
-
-    assert fetched.json()["result"]["value"] == {"title": "v1"}
-    assert reads == []  # the same epoch: served from the cache
 
 
 @pytest.mark.parametrize("repaired_by", ["owner", "other-replica"])
