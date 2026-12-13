@@ -906,16 +906,21 @@ describe("WorkspacePanel surface presentation", () => {
     runFrame();
     expect(input).toHaveFocus();
 
-    // Abandonment: a window-capture shortcut that stops propagation, from a hook in another file.
-    act(() => input.blur());
+    // Abandonment: a click away, and a window-capture shortcut that stops propagation elsewhere.
     const stopPropagation = (event: Event) => event.stopPropagation();
     window.addEventListener("keydown", stopPropagation, true);
-    focus.mockImplementationOnce(() => {});
-    press(chord);
-    expect(frames.size).toBe(1);
-    press({ code: "KeyB", ctrlKey: true }, document.body);
-    runFrame();
-    expect(input).not.toHaveFocus();
+    for (const intervene of [
+      () => act(() => void fireEvent.pointerDown(document.body)),
+      () => press({ code: "KeyB", ctrlKey: true }, document.body),
+    ]) {
+      act(() => input.blur());
+      focus.mockImplementationOnce(() => {});
+      press(chord);
+      expect(frames.size).toBe(1);
+      intervene();
+      runFrame();
+      expect(input).not.toHaveFocus();
+    }
     window.removeEventListener("keydown", stopPropagation, true);
 
     // Bound: an input that never takes focus is tried exactly 10 times, not forever.
