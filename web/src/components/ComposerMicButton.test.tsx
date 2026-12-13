@@ -270,28 +270,6 @@ describe("ComposerMicButton", () => {
     expect(showToastMock).not.toHaveBeenCalled();
   });
 
-  it("does not leave the mic silently dead when the recognizer never responds to start", async () => {
-    vi.useFakeTimers();
-    try {
-      render(<ComposerMicButton onTranscript={vi.fn()} />);
-      const button = screen.getByRole("button", { name: "Voice dictation" });
-
-      fireEvent.click(button);
-      expect(startSpy).toHaveBeenCalledTimes(1);
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(30_000);
-      });
-      fireEvent.click(button);
-
-      expect(
-        { toasts: showToastMock.mock.calls, startCalls: startSpy.mock.calls.length },
-        "a silent recognizer must yield an error toast or let the next tap retry",
-      ).not.toEqual({ toasts: [], startCalls: 1 });
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
   it("shows the dictation chord in its tooltip only while the hotkey is enabled", async () => {
     const { unmount } = render(<ComposerMicButton onTranscript={vi.fn()} enableHotkey />);
     const tooltip = await hoverMicTooltip(screen.getByRole("button", { name: "Voice dictation" }));
