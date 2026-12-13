@@ -275,6 +275,42 @@ describe("PR info reads that may take the runner's previous answer", () => {
 });
 
 describe("the open PR's poll with the read budget", () => {
+  it.each([false, true])(
+    "with the flag %s, a composer's first read that failed stays stopped until a refresh",
+    async (on) => {
+      vi.useFakeTimers();
+      budget.on = on;
+      stubChatStore("conv_live", "idle");
+      fetchMock.mockResolvedValue({
+        ok: false,
+        status: 500,
+        statusText: "Internal Server Error",
+        json: async () => ({ error: { message: "boom" } }),
+      } as unknown as Response);
+      const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      const seen: { prUrl?: string; refresh?: () => Promise<unknown> } = {};
+      function ComposerProbe() {
+        seen.prUrl = usePullRequestInfo("conv_live", { poll: "linked" }).data?.pr?.url;
+        seen.refresh = useRefreshPullRequestInfo("conv_live");
+        return null;
+      }
+      render(
+        <QueryClientProvider client={client}>
+          <ComposerProbe />
+        </QueryClientProvider>,
+      );
+      await act(() => vi.advanceTimersByTimeAsync(20 * 60_000));
+      // A linked read with no answer has nothing to track, so it doesn't poll.
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      const url = "https://github.com/org/repo/pull/1";
+      fetchMock.mockResolvedValue(pullRequestInfoResponse({ pr: { url, state: "OPEN" } }));
+      await act(() => seen.refresh!());
+      await act(() => vi.advanceTimersByTimeAsync(0));
+      expect(seen.prUrl).toBe(url);
+    },
+  );
+
   it.each([
     [false, 6],
     [true, 2],

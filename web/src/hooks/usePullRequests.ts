@@ -762,7 +762,8 @@ function pullRequestInfoQueryOptions(
                     : 10_000
                   : computePullRequestPollInterval(info);
           // With the read budget on, polls pause in an unfocused window and slow in an idle one.
-          return budget
+          // A stopped poll stays stopped: the pacer's retry of an unanswered read isn't pacing.
+          return budget && interval !== false
             ? pacedPollInterval(query, interval, null, { idlePaced: options.poll !== "linked" })
             : interval;
         }
