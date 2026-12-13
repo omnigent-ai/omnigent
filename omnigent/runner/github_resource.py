@@ -1565,8 +1565,11 @@ def conversation_changed(pr_url: str) -> None:
         for url in expired:
             del _CHANGED_CONVERSATIONS[url]
         _CHANGED_CONVERSATIONS[pr_url] = now
-    # Edits and reactions don't move updatedAt, so a kept copy would bring the old one back.
+    # Edits and reactions don't move updatedAt, so a kept copy would bring the old one back,
+    # and a read already under way mustn't keep its answer from before the change.
+    global _conversation_generation
     with _kept_conversations_lock:
+        _conversation_generation += 1
         for key in [key for key in _kept_conversations if key[0] == pr_url]:
             del _kept_conversations[key]
 
@@ -1605,23 +1608,29 @@ def _refresh_conversation(
     cached = not refresh_comments and not _conversation_changed_recently(reference.url)
     # With github_read_budget on, an unchanged PR's last conversation stands for a while.
     updated_at = data.get("updatedAt")
-    kept_key = (reference.url, hashlib.sha256(token.encode()).hexdigest() if token else None)
     reuse = (
         cached
         and isinstance(updated_at, str)
         and bool(updated_at)
         and pr_resource.github_read_budget_on()
     )
+    # Comments carry the viewer's rights and reactions, so each copy is one account's: gh's
+    # active one when no token is given, and none kept when gh can't say which that is.
+    account = token or (_gh_active_token(cwd, reference.host) if reuse else None)
+    kept_key = (reference.url, hashlib.sha256(account.encode()).hexdigest() if account else "")
+    reuse = reuse and account is not None
     conversation = _kept_conversation(kept_key, updated_at) if reuse else None
     if conversation is None:
+        with _kept_conversations_lock:
+            generation = _conversation_generation
+        # What's kept is GitHub's answer now, never gh's cached one from before a change.
         conversation = _read_conversation(
-            reference, host=host, cached=cached, cwd=cwd, token=token
+            reference, host=host, cached=cached and not reuse, cwd=cwd, token=token
         )
         if conversation is None:
             return
-        # A change the host made while this read ran may be missing from it.
-        if reuse and not _conversation_changed_recently(reference.url):
-            _keep_conversation(kept_key, str(updated_at), conversation)
+        if reuse:
+            _keep_conversation(kept_key, str(updated_at), conversation, generation)
     data["timelineItems"] = conversation.get("timelineItems")
     comments = conversation.get("comments")
     latest = comments.get("nodes") if isinstance(comments, dict) else None
@@ -1639,13 +1648,15 @@ _CONVERSATION_REUSE_SECONDS = 300.0
 _CONVERSATION_REUSE_LIMIT = 256
 _conversation_clock = time.monotonic
 _kept_conversations_lock = threading.Lock()
-# By (PR url, a token's digest or None): (updatedAt, read at, conversation).
-_kept_conversations: OrderedDict[tuple[str, str | None], tuple[str, float, dict[str, Any]]] = (
+# By (PR url, the account token's digest): (updatedAt, read at, conversation).
+_kept_conversations: OrderedDict[tuple[str, str], tuple[str, float, dict[str, Any]]] = (
     OrderedDict()
 )
+# Counts the host's own conversation changes, so a read that overlapped one isn't kept.
+_conversation_generation = 0
 
 
-def _kept_conversation(key: tuple[str, str | None], updated_at: object) -> dict[str, Any] | None:
+def _kept_conversation(key: tuple[str, str], updated_at: object) -> dict[str, Any] | None:
     """The conversation last read for *key*, while the PR's ``updatedAt`` hasn't moved."""
     with _kept_conversations_lock:
         kept = _kept_conversations.get(key)
@@ -1657,9 +1668,11 @@ def _kept_conversation(key: tuple[str, str | None], updated_at: object) -> dict[
 
 
 def _keep_conversation(
-    key: tuple[str, str | None], updated_at: str, conversation: dict[str, Any]
+    key: tuple[str, str], updated_at: str, conversation: dict[str, Any], generation: int
 ) -> None:
     with _kept_conversations_lock:
+        if generation != _conversation_generation:
+            return
         _kept_conversations[key] = (updated_at, _conversation_clock(), copy.deepcopy(conversation))
         _kept_conversations.move_to_end(key)
         while len(_kept_conversations) > _CONVERSATION_REUSE_LIMIT:
