@@ -1833,6 +1833,129 @@ async def test_create_terminal_rejected_for_undeclared_name(
     assert fake_runner.calls == []
 
 
+class _OldCatalogBackend:
+    """A reaped pane's old app-server: a catalog request waits, then answers late."""
+
+    def __init__(self, late_answer: int) -> None:
+        self.answer = asyncio.Event()
+        self.late_answer = late_answer
+
+    async def get(self, url: str, timeout: float = 5.0) -> httpx.Response:
+        await self.answer.wait()
+        if self.late_answer == 200:
+            return httpx.Response(
+                200,
+                json={
+                    "models": [
+                        {"id": "old-model", "model": "databricks-old", "displayName": "Old"}
+                    ]
+                },
+            )
+        return httpx.Response(503, json={"error": "refused"})
+
+
+class _LiveCatalogBackend:
+    """A re-created pane's app-server: a catalog request answers one model."""
+
+    async def get(self, url: str, timeout: float = 5.0) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "models": [{"id": "gpt-5.4", "model": "databricks-gpt-5-4", "displayName": "GPT"}]
+            },
+        )
+
+
+def _codex_conv(session_id: str) -> Conversation:
+    """A codex-native session row, for the snapshot path's catalog fetch."""
+    from omnigent.server.routes import sessions as _mod
+
+    return Conversation(
+        id=session_id,
+        created_at=1,
+        updated_at=1,
+        root_conversation_id=session_id,
+        labels={_mod._CLAUDE_NATIVE_WRAPPER_LABEL_KEY: _mod._CODEX_NATIVE_WRAPPER_LABEL_VALUE},
+    )
+
+
+async def _catalog_fetch_on_the_old_backend(
+    monkeypatch: pytest.MonkeyPatch, session_id: str, late_answer: int
+) -> tuple[_OldCatalogBackend, asyncio.Task[None]]:
+    """
+    A reaped pane's session: a catalog fetch is still waiting on the old app-server,
+    and an earlier failure's hold is still up. The clock doesn't move.
+    """
+    from omnigent.server.routes import sessions as _mod
+    from omnigent.server.routes._sessions import helpers as _helpers
+
+    monkeypatch.setattr(_helpers, "_model_options_hold_clock", lambda: 1000.0)
+    monkeypatch.setattr(_mod, "_MODEL_OPTIONS_RETRY_DELAYS_S", ())
+    _helpers._model_options_failure_hold.clear()
+    _helpers._model_options_inflight.clear()
+    _helpers._model_options_cache.pop(session_id, None)
+    old = _OldCatalogBackend(late_answer)
+    await _mod._fetch_model_options(old, session_id, _codex_conv(session_id))  # type: ignore[arg-type]
+    fetch = _helpers._model_options_inflight[session_id]
+    _helpers._hold_model_options_after_failure(session_id)
+    assert _helpers._model_options_held(session_id)
+    await asyncio.sleep(0)  # its request is now waiting on the old app-server
+    return old, fetch
+
+
+async def _assert_the_new_pane_is_asked_at_once(
+    session_id: str, old: _OldCatalogBackend, old_fetch: asyncio.Task[None]
+) -> None:
+    """The next fetch asks the new pane at once; the old fetch's late answer changes nothing."""
+    from omnigent.server.routes import sessions as _mod
+    from omnigent.server.routes._sessions import helpers as _helpers
+
+    assert not _helpers._model_options_held(session_id)
+    await _mod._fetch_model_options(_LiveCatalogBackend(), session_id, _codex_conv(session_id))  # type: ignore[arg-type]
+    new_fetch = _helpers._model_options_inflight[session_id]
+    assert new_fetch is not old_fetch
+    await new_fetch
+    assert [option["id"] for option in _helpers._model_options_cache[session_id]] == ["gpt-5.4"]
+    old.answer.set()
+    await old_fetch
+    await asyncio.sleep(0)
+    assert not _helpers._model_options_held(session_id)
+    assert [option["id"] for option in _helpers._model_options_cache[session_id]] == ["gpt-5.4"]
+    _helpers._model_options_cache.pop(session_id, None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("late_answer", [503, 200])
+async def test_a_recreated_native_pane_clears_the_model_options_hold(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, late_answer: int
+) -> None:
+    """A native pane re-created on the same runner gets its catalog asked for at once.
+
+    A reaped pane's dead app-server left a failure hold, and a catalog fetch may still be
+    waiting on the old app-server. Neither may hold the picker off once the pane is back,
+    and that fetch's late answer mustn't replace the new pane's catalog.
+    """
+    session_id = "79b22ebd2309e48fdeb450c65611d51b"
+    old, old_fetch = await _catalog_fetch_on_the_old_backend(monkeypatch, session_id, late_answer)
+    terminal_resource = {
+        "id": "terminal_codex_main",
+        "object": "session.resource",
+        "type": "terminal",
+        "session_id": session_id,
+        "name": "codex:main",
+        "metadata": {"terminal_name": "codex", "session_key": "main", "running": True},
+    }
+    set_runner_router(_FakeRunnerRouter(_FakeRunnerClient(payload=terminal_resource)))  # type: ignore[arg-type]
+
+    resp = await client.post(
+        f"/v1/sessions/{session_id}/resources/terminals",
+        json={"terminal": "codex", "session_key": "main", "ensure_native_terminal": True},
+    )
+
+    assert resp.status_code == 200
+    await _assert_the_new_pane_is_asked_at_once(session_id, old, old_fetch)
+
+
 @pytest.mark.asyncio
 async def test_create_terminal_native_bootstrap_exempt_from_gate(
     client: httpx.AsyncClient,
@@ -9241,6 +9364,30 @@ async def test_ensure_native_terminal_ready_host_bound_refuses_unwaitable_tunnel
     assert exc.value.code == ErrorCode.RUNNER_UNAVAILABLE
     assert router.waits == []
     assert len(client.calls) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("late_answer", [503, 200])
+async def test_ensure_native_terminal_ready_clears_the_model_options_hold(
+    monkeypatch: pytest.MonkeyPatch, late_answer: int
+) -> None:
+    """The pre-send ensure that re-creates a reaped pane lets the picker refill at once."""
+    from omnigent.server.routes.sessions import _ensure_native_terminal_ready
+
+    store = _ConversationStore()
+    conv = _host_bound_native_conv(store)
+    old, old_fetch = await _catalog_fetch_on_the_old_backend(monkeypatch, conv.id, late_answer)
+    client = _FailingEnsureRunnerClient(f"/v1/sessions/{conv.id}/resources/terminals", [])
+
+    outcome = await _ensure_native_terminal_ready(
+        client,  # type: ignore[arg-type]
+        conv.id,
+        conv,
+        runner_router=_ReconnectWaitRouter(reconnects=True),  # type: ignore[arg-type]
+    )
+
+    assert outcome.error is None
+    await _assert_the_new_pane_is_asked_at_once(conv.id, old, old_fetch)
 
 
 @pytest.mark.asyncio
